@@ -169,6 +169,7 @@ impl AutoscalerRuntimeConfig {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn run_reconcile_cycle(
     cfg: &AutoscalerRuntimeConfig,
     driver: &dyn CloudWorkerDriver,
@@ -219,35 +220,51 @@ fn run_reconcile_cycle(
     }
 
     if decision.scale_up_count > 0 {
-        let batch: Vec<(String, ScaleUpRole)> = (0..decision.scale_up_count)
+        let batch: Vec<mabox_control::autoscaler::ProvisionRequest> = (0..decision.scale_up_count)
             .map(|idx| {
                 let role = decision
                     .scale_up_roles
                     .get(idx)
                     .copied()
                     .unwrap_or(ScaleUpRole::Burst);
-                let name = format!(
-                    "{}-{}-{}-{idx}",
-                    cfg.instance_prefix,
-                    role.as_str(),
-                    now_ms / 1_000
+                let tenant_scope = decision.scale_up_tenants.get(idx).and_then(Clone::clone);
+                let name = mabox_control::autoscaler::format_provision_instance_name(
+                    &cfg.instance_prefix,
+                    role,
+                    tenant_scope.as_deref(),
+                    now_ms / 1_000,
+                    idx,
                 );
-                (name, role)
+                let isolation_class = cfg
+                    .policy
+                    .resolved_provision_isolation_class(tenant_scope.is_some());
+                mabox_control::autoscaler::ProvisionRequest {
+                    name,
+                    role,
+                    trusted_tenant_scope: tenant_scope,
+                    isolation_class,
+                }
             })
             .collect();
         if cfg.dry_run {
-            for (name, role) in &batch {
+            for req in &batch {
                 eprintln!(
-                    "mabox-autoscaler: [dry-run] would create {} worker {name}",
-                    role.as_str()
+                    "mabox-autoscaler: [dry-run] would create {} worker {} (tenant_scope={:?})",
+                    req.role.as_str(),
+                    req.name,
+                    req.trusted_tenant_scope
                 );
             }
         } else {
-            let created_batch = driver.create_instances_batch_dyn(&batch)?;
+            let created_batch = driver.create_instances_for_requests_dyn(&batch)?;
             for created in created_batch {
                 eprintln!(
-                    "mabox-autoscaler: created worker {} ({}, zone={}, spot={})",
-                    created.name, created.machine_type, created.zone, created.spot
+                    "mabox-autoscaler: created worker {} ({}, zone={}, spot={}, tenant_scope={:?})",
+                    created.name,
+                    created.machine_type,
+                    created.zone,
+                    created.spot,
+                    created.trusted_tenant_scope
                 );
             }
         }
@@ -460,6 +477,7 @@ mod tests {
                 machine_type: "n4-highcpu-8".to_owned(),
                 spot: true,
                 created_unix_ms: 1_000,
+                trusted_tenant_scope: None,
             })
         }
 

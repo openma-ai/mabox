@@ -586,6 +586,7 @@ async fn chaos_track_b_surge_and_drain_mixed_disruption_preemption_and_parity() 
             machine_type: "n2-standard-8".to_owned(),
             spot: true,
             created_unix_ms: base_ts,
+            trusted_tenant_scope: None,
         }],
         base_ts + 3_500,
     );
@@ -927,6 +928,7 @@ async fn chaos_track_b_surge_and_drain_mixed_disruption_preemption_and_parity() 
                 machine_type: "n2-standard-8".to_owned(),
                 spot: true,
                 created_unix_ms: base_ts,
+                trusted_tenant_scope: None,
             },
             CloudWorkerInstance {
                 name: "node-v2-a".to_owned(),
@@ -934,6 +936,7 @@ async fn chaos_track_b_surge_and_drain_mixed_disruption_preemption_and_parity() 
                 machine_type: "n2-standard-8".to_owned(),
                 spot: true,
                 created_unix_ms: base_ts + 4_000,
+                trusted_tenant_scope: None,
             },
         ],
         base_ts + 8_500,

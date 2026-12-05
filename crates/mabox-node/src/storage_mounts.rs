@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,12 +26,13 @@ use mabox_control::{
     validate_volume_id,
 };
 use mabox_oci::{Ext4PackOptions, pack_ext4_rootfs};
-use mabox_storage::{Digest, GcReport, LayerStore, StorageError, clone_file_cow};
+use mabox_storage::{Digest, GcReport, LayerStore, StorageError, clone_file_cow, parse_cas_ref};
 use serde::{Deserialize, Serialize};
 
 const MIB: u64 = 1024 * 1024;
 const DEFAULT_VOLUME_SIZE_MIB: u32 = 256;
 const VAULT_MOUNT_DIR: &str = "/run/mabox-vaults";
+static VOLUME_SYNC_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Result of expanding a writable sandbox rootfs `ext4` image to a requested
 /// `disk_size_mib`.
@@ -376,7 +377,8 @@ pub fn ensure_local_volume_dir(state_dir: &Path, volume_id: &str) -> Result<Path
     Ok(dir)
 }
 
-/// Removes a directory-backed local persistent volume if present.
+/// Removes a directory-backed local persistent volume if present (along with
+/// its CAS hydration digest marker).
 ///
 /// # Errors
 ///
@@ -385,11 +387,247 @@ pub fn remove_local_volume_dir(state_dir: &Path, volume_id: &str) -> Result<(), 
     validate_volume_id(volume_id)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
     let dir = local_volume_dir(state_dir, volume_id);
+    let marker = state_dir
+        .join("volumes")
+        .join(format!(".{volume_id}.digest"));
+    let _ = fs::remove_file(&marker);
     match fs::remove_dir_all(&dir) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err),
     }
+}
+
+/// Hydrates a directory-backed persistent volume from `LayerStore` CAS when
+/// `volume_digest` is provided and differs from the locally cached digest marker.
+///
+/// Used by L1 `CrunRuntime` and L2 `GVisorRuntime` so CI caches and model
+/// weights survive node destruction (e.g. per-tenant VM scale-to-zero).
+///
+/// # Errors
+///
+/// Returns a descriptive error if `volume_id` or `volume_digest` is invalid,
+/// CAS download fails, or tar extraction encounters path traversal / I/O errors.
+pub fn hydrate_local_volume_dir_from_cas(
+    storage: &LayerStore,
+    state_dir: &Path,
+    volume_id: &str,
+    volume_digest: Option<&str>,
+) -> Result<PathBuf, String> {
+    let vol_dir = ensure_local_volume_dir(state_dir, volume_id)?;
+    let Some(raw_digest) = volume_digest.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(vol_dir);
+    };
+    let digest = match parse_cas_ref(raw_digest) {
+        Some(res) => res.map_err(|err| format!("invalid volume_digest {raw_digest:?}: {err}"))?,
+        None => Digest::parse(raw_digest)
+            .map_err(|err| format!("invalid volume_digest {raw_digest:?}: {err}"))?,
+    };
+    let marker = state_dir
+        .join("volumes")
+        .join(format!(".{volume_id}.digest"));
+    if let Ok(existing) = fs::read_to_string(&marker)
+        && existing.trim() == digest.as_str()
+        && vol_dir.is_dir()
+    {
+        return Ok(vol_dir);
+    }
+
+    let (_blob_ref, blob_path) = storage
+        .ensure_blob_local(&digest)
+        .map_err(|err| format!("failed to fetch volume {volume_id} ({digest}) from CAS: {err}"))?;
+
+    let volumes_root = state_dir.join("volumes");
+    let staging = unique_temp_dir(&volumes_root, &format!("hydrate-{volume_id}"))?;
+    let unpack_res = unpack_volume_tar_safely(&blob_path, &staging);
+    if let Err(err) = unpack_res {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(err);
+    }
+
+    let backup = volumes_root.join(format!(
+        ".{volume_id}.prev-{}",
+        VOLUME_SYNC_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&backup);
+    if vol_dir.exists() {
+        fs::rename(&vol_dir, &backup).map_err(|err| {
+            let _ = fs::remove_dir_all(&staging);
+            format!("failed to rotate volume dir {}: {err}", vol_dir.display())
+        })?;
+    }
+    if let Err(err) = fs::rename(&staging, &vol_dir) {
+        if backup.exists() {
+            let _ = fs::rename(&backup, &vol_dir);
+        }
+        let _ = fs::remove_dir_all(&staging);
+        return Err(format!(
+            "failed to promote hydrated volume dir {}: {err}",
+            vol_dir.display()
+        ));
+    }
+    let _ = fs::remove_dir_all(&backup);
+    let _ = fs::write(&marker, digest.as_str().as_bytes());
+    Ok(vol_dir)
+}
+
+/// Archives a directory-backed writable volume into a deterministic tar blob
+/// in `LayerStore` CAS, updates the local digest marker, and returns the new
+/// SHA-256 hex digest.
+///
+/// # Errors
+///
+/// Returns a descriptive error on archiving or CAS upload failure.
+pub fn publish_local_volume_dir_to_cas(
+    storage: &LayerStore,
+    state_dir: &Path,
+    volume_id: &str,
+    vol_dir: &Path,
+) -> Result<String, String> {
+    validate_volume_id(volume_id).map_err(|e| e.to_string())?;
+    if !vol_dir.is_dir() {
+        return Err(format!(
+            "volume directory {} does not exist",
+            vol_dir.display()
+        ));
+    }
+    let volumes_root = state_dir.join("volumes");
+    fs::create_dir_all(&volumes_root).map_err(|err| err.to_string())?;
+    let tmp_tar = volumes_root.join(format!(
+        ".publish-{volume_id}-{}-{}.tar",
+        std::process::id(),
+        VOLUME_SYNC_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+
+    let pack_res: Result<(), String> = (|| {
+        let file = fs::File::create(&tmp_tar)
+            .map_err(|err| format!("create temp volume tar {}: {err}", tmp_tar.display()))?;
+        let mut builder = tar::Builder::new(file);
+        append_volume_dir_to_tar(&mut builder, vol_dir, Path::new(""))?;
+        builder
+            .finish()
+            .map_err(|err| format!("finish volume tar {}: {err}", tmp_tar.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = pack_res {
+        let _ = fs::remove_file(&tmp_tar);
+        return Err(err);
+    }
+
+    let put_res = storage
+        .put_file(&tmp_tar)
+        .map_err(|err| format!("upload volume {volume_id} tar to CAS failed: {err}"));
+    let _ = fs::remove_file(&tmp_tar);
+    let blob_ref = put_res?;
+    let digest_hex = blob_ref.digest.as_str().to_owned();
+    let marker = volumes_root.join(format!(".{volume_id}.digest"));
+    let _ = fs::write(&marker, digest_hex.as_bytes());
+    Ok(digest_hex)
+}
+
+fn append_volume_dir_to_tar<W: io::Write>(
+    builder: &mut tar::Builder<W>,
+    dir: &Path,
+    prefix: &Path,
+) -> Result<(), String> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|err| format!("read volume dir {}: {err}", dir.display()))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        let rel = prefix.join(name);
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|err| format!("stat volume entry {}: {err}", path.display()))?;
+        let ft = meta.file_type();
+        if ft.is_dir() {
+            builder
+                .append_dir(&rel, &path)
+                .map_err(|err| format!("tar dir {}: {err}", rel.display()))?;
+            append_volume_dir_to_tar(builder, &path, &rel)?;
+        } else if ft.is_file() {
+            builder
+                .append_path_with_name(&path, &rel)
+                .map_err(|err| format!("tar file {}: {err}", rel.display()))?;
+        } else if ft.is_symlink() {
+            #[cfg(unix)]
+            {
+                let target = fs::read_link(&path)
+                    .map_err(|err| format!("read symlink {}: {err}", path.display()))?;
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_size(0);
+                header.set_mode(0o777);
+                header.set_cksum();
+                builder
+                    .append_link(&mut header, &rel, target)
+                    .map_err(|err| format!("tar symlink {}: {err}", rel.display()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn unpack_volume_tar_safely(tar_path: &Path, dest_dir: &Path) -> Result<(), String> {
+    let file = fs::File::open(tar_path)
+        .map_err(|err| format!("open volume tar {}: {err}", tar_path.display()))?;
+    let mut archive = tar::Archive::new(file);
+    let entries = archive
+        .entries()
+        .map_err(|err| format!("read volume tar entries: {err}"))?;
+    for entry_res in entries {
+        let mut entry = entry_res.map_err(|err| format!("volume tar entry error: {err}"))?;
+        let rel = entry
+            .path()
+            .map_err(|err| format!("volume tar path error: {err}"))?
+            .into_owned();
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
+        {
+            return Err(format!(
+                "volume tar entry escapes destination: {}",
+                rel.display()
+            ));
+        }
+        let target = dest_dir.join(&rel);
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_dir() {
+            fs::create_dir_all(&target).map_err(|err| err.to_string())?;
+        } else if entry_type.is_file() {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+            }
+            let mode = entry.header().mode().ok();
+            let mut data = Vec::new();
+            entry
+                .read_to_end(&mut data)
+                .map_err(|err| err.to_string())?;
+            fs::write(&target, &data).map_err(|err| err.to_string())?;
+            #[cfg(unix)]
+            if let Some(m) = mode {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = fs::set_permissions(&target, fs::Permissions::from_mode(m & 0o7777));
+            }
+            #[cfg(not(unix))]
+            let _ = mode;
+        } else if entry_type.is_symlink() {
+            #[cfg(unix)]
+            if let Ok(Some(link_target)) = entry.link_name() {
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+                }
+                let _ = fs::remove_file(&target);
+                let _ = std::os::unix::fs::symlink(link_target.as_ref(), &target);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn normalize_hide_path(raw: &str) -> String {

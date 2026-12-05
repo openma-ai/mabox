@@ -847,9 +847,16 @@ fn build_control_backend_runtime(
             let initial_cpu = explicit_capacity_cpu.unwrap_or(physical_cpu);
             let platform = GVisorPlatform::parse(env::var("MABOX_GVISOR_PLATFORM").ok().as_deref())
                 .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
-            let network_mode =
-                GVisorNetworkMode::parse(env::var("MABOX_GVISOR_NETWORK").ok().as_deref())
-                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+            let default_network_mode = if cfg!(target_os = "linux") {
+                GVisorNetworkMode::Sandbox
+            } else {
+                GVisorNetworkMode::None
+            };
+            let network_mode = match env::var("MABOX_GVISOR_NETWORK") {
+                Ok(raw) if !raw.trim().is_empty() => GVisorNetworkMode::parse(Some(&raw))
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?,
+                _ => default_network_mode,
+            };
             let capacity_gpus = env::var("MABOX_CAPACITY_GPUS")
                 .ok()
                 .and_then(|v| v.trim().parse::<u32>().ok())
@@ -872,15 +879,53 @@ fn build_control_backend_runtime(
                     "1" | "true" | "yes"
                 )
             });
+            let cloud_only = env::var("MABOX_CLOUD_ONLY")
+                .is_ok_and(|value| value.eq_ignore_ascii_case("true"))
+                || env::var("MABOX_PROFILE").is_ok_and(|value| value.eq_ignore_ascii_case("cloud"));
+            let read_only_rootfs = env::var("MABOX_GVISOR_READ_ONLY_ROOTFS").is_ok_and(|raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                )
+            });
+            let use_overlayfs = env::var("MABOX_GVISOR_OVERLAYFS").map_or(true, |raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                )
+            });
+            let pull_remote_oci = env::var("MABOX_GVISOR_PULL_OCI").map_or(true, |raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                )
+            });
+            let run_oci_entrypoint = env::var("MABOX_GVISOR_RUN_OCI_ENTRYPOINT").is_ok_and(|raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                )
+            });
             let mut cfg =
                 GVisorRuntimeConfig::new(runsc_bin, bundle_root, state_dir.join("gvisor"))
                     .with_capacity(initial_cpu, detected_mem)
-                    .with_gpus(capacity_gpus, gpu_devices);
+                    .with_gpus(capacity_gpus, gpu_devices)
+                    .with_network_mode(network_mode)
+                    .with_read_only_rootfs(read_only_rootfs)
+                    .with_overlayfs(use_overlayfs)
+                    .with_pull_remote_oci_images(pull_remote_oci)
+                    .with_run_oci_entrypoint(run_oci_entrypoint);
             cfg.platform = platform;
-            cfg.network_mode = network_mode;
             cfg.capacity_cpu_millicores = capacity_cpu_millicores;
+            cfg.local_dev = !cloud_only;
             if nvproxy_env {
                 cfg.nvproxy = true;
+            }
+            if let Some(pause_bin) = env::var_os("MABOX_PAUSE_BIN").filter(|v| !v.is_empty()) {
+                cfg = cfg.with_pause_bin(PathBuf::from(pause_bin));
+            }
+            if let Some(storage) = shared_storage {
+                cfg = cfg.with_storage(storage);
             }
             cfg.default_rootfs_dir = env::var_os("MABOX_ROOTFS_DIR")
                 .map(PathBuf::from)
@@ -888,9 +933,12 @@ fn build_control_backend_runtime(
             cfg.profiles = profiles.clone();
             if emit_banner {
                 eprintln!(
-                    "mabox-node-agent control transport ready runtime=gvisor platform={} network={} nvproxy={} gpus={} node_id={node_id} pool={node_pool} endpoint={control_endpoint} capacity_cpu={initial_cpu} capacity_memory_mib={detected_mem}",
+                    "mabox-node-agent control transport ready runtime=gvisor platform={} network={} overlayfs={} pull_oci={} ro_rootfs={} nvproxy={} gpus={} node_id={node_id} pool={node_pool} endpoint={control_endpoint} capacity_cpu={initial_cpu} capacity_memory_mib={detected_mem}",
                     platform.as_str(),
                     network_mode.as_str(),
+                    cfg.use_overlayfs,
+                    cfg.pull_remote_oci_images,
+                    cfg.read_only_rootfs,
                     cfg.nvproxy,
                     capacity_gpus,
                 );
@@ -932,13 +980,72 @@ fn build_control_backend_runtime(
                 .is_ok_and(|value| value.eq_ignore_ascii_case("true"))
                 || env::var("MABOX_PROFILE").is_ok_and(|value| value.eq_ignore_ascii_case("cloud"));
             cfg.local_dev = !cloud_only;
+            // Production general-OCI / CI / HTTP Serverless defaults (ADR-016):
+            // writable overlayfs upperdir, remote OCI pull via mabox-oci, executable /tmp
+            // for CI toolchains, and veth+nftables networking with mandatory IMDS blocking.
+            let read_only_rootfs = env::var("MABOX_CRUN_READ_ONLY_ROOTFS").is_ok_and(|raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                )
+            });
+            let use_overlayfs = env::var("MABOX_CRUN_OVERLAYFS").map_or(true, |raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                )
+            });
+            let allow_tmp_exec =
+                env::var("MABOX_CRUN_ALLOW_TMP_EXEC").map_or(!read_only_rootfs, |raw| {
+                    matches!(
+                        raw.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes"
+                    )
+                });
+            let pull_remote_oci = env::var("MABOX_CRUN_PULL_OCI").map_or(true, |raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                )
+            });
+            let run_oci_entrypoint = env::var("MABOX_CRUN_RUN_OCI_ENTRYPOINT").is_ok_and(|raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                )
+            });
+            let default_net_mode = if cfg!(target_os = "linux") {
+                mabox_node::CrunNetworkMode::VethNftables
+            } else {
+                mabox_node::CrunNetworkMode::Airgapped
+            };
+            let network_mode = match env::var("MABOX_CRUN_NETWORK_MODE") {
+                Ok(raw) if !raw.trim().is_empty() => mabox_node::CrunNetworkMode::parse(Some(&raw))
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?,
+                _ => default_net_mode,
+            };
+            cfg = cfg
+                .with_read_only_rootfs(read_only_rootfs)
+                .with_overlayfs(use_overlayfs)
+                .with_allow_tmp_exec(allow_tmp_exec)
+                .with_pull_remote_oci_images(pull_remote_oci)
+                .with_run_oci_entrypoint(run_oci_entrypoint)
+                .with_network_mode(network_mode);
+            if let Some(pause_bin) = env::var_os("MABOX_PAUSE_BIN").filter(|v| !v.is_empty()) {
+                cfg = cfg.with_pause_bin(PathBuf::from(pause_bin));
+            }
             if let Some(storage) = shared_storage {
                 cfg.storage = storage;
             }
             if emit_banner {
                 eprintln!(
-                    "mabox-node-agent control transport ready runtime=crun seccomp={} ro_rootfs={} trusted_tenant_scope={:?} node_id={node_id} pool={node_pool} endpoint={control_endpoint} capacity_memory_mib={detected_mem}",
-                    cfg.enable_seccomp, cfg.read_only_rootfs, cfg.trusted_tenant_scope,
+                    "mabox-node-agent control transport ready runtime=crun seccomp={} ro_rootfs={} overlayfs={} net={} pull_oci={} trusted_tenant_scope={:?} node_id={node_id} pool={node_pool} endpoint={control_endpoint} capacity_memory_mib={detected_mem}",
+                    cfg.enable_seccomp,
+                    cfg.read_only_rootfs,
+                    cfg.use_overlayfs,
+                    cfg.network_mode.as_str(),
+                    cfg.pull_remote_oci_images,
+                    cfg.trusted_tenant_scope,
                 );
             }
             let runtime = CrunRuntime::new(cfg)?;
@@ -970,7 +1077,34 @@ fn build_control_backend_runtime(
             } else {
                 IsolateEngineKind::Wasmtime
             };
-            let mut cfg = IsolateRuntimeConfig::new(state_dir.join("isolate"), engine);
+            let precompile_wasm = env::var("MABOX_ISOLATE_PRECOMPILE").map_or(true, |raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                )
+            });
+            let pull_remote_oci = env::var("MABOX_ISOLATE_PULL_OCI").map_or(true, |raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                )
+            });
+            let readiness_ms = env::var("MABOX_ISOLATE_READINESS_TIMEOUT_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(5_000);
+            let readiness_timeout = (readiness_ms > 0).then(|| Duration::from_millis(readiness_ms));
+            let isolate_user_id = env::var("MABOX_ISOLATE_RUN_AS_UID")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok());
+            let isolate_group_id = env::var("MABOX_ISOLATE_RUN_AS_GID")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok());
+            let mut cfg = IsolateRuntimeConfig::new(state_dir.join("isolate"), engine)
+                .with_precompile_wasm(precompile_wasm)
+                .with_pull_remote_oci_images(pull_remote_oci)
+                .with_readiness_timeout(readiness_timeout)
+                .with_run_as_uid_gid(isolate_user_id, isolate_group_id);
             if let Some(bin) = env::var_os("MABOX_WASMTIME_BIN") {
                 cfg = cfg.with_wasmtime_bin(PathBuf::from(bin));
             }
@@ -982,8 +1116,13 @@ fn build_control_backend_runtime(
             }
             if emit_banner {
                 eprintln!(
-                    "mabox-node-agent control transport ready runtime=isolate engine={} per_tenant_process={} node_id={node_id} pool={node_pool} endpoint={control_endpoint} capacity_memory_mib={detected_mem}",
+                    "mabox-node-agent control transport ready runtime=isolate engine={} precompile={} pull_oci={} readiness_ms={} run_as_uid={:?} run_as_gid={:?} per_tenant_process={} node_id={node_id} pool={node_pool} endpoint={control_endpoint} capacity_memory_mib={detected_mem}",
                     engine.as_str(),
+                    cfg.precompile_wasm,
+                    cfg.pull_remote_oci_images,
+                    readiness_ms,
+                    cfg.run_as_uid,
+                    cfg.run_as_gid,
                     cfg.require_per_tenant_process_isolation,
                 );
             }
@@ -3314,10 +3453,19 @@ fn validate_cloud_image_ref(
         "macos" | "macos://default"
     );
     let allowed_dir = mabox_control::is_path_in_allowed_rootfs_dirs(image_ref, allowed_rootfs_dirs);
+    let oci_capable_runtime = env::var("MABOX_RUNTIME").is_ok_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "crun" | "gvisor" | "isolate" | "wasmtime" | "workerd"
+        )
+    });
+    let allowed_remote_oci =
+        oci_capable_runtime && mabox_control::is_valid_cloud_remote_oci_image_ref(image_ref);
     if image_ref == expected
         || profile_rootfs.is_some_and(|allowed| image_ref == allowed)
         || allowed_controlled_macos
         || allowed_dir
+        || allowed_remote_oci
     {
         return Ok(());
     }

@@ -131,19 +131,27 @@ impl RuntimeBackendKind {
                 RuntimeCapability::TapNetworking,
                 RuntimeCapability::GuestFuse,
             ],
-            Self::Crun | Self::LinuxNamespace | Self::Container => {
+            Self::Crun => {
                 let mut l1 = vec![
                     RuntimeCapability::InvokeHttp,
                     RuntimeCapability::PosixExec,
                     RuntimeCapability::FilesystemRpc,
                     RuntimeCapability::Pty,
                     RuntimeCapability::SubCoreCpu,
+                    RuntimeCapability::TapNetworking,
                 ];
-                if self == Self::Crun && Self::crun_allows_userns_fuse_from_env() {
+                if Self::crun_allows_userns_fuse_from_env() {
                     l1.push(RuntimeCapability::GuestFuse);
                 }
                 l1
             }
+            Self::LinuxNamespace | Self::Container => vec![
+                RuntimeCapability::InvokeHttp,
+                RuntimeCapability::PosixExec,
+                RuntimeCapability::FilesystemRpc,
+                RuntimeCapability::Pty,
+                RuntimeCapability::SubCoreCpu,
+            ],
             Self::Isolate => vec![RuntimeCapability::InvokeHttp, RuntimeCapability::SubCoreCpu],
             Self::InMemory => vec![
                 RuntimeCapability::InvokeHttp,
@@ -1350,6 +1358,24 @@ impl ManagedRuntime {
         }
     }
 
+    /// Returns the runtime's local OCI image cache target (`work_dir` + cache
+    /// key namespace) for OCI-native backends (`Crun`, `GVisor`, `Isolate`) so
+    /// background batch prewarms populate the exact cache checked at launch.
+    #[must_use]
+    pub fn oci_prewarm_target(&self) -> Option<(PathBuf, &'static str)> {
+        match self {
+            Self::Crun(runtime) => Some((runtime.work_dir().to_path_buf(), "crun-oci-v1")),
+            Self::GVisor(runtime) => Some((runtime.state_dir().to_path_buf(), "gvisor-oci-v1")),
+            Self::Isolate(runtime) => Some((runtime.work_dir().to_path_buf(), "isolate-oci-v1")),
+            Self::Firecracker(_)
+            | Self::AppleVz(_)
+            | Self::LinuxNamespace(_)
+            | Self::Wsl(_)
+            | Self::Container(_)
+            | Self::InMemory(_) => None,
+        }
+    }
+
     /// Cleans up orphaned host resources belonging to a prior crashed instance,
     /// returning the number of cleaned processes or containers.
     ///
@@ -1892,7 +1918,15 @@ impl ManagedRuntime {
             Self::AppleVz(runtime) => runtime
                 .remove_volume(volume_id)
                 .map_err(ManagedRuntimeError::AppleVz),
-            Self::GVisor(_) | Self::Crun(_) | Self::Isolate(_) => Ok(None),
+            Self::GVisor(runtime) => runtime
+                .remove_volume(volume_id)
+                .map(|()| None)
+                .map_err(ManagedRuntimeError::GVisor),
+            Self::Crun(runtime) => runtime
+                .remove_volume(volume_id)
+                .map(|()| None)
+                .map_err(ManagedRuntimeError::Crun),
+            Self::Isolate(_) => Ok(None),
             Self::LinuxNamespace(runtime) => runtime
                 .remove_volume(volume_id)
                 .map_err(ManagedRuntimeError::LinuxNamespace),
@@ -1916,9 +1950,9 @@ impl ManagedRuntime {
     pub fn take_last_volume_syncs(&mut self, id: &SandboxId) -> Vec<(String, String)> {
         match self {
             Self::Firecracker(runtime) => runtime.take_last_volume_syncs(id),
+            Self::GVisor(runtime) => runtime.take_last_volume_syncs(id),
+            Self::Crun(runtime) => runtime.take_last_volume_syncs(id),
             Self::AppleVz(_)
-            | Self::GVisor(_)
-            | Self::Crun(_)
             | Self::Isolate(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
@@ -2024,17 +2058,15 @@ impl ManagedRuntime {
                     ..TemplateBuildOutcome::default()
                 })
             }
-            Self::GVisor(_) => Err(ManagedRuntimeError::GVisor(
-                GVisorRuntimeError::Unsupported("build_template"),
-            )),
-            Self::Crun(_) => Err(ManagedRuntimeError::Crun(
-                CrunRuntimeError::UnsupportedOperation("build_template".to_owned()),
-            )),
-            Self::Isolate(_) => Err(ManagedRuntimeError::Isolate(
-                IsolateRuntimeError::UnsupportedCapability(
-                    "isolate runtime does not support build_template".to_owned(),
-                ),
-            )),
+            Self::GVisor(runtime) => runtime
+                .build_template(tenant, template_id, version, spec)
+                .map_err(ManagedRuntimeError::GVisor),
+            Self::Crun(runtime) => runtime
+                .build_template(tenant, template_id, version, spec)
+                .map_err(ManagedRuntimeError::Crun),
+            Self::Isolate(runtime) => runtime
+                .build_template(tenant, template_id, version, spec)
+                .map_err(ManagedRuntimeError::Isolate),
             Self::Wsl(_) => Err(ManagedRuntimeError::Wsl(WslRuntimeError::CommandFailed(
                 "template builds on Windows require WSL2 Firecracker or --runtime container"
                     .to_owned(),
@@ -2059,20 +2091,21 @@ impl ManagedRuntime {
         }
     }
 
-    /// Returns the live [`SandboxIngressTarget`] (`FirecrackerVsock` or L0
-    /// `Isolate` `FixedTcp`) for registering `id` in `WorkerIngressRegistry`.
+    /// Returns the live [`SandboxIngressTarget`] (`FirecrackerVsock`, L2
+    /// `GVisor` `DirectTcp`, L1 `Crun` `DirectTcp`, or L0 `Isolate` `FixedTcp`)
+    /// for registering `id` in `WorkerIngressRegistry`.
     #[must_use]
     pub fn sandbox_ingress_target(&self, id: &SandboxId) -> Option<SandboxIngressTarget> {
         match self {
             Self::Firecracker(runtime) => runtime
                 .sandbox_vsock_path(id)
                 .map(SandboxIngressTarget::firecracker_vsock),
+            Self::GVisor(runtime) => runtime.ingress_target(id),
+            Self::Crun(runtime) => runtime.ingress_target(id),
             Self::Isolate(runtime) => runtime
                 .ingress_endpoint(id)
                 .map(|endpoint| endpoint.ingress_target),
             Self::AppleVz(_)
-            | Self::GVisor(_)
-            | Self::Crun(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::Container(_)

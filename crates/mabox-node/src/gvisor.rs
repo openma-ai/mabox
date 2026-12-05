@@ -1,37 +1,74 @@
-//! Production gVisor (`runsc`) user-space kernel runtime (`IsolationClass::UserKernel`, ADR-014).
+//! Production gVisor (`runsc`) user-space kernel runtime (`IsolationClass::UserKernel`, ADR-014 & ADR-016).
 //!
 //! Enables strong multi-tenant isolation on regular Linux cloud VMs without
-//! `/dev/kvm` and unlocks cloud NVIDIA GPU Serverless via gVisor `--nvproxy`:
+//! `/dev/kvm` and unlocks cloud CPU & NVIDIA GPU Serverless + CI/Sandbox
+//! workloads via arbitrary OCI ingestion and gVisor `--nvproxy`:
 //!
-//! - **Per-sandbox OCI bundles**: dynamically generates hardened OCI Runtime
-//!   Spec v1.0.2 `config.json` with sub-core CPU CFS quotas (`cpu_millicores`),
-//!   memory & PID limits, dropped privileged capabilities, masked kernel paths,
-//!   and `CoW` rootfs cloning via [`mabox_storage::clone_file_cow`].
+//! - **Arbitrary OCI image ingestion & caching**: pulls and unpacks remote OCI
+//!   images (`python:3.12-slim`, `nvcr.io/nvidia/pytorch:...`, `ghcr.io/...`),
+//!   local `oci-layout://` directories, and `cas://` tar templates via
+//!   `mabox-oci` into a shared content-addressed cache, preserving OCI
+//!   `ENTRYPOINT`, `CMD`, `ENV`, `WORKDIR`, and `USER` (while keeping legacy
+//!   prebuilt OCI bundles with `config.json` intact).
+//! - **Fast `overlayfs` writable layers (with `CoW` fallback)**: mounts an
+//!   immutable cached OCI `lowerdir` beneath a per-sandbox `upperdir`/`workdir`
+//!   so general OCI services and CI builds can write `/var`, `/etc`, and
+//!   `$HOME/.cache` with minimal startup overhead.
+//! - **Both CI/Sandbox and HTTP/GPU Serverless Services**:
+//!   - Serverless Services (`mabox.service_id` / `run_oci_entrypoint`) execute
+//!     the image's real `ENTRYPOINT`/`CMD` (or `mabox.service_cmd_json`) and
+//!     expose [`SandboxIngressTarget::DirectTcp`] to `mabox-edge-proxy`.
+//!   - Sandbox/CI workloads support `scratch`/`distroless`-safe PID 1 keepalive
+//!     via an optional static pause helper (`/.mabox/pause`) and `policy.mounts`
+//!     (`Volume` / `Memory` / `Shadow` / local-dev `HostPath`).
+//! - **Zero-trust networking & mandatory IMDS blocking**: `GVisorNetworkMode::Sandbox`
+//!   allocates an isolated `/30` `veth` + Linux `netns` (`10.201.0.0/16`) that
+//!   gVisor's user-space `netstack` consumes, paired with atomic host `nftables`
+//!   rules unconditionally blocking cloud IMDS (`169.254.169.254` /
+//!   `169.254.0.0/16`) and built-in `mabox-proxy` zero-trust secret injection.
 //! - **NVIDIA GPU (`--nvproxy`)**: tracks exclusive physical GPU slot leases
 //!   per node, injects `NVIDIA_VISIBLE_DEVICES`, and passes `--nvproxy` to
 //!   `runsc` while failing closed when GPU slots are exhausted.
-//! - **Lock-free concurrent data plane**: [`GVisorExecHandle`] executes
-//!   concurrent `runsc exec` streams (with signal delivery and active-process
-//!   tracking) plus symlink-safe, root-confined host-side `fs/*` and streaming
-//!   `tar` archive RPCs directly on the sandbox's `rootfs/` directory.
-//! - **Checkpoint / Restore**: supports `runsc checkpoint` / `runsc restore`
-//!   paired with rootfs archive snapshots for durable pause/resume and fork.
+//! - **Lock-free concurrent data plane & Checkpoint/Restore**: [`GVisorExecHandle`]
+//!   executes concurrent `runsc exec` streams plus symlink-safe, root-confined
+//!   host-side `fs/*` and streaming `tar` archive RPCs, and supports
+//!   `runsc checkpoint` / `runsc restore`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fmt;
+use std::env;
+use std::fmt::{self, Write as _};
 use std::fs;
 use std::io::{self, Read};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use mabox_control::{MountKind, ProfileCatalog, SandboxPolicy};
+use mabox_control::{
+    MountKind, MountWriteMode, NetworkAction, NetworkDirection, NetworkPolicy, ProfileCatalog,
+    SandboxPolicy, TemplateOciMetadata, TemplateSpec, validate_network_rule,
+};
 use mabox_core::{RuntimeCapability, SandboxId, SandboxSpec, effective_cpu_millicores};
-use mabox_storage::{LayerStore, StorageError, clone_file_cow};
+use mabox_oci::{
+    Ext4PackOptions, OciBuildRequest, OciPlatform, OciSource, RegistryAuth, build_rootfs_from_oci,
+};
+use mabox_proxy::ingress_tunnel::SandboxIngressTarget;
+use mabox_proxy::{
+    AuditCallback, EgressProxyPolicy, EgressProxyServer, ProxyAuditEvent, ProxyDecision,
+    ProxyError, ProxySecretBinding, ProxyServerHandle,
+};
+use mabox_storage::{LayerStore, StorageError, clone_file_cow, parse_cas_ref};
 use mabox_vfs::{PreparedHostVfsBind, SandboxVfsManager, VfsError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use crate::crun::{
+    discover_pause_bin, load_oci_metadata_from_rootfs, resolve_oci_user_uid_gid,
+    sanitize_id_fragment, unmount_overlay_if_mounted,
+};
+use crate::storage_mounts;
+use crate::template_builder::{self, TemplateBuildOutcome};
 
 use super::{
     ActiveExecProcess, CheckpointRef, ExecRequest, ExecSignal, GuestArchiveStats, GuestDirEntry,
@@ -42,6 +79,32 @@ use super::{
 const DEFAULT_PIDS_LIMIT: i64 = 512;
 const DEFAULT_MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 const CFS_PERIOD_US: u64 = 100_000;
+const MAX_GVISOR_NET_SLOTS: u32 = 16_382;
+const GVISOR_PROXY_CA_REL: &str = "etc/mabox/proxy-ca.pem";
+const GVISOR_PROXY_CA_PATH: &str = "/etc/mabox/proxy-ca.pem";
+const GVISOR_PAUSE_GUEST_PATH: &str = "/.mabox/pause";
+const DEFAULT_DNS_SERVERS: &[&str] = &["1.1.1.1", "8.8.8.8"];
+
+const ANTI_SSRF_IPV4_CIDRS: &[&str] = &[
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
+];
+
+const ANTI_SSRF_IPV6_CIDRS: &[&str] = &[
+    "::/128",
+    "::1/128",
+    "::ffff:0:0/96",
+    "fc00::/7",
+    "fe80::/10",
+    "ff00::/8",
+];
 
 /// gVisor execution platform passed to `runsc --platform=<platform>`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -131,7 +194,208 @@ impl GVisorNetworkMode {
     }
 }
 
+/// Host execution backend for gVisor `veth` + `netns` + `nftables` networking.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GVisorNetworkBackend {
+    /// Invokes native Linux `ip` and `nft` commands with rollback on failure.
+    #[default]
+    LinuxSystem,
+    /// Deterministic dry-run backend allocating `/30` subnets (`10.201.0.0/16`)
+    /// and rendering full `nftables` rulesets without privileged host syscalls.
+    DryRun,
+}
+
+/// Live per-sandbox `veth` + `netns` + `nftables` attachment consumed by
+/// `runsc --network=sandbox` user-space `netstack`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GVisorNetworkAttachment {
+    pub slot: u32,
+    pub netns_name: String,
+    pub netns_path: PathBuf,
+    pub host_veth: String,
+    pub container_veth: String,
+    pub host_ip: Ipv4Addr,
+    pub container_ip: Ipv4Addr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_port: Option<u16>,
+    pub imds_blocked: bool,
+    pub nft_table: String,
+    pub ruleset_path: PathBuf,
+}
+
+/// Computes the deterministic `/30` point-to-point IPv4 pair `(host_ip, container_ip)`
+/// for a gVisor network slot (`1..=16_382`) inside `10.201.0.0/16` (disjoint from
+/// Firecracker `172.16.0.0/16` and `crun` `10.200.0.0/16`).
+///
+/// # Errors
+///
+/// Returns an error if `slot` is zero or exceeds [`MAX_GVISOR_NET_SLOTS`].
+pub fn allocate_gvisor_slot_ips(slot: u32) -> Result<(Ipv4Addr, Ipv4Addr), String> {
+    if slot == 0 || slot > MAX_GVISOR_NET_SLOTS {
+        return Err(format!(
+            "gVisor network slot {slot} out of range 1..={MAX_GVISOR_NET_SLOTS}"
+        ));
+    }
+    let base = slot * 4;
+    let third = u8::try_from((base >> 8) & 0xff).unwrap_or(0);
+    let fourth = u8::try_from(base & 0xff).unwrap_or(0);
+    Ok((
+        Ipv4Addr::new(10, 201, third, fourth.saturating_add(1)),
+        Ipv4Addr::new(10, 201, third, fourth.saturating_add(2)),
+    ))
+}
+
+/// Renders an atomic `nftables` `inet` firewall ruleset for one gVisor sandbox
+/// attached to `att`, enforcing:
+/// - anti-spoofing (`ip saddr != container_ip drop`),
+/// - **unconditional cloud IMDS (`169.254.169.254`, `169.254.0.0/16`, `fe80::/10`)
+///   blocking** even when `allow_private_ips` is enabled,
+/// - optional L7 `mabox-proxy` host access on `<host_ip>:<proxy_port>` while
+///   blocking all other container-to-host input,
+/// - anti-SSRF private CIDR filtering when `!policy.allow_private_ips`,
+/// - explicit L3 `NetworkRule` allow/deny rules, and
+/// - host-to-container ingress for `MaboxMux` (`DirectTcp`).
+///
+/// # Errors
+///
+/// Returns an error if any [`mabox_control::NetworkRule`] fails validation.
+#[allow(clippy::too_many_lines)]
+pub fn render_gvisor_nftables_ruleset(
+    att: &GVisorNetworkAttachment,
+    policy: &NetworkPolicy,
+) -> Result<String, String> {
+    for rule in &policy.rules {
+        validate_network_rule(rule).map_err(|err| err.to_string())?;
+    }
+
+    let mut out = String::with_capacity(2048);
+    let table = &att.nft_table;
+    let veth = &att.host_veth;
+    let host_ip = att.host_ip;
+    let container_ip = att.container_ip;
+
+    let _ = writeln!(out, "table inet {table}");
+    let _ = writeln!(out, "delete table inet {table}");
+    let _ = writeln!(out, "table inet {table} {{");
+
+    let _ = writeln!(out, "  chain input {{");
+    let _ = writeln!(out, "    type filter hook input priority 0; policy accept;");
+    let _ = writeln!(
+        out,
+        "    iifname \"{veth}\" ip saddr != {container_ip} drop"
+    );
+    let _ = writeln!(
+        out,
+        "    iifname \"{veth}\" ct state established,related accept"
+    );
+    if let Some(proxy_port) = att.proxy_port {
+        let _ = writeln!(
+            out,
+            "    iifname \"{veth}\" ip saddr {container_ip} ip daddr {host_ip} tcp dport {proxy_port} accept"
+        );
+    }
+    let _ = writeln!(out, "    iifname \"{veth}\" drop");
+    let _ = writeln!(out, "  }}");
+
+    let _ = writeln!(out, "  chain forward {{");
+    let _ = writeln!(
+        out,
+        "    type filter hook forward priority 0; policy accept;"
+    );
+    let _ = writeln!(
+        out,
+        "    iifname \"{veth}\" ip saddr != {container_ip} drop"
+    );
+    // Unconditional cloud metadata protection (GCP/AWS/Azure IMDS) — NEVER bypassable.
+    let _ = writeln!(out, "    iifname \"{veth}\" ip daddr 169.254.169.254 drop");
+    let _ = writeln!(out, "    iifname \"{veth}\" ip daddr 169.254.0.0/16 drop");
+    let _ = writeln!(out, "    iifname \"{veth}\" ip6 daddr fe80::/10 drop");
+
+    let _ = writeln!(
+        out,
+        "    iifname \"{veth}\" ct state established,related accept"
+    );
+    let _ = writeln!(
+        out,
+        "    oifname \"{veth}\" ct state established,related accept"
+    );
+    // Allow host-originated / edge-mux ingress into the gVisor netstack container IP.
+    let _ = writeln!(out, "    oifname \"{veth}\" ip daddr {container_ip} accept");
+
+    if !policy.allow_private_ips {
+        for cidr in ANTI_SSRF_IPV4_CIDRS {
+            let _ = writeln!(out, "    iifname \"{veth}\" ip daddr {cidr} drop");
+        }
+        for cidr in ANTI_SSRF_IPV6_CIDRS {
+            let _ = writeln!(out, "    iifname \"{veth}\" ip6 daddr {cidr} drop");
+        }
+    }
+
+    for rule in &policy.rules {
+        let verdict = match rule.action {
+            NetworkAction::Allow => "accept",
+            NetworkAction::Deny => "drop",
+        };
+        let is_v6 = rule.cidr.contains(':');
+        let family = if is_v6 { "ip6" } else { "ip" };
+        let proto = rule.protocol.trim().to_ascii_lowercase();
+        let port_clause = if rule.port_start > 0 && matches!(proto.as_str(), "tcp" | "udp") {
+            let end = rule.port_end.max(rule.port_start);
+            if end == rule.port_start {
+                format!(" {proto} dport {}", rule.port_start)
+            } else {
+                format!(" {proto} dport {}-{end}", rule.port_start)
+            }
+        } else {
+            String::new()
+        };
+        match rule.direction {
+            NetworkDirection::Egress => {
+                let _ = writeln!(
+                    out,
+                    "    iifname \"{veth}\" {family} daddr {}{port_clause} {verdict}",
+                    rule.cidr
+                );
+            }
+            NetworkDirection::Ingress => {
+                let _ = writeln!(
+                    out,
+                    "    oifname \"{veth}\" {family} saddr {}{port_clause} {verdict}",
+                    rule.cidr
+                );
+            }
+        }
+    }
+
+    let allow_direct_egress =
+        policy.default_egress == NetworkAction::Allow && policy.allowed_hosts.is_empty();
+    if allow_direct_egress {
+        let _ = writeln!(out, "    iifname \"{veth}\" accept");
+    } else {
+        let _ = writeln!(out, "    iifname \"{veth}\" drop");
+    }
+    let _ = writeln!(out, "  }}");
+
+    if allow_direct_egress {
+        let _ = writeln!(out, "  chain postrouting {{");
+        let _ = writeln!(
+            out,
+            "    type nat hook postrouting priority srcnat; policy accept;"
+        );
+        let _ = writeln!(
+            out,
+            "    ip saddr {container_ip} oifname != \"{veth}\" masquerade"
+        );
+        let _ = writeln!(out, "  }}");
+    }
+
+    let _ = writeln!(out, "}}");
+    Ok(out)
+}
+
 /// Configuration for [`GVisorRuntime`].
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug)]
 pub struct GVisorRuntimeConfig {
     /// Path to the `runsc` executable.
@@ -140,7 +404,7 @@ pub struct GVisorRuntimeConfig {
     /// Relative `SandboxSpec::image_ref` paths are resolved below this directory.
     pub bundle_root: PathBuf,
     /// `runsc` state directory passed with `--root` (also hosts generated
-    /// bundles, checkpoints, and local CAS storage).
+    /// bundles, OCI cache, checkpoints, and local CAS storage).
     pub state_dir: PathBuf,
     /// Maximum aggregate whole vCPU units accepted by this runtime (`0` = unlimited).
     pub capacity_vcpus: u32,
@@ -159,8 +423,28 @@ pub struct GVisorRuntimeConfig {
     pub platform: GVisorPlatform,
     /// gVisor network mode (`none`, `sandbox`, `host`).
     pub network_mode: GVisorNetworkMode,
+    /// Execution backend for `GVisorNetworkMode::Sandbox` (`LinuxSystem` or `DryRun`).
+    pub network_backend: GVisorNetworkBackend,
+    /// Mount sandbox rootfs strictly read-only (default `false` so arbitrary OCI
+    /// images and CI workloads can write to their `overlayfs` upperdir).
+    pub read_only_rootfs: bool,
+    /// Prefer Linux `overlayfs` (`lowerdir` cached OCI image + per-sandbox
+    /// `upperdir`/`workdir`), falling back transparently to `CoW` tree clone.
+    pub use_overlayfs: bool,
+    /// Automatically pull and cache remote OCI registry images (`python:3.12-slim`,
+    /// `nvcr.io/nvidia/pytorch:...`) via `mabox-oci`. Local `oci-layout://` and
+    /// `cas://` tar artifacts are always unpacked regardless of this flag.
+    pub pull_remote_oci_images: bool,
+    /// When `true`, launches the OCI image's `ENTRYPOINT`/`CMD` as PID 1 by
+    /// default even without `mabox.service_id`.
+    pub run_oci_entrypoint: bool,
+    /// Optional static Linux pause helper bind-mounted at `/.mabox/pause` for
+    /// `scratch`/`distroless`-safe Sandbox/CI keepalive without `/bin/sh`.
+    pub pause_bin: Option<PathBuf>,
+    /// Local development mode permits `MountKind::HostPath` bind mounts.
+    pub local_dev: bool,
     /// Optional fallback extracted rootfs directory used when `spec.image_ref`
-    /// is not a local bundle or directory path.
+    /// is not a local bundle, `cas://`, `oci-layout://`, or pulled OCI image.
     pub default_rootfs_dir: Option<PathBuf>,
     /// Per-sandbox `pids.limit` written into OCI `config.json`.
     pub pids_limit: i64,
@@ -170,6 +454,14 @@ pub struct GVisorRuntimeConfig {
     pub profiles: ProfileCatalog,
     /// Optional host-managed VFS manager for zero-credential `ObjectStore` mounts.
     pub vfs_manager: Option<Arc<SandboxVfsManager>>,
+    /// Optional secret values keyed by `secret_ref` (used by built-in `mabox-proxy`).
+    pub secret_overrides: BTreeMap<String, String>,
+    /// Optional extra upstream CA PEM trusted by `mabox-proxy`.
+    pub proxy_extra_upstream_ca_pem: Option<String>,
+    /// Optional DNS overrides for `mabox-proxy` (deterministic loopback tests).
+    pub proxy_dns_overrides: BTreeMap<String, IpAddr>,
+    /// Optional shared CAS [`LayerStore`] (e.g., GCS/S3-backed in `mabox-node-agent`).
+    pub storage: Option<LayerStore>,
 }
 
 impl GVisorRuntimeConfig {
@@ -195,11 +487,22 @@ impl GVisorRuntimeConfig {
             nvproxy: false,
             platform: GVisorPlatform::Systrap,
             network_mode: GVisorNetworkMode::None,
+            network_backend: GVisorNetworkBackend::LinuxSystem,
+            read_only_rootfs: false,
+            use_overlayfs: true,
+            pull_remote_oci_images: false,
+            run_oci_entrypoint: false,
+            pause_bin: discover_pause_bin(),
+            local_dev: false,
             default_rootfs_dir: None,
             pids_limit: DEFAULT_PIDS_LIMIT,
             startup_timeout: Duration::from_secs(10),
             profiles: ProfileCatalog::builtin(),
             vfs_manager: None,
+            secret_overrides: BTreeMap::new(),
+            proxy_extra_upstream_ca_pem: None,
+            proxy_dns_overrides: BTreeMap::new(),
+            storage: None,
         }
     }
 
@@ -208,6 +511,21 @@ impl GVisorRuntimeConfig {
     pub fn with_vfs_manager(mut self, manager: Arc<SandboxVfsManager>) -> Self {
         self.vfs_manager = Some(manager);
         self
+    }
+
+    /// Creates a production KVM-free multi-tenant OCI / HTTP Serverless / GPU
+    /// configuration (`overlayfs` writable upperdir, remote OCI pull via
+    /// `mabox-oci`, and `GVisorNetworkMode::Sandbox` with mandatory IMDS blocking).
+    #[must_use]
+    pub fn for_cloud_oci(
+        runsc_bin: impl Into<PathBuf>,
+        bundle_root: impl Into<PathBuf>,
+        state_dir: impl Into<PathBuf>,
+    ) -> Self {
+        Self::new(runsc_bin, bundle_root, state_dir)
+            .with_overlayfs(true)
+            .with_pull_remote_oci_images(true)
+            .with_network_mode(GVisorNetworkMode::Sandbox)
     }
 
     /// Sets the aggregate vCPU and memory budget used before starting a container.
@@ -224,6 +542,74 @@ impl GVisorRuntimeConfig {
         self.capacity_gpus = gpu_count;
         self.gpu_devices = devices;
         self.nvproxy = gpu_count > 0;
+        self
+    }
+
+    /// Configures whether the container rootfs is mounted strictly read-only.
+    #[must_use]
+    pub const fn with_read_only_rootfs(mut self, read_only: bool) -> Self {
+        self.read_only_rootfs = read_only;
+        self
+    }
+
+    /// Configures whether Linux `overlayfs` is preferred over directory `CoW` clones.
+    #[must_use]
+    pub const fn with_overlayfs(mut self, enabled: bool) -> Self {
+        self.use_overlayfs = enabled;
+        self
+    }
+
+    /// Enables or disables automatic pulling of remote OCI registry images via `mabox-oci`.
+    #[must_use]
+    pub const fn with_pull_remote_oci_images(mut self, enabled: bool) -> Self {
+        self.pull_remote_oci_images = enabled;
+        self
+    }
+
+    /// Configures whether OCI `ENTRYPOINT`/`CMD` runs as PID 1 by default.
+    #[must_use]
+    pub const fn with_run_oci_entrypoint(mut self, enabled: bool) -> Self {
+        self.run_oci_entrypoint = enabled;
+        self
+    }
+
+    /// Sets the optional static pause helper binary for `scratch`/`distroless` keepalive.
+    #[must_use]
+    pub fn with_pause_bin(mut self, bin: impl Into<PathBuf>) -> Self {
+        self.pause_bin = Some(bin.into());
+        self
+    }
+
+    /// Selects the gVisor network mode (`None`, `Sandbox`, or `Host`).
+    #[must_use]
+    pub const fn with_network_mode(mut self, mode: GVisorNetworkMode) -> Self {
+        self.network_mode = mode;
+        self
+    }
+
+    /// Selects the host network provisioning backend (`LinuxSystem` or `DryRun`).
+    #[must_use]
+    pub const fn with_network_backend(mut self, backend: GVisorNetworkBackend) -> Self {
+        self.network_backend = backend;
+        self
+    }
+
+    /// Adds a secret value override used by built-in `mabox-proxy` substitution.
+    #[must_use]
+    pub fn with_secret_override(
+        mut self,
+        secret_ref: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        self.secret_overrides
+            .insert(secret_ref.into(), value.into());
+        self
+    }
+
+    /// Injects a shared CAS [`LayerStore`] (e.g., backed by GCS/S3 object storage).
+    #[must_use]
+    pub fn with_storage(mut self, storage: LayerStore) -> Self {
+        self.storage = Some(storage);
         self
     }
 
@@ -258,7 +644,7 @@ struct GVisorActiveExec {
     started_unix_ms: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct GVisorRecord {
     cpu_millicores: u64,
     memory_mib: u64,
@@ -266,8 +652,13 @@ struct GVisorRecord {
     bundle_dir: PathBuf,
     rootfs_dir: PathBuf,
     owns_bundle: bool,
+    overlay_mounted: bool,
     nvproxy_enabled: bool,
+    effective_network_mode: GVisorNetworkMode,
+    network: Option<GVisorNetworkAttachment>,
+    proxy_handle: Option<ProxyServerHandle>,
     active_execs: Arc<Mutex<HashMap<String, GVisorActiveExec>>>,
+    writable_volumes: Vec<(String, PathBuf)>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -288,6 +679,8 @@ pub enum GVisorRuntimeError {
     Io(io::Error),
     /// Backing `LayerStore` CAS operation failed.
     Storage(StorageError),
+    /// Built-in zero-trust `mabox-proxy` setup failed.
+    Proxy(ProxyError),
     /// `runsc` exited with a non-zero status.
     CommandFailed {
         operation: &'static str,
@@ -324,6 +717,7 @@ impl fmt::Display for GVisorRuntimeError {
         match self {
             Self::Io(error) => write!(formatter, "gVisor I/O failed: {error}"),
             Self::Storage(error) => write!(formatter, "gVisor storage failed: {error}"),
+            Self::Proxy(error) => write!(formatter, "gVisor proxy failed: {error}"),
             Self::CommandFailed {
                 operation,
                 status,
@@ -374,6 +768,12 @@ impl From<StorageError> for GVisorRuntimeError {
     }
 }
 
+impl From<ProxyError> for GVisorRuntimeError {
+    fn from(error: ProxyError) -> Self {
+        Self::Proxy(error)
+    }
+}
+
 /// Builds the global CLI flags passed to `runsc` before its subcommand.
 #[must_use]
 pub fn build_runsc_base_args(
@@ -395,6 +795,29 @@ pub fn build_runsc_base_args(
     args
 }
 
+/// Extra runtime-resolved OCI overrides fed into [`build_gvisor_oci_spec_json_with_options`].
+#[derive(Clone, Debug, Default)]
+pub struct GVisorSpecOverrides {
+    /// OCI image metadata (`ENTRYPOINT`, `CMD`, `ENV`, `WORKDIR`, `USER`).
+    pub oci_metadata: TemplateOciMetadata,
+    /// Optional host rootfs directory (used to detect `/bin/sh` and resolve `/etc/passwd` users).
+    pub rootfs_dir: Option<PathBuf>,
+    /// Additional OCI mount entries (`Volume`, `Memory`, `Shadow`, etc.).
+    pub extra_mounts: Vec<Value>,
+    /// Additional environment variables (e.g. `mabox-proxy` `HTTP_PROXY`/`SSL_CERT_FILE`).
+    pub extra_env: BTreeMap<String, String>,
+    /// Optional pre-created Linux network namespace path (for `GVisorNetworkMode::Sandbox`).
+    pub netns_path: Option<PathBuf>,
+    /// Whether OCI `ENTRYPOINT`/`CMD` runs as PID 1 by default.
+    pub run_oci_entrypoint: bool,
+    /// Optional static Linux pause helper bind-mounted at `/.mabox/pause`.
+    pub pause_bin: Option<PathBuf>,
+    /// Mount rootfs strictly read-only when `true`.
+    pub read_only_rootfs: bool,
+    /// Host-managed VFS bind mounts served via `gofer` (ADR-015 §5).
+    pub extra_vfs_binds: Vec<PreparedHostVfsBind>,
+}
+
 /// Generates a hardened OCI Runtime Spec v1.0.2 `config.json` document enforcing
 /// ADR-014 sub-core CPU millicores, memory & PID limits, minimal capabilities,
 /// and optional NVIDIA `--nvproxy` GPU exposure.
@@ -407,14 +830,14 @@ pub fn build_oci_runtime_spec_json(
     network_mode: GVisorNetworkMode,
     pids_limit: i64,
 ) -> Value {
-    build_oci_runtime_spec_json_with_mounts(
+    build_gvisor_oci_spec_json_with_options(
         sandbox_id,
         spec,
         policy,
         allocated_gpus,
         network_mode,
         pids_limit,
-        &[],
+        &GVisorSpecOverrides::default(),
     )
 }
 
@@ -422,7 +845,6 @@ pub fn build_oci_runtime_spec_json(
 /// host-managed VFS bind mounts (served via `gofer`) and optional Sentry
 /// `/dev/fuse` device exposure for `RuntimeCapability::GuestFuse` (ADR-015 §5).
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn build_oci_runtime_spec_json_with_mounts(
     sandbox_id: &str,
     spec: &SandboxSpec,
@@ -431,6 +853,37 @@ pub fn build_oci_runtime_spec_json_with_mounts(
     network_mode: GVisorNetworkMode,
     pids_limit: i64,
     extra_vfs_binds: &[PreparedHostVfsBind],
+) -> Value {
+    let overrides = GVisorSpecOverrides {
+        extra_vfs_binds: extra_vfs_binds.to_vec(),
+        ..GVisorSpecOverrides::default()
+    };
+    build_gvisor_oci_spec_json_with_options(
+        sandbox_id,
+        spec,
+        policy,
+        allocated_gpus,
+        network_mode,
+        pids_limit,
+        &overrides,
+    )
+}
+
+/// Generates a full OCI Runtime Spec v1.0.2 `config.json` for gVisor incorporating
+/// parsed OCI image metadata (`ENTRYPOINT`/`CMD`/`ENV`/`WORKDIR`/`USER`),
+/// `scratch`/`distroless`-safe PID 1 keepalive, `policy.mounts`, host-managed
+/// VFS binds (ADR-015), `mabox-proxy` environment variables, NVIDIA `--nvproxy`
+/// env, and optional `veth` `netns` attachment for `runsc --network=sandbox`.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn build_gvisor_oci_spec_json_with_options(
+    sandbox_id: &str,
+    spec: &SandboxSpec,
+    policy: &SandboxPolicy,
+    allocated_gpus: &[String],
+    network_mode: GVisorNetworkMode,
+    pids_limit: i64,
+    overrides: &GVisorSpecOverrides,
 ) -> Value {
     let cpu_millicores = effective_cpu_millicores(spec.vcpu_count, policy.cpu_millicores);
     // Exact Linux CFS quota: 1000m -> 100_000 / 100_000 (1.0 core),
@@ -441,6 +894,7 @@ pub fn build_oci_runtime_spec_json_with_mounts(
     let cwd = policy
         .template_workdir
         .as_deref()
+        .or(overrides.oci_metadata.working_dir.as_deref())
         .filter(|dir| dir.starts_with('/'))
         .unwrap_or("/");
 
@@ -450,10 +904,26 @@ pub fn build_oci_runtime_spec_json_with_mounts(
         "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_owned(),
     );
     env_map.insert("TERM".to_owned(), "xterm-256color".to_owned());
+    // 1) Base OCI image ENV
+    for (k, v) in &overrides.oci_metadata.env {
+        env_map.insert(k.clone(), v.clone());
+    }
     env_map.insert("MABOX_SANDBOX_ID".to_owned(), sandbox_id.to_owned());
+    env_map.insert("MABOX_ISOLATION_CLASS".to_owned(), "user_kernel".to_owned());
+    if let Some(service_port) = policy.labels.get("mabox.service_port") {
+        env_map
+            .entry("PORT".to_owned())
+            .or_insert_with(|| service_port.clone());
+    }
+    // 2) Policy / template ENV overrides
     for (k, v) in &policy.template_env {
         env_map.insert(k.clone(), v.clone());
     }
+    // 3) Built-in mabox-proxy ENV (HTTP_PROXY/HTTPS_PROXY/SSL_CERT_FILE/...)
+    for (k, v) in &overrides.extra_env {
+        env_map.insert(k.clone(), v.clone());
+    }
+    // 4) Zero-trust: inject ONLY secret placeholders (real secret values remain in mabox-proxy).
     for secret in &policy.secrets {
         if !secret.env_name.is_empty() && !secret.placeholder.is_empty() {
             env_map.insert(secret.env_name.clone(), secret.placeholder.clone());
@@ -493,7 +963,14 @@ pub fn build_oci_runtime_spec_json_with_mounts(
         json!({ "type": "mount" }),
     ];
     if network_mode != GVisorNetworkMode::Host {
-        namespaces.push(json!({ "type": "network" }));
+        if let Some(netns_path) = &overrides.netns_path {
+            namespaces.push(json!({
+                "type": "network",
+                "path": netns_path.display().to_string()
+            }));
+        } else {
+            namespaces.push(json!({ "type": "network" }));
+        }
     }
 
     let mut mounts = vec![
@@ -523,7 +1000,7 @@ pub fn build_oci_runtime_spec_json_with_mounts(
             "options": ["nosuid", "noexec", "nodev", "ro"]
         }),
     ];
-    for vfs_bind in extra_vfs_binds {
+    for vfs_bind in &overrides.extra_vfs_binds {
         let rw_flag = if vfs_bind.read_only { "ro" } else { "rw" };
         mounts.push(json!({
             "destination": vfs_bind.guest_mount_path,
@@ -585,13 +1062,24 @@ pub fn build_oci_runtime_spec_json_with_mounts(
         ]);
     }
 
+    let (process_args, pause_mount) = resolve_gvisor_process_args(policy, overrides);
+    if let Some(pm) = pause_mount {
+        mounts.push(pm);
+    }
+    mounts.extend(overrides.extra_mounts.iter().cloned());
+
+    let (uid, gid) = resolve_oci_user_uid_gid(
+        overrides.oci_metadata.user.as_deref(),
+        overrides.rootfs_dir.as_deref(),
+    );
+
     json!({
         "ociVersion": "1.0.2",
         "hostname": sandbox_id,
         "process": {
             "terminal": false,
-            "user": { "uid": 0, "gid": 0 },
-            "args": ["/bin/sh", "-c", "trap 'exit 0' TERM INT; while :; do sleep 3600; done"],
+            "user": { "uid": uid, "gid": gid },
+            "args": process_args,
             "env": env_list,
             "cwd": cwd,
             "capabilities": {
@@ -604,11 +1092,75 @@ pub fn build_oci_runtime_spec_json_with_mounts(
         },
         "root": {
             "path": "rootfs",
-            "readonly": false
+            "readonly": overrides.read_only_rootfs
         },
         "mounts": mounts,
         "linux": linux
     })
+}
+
+fn resolve_gvisor_process_args(
+    policy: &SandboxPolicy,
+    overrides: &GVisorSpecOverrides,
+) -> (Vec<String>, Option<Value>) {
+    // 1. Explicit service command override label (JSON array of strings).
+    if let Some(raw_cmd) = policy.labels.get("mabox.service_cmd_json")
+        && let Ok(parsed) = serde_json::from_str::<Vec<String>>(raw_cmd)
+        && !parsed.is_empty()
+    {
+        return (parsed, None);
+    }
+
+    let mut oci_argv = Vec::new();
+    oci_argv.extend(overrides.oci_metadata.entrypoint.iter().cloned());
+    oci_argv.extend(overrides.oci_metadata.cmd.iter().cloned());
+
+    let wants_service_entrypoint = overrides.run_oci_entrypoint
+        || policy.labels.contains_key("mabox.service_id")
+        || policy
+            .labels
+            .get("mabox.run_oci_entrypoint")
+            .is_some_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+            });
+
+    // 2. HTTP/GPU Serverless Service or explicit OCI entrypoint execution.
+    if wants_service_entrypoint && !oci_argv.is_empty() {
+        return (oci_argv, None);
+    }
+
+    // 3. Sandbox / CI keepalive: prefer a static pause binary when configured so
+    //    `scratch` / `distroless` images without `/bin/sh` launch cleanly.
+    if let Some(pause_bin) = overrides.pause_bin.as_deref()
+        && pause_bin.is_file()
+    {
+        let mount = json!({
+            "destination": GVISOR_PAUSE_GUEST_PATH,
+            "type": "bind",
+            "source": pause_bin.display().to_string(),
+            "options": ["bind", "ro", "nosuid", "nodev"]
+        });
+        return (vec![GVISOR_PAUSE_GUEST_PATH.to_owned()], Some(mount));
+    }
+
+    // 4. If rootfs lacks `/bin/sh` (e.g. distroless/scratch) and OCI specifies an
+    //    ENTRYPOINT/CMD, run the OCI argv instead of failing on missing `/bin/sh`.
+    let has_shell = overrides
+        .rootfs_dir
+        .as_deref()
+        .is_none_or(|dir| dir.join("bin/sh").exists());
+    if !has_shell && !oci_argv.is_empty() {
+        return (oci_argv, None);
+    }
+
+    (
+        vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            "trap 'exit 0' TERM INT; while :; do sleep 3600; done".to_owned(),
+        ],
+        None,
+    )
 }
 
 /// Resolves `guest_path` strictly inside `rootfs_dir`, rejecting NUL bytes,
@@ -790,18 +1342,8 @@ impl GVisorExecHandle {
             key,
         };
 
-        let output = child.wait_with_output()?;
-        if !output.stdout.is_empty() {
-            on_chunk(GuestOutputStream::Stdout, &output.stdout);
-        }
-        if !output.stderr.is_empty() {
-            on_chunk(GuestOutputStream::Stderr, &output.stderr);
-        }
-        Ok(GuestExecResult {
-            stdout: output.stdout,
-            stderr: output.stderr,
-            exit_code: output.status.code().unwrap_or(-1),
-        })
+        let result = stream_child_output(child, on_chunk)?;
+        Ok(result)
     }
 
     /// Sends a POSIX signal to an active `runsc exec` process.
@@ -1184,6 +1726,69 @@ impl GVisorExecHandle {
     }
 }
 
+pub(crate) fn stream_child_output(
+    mut child: std::process::Child,
+    on_chunk: &mut dyn FnMut(GuestOutputStream, &[u8]),
+) -> io::Result<GuestExecResult> {
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let (tx, rx) = std::sync::mpsc::channel::<(GuestOutputStream, Vec<u8>)>();
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
+
+    std::thread::scope(|scope| {
+        if let Some(mut reader) = stdout_pipe {
+            let tx_out = tx.clone();
+            scope.spawn(move || {
+                let mut chunk = [0_u8; 8192];
+                while let Ok(n) = reader.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    if tx_out
+                        .send((GuestOutputStream::Stdout, chunk[..n].to_vec()))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+        if let Some(mut reader) = stderr_pipe {
+            let tx_err = tx.clone();
+            scope.spawn(move || {
+                let mut chunk = [0_u8; 8192];
+                while let Ok(n) = reader.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    if tx_err
+                        .send((GuestOutputStream::Stderr, chunk[..n].to_vec()))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        for (stream, data) in rx {
+            on_chunk(stream, &data);
+            match stream {
+                GuestOutputStream::Stdout => stdout_buf.extend_from_slice(&data),
+                GuestOutputStream::Stderr => stderr_buf.extend_from_slice(&data),
+            }
+        }
+    });
+
+    let status = child.wait()?;
+    Ok(GuestExecResult {
+        stdout: stdout_buf,
+        stderr: stderr_buf,
+        exit_code: status.code().unwrap_or(-1),
+    })
+}
+
 fn append_dir_to_tar<W: io::Write>(
     builder: &mut tar::Builder<W>,
     dir: &Path,
@@ -1241,8 +1846,42 @@ fn clone_tree_cow(src: &Path, dst: &Path) -> Result<(), GVisorRuntimeError> {
     Ok(())
 }
 
+type PreparedGVisorMounts = (Vec<Value>, Vec<(String, PathBuf)>);
+
+struct ResolvedGVisorImage {
+    rootfs_dir: PathBuf,
+    oci_metadata: TemplateOciMetadata,
+}
+
+#[derive(Default)]
+struct StartedGVisorProxy {
+    handle: Option<ProxyServerHandle>,
+    env: BTreeMap<String, String>,
+    port: Option<u16>,
+}
+
+#[derive(Default)]
+struct PreparedGVisorNetwork {
+    network: Option<GVisorNetworkAttachment>,
+    proxy_handle: Option<ProxyServerHandle>,
+    proxy_env: BTreeMap<String, String>,
+}
+
+struct PreparedGVisorBundle {
+    bundle_dir: PathBuf,
+    rootfs_dir: PathBuf,
+    owns_bundle: bool,
+    overlay_mounted: bool,
+    effective_network_mode: GVisorNetworkMode,
+    network: Option<GVisorNetworkAttachment>,
+    proxy_handle: Option<ProxyServerHandle>,
+    writable_volumes: Vec<(String, PathBuf)>,
+}
+
 /// Production [`RuntimeControl`] implementation backed by gVisor `runsc`
-/// (`IsolationClass::UserKernel`, supporting sub-core millicores and `--nvproxy` GPU).
+/// (`IsolationClass::UserKernel`, supporting arbitrary OCI images, `overlayfs`,
+/// `veth`+`nftables` IMDS-blocked networking, built-in `mabox-proxy`, HTTP/GPU
+/// Serverless `DirectTcp` ingress, sub-core millicores, and `--nvproxy` GPU).
 #[derive(Debug)]
 pub struct GVisorRuntime {
     config: GVisorRuntimeConfig,
@@ -1251,14 +1890,19 @@ pub struct GVisorRuntime {
     used_cpu_millicores: u64,
     used_memory_mib: u64,
     allocated_gpu_devices: BTreeSet<String>,
+    allocated_net_slots: BTreeSet<u32>,
     last_telemetry: HashMap<SandboxId, SandboxTelemetrySnapshot>,
+    last_volume_syncs: HashMap<String, Vec<(String, String)>>,
 }
 
 impl GVisorRuntime {
     /// Creates an empty gVisor runtime.
     #[must_use]
-    pub fn new(config: GVisorRuntimeConfig) -> Self {
-        let storage = LayerStore::open_local_fs(config.state_dir.join("storage"));
+    pub fn new(mut config: GVisorRuntimeConfig) -> Self {
+        let storage = config
+            .storage
+            .take()
+            .unwrap_or_else(|| LayerStore::open_local_fs(config.state_dir.join("storage")));
         Self {
             config,
             storage,
@@ -1266,8 +1910,29 @@ impl GVisorRuntime {
             used_cpu_millicores: 0,
             used_memory_mib: 0,
             allocated_gpu_devices: BTreeSet::new(),
+            allocated_net_slots: BTreeSet::new(),
             last_telemetry: HashMap::new(),
+            last_volume_syncs: HashMap::new(),
         }
+    }
+
+    /// Takes any `(volume_id, storage_digest_hex)` CAS sync results published
+    /// when `id` paused, snapshotted, or was destroyed.
+    #[must_use]
+    pub fn take_last_volume_syncs(&mut self, id: &SandboxId) -> Vec<(String, String)> {
+        self.last_volume_syncs
+            .remove(id.as_str())
+            .unwrap_or_default()
+    }
+
+    /// Removes one local directory-backed persistent volume from `<state_dir>/volumes/`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GVisorRuntimeError::Io`] if deletion fails.
+    pub fn remove_volume(&mut self, volume_id: &str) -> Result<(), GVisorRuntimeError> {
+        storage_mounts::remove_local_volume_dir(&self.config.state_dir, volume_id)?;
+        Ok(())
     }
 
     /// Returns the configured `runsc` state root.
@@ -1276,10 +1941,190 @@ impl GVisorRuntime {
         &self.config.state_dir
     }
 
-    /// Returns the backing local `CAS` [`LayerStore`].
+    /// Returns the backing `CAS` [`LayerStore`].
     #[must_use]
     pub const fn storage(&self) -> &LayerStore {
         &self.storage
+    }
+
+    /// Returns the live [`SandboxIngressTarget`] (`DirectTcp`) for `id` so
+    /// `mabox-edge-proxy` / `MaboxMux` can route HTTP/WebSocket Serverless
+    /// traffic directly to the gVisor container's IP.
+    #[must_use]
+    pub fn ingress_target(&self, id: &SandboxId) -> Option<SandboxIngressTarget> {
+        let record = self.sandboxes.get(id)?;
+        if let Some(net) = &record.network {
+            return Some(SandboxIngressTarget::DirectTcp {
+                host_ip: IpAddr::V4(net.container_ip),
+            });
+        }
+        if record.effective_network_mode == GVisorNetworkMode::Host {
+            return Some(SandboxIngressTarget::DirectTcp {
+                host_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            });
+        }
+        None
+    }
+
+    /// Returns the active [`GVisorNetworkAttachment`] for `id`, if `Sandbox`
+    /// `veth` + `netns` networking was provisioned.
+    #[must_use]
+    pub fn network_attachment(&self, id: &SandboxId) -> Option<GVisorNetworkAttachment> {
+        self.sandboxes
+            .get(id)
+            .and_then(|record| record.network.clone())
+    }
+
+    /// Builds a reusable OCI template directly on a KVM-free gVisor node:
+    /// pulls/unpacks `spec.base_image` via `mabox-oci` (zero Docker/BuildKit),
+    /// executes any declarative `spec.steps` inside an isolated gVisor build
+    /// container, archives the finalized rootfs tar into `LayerStore` CAS, and
+    /// returns a [`TemplateBuildOutcome`] ready for `cas://` launches.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GVisorRuntimeError`] on OCI pull/unpack, build step, or CAS error.
+    #[allow(clippy::too_many_lines)]
+    pub fn build_template(
+        &mut self,
+        tenant: &str,
+        template_id: &str,
+        version: u64,
+        spec: &TemplateSpec,
+    ) -> Result<TemplateBuildOutcome, GVisorRuntimeError> {
+        let mut logs = Vec::new();
+        let tmpl_dir = self
+            .config
+            .state_dir
+            .join("templates")
+            .join(format!("{template_id}-v{version}"));
+        let _ = fs::remove_dir_all(&tmpl_dir);
+        fs::create_dir_all(&tmpl_dir)?;
+
+        let mut resolved_oci_digest = None;
+        let mut oci_metadata = TemplateOciMetadata::default();
+        let rootfs_dir = if template_builder::is_oci_base_image(&spec.base_image) {
+            let blob_cache = self.config.state_dir.join("oci-blobs");
+            let built = template_builder::prepare_oci_rootfs_blocking(
+                spec,
+                &tmpl_dir,
+                Some(blob_cache),
+                false,
+            )
+            .map_err(GVisorRuntimeError::InvalidBundle)?;
+            resolved_oci_digest = Some(built.resolved_manifest_digest.clone());
+            oci_metadata = template_builder::oci_config_to_metadata(&built.config);
+            logs.push(format!(
+                "pulled OCI base {} ({}, {} files)",
+                spec.base_image,
+                built.resolved_manifest_digest,
+                built.unpack_report.files_extracted
+            ));
+            built.rootfs_dir
+        } else {
+            let src = PathBuf::from(&spec.base_image);
+            let dst = tmpl_dir.join("rootfs");
+            if src.is_dir() {
+                clone_tree_cow(&src, &dst)?;
+                if let Some(meta) = load_oci_metadata_from_rootfs(&dst) {
+                    oci_metadata = meta;
+                }
+            } else {
+                fs::create_dir_all(&dst)?;
+            }
+            dst
+        };
+
+        let mut final_rootfs = rootfs_dir.clone();
+        if !spec.steps.is_empty() {
+            let bake_name = format!(
+                "tmpl-gv-{}-v{version}-{}",
+                sanitize_id_fragment(template_id),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() % 1_000_000)
+            );
+            let bake_id = SandboxId::new(bake_name)
+                .map_err(|err| GVisorRuntimeError::InvalidBundle(err.to_string()))?;
+            let build_spec = SandboxSpec {
+                image_ref: rootfs_dir.display().to_string(),
+                vcpu_count: spec.vcpu_count.max(1),
+                memory_mib: spec.memory_mib.max(128),
+                hard_ttl: Some(Duration::from_secs(3600)),
+                lease_ttl: Some(Duration::from_secs(600)),
+                renewal_window: Duration::from_secs(30),
+            };
+            let mut build_policy = template_builder::build_isolated_build_policy(spec, None);
+            if !tenant.trim().is_empty() {
+                build_policy
+                    .labels
+                    .insert("mabox.tenant".to_owned(), tenant.to_owned());
+            }
+
+            let prev_ro = self.config.read_only_rootfs;
+            let prev_entry = self.config.run_oci_entrypoint;
+            self.config.read_only_rootfs = false;
+            self.config.run_oci_entrypoint = false;
+            let launch_res = self.launch_with_policy(&bake_id, &build_spec, &build_policy);
+            self.config.read_only_rootfs = prev_ro;
+            self.config.run_oci_entrypoint = prev_entry;
+            launch_res?;
+
+            let mut req_id = 1_u64;
+            let step_res = template_builder::run_build_steps_on_runtime(
+                self,
+                &bake_id,
+                &spec.steps,
+                &mut oci_metadata,
+                &mut req_id,
+                &mut logs,
+            );
+            let baked_rootfs_copy = tmpl_dir.join("baked-rootfs");
+            if step_res.is_ok()
+                && let Ok(handle) = self.exec_handle(&bake_id)
+            {
+                clone_tree_cow(&handle.rootfs_dir, &baked_rootfs_copy)?;
+                final_rootfs = baked_rootfs_copy;
+            }
+            let _ = self.destroy(&bake_id);
+            step_res.map_err(GVisorRuntimeError::InvalidBundle)?;
+        }
+
+        // Persist updated OCI metadata inside the rootfs so downstream `cas://`
+        // launches preserve ENTRYPOINT/CMD/ENV/WORKDIR/USER.
+        write_gvisor_oci_metadata_to_rootfs(&final_rootfs, &oci_metadata)?;
+
+        // Pack finalized rootfs directory into a deterministic tar archive in CAS.
+        let tar_path = tmpl_dir.join("rootfs.tar");
+        {
+            let tar_file = fs::File::create(&tar_path)?;
+            let mut builder = tar::Builder::new(tar_file);
+            let _ = append_dir_to_tar(&mut builder, &final_rootfs, Path::new(""))?;
+            builder.finish()?;
+        }
+        let blob_ref = self.storage.put_file(&tar_path)?;
+        let rootfs_digest = blob_ref.digest.as_str().to_owned();
+        let base_key = resolved_oci_digest.as_deref().unwrap_or(&spec.base_image);
+        let cache_key = template_builder::compute_template_cache_key(base_key, &spec.steps);
+        logs.push(format!(
+            "packed gVisor OCI template rootfs tar into CAS ({rootfs_digest}, {} bytes)",
+            blob_ref.bytes
+        ));
+        template_builder::cleanup_staging_dir(&tmpl_dir);
+
+        Ok(TemplateBuildOutcome {
+            resolved_oci_digest,
+            rootfs_digest: Some(rootfs_digest),
+            golden_snapshot: None,
+            compat_class_id: None,
+            golden_vcpu_count: None,
+            golden_memory_mib: None,
+            golden_tap_enabled: None,
+            init_path: None,
+            oci_metadata,
+            cache_key: Some(cache_key),
+            logs,
+        })
     }
 
     /// Returns the number of unallocated NVIDIA GPU slots on this host.
@@ -1311,7 +2156,7 @@ impl GVisorRuntime {
             runsc_bin: self.config.runsc_bin.clone(),
             state_dir: self.config.state_dir.clone(),
             platform: self.config.platform,
-            network_mode: self.config.network_mode,
+            network_mode: record.effective_network_mode,
             nvproxy: record.nvproxy_enabled,
             rootfs_dir: record.rootfs_dir.clone(),
             active_execs: Arc::clone(&record.active_execs),
@@ -1320,7 +2165,8 @@ impl GVisorRuntime {
     }
 
     /// Cleans up orphaned generated bundle directories under `<state_dir>/bundles/`
-    /// left behind by a prior crashed worker process.
+    /// left behind by a prior crashed worker process (including `veth`/`netns`/`nft`
+    /// and Linux `overlayfs` mounts).
     ///
     /// # Errors
     ///
@@ -1338,10 +2184,17 @@ impl GVisorRuntime {
             if active.contains(name.as_str()) {
                 continue;
             }
-            let mut del = self.command(self.config.nvproxy);
+            let mut del = self.command_for(self.config.network_mode, self.config.nvproxy);
             del.arg("delete").arg("--force").arg(&name);
             let _ = del.output();
-            let _ = fs::remove_dir_all(entry.path());
+            let bundle_path = entry.path();
+            if let Ok(raw) = fs::read(bundle_path.join("gvisor-network.json"))
+                && let Ok(att) = serde_json::from_slice::<GVisorNetworkAttachment>(&raw)
+            {
+                teardown_gvisor_veth_network(&att, self.config.network_backend);
+            }
+            unmount_overlay_if_mounted(&bundle_path.join("rootfs"));
+            let _ = fs::remove_dir_all(&bundle_path);
             cleaned += 1;
         }
         Ok(cleaned)
@@ -1372,46 +2225,559 @@ impl GVisorRuntime {
             .join(checkpoint_id)
     }
 
-    fn prepare_bundle(
+    fn allocate_net_slot(&mut self) -> Result<u32, GVisorRuntimeError> {
+        for slot in 1..=MAX_GVISOR_NET_SLOTS {
+            if !self.allocated_net_slots.contains(&slot) {
+                self.allocated_net_slots.insert(slot);
+                return Ok(slot);
+            }
+        }
+        Err(GVisorRuntimeError::InvalidBundle(
+            "exhausted gVisor veth network slots (16,382 active)".to_owned(),
+        ))
+    }
+
+    fn release_net_slot(&mut self, slot: u32) {
+        self.allocated_net_slots.remove(&slot);
+    }
+
+    fn resolve_secret_value(
+        &self,
+        secret_ref: &str,
+        env_name: &str,
+    ) -> Result<String, GVisorRuntimeError> {
+        if let Some(val) = self.config.secret_overrides.get(secret_ref) {
+            return Ok(val.clone());
+        }
+        if let Some(var) = secret_ref.strip_prefix("env://") {
+            return env::var(var).map_err(|_| {
+                GVisorRuntimeError::InvalidBundle(format!(
+                    "secret {env_name} references env://{var}, which is not set on host"
+                ))
+            });
+        }
+        if let Some(path) = secret_ref.strip_prefix("file://") {
+            let raw = fs::read_to_string(path).map_err(|err| {
+                GVisorRuntimeError::InvalidBundle(format!(
+                    "secret {env_name} failed to read file://{path}: {err}"
+                ))
+            })?;
+            return Ok(raw.trim_end_matches(['\r', '\n']).to_owned());
+        }
+        Err(GVisorRuntimeError::InvalidBundle(format!(
+            "secret {env_name} uses unresolved secret_ref {secret_ref:?} (provide secret_overrides, env://, or file://)"
+        )))
+    }
+
+    fn policy_uses_builtin_proxy(policy: &SandboxPolicy) -> bool {
+        !policy.secrets.is_empty()
+            || !policy.network.allowed_hosts.is_empty()
+            || !policy.network.blocked_hosts.is_empty()
+    }
+
+    fn start_egress_proxy_if_needed(
         &self,
         id: &SandboxId,
-        spec: &SandboxSpec,
         policy: &SandboxPolicy,
-        allocated_gpus: &[String],
-    ) -> Result<(PathBuf, PathBuf, bool), GVisorRuntimeError> {
-        let image = Path::new(&spec.image_ref);
+        rootfs_dir: &Path,
+        bind_ip: IpAddr,
+        advertise_ip: IpAddr,
+    ) -> Result<StartedGVisorProxy, GVisorRuntimeError> {
+        let mut normalized = policy.clone();
+        normalized.ensure_secret_placeholders();
+        if !Self::policy_uses_builtin_proxy(&normalized) {
+            return Ok(StartedGVisorProxy::default());
+        }
+
+        let mut proxy_env = BTreeMap::new();
+        let mut proxy_secrets = Vec::with_capacity(normalized.secrets.len());
+        for secret in &normalized.secrets {
+            let secret_value = self.resolve_secret_value(&secret.secret_ref, &secret.env_name)?;
+            proxy_env.insert(secret.env_name.clone(), secret.placeholder.clone());
+            proxy_secrets.push(ProxySecretBinding {
+                env_name: secret.env_name.clone(),
+                placeholder: secret.placeholder.clone(),
+                secret_value,
+                allowed_hosts: secret.allowed_hosts.clone(),
+            });
+        }
+
+        let default_allow = normalized.network.default_egress == NetworkAction::Allow
+            && normalized.network.allowed_hosts.is_empty();
+        let proxy_policy = EgressProxyPolicy {
+            default_allow,
+            allowed_hosts: normalized.network.allowed_hosts.clone(),
+            blocked_hosts: normalized.network.blocked_hosts.clone(),
+            allow_private_ips: normalized.network.allow_private_ips,
+            allow_plaintext_secret_injection: false,
+            mitm_all_allowed_https: false,
+            secrets: proxy_secrets,
+            extra_upstream_ca_pem: self.config.proxy_extra_upstream_ca_pem.clone(),
+            dns_overrides: self.config.proxy_dns_overrides.clone(),
+            ..EgressProxyPolicy::default()
+        };
+
+        let sandbox_name = id.as_str().to_owned();
+        let emit_all = env::var_os("MABOX_PROXY_AUDIT").is_some();
+        let audit: AuditCallback = Arc::new(move |event: ProxyAuditEvent| {
+            let alert = matches!(
+                event.decision,
+                ProxyDecision::BlockedCrossHostExfil | ProxyDecision::BlockedPlaintextSecret
+            );
+            if (emit_all || alert)
+                && let Ok(encoded) = event.to_json()
+            {
+                eprintln!("mabox_proxy_audit sandbox_id={sandbox_name} event={encoded}");
+            }
+        });
+
+        let bind_addr = SocketAddr::new(bind_ip, 0);
+        let handle = EgressProxyServer::spawn_tcp(bind_addr, proxy_policy, Some(audit))?;
+        let Some(bound_addr) = handle.local_addr() else {
+            let mut handle = handle;
+            handle.shutdown();
+            return Err(GVisorRuntimeError::InvalidBundle(
+                "TCP egress proxy did not report a bound local address".to_owned(),
+            ));
+        };
+        let port = bound_addr.port();
+        let proxy_url = format!("http://{advertise_ip}:{port}");
+
+        let ca_dst = rootfs_dir.join(GVISOR_PROXY_CA_REL);
+        if let Some(parent) = ca_dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&ca_dst, handle.ca_cert_pem())?;
+
+        proxy_env.insert("HTTP_PROXY".to_owned(), proxy_url.clone());
+        proxy_env.insert("HTTPS_PROXY".to_owned(), proxy_url.clone());
+        proxy_env.insert("http_proxy".to_owned(), proxy_url.clone());
+        proxy_env.insert("https_proxy".to_owned(), proxy_url);
+        proxy_env.insert("NO_PROXY".to_owned(), "127.0.0.1,localhost".to_owned());
+        proxy_env.insert("SSL_CERT_FILE".to_owned(), GVISOR_PROXY_CA_PATH.to_owned());
+        proxy_env.insert(
+            "NODE_EXTRA_CA_CERTS".to_owned(),
+            GVISOR_PROXY_CA_PATH.to_owned(),
+        );
+        proxy_env.insert("CURL_CA_BUNDLE".to_owned(), GVISOR_PROXY_CA_PATH.to_owned());
+        proxy_env.insert(
+            "REQUESTS_CA_BUNDLE".to_owned(),
+            GVISOR_PROXY_CA_PATH.to_owned(),
+        );
+
+        Ok(StartedGVisorProxy {
+            handle: Some(handle),
+            env: proxy_env,
+            port: Some(port),
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn resolve_and_materialize_oci_source(
+        &self,
+        image_ref: &str,
+        policy: &SandboxPolicy,
+    ) -> Result<ResolvedGVisorImage, GVisorRuntimeError> {
+        let trimmed = image_ref.trim();
+        let image = Path::new(trimmed);
         let candidate = if image.is_absolute() {
             image.to_path_buf()
         } else {
             self.config.bundle_root.join(image)
         };
 
+        // 1. Existing local rootfs directory path.
+        if candidate.is_dir() {
+            let oci_metadata = load_oci_metadata_from_rootfs(&candidate).unwrap_or_default();
+            return Ok(ResolvedGVisorImage {
+                rootfs_dir: candidate,
+                oci_metadata,
+            });
+        }
+
+        // 2. CAS tar rootfs archive (`cas://<sha256>`), cached under `<state_dir>/oci-cache/cas-<hex>/`.
+        if let Some(cas_res) = parse_cas_ref(trimmed) {
+            let digest = cas_res?;
+            let hex = digest.as_str();
+            let cache_root = self.config.state_dir.join("oci-cache");
+            let cache_entry = cache_root.join(format!("cas-{hex}"));
+            let cached_rootfs = cache_entry.join("rootfs");
+            let marker = cache_entry.join(".complete");
+            if !marker.is_file() {
+                fs::create_dir_all(&cache_entry)?;
+                let (_blob_ref, blob_path) = self.storage.ensure_blob_local(&digest)?;
+                let staging = cache_entry.join("rootfs.staging");
+                let _ = fs::remove_dir_all(&staging);
+                fs::create_dir_all(&staging)?;
+                unpack_gvisor_tar_safely(&blob_path, &staging)?;
+                let _ = fs::remove_dir_all(&cached_rootfs);
+                fs::rename(&staging, &cached_rootfs)?;
+                fs::write(&marker, b"ok\n")?;
+            }
+            let oci_metadata = load_oci_metadata_from_rootfs(&cached_rootfs).unwrap_or_default();
+            return Ok(ResolvedGVisorImage {
+                rootfs_dir: cached_rootfs,
+                oci_metadata,
+            });
+        }
+
+        // 3. Local OCI Image Layout (`oci-layout:///...`) — always supported offline.
+        //    Remote OCI registry refs (`python:3.12-slim`, `nvcr.io/...`) — pulled when enabled.
+        let is_local_layout = trimmed.starts_with("oci-layout://");
+        let should_pull_oci = is_local_layout
+            || (self.config.pull_remote_oci_images
+                && template_builder::is_oci_base_image(trimmed)
+                && OciSource::parse(trimmed).is_ok());
+
+        if should_pull_oci {
+            let cache_key = mabox_oci::compute_step_cache_key("gvisor-oci-v1", trimmed.as_bytes());
+            let cache_entry = self
+                .config
+                .state_dir
+                .join("oci-cache")
+                .join(format!("oci-{}", &cache_key[..24.min(cache_key.len())]));
+            let cached_rootfs = cache_entry.join("rootfs");
+            let meta_path = cache_entry.join("oci-metadata.json");
+            let marker = cache_entry.join(".complete");
+
+            if marker.is_file() && cached_rootfs.is_dir() {
+                let oci_metadata = fs::read(&meta_path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_slice::<TemplateOciMetadata>(&raw).ok())
+                    .or_else(|| load_oci_metadata_from_rootfs(&cached_rootfs))
+                    .unwrap_or_default();
+                return Ok(ResolvedGVisorImage {
+                    rootfs_dir: cached_rootfs,
+                    oci_metadata,
+                });
+            }
+
+            let auth = match policy
+                .labels
+                .get("mabox.registry_auth_ref")
+                .map(String::as_str)
+            {
+                Some(secret_ref) => RegistryAuth::from_secret_ref(secret_ref)
+                    .map_err(|err| GVisorRuntimeError::InvalidBundle(err.to_string()))?,
+                None => RegistryAuth::Anonymous,
+            };
+            let staging = cache_entry.join("staging");
+            let _ = fs::remove_dir_all(&staging);
+            fs::create_dir_all(&staging)?;
+            let req = OciBuildRequest {
+                image_ref: trimmed.to_owned(),
+                platform: OciPlatform::host_linux(),
+                auth,
+                cache_dir: Some(self.config.state_dir.join("oci-blobs")),
+                output_dir: staging.clone(),
+                guest_agent_bin: None,
+                pack_ext4: false,
+                ext4_options: Ext4PackOptions::default(),
+            };
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|err| {
+                    GVisorRuntimeError::InvalidBundle(format!("tokio runtime for OCI pull: {err}"))
+                })?;
+            let built = rt.block_on(build_rootfs_from_oci(&req)).map_err(|err| {
+                GVisorRuntimeError::InvalidBundle(format!(
+                    "OCI image pull/unpack {trimmed:?} failed: {err}"
+                ))
+            })?;
+            let oci_metadata = template_builder::oci_config_to_metadata(&built.config);
+            let _ = fs::remove_dir_all(&cached_rootfs);
+            fs::rename(&built.rootfs_dir, &cached_rootfs)?;
+            let _ = fs::remove_dir_all(&staging);
+            if let Ok(encoded) = serde_json::to_vec_pretty(&oci_metadata) {
+                let _ = fs::write(&meta_path, encoded);
+            }
+            fs::write(&marker, built.resolved_manifest_digest.as_bytes())?;
+            return Ok(ResolvedGVisorImage {
+                rootfs_dir: cached_rootfs,
+                oci_metadata,
+            });
+        }
+
+        // 4. Fallback to configured default rootfs directory.
+        if let Some(default_rootfs) = &self.config.default_rootfs_dir
+            && default_rootfs.is_dir()
+        {
+            let oci_metadata = load_oci_metadata_from_rootfs(default_rootfs).unwrap_or_default();
+            return Ok(ResolvedGVisorImage {
+                rootfs_dir: default_rootfs.clone(),
+                oci_metadata,
+            });
+        }
+
+        Err(GVisorRuntimeError::InvalidBundle(format!(
+            "bundle or rootfs {} is not a directory, OCI ref pulling is disabled or invalid, and no default_rootfs_dir is configured",
+            candidate.display()
+        )))
+    }
+
+    fn prepare_policy_mounts(
+        &self,
+        bundle_dir: &Path,
+        policy: &SandboxPolicy,
+    ) -> Result<PreparedGVisorMounts, GVisorRuntimeError> {
+        let mut extra_mounts = Vec::new();
+        let mut writable_volumes = Vec::new();
+        for mount in &policy.mounts {
+            let read_only = mount.read_only || mount.write_mode == MountWriteMode::ReadOnly;
+            let rw_opt = if read_only { "ro" } else { "rw" };
+            match mount.kind {
+                MountKind::Volume => {
+                    let vol_dir = storage_mounts::hydrate_local_volume_dir_from_cas(
+                        &self.storage,
+                        &self.config.state_dir,
+                        &mount.source,
+                        mount.volume_digest.as_deref(),
+                    )
+                    .map_err(GVisorRuntimeError::InvalidBundle)?;
+                    let mount_src = if !read_only && mount.write_mode == MountWriteMode::Ephemeral {
+                        let eph_dir = bundle_dir
+                            .join("ephemeral-volumes")
+                            .join(sanitize_id_fragment(&mount.name));
+                        clone_tree_cow(&vol_dir, &eph_dir)?;
+                        eph_dir
+                    } else {
+                        if !read_only {
+                            writable_volumes.push((mount.source.clone(), vol_dir.clone()));
+                        }
+                        vol_dir
+                    };
+                    extra_mounts.push(json!({
+                        "destination": mount.mount_path,
+                        "type": "bind",
+                        "source": mount_src.display().to_string(),
+                        "options": ["rbind", rw_opt, "nosuid", "nodev"]
+                    }));
+                }
+                MountKind::Memory => {
+                    extra_mounts.push(json!({
+                        "destination": mount.mount_path,
+                        "type": "tmpfs",
+                        "source": "tmpfs",
+                        "options": ["nosuid", "nodev", rw_opt, "mode=1777", "size=262144k"]
+                    }));
+                }
+                MountKind::Shadow => {
+                    let src = PathBuf::from(&mount.source);
+                    if !src.is_dir() {
+                        return Err(GVisorRuntimeError::InvalidBundle(format!(
+                            "shadow mount {} source {} must be a directory",
+                            mount.name, mount.source
+                        )));
+                    }
+                    let dst = bundle_dir
+                        .join("shadows")
+                        .join(sanitize_id_fragment(&mount.name));
+                    copy_gvisor_tree_cow_with_hides(&src, &dst, &mount.hide_paths)?;
+                    extra_mounts.push(json!({
+                        "destination": mount.mount_path,
+                        "type": "bind",
+                        "source": dst.display().to_string(),
+                        "options": ["rbind", rw_opt, "nosuid", "nodev"]
+                    }));
+                }
+                MountKind::HostPath => {
+                    if !self.config.local_dev {
+                        return Err(GVisorRuntimeError::InvalidBundle(format!(
+                            "host_path mount {} is forbidden in cloud gVisor mode; use Volume or Shadow",
+                            mount.name
+                        )));
+                    }
+                    extra_mounts.push(json!({
+                        "destination": mount.mount_path,
+                        "type": "bind",
+                        "source": mount.source,
+                        "options": ["rbind", rw_opt, "nosuid", "nodev"]
+                    }));
+                }
+                MountKind::Block => {
+                    return Err(GVisorRuntimeError::Unsupported(
+                        "block mount requires a microVM runtime",
+                    ));
+                }
+            }
+        }
+        Ok((extra_mounts, writable_volumes))
+    }
+
+    fn publish_writable_volumes(&mut self, sandbox_id: &str, volumes: &[(String, PathBuf)]) {
+        if volumes.is_empty() {
+            return;
+        }
+        let mut synced = Vec::new();
+        for (vol_id, vol_dir) in volumes {
+            if let Ok(digest_hex) = storage_mounts::publish_local_volume_dir_to_cas(
+                &self.storage,
+                &self.config.state_dir,
+                vol_id,
+                vol_dir,
+            ) {
+                synced.push((vol_id.clone(), digest_hex));
+            }
+        }
+        if !synced.is_empty() {
+            self.last_volume_syncs.insert(sandbox_id.to_owned(), synced);
+        }
+    }
+
+    fn effective_network_mode(&self, policy: &SandboxPolicy) -> GVisorNetworkMode {
+        if matches!(policy.network.mode, mabox_control::NetworkMode::Tap)
+            && self.config.network_mode == GVisorNetworkMode::None
+        {
+            GVisorNetworkMode::Sandbox
+        } else {
+            self.config.network_mode
+        }
+    }
+
+    fn setup_network_and_proxy(
+        &mut self,
+        id: &SandboxId,
+        policy: &SandboxPolicy,
+        bundle_dir: &Path,
+        rootfs_dir: &Path,
+        effective_net_mode: GVisorNetworkMode,
+    ) -> Result<PreparedGVisorNetwork, GVisorRuntimeError> {
+        if effective_net_mode == GVisorNetworkMode::Sandbox {
+            let slot = self.allocate_net_slot()?;
+            let (host_ip, container_ip) =
+                allocate_gvisor_slot_ips(slot).map_err(GVisorRuntimeError::InvalidBundle)?;
+            let (bind_ip, advertise_ip) = match self.config.network_backend {
+                GVisorNetworkBackend::LinuxSystem => {
+                    (IpAddr::V4(Ipv4Addr::UNSPECIFIED), IpAddr::V4(host_ip))
+                }
+                GVisorNetworkBackend::DryRun => {
+                    (IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V4(host_ip))
+                }
+            };
+            let StartedGVisorProxy {
+                handle: mut proxy_handle,
+                env: proxy_env,
+                port: proxy_port,
+            } = match self.start_egress_proxy_if_needed(
+                id,
+                policy,
+                rootfs_dir,
+                bind_ip,
+                advertise_ip,
+            ) {
+                Ok(v) => v,
+                Err(err) => {
+                    self.release_net_slot(slot);
+                    return Err(err);
+                }
+            };
+
+            match setup_gvisor_veth_network(
+                slot,
+                host_ip,
+                container_ip,
+                proxy_port,
+                &policy.network,
+                bundle_dir,
+                self.config.network_backend,
+            ) {
+                Ok(att) => {
+                    if let Err(err) = write_gvisor_resolv_conf(rootfs_dir) {
+                        if let Some(mut h) = proxy_handle.take() {
+                            h.shutdown();
+                        }
+                        teardown_gvisor_veth_network(&att, self.config.network_backend);
+                        self.release_net_slot(slot);
+                        return Err(err);
+                    }
+                    return Ok(PreparedGVisorNetwork {
+                        network: Some(att),
+                        proxy_handle,
+                        proxy_env,
+                    });
+                }
+                Err(err) => {
+                    if let Some(mut h) = proxy_handle.take() {
+                        h.shutdown();
+                    }
+                    self.release_net_slot(slot);
+                    return Err(GVisorRuntimeError::InvalidBundle(err));
+                }
+            }
+        }
+
+        if effective_net_mode == GVisorNetworkMode::Host {
+            let StartedGVisorProxy {
+                handle: proxy_handle,
+                env: proxy_env,
+                ..
+            } = self.start_egress_proxy_if_needed(
+                id,
+                policy,
+                rootfs_dir,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+            )?;
+            return Ok(PreparedGVisorNetwork {
+                network: None,
+                proxy_handle,
+                proxy_env,
+            });
+        }
+
+        Ok(PreparedGVisorNetwork::default())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn prepare_bundle(
+        &mut self,
+        id: &SandboxId,
+        spec: &SandboxSpec,
+        policy: &SandboxPolicy,
+        allocated_gpus: &[String],
+    ) -> Result<PreparedGVisorBundle, GVisorRuntimeError> {
+        let image = Path::new(spec.image_ref.trim());
+        let candidate = if image.is_absolute() {
+            image.to_path_buf()
+        } else {
+            self.config.bundle_root.join(image)
+        };
+        let effective_network_mode = self.effective_network_mode(policy);
+
         // 1) Prebuilt OCI bundle with `config.json` (preserves legacy caller & CI compat).
         if candidate.is_dir() && candidate.join("config.json").is_file() {
             let rootfs_dir = candidate.join("rootfs");
-            return Ok((candidate, rootfs_dir, false));
+            return Ok(PreparedGVisorBundle {
+                bundle_dir: candidate,
+                rootfs_dir,
+                owns_bundle: false,
+                overlay_mounted: false,
+                effective_network_mode,
+                network: None,
+                proxy_handle: None,
+                writable_volumes: Vec::new(),
+            });
         }
 
-        // 2) Dynamic per-sandbox OCI bundle from an extracted rootfs directory.
-        let source_rootfs = if candidate.is_dir() {
-            candidate
-        } else if let Some(default_rootfs) = &self.config.default_rootfs_dir
-            && default_rootfs.is_dir()
-        {
-            default_rootfs.clone()
-        } else {
-            return Err(GVisorRuntimeError::InvalidBundle(format!(
-                "bundle or rootfs {} is not a directory and no default_rootfs_dir is configured",
-                candidate.display()
-            )));
-        };
+        // 2) Resolve arbitrary OCI image (`oci-layout://`, remote registry, `cas://`, local dir,
+        //    or `default_rootfs_dir` fallback).
+        let resolved_img = self.resolve_and_materialize_oci_source(&spec.image_ref, policy)?;
 
         let bundle_dir = self.config.state_dir.join("bundles").join(id.as_str());
+        let rootfs_dir = bundle_dir.join("rootfs");
         if bundle_dir.exists() {
+            unmount_overlay_if_mounted(&rootfs_dir);
             fs::remove_dir_all(&bundle_dir)?;
         }
-        let rootfs_dir = bundle_dir.join("rootfs");
-        clone_tree_cow(&source_rootfs, &rootfs_dir)?;
+        fs::create_dir_all(&rootfs_dir)?;
+
+        let overlay_mounted = materialize_gvisor_rootfs_layer(
+            &resolved_img.rootfs_dir,
+            &bundle_dir,
+            &rootfs_dir,
+            self.config.use_overlayfs,
+        )?;
 
         let mut extra_vfs_binds = Vec::new();
         if let Some(vfs_mgr) = &self.config.vfs_manager {
@@ -1437,6 +2803,10 @@ impl GVisorRuntime {
                         Ok(None) => {}
                         Err(err) => {
                             vfs_mgr.teardown_sandbox(id.as_str(), None);
+                            if overlay_mounted {
+                                unmount_overlay_if_mounted(&rootfs_dir);
+                            }
+                            let _ = fs::remove_dir_all(&bundle_dir);
                             return Err(GVisorRuntimeError::InvalidBundle(format!(
                                 "failed to attach VFS mount {:?}: {err}",
                                 mount.name
@@ -1454,20 +2824,124 @@ impl GVisorRuntime {
             }
         }
 
-        let spec_json = build_oci_runtime_spec_json_with_mounts(
+        let (extra_mounts, writable_volumes) = match self.prepare_policy_mounts(&bundle_dir, policy)
+        {
+            Ok(m) => m,
+            Err(err) => {
+                if let Some(vfs_mgr) = &self.config.vfs_manager {
+                    vfs_mgr.teardown_sandbox(id.as_str(), None);
+                }
+                if overlay_mounted {
+                    unmount_overlay_if_mounted(&rootfs_dir);
+                }
+                let _ = fs::remove_dir_all(&bundle_dir);
+                return Err(err);
+            }
+        };
+
+        let PreparedGVisorNetwork {
+            network,
+            mut proxy_handle,
+            proxy_env,
+        } = match self.setup_network_and_proxy(
+            id,
+            policy,
+            &bundle_dir,
+            &rootfs_dir,
+            effective_network_mode,
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                if let Some(vfs_mgr) = &self.config.vfs_manager {
+                    vfs_mgr.teardown_sandbox(id.as_str(), None);
+                }
+                if overlay_mounted {
+                    unmount_overlay_if_mounted(&rootfs_dir);
+                }
+                let _ = fs::remove_dir_all(&bundle_dir);
+                return Err(err);
+            }
+        };
+
+        // Ensure configured working directory exists inside the rootfs so `runsc run`
+        // never fails on a missing OCI `WORKDIR`.
+        let effective_cwd = policy
+            .template_workdir
+            .as_deref()
+            .or(resolved_img.oci_metadata.working_dir.as_deref())
+            .filter(|dir| dir.starts_with('/'));
+        if let Some(cwd_path) = effective_cwd {
+            let rel = cwd_path.trim_start_matches('/');
+            if !rel.is_empty() && !rel.contains("..") {
+                let _ = fs::create_dir_all(rootfs_dir.join(rel));
+            }
+        }
+
+        let overrides = GVisorSpecOverrides {
+            oci_metadata: resolved_img.oci_metadata,
+            rootfs_dir: Some(rootfs_dir.clone()),
+            extra_mounts,
+            extra_env: proxy_env,
+            netns_path: network.as_ref().map(|a| a.netns_path.clone()),
+            run_oci_entrypoint: self.config.run_oci_entrypoint,
+            pause_bin: self.config.pause_bin.clone(),
+            read_only_rootfs: self.config.read_only_rootfs,
+            extra_vfs_binds,
+        };
+
+        let spec_json = build_gvisor_oci_spec_json_with_options(
             id.as_str(),
             spec,
             policy,
             allocated_gpus,
-            self.config.network_mode,
+            effective_network_mode,
             self.config.pids_limit,
-            &extra_vfs_binds,
+            &overrides,
         );
-        let rendered = serde_json::to_vec_pretty(&spec_json).map_err(|err| {
-            GVisorRuntimeError::InvalidBundle(format!("failed to serialize OCI config.json: {err}"))
-        })?;
-        fs::write(bundle_dir.join("config.json"), rendered)?;
-        Ok((bundle_dir, rootfs_dir, true))
+        let rendered = match serde_json::to_vec_pretty(&spec_json) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                if let Some(mut h) = proxy_handle.take() {
+                    h.shutdown();
+                }
+                if let Some(att) = &network {
+                    teardown_gvisor_veth_network(att, self.config.network_backend);
+                    self.release_net_slot(att.slot);
+                }
+                if overlay_mounted {
+                    unmount_overlay_if_mounted(&rootfs_dir);
+                }
+                let _ = fs::remove_dir_all(&bundle_dir);
+                return Err(GVisorRuntimeError::InvalidBundle(format!(
+                    "failed to serialize OCI config.json: {err}"
+                )));
+            }
+        };
+        if let Err(err) = fs::write(bundle_dir.join("config.json"), rendered) {
+            if let Some(mut h) = proxy_handle.take() {
+                h.shutdown();
+            }
+            if let Some(att) = &network {
+                teardown_gvisor_veth_network(att, self.config.network_backend);
+                self.release_net_slot(att.slot);
+            }
+            if overlay_mounted {
+                unmount_overlay_if_mounted(&rootfs_dir);
+            }
+            let _ = fs::remove_dir_all(&bundle_dir);
+            return Err(GVisorRuntimeError::Io(err));
+        }
+
+        Ok(PreparedGVisorBundle {
+            bundle_dir,
+            rootfs_dir,
+            owns_bundle: true,
+            overlay_mounted,
+            effective_network_mode,
+            network,
+            proxy_handle,
+            writable_volumes,
+        })
     }
 
     fn reserve_with_policy(
@@ -1552,12 +3026,12 @@ impl GVisorRuntime {
         }
     }
 
-    fn command(&self, nvproxy: bool) -> Command {
+    fn command_for(&self, network_mode: GVisorNetworkMode, nvproxy: bool) -> Command {
         let mut command = Command::new(&self.config.runsc_bin);
         for arg in build_runsc_base_args(
             &self.config.state_dir,
             self.config.platform,
-            self.config.network_mode,
+            network_mode,
             nvproxy,
         ) {
             command.arg(arg);
@@ -1616,6 +3090,7 @@ impl RuntimeControl for GVisorRuntime {
         self.launch_with_policy(id, spec, &SandboxPolicy::default())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn launch_with_policy(
         &mut self,
         id: &SandboxId,
@@ -1628,27 +3103,36 @@ impl RuntimeControl for GVisorRuntime {
         fs::create_dir_all(&self.config.state_dir)?;
         let (cpu_millicores, memory_mib, allocated_gpus) =
             self.reserve_with_policy(spec, policy)?;
-        let prepared = self.prepare_bundle(id, spec, policy, &allocated_gpus);
-        let (bundle_dir, rootfs_dir, owns_bundle) = match prepared {
-            Ok(tuple) => tuple,
+        let mut prepared = match self.prepare_bundle(id, spec, policy, &allocated_gpus) {
+            Ok(bundle) => bundle,
             Err(err) => {
                 self.release_resources(cpu_millicores, memory_mib, &allocated_gpus);
                 return Err(err);
             }
         };
         let nvproxy_enabled = self.config.nvproxy || !allocated_gpus.is_empty();
-        let mut command = self.command(nvproxy_enabled);
+        let mut command = self.command_for(prepared.effective_network_mode, nvproxy_enabled);
         command
             .arg("run")
             .arg("--detach")
             .arg("--bundle")
-            .arg(bundle_dir.as_os_str())
+            .arg(prepared.bundle_dir.as_os_str())
             .arg(id.as_str());
-        let log_path = bundle_dir.join("runtime.log");
+        let log_path = prepared.bundle_dir.join("runtime.log");
         if let Err(error) = Self::run_detached_command("launch", command, &log_path) {
             self.release_resources(cpu_millicores, memory_mib, &allocated_gpus);
-            if owns_bundle {
-                let _ = fs::remove_dir_all(&bundle_dir);
+            if let Some(mut handle) = prepared.proxy_handle.take() {
+                handle.shutdown();
+            }
+            if let Some(att) = prepared.network.take() {
+                teardown_gvisor_veth_network(&att, self.config.network_backend);
+                self.release_net_slot(att.slot);
+            }
+            if prepared.overlay_mounted {
+                unmount_overlay_if_mounted(&prepared.rootfs_dir);
+            }
+            if prepared.owns_bundle {
+                let _ = fs::remove_dir_all(&prepared.bundle_dir);
             }
             return Err(error);
         }
@@ -1658,11 +3142,16 @@ impl RuntimeControl for GVisorRuntime {
                 cpu_millicores,
                 memory_mib,
                 allocated_gpus,
-                bundle_dir,
-                rootfs_dir,
-                owns_bundle,
+                bundle_dir: prepared.bundle_dir,
+                rootfs_dir: prepared.rootfs_dir,
+                owns_bundle: prepared.owns_bundle,
+                overlay_mounted: prepared.overlay_mounted,
                 nvproxy_enabled,
+                effective_network_mode: prepared.effective_network_mode,
+                network: prepared.network,
+                proxy_handle: prepared.proxy_handle,
                 active_execs: Arc::new(Mutex::new(HashMap::new())),
+                writable_volumes: prepared.writable_volumes,
             },
         );
         Ok(())
@@ -1678,21 +3167,46 @@ impl RuntimeControl for GVisorRuntime {
     }
 
     fn pause(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
-        let record = self
-            .sandboxes
-            .get(id)
-            .ok_or_else(|| GVisorRuntimeError::NotFound(id.clone()))?;
-        let mut command = self.command(record.nvproxy_enabled);
+        let (effective_network_mode, nvproxy_enabled, volumes) = {
+            let record = self
+                .sandboxes
+                .get(id)
+                .ok_or_else(|| GVisorRuntimeError::NotFound(id.clone()))?;
+            (
+                record.effective_network_mode,
+                record.nvproxy_enabled,
+                record.writable_volumes.clone(),
+            )
+        };
+        let mut command = self.command_for(effective_network_mode, nvproxy_enabled);
         command.arg("pause").arg(id.as_str());
-        Self::run_command("pause", command).map(|_| ())
+        Self::run_command("pause", command)?;
+        self.publish_writable_volumes(id.as_str(), &volumes);
+        Ok(())
     }
 
     fn snapshot(&mut self, id: &SandboxId, checkpoint: &CheckpointRef) -> Result<(), Self::Error> {
-        let record = self
-            .sandboxes
-            .get(id)
-            .cloned()
-            .ok_or_else(|| GVisorRuntimeError::NotFound(id.clone()))?;
+        let (
+            nvproxy_enabled,
+            effective_network_mode,
+            rootfs_dir,
+            cpu_millicores,
+            memory_mib,
+            gpu_count,
+        ) = {
+            let record = self
+                .sandboxes
+                .get(id)
+                .ok_or_else(|| GVisorRuntimeError::NotFound(id.clone()))?;
+            (
+                record.nvproxy_enabled,
+                record.effective_network_mode,
+                record.rootfs_dir.clone(),
+                record.cpu_millicores,
+                record.memory_mib,
+                u32::try_from(record.allocated_gpus.len()).unwrap_or(0),
+            )
+        };
         let source_sandbox = checkpoint
             .source_sandbox
             .as_deref()
@@ -1703,7 +3217,7 @@ impl RuntimeControl for GVisorRuntime {
         let image_dir = cp_dir.join("runsc-image");
         fs::create_dir_all(&image_dir)?;
 
-        let mut command = self.command(record.nvproxy_enabled);
+        let mut command = self.command_for(effective_network_mode, nvproxy_enabled);
         command
             .arg("checkpoint")
             .arg("--leave-running")
@@ -1714,11 +3228,11 @@ impl RuntimeControl for GVisorRuntime {
 
         let mut has_rootfs_archive = false;
         let mut archive_bytes = 0_u64;
-        if record.rootfs_dir.is_dir() {
+        if rootfs_dir.is_dir() {
             let tar_path = cp_dir.join("rootfs.tar");
             let file = fs::File::create(&tar_path)?;
             let mut builder = tar::Builder::new(file);
-            let _ = append_dir_to_tar(&mut builder, &record.rootfs_dir, Path::new(""))?;
+            let _ = append_dir_to_tar(&mut builder, &rootfs_dir, Path::new(""))?;
             builder.finish()?;
             archive_bytes = fs::metadata(&tar_path).map_or(0, |m| m.len());
             has_rootfs_archive = true;
@@ -1726,9 +3240,9 @@ impl RuntimeControl for GVisorRuntime {
         let meta = GVisorCheckpointMeta {
             source_sandbox,
             checkpoint_id: checkpoint.id.clone(),
-            cpu_millicores: record.cpu_millicores,
-            memory_mib: record.memory_mib,
-            gpu_count: u32::try_from(record.allocated_gpus.len()).unwrap_or(0),
+            cpu_millicores,
+            memory_mib,
+            gpu_count,
             has_runsc_image: true,
             has_rootfs_archive,
         };
@@ -1795,10 +3309,11 @@ impl RuntimeControl for GVisorRuntime {
         let (cpu_millicores, reserved_mem, allocated_gpus) =
             self.reserve_with_policy(&synthetic_spec, &effective_policy)?;
         let bundle_dir = self.config.state_dir.join("bundles").join(id.as_str());
+        let rootfs_dir = bundle_dir.join("rootfs");
         if bundle_dir.exists() {
+            unmount_overlay_if_mounted(&rootfs_dir);
             fs::remove_dir_all(&bundle_dir)?;
         }
-        let rootfs_dir = bundle_dir.join("rootfs");
         fs::create_dir_all(&rootfs_dir)?;
 
         if meta.has_rootfs_archive {
@@ -1810,21 +3325,77 @@ impl RuntimeControl for GVisorRuntime {
                 return Err(GVisorRuntimeError::Io(err));
             }
         }
-        let spec_json = build_oci_runtime_spec_json(
+
+        let effective_network_mode = self.effective_network_mode(&effective_policy);
+        let (extra_mounts, writable_volumes) =
+            match self.prepare_policy_mounts(&bundle_dir, &effective_policy) {
+                Ok(m) => m,
+                Err(err) => {
+                    self.release_resources(cpu_millicores, reserved_mem, &allocated_gpus);
+                    let _ = fs::remove_dir_all(&bundle_dir);
+                    return Err(err);
+                }
+            };
+        let PreparedGVisorNetwork {
+            network,
+            mut proxy_handle,
+            proxy_env,
+        } = match self.setup_network_and_proxy(
+            id,
+            &effective_policy,
+            &bundle_dir,
+            &rootfs_dir,
+            effective_network_mode,
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                self.release_resources(cpu_millicores, reserved_mem, &allocated_gpus);
+                let _ = fs::remove_dir_all(&bundle_dir);
+                return Err(err);
+            }
+        };
+
+        let oci_metadata = load_oci_metadata_from_rootfs(&rootfs_dir).unwrap_or_default();
+        let overrides = GVisorSpecOverrides {
+            oci_metadata,
+            rootfs_dir: Some(rootfs_dir.clone()),
+            extra_mounts,
+            extra_env: proxy_env,
+            netns_path: network.as_ref().map(|a| a.netns_path.clone()),
+            run_oci_entrypoint: self.config.run_oci_entrypoint,
+            pause_bin: self.config.pause_bin.clone(),
+            read_only_rootfs: self.config.read_only_rootfs,
+        };
+        let spec_json = build_gvisor_oci_spec_json_with_options(
             id.as_str(),
             &synthetic_spec,
             &effective_policy,
             &allocated_gpus,
-            self.config.network_mode,
+            effective_network_mode,
             self.config.pids_limit,
+            &overrides,
         );
-        let rendered = serde_json::to_vec_pretty(&spec_json).map_err(|err| {
-            GVisorRuntimeError::InvalidBundle(format!("failed to encode OCI config.json: {err}"))
-        })?;
+        let rendered = match serde_json::to_vec_pretty(&spec_json) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                if let Some(mut h) = proxy_handle.take() {
+                    h.shutdown();
+                }
+                if let Some(att) = &network {
+                    teardown_gvisor_veth_network(att, self.config.network_backend);
+                    self.release_net_slot(att.slot);
+                }
+                self.release_resources(cpu_millicores, reserved_mem, &allocated_gpus);
+                let _ = fs::remove_dir_all(&bundle_dir);
+                return Err(GVisorRuntimeError::InvalidBundle(format!(
+                    "failed to encode OCI config.json: {err}"
+                )));
+            }
+        };
         fs::write(bundle_dir.join("config.json"), rendered)?;
 
         let nvproxy_enabled = self.config.nvproxy || !allocated_gpus.is_empty();
-        let mut command = self.command(nvproxy_enabled);
+        let mut command = self.command_for(effective_network_mode, nvproxy_enabled);
         if meta.has_runsc_image {
             command
                 .arg("restore")
@@ -1844,6 +3415,13 @@ impl RuntimeControl for GVisorRuntime {
         }
         let log_path = bundle_dir.join("runtime.log");
         if let Err(err) = Self::run_detached_command("restore", command, &log_path) {
+            if let Some(mut h) = proxy_handle.take() {
+                h.shutdown();
+            }
+            if let Some(att) = &network {
+                teardown_gvisor_veth_network(att, self.config.network_backend);
+                self.release_net_slot(att.slot);
+            }
             self.release_resources(cpu_millicores, reserved_mem, &allocated_gpus);
             let _ = fs::remove_dir_all(&bundle_dir);
             return Err(err);
@@ -1858,8 +3436,13 @@ impl RuntimeControl for GVisorRuntime {
                 bundle_dir,
                 rootfs_dir,
                 owns_bundle: true,
+                overlay_mounted: false,
                 nvproxy_enabled,
+                effective_network_mode,
+                network,
+                proxy_handle,
                 active_execs: Arc::new(Mutex::new(HashMap::new())),
+                writable_volumes,
             },
         );
         Ok(())
@@ -1870,37 +3453,405 @@ impl RuntimeControl for GVisorRuntime {
             .sandboxes
             .get(id)
             .ok_or_else(|| GVisorRuntimeError::NotFound(id.clone()))?;
-        let mut command = self.command(record.nvproxy_enabled);
+        let mut command = self.command_for(record.effective_network_mode, record.nvproxy_enabled);
         command.arg("resume").arg(id.as_str());
         Self::run_command("resume", command).map(|_| ())
     }
 
     fn destroy(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
-        let record = self
-            .sandboxes
-            .get(id)
-            .cloned()
-            .ok_or_else(|| GVisorRuntimeError::NotFound(id.clone()))?;
-        let mut kill = self.command(record.nvproxy_enabled);
+        let (nvproxy_enabled, effective_network_mode) = {
+            let record = self
+                .sandboxes
+                .get(id)
+                .ok_or_else(|| GVisorRuntimeError::NotFound(id.clone()))?;
+            (record.nvproxy_enabled, record.effective_network_mode)
+        };
+        let mut kill = self.command_for(effective_network_mode, nvproxy_enabled);
         kill.arg("kill").arg(id.as_str()).arg("KILL");
         let _ = kill.output();
-        let mut delete = self.command(record.nvproxy_enabled);
+        let mut delete = self.command_for(effective_network_mode, nvproxy_enabled);
         delete.arg("delete").arg("--force").arg(id.as_str());
         Self::run_command("delete", delete)?;
-        self.sandboxes.remove(id);
         if let Some(vfs_mgr) = &self.config.vfs_manager {
             vfs_mgr.teardown_sandbox(id.as_str(), None);
         }
-        self.release_resources(
-            record.cpu_millicores,
-            record.memory_mib,
-            &record.allocated_gpus,
-        );
-        if record.owns_bundle {
-            let _ = fs::remove_dir_all(&record.bundle_dir);
+        if let Some(mut record) = self.sandboxes.remove(id) {
+            self.publish_writable_volumes(id.as_str(), &record.writable_volumes);
+            if let Some(mut handle) = record.proxy_handle.take() {
+                handle.shutdown();
+            }
+            if let Some(att) = record.network.take() {
+                teardown_gvisor_veth_network(&att, self.config.network_backend);
+                self.release_net_slot(att.slot);
+            }
+            self.release_resources(
+                record.cpu_millicores,
+                record.memory_mib,
+                &record.allocated_gpus,
+            );
+            if record.overlay_mounted {
+                unmount_overlay_if_mounted(&record.rootfs_dir);
+            }
+            if record.owns_bundle {
+                let _ = fs::remove_dir_all(&record.bundle_dir);
+            }
         }
         Ok(())
     }
+}
+
+fn materialize_gvisor_rootfs_layer(
+    lower_dir: &Path,
+    bundle_dir: &Path,
+    merged_dir: &Path,
+    prefer_overlayfs: bool,
+) -> Result<bool, GVisorRuntimeError> {
+    #[cfg(target_os = "linux")]
+    if prefer_overlayfs {
+        let upper_dir = bundle_dir.join("upper");
+        let work_dir = bundle_dir.join("work");
+        fs::create_dir_all(&upper_dir)?;
+        fs::create_dir_all(&work_dir)?;
+        let opts = format!(
+            "lowerdir={},upperdir={},workdir={}",
+            lower_dir.display(),
+            upper_dir.display(),
+            work_dir.display()
+        );
+        let status = Command::new("mount")
+            .args(["-t", "overlay", "overlay", "-o", &opts])
+            .arg(merged_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if status.is_ok_and(|s| s.success()) {
+            return Ok(true);
+        }
+        let _ = fs::remove_dir_all(&upper_dir);
+        let _ = fs::remove_dir_all(&work_dir);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (bundle_dir, prefer_overlayfs);
+
+    clone_tree_cow(lower_dir, merged_dir)?;
+    Ok(false)
+}
+
+fn setup_gvisor_veth_network(
+    slot: u32,
+    host_ip: Ipv4Addr,
+    container_ip: Ipv4Addr,
+    proxy_port: Option<u16>,
+    policy: &NetworkPolicy,
+    bundle_dir: &Path,
+    backend: GVisorNetworkBackend,
+) -> Result<GVisorNetworkAttachment, String> {
+    let netns_name = format!("mbx_gv_{slot}");
+    let netns_path = PathBuf::from(format!("/var/run/netns/{netns_name}"));
+    let host_veth = format!("mbxg{slot}h");
+    let container_veth = format!("mbxg{slot}c");
+    let nft_table = format!("mbx_gv_fw_{slot}");
+    let ruleset_path = bundle_dir.join("nftables.conf");
+
+    let att = GVisorNetworkAttachment {
+        slot,
+        netns_name,
+        netns_path,
+        host_veth,
+        container_veth,
+        host_ip,
+        container_ip,
+        proxy_port,
+        imds_blocked: true,
+        nft_table,
+        ruleset_path: ruleset_path.clone(),
+    };
+
+    let ruleset = render_gvisor_nftables_ruleset(&att, policy)?;
+    fs::write(&ruleset_path, &ruleset)
+        .map_err(|err| format!("write gVisor nftables ruleset: {err}"))?;
+    let meta_bytes = serde_json::to_vec_pretty(&att)
+        .map_err(|err| format!("encode gVisor network metadata: {err}"))?;
+    fs::write(bundle_dir.join("gvisor-network.json"), meta_bytes)
+        .map_err(|err| format!("write gVisor network metadata: {err}"))?;
+
+    if backend == GVisorNetworkBackend::LinuxSystem {
+        apply_linux_gvisor_veth_and_nft(&att, &ruleset)?;
+    }
+
+    Ok(att)
+}
+
+#[cfg(target_os = "linux")]
+fn apply_linux_gvisor_veth_and_nft(
+    att: &GVisorNetworkAttachment,
+    ruleset: &str,
+) -> Result<(), String> {
+    use std::io::Write as _;
+
+    let run_ip = |args: &[&str]| -> Result<(), String> {
+        let out = Command::new("ip")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|err| format!("ip {args:?} spawn failed: {err}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "ip {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(())
+    };
+
+    let host_cidr = format!("{}/30", att.host_ip);
+    let container_cidr = format!("{}/30", att.container_ip);
+    let gw = att.host_ip.to_string();
+
+    let setup_res: Result<(), String> = (|| {
+        run_ip(&["netns", "add", &att.netns_name])?;
+        run_ip(&[
+            "link",
+            "add",
+            &att.host_veth,
+            "type",
+            "veth",
+            "peer",
+            "name",
+            &att.container_veth,
+        ])?;
+        run_ip(&["link", "set", &att.container_veth, "netns", &att.netns_name])?;
+        run_ip(&["addr", "add", &host_cidr, "dev", &att.host_veth])?;
+        run_ip(&["link", "set", &att.host_veth, "up"])?;
+        run_ip(&["-n", &att.netns_name, "link", "set", "lo", "up"])?;
+        run_ip(&[
+            "-n",
+            &att.netns_name,
+            "link",
+            "set",
+            &att.container_veth,
+            "name",
+            "eth0",
+        ])?;
+        run_ip(&[
+            "-n",
+            &att.netns_name,
+            "addr",
+            "add",
+            &container_cidr,
+            "dev",
+            "eth0",
+        ])?;
+        run_ip(&["-n", &att.netns_name, "link", "set", "eth0", "up"])?;
+        run_ip(&[
+            "-n",
+            &att.netns_name,
+            "route",
+            "add",
+            "default",
+            "via",
+            &gw,
+            "dev",
+            "eth0",
+        ])?;
+
+        let mut nft = Command::new("nft")
+            .args(["-f", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|err| format!("spawn nft: {err}"))?;
+        if let Some(mut stdin) = nft.stdin.take() {
+            stdin
+                .write_all(ruleset.as_bytes())
+                .map_err(|err| format!("write nft stdin: {err}"))?;
+        }
+        let out = nft
+            .wait_with_output()
+            .map_err(|err| format!("wait nft: {err}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "nft apply failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = setup_res {
+        teardown_gvisor_veth_network(att, GVisorNetworkBackend::LinuxSystem);
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn apply_linux_gvisor_veth_and_nft(
+    _att: &GVisorNetworkAttachment,
+    _ruleset: &str,
+) -> Result<(), String> {
+    Err(
+        "GVisorNetworkBackend::LinuxSystem requires Linux; use GVisorNetworkBackend::DryRun on non-Linux hosts"
+            .to_owned(),
+    )
+}
+
+fn teardown_gvisor_veth_network(att: &GVisorNetworkAttachment, backend: GVisorNetworkBackend) {
+    #[cfg(target_os = "linux")]
+    if backend == GVisorNetworkBackend::LinuxSystem {
+        let _ = Command::new("nft")
+            .args(["delete", "table", "inet", &att.nft_table])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = Command::new("ip")
+            .args(["link", "del", &att.host_veth])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = Command::new("ip")
+            .args(["netns", "delete", &att.netns_name])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (att, backend);
+}
+
+fn write_gvisor_resolv_conf(rootfs_dir: &Path) -> Result<(), GVisorRuntimeError> {
+    let etc = rootfs_dir.join("etc");
+    fs::create_dir_all(&etc)?;
+    let mut content = String::new();
+    for ns in DEFAULT_DNS_SERVERS {
+        let _ = writeln!(content, "nameserver {ns}");
+    }
+    fs::write(etc.join("resolv.conf"), content)?;
+    Ok(())
+}
+
+fn write_gvisor_oci_metadata_to_rootfs(
+    rootfs_dir: &Path,
+    meta: &TemplateOciMetadata,
+) -> Result<(), GVisorRuntimeError> {
+    let dir = rootfs_dir.join("etc/mabox");
+    fs::create_dir_all(&dir)?;
+    let encoded = serde_json::to_vec_pretty(meta)
+        .map_err(|err| GVisorRuntimeError::InvalidBundle(err.to_string()))?;
+    fs::write(dir.join("image-config.json"), encoded)?;
+    Ok(())
+}
+
+fn unpack_gvisor_tar_safely(tar_path: &Path, dest_dir: &Path) -> Result<(), GVisorRuntimeError> {
+    let file = fs::File::open(tar_path)?;
+    let mut archive = tar::Archive::new(file);
+    for entry_res in archive.entries()? {
+        let mut entry = entry_res?;
+        let rel = entry.path()?.into_owned();
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
+        {
+            return Err(GVisorRuntimeError::Fs(format!(
+                "CAS tar entry escapes rootfs: {}",
+                rel.display()
+            )));
+        }
+        let target = dest_dir.join(&rel);
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_dir() {
+            fs::create_dir_all(&target)?;
+        } else if entry_type.is_file() {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mode = entry.header().mode().ok();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data)?;
+            fs::write(&target, &data)?;
+            #[cfg(unix)]
+            if let Some(m) = mode {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = fs::set_permissions(&target, fs::Permissions::from_mode(m & 0o7777));
+            }
+            #[cfg(not(unix))]
+            let _ = mode;
+        } else if entry_type.is_symlink() {
+            #[cfg(unix)]
+            if let Ok(Some(link_target)) = entry.link_name() {
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let _ = fs::remove_file(&target);
+                let _ = std::os::unix::fs::symlink(link_target.as_ref(), &target);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn copy_gvisor_tree_cow_with_hides(
+    src: &Path,
+    dst: &Path,
+    hide_paths: &[String],
+) -> Result<(), GVisorRuntimeError> {
+    let hides: Vec<String> = hide_paths
+        .iter()
+        .map(|h| {
+            h.trim()
+                .trim_start_matches("./")
+                .trim_matches('/')
+                .to_owned()
+        })
+        .filter(|h| !h.is_empty())
+        .collect();
+    copy_gvisor_tree_cow_with_hides_inner(src, dst, Path::new(""), &hides)
+}
+
+fn copy_gvisor_tree_cow_with_hides_inner(
+    src: &Path,
+    dst: &Path,
+    rel_prefix: &Path,
+    hides: &[String],
+) -> Result<(), GVisorRuntimeError> {
+    fs::create_dir_all(dst)?;
+    for item in fs::read_dir(src)? {
+        let item = item?;
+        let name = item.file_name();
+        let rel = rel_prefix.join(&name);
+        let rel_slash = rel.to_string_lossy().replace('\\', "/");
+        if hides
+            .iter()
+            .any(|h| rel_slash == *h || rel_slash.starts_with(&format!("{h}/")))
+        {
+            continue;
+        }
+        let src_path = item.path();
+        let dst_path = dst.join(&name);
+        let meta = fs::symlink_metadata(&src_path)?;
+        let ft = meta.file_type();
+        if ft.is_dir() {
+            copy_gvisor_tree_cow_with_hides_inner(&src_path, &dst_path, &rel, hides)?;
+        } else if ft.is_file() {
+            clone_file_cow(&src_path, &dst_path)?;
+            let _ = fs::set_permissions(&dst_path, meta.permissions());
+        } else if ft.is_symlink() {
+            #[cfg(unix)]
+            {
+                let target = fs::read_link(&src_path)?;
+                std::os::unix::fs::symlink(target, &dst_path)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2149,5 +4100,530 @@ mod tests {
         }));
         let devs = oci["linux"]["devices"].as_array().unwrap();
         assert!(devs.iter().any(|d| d["path"] == "/dev/fuse"));
+    }
+
+    #[cfg(unix)]
+    fn write_mock_runsc(dir: &Path, log_file: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mock_bin = dir.join("mock-runsc.sh");
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> {}\nfor a in \"$@\"; do\n  case \"$a\" in\n    exec)\n      echo \"gvisor-exec-ok\"\n      exit 0\n      ;;\n  esac\ndone\nexit 0\n",
+            log_file.display()
+        );
+        fs::write(&mock_bin, script).expect("write mock runsc");
+        fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+        mock_bin
+    }
+
+    fn build_local_oci_layout(
+        dir: &Path,
+        entrypoint: &[&str],
+        cmd: &[&str],
+        user: Option<&str>,
+        working_dir: &str,
+        files: &[(&str, &[u8])],
+    ) -> PathBuf {
+        use mabox_storage::Digest;
+
+        let layout = dir.join("oci-layout");
+        let blobs = layout.join("blobs/sha256");
+        fs::create_dir_all(&blobs).expect("mkdir blobs");
+        fs::write(
+            layout.join("oci-layout"),
+            r#"{"imageLayoutVersion":"1.0.0"}"#,
+        )
+        .expect("oci-layout marker");
+
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            for (rel, content) in files {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(content.len() as u64);
+                header.set_mode(0o755);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, rel, *content)
+                    .expect("append tar entry");
+            }
+            builder.finish().expect("finish tar");
+        }
+        let layer_digest = Digest::from_bytes(&tar_bytes).as_str().to_owned();
+        fs::write(blobs.join(&layer_digest), &tar_bytes).expect("write layer blob");
+
+        let config_json = json!({
+            "architecture": OciPlatform::host_linux().architecture,
+            "os": "linux",
+            "config": {
+                "Env": ["MODEL_ENV=fp16", "PATH=/usr/local/bin:/usr/bin:/bin"],
+                "Entrypoint": entrypoint,
+                "Cmd": cmd,
+                "WorkingDir": working_dir,
+                "User": user.unwrap_or("")
+            },
+            "rootfs": {
+                "type": "layers",
+                "diff_ids": [format!("sha256:{layer_digest}")]
+            }
+        });
+        let config_bytes = serde_json::to_vec(&config_json).expect("encode cfg");
+        let config_digest = Digest::from_bytes(&config_bytes).as_str().to_owned();
+        fs::write(blobs.join(&config_digest), &config_bytes).expect("write cfg blob");
+
+        let manifest_json = json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": format!("sha256:{config_digest}"),
+                "size": config_bytes.len()
+            },
+            "layers": [
+                {
+                    "mediaType": "application/vnd.oci.image.layer.v1.tar",
+                    "digest": format!("sha256:{layer_digest}"),
+                    "size": tar_bytes.len()
+                }
+            ]
+        });
+        let manifest_bytes = serde_json::to_vec(&manifest_json).expect("encode manifest");
+        let manifest_digest = Digest::from_bytes(&manifest_bytes).as_str().to_owned();
+        fs::write(blobs.join(&manifest_digest), &manifest_bytes).expect("write manifest blob");
+
+        let index_json = json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [
+                {
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "digest": format!("sha256:{manifest_digest}"),
+                    "size": manifest_bytes.len(),
+                    "platform": {
+                        "architecture": OciPlatform::host_linux().architecture,
+                        "os": "linux"
+                    }
+                }
+            ]
+        });
+        fs::write(
+            layout.join("index.json"),
+            serde_json::to_vec_pretty(&index_json).expect("encode index"),
+        )
+        .expect("write index.json");
+        layout
+    }
+
+    #[test]
+    fn gvisor_nftables_unconditionally_blocks_imds_even_with_allow_private_ips() {
+        use mabox_control::NetworkRule;
+
+        let (host_ip, container_ip) = allocate_gvisor_slot_ips(1).expect("slot 1 ips");
+        assert_eq!(host_ip, Ipv4Addr::new(10, 201, 0, 5));
+        assert_eq!(container_ip, Ipv4Addr::new(10, 201, 0, 6));
+        assert!(allocate_gvisor_slot_ips(0).is_err());
+
+        let att = GVisorNetworkAttachment {
+            slot: 1,
+            netns_name: "mbx_gv_1".to_owned(),
+            netns_path: PathBuf::from("/var/run/netns/mbx_gv_1"),
+            host_veth: "mbxg1h".to_owned(),
+            container_veth: "mbxg1c".to_owned(),
+            host_ip,
+            container_ip,
+            proxy_port: Some(19443),
+            imds_blocked: true,
+            nft_table: "mbx_gv_fw_1".to_owned(),
+            ruleset_path: PathBuf::from("/tmp/nftables.conf"),
+        };
+        let policy = NetworkPolicy {
+            default_egress: NetworkAction::Deny,
+            default_ingress: NetworkAction::Deny,
+            allowed_hosts: vec!["huggingface.co".to_owned()],
+            blocked_hosts: Vec::new(),
+            allow_private_ips: true,
+            rules: vec![NetworkRule {
+                direction: NetworkDirection::Egress,
+                cidr: "198.51.100.0/24".to_owned(),
+                protocol: "tcp".to_owned(),
+                port_start: 443,
+                port_end: 443,
+                action: NetworkAction::Allow,
+            }],
+            mode: mabox_control::NetworkMode::Tap,
+        };
+
+        let rules = render_gvisor_nftables_ruleset(&att, &policy).expect("render rules");
+        assert!(rules.contains("ip daddr 169.254.169.254 drop"));
+        assert!(rules.contains("ip daddr 169.254.0.0/16 drop"));
+        assert!(rules.contains("ip6 daddr fe80::/10 drop"));
+        assert!(rules.contains("ip daddr 10.201.0.5 tcp dport 19443 accept"));
+        assert!(rules.contains("oifname \"mbxg1h\" ip daddr 10.201.0.6 accept"));
+        assert!(rules.contains("ip daddr 198.51.100.0/24 tcp dport 443 accept"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn gvisor_oci_layout_gpu_serverless_proxy_mounts_and_distroless_pause() {
+        use mabox_control::{MountSpec, SecretBinding};
+
+        let root = temp_dir("mabox-gvisor-oci-full");
+        let log_file = root.join("runsc.log");
+        let mock_bin = write_mock_runsc(&root, &log_file);
+        let pause_bin = root.join("mabox-pause");
+        fs::write(&pause_bin, b"#!/bin/sh\nsleep 3600\n").expect("write pause");
+
+        let layout_dir = build_local_oci_layout(
+            &root,
+            &["/usr/bin/python3", "-m"],
+            &["vllm.entrypoints.openai.api_server", "--port", "8080"],
+            Some("1000:1000"),
+            "/srv/infer",
+            &[("srv/infer/model.txt", b"weights-ready\n")],
+        );
+        let oci_ref = format!("oci-layout://{}", layout_dir.display());
+
+        let cfg = GVisorRuntimeConfig::for_cloud_oci(&mock_bin, &root, root.join("state"))
+            .with_capacity(4, 8192)
+            .with_gpus(1, vec!["gpu-0".to_owned()])
+            .with_pause_bin(&pause_bin)
+            .with_network_backend(GVisorNetworkBackend::DryRun)
+            .with_secret_override("vault://hf", "hf_super_secret_do_not_expose");
+
+        let mut rt = GVisorRuntime::new(cfg);
+
+        // 1) Launch GPU HTTP Serverless Service from arbitrary OCI layout.
+        let mut svc_policy = SandboxPolicy {
+            cpu_millicores: Some(1500),
+            gpu_count: 1,
+            ..SandboxPolicy::default()
+        };
+        svc_policy
+            .labels
+            .insert("mabox.service_id".to_owned(), "llama-infer".to_owned());
+        svc_policy
+            .labels
+            .insert("mabox.service_port".to_owned(), "8080".to_owned());
+        svc_policy
+            .network
+            .allowed_hosts
+            .push("huggingface.co".to_owned());
+        svc_policy.secrets.push(SecretBinding {
+            env_name: "HF_TOKEN".to_owned(),
+            placeholder: "mabox_hf_placeholder".to_owned(),
+            secret_ref: "vault://hf".to_owned(),
+            allowed_hosts: vec!["huggingface.co".to_owned()],
+        });
+        svc_policy.mounts.push(MountSpec {
+            name: "weights-cache".to_owned(),
+            kind: MountKind::Volume,
+            source: "hf-weights-cache".to_owned(),
+            mount_path: "/root/.cache/huggingface".to_owned(),
+            read_only: false,
+            write_mode: MountWriteMode::ReadWrite,
+            hide_paths: Vec::new(),
+            volume_digest: None,
+            volume_size_mib: None,
+        });
+        svc_policy.mounts.push(MountSpec {
+            name: "shm-scratch".to_owned(),
+            kind: MountKind::Memory,
+            source: String::new(),
+            mount_path: "/cache/tmp".to_owned(),
+            read_only: false,
+            write_mode: MountWriteMode::ReadWrite,
+            hide_paths: Vec::new(),
+            volume_digest: None,
+            volume_size_mib: None,
+        });
+
+        let spec = SandboxSpec {
+            image_ref: oci_ref.clone(),
+            vcpu_count: 2,
+            memory_mib: 2048,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        let svc_id = SandboxId::new("sb-gv-svc-1").expect("svc id");
+        rt.launch_with_policy(&svc_id, &spec, &svc_policy)
+            .expect("launch gpu serverless");
+
+        assert_eq!(rt.available_gpus(), 0);
+        let net = rt.network_attachment(&svc_id).expect("veth attachment");
+        assert!(net.imds_blocked);
+        assert!(net.proxy_port.is_some());
+        assert_eq!(
+            rt.ingress_target(&svc_id),
+            Some(SandboxIngressTarget::DirectTcp {
+                host_ip: IpAddr::V4(net.container_ip),
+            })
+        );
+
+        let bundle_dir = rt.state_dir().join("bundles").join(svc_id.as_str());
+        let cfg_raw = fs::read_to_string(bundle_dir.join("config.json")).expect("read config.json");
+        // Zero plaintext secret leakage into OCI config.json!
+        assert!(!cfg_raw.contains("hf_super_secret_do_not_expose"));
+        assert!(cfg_raw.contains("HF_TOKEN=mabox_hf_placeholder"));
+
+        let cfg_doc: Value = serde_json::from_str(&cfg_raw).expect("parse config.json");
+        assert_eq!(
+            cfg_doc["process"]["args"],
+            json!([
+                "/usr/bin/python3",
+                "-m",
+                "vllm.entrypoints.openai.api_server",
+                "--port",
+                "8080"
+            ])
+        );
+        assert_eq!(cfg_doc["process"]["cwd"], "/srv/infer");
+        assert_eq!(cfg_doc["process"]["user"]["uid"], 1000);
+        assert_eq!(cfg_doc["process"]["user"]["gid"], 1000);
+        assert_eq!(cfg_doc["root"]["readonly"], false);
+
+        let envs = cfg_doc["process"]["env"].as_array().expect("env array");
+        assert!(envs.iter().any(|v| v == "MODEL_ENV=fp16"));
+        assert!(envs.iter().any(|v| v == "PORT=8080"));
+        assert!(envs.iter().any(|v| v == "NVIDIA_VISIBLE_DEVICES=gpu-0"));
+        assert!(envs.iter().any(|v| {
+            v.as_str()
+                .is_some_and(|s| s.starts_with("HTTPS_PROXY=http://10.201."))
+        }));
+        assert!(
+            envs.iter()
+                .any(|v| v == "SSL_CERT_FILE=/etc/mabox/proxy-ca.pem")
+        );
+
+        let mounts = cfg_doc["mounts"].as_array().expect("mounts");
+        assert!(
+            mounts
+                .iter()
+                .any(|m| m["destination"] == "/root/.cache/huggingface")
+        );
+        assert!(
+            mounts
+                .iter()
+                .any(|m| m["destination"] == "/cache/tmp" && m["type"] == "tmpfs")
+        );
+
+        let nft_rules = fs::read_to_string(&net.ruleset_path).expect("read nftables.conf");
+        assert!(nft_rules.contains("ip daddr 169.254.169.254 drop"));
+        assert!(bundle_dir.join("rootfs/etc/mabox/proxy-ca.pem").is_file());
+
+        // 2) Launch a CPU distroless/scratch CI sandbox (no service_id, no /bin/sh) -> uses /.mabox/pause!
+        let ci_id = SandboxId::new("sb-gv-ci-1").expect("ci id");
+        let ci_policy = SandboxPolicy {
+            cpu_millicores: Some(500),
+            ..SandboxPolicy::default()
+        };
+        rt.launch_with_policy(&ci_id, &spec, &ci_policy)
+            .expect("launch distroless ci");
+        let ci_cfg: Value = serde_json::from_str(
+            &fs::read_to_string(
+                rt.state_dir()
+                    .join("bundles")
+                    .join(ci_id.as_str())
+                    .join("config.json"),
+            )
+            .expect("read ci config"),
+        )
+        .expect("parse ci config");
+        assert_eq!(ci_cfg["process"]["args"], json!(["/.mabox/pause"]));
+        let ci_mounts = ci_cfg["mounts"].as_array().expect("ci mounts");
+        assert!(
+            ci_mounts
+                .iter()
+                .any(|m| m["destination"] == "/.mabox/pause")
+        );
+
+        let inv_log = fs::read_to_string(&log_file).expect("read log");
+        assert!(inv_log.contains("--network=sandbox"));
+        assert!(inv_log.contains("--nvproxy"));
+
+        rt.destroy(&svc_id).expect("destroy svc");
+        rt.destroy(&ci_id).expect("destroy ci");
+        assert_eq!(rt.available_gpus(), 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gvisor_build_template_packs_cas_tar_and_launches_with_oci_metadata() {
+        let root = temp_dir("mabox-gvisor-tmpl");
+        let log_file = root.join("runsc.log");
+        let mock_bin = write_mock_runsc(&root, &log_file);
+
+        let layout_dir = build_local_oci_layout(
+            &root,
+            &["/usr/local/bin/app"],
+            &["--serve"],
+            Some("1001:1001"),
+            "/opt/app",
+            &[("opt/app/README.txt", b"baked-by-gvisor\n")],
+        );
+        let oci_ref = format!("oci-layout://{}", layout_dir.display());
+
+        let cfg = GVisorRuntimeConfig::for_cloud_oci(&mock_bin, &root, root.join("state"))
+            .with_capacity(2, 4096)
+            .with_network_backend(GVisorNetworkBackend::DryRun);
+        let mut rt = GVisorRuntime::new(cfg);
+
+        let tmpl_spec = TemplateSpec {
+            base_image: oci_ref,
+            steps: vec![mabox_control::TemplateBuildStep::Env {
+                vars: BTreeMap::from([("GVISOR_BAKED".to_owned(), "yes".to_owned())]),
+            }],
+            vcpu_count: 1,
+            memory_mib: 512,
+            disk_size_mib: None,
+            arch: OciPlatform::host_linux().architecture,
+            pool: "gvisor-serverless".to_owned(),
+            build_network_allowed_hosts: Vec::new(),
+            registry_auth_ref: None,
+            bake_snapshot: false,
+            profile: None,
+            auto_prewarm: false,
+            prewarm_replicas: None,
+        };
+        let outcome = rt
+            .build_template("acme", "infer-api", 1, &tmpl_spec)
+            .expect("build template");
+        let rootfs_digest = outcome.rootfs_digest.as_deref().expect("cas rootfs digest");
+        assert_eq!(outcome.oci_metadata.entrypoint, vec!["/usr/local/bin/app"]);
+        assert_eq!(outcome.oci_metadata.cmd, vec!["--serve"]);
+        assert_eq!(
+            outcome.oci_metadata.working_dir.as_deref(),
+            Some("/opt/app")
+        );
+        assert_eq!(
+            outcome
+                .oci_metadata
+                .env
+                .get("GVISOR_BAKED")
+                .map(String::as_str),
+            Some("yes")
+        );
+
+        // Launch a Serverless Service directly from `cas://<rootfs_digest>`.
+        let sb_id = SandboxId::new("sb-gv-cas-1").expect("cas sb id");
+        let mut svc_policy = SandboxPolicy::default();
+        svc_policy
+            .labels
+            .insert("mabox.service_id".to_owned(), "infer-api".to_owned());
+        let cas_spec = SandboxSpec {
+            image_ref: format!("cas://{rootfs_digest}"),
+            vcpu_count: 1,
+            memory_mib: 512,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        rt.launch_with_policy(&sb_id, &cas_spec, &svc_policy)
+            .expect("launch from cas tar");
+
+        let cfg_doc: Value = serde_json::from_str(
+            &fs::read_to_string(
+                rt.state_dir()
+                    .join("bundles")
+                    .join(sb_id.as_str())
+                    .join("config.json"),
+            )
+            .expect("read cas config"),
+        )
+        .expect("parse cas config");
+        assert_eq!(
+            cfg_doc["process"]["args"],
+            json!(["/usr/local/bin/app", "--serve"])
+        );
+        assert_eq!(cfg_doc["process"]["cwd"], "/opt/app");
+        assert_eq!(cfg_doc["process"]["user"]["uid"], 1001);
+        let cas_envs = cfg_doc["process"]["env"].as_array().expect("cas env");
+        assert!(cas_envs.iter().any(|v| v == "GVISOR_BAKED=yes"));
+
+        let readme = rt
+            .exec_handle(&sb_id)
+            .expect("exec handle")
+            .read_file("/opt/app/README.txt", None)
+            .expect("read baked file");
+        assert_eq!(readme.data, b"baked-by-gvisor\n");
+
+        rt.destroy(&sb_id).expect("destroy cas sandbox");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gvisor_cross_node_cas_volume_publish_and_hydrate() {
+        use mabox_control::MountSpec;
+
+        let root = temp_dir("mabox-gvisor-vol-sync");
+        let log_file = root.join("runsc.log");
+        let mock_bin = write_mock_runsc(&root, &log_file);
+        let base_rootfs = root.join("base-rootfs");
+        fs::create_dir_all(base_rootfs.join("etc")).expect("mkdir etc");
+        let shared_cas = LayerStore::open_local_fs(root.join("shared-cas"));
+
+        let mut cfg_a = GVisorRuntimeConfig::new(&mock_bin, &root, root.join("node-a"))
+            .with_capacity(2, 2048)
+            .with_storage(shared_cas.clone());
+        cfg_a.default_rootfs_dir = Some(base_rootfs.clone());
+        let mut rt_a = GVisorRuntime::new(cfg_a);
+
+        let mut pol_a = SandboxPolicy::default();
+        pol_a.mounts.push(MountSpec {
+            name: "weights".to_owned(),
+            kind: MountKind::Volume,
+            source: "hf-model-cache".to_owned(),
+            mount_path: "/models".to_owned(),
+            read_only: false,
+            write_mode: MountWriteMode::ReadWrite,
+            hide_paths: Vec::new(),
+            volume_digest: None,
+            volume_size_mib: None,
+        });
+        let spec = SandboxSpec {
+            image_ref: "python:3.12".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 512,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        let sb_a = SandboxId::new("sb-gv-vol-a").expect("sb-a");
+        rt_a.launch_with_policy(&sb_a, &spec, &pol_a)
+            .expect("launch node-a");
+        fs::write(
+            root.join("node-a/volumes/hf-model-cache/weights.safetensors"),
+            b"tensor-v1",
+        )
+        .expect("write weights");
+        rt_a.destroy(&sb_a).expect("destroy node-a");
+
+        let syncs = rt_a.take_last_volume_syncs(&sb_a);
+        assert_eq!(syncs.len(), 1);
+        assert_eq!(syncs[0].0, "hf-model-cache");
+        let published_digest = syncs[0].1.clone();
+
+        // Brand-new Node B hydrates the exact model cache volume from shared CAS!
+        let mut cfg_b = GVisorRuntimeConfig::new(&mock_bin, &root, root.join("node-b"))
+            .with_capacity(2, 2048)
+            .with_storage(shared_cas);
+        cfg_b.default_rootfs_dir = Some(base_rootfs);
+        let mut rt_b = GVisorRuntime::new(cfg_b);
+        let mut pol_b = pol_a;
+        pol_b.mounts[0].volume_digest = Some(published_digest);
+        let sb_b = SandboxId::new("sb-gv-vol-b").expect("sb-b");
+        rt_b.launch_with_policy(&sb_b, &spec, &pol_b)
+            .expect("launch node-b");
+
+        let hydrated = fs::read(root.join("node-b/volumes/hf-model-cache/weights.safetensors"))
+            .expect("hydrated weights on node-b");
+        assert_eq!(hydrated, b"tensor-v1");
+
+        rt_b.destroy(&sb_b).expect("destroy node-b");
+        let _ = fs::remove_dir_all(&root);
     }
 }

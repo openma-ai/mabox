@@ -1134,7 +1134,10 @@ impl RuntimeControl for CrunRuntime {
             let tenant_id = tenant.unwrap_or("default");
             let empty_secrets = HashMap::new();
             for mount in &policy.mounts {
-                if mount.kind == MountKind::ObjectStore {
+                if matches!(
+                    mount.kind,
+                    MountKind::ObjectStore | MountKind::OciImage | MountKind::VirtualFs
+                ) {
                     match vfs_mgr.attach_mount_spec(
                         &id_str,
                         tenant_id,

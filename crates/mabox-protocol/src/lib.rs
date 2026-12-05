@@ -83,6 +83,17 @@ pub const HOST_PROXY_VSOCK_PORT: u32 = 1025;
 pub const GUEST_INGRESS_VSOCK_PORT: u32 = 1026;
 /// Standard interactive guest PTY Virtio-VSOCK port (`mabox shell`).
 pub const GUEST_PTY_VSOCK_PORT: u32 = 1027;
+/// Standard host-managed VFS `FUSE-over-vsock` bridge port (ADR-015 Phase 2).
+pub const GUEST_VFS_VSOCK_PORT: u32 = 1028;
+
+/// Maximum payload size for a single `FUSE-over-vsock` multiplexed frame (`2 MiB`,
+/// supporting `1 MiB` FUSE reads/writes plus headers).
+pub const MAX_VFS_VSOCK_FRAME_BYTES: u32 = 2 * 1024 * 1024;
+/// Maximum concurrent in-flight FUSE requests per `FUSE-over-vsock` bridge.
+pub const VFS_VSOCK_MAX_IN_FLIGHT: usize = 64;
+/// Hard disconnect timeout (seconds) after which the guest bridge aborts `/dev/fuse`
+/// to prevent indefinite D-state hangs if the host disappears permanently.
+pub const VFS_VSOCK_DISCONNECT_ABORT_SECS: u64 = 30;
 
 /// Maximum payload size for a single interactive PTY stream frame (256 KiB).
 pub const MAX_PTY_FRAME_BYTES: u32 = 256 * 1024;
@@ -213,6 +224,325 @@ pub fn read_pty_frame_opt<R: Read>(reader: &mut R) -> io::Result<Option<PtyFrame
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unknown PTY frame tag {other}"),
+            ));
+        }
+    };
+    Ok(Some(frame))
+}
+
+/// Pure-binary multiplexed frame exchanged between the host `mabox-vfs` bridge
+/// and `mabox-guest-agent` over [`GUEST_VFS_VSOCK_PORT`] (`1028`, ADR-015 §5.1).
+///
+/// Wire encoding: `[tag: u8][mount_id: u32 BE][len: u32 BE][payload: len bytes]`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum VfsVsockFrame {
+    /// Raw Linux FUSE kernel request read from guest `/dev/fuse` (guest -> host).
+    FuseRequest { mount_id: u32, raw_fuse: Vec<u8> },
+    /// Raw Linux FUSE kernel reply to write back to guest `/dev/fuse` (host -> guest).
+    FuseResponse { mount_id: u32, raw_fuse: Vec<u8> },
+    /// Requests the guest bridge to mount a new `/dev/fuse` target (host -> guest).
+    MountAttach {
+        mount_id: u32,
+        mount_path: String,
+        read_only: bool,
+    },
+    /// Guest acknowledgment for [`Self::MountAttach`] (guest -> host).
+    MountAttachAck {
+        mount_id: u32,
+        ok: bool,
+        error: Option<String>,
+    },
+    /// Requests the guest bridge to detach and unmount `mount_id` (host -> guest).
+    MountDetach { mount_id: u32 },
+    /// Guest acknowledgment for [`Self::MountDetach`] (guest -> host).
+    MountDetachAck {
+        mount_id: u32,
+        ok: bool,
+        error: Option<String>,
+    },
+    /// Sent by host before Firecracker Pause/Snapshot so the guest drains in-flight
+    /// FUSE requests while keeping `/dev/fuse` file descriptors open (host -> guest).
+    QuiesceReq { fence_token: u64 },
+    /// Guest confirmation that in-flight requests are drained and mounts are quiescent.
+    QuiesceAck {
+        drained_in_flight: u32,
+        active_mounts: Vec<u32>,
+    },
+    /// Sent by host immediately after Resume/Fork/Cross-Node Restore to rebind
+    /// surviving guest `/dev/fuse` descriptors without dropping open FDs (host -> guest).
+    PostRestoreHandshake {
+        generation: u64,
+        fence_token: u64,
+        expected_mounts: Vec<u32>,
+    },
+    /// Guest confirmation listing surviving vs missing mount IDs after reconnect.
+    PostRestoreAck {
+        restored_mounts: Vec<u32>,
+        missing_mounts: Vec<u32>,
+    },
+}
+
+const VFS_TAG_FUSE_REQ: u8 = 1;
+const VFS_TAG_FUSE_RESP: u8 = 2;
+const VFS_TAG_MOUNT_ATTACH: u8 = 3;
+const VFS_TAG_MOUNT_ATTACH_ACK: u8 = 4;
+const VFS_TAG_MOUNT_DETACH: u8 = 5;
+const VFS_TAG_MOUNT_DETACH_ACK: u8 = 6;
+const VFS_TAG_QUIESCE_REQ: u8 = 7;
+const VFS_TAG_QUIESCE_ACK: u8 = 8;
+const VFS_TAG_POST_RESTORE_REQ: u8 = 9;
+const VFS_TAG_POST_RESTORE_ACK: u8 = 10;
+
+#[derive(Serialize, Deserialize)]
+struct VfsAttachWire {
+    mount_path: String,
+    read_only: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct VfsAckWire {
+    ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct VfsQuiesceAckWire {
+    drained_in_flight: u32,
+    active_mounts: Vec<u32>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct VfsPostRestoreReqWire {
+    generation: u64,
+    fence_token: u64,
+    expected_mounts: Vec<u32>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct VfsPostRestoreAckWire {
+    restored_mounts: Vec<u32>,
+    missing_mounts: Vec<u32>,
+}
+
+/// Writes one multiplexed [`VfsVsockFrame`] onto `writer` (`[tag:1][mount_id:4][len:4][payload]`).
+///
+/// # Errors
+///
+/// Returns [`io::Error`] if encoding exceeds [`MAX_VFS_VSOCK_FRAME_BYTES`] or writing fails.
+#[allow(clippy::too_many_lines)]
+pub fn write_vfs_vsock_frame<W: Write>(writer: &mut W, frame: &VfsVsockFrame) -> io::Result<()> {
+    let (tag, mount_id, payload): (u8, u32, Vec<u8>) = match frame {
+        VfsVsockFrame::FuseRequest { mount_id, raw_fuse } => {
+            (VFS_TAG_FUSE_REQ, *mount_id, raw_fuse.clone())
+        }
+        VfsVsockFrame::FuseResponse { mount_id, raw_fuse } => {
+            (VFS_TAG_FUSE_RESP, *mount_id, raw_fuse.clone())
+        }
+        VfsVsockFrame::MountAttach {
+            mount_id,
+            mount_path,
+            read_only,
+        } => {
+            let bytes = serde_json::to_vec(&VfsAttachWire {
+                mount_path: mount_path.clone(),
+                read_only: *read_only,
+            })
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+            (VFS_TAG_MOUNT_ATTACH, *mount_id, bytes)
+        }
+        VfsVsockFrame::MountAttachAck {
+            mount_id,
+            ok,
+            error,
+        } => {
+            let bytes = serde_json::to_vec(&VfsAckWire {
+                ok: *ok,
+                error: error.clone(),
+            })
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+            (VFS_TAG_MOUNT_ATTACH_ACK, *mount_id, bytes)
+        }
+        VfsVsockFrame::MountDetach { mount_id } => (VFS_TAG_MOUNT_DETACH, *mount_id, Vec::new()),
+        VfsVsockFrame::MountDetachAck {
+            mount_id,
+            ok,
+            error,
+        } => {
+            let bytes = serde_json::to_vec(&VfsAckWire {
+                ok: *ok,
+                error: error.clone(),
+            })
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+            (VFS_TAG_MOUNT_DETACH_ACK, *mount_id, bytes)
+        }
+        VfsVsockFrame::QuiesceReq { fence_token } => {
+            (VFS_TAG_QUIESCE_REQ, 0, fence_token.to_be_bytes().to_vec())
+        }
+        VfsVsockFrame::QuiesceAck {
+            drained_in_flight,
+            active_mounts,
+        } => {
+            let bytes = serde_json::to_vec(&VfsQuiesceAckWire {
+                drained_in_flight: *drained_in_flight,
+                active_mounts: active_mounts.clone(),
+            })
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+            (VFS_TAG_QUIESCE_ACK, 0, bytes)
+        }
+        VfsVsockFrame::PostRestoreHandshake {
+            generation,
+            fence_token,
+            expected_mounts,
+        } => {
+            let bytes = serde_json::to_vec(&VfsPostRestoreReqWire {
+                generation: *generation,
+                fence_token: *fence_token,
+                expected_mounts: expected_mounts.clone(),
+            })
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+            (VFS_TAG_POST_RESTORE_REQ, 0, bytes)
+        }
+        VfsVsockFrame::PostRestoreAck {
+            restored_mounts,
+            missing_mounts,
+        } => {
+            let bytes = serde_json::to_vec(&VfsPostRestoreAckWire {
+                restored_mounts: restored_mounts.clone(),
+                missing_mounts: missing_mounts.clone(),
+            })
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+            (VFS_TAG_POST_RESTORE_ACK, 0, bytes)
+        }
+    };
+
+    let len = u32::try_from(payload.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "VFS vsock frame exceeds u32::MAX",
+        )
+    })?;
+    if len > MAX_VFS_VSOCK_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("VFS vsock frame size {len} exceeds {MAX_VFS_VSOCK_FRAME_BYTES} bytes"),
+        ));
+    }
+    let mut header = [0_u8; 9];
+    header[0] = tag;
+    header[1..5].copy_from_slice(&mount_id.to_be_bytes());
+    header[5..9].copy_from_slice(&len.to_be_bytes());
+    writer.write_all(&header)?;
+    if !payload.is_empty() {
+        writer.write_all(&payload)?;
+    }
+    writer.flush()
+}
+
+/// Reads the next multiplexed [`VfsVsockFrame`], returning `Ok(None)` on clean EOF.
+///
+/// # Errors
+///
+/// Returns [`io::Error`] if the stream is truncated, malformed, or exceeds [`MAX_VFS_VSOCK_FRAME_BYTES`].
+#[allow(clippy::too_many_lines)]
+pub fn read_vfs_vsock_frame_opt<R: Read>(reader: &mut R) -> io::Result<Option<VfsVsockFrame>> {
+    let mut header = [0_u8; 9];
+    let first = reader.read(&mut header[..1])?;
+    if first == 0 {
+        return Ok(None);
+    }
+    reader.read_exact(&mut header[1..])?;
+    let tag = header[0];
+    let mount_id = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
+    let len = u32::from_be_bytes([header[5], header[6], header[7], header[8]]);
+    if len > MAX_VFS_VSOCK_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("VFS vsock frame size {len} exceeds {MAX_VFS_VSOCK_FRAME_BYTES} bytes"),
+        ));
+    }
+    let mut payload = vec![0_u8; len as usize];
+    if !payload.is_empty() {
+        reader.read_exact(&mut payload)?;
+    }
+    let frame = match tag {
+        VFS_TAG_FUSE_REQ => VfsVsockFrame::FuseRequest {
+            mount_id,
+            raw_fuse: payload,
+        },
+        VFS_TAG_FUSE_RESP => VfsVsockFrame::FuseResponse {
+            mount_id,
+            raw_fuse: payload,
+        },
+        VFS_TAG_MOUNT_ATTACH => {
+            let parsed: VfsAttachWire = serde_json::from_slice(&payload)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+            VfsVsockFrame::MountAttach {
+                mount_id,
+                mount_path: parsed.mount_path,
+                read_only: parsed.read_only,
+            }
+        }
+        VFS_TAG_MOUNT_ATTACH_ACK => {
+            let parsed: VfsAckWire = serde_json::from_slice(&payload)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+            VfsVsockFrame::MountAttachAck {
+                mount_id,
+                ok: parsed.ok,
+                error: parsed.error,
+            }
+        }
+        VFS_TAG_MOUNT_DETACH => VfsVsockFrame::MountDetach { mount_id },
+        VFS_TAG_MOUNT_DETACH_ACK => {
+            let parsed: VfsAckWire = serde_json::from_slice(&payload)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+            VfsVsockFrame::MountDetachAck {
+                mount_id,
+                ok: parsed.ok,
+                error: parsed.error,
+            }
+        }
+        VFS_TAG_QUIESCE_REQ => {
+            if payload.len() != 8 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid QuiesceReq payload length",
+                ));
+            }
+            let fence_token = u64::from_be_bytes(payload[..8].try_into().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid QuiesceReq bytes")
+            })?);
+            VfsVsockFrame::QuiesceReq { fence_token }
+        }
+        VFS_TAG_QUIESCE_ACK => {
+            let parsed: VfsQuiesceAckWire = serde_json::from_slice(&payload)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+            VfsVsockFrame::QuiesceAck {
+                drained_in_flight: parsed.drained_in_flight,
+                active_mounts: parsed.active_mounts,
+            }
+        }
+        VFS_TAG_POST_RESTORE_REQ => {
+            let parsed: VfsPostRestoreReqWire = serde_json::from_slice(&payload)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+            VfsVsockFrame::PostRestoreHandshake {
+                generation: parsed.generation,
+                fence_token: parsed.fence_token,
+                expected_mounts: parsed.expected_mounts,
+            }
+        }
+        VFS_TAG_POST_RESTORE_ACK => {
+            let parsed: VfsPostRestoreAckWire = serde_json::from_slice(&payload)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+            VfsVsockFrame::PostRestoreAck {
+                restored_mounts: parsed.restored_mounts,
+                missing_mounts: parsed.missing_mounts,
+            }
+        }
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unknown VFS vsock frame tag {other}"),
             ));
         }
     };
@@ -738,7 +1068,10 @@ fn invalid_data(error: impl std::error::Error) -> io::Error {
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{DirEntry, Frame, OutputStream, Payload, read_frame, write_frame};
+    use super::{
+        DirEntry, Frame, OutputStream, Payload, VfsVsockFrame, read_frame,
+        read_vfs_vsock_frame_opt, write_frame, write_vfs_vsock_frame,
+    };
 
     #[test]
     fn round_trips_a_binary_output_frame() {
@@ -1174,5 +1507,65 @@ mod tests {
         for expected in &frames {
             assert_eq!(&read_frame(&mut cursor).expect("decode"), expected);
         }
+    }
+
+    #[test]
+    fn vfs_vsock_frames_round_trip_all_variants() {
+        let frames = vec![
+            VfsVsockFrame::FuseRequest {
+                mount_id: 1,
+                raw_fuse: vec![0x28, 0x00, 0x00, 0x00, 0xde, 0xad, 0xbe, 0xef],
+            },
+            VfsVsockFrame::FuseResponse {
+                mount_id: 1,
+                raw_fuse: vec![0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            },
+            VfsVsockFrame::MountAttach {
+                mount_id: 2,
+                mount_path: "/mnt/data".to_owned(),
+                read_only: true,
+            },
+            VfsVsockFrame::MountAttachAck {
+                mount_id: 2,
+                ok: true,
+                error: None,
+            },
+            VfsVsockFrame::MountDetach { mount_id: 2 },
+            VfsVsockFrame::MountDetachAck {
+                mount_id: 2,
+                ok: false,
+                error: Some("EBUSY".to_owned()),
+            },
+            VfsVsockFrame::QuiesceReq { fence_token: 42 },
+            VfsVsockFrame::QuiesceAck {
+                drained_in_flight: 3,
+                active_mounts: vec![1, 2],
+            },
+            VfsVsockFrame::PostRestoreHandshake {
+                generation: 9,
+                fence_token: 43,
+                expected_mounts: vec![1, 2],
+            },
+            VfsVsockFrame::PostRestoreAck {
+                restored_mounts: vec![1],
+                missing_mounts: vec![2],
+            },
+        ];
+
+        let mut wire = Vec::new();
+        for frame in &frames {
+            write_vfs_vsock_frame(&mut wire, frame).expect("encode vfs vsock frame");
+        }
+        let mut cursor = wire.as_slice();
+        for expected in &frames {
+            let decoded = read_vfs_vsock_frame_opt(&mut cursor)
+                .expect("decode vfs vsock frame")
+                .expect("frame present");
+            assert_eq!(&decoded, expected);
+        }
+        assert_eq!(
+            read_vfs_vsock_frame_opt(&mut cursor).expect("clean eof"),
+            None
+        );
     }
 }

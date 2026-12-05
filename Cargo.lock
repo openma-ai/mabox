@@ -2018,6 +2018,8 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "mabox-control",
+ "mabox-oci",
+ "mabox-protocol",
  "ring",
  "rust-s3",
  "serde",

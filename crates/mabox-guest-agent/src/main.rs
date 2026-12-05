@@ -20,6 +20,8 @@ use std::time::Duration;
 
 #[cfg(unix)]
 use mabox_guest_agent::GuestAgent;
+#[cfg(target_os = "linux")]
+use mabox_protocol::GUEST_VFS_VSOCK_PORT;
 #[cfg(unix)]
 use mabox_protocol::{
     GUEST_AGENT_VSOCK_PORT, GUEST_INGRESS_VSOCK_PORT, GUEST_PTY_VSOCK_PORT, HOST_PROXY_VSOCK_PORT,
@@ -103,6 +105,11 @@ enum GuestBootMount {
     VaultBind {
         source_path: String,
         target_path: String,
+    },
+    Vfs {
+        mount_id: u32,
+        mount_path: String,
+        read_only: bool,
     },
 }
 
@@ -198,6 +205,15 @@ fn parse_guest_boot_directives(cmdline: &str) -> GuestBootDirectives {
                         mount_path: (*mount_path).to_owned(),
                         mode: parsed_mode,
                     });
+                }
+                ["vfs", id_raw, mount_path, mode] if mount_path.starts_with('/') => {
+                    if let Ok(mount_id) = id_raw.parse::<u32>() {
+                        out.mounts.push(GuestBootMount::Vfs {
+                            mount_id,
+                            mount_path: (*mount_path).to_owned(),
+                            read_only: *mode == "ro",
+                        });
+                    }
                 }
                 _ => {}
             }
@@ -448,6 +464,11 @@ fn apply_guest_boot_directives() {
                         );
                     }
                 }
+            }
+            GuestBootMount::Vfs { mount_path, .. } => {
+                // Pre-create the mountpoint directory so `MountAttach` over vsock
+                // port 1028 can mount `fuse.mabox-vfs` immediately upon connect.
+                let _ = std::fs::create_dir_all(mount_path);
             }
         }
     }
@@ -851,6 +872,33 @@ fn spawn_pty_listener(agent: GuestAgent) {
     });
 }
 
+#[cfg(target_os = "linux")]
+fn spawn_vfs_bridge_listener() {
+    use mabox_guest_agent::vfs_bridge::{GuestVfsBridge, LinuxDevFuseMounter};
+
+    thread::spawn(move || {
+        let Ok(listener) =
+            VsockListener::bind(&VsockAddr::new(VMADDR_CID_ANY, GUEST_VFS_VSOCK_PORT))
+        else {
+            return;
+        };
+        // One shared bridge instance outlives individual vsock connections so
+        // `/dev/fuse` descriptors survive Pause/Resume/Fork/Restore reconnects.
+        let bridge = Arc::new(GuestVfsBridge::new(Arc::new(LinuxDevFuseMounter)));
+        for incoming in listener.incoming() {
+            let Ok(reader_stream) = incoming else {
+                continue;
+            };
+            let Ok(writer_stream) = reader_stream.try_clone() else {
+                continue;
+            };
+            if let Err(err) = bridge.serve_connection(reader_stream, writer_stream) {
+                eprintln!("mabox guest-agent VFS vsock connection ended: {err}");
+            }
+        }
+    });
+}
+
 #[cfg(unix)]
 fn main() -> io::Result<()> {
     let is_pid1 = bootstrap_pid1_if_needed();
@@ -859,6 +907,8 @@ fn main() -> io::Result<()> {
     spawn_proxy_forwarder();
     spawn_ingress_listener();
     spawn_pty_listener(agent.clone());
+    #[cfg(target_os = "linux")]
+    spawn_vfs_bridge_listener();
 
     if is_pid1 {
         spawn_pid1_orphan_reaper(agent.clone());
@@ -958,6 +1008,8 @@ mod tests {
             mabox.mount=blk:/dev/vdb:/workspace:ephemeral \
             mabox.mount=blk:/dev/vdc:/data:rw \
             mabox.mount=blk:/dev/vdd:/run/mabox-vaults:ro \
+            mabox.mount=vfs:1:/mnt/oss:ro \
+            mabox.mount=vfs:2:/mnt/skills:rw \
             mabox.vault=/run/mabox-vaults/s0:/run/secrets/api-key \
             mabox.net=172.16.0.6/30:172.16.0.5:1.1.1.1,8.8.8.8:1500 \
             mabox.mount=invalid:relative:rw";
@@ -1002,6 +1054,16 @@ mod tests {
                     device: "/dev/vdd".into(),
                     mount_path: "/run/mabox-vaults".into(),
                     mode: GuestBlkMode::ReadOnly,
+                },
+                GuestBootMount::Vfs {
+                    mount_id: 1,
+                    mount_path: "/mnt/oss".into(),
+                    read_only: true,
+                },
+                GuestBootMount::Vfs {
+                    mount_id: 2,
+                    mount_path: "/mnt/skills".into(),
+                    read_only: false,
                 },
                 GuestBootMount::VaultBind {
                     source_path: "/run/mabox-vaults/s0".into(),

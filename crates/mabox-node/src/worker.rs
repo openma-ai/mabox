@@ -3188,16 +3188,19 @@ async fn execute_command_dispatch<T: ControlTransport>(
                                 if let Some(vfs) = &vfs_manager {
                                     let empty_secrets = HashMap::new();
                                     for mount in &dispatch.request.spec.policy.mounts {
-                                        if mount.kind == MountKind::ObjectStore
-                                            && let Err(err) = vfs.attach_mount_spec(
-                                                &sandbox_key,
-                                                &tenant_for_dormant,
-                                                fence_token,
-                                                mount,
-                                                &empty_secrets,
-                                                false,
-                                            )
-                                        {
+                                        if matches!(
+                                            mount.kind,
+                                            MountKind::ObjectStore
+                                                | MountKind::OciImage
+                                                | MountKind::VirtualFs
+                                        ) && let Err(err) = vfs.attach_mount_spec(
+                                            &sandbox_key,
+                                            &tenant_for_dormant,
+                                            fence_token,
+                                            mount,
+                                            &empty_secrets,
+                                            false,
+                                        ) {
                                             vfs.teardown_sandbox(&sandbox_key, None);
                                             handler.unregister(&sandbox_key);
                                             return (

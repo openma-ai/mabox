@@ -2341,6 +2341,9 @@ impl AppleVzRuntime {
                         read_only,
                     });
                 }
+                // Memory mounts are guest tmpfs; host-managed VFS mounts attach inside
+                // the Linux microVM over `GUEST_VFS_VSOCK_PORT` (`1028`, FUSE-over-vsock)
+                // — zero macFUSE required.
                 MountKind::Memory
                 | MountKind::ObjectStore
                 | MountKind::OciImage

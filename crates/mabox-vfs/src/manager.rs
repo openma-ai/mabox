@@ -23,8 +23,11 @@ use crate::backend::VfsObjectStore;
 use crate::cache::{TenantReadCache, VfsCacheConfig};
 use crate::engine::{MaboxVfsEngine, VfsEngineOptions};
 use crate::host_fuse::HostFuseMount;
+use crate::lisafs::LisafsUnixServer;
+use crate::oci_backend::{OciVfsBackend, oci_mount_engine_config};
 use crate::s3_backend::{ResolvedObjectCredentials, S3ObjectStore};
 use crate::ssrf::OutboundEndpointPolicy;
+use crate::virtual_fs::{VirtualFsObjectStoreAdapter, virtual_fs_engine_config};
 
 /// Host bind-mount descriptor produced when preparing VFS mounts for an OCI
 /// container (`crun` / `gVisor`).
@@ -41,6 +44,7 @@ struct MountedVfsEntry {
     normalized_guest_path: String,
     engine: Arc<MaboxVfsEngine>,
     host_fuse: Option<HostFuseMount>,
+    lisafs_server: Option<LisafsUnixServer>,
     staging_dir: PathBuf,
 }
 
@@ -136,6 +140,7 @@ impl SandboxVfsManager {
                 normalized_guest_path,
                 engine,
                 host_fuse,
+                lisafs_server: None,
                 staging_dir,
             },
         );
@@ -181,10 +186,58 @@ impl SandboxVfsManager {
                     mount_host_fuse,
                 )
             }
-            MountKind::OciImage | MountKind::VirtualFs => Err(VfsError::NotSupported(format!(
-                "mount {:?} kind {:?} backend activates in ADR-015 Phase 2/3",
-                mount.name, mount.kind
-            ))),
+            MountKind::OciImage => {
+                let cfg = mount.oci_image.as_ref().ok_or_else(|| {
+                    VfsError::InvalidInput(format!(
+                        "mount {:?} of kind oci_image is missing oci_image config",
+                        mount.name
+                    ))
+                })?;
+                let oci_cache_root = self.work_dir.join("oci-cache");
+                let backend: Arc<dyn VfsObjectStore> = Arc::new(OciVfsBackend::open_image(
+                    cfg,
+                    &self.endpoint_policy,
+                    &oci_cache_root,
+                    secret_overrides,
+                    None,
+                )?);
+                self.attach_engine_with_config(
+                    sandbox_id,
+                    tenant_id,
+                    fence_token,
+                    mount,
+                    oci_mount_engine_config(cfg),
+                    backend,
+                    !cfg.ephemeral_cow,
+                    mount_host_fuse,
+                )
+            }
+            MountKind::VirtualFs => {
+                let cfg = mount.virtual_fs.as_ref().ok_or_else(|| {
+                    VfsError::InvalidInput(format!(
+                        "mount {:?} of kind virtual_fs is missing virtual_fs config",
+                        mount.name
+                    ))
+                })?;
+                let read_only =
+                    mount.read_only || mount.write_mode == mabox_control::MountWriteMode::ReadOnly;
+                let backend: Arc<dyn VfsObjectStore> =
+                    Arc::new(VirtualFsObjectStoreAdapter::from_config(
+                        cfg,
+                        read_only,
+                        &self.endpoint_policy,
+                    )?);
+                self.attach_engine_with_config(
+                    sandbox_id,
+                    tenant_id,
+                    fence_token,
+                    mount,
+                    virtual_fs_engine_config(mount, cfg),
+                    backend,
+                    read_only,
+                    mount_host_fuse,
+                )
+            }
             _ => Ok(None),
         }
     }
@@ -208,6 +261,31 @@ impl SandboxVfsManager {
             .object_store
             .clone()
             .ok_or_else(|| VfsError::InvalidInput("missing object_store config".into()))?;
+        let read_only = mount.read_only || cfg.permissions.is_read_only();
+        self.attach_engine_with_config(
+            sandbox_id,
+            tenant_id,
+            fence_token,
+            mount,
+            cfg,
+            backend,
+            read_only,
+            mount_host_fuse,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attach_engine_with_config(
+        &self,
+        sandbox_id: &str,
+        tenant_id: &str,
+        fence_token: u64,
+        mount: &MountSpec,
+        cfg: mabox_control::ObjectStoreMountConfig,
+        backend: Arc<dyn VfsObjectStore>,
+        read_only: bool,
+        mount_host_fuse: bool,
+    ) -> Result<Option<PreparedHostVfsBind>, VfsError> {
         let staging_dir = self
             .work_dir
             .join("sandboxes")
@@ -220,14 +298,13 @@ impl SandboxVfsManager {
             &mount.mount_path,
             &staging_dir,
             fence_token,
-            cfg.clone(),
+            cfg,
         );
         let engine = Arc::new(MaboxVfsEngine::new(
             opts,
             backend,
             Arc::clone(&self.read_cache),
         )?);
-        let read_only = mount.read_only || cfg.permissions.is_read_only();
 
         let (host_fuse, prepared_bind) = if mount_host_fuse {
             let host_dir = self
@@ -348,8 +425,53 @@ impl SandboxVfsManager {
         engine.flush(fence_token)
     }
 
-    /// Auto-flushes every `BarrierSync` mount attached to `sandbox_id` (invoked
-    /// automatically before sandbox `Pause` and `Destroy`; ADR-015 §3.2).
+    /// Binds direct `gVisor` `lisafs` Unix domain sockets under `socket_dir` for
+    /// all VFS mounts attached to `sandbox_id` (zero extra FUSE hop on L2; ADR-015 Phase 3).
+    ///
+    /// Returns `(mount_name, guest_mount_path, socket_path)` tuples for each bound mount.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VfsError`] if socket creation fails or the host is non-Unix.
+    pub fn bind_lisafs_sockets(
+        &self,
+        sandbox_id: &str,
+        socket_dir: &Path,
+    ) -> Result<Vec<(String, String, PathBuf)>, VfsError> {
+        let mut guard = self
+            .sandboxes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(mounts) = guard.get_mut(sandbox_id) else {
+            return Ok(Vec::new());
+        };
+        let mut bound = Vec::new();
+        for (name, entry) in mounts.iter_mut() {
+            if let Some(existing) = &entry.lisafs_server {
+                bound.push((
+                    name.clone(),
+                    entry.normalized_guest_path.clone(),
+                    existing.socket_path().to_path_buf(),
+                ));
+                continue;
+            }
+            let sock_path = socket_dir.join(format!("lisafs-{name}.sock"));
+            let server = LisafsUnixServer::bind(Arc::clone(&entry.engine), &sock_path)?;
+            bound.push((
+                name.clone(),
+                entry.normalized_guest_path.clone(),
+                server.socket_path().to_path_buf(),
+            ));
+            entry.lisafs_server = Some(server);
+        }
+        Ok(bound)
+    }
+
+    /// Auto-flushes every `BarrierSync` object-store mount attached to `sandbox_id`
+    /// (invoked automatically before sandbox `Pause` and `Destroy`; ADR-015 §3.2).
+    ///
+    /// Ephemeral `CoW` OCI image overlays (`oci://`) are intentionally skipped
+    /// because their writes are sandbox-ephemeral and never pushed to a registry.
     ///
     /// # Errors
     ///
@@ -366,7 +488,11 @@ impl SandboxVfsManager {
                 .unwrap_or_else(PoisonError::into_inner);
             guard.get(sandbox_id).map_or_default(|m| {
                 m.values()
-                    .filter(|e| e.engine.config().sync_mode == VfsSyncMode::BarrierSync)
+                    .filter(|e| {
+                        let cfg = e.engine.config();
+                        cfg.sync_mode == VfsSyncMode::BarrierSync
+                            && !cfg.endpoint.starts_with("oci://")
+                    })
                     .map(|e| Arc::clone(&e.engine))
                     .collect()
             })

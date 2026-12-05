@@ -1,6 +1,6 @@
 # ADR-015: Host-Managed VFS (`mabox-vfs`) and Guest-Side FUSE (`GuestFuse`)
 
-- **Status**: Accepted — Phase 1 In Progress
+- **Status**: Implemented (Phase 1–3)
 - **Date**: 2026-12-05
 - **Prerequisites**: [ADR-014: Abstract Isolation Tiers and Serverless Services](./ADR-014-abstract-isolation-tiers-and-serverless-services.md)
 

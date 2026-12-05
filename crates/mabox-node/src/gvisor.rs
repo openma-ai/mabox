@@ -1421,7 +1421,10 @@ impl GVisorRuntime {
                 .map_or("default", String::as_str);
             let empty_secrets = HashMap::new();
             for mount in &policy.mounts {
-                if mount.kind == MountKind::ObjectStore {
+                if matches!(
+                    mount.kind,
+                    MountKind::ObjectStore | MountKind::OciImage | MountKind::VirtualFs
+                ) {
                     match vfs_mgr.attach_mount_spec(
                         id.as_str(),
                         tenant_id,
@@ -1441,6 +1444,13 @@ impl GVisorRuntime {
                         }
                     }
                 }
+            }
+            // Auto-bind direct `lisafs` Unix domain sockets for zero-FUSE-hop Sentry I/O
+            // on Unix hosts (zero-config Pareto fast path, ADR-015 Phase 3).
+            #[cfg(unix)]
+            {
+                let lisafs_dir = bundle_dir.join("lisafs");
+                let _ = vfs_mgr.bind_lisafs_sockets(id.as_str(), &lisafs_dir);
             }
         }
 

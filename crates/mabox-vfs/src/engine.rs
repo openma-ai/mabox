@@ -24,6 +24,7 @@ use mabox_control::{
     MAX_OBJECT_KEY_BYTES, ObjectStoreMountConfig, VfsDiffEntry, VfsDiffKind, VfsDiffReport,
     VfsFlushReport, VfsInvalidateReport, VfsRollbackReport, VfsSyncMode,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::VfsError;
 use crate::backend::{MultipartUploadHandle, ObjectMeta, UploadedPart, VfsObjectStore};
@@ -124,6 +125,32 @@ pub struct OpenFileResult {
     pub fh: u64,
     pub attr: VfsAttr,
     pub passthrough_backing_path: Option<PathBuf>,
+}
+
+/// Serializable entry in a persisted virtual `InodeTable` (`vfs_state.json`,
+/// ADR-015 Phase 2) so open guest FDs survive Pause/Resume/Fork/Cross-Node Restore.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct VfsInodeSnapshotEntry {
+    pub ino: u64,
+    pub rel_path: String,
+    pub is_dir: bool,
+    #[serde(default)]
+    pub created_in_session: bool,
+}
+
+/// Serializable snapshot of one [`MaboxVfsEngine`]'s virtual inode mapping and
+/// metadata for cross-node Firecracker checkpoint/restore (`vfs_state.json`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct VfsEngineSnapshot {
+    pub mount_name: String,
+    pub tenant_id: String,
+    pub mount_path: String,
+    pub config: ObjectStoreMountConfig,
+    pub active_fence_token: u64,
+    pub next_ino: u64,
+    pub inodes: Vec<VfsInodeSnapshotEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_dirs: Vec<String>,
 }
 
 /// Initialization options for [`MaboxVfsEngine`].
@@ -332,6 +359,114 @@ impl MaboxVfsEngine {
     #[must_use]
     pub const fn config(&self) -> &ObjectStoreMountConfig {
         &self.options.config
+    }
+
+    /// Captures a deterministic [`VfsEngineSnapshot`] of the virtual inode table
+    /// and local virtual directories for `vfs_state.json` checkpoint/restore.
+    #[must_use]
+    pub fn snapshot_state(&self) -> VfsEngineSnapshot {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut inodes: Vec<VfsInodeSnapshotEntry> = guard
+            .ino_to_node
+            .iter()
+            .map(|(&ino, rec)| VfsInodeSnapshotEntry {
+                ino,
+                rel_path: rec.rel_path.clone(),
+                is_dir: rec.is_dir,
+                created_in_session: guard.session_created_paths.contains(&rec.rel_path),
+            })
+            .collect();
+        inodes.sort_by_key(|e| e.ino);
+        VfsEngineSnapshot {
+            mount_name: self.options.mount_name.clone(),
+            tenant_id: self.options.tenant_id.clone(),
+            mount_path: self.options.mount_path.clone(),
+            config: self.options.config.clone(),
+            active_fence_token: guard.active_fence_token,
+            next_ino: guard.next_ino,
+            inodes,
+            local_dirs: guard.local_dirs.iter().cloned().collect(),
+        }
+    }
+
+    /// Reconstructs a [`MaboxVfsEngine`] from a persisted [`VfsEngineSnapshot`]
+    /// so every surviving guest inode number resolves identically after restore.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VfsError::Io`] if `staging_dir` cannot be initialized.
+    pub fn restore_from_snapshot(
+        snapshot: VfsEngineSnapshot,
+        staging_dir: impl Into<PathBuf>,
+        backend: Arc<dyn VfsObjectStore>,
+        cache: Arc<TenantReadCache>,
+    ) -> Result<Self, VfsError> {
+        let opts = VfsEngineOptions::new(
+            snapshot.mount_name,
+            snapshot.tenant_id,
+            snapshot.mount_path,
+            staging_dir,
+            snapshot.active_fence_token,
+            snapshot.config,
+        );
+        let engine = Self::new(opts, backend, cache)?;
+        {
+            let mut guard = engine.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.next_ino = snapshot.next_ino.max(ROOT_INO + 1);
+            guard.ino_to_node.clear();
+            guard.path_to_ino.clear();
+            guard.session_created_paths.clear();
+            guard.local_dirs.clear();
+            for entry in snapshot.inodes {
+                guard.path_to_ino.insert(entry.rel_path.clone(), entry.ino);
+                if entry.created_in_session {
+                    guard.session_created_paths.insert(entry.rel_path.clone());
+                }
+                guard.ino_to_node.insert(
+                    entry.ino,
+                    InodeRecord {
+                        rel_path: entry.rel_path,
+                        is_dir: entry.is_dir,
+                    },
+                );
+            }
+            if let std::collections::hash_map::Entry::Vacant(vacant) =
+                guard.ino_to_node.entry(ROOT_INO)
+            {
+                vacant.insert(InodeRecord {
+                    rel_path: String::new(),
+                    is_dir: true,
+                });
+                guard.path_to_ino.insert(String::new(), ROOT_INO);
+            }
+            for dir in snapshot.local_dirs {
+                guard.local_dirs.insert(dir);
+            }
+        }
+        Ok(engine)
+    }
+
+    /// Creates an O(1) `CoW` fork of this engine for a child Firecracker VM
+    /// sharing the immutable read cache and backend while preserving every live
+    /// inode number and giving the child an isolated staging directory and fence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VfsError::Io`] if `child_staging_dir` cannot be initialized.
+    pub fn fork_cow(
+        &self,
+        child_staging_dir: impl Into<PathBuf>,
+        child_fence_token: u64,
+    ) -> Result<Self, VfsError> {
+        let mut snap = self.snapshot_state();
+        snap.active_fence_token = child_fence_token;
+        let forked = Self::restore_from_snapshot(
+            snap,
+            child_staging_dir,
+            Arc::clone(&self.backend),
+            Arc::clone(&self.cache),
+        )?;
+        Ok(forked)
     }
 
     /// Updates the active fence token (e.g. after sandbox resume / wake).

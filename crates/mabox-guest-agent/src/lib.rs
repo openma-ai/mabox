@@ -1,5 +1,7 @@
 //! Guest-side command execution and native filesystem RPCs for the mabox sandbox runtime.
 
+pub mod vfs_bridge;
+
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Write};

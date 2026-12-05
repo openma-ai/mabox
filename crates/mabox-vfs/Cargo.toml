@@ -9,6 +9,8 @@ license.workspace = true
 
 [dependencies]
 mabox-control = { path = "../mabox-control", version = "0.1.0" }
+mabox-oci = { path = "../mabox-oci", version = "0.1.0" }
+mabox-protocol = { path = "../mabox-protocol", version = "0.1.0" }
 ring = "0.17"
 s3 = { package = "rust-s3", version = "0.38", default-features = false, features = ["tokio-rustls-tls", "http-credentials"] }
 serde = { version = "1", features = ["derive"] }

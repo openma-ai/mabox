@@ -44,8 +44,55 @@ use nix::errno::Errno;
 use nix::unistd::{Whence, lseek};
 use papaya::HashMap as LockFreeMap;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as ShaDigest, Sha256};
 use tokio::runtime::Runtime;
+
+/// Hardware-accelerated SHA-256 hasher backed by `ring::digest::SHA256`
+/// (`BoringSSL` hand-tuned AVX2, SHA-NI, and `ARMv8` Crypto assembly).
+pub(crate) struct Sha256(ring::digest::Context);
+
+impl Sha256 {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self(ring::digest::Context::new(&ring::digest::SHA256))
+    }
+
+    #[inline]
+    pub(crate) fn update(&mut self, data: &[u8]) {
+        self.0.update(data);
+    }
+
+    #[inline]
+    pub(crate) fn finalize(self) -> [u8; 32] {
+        let digest = self.0.finish();
+        let mut out = [0_u8; 32];
+        out.copy_from_slice(digest.as_ref());
+        out
+    }
+}
+
+fn merge_incremental_compat(
+    parent_compat: Option<&RuntimeCompatFingerprint>,
+    override_compat: Option<RuntimeCompatFingerprint>,
+    default_compat: Option<&RuntimeCompatFingerprint>,
+) -> Option<RuntimeCompatFingerprint> {
+    match override_compat {
+        Some(mut compat) => {
+            if let Some(parent) = parent_compat {
+                if compat.vcpu_count.is_none() {
+                    compat.vcpu_count = parent.vcpu_count;
+                }
+                if compat.memory_mib.is_none() {
+                    compat.memory_mib = parent.memory_mib;
+                }
+                if compat.tap_enabled.is_none() {
+                    compat.tap_enabled = parent.tap_enabled;
+                }
+            }
+            Some(compat)
+        }
+        None => parent_compat.cloned().or_else(|| default_compat.cloned()),
+    }
+}
 
 const DIGEST_HEX_BYTES: usize = 64;
 const MANIFEST_SCHEMA_VERSION: u32 = 1;
@@ -4676,6 +4723,7 @@ impl LayerStore {
         self.put_immutable_file_unlocked_with_options(source, publish_remote, true)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn put_immutable_file_unlocked_with_options(
         &self,
         source: &Path,
@@ -4769,7 +4817,11 @@ impl LayerStore {
                 .ok_or_else(|| StorageError::InvalidPath(object.clone()))?;
             fs::create_dir_all(parent).map_err(StorageError::Io)?;
             match fs::hard_link(source, &object) {
-                Ok(()) => sync_parent(&object)?,
+                Ok(()) => {
+                    if self.remote.is_none() {
+                        sync_parent(&object)?;
+                    }
+                }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(_) => copy_atomic(source, &object)?,
             }
@@ -5657,6 +5709,36 @@ impl LayerStore {
         snapshot_path: &Path,
         memory_path: &Path,
     ) -> Result<CheckpointLocalCommit, StorageError> {
+        self.commit_checkpoint_local_with_compat(
+            sandbox_id,
+            checkpoint_id,
+            base_layer,
+            writable_rootfs,
+            snapshot_path,
+            memory_path,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::commit_checkpoint_local`] that records an explicit
+    /// [`RuntimeCompatFingerprint`] (including exact `vcpu_count`, `memory_mib`,
+    /// and `tap_enabled`) atomically before enqueueing async remote publication.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if local CAS import, manifest persistence, or
+    /// WAL persistence fails.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn commit_checkpoint_local_with_compat(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        base_layer: &Digest,
+        writable_rootfs: &Path,
+        snapshot_path: &Path,
+        memory_path: &Path,
+        runtime_compat: Option<RuntimeCompatFingerprint>,
+    ) -> Result<CheckpointLocalCommit, StorageError> {
         validate_component(sandbox_id)?;
         validate_component(checkpoint_id)?;
         let base = self.verify_unlocked(base_layer)?;
@@ -5729,7 +5811,7 @@ impl LayerStore {
                 memory: memory.blob,
                 memory_chunk_index: None,
                 memory_layers: Vec::new(),
-                runtime_compat: self.default_runtime_compat.clone(),
+                runtime_compat: runtime_compat.or_else(|| self.default_runtime_compat.clone()),
                 created_at_unix_ms: unix_now_ms(),
             };
             let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
@@ -5804,6 +5886,39 @@ impl LayerStore {
         writable_rootfs: &Path,
         snapshot_path: &Path,
         memory_diff_path: &Path,
+    ) -> Result<CheckpointLocalCommit, StorageError> {
+        self.commit_incremental_checkpoint_local_with_compat(
+            sandbox_id,
+            checkpoint_id,
+            parent_sandbox_id,
+            parent_checkpoint_id,
+            base_layer,
+            writable_rootfs,
+            snapshot_path,
+            memory_diff_path,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::commit_incremental_checkpoint_local`] that records an
+    /// explicit [`RuntimeCompatFingerprint`] (inheriting any unset VM shape
+    /// fields from the parent checkpoint) atomically before async publication.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if parent verification, local import, or WAL write fails.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn commit_incremental_checkpoint_local_with_compat(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        parent_sandbox_id: &str,
+        parent_checkpoint_id: &str,
+        base_layer: &Digest,
+        writable_rootfs: &Path,
+        snapshot_path: &Path,
+        memory_diff_path: &Path,
+        runtime_compat: Option<RuntimeCompatFingerprint>,
     ) -> Result<CheckpointLocalCommit, StorageError> {
         validate_component(sandbox_id)?;
         validate_component(checkpoint_id)?;
@@ -5893,10 +6008,11 @@ impl LayerStore {
                 memory_started_at.elapsed(),
             );
 
-            let inherited_compat = parent
-                .runtime_compat
-                .clone()
-                .or_else(|| self.default_runtime_compat.clone());
+            let inherited_compat = merge_incremental_compat(
+                parent.runtime_compat.as_ref(),
+                runtime_compat,
+                self.default_runtime_compat.as_ref(),
+            );
             let mut memory_layers = parent.memory_layers;
             let new_layer_bytes = imported_layer.layer.packed_blob.as_ref().map_or_else(
                 || {
@@ -6213,6 +6329,35 @@ impl LayerStore {
         snapshot_path: &Path,
         memory_path: &Path,
     ) -> Result<CheckpointManifest, StorageError> {
+        self.commit_checkpoint_with_compat(
+            sandbox_id,
+            checkpoint_id,
+            base_layer,
+            writable_rootfs,
+            snapshot_path,
+            memory_path,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::commit_checkpoint`] that stamps an explicit
+    /// [`RuntimeCompatFingerprint`] before local and optional remote commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] when local CAS import, remote publication, or
+    /// manifest persistence fails.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn commit_checkpoint_with_compat(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        base_layer: &Digest,
+        writable_rootfs: &Path,
+        snapshot_path: &Path,
+        memory_path: &Path,
+        runtime_compat: Option<RuntimeCompatFingerprint>,
+    ) -> Result<CheckpointManifest, StorageError> {
         validate_component(sandbox_id)?;
         validate_component(checkpoint_id)?;
         let base = self.verify_unlocked(base_layer)?;
@@ -6278,7 +6423,7 @@ impl LayerStore {
             memory: memory.blob.clone(),
             memory_chunk_index,
             memory_layers: Vec::new(),
-            runtime_compat: self.default_runtime_compat.clone(),
+            runtime_compat: runtime_compat.or_else(|| self.default_runtime_compat.clone()),
             created_at_unix_ms: unix_now_ms(),
         };
         if let Some(remote) = &self.remote {
@@ -6400,6 +6545,39 @@ impl LayerStore {
         snapshot_path: &Path,
         memory_diff_path: &Path,
     ) -> Result<CheckpointManifest, StorageError> {
+        self.commit_incremental_checkpoint_with_compat(
+            sandbox_id,
+            checkpoint_id,
+            parent_sandbox_id,
+            parent_checkpoint_id,
+            base_layer,
+            writable_rootfs,
+            snapshot_path,
+            memory_diff_path,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::commit_incremental_checkpoint`] that stamps an
+    /// explicit [`RuntimeCompatFingerprint`] (inheriting any unset VM shape
+    /// fields from the parent checkpoint) before local and remote commit.
+    #[allow(
+        clippy::missing_errors_doc,
+        clippy::too_many_arguments,
+        clippy::too_many_lines
+    )]
+    pub fn commit_incremental_checkpoint_with_compat(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        parent_sandbox_id: &str,
+        parent_checkpoint_id: &str,
+        base_layer: &Digest,
+        writable_rootfs: &Path,
+        snapshot_path: &Path,
+        memory_diff_path: &Path,
+        runtime_compat: Option<RuntimeCompatFingerprint>,
+    ) -> Result<CheckpointManifest, StorageError> {
         validate_component(sandbox_id)?;
         validate_component(checkpoint_id)?;
         let base = self.verify_unlocked(base_layer)?;
@@ -6482,10 +6660,11 @@ impl LayerStore {
             memory_started_at.elapsed(),
         );
 
-        let inherited_compat = parent
-            .runtime_compat
-            .clone()
-            .or_else(|| self.default_runtime_compat.clone());
+        let inherited_compat = merge_incremental_compat(
+            parent.runtime_compat.as_ref(),
+            runtime_compat,
+            self.default_runtime_compat.as_ref(),
+        );
         let mut memory_layers = parent.memory_layers;
         memory_layers.push(imported_layer.layer);
         let (
@@ -16153,5 +16332,88 @@ mod tests {
                 || store.cache_path(CacheTier::Hot, &blob.digest).is_file(),
             "8 MiB sparse blob with ~64 KiB physical footprint should not be evicted from 2 MiB cache"
         );
+    }
+
+    #[test]
+    fn ring_sha256_matches_fips_vectors_and_compat_override_stamps_vm_shape() {
+        assert_eq!(
+            Digest::from_bytes(b"").as_str(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            Digest::from_bytes(b"abc").as_str(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let dir = TestDirectory::new("compat-stamp");
+        let store = LayerStore::new(dir.path.join("node"));
+        let base_path = dir.path.join("base.ext4");
+        fs::write(&base_path, vec![0x11_u8; 8192]).expect("write base");
+        let base = store.put_file(&base_path).expect("put base");
+
+        let writable = store
+            .create_writable_layer("sb-shape", &base.digest)
+            .expect("writable");
+        let snap = dir.path.join("vm.snap");
+        let mem = dir.path.join("vm.mem");
+        fs::write(&snap, b"vm-state-v1").expect("write snap");
+        fs::write(&mem, vec![0x22_u8; 4096]).expect("write mem");
+
+        let compat = RuntimeCompatFingerprint::new(
+            "x86_64",
+            "firecracker",
+            "1.18.0",
+            "1",
+            "host",
+            "kern1",
+            1,
+        )
+        .with_vm_shape(Some(2), Some(2048), Some(true));
+        let local = store
+            .commit_checkpoint_local_with_compat(
+                "sb-shape",
+                "cp-1",
+                &base.digest,
+                &writable.path,
+                &snap,
+                &mem,
+                Some(compat.clone()),
+            )
+            .expect("commit local with compat");
+        assert_eq!(local.manifest.runtime_compat, Some(compat));
+
+        // Incremental child passing only `tap_enabled` inherits parent's `vcpu_count` and `memory_mib`.
+        let diff_mem = dir.path.join("vm.diff");
+        fs::write(&diff_mem, vec![0x33_u8; 4096]).expect("write diff");
+        let partial_child_compat = RuntimeCompatFingerprint::new(
+            "x86_64",
+            "firecracker",
+            "1.18.0",
+            "1",
+            "host",
+            "kern1",
+            1,
+        )
+        .with_vm_shape(None, None, Some(true));
+        let child = store
+            .commit_incremental_checkpoint_local_with_compat(
+                "sb-shape",
+                "cp-2",
+                "sb-shape",
+                "cp-1",
+                &base.digest,
+                &writable.path,
+                &snap,
+                &diff_mem,
+                Some(partial_child_compat),
+            )
+            .expect("commit incremental local with compat");
+        let child_compat = child
+            .manifest
+            .runtime_compat
+            .expect("child compat should be populated");
+        assert_eq!(child_compat.vcpu_count, Some(2));
+        assert_eq!(child_compat.memory_mib, Some(2048));
+        assert_eq!(child_compat.tap_enabled, Some(true));
     }
 }

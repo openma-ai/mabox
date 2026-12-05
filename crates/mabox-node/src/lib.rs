@@ -2732,8 +2732,11 @@ impl FirecrackerRuntime {
                     lease_ttl: Some(Duration::from_secs(600)),
                     renewal_window: Duration::from_secs(30),
                 };
-                let build_policy =
-                    template_builder::build_isolated_build_policy(spec, init_path.clone());
+                let build_policy = template_builder::build_isolated_build_policy_for_host(
+                    spec,
+                    init_path.clone(),
+                    self.config.tap_network.enabled,
+                );
                 let baked_tap =
                     build_policy.network.uses_tap_networking() && self.config.tap_network.enabled;
 
@@ -4916,7 +4919,17 @@ impl RuntimeControl for FirecrackerRuntime {
         fs::create_dir_all(&staging_dir).map_err(FirecrackerRuntimeError::Io)?;
         let snapshot_path = staging_dir.join(format!("{}.snapshot.tmp", checkpoint.id));
         let mem_file_path = staging_dir.join(format!("{}.mem.tmp", checkpoint.id));
-        let (base_layer, writable_rootfs, parent_checkpoint, incremental, snapshot_result, elapsed) = {
+        let (
+            base_layer,
+            writable_rootfs,
+            parent_checkpoint,
+            incremental,
+            spec_vcpu,
+            spec_memory_mib,
+            tap_enabled,
+            snapshot_result,
+            elapsed,
+        ) = {
             let record = self
                 .sandboxes
                 .get_mut(id)
@@ -4946,6 +4959,9 @@ impl RuntimeControl for FirecrackerRuntime {
                 record.writable_rootfs.clone(),
                 record.last_checkpoint.clone(),
                 incremental,
+                record.spec.as_ref().map(|spec| spec.vcpu_count),
+                record.spec.as_ref().map(|spec| spec.memory_mib),
+                record.tap_attachment.is_some(),
                 snapshot_result,
                 snapshot_started_at.elapsed(),
             )
@@ -4961,6 +4977,9 @@ impl RuntimeControl for FirecrackerRuntime {
             "firecracker_snapshot",
             elapsed,
         );
+        let snapshot_compat =
+            self.host_runtime_compat()
+                .with_vm_shape(spec_vcpu, spec_memory_mib, Some(tap_enabled));
         let commit_started_at = Instant::now();
         let commit_result = if let Some(uploader) = self.upload_manager.as_ref() {
             let local_res = if incremental {
@@ -4970,24 +4989,27 @@ impl RuntimeControl for FirecrackerRuntime {
                     )));
                 };
                 let parent_sandbox = parent.source_sandbox.as_deref().unwrap_or(id.as_str());
-                self.storage.commit_incremental_checkpoint_local(
-                    id.as_str(),
-                    checkpoint.id.as_str(),
-                    parent_sandbox,
-                    parent.id.as_str(),
-                    &base_layer,
-                    &writable_rootfs,
-                    &snapshot_path,
-                    &mem_file_path,
-                )
+                self.storage
+                    .commit_incremental_checkpoint_local_with_compat(
+                        id.as_str(),
+                        checkpoint.id.as_str(),
+                        parent_sandbox,
+                        parent.id.as_str(),
+                        &base_layer,
+                        &writable_rootfs,
+                        &snapshot_path,
+                        &mem_file_path,
+                        Some(snapshot_compat),
+                    )
             } else {
-                self.storage.commit_checkpoint_local(
+                self.storage.commit_checkpoint_local_with_compat(
                     id.as_str(),
                     checkpoint.id.as_str(),
                     &base_layer,
                     &writable_rootfs,
                     &snapshot_path,
                     &mem_file_path,
+                    Some(snapshot_compat),
                 )
             };
             local_res.map(|local_commit| {
@@ -5007,7 +5029,7 @@ impl RuntimeControl for FirecrackerRuntime {
             };
             let parent_sandbox = parent.source_sandbox.as_deref().unwrap_or(id.as_str());
             self.storage
-                .commit_incremental_checkpoint(
+                .commit_incremental_checkpoint_with_compat(
                     id.as_str(),
                     checkpoint.id.as_str(),
                     parent_sandbox,
@@ -5016,17 +5038,19 @@ impl RuntimeControl for FirecrackerRuntime {
                     &writable_rootfs,
                     &snapshot_path,
                     &mem_file_path,
+                    Some(snapshot_compat),
                 )
                 .map(|manifest| (manifest, false))
         } else {
             self.storage
-                .commit_checkpoint(
+                .commit_checkpoint_with_compat(
                     id.as_str(),
                     checkpoint.id.as_str(),
                     &base_layer,
                     &writable_rootfs,
                     &snapshot_path,
                     &mem_file_path,
+                    Some(snapshot_compat),
                 )
                 .map(|manifest| (manifest, false))
         };
@@ -10409,5 +10433,130 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         assert!(!settings.prefer_uffd);
         assert!(settings.pin_physical_cores);
         assert_eq!(settings.smt, Some(false));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn template_build_policy_selects_tap_or_hybrid_on_tap_hosts_and_passes_compat() {
+        let mut spec = mabox_control::TemplateSpec {
+            base_image: "/opt/mabox/artifacts/dev-rootfs.ext4".to_owned(),
+            steps: Vec::new(),
+            vcpu_count: 2,
+            memory_mib: 2048,
+            disk_size_mib: None,
+            arch: "amd64".to_owned(),
+            pool: "default".to_owned(),
+            build_network_allowed_hosts: Vec::new(),
+            registry_auth_ref: None,
+            bake_snapshot: true,
+            profile: None,
+        };
+
+        // Air-gapped build on TAP host selects TAP + Deny egress so golden_tap_enabled=true.
+        let airgapped_tap =
+            super::template_builder::build_isolated_build_policy_for_host(&spec, None, true);
+        assert_eq!(airgapped_tap.network.mode, mabox_control::NetworkMode::Tap);
+        assert_eq!(airgapped_tap.network.default_egress, NetworkAction::Deny);
+        assert!(airgapped_tap.network.uses_tap_networking());
+
+        // Allowlisted build on TAP host selects TAP (with concurrent L7 proxy) + Deny egress.
+        spec.build_network_allowed_hosts = vec!["registry.npmjs.org".to_owned()];
+        let allowlisted_tap =
+            super::template_builder::build_isolated_build_policy_for_host(&spec, None, true);
+        assert_eq!(
+            allowlisted_tap.network.mode,
+            mabox_control::NetworkMode::Tap
+        );
+        assert_eq!(allowlisted_tap.network.default_egress, NetworkAction::Deny);
+        assert_eq!(
+            allowlisted_tap.network.allowed_hosts,
+            vec!["registry.npmjs.org".to_owned()]
+        );
+        assert!(allowlisted_tap.network.uses_tap_networking());
+
+        // Non-TAP host retains Airgapped mode.
+        let airgapped_only =
+            super::template_builder::build_isolated_build_policy_for_host(&spec, None, false);
+        assert_eq!(
+            airgapped_only.network.mode,
+            mabox_control::NetworkMode::Airgapped
+        );
+        assert!(!airgapped_only.network.uses_tap_networking());
+
+        // Verify a checkpoint stamped with VM shape + tap_enabled=true passes
+        // Golden Snapshot compatibility for matching TAP sandboxes and rejects shape mismatch.
+        let root = std::env::temp_dir().join(format!(
+            "mabox-golden-tap-compat-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let base_rootfs = root.join("base.ext4");
+        std::fs::write(&base_rootfs, vec![0x44_u8; 4096]).expect("write rootfs");
+        let mut cfg = super::FirecrackerRuntimeConfig::new("/bin/true", &base_rootfs, &root);
+        cfg.tap_network.enabled = true;
+        let rt = FirecrackerRuntime::new(cfg);
+        let base = rt.storage().put_file(&base_rootfs).expect("put base");
+        let writable = rt
+            .storage()
+            .create_writable_layer("sb-tap", &base.digest)
+            .expect("writable");
+        let snap = root.join("snap");
+        let mem = root.join("mem");
+        std::fs::write(&snap, b"vmstate").expect("snap");
+        std::fs::write(&mem, vec![0_u8; 4096]).expect("mem");
+
+        let compat = rt
+            .host_runtime_compat()
+            .with_vm_shape(Some(2), Some(2048), Some(true));
+        rt.storage()
+            .commit_checkpoint_local_with_compat(
+                "sb-tap",
+                "cp-tap",
+                &base.digest,
+                &writable.path,
+                &snap,
+                &mem,
+                Some(compat),
+            )
+            .expect("commit");
+
+        let golden = mabox_control::GoldenSnapshotRef {
+            source_sandbox: "sb-tap".to_owned(),
+            checkpoint_id: "cp-tap".to_owned(),
+        };
+        let matching_spec = SandboxSpec {
+            image_ref: base_rootfs.display().to_string(),
+            vcpu_count: 2,
+            memory_mib: 2048,
+            hard_ttl: Some(Duration::from_secs(3600)),
+            lease_ttl: Some(Duration::from_secs(600)),
+            renewal_window: Duration::from_secs(30),
+        };
+        let mut tap_policy = SandboxPolicy::default();
+        tap_policy.network.mode = mabox_control::NetworkMode::Tap;
+        assert_eq!(
+            rt.check_golden_snapshot_compatibility(&golden, &matching_spec, &tap_policy),
+            Ok(())
+        );
+        // Non-TAP request rejects TAP-baked golden snapshot cleanly.
+        assert_eq!(
+            rt.check_golden_snapshot_compatibility(
+                &golden,
+                &matching_spec,
+                &SandboxPolicy::default()
+            ),
+            Err("tap_network_mismatch")
+        );
+        // Different vCPU shape cleanly triggers fallback.
+        let mut small_spec = matching_spec;
+        small_spec.vcpu_count = 1;
+        assert_eq!(
+            rt.check_golden_snapshot_compatibility(&golden, &small_spec, &tap_policy),
+            Err("vcpu_mismatch")
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

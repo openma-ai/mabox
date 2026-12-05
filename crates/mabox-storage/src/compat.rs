@@ -17,9 +17,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as ShaDigest, Sha256};
 
-use crate::{Digest, StorageError};
+use crate::{Digest, Sha256, StorageError};
 
 /// Default number of retained runtime compatibility slots (`[current, previous]`).
 pub const DEFAULT_RETAINED_RUNTIME_SLOTS: usize = 2;

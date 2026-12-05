@@ -1577,6 +1577,7 @@ const fn desired_state_name(state: DesiredState) -> &'static str {
 const fn observed_state_name(state: SandboxStateWire) -> &'static str {
     match state {
         SandboxStateWire::Creating => "creating",
+        SandboxStateWire::Dormant => "dormant",
         SandboxStateWire::Running => "running",
         SandboxStateWire::Paused => "paused",
         SandboxStateWire::Stopping => "stopping",

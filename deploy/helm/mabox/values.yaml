@@ -30,6 +30,10 @@ control:
   # "peer" (zero-OSS peer-only), or "remote" (always route via object storage).
   migrationTransport: "auto"
   autoMigrate: true
+  # ADR-014 cloud isolation tier admission (fail-closed default: micro_vm only).
+  isolation:
+    allowedCloudClasses: "micro_vm"
+    trustedInternalCluster: false
   autoscaling:
     # Opt-in HPA for the stateless lock-free mabox-control-server. Requires
     # control.resources.requests.cpu (set by default below) and PostgreSQL
@@ -93,6 +97,19 @@ node:
   # backend so a missing remote artifact configuration cannot silently degrade
   # durability.
   cloudOnly: false
+  # ADR-014 runtime & isolation tier selection (empty = auto/firecracker default).
+  runtime: ""
+  isolation:
+    allowedCloudClasses: "micro_vm"
+    trustedInternalCluster: false
+    trustedTenantScope: ""
+  # Optional GPU & sub-core millicore node advertisement (ADR-014).
+  capacityCpuMillicores: 0
+  gpu:
+    count: 0
+    model: ""
+    vramMib: 0
+    cudaDriverVersion: ""
   image:
     repository: ghcr.io/mabox-project/mabox-node-agent
     tag: 0.1.0

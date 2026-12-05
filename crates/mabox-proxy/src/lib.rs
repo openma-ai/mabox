@@ -6,6 +6,7 @@ pub mod edge_agent;
 pub mod edge_proxy;
 pub mod ingress_tunnel;
 pub mod preview_token;
+pub mod service_router;
 
 use std::collections::BTreeMap;
 use std::fmt;

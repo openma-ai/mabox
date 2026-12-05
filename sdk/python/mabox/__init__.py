@@ -33,6 +33,7 @@ from .exec import (
 )
 from .fs import ArchiveTransferResult, AsyncSandboxFS, DirEntry, PathStat, SandboxFS
 from .policy import (
+    IsolationRequirement,
     Mount,
     MountConfig,
     NetworkRule,
@@ -45,6 +46,7 @@ from .policy import (
     net_rule,
     tap_network,
 )
+from .services import AsyncServicesClient, ServicesClient
 from .sandbox import (
     AsyncCheckpoint,
     AsyncMaboxClient,
@@ -74,6 +76,7 @@ __all__ = [
     "AsyncMaboxClient",
     "AsyncSandbox",
     "AsyncSandboxFS",
+    "AsyncServicesClient",
     "AsyncVolume",
     "Checkpoint",
     "CommandProfile",
@@ -83,6 +86,7 @@ __all__ = [
     "ExecProcess",
     "ExecResult",
     "ExecSignalResult",
+    "IsolationRequirement",
     "MaboxApiError",
     "MaboxClient",
     "MaboxError",
@@ -98,6 +102,7 @@ __all__ = [
     "SandboxFS",
     "Secret",
     "SecretConfig",
+    "ServicesClient",
     "ShimRequest",
     "Template",
     "Volume",

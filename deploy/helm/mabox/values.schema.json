@@ -23,6 +23,13 @@
         "drainTimeoutMs": {"type": "integer", "minimum": 0},
         "migrationTransport": {"type": "string", "enum": ["auto", "peer", "remote"]},
         "autoMigrate": {"type": "boolean"},
+        "isolation": {
+          "type": "object",
+          "properties": {
+            "allowedCloudClasses": {"type": "string"},
+            "trustedInternalCluster": {"type": "boolean"}
+          }
+        },
         "autoscaling": {
           "type": "object",
           "properties": {
@@ -83,6 +90,25 @@
           }
         },
         "cloudOnly": {"type": "boolean"},
+        "runtime": {"type": "string"},
+        "isolation": {
+          "type": "object",
+          "properties": {
+            "allowedCloudClasses": {"type": "string"},
+            "trustedInternalCluster": {"type": "boolean"},
+            "trustedTenantScope": {"type": "string"}
+          }
+        },
+        "capacityCpuMillicores": {"type": "integer", "minimum": 0},
+        "gpu": {
+          "type": "object",
+          "properties": {
+            "count": {"type": "integer", "minimum": 0},
+            "model": {"type": "string"},
+            "vramMib": {"type": "integer", "minimum": 0},
+            "cudaDriverVersion": {"type": "string"}
+          }
+        },
         "privileged": {"type": "boolean"},
         "terminationGracePeriodSeconds": {"type": ["integer", "null"], "minimum": 0},
         "spot": {

@@ -597,6 +597,7 @@ const fn desired_state_str(state: DesiredState) -> &'static str {
 const fn sandbox_state_str(state: SandboxState) -> &'static str {
     match state {
         SandboxState::Creating => "Creating",
+        SandboxState::Dormant => "Dormant",
         SandboxState::Running => "Running",
         SandboxState::Paused => "Paused",
         SandboxState::Stopping => "Stopping",
@@ -791,6 +792,18 @@ struct EventRequest {
 struct ScheduleRequest {
     vcpu_count: u32,
     memory_mib: u64,
+    #[serde(default)]
+    tenant: Option<String>,
+    #[serde(default)]
+    cpu_millicores: Option<u32>,
+    #[serde(default)]
+    gpu_count: u32,
+    #[serde(default)]
+    gpu_model: Option<String>,
+    #[serde(default)]
+    min_cuda_driver: Option<String>,
+    #[serde(default)]
+    isolation: crate::IsolationRequirement,
     #[serde(default)]
     strategy: Option<String>,
     #[serde(default)]
@@ -997,6 +1010,22 @@ struct NodePollRequest {
     #[serde(default)]
     reattach_capable: bool,
     #[serde(default)]
+    isolation_classes: Vec<crate::IsolationClass>,
+    #[serde(default)]
+    capabilities: Vec<crate::RuntimeCapability>,
+    #[serde(default)]
+    capacity_cpu_millicores: u64,
+    #[serde(default)]
+    capacity_gpus: u32,
+    #[serde(default)]
+    gpu_model: Option<String>,
+    #[serde(default)]
+    gpu_vram_mib: u32,
+    #[serde(default)]
+    cuda_driver_version: Option<String>,
+    #[serde(default)]
+    trusted_tenant_scope: Option<String>,
+    #[serde(default)]
     reattach_mode: Option<String>,
     #[serde(default)]
     reattached_sandboxes: Vec<ReattachedSandboxWire>,
@@ -1027,6 +1056,14 @@ impl NodePollRequest {
             agent_version: self.agent_version.clone(),
             supported_compat_classes: self.supported_compat_classes.clone(),
             reattach_capable: self.reattach_capable,
+            isolation_classes: self.isolation_classes.clone(),
+            capabilities: self.capabilities.clone(),
+            capacity_cpu_millicores: self.capacity_cpu_millicores,
+            capacity_gpus: self.capacity_gpus,
+            gpu_model: self.gpu_model.clone(),
+            gpu_vram_mib: self.gpu_vram_mib,
+            cuda_driver_version: self.cuda_driver_version.clone(),
+            trusted_tenant_scope: self.trusted_tenant_scope.clone(),
         }
     }
 }
@@ -1056,6 +1093,7 @@ impl IngressRouteResponse {
     const fn observed_label(state: SandboxStateWire) -> &'static str {
         match state {
             SandboxStateWire::Creating => "creating",
+            SandboxStateWire::Dormant => "dormant",
             SandboxStateWire::Running => "running",
             SandboxStateWire::Paused => "paused",
             SandboxStateWire::Stopping => "stopping",
@@ -1351,6 +1389,7 @@ struct ServerRuntime {
     node_db_work_epoch: LockFreeMap<String, Arc<AtomicU64>>,
     last_db_poll_at: LockFreeMap<String, Instant>,
     direct_activity: LockFreeMap<String, Arc<std::sync::Mutex<HashSet<String>>>>,
+    services: crate::ServiceRegistryHub,
     metrics: Arc<ControlMetrics>,
 }
 
@@ -1386,6 +1425,7 @@ impl Default for ServerRuntime {
             node_db_work_epoch: LockFreeMap::new(),
             last_db_poll_at: LockFreeMap::new(),
             direct_activity: LockFreeMap::new(),
+            services: crate::ServiceRegistryHub::new(),
             metrics: Arc::new(ControlMetrics::new()),
         }
     }
@@ -1925,6 +1965,7 @@ struct ServerConfig {
     direct_exec_enabled: bool,
     route_cache_ttl_ms: u64,
     node_db_poll_interval_ms: u64,
+    cloud_isolation_policy: Option<crate::CloudIsolationPolicy>,
 }
 
 #[derive(Serialize)]
@@ -2038,11 +2079,18 @@ impl ServerConfig {
                 .unwrap_or(DEFAULT_ROUTE_CACHE_TTL_MS),
             node_db_poll_interval_ms: env_u64("MABOX_NODE_DB_POLL_INTERVAL_MS")
                 .unwrap_or(DEFAULT_NODE_DB_POLL_INTERVAL_MS),
+            cloud_isolation_policy: cloud_only.then(crate::CloudIsolationPolicy::default),
         }
     }
 
     #[allow(clippy::too_many_lines)]
     fn apply_env_cost_controls(&mut self) -> Result<(), ControlError> {
+        if self.cloud_only
+            || env::var("MABOX_ALLOWED_CLOUD_ISOLATION_CLASSES").is_ok_and(|v| !v.trim().is_empty())
+        {
+            self.cloud_isolation_policy =
+                Some(crate::CloudIsolationPolicy::from_env().map_err(ControlError::InvalidSpec)?);
+        }
         self.allowed_rootfs_dirs = crate::parse_allowed_rootfs_dirs(
             env::var("MABOX_ALLOWED_ROOTFS_DIRS").ok().as_deref(),
         )?;
@@ -2473,6 +2521,14 @@ pub struct TypedNodePoll {
     pub agent_version: String,
     pub supported_compat_classes: Vec<String>,
     pub reattach_capable: bool,
+    pub isolation_classes: Vec<crate::IsolationClass>,
+    pub capabilities: Vec<crate::RuntimeCapability>,
+    pub capacity_cpu_millicores: u64,
+    pub capacity_gpus: u32,
+    pub gpu_model: Option<String>,
+    pub gpu_vram_mib: u32,
+    pub cuda_driver_version: Option<String>,
+    pub trusted_tenant_scope: Option<String>,
     pub reattach_mode: Option<String>,
     pub reattached_sandboxes: Vec<crate::ReattachedSandbox>,
     pub preserved_sandboxes: Vec<String>,
@@ -2790,6 +2846,14 @@ impl ControlServer {
             agent_version: req.agent_version,
             supported_compat_classes: req.supported_compat_classes,
             reattach_capable: req.reattach_capable,
+            isolation_classes: req.isolation_classes,
+            capabilities: req.capabilities,
+            capacity_cpu_millicores: req.capacity_cpu_millicores,
+            capacity_gpus: req.capacity_gpus,
+            gpu_model: req.gpu_model,
+            gpu_vram_mib: req.gpu_vram_mib,
+            cuda_driver_version: req.cuda_driver_version,
+            trusted_tenant_scope: req.trusted_tenant_scope,
             reattach_mode: req.reattach_mode,
             reattached_sandboxes: req
                 .reattached_sandboxes
@@ -3291,6 +3355,268 @@ impl ControlServer {
         {
             eprintln!("mabox-control-server external audit pruner error: {error}");
         }
+        let _ = self.reconcile_services_tick(now_unix_ms).await;
+    }
+
+    /// Runs one Serverless `ServiceReconciler` pass: promotes `Starting`
+    /// replicas whose underlying sandboxes reached `Running`, marks failed or
+    /// missing sandboxes `Unhealthy`, provisions/assigns new sandboxes for
+    /// scale-up demand, marks excess replicas `Draining`, and destroys expired
+    /// draining/unhealthy sandboxes (ADR-014 §3.3).
+    #[allow(clippy::too_many_lines)]
+    pub async fn reconcile_services_tick(&self, now_unix_ms: u64) -> crate::ServiceReconcileReport {
+        self.reconcile_services_tick_with_grace(
+            now_unix_ms,
+            crate::DEFAULT_REPLICA_DRAIN_GRACE_MS,
+            crate::DEFAULT_UNHEALTHY_REPLICA_GC_MS,
+        )
+        .await
+    }
+
+    /// Runs one Serverless `ServiceReconciler` pass with explicit drain and
+    /// unhealthy GC grace windows.
+    #[allow(clippy::too_many_lines)]
+    pub async fn reconcile_services_tick_with_grace(
+        &self,
+        now_unix_ms: u64,
+        drain_grace_ms: u64,
+        unhealthy_gc_ms: u64,
+    ) -> crate::ServiceReconcileReport {
+        let mut report = crate::ServiceReconcileReport::default();
+        if !self.runtime.services.has_any_services() {
+            return report;
+        }
+        let Ok(state) = self.repo.load_state().await else {
+            return report;
+        };
+
+        // Pass 1: synchronize tracked replica health against live SandboxRecords.
+        for replica in self.runtime.services.all_replicas() {
+            if replica.health_state == crate::ReplicaHealthState::Draining {
+                continue;
+            }
+            let sb = state
+                .sandboxes
+                .iter()
+                .find(|s| s.tenant == replica.tenant && s.sandbox == replica.sandbox_id);
+            match sb {
+                Some(persisted) if persisted.observed == SandboxStateWire::Running => {
+                    let node_id = persisted.assigned_node.clone();
+                    let iso = node_id
+                        .as_deref()
+                        .and_then(|nid| state.nodes.iter().find(|n| n.id == nid))
+                        .and_then(|n| n.isolation_classes.iter().max().copied())
+                        .or(Some(replica.isolation_class));
+                    if replica.health_state != crate::ReplicaHealthState::Ready
+                        || replica.node_id != node_id
+                    {
+                        self.runtime.services.update_replica_health(
+                            &replica.sandbox_id,
+                            crate::ReplicaHealthState::Ready,
+                            node_id,
+                            iso,
+                            now_unix_ms,
+                        );
+                        if replica.health_state != crate::ReplicaHealthState::Ready {
+                            report.replicas_promoted_ready =
+                                report.replicas_promoted_ready.saturating_add(1);
+                        }
+                    }
+                }
+                Some(persisted)
+                    if matches!(
+                        persisted.observed,
+                        SandboxStateWire::Failed | SandboxStateWire::Stopped
+                    ) =>
+                {
+                    if replica.health_state != crate::ReplicaHealthState::Unhealthy {
+                        self.runtime.services.update_replica_health(
+                            &replica.sandbox_id,
+                            crate::ReplicaHealthState::Unhealthy,
+                            None,
+                            None,
+                            now_unix_ms,
+                        );
+                        report.replicas_marked_unhealthy =
+                            report.replicas_marked_unhealthy.saturating_add(1);
+                    }
+                }
+                None if replica.health_state == crate::ReplicaHealthState::Starting
+                    && now_unix_ms.saturating_sub(replica.created_unix_ms) >= unhealthy_gc_ms =>
+                {
+                    self.runtime.services.update_replica_health(
+                        &replica.sandbox_id,
+                        crate::ReplicaHealthState::Unhealthy,
+                        None,
+                        None,
+                        now_unix_ms,
+                    );
+                    report.replicas_marked_unhealthy =
+                        report.replicas_marked_unhealthy.saturating_add(1);
+                }
+                _ => {}
+            }
+        }
+
+        // Pass 2: evaluate target-state scaling plan.
+        let plan = self.runtime.services.compute_reconcile_plan(
+            now_unix_ms,
+            drain_grace_ms,
+            unhealthy_gc_ms,
+        );
+
+        for action in plan.provision {
+            let Ok(key) = make_key(&action.tenant, &action.sandbox_id) else {
+                continue;
+            };
+            let Ok(spec) = action.spec.to_spec() else {
+                continue;
+            };
+            let mut policy = action.policy.clone();
+            policy.pool = action.pool.clone();
+            policy.isolation = action.isolation.clone();
+            policy
+                .labels
+                .insert("mabox.service_id".to_owned(), action.service_id.clone());
+            policy
+                .labels
+                .insert("mabox.revision_id".to_owned(), action.revision_id.clone());
+            policy
+                .labels
+                .insert("mabox.service_port".to_owned(), action.port.to_string());
+            policy
+                .labels
+                .insert("mabox.tenant".to_owned(), action.tenant.clone());
+            if policy.template.is_none() {
+                policy.template = Some(action.template_id.clone());
+            }
+            let Ok(idem_create) = IdempotencyKey::new(format!(
+                "svc-reconcile-create-{}-{now_unix_ms}",
+                action.sandbox_id
+            )) else {
+                continue;
+            };
+            let create_req = CreateRequest {
+                key: key.clone(),
+                spec,
+                idempotency_key: idem_create,
+                now_unix_ms,
+            };
+            let Ok(op) = self.repo.create_with_policy(&create_req, &policy).await else {
+                continue;
+            };
+            report.replicas_provisioned = report.replicas_provisioned.saturating_add(1);
+
+            let mut assigned_node: Option<String> = None;
+            let mut assigned_iso = action.isolation.min_class;
+            if let Ok(fresh_state) = self.repo.load_state().await
+                && let Some(sb) = fresh_state
+                    .sandboxes
+                    .iter()
+                    .find(|s| s.tenant == action.tenant && s.sandbox == action.sandbox_id)
+            {
+                let preferred =
+                    crate::sandbox_preferred_artifacts(sb, None, Some(&self.config.profiles));
+                if let Ok(Some(node)) = fresh_state.select_node_for_sandbox_with_policy(
+                    sb,
+                    None,
+                    now_unix_ms,
+                    60_000,
+                    self.config.scheduler_strategy,
+                    &preferred,
+                    self.config.cloud_isolation_policy.as_ref(),
+                ) && let Ok(node_id) = NodeId::new(node.id.clone())
+                    && let Ok(assign_idem) = IdempotencyKey::new(format!(
+                        "svc-reconcile-assign-{}-{now_unix_ms}",
+                        action.sandbox_id
+                    ))
+                    && self
+                        .repo
+                        .assign_node(&key, &node_id, op.sandbox.revision, &assign_idem)
+                        .await
+                        .is_ok()
+                {
+                    self.runtime.notify_node(node_id.as_str());
+                    assigned_node = Some(node.id.clone());
+                    if let Some(node_iso) = node.isolation_classes.iter().max().copied() {
+                        assigned_iso = node_iso;
+                    }
+                    report.replicas_assigned = report.replicas_assigned.saturating_add(1);
+                } else if self
+                    .repo
+                    .queue_pending_assignment(&key, op.sandbox.revision)
+                    .await
+                    .is_ok()
+                {
+                    report.replicas_queued = report.replicas_queued.saturating_add(1);
+                }
+            }
+
+            let _ = self.runtime.services.upsert_replica(
+                crate::ServiceReplica {
+                    tenant: action.tenant,
+                    service_id: action.service_id,
+                    revision_id: action.revision_id,
+                    sandbox_id: action.sandbox_id,
+                    node_id: assigned_node,
+                    isolation_class: assigned_iso,
+                    health_state: crate::ReplicaHealthState::Starting,
+                    created_unix_ms: now_unix_ms,
+                    last_active_unix_ms: now_unix_ms,
+                },
+                now_unix_ms,
+            );
+        }
+
+        for action in plan.drain {
+            if self
+                .runtime
+                .services
+                .update_replica_health(
+                    &action.sandbox_id,
+                    crate::ReplicaHealthState::Draining,
+                    None,
+                    None,
+                    now_unix_ms,
+                )
+                .is_some()
+            {
+                report.replicas_drained = report.replicas_drained.saturating_add(1);
+            }
+        }
+
+        for action in plan.destroy {
+            if let Ok(key) = make_key(&action.tenant, &action.sandbox_id)
+                && let Ok(sb) = self.repo.get_public_sandbox(&key).await
+                && let Ok(idem) = IdempotencyKey::new(format!(
+                    "svc-reconcile-destroy-{}-{now_unix_ms}",
+                    action.sandbox_id
+                ))
+                && let Ok(op) = self
+                    .repo
+                    .request_node_command(
+                        &key,
+                        sb.revision,
+                        &idem,
+                        OperationKind::Destroy,
+                        DesiredState::Stopped,
+                        &NodeCommandKind::Destroy,
+                    )
+                    .await
+            {
+                notify_operations(&self.runtime, &[op]);
+            }
+            if self
+                .runtime
+                .services
+                .remove_replica(&action.sandbox_id, now_unix_ms)
+                .is_some()
+            {
+                report.replicas_destroyed = report.replicas_destroyed.saturating_add(1);
+            }
+        }
+
+        report
     }
 
     async fn get_operation_async(&self, op_id: &str) -> OperationLookupResult {
@@ -5000,6 +5326,75 @@ impl ControlServer {
                 }
             }
         }
+        if method == "GET" && route_path == "/v1/ingress/service-route" {
+            return self.handle_get_service_route(query, &principal);
+        }
+        if method == "GET" && route_path == "/v1/services" {
+            let tenant = match principal
+                .resolve_list_tenant(parse_query_string(query, "tenant").as_deref())
+            {
+                Ok(t) => t,
+                Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+            };
+            let services = self.runtime.services.list_services(tenant.as_deref());
+            return HttpResponse::json(200, serde_json::json!({ "services": services }));
+        }
+        if method == "POST" && route_path == "/v1/services" {
+            return self.handle_upsert_service(body, &principal);
+        }
+        if let Some(rest) = route_path.strip_prefix("/v1/services/") {
+            if let Some(service_id) = rest.strip_suffix("/revisions")
+                && !service_id.is_empty()
+                && !service_id.contains('/')
+                && method == "POST"
+            {
+                return self.handle_publish_service_revision(service_id, body, &principal);
+            }
+            if let Some(service_id) = rest.strip_suffix("/traffic")
+                && !service_id.is_empty()
+                && !service_id.contains('/')
+                && method == "POST"
+            {
+                return self.handle_set_service_traffic(service_id, body, &principal);
+            }
+            if let Some(service_id) = rest.strip_suffix("/replicas")
+                && !service_id.is_empty()
+                && !service_id.contains('/')
+            {
+                if method == "GET" {
+                    return self.handle_list_service_replicas(service_id, query, &principal);
+                }
+                if method == "POST" {
+                    return self.handle_upsert_service_replica(service_id, body, &principal);
+                }
+            }
+            if let Some(service_id) = rest.strip_suffix("/scale-demand")
+                && !service_id.is_empty()
+                && !service_id.contains('/')
+                && method == "POST"
+            {
+                return self
+                    .handle_service_scale_demand(service_id, body, &principal)
+                    .await;
+            }
+            if !rest.is_empty() && !rest.contains('/') {
+                let tenant = match principal
+                    .resolve_tenant(parse_query_string(query, "tenant").as_deref())
+                {
+                    Ok(t) => t,
+                    Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+                };
+                if method == "GET" {
+                    return self.handle_get_service(&tenant, rest);
+                }
+                if method == "DELETE" {
+                    return match self.runtime.services.delete_service(&tenant, rest) {
+                        Some(deleted) => HttpResponse::json(200, &deleted),
+                        None => HttpResponse::error(404, "service not found"),
+                    };
+                }
+            }
+        }
         if method == "GET" && route_path == "/v1/checkpoints" {
             let tenant = match principal
                 .resolve_list_tenant(parse_query_string(query, "tenant").as_deref())
@@ -5682,6 +6077,8 @@ impl ControlServer {
             spec: req.spec,
             resolved_oci_digest: req.resolved_oci_digest,
             rootfs_digest: req.rootfs_digest,
+            canonical_rootfs_digest: None,
+            artifacts_by_format: BTreeMap::new(),
             golden_snapshot: req.golden_snapshot,
             golden_snapshots_by_compat: BTreeMap::new(),
             golden_vcpu_count: req.golden_vcpu_count,
@@ -6324,6 +6721,376 @@ impl ControlServer {
                 )
             }
             Err(error) => error_response(error),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn handle_upsert_service(&self, body: &[u8], principal: &AuthPrincipal) -> HttpResponse {
+        #[derive(Deserialize)]
+        struct InitialRevisionInput {
+            revision_id: String,
+            template_id: String,
+            #[serde(default = "default_svc_port")]
+            port: u16,
+            #[serde(default = "default_svc_vcpu")]
+            vcpu_count: u8,
+            #[serde(default = "default_svc_mem")]
+            memory_mib: u32,
+            #[serde(default)]
+            image_ref: Option<String>,
+            #[serde(default)]
+            policy: SandboxPolicy,
+            #[serde(default)]
+            scaling: crate::ServiceScalingPolicy,
+            #[serde(default)]
+            health_check: crate::ServiceHealthCheck,
+        }
+        const fn default_svc_port() -> u16 {
+            crate::DEFAULT_SERVICE_PORT
+        }
+        const fn default_svc_vcpu() -> u8 {
+            1
+        }
+        const fn default_svc_mem() -> u32 {
+            512
+        }
+        #[derive(Deserialize)]
+        struct UpsertServiceBody {
+            #[serde(default)]
+            tenant: Option<String>,
+            service_id: String,
+            #[serde(default = "crate::default_pool_id")]
+            pool: String,
+            #[serde(default)]
+            domains: Vec<String>,
+            #[serde(default)]
+            traffic: Vec<crate::TrafficTarget>,
+            #[serde(default)]
+            auth_mode: crate::ServiceAuthMode,
+            #[serde(default)]
+            default_isolation: crate::IsolationRequirement,
+            #[serde(default)]
+            revision: Option<InitialRevisionInput>,
+        }
+
+        let req = match serde_json::from_slice::<UpsertServiceBody>(body) {
+            Ok(parsed) => parsed,
+            Err(err) => return HttpResponse::error(400, format!("invalid service request: {err}")),
+        };
+        let tenant = match resolve_request_tenant(principal, req.tenant.as_deref()) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        let now = unix_now_ms();
+        let mut domains = req.domains;
+        if domains.is_empty() {
+            let base = self.config.preview_domain.trim().trim_start_matches('.');
+            let suffix = if base.is_empty() { "mabox.local" } else { base };
+            domains.push(format!("{}.{}.{}", req.service_id, tenant, suffix));
+        }
+        let initial_rev = req.revision.map(|r| crate::ServiceRevision {
+            tenant: tenant.clone(),
+            service_id: req.service_id.clone(),
+            revision_id: r.revision_id,
+            template_id: r.template_id.clone(),
+            port: r.port,
+            spec: crate::PersistedSpec {
+                image_ref: r
+                    .image_ref
+                    .unwrap_or_else(|| format!("template://{}", r.template_id)),
+                vcpu_count: r.vcpu_count,
+                memory_mib: r.memory_mib,
+                hard_ttl_ms: None,
+                lease_ttl_ms: None,
+                renewal_window_ms: 10_000,
+            },
+            policy: r.policy,
+            scaling: r.scaling,
+            health_check: r.health_check,
+            status: crate::ServiceRevisionStatus::Active,
+            created_unix_ms: now,
+        });
+        let record = crate::ServiceRecord {
+            tenant,
+            service_id: req.service_id,
+            pool: req.pool,
+            domains,
+            traffic: req.traffic,
+            auth_mode: req.auth_mode,
+            default_isolation: req.default_isolation,
+            route_version: 1,
+            created_unix_ms: now,
+            updated_unix_ms: now,
+        };
+        match self
+            .runtime
+            .services
+            .upsert_service(record, initial_rev, now)
+        {
+            Ok((service, revision)) => HttpResponse::json(
+                200,
+                serde_json::json!({ "service": service, "revision": revision }),
+            ),
+            Err(err) => error_response(err),
+        }
+    }
+
+    fn handle_get_service(&self, tenant: &str, service_id: &str) -> HttpResponse {
+        let Some(service) = self.runtime.services.get_service(tenant, service_id) else {
+            return HttpResponse::error(404, "service not found");
+        };
+        let revisions = self.runtime.services.list_revisions(tenant, service_id);
+        let replicas = self.runtime.services.list_replicas(tenant, service_id);
+        HttpResponse::json(
+            200,
+            serde_json::json!({
+                "service": service,
+                "revisions": revisions,
+                "replicas": replicas,
+            }),
+        )
+    }
+
+    fn handle_publish_service_revision(
+        &self,
+        service_id: &str,
+        body: &[u8],
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        #[derive(Deserialize)]
+        struct PublishRevisionBody {
+            #[serde(default)]
+            tenant: Option<String>,
+            revision_id: String,
+            template_id: String,
+            #[serde(default = "default_rev_port")]
+            port: u16,
+            #[serde(default = "default_rev_vcpu")]
+            vcpu_count: u8,
+            #[serde(default = "default_rev_mem")]
+            memory_mib: u32,
+            #[serde(default)]
+            image_ref: Option<String>,
+            #[serde(default)]
+            policy: SandboxPolicy,
+            #[serde(default)]
+            scaling: crate::ServiceScalingPolicy,
+            #[serde(default)]
+            health_check: crate::ServiceHealthCheck,
+        }
+        const fn default_rev_port() -> u16 {
+            crate::DEFAULT_SERVICE_PORT
+        }
+        const fn default_rev_vcpu() -> u8 {
+            1
+        }
+        const fn default_rev_mem() -> u32 {
+            512
+        }
+
+        let req = match serde_json::from_slice::<PublishRevisionBody>(body) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return HttpResponse::error(400, format!("invalid revision request: {err}"));
+            }
+        };
+        let tenant = match resolve_request_tenant(principal, req.tenant.as_deref()) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        let now = unix_now_ms();
+        let rev = crate::ServiceRevision {
+            tenant,
+            service_id: service_id.to_owned(),
+            revision_id: req.revision_id,
+            template_id: req.template_id.clone(),
+            port: req.port,
+            spec: crate::PersistedSpec {
+                image_ref: req
+                    .image_ref
+                    .unwrap_or_else(|| format!("template://{}", req.template_id)),
+                vcpu_count: req.vcpu_count,
+                memory_mib: req.memory_mib,
+                hard_ttl_ms: None,
+                lease_ttl_ms: None,
+                renewal_window_ms: 10_000,
+            },
+            policy: req.policy,
+            scaling: req.scaling,
+            health_check: req.health_check,
+            status: crate::ServiceRevisionStatus::Active,
+            created_unix_ms: now,
+        };
+        match self.runtime.services.publish_revision(rev, now) {
+            Ok(published) => HttpResponse::json(201, &published),
+            Err(err) => error_response(err),
+        }
+    }
+
+    fn handle_set_service_traffic(
+        &self,
+        service_id: &str,
+        body: &[u8],
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        #[derive(Deserialize)]
+        struct SetTrafficBody {
+            #[serde(default)]
+            tenant: Option<String>,
+            traffic: Vec<crate::TrafficTarget>,
+        }
+        let req = match serde_json::from_slice::<SetTrafficBody>(body) {
+            Ok(parsed) => parsed,
+            Err(err) => return HttpResponse::error(400, format!("invalid traffic request: {err}")),
+        };
+        let tenant = match resolve_request_tenant(principal, req.tenant.as_deref()) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        match self
+            .runtime
+            .services
+            .set_traffic(&tenant, service_id, req.traffic, unix_now_ms())
+        {
+            Ok(updated) => HttpResponse::json(200, &updated),
+            Err(err) => error_response(err),
+        }
+    }
+
+    fn handle_list_service_replicas(
+        &self,
+        service_id: &str,
+        query: Option<&str>,
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        let tenant = match principal.resolve_tenant(parse_query_string(query, "tenant").as_deref())
+        {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        if self
+            .runtime
+            .services
+            .get_service(&tenant, service_id)
+            .is_none()
+        {
+            return HttpResponse::error(404, "service not found");
+        }
+        let replicas = self.runtime.services.list_replicas(&tenant, service_id);
+        HttpResponse::json(200, serde_json::json!({ "replicas": replicas }))
+    }
+
+    fn handle_upsert_service_replica(
+        &self,
+        service_id: &str,
+        body: &[u8],
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        #[derive(Deserialize)]
+        struct UpsertReplicaBody {
+            #[serde(default)]
+            tenant: Option<String>,
+            revision_id: String,
+            sandbox_id: String,
+            #[serde(default)]
+            node_id: Option<String>,
+            #[serde(default)]
+            isolation_class: crate::IsolationClass,
+            #[serde(default)]
+            health_state: crate::ReplicaHealthState,
+        }
+        let req = match serde_json::from_slice::<UpsertReplicaBody>(body) {
+            Ok(parsed) => parsed,
+            Err(err) => return HttpResponse::error(400, format!("invalid replica request: {err}")),
+        };
+        let tenant = match resolve_request_tenant(principal, req.tenant.as_deref()) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        let now = unix_now_ms();
+        let rep = crate::ServiceReplica {
+            tenant,
+            service_id: service_id.to_owned(),
+            revision_id: req.revision_id,
+            sandbox_id: req.sandbox_id,
+            node_id: req.node_id,
+            isolation_class: req.isolation_class,
+            health_state: req.health_state,
+            created_unix_ms: now,
+            last_active_unix_ms: now,
+        };
+        match self.runtime.services.upsert_replica(rep, now) {
+            Ok(saved) => HttpResponse::json(200, &saved),
+            Err(err) => error_response(err),
+        }
+    }
+
+    fn handle_get_service_route(
+        &self,
+        query: Option<&str>,
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        let Some(host) = parse_query_string(query, "host") else {
+            return HttpResponse::error(400, "missing required query parameter 'host'");
+        };
+        let Some(snapshot) = self.runtime.services.resolve_service_route(&host) else {
+            return HttpResponse::error(404, "service route not found");
+        };
+        if let Err(err) = principal.check_tenant_access(&snapshot.tenant) {
+            return HttpResponse::error(err.status_code(), err.message());
+        }
+        HttpResponse::json(200, &snapshot)
+    }
+
+    async fn handle_service_scale_demand(
+        &self,
+        service_id: &str,
+        body: &[u8],
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        #[derive(Deserialize)]
+        struct ScaleDemandBody {
+            #[serde(default)]
+            tenant: Option<String>,
+            edge_id: String,
+            revision_id: String,
+            #[serde(default)]
+            inflight: u32,
+            #[serde(default)]
+            queued: u32,
+            #[serde(default)]
+            observed_unix_ms: Option<u64>,
+        }
+        let req = match serde_json::from_slice::<ScaleDemandBody>(body) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return HttpResponse::error(400, format!("invalid scale-demand request: {err}"));
+            }
+        };
+        let tenant = match resolve_request_tenant(principal, req.tenant.as_deref()) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        let now = req.observed_unix_ms.unwrap_or_else(unix_now_ms);
+        let demand = crate::EdgeScaleDemand {
+            edge_id: req.edge_id,
+            revision_id: req.revision_id,
+            inflight: req.inflight,
+            queued: req.queued,
+            observed_unix_ms: now,
+        };
+        match self
+            .runtime
+            .services
+            .report_scale_demand(&tenant, service_id, demand, now)
+        {
+            Ok(decision) => {
+                if decision.scale_up_delta > 0 {
+                    let _ = self.reconcile_services_tick(now).await;
+                }
+                HttpResponse::json(200, &decision)
+            }
+            Err(err) => error_response(err),
         }
     }
 
@@ -7259,6 +8026,28 @@ fn handle_schedule_on_state(
     runtime
         .in_flight_affinity
         .merge_into_state(&mut effective_state, now);
+    if let Err(err) = req.isolation.validate() {
+        return HttpResponse::error(400, err);
+    }
+    let mut isolation = req.isolation.clone();
+    if req.gpu_count > 0
+        && !isolation
+            .required_capabilities
+            .contains(&crate::RuntimeCapability::GpuNvidia)
+    {
+        isolation
+            .required_capabilities
+            .push(crate::RuntimeCapability::GpuNvidia);
+    }
+    if req.cpu_millicores.is_some_and(|m| m < 1_000)
+        && !isolation
+            .required_capabilities
+            .contains(&crate::RuntimeCapability::SubCoreCpu)
+    {
+        isolation
+            .required_capabilities
+            .push(crate::RuntimeCapability::SubCoreCpu);
+    }
     let mut preferred = req.preferred_artifacts;
     if let Some(raw) = req.affinity_key.as_deref()
         && let Some(key) = crate::format_task_affinity_key(raw)
@@ -7275,15 +8064,31 @@ fn handle_schedule_on_state(
             preferred.push(key);
         }
     }
-    let node = effective_state.select_node_for_spec_with_affinity_in_pool_and_compat(
-        req.vcpu_count,
-        req.memory_mib,
+    let sched_req = crate::SchedulingRequirements {
+        tenant: req
+            .tenant
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(crate::DEFAULT_TENANT),
+        cpu_millicores: req
+            .cpu_millicores
+            .unwrap_or_else(|| req.vcpu_count.saturating_mul(1_000)),
+        memory_mib: req.memory_mib,
+        gpu_count: req.gpu_count,
+        gpu_model: req.gpu_model.as_deref(),
+        min_cuda_driver: req.min_cuda_driver.as_deref(),
+        isolation,
+        required_compat_class: req.required_compat_class.as_deref(),
+        cloud_policy: config.cloud_isolation_policy.as_ref(),
+    };
+    let node = effective_state.select_node_for_requirements(
+        &sched_req,
         now,
         max_age,
         strategy,
         req.pool.as_deref(),
         &preferred,
-        req.required_compat_class.as_deref(),
     );
     HttpResponse::json(200, ScheduleResponse { strategy, node })
 }
@@ -7713,6 +8518,7 @@ fn resolve_auto_node(
     queue_if_unavailable: bool,
     override_checkpoint_id: Option<&str>,
     profiles: &ProfileCatalog,
+    cloud_policy: Option<&crate::CloudIsolationPolicy>,
 ) -> Result<Option<NodeId>, HttpResponse> {
     let mut effective_state = state.clone();
     let now_ms = unix_now_ms();
@@ -7728,13 +8534,14 @@ fn resolve_auto_node(
     };
     let preferred_artifacts =
         crate::sandbox_preferred_artifacts(sandbox, override_checkpoint_id, Some(profiles));
-    match effective_state.select_node_for_sandbox_with_checkpoint_durability(
+    match effective_state.select_node_for_sandbox_with_policy(
         sandbox,
         override_checkpoint_id,
         now_ms,
         60_000,
         strategy,
         &preferred_artifacts,
+        cloud_policy,
     ) {
         Ok(Some(node)) => {
             runtime
@@ -9820,6 +10627,7 @@ async fn command_repository_async(
                     queue_if_unavailable,
                     None,
                     &config.profiles,
+                    config.cloud_isolation_policy.as_ref(),
                 ) {
                     Ok(Some(node)) => node,
                     Ok(None) => {
@@ -9917,6 +10725,20 @@ async fn command_repository_async(
                             required_compat_class: req_compat.to_owned(),
                         });
                     }
+                    let eff_isolation = sb.policy.effective_isolation_requirement();
+                    if target_cap
+                        .supports_isolation_and_capabilities(
+                            &sb.tenant,
+                            &eff_isolation,
+                            config.cloud_isolation_policy.as_ref(),
+                        )
+                        .is_none()
+                    {
+                        return Err(ControlError::InvalidNodeState(format!(
+                            "node {} does not satisfy isolation/capability requirements (min_class={}, policy={})",
+                            explicit_node, eff_isolation.min_class, eff_isolation.upgrade_policy
+                        )));
+                    }
                 }
                 explicit_node
             };
@@ -9992,6 +10814,7 @@ async fn command_repository_async(
                     false,
                     checkpoint_id.as_deref(),
                     &config.profiles,
+                    config.cloud_isolation_policy.as_ref(),
                 ) {
                     Ok(Some(node)) => node,
                     Ok(None) => return Ok(HttpResponse::error(409, "no schedulable node")),
@@ -10083,6 +10906,20 @@ async fn command_repository_async(
                             node: explicit_node.as_str().to_owned(),
                             required_compat_class: req_compat.to_owned(),
                         });
+                    }
+                    let eff_isolation = sb.policy.effective_isolation_requirement();
+                    if target_cap
+                        .supports_isolation_and_capabilities(
+                            &sb.tenant,
+                            &eff_isolation,
+                            config.cloud_isolation_policy.as_ref(),
+                        )
+                        .is_none()
+                    {
+                        return Err(ControlError::InvalidNodeState(format!(
+                            "node {} does not satisfy isolation/capability requirements (min_class={}, policy={})",
+                            explicit_node, eff_isolation.min_class, eff_isolation.upgrade_policy
+                        )));
                     }
                 }
                 explicit_node
@@ -10392,6 +11229,14 @@ async fn record_builder_template_affinity_async(
         agent_version: existing.agent_version.clone(),
         supported_compat_classes: existing.supported_compat_classes.clone(),
         reattach_capable: existing.reattach_capable,
+        isolation_classes: existing.isolation_classes.clone(),
+        capabilities: existing.capabilities.clone(),
+        capacity_cpu_millicores: existing.capacity_cpu_millicores,
+        capacity_gpus: existing.capacity_gpus,
+        gpu_model: existing.gpu_model.clone(),
+        gpu_vram_mib: existing.gpu_vram_mib,
+        cuda_driver_version: existing.cuda_driver_version.clone(),
+        trusted_tenant_scope: existing.trusted_tenant_scope.clone(),
     };
     let ts = existing
         .last_heartbeat_unix_ms
@@ -16238,6 +17083,7 @@ mod tests {
                 reattached_sandboxes: Vec::new(),
                 preserved_sandboxes: Vec::new(),
                 supports_direct_exec: false,
+                ..super::TypedNodePoll::default()
             })
             .await
             .expect("register node");
@@ -16428,6 +17274,7 @@ mod tests {
                         reattached_sandboxes: Vec::new(),
                         preserved_sandboxes: Vec::new(),
                         supports_direct_exec: false,
+                        ..super::TypedNodePoll::default()
                     })
                     .await
                     .expect("worker poll");
@@ -16493,6 +17340,7 @@ mod tests {
                         reattached_sandboxes: Vec::new(),
                         preserved_sandboxes: Vec::new(),
                         supports_direct_exec: false,
+                        ..super::TypedNodePoll::default()
                     })
                     .await
                     .expect("fs poll");
@@ -18750,6 +19598,562 @@ mod tests {
         assert_eq!(
             chosen_nodes[0], chosen_nodes[1],
             "concurrent cold launches must converge on the same CHBL Home node via optimistic in-flight affinity"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn cloud_http_schedule_and_explicit_assign_enforce_isolation_policy_and_container_gate() {
+        use super::unix_now_ms;
+        use crate::{
+            CloudIsolationPolicy, IsolationClass, RuntimeCapability, default_micro_vm_capabilities,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-isolation-http-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+
+        let mut server =
+            ControlServer::open_local_sqlite(dir.join("control.db")).expect("control sqlite");
+        server.config.cloud_isolation_policy = Some(CloudIsolationPolicy {
+            allowed_classes: vec![
+                IsolationClass::Container,
+                IsolationClass::UserKernel,
+                IsolationClass::MicroVm,
+            ],
+            trusted_internal_cluster: false,
+        });
+        let now = unix_now_ms();
+
+        // Register a container node locked to tenant "acme" and a MicroVM KVM node.
+        server
+            .poll_node_all_typed(super::TypedNodePoll {
+                node_id: "w-container".to_owned(),
+                capacity_cpu: 8,
+                capacity_memory_mib: 8_192,
+                now_unix_ms: now,
+                restarted: true,
+                wait_ms: Some(0),
+                physical_cpu: 8,
+                physical_memory_mib: 8_192,
+                pool: "default".to_owned(),
+                isolation_classes: vec![IsolationClass::Container],
+                capabilities: vec![
+                    RuntimeCapability::InvokeHttp,
+                    RuntimeCapability::PosixExec,
+                    RuntimeCapability::FilesystemRpc,
+                    RuntimeCapability::SubCoreCpu,
+                ],
+                capacity_cpu_millicores: 8_000,
+                trusted_tenant_scope: Some("acme".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .expect("register container worker");
+        server
+            .poll_node_all_typed(super::TypedNodePoll {
+                node_id: "w-kvm".to_owned(),
+                capacity_cpu: 8,
+                capacity_memory_mib: 8_192,
+                now_unix_ms: now,
+                restarted: true,
+                wait_ms: Some(0),
+                physical_cpu: 8,
+                physical_memory_mib: 8_192,
+                pool: "default".to_owned(),
+                isolation_classes: vec![IsolationClass::MicroVm],
+                capabilities: default_micro_vm_capabilities(),
+                capacity_cpu_millicores: 8_000,
+                ..Default::default()
+            })
+            .await
+            .expect("register kvm worker");
+
+        // 1) MicroVM sandbox explicitly assigned to w-container fails closed (400).
+        let create_micro = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "acme",
+            "sandbox": "sb-micro-http",
+            "spec": {
+                "image_ref": "alpine:3.20",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "renewal_window_ms": 5000
+            },
+            "idempotency_key": "iso-micro-create",
+            "now_unix_ms": now
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", None, &create_micro)
+                .await
+                .status,
+            200
+        );
+        let assign_bad_node = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "acme",
+            "sandbox": "sb-micro-http",
+            "node_id": "w-container",
+            "expected_revision": 1,
+            "idempotency_key": "iso-micro-assign-bad"
+        }))
+        .expect("json");
+        let bad_resp = server
+            .dispatch_async("POST", "/v1/command", None, &assign_bad_node)
+            .await;
+        assert_eq!(
+            bad_resp.status,
+            400,
+            "explicit assign of MicroVM sandbox onto Container node must fail closed: {}",
+            String::from_utf8_lossy(&bad_resp.body)
+        );
+
+        // Auto assign lands on w-kvm.
+        let assign_auto = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "acme",
+            "sandbox": "sb-micro-http",
+            "node_id": "auto",
+            "expected_revision": 1,
+            "idempotency_key": "iso-micro-assign-auto"
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", None, &assign_auto)
+                .await
+                .status,
+            200
+        );
+        let state = server.repo.load_state().await.expect("state");
+        assert_eq!(
+            state
+                .sandboxes
+                .iter()
+                .find(|s| s.sandbox == "sb-micro-http")
+                .and_then(|s| s.assigned_node.as_deref()),
+            Some("w-kvm")
+        );
+
+        // 2) Unauthorized tenant "mallory" requesting PinExact(Container) fails closed on BOTH
+        //    auto-schedule AND explicit assign to w-container.
+        let create_mallory = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "mallory",
+            "sandbox": "sb-mallory-container",
+            "spec": {
+                "image_ref": "alpine:3.20",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "renewal_window_ms": 5000
+            },
+            "policy": {
+                "isolation": {
+                    "min_class": "container",
+                    "upgrade_policy": "pin_exact",
+                    "required_capabilities": ["invoke_http"]
+                }
+            },
+            "idempotency_key": "iso-mallory-create",
+            "now_unix_ms": now
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", None, &create_mallory)
+                .await
+                .status,
+            200
+        );
+        let assign_mallory_explicit = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "mallory",
+            "sandbox": "sb-mallory-container",
+            "node_id": "w-container",
+            "expected_revision": 1,
+            "idempotency_key": "iso-mallory-explicit"
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", None, &assign_mallory_explicit)
+                .await
+                .status,
+            400
+        );
+
+        let sched_mallory = serde_json::to_vec(&serde_json::json!({
+            "tenant": "mallory",
+            "vcpu_count": 1,
+            "memory_mib": 256,
+            "now_unix_ms": now,
+            "isolation": {
+                "min_class": "container",
+                "upgrade_policy": "pin_exact",
+                "required_capabilities": ["invoke_http"]
+            }
+        }))
+        .expect("json");
+        let sched_mallory_resp = server
+            .dispatch_async("POST", "/v1/schedule", None, &sched_mallory)
+            .await;
+        assert_eq!(sched_mallory_resp.status, 200);
+        let mallory_json: serde_json::Value =
+            serde_json::from_slice(&sched_mallory_resp.body).expect("json");
+        assert!(mallory_json["node"].is_null());
+
+        // 3) Trusted tenant "acme" scheduling PinExact(Container) selects w-container.
+        let sched_acme = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "vcpu_count": 1,
+            "cpu_millicores": 250,
+            "memory_mib": 256,
+            "now_unix_ms": now,
+            "isolation": {
+                "min_class": "container",
+                "upgrade_policy": "pin_exact",
+                "required_capabilities": ["invoke_http"]
+            }
+        }))
+        .expect("json");
+        let sched_acme_resp = server
+            .dispatch_async("POST", "/v1/schedule", None, &sched_acme)
+            .await;
+        assert_eq!(sched_acme_resp.status, 200);
+        let acme_json: serde_json::Value =
+            serde_json::from_slice(&sched_acme_resp.body).expect("json");
+        assert_eq!(acme_json["node"]["id"], "w-container");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn serverless_services_http_lifecycle_domain_isolation_and_multi_edge_scale_demand() {
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-http-services-{}-{}",
+            std::process::id(),
+            super::unix_now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let mut server = ControlServer::open_local_sqlite(dir.join("control.db")).expect("sqlite");
+        server.config.preview_domain = "apps.mabox.dev".to_owned();
+
+        // 1. POST /v1/services creates service + initial rev-1 + default domain.
+        let create_body = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "service_id": "payments",
+            "auth_mode": "public",
+            "revision": {
+                "revision_id": "rev-1",
+                "template_id": "tpl-payments",
+                "port": 8080,
+                "scaling": {
+                    "min_replicas": 0,
+                    "max_replicas": 4,
+                    "target_concurrency": 10,
+                    "hard_concurrency": 20,
+                    "scale_down_stabilization_window_ms": 60_000
+                }
+            }
+        }))
+        .expect("json");
+        let created = server
+            .dispatch_async("POST", "/v1/services", None, &create_body)
+            .await;
+        assert_eq!(created.status, 200);
+        let created_json: serde_json::Value =
+            serde_json::from_slice(&created.body).expect("parse created");
+        assert_eq!(
+            created_json["service"]["domains"][0],
+            "payments.acme.apps.mabox.dev"
+        );
+        assert_eq!(created_json["service"]["traffic"][0]["weight"], 100);
+
+        // 2. Cross-tenant hijack of payments.acme.apps.mabox.dev is rejected.
+        let hijack_body = serde_json::to_vec(&serde_json::json!({
+            "tenant": "evil",
+            "service_id": "payments",
+            "domains": ["payments.acme.apps.mabox.dev"]
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/services", None, &hijack_body)
+                .await
+                .status,
+            400
+        );
+
+        // 3. Publish immutable rev-2 and split traffic 75 / 25.
+        let rev2_body = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "revision_id": "rev-2",
+            "template_id": "tpl-payments-v2",
+            "port": 8080
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/services/payments/revisions", None, &rev2_body)
+                .await
+                .status,
+            201
+        );
+
+        let split_body = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "traffic": [
+                { "revision_id": "rev-1", "weight": 75 },
+                { "revision_id": "rev-2", "weight": 25 }
+            ]
+        }))
+        .expect("json");
+        let split_resp = server
+            .dispatch_async("POST", "/v1/services/payments/traffic", None, &split_body)
+            .await;
+        assert_eq!(split_resp.status, 200);
+
+        // 4. Register ready replica on rev-1 and query GET /v1/ingress/service-route.
+        let rep_body = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "revision_id": "rev-1",
+            "sandbox_id": "sb-pay-1",
+            "node_id": "worker-gvisor-1",
+            "isolation_class": "user_kernel",
+            "health_state": "ready"
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/services/payments/replicas", None, &rep_body)
+                .await
+                .status,
+            200
+        );
+
+        let route_resp = server
+            .dispatch_async(
+                "GET",
+                "/v1/ingress/service-route?host=payments.acme.apps.mabox.dev",
+                None,
+                b"",
+            )
+            .await;
+        assert_eq!(route_resp.status, 200);
+        let route_json: serde_json::Value =
+            serde_json::from_slice(&route_resp.body).expect("route json");
+        assert_eq!(route_json["service_id"], "payments");
+        assert_eq!(route_json["revisions"].as_array().expect("revs").len(), 2);
+        assert_eq!(
+            route_json["revisions"][0]["replicas"][0]["sandbox_id"],
+            "sb-pay-1"
+        );
+
+        // 5. Multi-Edge scale-demand coalescing and stabilization window.
+        let d1_body = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "edge_id": "edge-a",
+            "revision_id": "rev-1",
+            "inflight": 15,
+            "queued": 5,
+            "observed_unix_ms": 50_000
+        }))
+        .expect("json");
+        let d1_resp = server
+            .dispatch_async("POST", "/v1/services/payments/scale-demand", None, &d1_body)
+            .await;
+        assert_eq!(d1_resp.status, 200);
+        let d1_json: serde_json::Value = serde_json::from_slice(&d1_resp.body).expect("d1");
+        assert_eq!(d1_json["stabilized_desired_replicas"], 2);
+        assert_eq!(d1_json["current_ready_replicas"], 1);
+        assert_eq!(d1_json["scale_up_delta"], 1);
+
+        // 6. DELETE /v1/services/payments cleans up service and route table.
+        assert_eq!(
+            server
+                .dispatch_async("DELETE", "/v1/services/payments?tenant=acme", None, b"")
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "GET",
+                    "/v1/ingress/service-route?host=payments.acme.apps.mabox.dev",
+                    None,
+                    b"",
+                )
+                .await
+                .status,
+            404
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn service_reconciler_scales_up_promotes_ready_drains_and_destroys_real_sandboxes() {
+        use super::make_key;
+        use crate::{NodeEvent, NodeHeartbeatMetrics, NodeId, SandboxStateWire};
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-svc-reconciler-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let server = ControlServer::open_local_sqlite(dir.join("control.db")).expect("sqlite");
+
+        // 1. Register a live MicroVm worker node via heartbeat.
+        let node_id = NodeId::new("node-svc-1").expect("node");
+        server
+            .repo
+            .heartbeat_with_metrics(
+                &node_id,
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 8192,
+                    physical_cpu: 8,
+                    physical_memory_mib: 8192,
+                    isolation_classes: vec![mabox_core::IsolationClass::MicroVm],
+                    capabilities: crate::default_micro_vm_capabilities(),
+                    ..NodeHeartbeatMetrics::default()
+                },
+                10_000,
+            )
+            .await
+            .expect("heartbeat");
+
+        // 2. Deploy a scale-to-zero Serverless Service (min=0, max=3, target_concurrency=2).
+        let deploy_body = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "service_id": "checkout",
+            "domains": ["checkout.acme.apps.mabox.dev"],
+            "revision": {
+                "revision_id": "rev-1",
+                "template_id": "node22-web",
+                "port": 8080,
+                "spec": { "image_ref": "/rootfs.ext4", "vcpu_count": 1, "memory_mib": 256 },
+                "scaling": {
+                    "min_replicas": 0,
+                    "max_replicas": 3,
+                    "target_concurrency": 2,
+                    "hard_concurrency": 4,
+                    "scale_down_stabilization_window_ms": 5_000
+                }
+            }
+        }))
+        .expect("deploy body");
+        let deploy_resp = server
+            .dispatch_async("POST", "/v1/services", None, &deploy_body)
+            .await;
+        assert_eq!(deploy_resp.status, 200);
+
+        // 3. Edge reports scale-demand (queued=3 -> desired=2 replicas); handler
+        // immediately runs ServiceReconciler to create & assign 2 real sandboxes!
+        let demand_body = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "edge_id": "edge-1",
+            "revision_id": "rev-1",
+            "inflight": 0,
+            "queued": 3,
+            "observed_unix_ms": 11_000
+        }))
+        .expect("demand body");
+        let demand_resp = server
+            .dispatch_async(
+                "POST",
+                "/v1/services/checkout/scale-demand",
+                None,
+                &demand_body,
+            )
+            .await;
+        assert_eq!(demand_resp.status, 200);
+
+        let replicas_starting = server.runtime.services.list_replicas("acme", "checkout");
+        assert_eq!(replicas_starting.len(), 2);
+        for rep in &replicas_starting {
+            assert_eq!(rep.health_state, crate::ReplicaHealthState::Starting);
+            assert_eq!(rep.node_id.as_deref(), Some("node-svc-1"));
+        }
+
+        // 4. Simulate worker reporting Running events for both provisioned sandboxes.
+        let dispatches = server
+            .repo
+            .pending_dispatches(&node_id)
+            .await
+            .expect("pending dispatches");
+        assert_eq!(dispatches.0.len(), 2);
+        for disp in dispatches.0 {
+            let key = make_key(&disp.tenant, &disp.request.command.sandbox).expect("key");
+            server
+                .repo
+                .apply_node_event(
+                    &key,
+                    &NodeEvent {
+                        operation_id: disp.request.command.operation_id,
+                        sandbox: disp.request.command.sandbox,
+                        observed: SandboxStateWire::Running,
+                        generation: disp.request.command.generation,
+                        fence_token: disp.request.command.fence_token,
+                        checkpoint: None,
+                        error: None,
+                    },
+                )
+                .await
+                .expect("apply running");
+        }
+
+        let promote_report = server
+            .reconcile_services_tick_with_grace(12_000, 1_000, 5_000)
+            .await;
+        assert_eq!(promote_report.replicas_promoted_ready, 2);
+        let route = server
+            .runtime
+            .services
+            .resolve_service_route("checkout.acme.apps.mabox.dev")
+            .expect("route");
+        let ready_count = route.revisions[0]
+            .replicas
+            .iter()
+            .filter(|r| r.health_state == crate::ReplicaHealthState::Ready)
+            .count();
+        assert_eq!(ready_count, 2);
+
+        // 5. Advance time past demand TTL (15s) and scale-down stabilization (5s) ->
+        // reconciler drains both excess replicas, then after drain_grace_ms destroys them!
+        let drain_report = server
+            .reconcile_services_tick_with_grace(40_000, 1_000, 5_000)
+            .await;
+        assert_eq!(drain_report.replicas_drained, 2);
+        assert_eq!(drain_report.replicas_destroyed, 0);
+
+        let destroy_report = server
+            .reconcile_services_tick_with_grace(42_000, 1_000, 5_000)
+            .await;
+        assert_eq!(destroy_report.replicas_destroyed, 2);
+        assert_eq!(
+            server
+                .runtime
+                .services
+                .list_replicas("acme", "checkout")
+                .len(),
+            0
         );
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -2,6 +2,28 @@ export type NetworkAction = "Allow" | "Deny";
 export type NetworkDirection = "Ingress" | "Egress";
 export type NetworkMode = "airgapped" | "tap";
 
+/** Abstract ADR-014 isolation tiers ordered from lightest (`isolate`) to strongest (`micro_vm`). */
+export type IsolationClass = "isolate" | "container" | "user_kernel" | "micro_vm";
+export type IsolationUpgradePolicy = "auto_upgrade" | "pin_exact";
+export type RuntimeCapability =
+  | "invoke_http"
+  | "posix_exec"
+  | "filesystem_rpc"
+  | "pty"
+  | "memory_checkpoint"
+  | "cross_sandbox_fork"
+  | "gpu_nvidia"
+  | "sub_core_cpu"
+  | "tap_networking";
+
+export interface IsolationRequirementWire {
+  min_class: IsolationClass;
+  max_class?: IsolationClass;
+  upgrade_policy?: IsolationUpgradePolicy;
+  required_capabilities?: RuntimeCapability[];
+  allow_shared_kernel?: boolean;
+}
+
 export interface NetworkRule {
   direction: NetworkDirection;
   action: NetworkAction;
@@ -84,6 +106,11 @@ export interface SandboxPolicyWire {
   required_compat_class?: string;
   affinity_key?: string;
   labels?: Record<string, string>;
+  isolation?: IsolationRequirementWire;
+  cpu_millicores?: number;
+  gpu_count?: number;
+  lazy_compute?: boolean;
+  dormant_idle_ms?: number;
 }
 
 export interface SecretConfig {
@@ -301,6 +328,11 @@ export function buildPolicyWire(input: {
   mounts?: Record<string, MountConfig>;
   autopause?: { enabled: boolean; idleTtlMs: number; gracePeriodMs?: number };
   labels?: Record<string, string>;
+  isolation?: IsolationRequirementWire;
+  cpuMillicores?: number;
+  gpuCount?: number;
+  lazyCompute?: boolean;
+  dormantIdleMs?: number;
 }): SandboxPolicyWire {
   const policy: SandboxPolicyWire = {};
   if (input.profile) {
@@ -355,6 +387,21 @@ export function buildPolicyWire(input: {
   }
   if (input.labels && Object.keys(input.labels).length > 0) {
     policy.labels = { ...input.labels };
+  }
+  if (input.isolation) {
+    policy.isolation = { ...input.isolation };
+  }
+  if (input.cpuMillicores !== undefined) {
+    policy.cpu_millicores = input.cpuMillicores;
+  }
+  if (input.gpuCount !== undefined) {
+    policy.gpu_count = input.gpuCount;
+  }
+  if (input.lazyCompute !== undefined) {
+    policy.lazy_compute = input.lazyCompute;
+  }
+  if (input.dormantIdleMs !== undefined) {
+    policy.dormant_idle_ms = input.dormantIdleMs;
   }
   return policy;
 }

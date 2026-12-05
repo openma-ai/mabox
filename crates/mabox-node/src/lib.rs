@@ -53,7 +53,10 @@ use serde::{Deserialize, Serialize};
 
 mod container;
 pub mod cpu_pinning;
+pub mod crun;
+pub mod dormant_fs;
 mod gvisor;
+pub mod isolate;
 mod linux_ns;
 mod local;
 pub mod metrics;
@@ -68,6 +71,14 @@ mod worker;
 mod wsl;
 
 pub use cpu_pinning::{CpuPinLease, HostCpuTopology, PhysicalCore, PhysicalCoreAllocator};
+pub use crun::{
+    CrunCapabilities, CrunExecHandle, CrunRuntime, CrunRuntimeConfig, CrunRuntimeError,
+    DEFAULT_DENIED_SYSCALLS, build_hardened_crun_oci_spec_json, probe_crun_capabilities,
+};
+pub use dormant_fs::{
+    DormantFsHandler, DormantHandlerError, DormantLocalState, DormantSandboxSnapshot,
+    DormantWakePlan, WakeStrategy,
+};
 pub use metrics::{NodeMetrics, NodeMetricsServerHandle, start_node_metrics_server};
 pub use peer_server::{
     DEFAULT_PEER_MAX_CONCURRENCY, PeerArtifactServerHandle, PeerServerConfig, PeerServerMetrics,
@@ -90,7 +101,16 @@ pub use container::{
     ContainerCapabilities, ContainerEngineKind, ContainerRuntime, ContainerRuntimeConfig,
     ContainerRuntimeError, DEFAULT_LOCAL_CONTAINER_IMAGE, probe_container_capabilities,
 };
-pub use gvisor::{GVisorRuntime, GVisorRuntimeConfig, GVisorRuntimeError};
+pub use gvisor::{
+    GVisorExecHandle, GVisorNetworkMode, GVisorPlatform, GVisorRuntime, GVisorRuntimeConfig,
+    GVisorRuntimeError, build_oci_runtime_spec_json, build_runsc_base_args,
+    resolve_confined_rootfs_path,
+};
+pub use isolate::{
+    IsolateCapabilities, IsolateEndpoint, IsolateEngineKind, IsolateMeteringSnapshot,
+    IsolateRuntime, IsolateRuntimeConfig, IsolateRuntimeError, build_wasmtime_serve_args,
+    build_workerd_capnp_config, probe_isolate_capabilities,
+};
 pub use linux_ns::{
     LinuxNamespaceCapabilities, LinuxNamespaceConfig, LinuxNamespaceError, LinuxNamespaceRuntime,
     discover_local_rootfs_dir, probe_linux_namespace_capabilities,
@@ -125,10 +145,10 @@ pub use mabox_uffd::{
     UffdServerConfig as LazyUffdServerConfig, UffdStatsSnapshot as LazyUffdStatsSnapshot,
 };
 pub use runtime::{
-    ConcurrentExecHandle, FirecrackerHostReport, HostRuntimeReport, LazyMemoryReport,
-    ManagedRuntime, ManagedRuntimeError, RuntimeBackendKind, RuntimeSelection,
-    detect_local_host_memory_info, detect_local_host_memory_mib, parse_macos_vm_stat,
-    probe_host_runtime_report,
+    CloudRuntimePolicy, ConcurrentExecHandle, FirecrackerHostReport, GVisorCapabilities,
+    HostRuntimeReport, LazyMemoryReport, ManagedRuntime, ManagedRuntimeError, RuntimeBackendKind,
+    RuntimeSelection, detect_local_host_memory_info, detect_local_host_memory_mib,
+    parse_macos_vm_stat, probe_gvisor_capabilities, probe_host_runtime_report,
 };
 pub use vz::{
     APPLE_MAX_CONCURRENT_MACOS_VMS, AppleVzCapabilities, AppleVzRuntime, AppleVzRuntimeConfig,

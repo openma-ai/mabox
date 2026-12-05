@@ -1,6 +1,6 @@
 //! Guest-side command execution and native filesystem RPCs for the mabox sandbox runtime.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Write};
 #[cfg(unix)]
@@ -15,8 +15,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mabox_protocol::{
-    ActiveExecProcess, DirEntry, ExecSignal, Frame, OutputStream, Payload, read_frame,
-    read_frame_opt, write_frame,
+    ActiveExecProcess, DirEntry, ExecSignal, Frame, OutputStream, Payload, ServiceProcessState,
+    ServiceProcessStatus, read_frame, read_frame_opt, write_frame,
 };
 
 const STREAM_CHUNK_BYTES: usize = 16 * 1024;
@@ -24,23 +24,27 @@ const STREAM_CHANNEL_CAPACITY: usize = 32;
 const MAX_READ_FILE_BYTES: u64 = 512 * 1024;
 const ARCHIVE_CHUNK_BYTES: usize = 64 * 1024;
 const DEFAULT_MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+const DEFAULT_SERVICE_LOG_RING_BYTES: usize = 64 * 1024;
+const DEFAULT_SERVICE_TAIL_LOG_BYTES: usize = 8 * 1024;
+const OCI_WHITEOUT_PREFIX: &str = ".wh.";
+const OCI_OPAQUE_MARKER: &str = ".wh..wh..opq";
 const EXIT_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const INTERACTIVE_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const DEFAULT_GUEST_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+#[cfg(unix)]
 const GUEST_IMAGE_CONFIG_FILE: &str = "/etc/mabox/image-config.json";
 
 #[derive(Default)]
 struct GuestImageDefaults {
     env: BTreeMap<String, String>,
     working_dir: Option<String>,
+    entrypoint: Vec<String>,
+    cmd: Vec<String>,
 }
 
 #[cfg(unix)]
-fn load_guest_image_defaults() -> GuestImageDefaults {
-    let Ok(bytes) = std::fs::read(GUEST_IMAGE_CONFIG_FILE) else {
-        return GuestImageDefaults::default();
-    };
-    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+fn parse_guest_image_defaults(bytes: &[u8]) -> GuestImageDefaults {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) else {
         return GuestImageDefaults::default();
     };
     let mut defaults = GuestImageDefaults::default();
@@ -57,7 +61,33 @@ fn load_guest_image_defaults() -> GuestImageDefaults {
     {
         defaults.working_dir = Some(dir.to_owned());
     }
+    if let Some(arr) = val.get("entrypoint").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(s) = item.as_str()
+                && !s.is_empty()
+            {
+                defaults.entrypoint.push(s.to_owned());
+            }
+        }
+    }
+    if let Some(arr) = val.get("cmd").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(s) = item.as_str()
+                && !s.is_empty()
+            {
+                defaults.cmd.push(s.to_owned());
+            }
+        }
+    }
     defaults
+}
+
+#[cfg(unix)]
+fn load_guest_image_defaults() -> GuestImageDefaults {
+    let Ok(bytes) = std::fs::read(GUEST_IMAGE_CONFIG_FILE) else {
+        return GuestImageDefaults::default();
+    };
+    parse_guest_image_defaults(&bytes)
 }
 
 #[cfg(not(unix))]
@@ -92,14 +122,76 @@ struct TrackedExec {
     started_unix_ms: u64,
 }
 
+#[derive(Debug)]
+struct ServiceLogRing {
+    max_bytes: usize,
+    buf: VecDeque<u8>,
+}
+
+impl Default for ServiceLogRing {
+    fn default() -> Self {
+        Self {
+            max_bytes: DEFAULT_SERVICE_LOG_RING_BYTES,
+            buf: VecDeque::new(),
+        }
+    }
+}
+
+impl ServiceLogRing {
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        if self.max_bytes == 0 || bytes.is_empty() {
+            return;
+        }
+        if bytes.len() >= self.max_bytes {
+            self.buf.clear();
+            let start = bytes.len() - self.max_bytes;
+            self.buf.extend(&bytes[start..]);
+            return;
+        }
+        let overflow = self
+            .buf
+            .len()
+            .saturating_add(bytes.len())
+            .saturating_sub(self.max_bytes);
+        if overflow > 0 {
+            self.buf.drain(..overflow);
+        }
+        self.buf.extend(bytes);
+    }
+
+    fn tail(&self, max_bytes: usize) -> Vec<u8> {
+        let count = max_bytes.min(self.buf.len());
+        let skip = self.buf.len().saturating_sub(count);
+        self.buf.iter().skip(skip).copied().collect()
+    }
+
+    fn clear(&mut self) {
+        self.buf.clear();
+    }
+}
+
+#[derive(Debug, Default)]
+struct SupervisedServiceState {
+    state: ServiceProcessState,
+    pid: Option<u32>,
+    exit_code: Option<i32>,
+    oom_killed: bool,
+    started_unix_ms: Option<u64>,
+    exited_unix_ms: Option<u64>,
+    logs: ServiceLogRing,
+}
+
 /// Guest agent implementation with bounded streaming command output,
-/// process-group signal tracking, streaming tar archives, and native
-/// filesystem operations.
+/// process-group signal tracking, streaming tar archives, native
+/// filesystem operations, Serverless service process supervision, and
+/// `post-restore` isolation handshakes.
 #[derive(Clone, Debug)]
 pub struct GuestAgent {
     max_output_bytes: usize,
     tracked_pids: Arc<Mutex<HashSet<u32>>>,
     active_execs: Arc<Mutex<HashMap<u64, TrackedExec>>>,
+    service: Arc<Mutex<SupervisedServiceState>>,
+    post_restore_env: Arc<Mutex<BTreeMap<String, String>>>,
 }
 
 impl Default for GuestAgent {
@@ -108,6 +200,8 @@ impl Default for GuestAgent {
             max_output_bytes: 16 * 1024 * 1024,
             tracked_pids: Arc::new(Mutex::new(HashSet::new())),
             active_execs: Arc::new(Mutex::new(HashMap::new())),
+            service: Arc::new(Mutex::new(SupervisedServiceState::default())),
+            post_restore_env: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 }
@@ -143,6 +237,8 @@ impl GuestAgent {
             max_output_bytes,
             tracked_pids: Arc::new(Mutex::new(HashSet::new())),
             active_execs: Arc::new(Mutex::new(HashMap::new())),
+            service: Arc::new(Mutex::new(SupervisedServiceState::default())),
+            post_restore_env: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -445,6 +541,55 @@ impl GuestAgent {
                 write_and_flush(writer, &Frame::new(request_id, Payload::Accepted))
             }
             Payload::SyncClock { unix_ms } => handle_sync_clock(request_id, unix_ms, writer),
+            Payload::StartServiceProcess {
+                program,
+                args,
+                cwd,
+                env,
+                port,
+            } => self.handle_start_service_process(
+                request_id,
+                &program,
+                &args,
+                cwd.as_deref(),
+                &env,
+                port,
+                writer,
+            ),
+            Payload::GetServiceProcessStatus { tail_log_bytes } => {
+                self.handle_get_service_status(request_id, tail_log_bytes, writer)
+            }
+            Payload::StopServiceProcess { signal, grace_ms } => {
+                self.handle_stop_service_process(request_id, signal, grace_ms, writer)
+            }
+            Payload::PostRestoreHandshake {
+                replica_id,
+                revision_id,
+                instance_epoch,
+                clock_unix_ms,
+                entropy_seed_hex,
+                env,
+                post_restore_cmd,
+            } => self.handle_post_restore_handshake(
+                request_id,
+                &replica_id,
+                &revision_id,
+                instance_epoch,
+                clock_unix_ms,
+                entropy_seed_hex.as_deref(),
+                &env,
+                post_restore_cmd.as_deref(),
+                writer,
+            ),
+            Payload::ApplyDormantUpperTar {
+                target_root,
+                tar_bytes,
+            } => handle_apply_dormant_upper_tar(
+                request_id,
+                target_root.as_deref().unwrap_or("/"),
+                &tar_bytes,
+                writer,
+            ),
             Payload::Hello {
                 min_version,
                 max_version,
@@ -466,6 +611,9 @@ impl GuestAgent {
                                     "fs".to_owned(),
                                     "interactive".to_owned(),
                                     "drain_warning".to_owned(),
+                                    "service_supervisor".to_owned(),
+                                    "post_restore".to_owned(),
+                                    "dormant_flush".to_owned(),
                                 ],
                             },
                         ),
@@ -496,6 +644,364 @@ impl GuestAgent {
                 ),
             ),
         }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn handle_start_service_process<W: Write>(
+        &self,
+        request_id: u64,
+        program: &str,
+        args: &[String],
+        cwd: Option<&str>,
+        env: &BTreeMap<String, String>,
+        port: Option<u16>,
+        writer: &mut W,
+    ) -> io::Result<()> {
+        {
+            let svc = self.service.lock().unwrap_or_else(PoisonError::into_inner);
+            if svc.state == ServiceProcessState::Running {
+                return write_and_flush(
+                    writer,
+                    &Frame::new(
+                        request_id,
+                        Payload::Error {
+                            code: "service_already_running".to_owned(),
+                            message: format!(
+                                "supervised service process is already running (pid {:?})",
+                                svc.pid
+                            ),
+                        },
+                    ),
+                );
+            }
+        }
+
+        let oci_defaults = load_guest_image_defaults();
+        let (resolved_program, resolved_args): (String, Vec<String>) = if program.trim().is_empty()
+        {
+            let mut default_cmd = oci_defaults.entrypoint.clone();
+            default_cmd.extend(oci_defaults.cmd.iter().cloned());
+            if default_cmd.is_empty() {
+                return write_and_flush(
+                    writer,
+                    &Frame::new(
+                        request_id,
+                        Payload::Error {
+                            code: "missing_service_command".to_owned(),
+                            message: "no service program provided and /etc/mabox/image-config.json has no entrypoint/cmd".to_owned(),
+                        },
+                    ),
+                );
+            }
+            let first = default_cmd.remove(0);
+            (first, default_cmd)
+        } else {
+            (program.to_owned(), args.to_vec())
+        };
+
+        let mut command = Command::new(&resolved_program);
+        command.args(&resolved_args);
+        if let Some(dir) = cwd.or(oci_defaults.working_dir.as_deref()) {
+            command.current_dir(dir);
+        }
+        command.env("PATH", DEFAULT_GUEST_PATH);
+        if !oci_defaults.env.is_empty() {
+            command.envs(&oci_defaults.env);
+        }
+        {
+            let restore_env = self
+                .post_restore_env
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !restore_env.is_empty() {
+                command.envs(restore_env.iter());
+            }
+        }
+        if let Some(p) = port
+            && !env.contains_key("PORT")
+        {
+            command.env("PORT", p.to_string());
+        }
+        command.envs(env);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        command.process_group(0);
+
+        let (mut child, tracked_guard) =
+            match self.spawn_tracked(|| command.spawn(), |child| Some(child.id())) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    return write_and_flush(
+                        writer,
+                        &Frame::new(
+                            request_id,
+                            Payload::Error {
+                                code: "service_start_failed".to_owned(),
+                                message: err.to_string(),
+                            },
+                        ),
+                    );
+                }
+            };
+
+        let pid = child.id();
+        let started_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|d| u64::try_from(d.as_millis()).ok())
+            .unwrap_or(0);
+        {
+            let mut svc = self.service.lock().unwrap_or_else(PoisonError::into_inner);
+            svc.state = ServiceProcessState::Running;
+            svc.pid = Some(pid);
+            svc.exit_code = None;
+            svc.oom_killed = false;
+            svc.started_unix_ms = Some(started_unix_ms);
+            svc.exited_unix_ms = None;
+            svc.logs.clear();
+        }
+
+        if let Some(stdout) = child.stdout.take() {
+            let svc_ref = Arc::clone(&self.service);
+            thread::spawn(move || drain_service_pipe(stdout, &svc_ref));
+        }
+        if let Some(stderr) = child.stderr.take() {
+            let svc_ref = Arc::clone(&self.service);
+            thread::spawn(move || drain_service_pipe(stderr, &svc_ref));
+        }
+
+        let svc_wait = Arc::clone(&self.service);
+        thread::spawn(move || {
+            let _guard = tracked_guard;
+            let exit_code = child.wait().ok().map(exit_code_from_status);
+            let exited_unix_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .and_then(|d| u64::try_from(d.as_millis()).ok())
+                .unwrap_or(0);
+            let mut svc = svc_wait.lock().unwrap_or_else(PoisonError::into_inner);
+            if svc.pid == Some(pid) {
+                svc.state = ServiceProcessState::Exited;
+                svc.exit_code = exit_code;
+                svc.oom_killed = exit_code == Some(137);
+                svc.exited_unix_ms = Some(exited_unix_ms);
+            }
+        });
+
+        write_and_flush(
+            writer,
+            &Frame::new(request_id, Payload::ServiceProcessStarted { pid }),
+        )
+    }
+
+    fn handle_get_service_status<W: Write>(
+        &self,
+        request_id: u64,
+        tail_log_bytes: Option<usize>,
+        writer: &mut W,
+    ) -> io::Result<()> {
+        let max_tail = tail_log_bytes
+            .unwrap_or(DEFAULT_SERVICE_TAIL_LOG_BYTES)
+            .min(DEFAULT_SERVICE_LOG_RING_BYTES);
+        let status = {
+            let svc = self.service.lock().unwrap_or_else(PoisonError::into_inner);
+            ServiceProcessStatus {
+                state: svc.state,
+                pid: svc.pid,
+                exit_code: svc.exit_code,
+                oom_killed: svc.oom_killed,
+                started_unix_ms: svc.started_unix_ms,
+                exited_unix_ms: svc.exited_unix_ms,
+                recent_logs: svc.logs.tail(max_tail),
+            }
+        };
+        write_and_flush(
+            writer,
+            &Frame::new(request_id, Payload::ServiceProcessStatusReport(status)),
+        )
+    }
+
+    fn handle_stop_service_process<W: Write>(
+        &self,
+        request_id: u64,
+        signal: ExecSignal,
+        grace_ms: u64,
+        writer: &mut W,
+    ) -> io::Result<()> {
+        let running_pid = {
+            let svc = self.service.lock().unwrap_or_else(PoisonError::into_inner);
+            if svc.state == ServiceProcessState::Running {
+                svc.pid
+            } else {
+                None
+            }
+        };
+        if let Some(pid) = running_pid {
+            let _ = deliver_signal_to_process_group(pid, signal);
+            let deadline = Instant::now() + Duration::from_millis(grace_ms.min(10_000));
+            loop {
+                {
+                    let svc = self.service.lock().unwrap_or_else(PoisonError::into_inner);
+                    if svc.state != ServiceProcessState::Running || svc.pid != Some(pid) {
+                        break;
+                    }
+                }
+                if Instant::now() >= deadline {
+                    let _ = deliver_signal_to_process_group(pid, ExecSignal::Kill);
+                    let kill_deadline = Instant::now() + Duration::from_millis(500);
+                    while Instant::now() < kill_deadline {
+                        let svc = self.service.lock().unwrap_or_else(PoisonError::into_inner);
+                        if svc.state != ServiceProcessState::Running || svc.pid != Some(pid) {
+                            break;
+                        }
+                        drop(svc);
+                        thread::sleep(EXIT_WAIT_POLL_INTERVAL);
+                    }
+                    break;
+                }
+                thread::sleep(EXIT_WAIT_POLL_INTERVAL);
+            }
+        }
+        let (exit_code, oom_killed) = {
+            let svc = self.service.lock().unwrap_or_else(PoisonError::into_inner);
+            (svc.exit_code, svc.oom_killed)
+        };
+        write_and_flush(
+            writer,
+            &Frame::new(
+                request_id,
+                Payload::ServiceProcessExited {
+                    exit_code,
+                    oom_killed,
+                },
+            ),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn handle_post_restore_handshake<W: Write>(
+        &self,
+        request_id: u64,
+        replica_id: &str,
+        revision_id: &str,
+        instance_epoch: u64,
+        clock_unix_ms: Option<u64>,
+        entropy_seed_hex: Option<&str>,
+        env: &BTreeMap<String, String>,
+        post_restore_cmd: Option<&[String]>,
+        writer: &mut W,
+    ) -> io::Result<()> {
+        if replica_id.trim().is_empty() || revision_id.trim().is_empty() {
+            return write_and_flush(
+                writer,
+                &Frame::new(
+                    request_id,
+                    Payload::Error {
+                        code: "invalid_post_restore".to_owned(),
+                        message: "replica_id and revision_id must not be empty".to_owned(),
+                    },
+                ),
+            );
+        }
+
+        let merged_env = {
+            let mut guard = self
+                .post_restore_env
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.insert("MABOX_REPLICA_ID".to_owned(), replica_id.to_owned());
+            guard.insert("MABOX_REVISION_ID".to_owned(), revision_id.to_owned());
+            guard.insert(
+                "MABOX_INSTANCE_EPOCH".to_owned(),
+                instance_epoch.to_string(),
+            );
+            for (k, v) in env {
+                guard.insert(k.clone(), v.clone());
+            }
+            guard.clone()
+        };
+
+        let clock_synced = match clock_unix_ms {
+            Some(ts) if ts > 0 => apply_guest_clock_sync(ts),
+            _ => false,
+        };
+
+        let entropy_mixed = match entropy_seed_hex {
+            Some(hex_str) if !hex_str.trim().is_empty() => match decode_hex_bytes(hex_str.trim()) {
+                Ok(seed) => mix_host_entropy(&seed),
+                Err(msg) => {
+                    return write_and_flush(
+                        writer,
+                        &Frame::new(
+                            request_id,
+                            Payload::Error {
+                                code: "invalid_entropy_seed".to_owned(),
+                                message: msg,
+                            },
+                        ),
+                    );
+                }
+            },
+            _ => false,
+        };
+
+        let hook_exit_code = if let Some(argv) = post_restore_cmd
+            && let Some((prog, rest)) = argv.split_first()
+        {
+            let mut cmd = Command::new(prog);
+            cmd.args(rest)
+                .env("PATH", DEFAULT_GUEST_PATH)
+                .envs(&merged_env)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            match self.spawn_tracked(|| cmd.spawn(), |c| Some(c.id())) {
+                Ok((mut child, _guard)) => {
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(st)) => break Some(exit_code_from_status(st)),
+                            Ok(None) if Instant::now() >= deadline => {
+                                kill_and_reap(&mut child);
+                                break Some(124);
+                            }
+                            Ok(None) => thread::sleep(EXIT_WAIT_POLL_INTERVAL),
+                            Err(_) => break Some(1),
+                        }
+                    }
+                }
+                Err(err) => {
+                    return write_and_flush(
+                        writer,
+                        &Frame::new(
+                            request_id,
+                            Payload::Error {
+                                code: "post_restore_hook_failed".to_owned(),
+                                message: err.to_string(),
+                            },
+                        ),
+                    );
+                }
+            }
+        } else {
+            None
+        };
+
+        write_and_flush(
+            writer,
+            &Frame::new(
+                request_id,
+                Payload::PostRestoreAck {
+                    clock_synced,
+                    entropy_mixed,
+                    hook_exit_code,
+                    replica_id: replica_id.to_owned(),
+                },
+            ),
+        )
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -1109,6 +1615,270 @@ fn collect_linux_descendants(root_pid: u32) -> Vec<u32> {
         }
     }
     descendants
+}
+
+fn drain_service_pipe<R: Read>(mut reader: R, service: &Arc<Mutex<SupervisedServiceState>>) {
+    let mut chunk = [0_u8; 4096];
+    while let Ok(read) = reader.read(&mut chunk) {
+        if read == 0 {
+            break;
+        }
+        let mut svc = service.lock().unwrap_or_else(PoisonError::into_inner);
+        svc.logs.push_bytes(&chunk[..read]);
+    }
+}
+
+fn apply_guest_clock_sync(unix_ms: u64) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let ts = nix::sys::time::TimeSpec::from_duration(Duration::from_millis(unix_ms));
+        nix::time::clock_settime(nix::time::ClockId::CLOCK_REALTIME, ts).is_ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        unix_ms > 0
+    }
+}
+
+fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, String> {
+    if !hex.len().is_multiple_of(2) {
+        return Err("entropy_seed_hex must have even length".to_owned());
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let bytes = hex.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let hi = (bytes[i] as char)
+            .to_digit(16)
+            .ok_or_else(|| "invalid hex character in entropy_seed_hex".to_owned())?;
+        let lo = (bytes[i + 1] as char)
+            .to_digit(16)
+            .ok_or_else(|| "invalid hex character in entropy_seed_hex".to_owned())?;
+        #[allow(clippy::cast_possible_truncation)]
+        out.push(((hi << 4) | lo) as u8);
+        i += 2;
+    }
+    Ok(out)
+}
+
+fn mix_host_entropy(seed: &[u8]) -> bool {
+    if seed.is_empty() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(mut file) = fs::OpenOptions::new().write(true).open("/dev/urandom") {
+            return file.write_all(seed).is_ok();
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        !seed.is_empty()
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn handle_apply_dormant_upper_tar<W: Write>(
+    request_id: u64,
+    target_root: &str,
+    tar_bytes: &[u8],
+    writer: &mut W,
+) -> io::Result<()> {
+    let root = Path::new(target_root);
+    if !root.is_absolute() {
+        return write_and_flush(
+            writer,
+            &Frame::new(
+                request_id,
+                Payload::Error {
+                    code: "dormant_flush_error".to_owned(),
+                    message: format!("target_root must be absolute: {target_root:?}"),
+                },
+            ),
+        );
+    }
+
+    let mut archive = tar::Archive::new(tar_bytes);
+    let entries = match archive.entries() {
+        Ok(iter) => iter,
+        Err(err) => {
+            return write_and_flush(
+                writer,
+                &Frame::new(
+                    request_id,
+                    Payload::Error {
+                        code: "dormant_flush_error".to_owned(),
+                        message: format!("invalid dormant_upper tar: {err}"),
+                    },
+                ),
+            );
+        }
+    };
+
+    let mut files_written = 0_u64;
+    let mut dirs_created = 0_u64;
+    let mut entries_deleted = 0_u64;
+
+    for entry_res in entries {
+        let mut entry = match entry_res {
+            Ok(e) => e,
+            Err(err) => {
+                return write_and_flush(
+                    writer,
+                    &Frame::new(
+                        request_id,
+                        Payload::Error {
+                            code: "dormant_flush_error".to_owned(),
+                            message: err.to_string(),
+                        },
+                    ),
+                );
+            }
+        };
+        let rel = match entry.path() {
+            Ok(p) => p.into_owned(),
+            Err(err) => {
+                return write_and_flush(
+                    writer,
+                    &Frame::new(
+                        request_id,
+                        Payload::Error {
+                            code: "dormant_flush_error".to_owned(),
+                            message: err.to_string(),
+                        },
+                    ),
+                );
+            }
+        };
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
+        {
+            return write_and_flush(
+                writer,
+                &Frame::new(
+                    request_id,
+                    Payload::Error {
+                        code: "dormant_flush_error".to_owned(),
+                        message: format!("dormant tar entry escapes rootfs: {}", rel.display()),
+                    },
+                ),
+            );
+        }
+        let file_name = rel.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let parent_dir = rel
+            .parent()
+            .map_or_else(|| root.to_path_buf(), |p| root.join(p));
+
+        if file_name == OCI_OPAQUE_MARKER {
+            if parent_dir.is_dir()
+                && let Ok(read_dir) = fs::read_dir(&parent_dir)
+            {
+                for item in read_dir.flatten() {
+                    let p = item.path();
+                    let removed = if p.is_dir() {
+                        fs::remove_dir_all(&p).is_ok()
+                    } else {
+                        fs::remove_file(&p).is_ok()
+                    };
+                    if removed {
+                        entries_deleted = entries_deleted.saturating_add(1);
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(deleted_name) = file_name.strip_prefix(OCI_WHITEOUT_PREFIX) {
+            let target = parent_dir.join(deleted_name);
+            let removed = if target.is_dir() {
+                fs::remove_dir_all(&target).is_ok()
+            } else if target.exists() || fs::symlink_metadata(&target).is_ok() {
+                fs::remove_file(&target).is_ok()
+            } else {
+                false
+            };
+            if removed {
+                entries_deleted = entries_deleted.saturating_add(1);
+            }
+            continue;
+        }
+
+        let target = root.join(&rel);
+        if entry.header().entry_type().is_dir() {
+            if let Err(err) = fs::create_dir_all(&target) {
+                return write_and_flush(
+                    writer,
+                    &Frame::new(
+                        request_id,
+                        Payload::Error {
+                            code: "dormant_flush_error".to_owned(),
+                            message: err.to_string(),
+                        },
+                    ),
+                );
+            }
+            dirs_created = dirs_created.saturating_add(1);
+        } else if entry.header().entry_type().is_file() {
+            if let Some(p) = target.parent()
+                && let Err(err) = fs::create_dir_all(p)
+            {
+                return write_and_flush(
+                    writer,
+                    &Frame::new(
+                        request_id,
+                        Payload::Error {
+                            code: "dormant_flush_error".to_owned(),
+                            message: err.to_string(),
+                        },
+                    ),
+                );
+            }
+            let mut data = Vec::new();
+            if let Err(err) = entry.read_to_end(&mut data) {
+                return write_and_flush(
+                    writer,
+                    &Frame::new(
+                        request_id,
+                        Payload::Error {
+                            code: "dormant_flush_error".to_owned(),
+                            message: err.to_string(),
+                        },
+                    ),
+                );
+            }
+            if let Err(err) = fs::write(&target, &data) {
+                return write_and_flush(
+                    writer,
+                    &Frame::new(
+                        request_id,
+                        Payload::Error {
+                            code: "dormant_flush_error".to_owned(),
+                            message: err.to_string(),
+                        },
+                    ),
+                );
+            }
+            #[cfg(unix)]
+            if let Ok(mode) = entry.header().mode() {
+                let _ = fs::set_permissions(&target, fs::Permissions::from_mode(mode & 0o7777));
+            }
+            files_written = files_written.saturating_add(1);
+        }
+    }
+
+    write_and_flush(
+        writer,
+        &Frame::new(
+            request_id,
+            Payload::DormantUpperApplied {
+                files_written,
+                dirs_created,
+                entries_deleted,
+            },
+        ),
+    )
 }
 
 fn handle_sync_clock<W: Write>(request_id: u64, unix_ms: u64, writer: &mut W) -> io::Result<()> {
@@ -2825,5 +3595,205 @@ mod tests {
             }
         );
         assert!(!dir.path.join("escape.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn service_supervisor_post_restore_handshake_and_dormant_tar_flush() {
+        use mabox_protocol::{ExecSignal, ServiceProcessState};
+        use std::thread;
+
+        let agent = GuestAgent::default();
+        let dir = TempDir::new("service-sup");
+
+        // 1. PostRestoreHandshake sets replica env, syncs clock, mixes entropy,
+        // and runs post_restore_cmd hook.
+        let hook_marker = dir.path.join("restored.txt");
+        let mut req_wire = Vec::new();
+        write_frame(
+            &mut req_wire,
+            &Frame::new(
+                301,
+                Payload::PostRestoreHandshake {
+                    replica_id: "rep-blue-1".to_owned(),
+                    revision_id: "rev-007".to_owned(),
+                    instance_epoch: 9,
+                    clock_unix_ms: Some(1_700_000_000_000),
+                    entropy_seed_hex: Some("0123456789abcdef".to_owned()),
+                    env: BTreeMap::from([("CUSTOM_FLAG".to_owned(), "enabled".to_owned())]),
+                    post_restore_cmd: Some(vec![
+                        "/bin/sh".to_owned(),
+                        "-c".to_owned(),
+                        format!(
+                            "printf '%s:%s:%s:%s' \"$MABOX_REPLICA_ID\" \"$MABOX_REVISION_ID\" \"$MABOX_INSTANCE_EPOCH\" \"$CUSTOM_FLAG\" > {}",
+                            hook_marker.display()
+                        ),
+                    ]),
+                },
+            ),
+        )
+        .expect("write post-restore");
+        let mut out = Vec::new();
+        agent
+            .serve_connection(&mut Cursor::new(req_wire), &mut out)
+            .expect("serve post-restore");
+        let frames = decode_all_frames(out);
+        assert_eq!(frames.len(), 1);
+        assert!(matches!(
+            &frames[0].payload,
+            Payload::PostRestoreAck {
+                hook_exit_code: Some(0),
+                replica_id,
+                ..
+            } if replica_id == "rep-blue-1"
+        ));
+        assert_eq!(
+            fs::read_to_string(&hook_marker).expect("hook marker"),
+            "rep-blue-1:rev-007:9:enabled"
+        );
+
+        // 2. Start supervised service process, capture ring logs, inspect status,
+        // and gracefully stop it.
+        let mut start_wire = Vec::new();
+        write_frame(
+            &mut start_wire,
+            &Frame::new(
+                302,
+                Payload::StartServiceProcess {
+                    program: "/bin/sh".to_owned(),
+                    args: vec![
+                        "-c".to_owned(),
+                        "echo \"svc-ready-$MABOX_REPLICA_ID-$PORT\"; sleep 30".to_owned(),
+                    ],
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    port: Some(8080),
+                },
+            ),
+        )
+        .expect("write start");
+        let mut start_out = Vec::new();
+        agent
+            .serve_connection(&mut Cursor::new(start_wire), &mut start_out)
+            .expect("serve start");
+        let start_frames = decode_all_frames(start_out);
+        assert!(matches!(
+            &start_frames[0].payload,
+            Payload::ServiceProcessStarted { pid } if *pid > 0
+        ));
+
+        // Poll status briefly until stdout hits ring buffer.
+        let mut saw_log = false;
+        for _ in 0..40 {
+            let mut st_wire = Vec::new();
+            write_frame(
+                &mut st_wire,
+                &Frame::new(
+                    303,
+                    Payload::GetServiceProcessStatus {
+                        tail_log_bytes: Some(1024),
+                    },
+                ),
+            )
+            .expect("write status");
+            let mut st_out = Vec::new();
+            agent
+                .serve_connection(&mut Cursor::new(st_wire), &mut st_out)
+                .expect("serve status");
+            let st_frames = decode_all_frames(st_out);
+            if let Payload::ServiceProcessStatusReport(report) = &st_frames[0].payload {
+                assert_eq!(report.state, ServiceProcessState::Running);
+                if String::from_utf8_lossy(&report.recent_logs)
+                    .contains("svc-ready-rep-blue-1-8080")
+                {
+                    saw_log = true;
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw_log, "expected supervised service stdout in ring buffer");
+
+        let mut stop_wire = Vec::new();
+        write_frame(
+            &mut stop_wire,
+            &Frame::new(
+                304,
+                Payload::StopServiceProcess {
+                    signal: ExecSignal::Terminate,
+                    grace_ms: 1_000,
+                },
+            ),
+        )
+        .expect("write stop");
+        let mut stop_out = Vec::new();
+        agent
+            .serve_connection(&mut Cursor::new(stop_wire), &mut stop_out)
+            .expect("serve stop");
+        let stop_frames = decode_all_frames(stop_out);
+        assert!(matches!(
+            &stop_frames[0].payload,
+            Payload::ServiceProcessExited {
+                exit_code: Some(_),
+                ..
+            }
+        ));
+
+        // 3. ApplyDormantUpperTar applies new files and OCI .wh.* whiteouts safely.
+        let target = dir.path.join("rootfs");
+        fs::create_dir_all(target.join("app")).expect("mkdir app");
+        fs::write(target.join("app/old.txt"), b"remove-me").expect("old");
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let mut h1 = tar::Header::new_gnu();
+            let payload = b"hello-dormant-flush";
+            h1.set_size(payload.len() as u64);
+            h1.set_mode(0o644);
+            h1.set_cksum();
+            builder
+                .append_data(&mut h1, "app/new.txt", &payload[..])
+                .expect("append new");
+
+            let mut h2 = tar::Header::new_gnu();
+            h2.set_size(0);
+            h2.set_mode(0o644);
+            h2.set_cksum();
+            builder
+                .append_data(&mut h2, "app/.wh.old.txt", &[][..])
+                .expect("append wh");
+            builder.finish().expect("finish tar");
+        }
+        let mut flush_wire = Vec::new();
+        write_frame(
+            &mut flush_wire,
+            &Frame::new(
+                305,
+                Payload::ApplyDormantUpperTar {
+                    target_root: Some(target.display().to_string()),
+                    tar_bytes,
+                },
+            ),
+        )
+        .expect("write flush");
+        let mut flush_out = Vec::new();
+        agent
+            .serve_connection(&mut Cursor::new(flush_wire), &mut flush_out)
+            .expect("serve flush");
+        let flush_frames = decode_all_frames(flush_out);
+        assert_eq!(
+            flush_frames[0].payload,
+            Payload::DormantUpperApplied {
+                files_written: 1,
+                dirs_created: 0,
+                entries_deleted: 1,
+            }
+        );
+        assert_eq!(
+            fs::read(target.join("app/new.txt")).expect("read new"),
+            b"hello-dormant-flush"
+        );
+        assert!(!target.join("app/old.txt").exists());
     }
 }

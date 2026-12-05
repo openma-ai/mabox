@@ -18,22 +18,25 @@ use mabox_control::{
     NodeApplyRequest, NodeEvent, NodeExecResult, NodeWireMessage, ProfileCatalog, SandboxPolicy,
     normalize_pool_id, read_node_frame, write_node_frame,
 };
-use mabox_core::SandboxSpec;
 #[cfg(test)]
 use mabox_core::SandboxState;
+use mabox_core::{IsolationClass, RuntimeCapability, SandboxSpec};
 use mabox_node::{
     APPLE_MAX_CONCURRENT_MACOS_VMS, AppleVzRuntime, AppleVzRuntimeConfig, BalloonConfig,
-    ContainerRuntime, ContainerRuntimeConfig, ControlTransport, DEFAULT_DRAIN_CONCURRENCY,
-    DEFAULT_PEER_MAX_CONCURRENCY, FirecrackerRuntime, FirecrackerRuntimeConfig, GoldenBakeRequest,
-    HostMemoryInfo, HostPreset, HugePagesConfig, InMemoryRuntime, InMemoryRuntimeConfig,
-    LinuxNamespaceConfig, LinuxNamespaceRuntime, LoopbackNode, MAX_DRAIN_CONCURRENCY,
-    MacosVmSlotCoordinator, ManagedRuntime, NodeShard, OvercommitConfig, PeerClientConfig,
-    PeerFallbackBackend, PeerHintDirectory, PeerServerConfig, PreemptionProbeChain,
-    PreemptionSeverity, RuntimeBackendKind, RuntimeSelection, SandboxTelemetrySnapshot,
-    ShardedWorkerConfig, WorkerPollRequest, WorkerPollResponse, WslRuntime, WslRuntimeConfig,
-    auto_worker_concurrency, auto_worker_shards, detect_host_memory, detect_local_host_memory_mib,
-    probe_host_runtime_report, probe_lazy_memory_capabilities, reattach_sharded_sandboxes,
-    require_firecracker_host, run_sharded_worker, start_peer_artifact_server,
+    CloudRuntimePolicy, ContainerRuntime, ContainerRuntimeConfig, ControlTransport, CrunRuntime,
+    CrunRuntimeConfig, DEFAULT_DRAIN_CONCURRENCY, DEFAULT_PEER_MAX_CONCURRENCY, DormantFsHandler,
+    FirecrackerRuntime, FirecrackerRuntimeConfig, GVisorNetworkMode, GVisorPlatform, GVisorRuntime,
+    GVisorRuntimeConfig, GoldenBakeRequest, HostMemoryInfo, HostPreset, HugePagesConfig,
+    InMemoryRuntime, InMemoryRuntimeConfig, IsolateEngineKind, IsolateRuntime,
+    IsolateRuntimeConfig, LinuxNamespaceConfig, LinuxNamespaceRuntime, LoopbackNode,
+    MAX_DRAIN_CONCURRENCY, MacosVmSlotCoordinator, ManagedRuntime, NodeShard, OvercommitConfig,
+    PeerClientConfig, PeerFallbackBackend, PeerHintDirectory, PeerServerConfig,
+    PreemptionProbeChain, PreemptionSeverity, RuntimeBackendKind, RuntimeSelection,
+    SandboxTelemetrySnapshot, ShardedWorkerConfig, WorkerPollRequest, WorkerPollResponse,
+    WslRuntime, WslRuntimeConfig, auto_worker_concurrency, auto_worker_shards, detect_host_memory,
+    detect_local_host_memory_mib, probe_host_runtime_report, probe_lazy_memory_capabilities,
+    reattach_sharded_sandboxes, require_firecracker_host, run_sharded_worker,
+    start_peer_artifact_server,
 };
 #[cfg(test)]
 use mabox_node::{CheckpointRef, RuntimeControl};
@@ -388,6 +391,14 @@ impl ControlTransport for HttpControlTransport {
             reattached_sandboxes: request.reattached_sandboxes,
             preserved_sandboxes: request.preserved_sandboxes,
             supports_direct_exec: request.supports_direct_exec,
+            isolation_classes: request.isolation_classes,
+            capabilities: request.capabilities,
+            capacity_cpu_millicores: request.capacity_cpu_millicores,
+            capacity_gpus: request.capacity_gpus,
+            gpu_model: request.gpu_model,
+            gpu_vram_mib: request.gpu_vram_mib,
+            cuda_driver_version: request.cuda_driver_version,
+            trusted_tenant_scope: request.trusted_tenant_scope,
         };
         let mut guard = self.poll_client.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || {
@@ -799,6 +810,170 @@ fn build_control_backend_runtime(
                 Some(detected_mem),
             ))
         }
+        RuntimeBackendKind::GVisor => {
+            let runsc_bin = host_report
+                .gvisor
+                .binary
+                .clone()
+                .or_else(|| env::var_os("MABOX_RUNSC_BIN").map(PathBuf::from))
+                .unwrap_or_else(|| PathBuf::from("runsc"));
+            let bundle_root = env::var_os("MABOX_BUNDLE_ROOT")
+                .map_or_else(|| state_dir.join("bundles"), PathBuf::from);
+            let profiles = ProfileCatalog::from_env()?;
+            let detected_mem = explicit_capacity_memory_mib
+                .or_else(detect_local_host_memory_mib)
+                .unwrap_or(4096);
+            let initial_cpu = explicit_capacity_cpu.unwrap_or(physical_cpu);
+            let platform = GVisorPlatform::parse(env::var("MABOX_GVISOR_PLATFORM").ok().as_deref())
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+            let network_mode =
+                GVisorNetworkMode::parse(env::var("MABOX_GVISOR_NETWORK").ok().as_deref())
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+            let capacity_gpus = env::var("MABOX_CAPACITY_GPUS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(0);
+            let gpu_devices: Vec<String> =
+                env::var("MABOX_GPU_DEVICES").ok().map_or_default(|raw| {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .collect()
+                });
+            let capacity_cpu_millicores = env::var("MABOX_CAPACITY_CPU_MILLICORES")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            let nvproxy_env = env::var("MABOX_GVISOR_NVPROXY").is_ok_and(|raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                )
+            });
+            let mut cfg =
+                GVisorRuntimeConfig::new(runsc_bin, bundle_root, state_dir.join("gvisor"))
+                    .with_capacity(initial_cpu, detected_mem)
+                    .with_gpus(capacity_gpus, gpu_devices);
+            cfg.platform = platform;
+            cfg.network_mode = network_mode;
+            cfg.capacity_cpu_millicores = capacity_cpu_millicores;
+            if nvproxy_env {
+                cfg.nvproxy = true;
+            }
+            cfg.default_rootfs_dir = env::var_os("MABOX_ROOTFS_DIR")
+                .map(PathBuf::from)
+                .or_else(|| host_report.linux_ns.rootfs_dir.clone());
+            cfg.profiles = profiles.clone();
+            if emit_banner {
+                eprintln!(
+                    "mabox-node-agent control transport ready runtime=gvisor platform={} network={} nvproxy={} gpus={} node_id={node_id} pool={node_pool} endpoint={control_endpoint} capacity_cpu={initial_cpu} capacity_memory_mib={detected_mem}",
+                    platform.as_str(),
+                    network_mode.as_str(),
+                    cfg.nvproxy,
+                    capacity_gpus,
+                );
+            }
+            Ok((
+                ManagedRuntime::GVisor(Box::new(GVisorRuntime::new(cfg))),
+                profiles,
+                OvercommitConfig::default(),
+                Some(detected_mem),
+            ))
+        }
+        RuntimeBackendKind::Crun => {
+            let profiles = ProfileCatalog::from_env()?;
+            let detected_mem = explicit_capacity_memory_mib
+                .or_else(detect_local_host_memory_mib)
+                .unwrap_or(4096);
+            let default_rootfs = env::var_os("MABOX_ROOTFS_DIR")
+                .map(PathBuf::from)
+                .or_else(|| host_report.linux_ns.rootfs_dir.clone())
+                .unwrap_or_else(|| state_dir.join("rootfs"));
+            let mut cfg = CrunRuntimeConfig::new(state_dir.join("crun"), default_rootfs);
+            if let Some(bin) = env::var_os("MABOX_CRUN_BIN") {
+                cfg = cfg.with_crun_bin(PathBuf::from(bin));
+            }
+            if let Ok(scope) = env::var("MABOX_TRUSTED_TENANT_SCOPE")
+                && !scope.trim().is_empty()
+            {
+                cfg = cfg.with_trusted_tenant_scope(scope.trim().to_owned());
+            }
+            if env::var("MABOX_TRUSTED_INTERNAL_CLUSTER").is_ok_and(|raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                )
+            }) {
+                cfg = cfg.with_trusted_internal_cluster(true);
+            }
+            let cloud_only = env::var("MABOX_CLOUD_ONLY")
+                .is_ok_and(|value| value.eq_ignore_ascii_case("true"))
+                || env::var("MABOX_PROFILE").is_ok_and(|value| value.eq_ignore_ascii_case("cloud"));
+            cfg.local_dev = !cloud_only;
+            if let Some(storage) = shared_storage {
+                cfg.storage = storage;
+            }
+            if emit_banner {
+                eprintln!(
+                    "mabox-node-agent control transport ready runtime=crun seccomp={} ro_rootfs={} trusted_tenant_scope={:?} node_id={node_id} pool={node_pool} endpoint={control_endpoint} capacity_memory_mib={detected_mem}",
+                    cfg.enable_seccomp, cfg.read_only_rootfs, cfg.trusted_tenant_scope,
+                );
+            }
+            let runtime = CrunRuntime::new(cfg)?;
+            Ok((
+                ManagedRuntime::Crun(Box::new(runtime)),
+                profiles,
+                OvercommitConfig::default(),
+                Some(detected_mem),
+            ))
+        }
+        RuntimeBackendKind::Isolate => {
+            let profiles = ProfileCatalog::from_env()?;
+            let detected_mem = explicit_capacity_memory_mib
+                .or_else(detect_local_host_memory_mib)
+                .unwrap_or(4096);
+            let runtime_sel = RuntimeSelection::parse(env::var("MABOX_RUNTIME").ok().as_deref())
+                .unwrap_or(RuntimeSelection::Isolate);
+            let engine = if let Some(preferred) = runtime_sel.preferred_isolate_engine() {
+                preferred
+            } else if let Ok(raw) = env::var("MABOX_ISOLATE_ENGINE")
+                && !raw.trim().is_empty()
+            {
+                IsolateEngineKind::parse(Some(&raw))
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?
+            } else if host_report.isolate.wasmtime_available {
+                IsolateEngineKind::Wasmtime
+            } else if host_report.isolate.workerd_available {
+                IsolateEngineKind::Workerd
+            } else {
+                IsolateEngineKind::Wasmtime
+            };
+            let mut cfg = IsolateRuntimeConfig::new(state_dir.join("isolate"), engine);
+            if let Some(bin) = env::var_os("MABOX_WASMTIME_BIN") {
+                cfg = cfg.with_wasmtime_bin(PathBuf::from(bin));
+            }
+            if let Some(bin) = env::var_os("MABOX_WORKERD_BIN") {
+                cfg = cfg.with_workerd_bin(PathBuf::from(bin));
+            }
+            if let Some(storage) = shared_storage {
+                cfg.storage = storage;
+            }
+            if emit_banner {
+                eprintln!(
+                    "mabox-node-agent control transport ready runtime=isolate engine={} per_tenant_process={} node_id={node_id} pool={node_pool} endpoint={control_endpoint} capacity_memory_mib={detected_mem}",
+                    engine.as_str(),
+                    cfg.require_per_tenant_process_isolation,
+                );
+            }
+            let runtime = IsolateRuntime::new(cfg)?;
+            Ok((
+                ManagedRuntime::Isolate(Box::new(runtime)),
+                profiles,
+                OvercommitConfig::default(),
+                Some(detected_mem),
+            ))
+        }
         RuntimeBackendKind::LinuxNamespace => {
             let rootfs = host_report.linux_ns.rootfs_dir.clone().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "linux-ns rootfs dir missing")
@@ -916,9 +1091,11 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
                 "1" | "true" | "yes"
             )
         });
+    let cloud_runtime_policy = CloudRuntimePolicy::from_env(allow_cloud_apple_vz)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let host_report = probe_host_runtime_report();
     let backend_kind = requested_runtime
-        .resolve_for_node(&host_report, cloud_only, allow_cloud_apple_vz)
+        .resolve_for_node_with_policy(&host_report, cloud_only, &cloud_runtime_policy)
         .map_err(|error| io::Error::new(io::ErrorKind::Unsupported, error))?;
     let control_endpoint = env::var("MABOX_CONTROL_ENDPOINT")?;
     let mut control = ControlClient::parse(&control_endpoint)?;
@@ -995,6 +1172,8 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
     let cloud_artifact_rootfs =
         env::var("MABOX_ARTIFACT_ROOTFS").unwrap_or_else(|_| "/rootfs.ext4".to_owned());
     let ingress_registry = Arc::new(WorkerIngressRegistry::new());
+    let dormant_handler = Arc::new(DormantFsHandler::new());
+    ingress_registry.set_dormant_agent_connector(dormant_handler.mux_connector());
     let tunnel_pool = Arc::new(StdMutex::new(WorkerTunnelPoolHandle::spawn(
         static_edge_tunnel_addrs.clone(),
         node_id.clone(),
@@ -1336,6 +1515,29 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         .map_or(DEFAULT_DRAIN_CONCURRENCY, |v| {
             v.clamp(1, MAX_DRAIN_CONCURRENCY)
         });
+    let capacity_cpu_millicores = env::var("MABOX_CAPACITY_CPU_MILLICORES")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let capacity_gpus = env::var("MABOX_CAPACITY_GPUS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    let gpu_model = env::var("MABOX_GPU_MODEL")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let gpu_vram_mib = env::var("MABOX_GPU_VRAM_MIB")
+        .ok()
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    let cuda_driver_version = env::var("MABOX_CUDA_DRIVER_VERSION")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let isolation_classes = vec![backend_kind.isolation_class()];
+    let capabilities = backend_kind.default_capabilities(capacity_gpus > 0);
+    let trusted_tenant_scope = cloud_runtime_policy.trusted_tenant_scope;
     let checkpoint_on_shutdown =
         parse_bool_env_default(env::var("MABOX_SHUTDOWN_CHECKPOINT").ok().as_deref(), true);
     let drain_strategy = mabox_control::DrainStrategy::from_env_or_checkpoint_flag(
@@ -1392,6 +1594,15 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         peer_advertise_addr,
         peer_hints: Some(peer_hints),
         metrics: Some(node_metrics),
+        isolation_classes,
+        capabilities,
+        capacity_cpu_millicores,
+        capacity_gpus,
+        gpu_model,
+        gpu_vram_mib,
+        cuda_driver_version,
+        trusted_tenant_scope,
+        dormant_handler: Some(dormant_handler),
     };
 
     install_shutdown_signal_handler();
@@ -1777,6 +1988,22 @@ struct NodePollRequest {
     preserved_sandboxes: Vec<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     supports_direct_exec: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    isolation_classes: Vec<IsolationClass>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    capabilities: Vec<RuntimeCapability>,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    capacity_cpu_millicores: u64,
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    capacity_gpus: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gpu_model: Option<String>,
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    gpu_vram_mib: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cuda_driver_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trusted_tenant_scope: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -3995,6 +4222,14 @@ MemAvailable:   12000000 kB
             reattached_sandboxes: Vec::new(),
             preserved_sandboxes: Vec::new(),
             supports_direct_exec: false,
+            isolation_classes: Vec::new(),
+            capabilities: Vec::new(),
+            capacity_cpu_millicores: 0,
+            capacity_gpus: 0,
+            gpu_model: None,
+            gpu_vram_mib: 0,
+            cuda_driver_version: None,
+            trusted_tenant_scope: None,
         };
         let short_json = serde_json::to_value(&short_poll).expect("short poll JSON");
         assert!(short_json.get("wait_ms").is_none());
@@ -4315,6 +4550,17 @@ MemAvailable:   12000000 kB
             reattached_sandboxes: Vec::new(),
             preserved_sandboxes: Vec::new(),
             supports_direct_exec: true,
+            isolation_classes: vec![super::IsolationClass::MicroVm],
+            capabilities: vec![
+                super::RuntimeCapability::InvokeHttp,
+                super::RuntimeCapability::PosixExec,
+            ],
+            capacity_cpu_millicores: 6_000,
+            capacity_gpus: 0,
+            gpu_model: None,
+            gpu_vram_mib: 0,
+            cuda_driver_version: None,
+            trusted_tenant_scope: None,
         };
         let encoded = serde_json::to_value(&req).expect("serialize poll");
         assert_eq!(encoded["supports_direct_exec"], true);

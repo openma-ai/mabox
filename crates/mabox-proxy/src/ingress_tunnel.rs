@@ -23,7 +23,7 @@ use papaya::HashMap as ConcurrentHashMap;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, broadcast, mpsc, watch};
 use tokio::time::timeout;
 
 #[cfg(unix)]
@@ -63,6 +63,36 @@ const FRAME_FIN: u8 = 9;
 const FRAME_RST: u8 = 10;
 const FRAME_PING: u8 = 11;
 const FRAME_PONG: u8 = 12;
+/// Worker-to-Edge push notification carrying UTF-8 `sandbox_id` bytes when a
+/// Serverless replica enters `Draining` (ADR-014 §3.3), allowing millisecond
+/// Edge cache invalidation and idle pool eviction without waiting for TTL.
+const FRAME_REPLICA_DRAINING: u8 = 13;
+
+/// Error prefix emitted by worker `FRAME_OPEN_ERR` when a replica's
+/// authoritative `hard_concurrency` ceiling is saturated.
+pub const MUX_OPEN_ERR_BUSY_PREFIX: &str = "BUSY:";
+/// Error prefix emitted by worker `FRAME_OPEN_ERR` when a replica is draining.
+pub const MUX_OPEN_ERR_DRAINING_PREFIX: &str = "DRAINING:";
+/// Error prefix emitted by worker `FRAME_OPEN_ERR` when a `Dormant` sandbox
+/// receives a non-zero business port stream or live-kernel operation requiring
+/// compute wake (ADR-014 §4.1).
+pub const MUX_OPEN_ERR_WAKE_REQUIRED_PREFIX: &str = "WAKE_REQUIRED:";
+/// Error prefix emitted by worker `FRAME_OPEN_ERR` when a `Dormant` stream
+/// carries a stale `fence_token` (`E_STALE_FENCE`, ADR-014 §4.1).
+pub const MUX_OPEN_ERR_STALE_FENCE_PREFIX: &str = "E_STALE_FENCE:";
+
+/// Returns `true` when an error returned from opening a `MaboxMux` stream
+/// indicates a pre-first-byte authoritative rejection (`BUSY:` or `DRAINING:`)
+/// that is safe to retry on another healthy replica before writing any bytes.
+#[must_use]
+pub fn is_pre_first_byte_retryable_open_error(err: &ProxyError) -> bool {
+    match err {
+        ProxyError::Handshake(msg) => {
+            msg.contains(MUX_OPEN_ERR_BUSY_PREFIX) || msg.contains(MUX_OPEN_ERR_DRAINING_PREFIX)
+        }
+        _ => false,
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct AuthPayload {
@@ -81,6 +111,10 @@ fn default_pool() -> String {
 struct OpenPayload {
     sandbox_id: String,
     guest_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_concurrency: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fence_token: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -226,6 +260,7 @@ impl StreamSlot {
 }
 
 /// A bidirectional multiplexed stream implementing Tokio's [`AsyncRead`] and [`AsyncWrite`].
+#[derive(Debug)]
 pub struct MuxStream {
     inner: DuplexStream,
 }
@@ -547,24 +582,69 @@ impl EdgeNodeSession {
                 "guest_port must be > 0 for preview ingress streams".to_owned(),
             ));
         }
-        self.open_raw_stream(sandbox_id, guest_port).await
+        self.open_raw_stream(sandbox_id, guest_port, None, None)
+            .await
+    }
+
+    /// Opens a multiplexed stream to `(sandbox_id, guest_port)` with an
+    /// authoritative worker-enforced per-replica concurrency ceiling
+    /// (`hard_concurrency`, ADR-014 §3.3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProxyError::Handshake`] containing [`MUX_OPEN_ERR_BUSY_PREFIX`]
+    /// or [`MUX_OPEN_ERR_DRAINING_PREFIX`] before any payload byte is sent if
+    /// the replica is saturated or draining.
+    pub async fn open_stream_with_limit(
+        &self,
+        sandbox_id: &str,
+        guest_port: u16,
+        max_concurrency: Option<u32>,
+    ) -> Result<MuxStream, ProxyError> {
+        if guest_port == GUEST_AGENT_MUX_PORT {
+            return Err(ProxyError::InvalidRequest(
+                "guest ingress port must be > 0".to_owned(),
+            ));
+        }
+        self.open_raw_stream(sandbox_id, guest_port, max_concurrency, None)
+            .await
     }
 
     /// Opens a multiplexed data-plane stream directly into the sandbox's
-    /// `mabox-guest-agent` RPC socket (`vsock:1024`).
+    /// `mabox-guest-agent` RPC socket (`vsock:1024`) or zero-compute `Dormant`
+    /// filesystem handler (`port 0`).
     ///
     /// # Errors
     ///
     /// Returns [`ProxyError`] when the tunnel is closed, timed out, or the worker
     /// rejected the target sandbox.
     pub async fn open_agent_stream(&self, sandbox_id: &str) -> Result<MuxStream, ProxyError> {
-        self.open_raw_stream(sandbox_id, GUEST_AGENT_MUX_PORT).await
+        self.open_raw_stream(sandbox_id, GUEST_AGENT_MUX_PORT, None, None)
+            .await
+    }
+
+    /// Opens a fenced `MaboxMux (port 0)` data-plane stream carrying `fence_token`
+    /// so `DormantFsHandler` rejects stale/split-brain writers with `E_STALE_FENCE:`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProxyError`] when the tunnel is closed, timed out, or the worker
+    /// rejected the target sandbox or fence token.
+    pub async fn open_agent_stream_with_fence(
+        &self,
+        sandbox_id: &str,
+        fence_token: Option<u64>,
+    ) -> Result<MuxStream, ProxyError> {
+        self.open_raw_stream(sandbox_id, GUEST_AGENT_MUX_PORT, None, fence_token)
+            .await
     }
 
     async fn open_raw_stream(
         &self,
         sandbox_id: &str,
         guest_port: u16,
+        max_concurrency: Option<u32>,
+        fence_token: Option<u64>,
     ) -> Result<MuxStream, ProxyError> {
         if !self.is_alive() {
             return Err(ProxyError::Runtime(format!(
@@ -583,6 +663,8 @@ impl EdgeNodeSession {
         let payload = serde_json::to_vec(&OpenPayload {
             sandbox_id: sandbox_id.to_owned(),
             guest_port,
+            max_concurrency,
+            fence_token,
         })
         .map_err(|err| ProxyError::Runtime(format!("encode open payload: {err}")))?;
 
@@ -667,9 +749,21 @@ impl EdgeNodeSession {
 }
 
 /// Lock-free registry of all connected worker reverse tunnels on `mabox-edge-proxy`.
-#[derive(Default)]
 pub struct EdgeTunnelRegistry {
     sessions: ConcurrentHashMap<String, Arc<EdgeNodeSession>>,
+    draining_sandboxes: ConcurrentHashMap<String, u64>,
+    drain_events_tx: broadcast::Sender<String>,
+}
+
+impl Default for EdgeTunnelRegistry {
+    fn default() -> Self {
+        let (drain_events_tx, _) = broadcast::channel(256);
+        Self {
+            sessions: ConcurrentHashMap::new(),
+            draining_sandboxes: ConcurrentHashMap::new(),
+            drain_events_tx,
+        }
+    }
 }
 
 impl EdgeTunnelRegistry {
@@ -677,6 +771,23 @@ impl EdgeTunnelRegistry {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Subscribes to instant `FRAME_REPLICA_DRAINING` push notifications from workers.
+    #[must_use]
+    pub fn subscribe_replica_drains(&self) -> broadcast::Receiver<String> {
+        self.drain_events_tx.subscribe()
+    }
+
+    /// Returns `true` if a worker has pushed `FRAME_REPLICA_DRAINING` for `sandbox_id`.
+    #[must_use]
+    pub fn is_sandbox_draining(&self, sandbox_id: &str) -> bool {
+        self.draining_sandboxes.pin().contains_key(sandbox_id)
+    }
+
+    /// Clears a previously received drain mark (e.g. after replica recreation).
+    pub fn clear_sandbox_draining(&self, sandbox_id: &str) {
+        self.draining_sandboxes.pin().remove(sandbox_id);
     }
 
     /// Returns the active session for `node_id` when connected.
@@ -711,10 +822,29 @@ impl EdgeTunnelRegistry {
         sandbox_id: &str,
         guest_port: u16,
     ) -> Result<MuxStream, ProxyError> {
+        self.open_sandbox_stream_with_limit(node_id, sandbox_id, guest_port, None)
+            .await
+    }
+
+    /// Opens a multiplexed stream to `(sandbox_id, guest_port)` on `node_id`
+    /// with an optional worker-enforced `max_concurrency` hard cap (ADR-014 §3.3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProxyError`] when `node_id` has no live tunnel or stream open fails.
+    pub async fn open_sandbox_stream_with_limit(
+        &self,
+        node_id: &str,
+        sandbox_id: &str,
+        guest_port: u16,
+        max_concurrency: Option<u32>,
+    ) -> Result<MuxStream, ProxyError> {
         let session = self.get(node_id).ok_or_else(|| {
             ProxyError::Runtime(format!("no active reverse tunnel for worker {node_id}"))
         })?;
-        session.open_stream(sandbox_id, guest_port).await
+        session
+            .open_stream_with_limit(sandbox_id, guest_port, max_concurrency)
+            .await
     }
 
     /// Opens a multiplexed stream directly to `sandbox_id`'s `mabox-guest-agent`
@@ -732,6 +862,27 @@ impl EdgeTunnelRegistry {
             ProxyError::Runtime(format!("no active reverse tunnel for worker {node_id}"))
         })?;
         session.open_agent_stream(sandbox_id).await
+    }
+
+    /// Opens a fenced `MaboxMux (port 0)` stream for a `Dormant` or `Running`
+    /// sandbox on `node_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProxyError`] when the worker tunnel is absent, closed, or
+    /// rejects the fence token (`E_STALE_FENCE:`).
+    pub async fn open_agent_stream_with_fence(
+        &self,
+        node_id: &str,
+        sandbox_id: &str,
+        fence_token: Option<u64>,
+    ) -> Result<MuxStream, ProxyError> {
+        let session = self.get(node_id).ok_or_else(|| {
+            ProxyError::Runtime(format!("no active reverse tunnel for worker {node_id}"))
+        })?;
+        session
+            .open_agent_stream_with_fence(sandbox_id, fence_token)
+            .await
     }
 
     /// Authenticates and serves one incoming outbound worker reverse-tunnel connection.
@@ -945,6 +1096,15 @@ impl EdgeTunnelRegistry {
                     });
                 }
                 FRAME_PONG => {}
+                FRAME_REPLICA_DRAINING => {
+                    let drained_id = String::from_utf8_lossy(&frame.payload).trim().to_owned();
+                    if !drained_id.is_empty() {
+                        self.draining_sandboxes
+                            .pin()
+                            .insert(drained_id.clone(), unix_now_ms());
+                        let _ = self.drain_events_tx.send(drained_id);
+                    }
+                }
                 _ => break,
             }
         }
@@ -984,7 +1144,13 @@ fn teardown_all_streams(streams: &ConcurrentHashMap<u32, Arc<StreamSlot>>) {
     }
 }
 
-/// Target backend inside a running sandbox for worker-side ingress dispatch.
+/// Worker-side zero-compute in-process connector serving `MaboxMux (port 0)`
+/// `mabox-protocol` frames directly from `DormantFsHandler` without sockets
+/// or VM boot (ADR-014 §4.1).
+pub type DormantAgentConnector =
+    Arc<dyn Fn(String, u64) -> Result<DuplexStream, String> + Send + Sync>;
+
+/// Target backend inside a running or dormant sandbox for worker-side ingress dispatch.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SandboxIngressTarget {
     /// Production Firecracker `virtio-vsock` host Unix domain socket (`CONNECT 1026\n`
@@ -1002,6 +1168,10 @@ pub enum SandboxIngressTarget {
         ingress_addr: SocketAddr,
         agent_addr: SocketAddr,
     },
+    /// Zero-compute `Dormant` whole-rootfs target handled in-process via
+    /// [`WorkerIngressRegistry::set_dormant_agent_connector`] on `port 0`.
+    /// Non-zero business ports return `WAKE_REQUIRED:` pre-first-byte.
+    DormantLocal { fence_token: u64 },
 }
 
 impl SandboxIngressTarget {
@@ -1020,6 +1190,15 @@ impl SandboxIngressTarget {
 pub struct WorkerIngressRegistry {
     targets: ConcurrentHashMap<String, SandboxIngressTarget>,
     active_streams: ConcurrentHashMap<String, Arc<SandboxStreamTracker>>,
+    /// Per-sandbox draining flags that reject new `FRAME_OPEN` streams with
+    /// `DRAINING:` while allowing in-flight streams to finish gracefully.
+    draining_sandboxes: ConcurrentHashMap<String, bool>,
+    /// Broadcasts `sandbox_id` whenever [`Self::mark_sandbox_draining`] fires
+    /// so every live worker tunnel immediately pushes `FRAME_REPLICA_DRAINING`.
+    replica_drain_tx: broadcast::Sender<String>,
+    /// Optional zero-compute in-process `DormantFsHandler` connector invoked
+    /// when a `port 0` stream opens against [`SandboxIngressTarget::DormantLocal`].
+    dormant_connector: std::sync::Mutex<Option<DormantAgentConnector>>,
     /// Maximum silent idle period on an open stream before it stops exempting the
     /// sandbox from `autopause` (`0` disables idle-stream expiration). Prevents
     /// forgotten preview browser tabs or hung `WebSockets` from leaking compute forever.
@@ -1037,9 +1216,13 @@ impl Default for WorkerIngressRegistry {
             .map_or(DEFAULT_INGRESS_IDLE_STREAM_TIMEOUT_MS, |secs| {
                 secs.saturating_mul(1_000)
             });
+        let (replica_drain_tx, _) = broadcast::channel(256);
         Self {
             targets: ConcurrentHashMap::new(),
             active_streams: ConcurrentHashMap::new(),
+            draining_sandboxes: ConcurrentHashMap::new(),
+            replica_drain_tx,
+            dormant_connector: std::sync::Mutex::new(None),
             idle_stream_timeout_ms: idle_timeout_ms,
             draining: AtomicBool::new(false),
             total_active_streams: Arc::new(AtomicU64::new(0)),
@@ -1059,14 +1242,58 @@ impl WorkerIngressRegistry {
     /// (`Duration::ZERO` disables idle-stream expiration).
     #[must_use]
     pub fn with_idle_stream_timeout(idle_timeout: Duration) -> Self {
+        let (replica_drain_tx, _) = broadcast::channel(256);
         Self {
             targets: ConcurrentHashMap::new(),
             active_streams: ConcurrentHashMap::new(),
+            draining_sandboxes: ConcurrentHashMap::new(),
+            replica_drain_tx,
+            dormant_connector: std::sync::Mutex::new(None),
             idle_stream_timeout_ms: u64::try_from(idle_timeout.as_millis()).unwrap_or(u64::MAX),
             draining: AtomicBool::new(false),
             total_active_streams: Arc::new(AtomicU64::new(0)),
             drain_notify: Arc::new(Notify::new()),
         }
+    }
+
+    /// Registers the in-process zero-compute `DormantFsHandler` connector used
+    /// for [`SandboxIngressTarget::DormantLocal`] targets on `port 0`.
+    pub fn set_dormant_agent_connector(&self, connector: DormantAgentConnector) {
+        let mut guard = self
+            .dormant_connector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(connector);
+    }
+
+    /// Returns the currently registered dormant agent connector, if any.
+    #[must_use]
+    pub fn dormant_agent_connector(&self) -> Option<DormantAgentConnector> {
+        self.dormant_connector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Marks one Serverless replica `sandbox_id` as draining and pushes
+    /// `FRAME_REPLICA_DRAINING` down all connected worker tunnels (ADR-014 §3.3).
+    pub fn mark_sandbox_draining(&self, sandbox_id: &str) {
+        self.draining_sandboxes
+            .pin()
+            .insert(sandbox_id.to_owned(), true);
+        let _ = self.replica_drain_tx.send(sandbox_id.to_owned());
+    }
+
+    /// Returns `true` if `sandbox_id` is currently marked draining.
+    #[must_use]
+    pub fn is_sandbox_draining(&self, sandbox_id: &str) -> bool {
+        self.draining_sandboxes.pin().contains_key(sandbox_id)
+    }
+
+    /// Subscribes to per-sandbox drain events emitted by [`Self::mark_sandbox_draining`].
+    #[must_use]
+    pub fn subscribe_replica_drains(&self) -> broadcast::Receiver<String> {
+        self.replica_drain_tx.subscribe()
     }
 
     /// Transitions this worker ingress registry into Track A Side-by-Side
@@ -1119,6 +1346,7 @@ impl WorkerIngressRegistry {
 
     /// Registers or replaces the ingress backend for `sandbox_id`.
     pub fn register(&self, sandbox_id: String, target: SandboxIngressTarget) {
+        self.draining_sandboxes.pin().remove(sandbox_id.as_str());
         self.targets.pin().insert(sandbox_id.clone(), target);
         self.active_streams
             .pin()
@@ -1127,6 +1355,7 @@ impl WorkerIngressRegistry {
 
     /// Unregisters `sandbox_id` when paused or stopped.
     pub fn unregister(&self, sandbox_id: &str) {
+        self.draining_sandboxes.pin().remove(sandbox_id);
         self.targets.pin().remove(sandbox_id);
         let guard = self.active_streams.pin();
         if let Some(tracker) = guard.get(sandbox_id)
@@ -1233,7 +1462,14 @@ impl WorkerIngressRegistry {
         }
     }
 
-    fn acquire_stream_guard(&self, sandbox_id: &str) -> ActiveStreamGuard {
+    fn try_acquire_stream_guard(
+        &self,
+        sandbox_id: &str,
+        max_concurrency: Option<u32>,
+    ) -> Result<ActiveStreamGuard, &'static str> {
+        if self.is_sandbox_draining(sandbox_id) {
+            return Err("DRAINING: replica is draining");
+        }
         let now_ms = unix_now_ms();
         let tracker = self
             .active_streams
@@ -1242,14 +1478,39 @@ impl WorkerIngressRegistry {
                 Arc::new(SandboxStreamTracker::new(now_ms))
             })
             .clone();
-        tracker.open_streams.fetch_add(1, Ordering::AcqRel);
+        if let Some(limit) = max_concurrency
+            && limit > 0
+        {
+            let limit_u64 = u64::from(limit);
+            let admitted = tracker
+                .open_streams
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                    if current < limit_u64 {
+                        Some(current + 1)
+                    } else {
+                        None
+                    }
+                })
+                .is_ok();
+            if !admitted {
+                return Err("BUSY: replica concurrency limit reached");
+            }
+        } else {
+            tracker.open_streams.fetch_add(1, Ordering::AcqRel);
+        }
         tracker.touch(now_ms);
         self.total_active_streams.fetch_add(1, Ordering::AcqRel);
-        ActiveStreamGuard {
+        Ok(ActiveStreamGuard {
             tracker,
             total: Arc::clone(&self.total_active_streams),
             drain_notify: Arc::clone(&self.drain_notify),
-        }
+        })
+    }
+
+    #[cfg(test)]
+    fn acquire_stream_guard(&self, sandbox_id: &str) -> ActiveStreamGuard {
+        self.try_acquire_stream_guard(sandbox_id, None)
+            .expect("unlimited stream acquisition")
     }
 }
 
@@ -1558,10 +1819,23 @@ where
         }
     });
 
+    let mut replica_drain_rx = registry.subscribe_replica_drains();
     let read_idle_timeout = KEEPALIVE_INTERVAL.saturating_mul(3);
     loop {
         let frame = tokio::select! {
             _ = shutdown_rx.changed() => break,
+            drained = replica_drain_rx.recv() => {
+                if let Ok(sandbox_id) = drained {
+                    let _ = outbound_tx
+                        .send(MuxFrame {
+                            frame_type: FRAME_REPLICA_DRAINING,
+                            stream_id: 0,
+                            payload: Bytes::from(sandbox_id),
+                        })
+                        .await;
+                }
+                continue;
+            }
             res = timeout(read_idle_timeout, read_frame(&mut reader)) => match res {
                 Ok(Ok(Some(frame))) => frame,
                 _ => break,
@@ -1576,7 +1850,7 @@ where
                             frame_type: FRAME_OPEN_ERR,
                             stream_id: frame.stream_id,
                             payload: Bytes::from_static(
-                                b"worker agent draining streams for hot handover",
+                                b"DRAINING: worker agent draining streams for hot handover",
                             ),
                         })
                         .await;
@@ -1606,20 +1880,37 @@ where
                         .await;
                     continue;
                 };
+                let active_guard = match registry
+                    .try_acquire_stream_guard(&open.sandbox_id, open.max_concurrency)
+                {
+                    Ok(guard) => guard,
+                    Err(reason) => {
+                        let _ = outbound_tx
+                            .send(MuxFrame {
+                                frame_type: FRAME_OPEN_ERR,
+                                stream_id: frame.stream_id,
+                                payload: Bytes::from_static(reason.as_bytes()),
+                            })
+                            .await;
+                        continue;
+                    }
+                };
 
                 let stream_id = frame.stream_id;
                 let tx_clone = outbound_tx.clone();
                 let streams_clone = Arc::clone(&streams);
-                let reg_clone = Arc::clone(&registry);
+                let dormant_connector = registry.dormant_agent_connector();
                 tokio::spawn(async move {
                     spawn_worker_backend_splice(
                         stream_id,
                         open.sandbox_id,
                         open.guest_port,
+                        open.fence_token,
                         target,
+                        dormant_connector,
                         tx_clone,
                         streams_clone,
-                        reg_clone,
+                        active_guard,
                     )
                     .await;
                 });
@@ -1686,18 +1977,21 @@ where
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn spawn_worker_backend_splice(
     stream_id: u32,
     sandbox_id: String,
     guest_port: u16,
+    req_fence_token: Option<u64>,
     target: SandboxIngressTarget,
+    dormant_connector: Option<DormantAgentConnector>,
     outbound_tx: mpsc::Sender<MuxFrame>,
     streams: Arc<ConcurrentHashMap<u32, Arc<StreamSlot>>>,
-    registry: Arc<WorkerIngressRegistry>,
+    active_guard: ActiveStreamGuard,
 ) {
     enum BackendStream {
         Tcp(TcpStream),
+        Duplex(DuplexStream),
         #[cfg(unix)]
         Vsock(UnixStream),
     }
@@ -1786,6 +2080,24 @@ async fn spawn_worker_backend_splice(
                 Err("Firecracker vsock requires Unix".to_owned())
             }
         }
+        SandboxIngressTarget::DormantLocal { fence_token } => {
+            if guest_port != GUEST_AGENT_MUX_PORT {
+                Err(format!(
+                    "{MUX_OPEN_ERR_WAKE_REQUIRED_PREFIX} sandbox {sandbox_id} is dormant; compute wake required for guest port {guest_port}"
+                ))
+            } else if let Some(req_ft) = req_fence_token
+                && req_ft != fence_token
+            {
+                Err(format!(
+                    "{MUX_OPEN_ERR_STALE_FENCE_PREFIX} expected fence_token={fence_token}, got {req_ft}"
+                ))
+            } else if let Some(connector) = dormant_connector {
+                connector(sandbox_id, req_fence_token.unwrap_or(fence_token))
+                    .map(BackendStream::Duplex)
+            } else {
+                Err("dormant agent connector is not configured on this worker".to_owned())
+            }
+        }
     };
 
     let backend = match backend_result {
@@ -1819,7 +2131,6 @@ async fn spawn_worker_backend_splice(
         return;
     }
 
-    let active_guard = registry.acquire_stream_guard(&sandbox_id);
     let (mut local_side, mux_side) = tokio::io::duplex(INITIAL_STREAM_WINDOW as usize);
     spawn_stream_pumps(
         stream_id,
@@ -1834,6 +2145,9 @@ async fn spawn_worker_backend_splice(
     match backend {
         BackendStream::Tcp(mut tcp) => {
             let _ = tokio::io::copy_bidirectional(&mut local_side, &mut tcp).await;
+        }
+        BackendStream::Duplex(mut duplex) => {
+            let _ = tokio::io::copy_bidirectional(&mut local_side, &mut duplex).await;
         }
         #[cfg(unix)]
         BackendStream::Vsock(mut uds) => {

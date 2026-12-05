@@ -1859,6 +1859,9 @@ dependencies = [
 [[package]]
 name = "mabox-core"
 version = "0.1.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "mabox-daemon"
@@ -1979,6 +1982,7 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
+ "tar",
  "tokio",
  "zstd",
 ]

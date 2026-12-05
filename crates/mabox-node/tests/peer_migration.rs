@@ -101,6 +101,14 @@ impl ControlTransport for InProcessControlTransport {
                 reattached_sandboxes: request.reattached_sandboxes,
                 preserved_sandboxes: request.preserved_sandboxes,
                 supports_direct_exec: request.supports_direct_exec,
+                isolation_classes: request.isolation_classes,
+                capabilities: request.capabilities,
+                capacity_cpu_millicores: request.capacity_cpu_millicores,
+                capacity_gpus: request.capacity_gpus,
+                gpu_model: request.gpu_model,
+                gpu_vram_mib: request.gpu_vram_mib,
+                cuda_driver_version: request.cuda_driver_version,
+                trusted_tenant_scope: request.trusted_tenant_scope,
             })
             .await
             .map_err(|error| error.to_string())?;
@@ -510,6 +518,15 @@ impl PeerTestNode {
             peer_advertise_addr: Some(peer_advertise_addr),
             peer_hints: Some(peer_hints),
             metrics: None,
+            isolation_classes: Vec::new(),
+            capabilities: Vec::new(),
+            capacity_cpu_millicores: 0,
+            capacity_gpus: 0,
+            gpu_model: None,
+            gpu_vram_mib: 0,
+            cuda_driver_version: None,
+            trusted_tenant_scope: None,
+            dormant_handler: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);

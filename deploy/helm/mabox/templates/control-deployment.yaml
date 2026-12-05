@@ -105,6 +105,14 @@ spec:
               value: {{ printf "%s/control-state.json" .Values.control.stateDir | quote }}
             - name: MABOX_CLOUD_ONLY
               value: {{ eq .Values.profile "cloud" | quote }}
+            {{- if and .Values.control.isolation .Values.control.isolation.allowedCloudClasses }}
+            - name: MABOX_ALLOWED_CLOUD_ISOLATION_CLASSES
+              value: {{ .Values.control.isolation.allowedCloudClasses | quote }}
+            {{- end }}
+            {{- if and .Values.control.isolation .Values.control.isolation.trustedInternalCluster }}
+            - name: MABOX_TRUSTED_INTERNAL_CLUSTER
+              value: "true"
+            {{- end }}
             - name: MABOX_PROFILE
               value: {{ .Values.profile | quote }}
             {{- if .Values.profilesJson }}

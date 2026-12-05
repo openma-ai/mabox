@@ -30,16 +30,19 @@ use std::time::Duration;
 
 use mabox_control::http_server::{ControlServer, TypedNodePoll, serve_on_listener_with_shutdown};
 use mabox_control::{
-    CheckpointDeleteEvent, DataRpcResultPayload, ExecSignalEvent, NodeEvent, NodeExecResult,
-    OutputStream, ProfileCatalog, TemplateBuildEvent, VolumeSyncEvent,
+    CheckpointDeleteEvent, DataRpcResultPayload, ExecSignalEvent, IsolationClass, NodeEvent,
+    NodeExecResult, OutputStream, ProfileCatalog, RuntimeCapability, TemplateBuildEvent,
+    VolumeSyncEvent, default_micro_vm_capabilities, normalize_runtime_capabilities,
 };
 use mabox_node::{
     AppleVzRuntime, AppleVzRuntimeConfig, ContainerRuntime, ContainerRuntimeConfig,
-    ControlTransport, DEFAULT_DRAIN_CONCURRENCY, DEFAULT_WORKER_SHARDS, FirecrackerRuntime,
-    FirecrackerRuntimeConfig, InMemoryRuntime, InMemoryRuntimeConfig, LinuxNamespaceConfig,
-    LinuxNamespaceRuntime, LoopbackNode, ManagedRuntime, NodeAgent, NodeShard, OvercommitConfig,
-    RuntimeBackendKind, RuntimeSelection, SandboxTelemetrySnapshot, ShardedWorkerConfig,
-    WorkerPollRequest, WorkerPollResponse, WslRuntime, WslRuntimeConfig,
+    ControlTransport, CrunRuntime, CrunRuntimeConfig, DEFAULT_DRAIN_CONCURRENCY,
+    DEFAULT_WORKER_SHARDS, DormantFsHandler, FirecrackerRuntime, FirecrackerRuntimeConfig,
+    GVisorNetworkMode, GVisorPlatform, GVisorRuntime, GVisorRuntimeConfig, InMemoryRuntime,
+    InMemoryRuntimeConfig, IsolateEngineKind, IsolateRuntime, IsolateRuntimeConfig,
+    LinuxNamespaceConfig, LinuxNamespaceRuntime, LoopbackNode, ManagedRuntime, NodeAgent,
+    NodeShard, OvercommitConfig, RuntimeBackendKind, RuntimeSelection, SandboxTelemetrySnapshot,
+    ShardedWorkerConfig, WorkerPollRequest, WorkerPollResponse, WslRuntime, WslRuntimeConfig,
     compute_worker_advertised_capacity, detect_local_host_memory_info, probe_host_runtime_report,
     run_sharded_worker,
 };
@@ -247,6 +250,14 @@ impl ControlTransport for DirectControlTransport {
                 reattached_sandboxes: request.reattached_sandboxes,
                 preserved_sandboxes: request.preserved_sandboxes,
                 supports_direct_exec: request.supports_direct_exec,
+                isolation_classes: request.isolation_classes,
+                capabilities: request.capabilities,
+                capacity_cpu_millicores: request.capacity_cpu_millicores,
+                capacity_gpus: request.capacity_gpus,
+                gpu_model: request.gpu_model,
+                gpu_vram_mib: request.gpu_vram_mib,
+                cuda_driver_version: request.cuda_driver_version,
+                trusted_tenant_scope: request.trusted_tenant_scope,
             })
             .await
             .map_err(|error| error.to_string())?;
@@ -593,6 +604,37 @@ pub async fn start_dev_server(
     };
 
     let profiles = ProfileCatalog::from_env()?;
+    let local_isolation_classes = match backend_kind {
+        RuntimeBackendKind::InMemory => vec![
+            IsolationClass::Container,
+            IsolationClass::UserKernel,
+            IsolationClass::MicroVm,
+        ],
+        RuntimeBackendKind::LinuxNamespace | RuntimeBackendKind::Container => {
+            vec![backend_kind.isolation_class(), IsolationClass::MicroVm]
+        }
+        RuntimeBackendKind::Firecracker
+        | RuntimeBackendKind::AppleVz
+        | RuntimeBackendKind::Wsl
+        | RuntimeBackendKind::GVisor
+        | RuntimeBackendKind::Crun
+        | RuntimeBackendKind::Isolate => vec![backend_kind.isolation_class()],
+    };
+    let local_capabilities = match backend_kind {
+        RuntimeBackendKind::InMemory
+        | RuntimeBackendKind::LinuxNamespace
+        | RuntimeBackendKind::Container => {
+            let mut caps = default_micro_vm_capabilities();
+            caps.push(RuntimeCapability::SubCoreCpu);
+            normalize_runtime_capabilities(caps)
+        }
+        RuntimeBackendKind::Firecracker
+        | RuntimeBackendKind::AppleVz
+        | RuntimeBackendKind::Wsl
+        | RuntimeBackendKind::GVisor
+        | RuntimeBackendKind::Crun
+        | RuntimeBackendKind::Isolate => backend_kind.default_capabilities(false),
+    };
     let mut worker_config = ShardedWorkerConfig {
         node_id: options.node_id.clone(),
         pool: mabox_control::DEFAULT_POOL_ID.to_owned(),
@@ -634,6 +676,15 @@ pub async fn start_dev_server(
         peer_advertise_addr: None,
         peer_hints: None,
         metrics: None,
+        isolation_classes: local_isolation_classes,
+        capabilities: local_capabilities,
+        capacity_cpu_millicores: 0,
+        capacity_gpus: 0,
+        gpu_model: None,
+        gpu_vram_mib: 0,
+        cuda_driver_version: None,
+        trusted_tenant_scope: None,
+        dormant_handler: Some(Arc::new(DormantFsHandler::new())),
     };
     let (advertised_cpu, advertised_memory_mib) =
         compute_worker_advertised_capacity(&worker_config, detect_local_host_memory_info());
@@ -839,6 +890,7 @@ pub async fn wait_for_auto_exit_idle(server: Arc<ControlServer>, idle_duration: 
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn build_managed_runtime(
     backend_kind: RuntimeBackendKind,
     host_report: &mabox_node::HostRuntimeReport,
@@ -900,6 +952,71 @@ fn build_managed_runtime(
                 ManagedRuntime::AppleVz(Box::new(AppleVzRuntime::new(cfg))),
                 None,
             ))
+        }
+        RuntimeBackendKind::GVisor => {
+            let runsc_bin = host_report
+                .gvisor
+                .binary
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("runsc"));
+            let mut cfg = GVisorRuntimeConfig::new(
+                runsc_bin,
+                options.state_dir.join("gvisor/bundles"),
+                options.state_dir.join("gvisor"),
+            )
+            .with_capacity(capacity_cpu, capacity_memory_mib);
+            cfg.platform = GVisorPlatform::parse(env::var("MABOX_GVISOR_PLATFORM").ok().as_deref())
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+            cfg.network_mode =
+                GVisorNetworkMode::parse(env::var("MABOX_GVISOR_NETWORK").ok().as_deref())
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+            cfg.default_rootfs_dir
+                .clone_from(&host_report.linux_ns.rootfs_dir);
+            cfg.profiles = profiles;
+            Ok((
+                ManagedRuntime::GVisor(Box::new(GVisorRuntime::new(cfg))),
+                None,
+            ))
+        }
+        RuntimeBackendKind::Crun => {
+            let default_rootfs = env::var_os("MABOX_ROOTFS_DIR")
+                .map(PathBuf::from)
+                .or_else(|| host_report.linux_ns.rootfs_dir.clone())
+                .unwrap_or_else(|| options.state_dir.join("rootfs"));
+            let mut cfg = CrunRuntimeConfig::new(options.state_dir.join("crun"), default_rootfs);
+            if let Some(bin) = env::var_os("MABOX_CRUN_BIN") {
+                cfg = cfg.with_crun_bin(PathBuf::from(bin));
+            }
+            cfg.local_dev = true;
+            let runtime = CrunRuntime::new(cfg)
+                .map_err(|err| io::Error::other(format!("failed to initialize crun: {err}")))?;
+            Ok((ManagedRuntime::Crun(Box::new(runtime)), None))
+        }
+        RuntimeBackendKind::Isolate => {
+            let engine = if let Some(preferred) = options.runtime.preferred_isolate_engine() {
+                preferred
+            } else if let Ok(raw) = env::var("MABOX_ISOLATE_ENGINE")
+                && !raw.trim().is_empty()
+            {
+                IsolateEngineKind::parse(Some(&raw))
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?
+            } else if host_report.isolate.wasmtime_available {
+                IsolateEngineKind::Wasmtime
+            } else if host_report.isolate.workerd_available {
+                IsolateEngineKind::Workerd
+            } else {
+                IsolateEngineKind::Wasmtime
+            };
+            let mut cfg = IsolateRuntimeConfig::new(options.state_dir.join("isolate"), engine);
+            if let Some(bin) = env::var_os("MABOX_WASMTIME_BIN") {
+                cfg = cfg.with_wasmtime_bin(PathBuf::from(bin));
+            }
+            if let Some(bin) = env::var_os("MABOX_WORKERD_BIN") {
+                cfg = cfg.with_workerd_bin(PathBuf::from(bin));
+            }
+            let runtime = IsolateRuntime::new(cfg)
+                .map_err(|err| io::Error::other(format!("failed to initialize isolate: {err}")))?;
+            Ok((ManagedRuntime::Isolate(Box::new(runtime)), None))
         }
         RuntimeBackendKind::LinuxNamespace => {
             let rootfs = host_report.linux_ns.rootfs_dir.clone().ok_or_else(|| {

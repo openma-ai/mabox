@@ -152,6 +152,42 @@ spec:
               value: {{ .Values.node.streamDrainTimeoutSecs | default 300 | quote }}
             - name: MABOX_CLOUD_ONLY
               value: {{ .Values.node.cloudOnly | quote }}
+            {{- if .Values.node.runtime }}
+            - name: MABOX_RUNTIME
+              value: {{ .Values.node.runtime | quote }}
+            {{- end }}
+            {{- if and .Values.node.isolation .Values.node.isolation.allowedCloudClasses }}
+            - name: MABOX_ALLOWED_CLOUD_ISOLATION_CLASSES
+              value: {{ .Values.node.isolation.allowedCloudClasses | quote }}
+            {{- end }}
+            {{- if and .Values.node.isolation .Values.node.isolation.trustedInternalCluster }}
+            - name: MABOX_TRUSTED_INTERNAL_CLUSTER
+              value: "true"
+            {{- end }}
+            {{- if and .Values.node.isolation .Values.node.isolation.trustedTenantScope }}
+            - name: MABOX_TRUSTED_TENANT_SCOPE
+              value: {{ .Values.node.isolation.trustedTenantScope | quote }}
+            {{- end }}
+            {{- if and .Values.node.capacityCpuMillicores (gt (int .Values.node.capacityCpuMillicores) 0) }}
+            - name: MABOX_CAPACITY_CPU_MILLICORES
+              value: {{ .Values.node.capacityCpuMillicores | quote }}
+            {{- end }}
+            {{- if and .Values.node.gpu (gt (int .Values.node.gpu.count) 0) }}
+            - name: MABOX_CAPACITY_GPUS
+              value: {{ .Values.node.gpu.count | quote }}
+            {{- if .Values.node.gpu.model }}
+            - name: MABOX_GPU_MODEL
+              value: {{ .Values.node.gpu.model | quote }}
+            {{- end }}
+            {{- if gt (int (.Values.node.gpu.vramMib | default 0)) 0 }}
+            - name: MABOX_GPU_VRAM_MIB
+              value: {{ .Values.node.gpu.vramMib | quote }}
+            {{- end }}
+            {{- if .Values.node.gpu.cudaDriverVersion }}
+            - name: MABOX_CUDA_DRIVER_VERSION
+              value: {{ .Values.node.gpu.cudaDriverVersion | quote }}
+            {{- end }}
+            {{- end }}
             {{- if .Values.profilesJson }}
             - name: MABOX_PROFILES_JSON
               value: {{ .Values.profilesJson | quote }}

@@ -15,6 +15,12 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub use mabox_core::{
+    IsolationClass, IsolationRequirement, IsolationUpgradePolicy, MAX_CPU_MILLICORES,
+    MIN_CPU_MILLICORES, RuntimeCapability, default_micro_vm_capabilities, driver_version_satisfies,
+    effective_cpu_millicores, normalize_isolation_classes, normalize_runtime_capabilities,
+    parse_allowed_cloud_isolation_classes,
+};
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -36,6 +42,7 @@ pub mod prewarm;
 pub mod quotas;
 pub mod releases;
 pub mod repository;
+pub mod services;
 mod sqlite_store;
 pub mod templates;
 pub mod tenant_store;
@@ -91,6 +98,18 @@ pub use releases::{
 };
 pub use repository::{
     ControlRepository, ControlStoreRepository, OperationLookup, PendingNodeDispatches, RepoFuture,
+};
+pub use services::{
+    DEFAULT_EDGE_DEMAND_TTL_MS, DEFAULT_REPLICA_DRAIN_GRACE_MS,
+    DEFAULT_SCALE_DOWN_STABILIZATION_MS, DEFAULT_SERVICE_PORT, DEFAULT_UNHEALTHY_REPLICA_GC_MS,
+    EdgeScaleDemand, MAX_DOMAINS_PER_SERVICE, MAX_TRAFFIC_TARGETS, ReplicaDestroyAction,
+    ReplicaDrainAction, ReplicaHealthState, ReplicaProvisionAction, ScaleReconcileDecision,
+    ScaleToZeroMode, ServiceAuthMode, ServiceDemandAggregator, ServiceHealthCheck,
+    ServiceReconcilePlan, ServiceReconcileReport, ServiceRecord, ServiceRegistryHub,
+    ServiceReplica, ServiceReplicaEndpoint, ServiceRevision, ServiceRevisionRoute,
+    ServiceRevisionStatus, ServiceRouteSnapshot, ServiceScalingPolicy, ServiceStoreState,
+    TrafficTarget, normalize_service_domain, validate_revision_id, validate_service_id,
+    validate_traffic_targets,
 };
 pub use sqlite_store::{SqliteDurability, SqliteStore};
 pub use templates::{
@@ -667,6 +686,34 @@ pub struct SandboxPolicy {
     /// this sandbox onto a worker node (ADR-012).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_compat_class: Option<String>,
+    /// Declarative isolation tier, auto-upgrade policy, and required runtime
+    /// capabilities for fail-closed placement (ADR-014).
+    #[serde(default, skip_serializing_if = "IsolationRequirement::is_default")]
+    pub isolation: IsolationRequirement,
+    /// Optional fractional CPU budget in millicores (`50..=256_000`; defaults to
+    /// `vcpu_count * 1000`). Values below `1000` automatically require `SubCoreCpu`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_millicores: Option<u32>,
+    /// Optional number of NVIDIA GPUs required by this sandbox (`0` = CPU-only).
+    /// Non-zero values automatically require [`RuntimeCapability::GpuNvidia`].
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub gpu_count: u8,
+    /// Optional GPU model constraint (e.g. `"nvidia-l4"`, `"nvidia-h100"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_model: Option<String>,
+    /// Optional minimum host NVIDIA driver version (e.g. `"535.129"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_cuda_driver: Option<String>,
+    /// When `true`, sandbox creation enters [`SandboxStateWire::Dormant`] with
+    /// `0` vCPU and `0` guest RAM allocated, serving whole-rootfs file reads
+    /// and writes on the host until the first `exec` wakes compute (ADR-014).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lazy_compute: bool,
+    /// Optional idle duration in milliseconds after which a `Running` sandbox
+    /// with no active processes or ingress may transition to
+    /// [`SandboxStateWire::Dormant`] (minimum `1_000` ms when set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dormant_idle_ms: Option<u64>,
     /// Optional task/batch placement affinity key (e.g., RL `task_id` or
     /// dataset shard) routed via bounded-load consistent hashing (CHBL) so
     /// concurrent rollouts for the same task converge onto warm node(s) within
@@ -677,6 +724,121 @@ pub struct SandboxPolicy {
     /// `GET /v1/sandboxes?label=key=value` (max 32 labels).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<String, String>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_u8(value: &u8) -> bool {
+    *value == 0
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+/// Cluster-level fail-closed isolation admission policy applied by the
+/// control-plane scheduler (ADR-014).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CloudIsolationPolicy {
+    /// Isolation classes permitted on cloud worker nodes
+    /// (`MABOX_ALLOWED_CLOUD_ISOLATION_CLASSES`, default `[IsolationClass::MicroVm]`).
+    pub allowed_classes: Vec<IsolationClass>,
+    /// Explicitly authorizes `IsolationClass::Container` across tenants on
+    /// single-organization trusted internal clusters (`MABOX_TRUSTED_INTERNAL_CLUSTER`).
+    #[serde(default)]
+    pub trusted_internal_cluster: bool,
+}
+
+impl Default for CloudIsolationPolicy {
+    fn default() -> Self {
+        Self {
+            allowed_classes: vec![IsolationClass::MicroVm],
+            trusted_internal_cluster: false,
+        }
+    }
+}
+
+impl CloudIsolationPolicy {
+    /// Parses cloud isolation settings from process environment variables.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `MABOX_ALLOWED_CLOUD_ISOLATION_CLASSES` contains an
+    /// unrecognized isolation class.
+    pub fn from_env() -> Result<Self, String> {
+        let allowed_classes = parse_allowed_cloud_isolation_classes(
+            env::var("MABOX_ALLOWED_CLOUD_ISOLATION_CLASSES")
+                .ok()
+                .as_deref(),
+        )?;
+        let trusted_internal_cluster =
+            env::var("MABOX_TRUSTED_INTERNAL_CLUSTER").is_ok_and(|raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                )
+            });
+        Ok(Self {
+            allowed_classes,
+            trusted_internal_cluster,
+        })
+    }
+
+    /// Permissive local-dev policy used when `MABOX_CLOUD_ONLY` is false (`mabox dev`).
+    #[must_use]
+    pub fn permissive_local() -> Self {
+        Self {
+            allowed_classes: vec![
+                IsolationClass::Isolate,
+                IsolationClass::Container,
+                IsolationClass::UserKernel,
+                IsolationClass::MicroVm,
+                IsolationClass::DedicatedVm,
+            ],
+            trusted_internal_cluster: true,
+        }
+    }
+}
+
+/// Complete fail-closed scheduling constraints evaluated against each candidate
+/// worker node (ADR-014).
+#[derive(Clone, Debug)]
+pub struct SchedulingRequirements<'a> {
+    pub tenant: &'a str,
+    pub cpu_millicores: u32,
+    pub memory_mib: u64,
+    pub gpu_count: u32,
+    pub gpu_model: Option<&'a str>,
+    pub min_cuda_driver: Option<&'a str>,
+    pub isolation: IsolationRequirement,
+    pub required_compat_class: Option<&'a str>,
+    pub cloud_policy: Option<&'a CloudIsolationPolicy>,
+}
+
+impl<'a> SchedulingRequirements<'a> {
+    /// Builds scheduling requirements directly from a persisted sandbox record.
+    #[must_use]
+    pub fn from_sandbox(
+        sandbox: &'a PersistedSandbox,
+        cloud_policy: Option<&'a CloudIsolationPolicy>,
+    ) -> Self {
+        Self {
+            tenant: &sandbox.tenant,
+            cpu_millicores: sandbox.effective_cpu_millicores(),
+            memory_mib: u64::from(sandbox.spec.memory_mib),
+            gpu_count: u32::from(sandbox.policy.gpu_count),
+            gpu_model: sandbox.policy.gpu_model.as_deref(),
+            min_cuda_driver: sandbox.policy.min_cuda_driver.as_deref(),
+            isolation: sandbox.policy.effective_isolation_requirement(),
+            required_compat_class: sandbox.policy.required_compat_class.as_deref(),
+            cloud_policy,
+        }
+    }
 }
 
 /// First-class native worker node lifecycle state for zero-downtime releases
@@ -816,6 +978,13 @@ impl Default for SandboxPolicy {
             ephemeral: false,
             checkpoint_durability: CheckpointDurability::Remote,
             required_compat_class: None,
+            isolation: IsolationRequirement::default(),
+            cpu_millicores: None,
+            gpu_count: 0,
+            gpu_model: None,
+            min_cuda_driver: None,
+            lazy_compute: false,
+            dormant_idle_ms: None,
             affinity_key: None,
             labels: BTreeMap::new(),
         }
@@ -982,6 +1151,7 @@ impl SandboxPolicy {
     /// # Errors
     ///
     /// Returns an error when a policy field is invalid.
+    #[allow(clippy::too_many_lines)]
     pub fn validate(&self) -> Result<(), ControlError> {
         if let Some(profile) = &self.profile {
             validate_profile_name(profile)?;
@@ -1041,6 +1211,53 @@ impl SandboxPolicy {
         if let Some(disk_size_mib) = self.disk_size_mib {
             validate_disk_size_mib(disk_size_mib)?;
         }
+        self.isolation
+            .validate()
+            .map_err(ControlError::InvalidSpec)?;
+        if let Some(millicores) = self.cpu_millicores
+            && !(MIN_CPU_MILLICORES..=MAX_CPU_MILLICORES).contains(&millicores)
+        {
+            return Err(ControlError::InvalidSpec(format!(
+                "policy cpu_millicores {millicores} must be within {MIN_CPU_MILLICORES}..={MAX_CPU_MILLICORES}"
+            )));
+        }
+        if let Some(model) = &self.gpu_model {
+            let trimmed = model.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 64
+                || trimmed
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch.is_control())
+            {
+                return Err(ControlError::InvalidSpec(format!(
+                    "policy gpu_model {model:?} must be 1..=64 non-whitespace ASCII characters"
+                )));
+            }
+            if self.gpu_count == 0 {
+                return Err(ControlError::InvalidSpec(
+                    "policy gpu_model requires gpu_count > 0".into(),
+                ));
+            }
+        }
+        if let Some(driver) = &self.min_cuda_driver {
+            if !driver_version_satisfies(driver, "0") {
+                return Err(ControlError::InvalidSpec(format!(
+                    "policy min_cuda_driver {driver:?} must be a dotted numeric version (e.g. \"535.129\")"
+                )));
+            }
+            if self.gpu_count == 0 {
+                return Err(ControlError::InvalidSpec(
+                    "policy min_cuda_driver requires gpu_count > 0".into(),
+                ));
+            }
+        }
+        if let Some(dormant_idle_ms) = self.dormant_idle_ms
+            && dormant_idle_ms < 1_000
+        {
+            return Err(ControlError::InvalidSpec(format!(
+                "policy dormant_idle_ms {dormant_idle_ms} must be at least 1000 ms"
+            )));
+        }
         validate_sandbox_labels(&self.labels)?;
         if self.autopause.enabled && self.autopause.idle_ttl_ms == 0 {
             return Err(ControlError::InvalidSpec(
@@ -1071,6 +1288,30 @@ impl SandboxPolicy {
             }
         }
         Ok(())
+    }
+
+    /// Returns the effective [`IsolationRequirement`] including implicit
+    /// hardware/resource capabilities (`GpuNvidia` when `gpu_count > 0`,
+    /// `SubCoreCpu` when `cpu_millicores < 1000`).
+    #[must_use]
+    pub fn effective_isolation_requirement(&self) -> IsolationRequirement {
+        let mut req = self.isolation.clone();
+        if self.gpu_count > 0
+            && !req
+                .required_capabilities
+                .contains(&RuntimeCapability::GpuNvidia)
+        {
+            req.required_capabilities.push(RuntimeCapability::GpuNvidia);
+        }
+        if self.cpu_millicores.is_some_and(|m| m < 1_000)
+            && !req
+                .required_capabilities
+                .contains(&RuntimeCapability::SubCoreCpu)
+        {
+            req.required_capabilities
+                .push(RuntimeCapability::SubCoreCpu);
+        }
+        req
     }
 }
 
@@ -2386,13 +2627,14 @@ pub fn operation_matches_filter(
 pub fn parse_sandbox_state_wire(raw: &str) -> Result<SandboxStateWire, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "creating" => Ok(SandboxStateWire::Creating),
+        "dormant" => Ok(SandboxStateWire::Dormant),
         "running" => Ok(SandboxStateWire::Running),
         "pausing" | "paused" => Ok(SandboxStateWire::Paused),
         "stopping" => Ok(SandboxStateWire::Stopping),
         "stopped" => Ok(SandboxStateWire::Stopped),
         "failed" => Ok(SandboxStateWire::Failed),
         other => Err(format!(
-            "unknown sandbox status {other:?}; expected creating|running|paused|stopping|stopped|failed"
+            "unknown sandbox status {other:?}; expected creating|dormant|running|paused|stopping|stopped|failed"
         )),
     }
 }
@@ -2441,6 +2683,7 @@ pub fn parse_operation_phase(raw: &str) -> Result<OperationPhase, String> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum SandboxStateWire {
     Creating,
+    Dormant,
     Running,
     Paused,
     Stopping,
@@ -2452,6 +2695,7 @@ impl From<SandboxState> for SandboxStateWire {
     fn from(value: SandboxState) -> Self {
         match value {
             SandboxState::Creating => Self::Creating,
+            SandboxState::Dormant => Self::Dormant,
             SandboxState::Running => Self::Running,
             SandboxState::Paused => Self::Paused,
             SandboxState::Stopping => Self::Stopping,
@@ -2465,6 +2709,7 @@ impl From<SandboxStateWire> for SandboxState {
     fn from(value: SandboxStateWire) -> Self {
         match value {
             SandboxStateWire::Creating => Self::Creating,
+            SandboxStateWire::Dormant => Self::Dormant,
             SandboxStateWire::Running => Self::Running,
             SandboxStateWire::Paused => Self::Paused,
             SandboxStateWire::Stopping => Self::Stopping,
@@ -3696,6 +3941,7 @@ impl ControlStore for MemoryStore {
         )
     }
 
+    #[allow(clippy::too_many_lines)]
     fn try_heartbeat_with_metrics(
         &mut self,
         node: &NodeId,
@@ -3732,6 +3978,18 @@ impl ControlStore for MemoryStore {
                 existing.supported_compat_classes = metrics.supported_compat_classes;
             }
             existing.reattach_capable = metrics.reattach_capable;
+            if !metrics.isolation_classes.is_empty() {
+                existing.isolation_classes = normalize_isolation_classes(metrics.isolation_classes);
+            }
+            if !metrics.capabilities.is_empty() {
+                existing.capabilities = normalize_runtime_capabilities(metrics.capabilities);
+            }
+            existing.capacity_cpu_millicores = metrics.capacity_cpu_millicores;
+            existing.capacity_gpus = metrics.capacity_gpus;
+            existing.gpu_model = metrics.gpu_model;
+            existing.gpu_vram_mib = metrics.gpu_vram_mib;
+            existing.cuda_driver_version = metrics.cuda_driver_version;
+            existing.trusted_tenant_scope = metrics.trusted_tenant_scope;
         } else {
             let index = self.state.nodes.len();
             self.state.nodes.push(PersistedNode {
@@ -3755,6 +4013,22 @@ impl ControlStore for MemoryStore {
                 drain_reason: None,
                 drain_deadline_unix_ms: None,
                 reattach_capable: metrics.reattach_capable,
+                isolation_classes: if metrics.isolation_classes.is_empty() {
+                    Vec::new()
+                } else {
+                    normalize_isolation_classes(metrics.isolation_classes)
+                },
+                capabilities: if metrics.capabilities.is_empty() {
+                    Vec::new()
+                } else {
+                    normalize_runtime_capabilities(metrics.capabilities)
+                },
+                capacity_cpu_millicores: metrics.capacity_cpu_millicores,
+                capacity_gpus: metrics.capacity_gpus,
+                gpu_model: metrics.gpu_model,
+                gpu_vram_mib: metrics.gpu_vram_mib,
+                cuda_driver_version: metrics.cuda_driver_version,
+                trusted_tenant_scope: metrics.trusted_tenant_scope,
             });
             self.indexes.node_by_id.insert(node.0.clone(), index);
         }
@@ -3900,6 +4174,12 @@ pub struct ControlState {
     pub releases: Vec<ReleaseManifest>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rollouts: Vec<RolloutRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<ServiceRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub service_revisions: Vec<ServiceRevision>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub service_replicas: Vec<ServiceReplica>,
     next_sequence: u64,
 }
 
@@ -4311,6 +4591,31 @@ pub struct NodeHeartbeatMetrics {
     /// Whether this worker runs `mabox-vm-shim` and supports zero-pause agent reattach.
     #[serde(default)]
     pub reattach_capable: bool,
+    /// Ordered isolation tiers offered by this worker (empty = legacy `["micro_vm"]`, ADR-014).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub isolation_classes: Vec<IsolationClass>,
+    /// Orthogonal runtime capabilities offered by this worker (empty = legacy `MicroVM` set, ADR-014).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<RuntimeCapability>,
+    /// Effective schedulable CPU capacity in millicores (`0` = derive from `capacity_cpu * 1000`).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub capacity_cpu_millicores: u64,
+    /// Schedulable NVIDIA GPU slots on this worker (`0` = CPU-only).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub capacity_gpus: u32,
+    /// GPU model advertised by this worker (e.g. `"nvidia-l4"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_model: Option<String>,
+    /// Per-GPU VRAM capacity in MiB (`0` = unreported).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub gpu_vram_mib: u32,
+    /// Host NVIDIA driver version (e.g. `"550.54.15"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda_driver_version: Option<String>,
+    /// Optional single-tenant ownership lock enabling `IsolationClass::Container`
+    /// for that tenant without exposing shared host kernels cross-tenant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted_tenant_scope: Option<String>,
 }
 
 impl Default for NodeHeartbeatMetrics {
@@ -4332,6 +4637,14 @@ impl Default for NodeHeartbeatMetrics {
             agent_version: String::new(),
             supported_compat_classes: Vec::new(),
             reattach_capable: false,
+            isolation_classes: Vec::new(),
+            capabilities: Vec::new(),
+            capacity_cpu_millicores: 0,
+            capacity_gpus: 0,
+            gpu_model: None,
+            gpu_vram_mib: 0,
+            cuda_driver_version: None,
+            trusted_tenant_scope: None,
         }
     }
 }
@@ -4374,6 +4687,22 @@ pub struct PersistedNode {
     pub drain_deadline_unix_ms: Option<u64>,
     #[serde(default)]
     pub reattach_capable: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub isolation_classes: Vec<IsolationClass>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<RuntimeCapability>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub capacity_cpu_millicores: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub capacity_gpus: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_model: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub gpu_vram_mib: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda_driver_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted_tenant_scope: Option<String>,
 }
 
 impl PersistedNode {
@@ -4396,6 +4725,13 @@ impl PersistedSandbox {
     #[must_use]
     pub fn allows_pool(&self, node_pool: &str) -> bool {
         self.policy.allows_pool(node_pool)
+    }
+
+    /// Returns the effective CPU reservation in millicores (`policy.cpu_millicores`
+    /// when set, otherwise `spec.vcpu_count * 1000`).
+    #[must_use]
+    pub fn effective_cpu_millicores(&self) -> u32 {
+        effective_cpu_millicores(self.spec.vcpu_count, self.policy.cpu_millicores)
     }
 }
 
@@ -4482,6 +4818,38 @@ pub struct NodeCapacityView {
     pub drain_deadline_unix_ms: Option<u64>,
     #[serde(default)]
     pub reattach_capable: bool,
+    /// Effective isolation classes advertised by this worker (normalized non-empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub isolation_classes: Vec<IsolationClass>,
+    /// Effective orthogonal capabilities advertised by this worker (normalized non-empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<RuntimeCapability>,
+    /// Effective schedulable CPU capacity in millicores.
+    #[serde(default)]
+    pub capacity_cpu_millicores: u64,
+    /// Allocated CPU reservation in millicores across active sandboxes.
+    #[serde(default)]
+    pub allocated_cpu_millicores: u64,
+    /// Remaining schedulable CPU capacity in millicores.
+    #[serde(default)]
+    pub available_cpu_millicores: u64,
+    /// Total schedulable GPU slots on this worker.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub capacity_gpus: u32,
+    /// Allocated GPU slots across active sandboxes.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub allocated_gpus: u32,
+    /// Remaining schedulable GPU slots.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub available_gpus: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_model: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub gpu_vram_mib: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda_driver_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted_tenant_scope: Option<String>,
 }
 
 impl NodeCapacityView {
@@ -4496,6 +4864,100 @@ impl NodeCapacityView {
             return true;
         };
         self.supported_compat_classes.iter().any(|c| c == req)
+    }
+
+    /// Returns this node's normalized isolation classes (legacy empty -> `[MicroVm]`).
+    #[must_use]
+    pub fn effective_isolation_classes(&self) -> Vec<IsolationClass> {
+        normalize_isolation_classes(self.isolation_classes.clone())
+    }
+
+    /// Returns this node's normalized runtime capabilities (legacy empty -> `MicroVM` set).
+    #[must_use]
+    pub fn effective_capabilities(&self) -> Vec<RuntimeCapability> {
+        normalize_runtime_capabilities(self.capabilities.clone())
+    }
+
+    /// Returns this node's effective remaining CPU millicores (deriving from
+    /// whole-core `available_cpu * 1000` when millicore capacity was not populated).
+    #[must_use]
+    pub fn effective_available_cpu_millicores(&self) -> u64 {
+        if self.capacity_cpu_millicores > 0 {
+            self.available_cpu_millicores
+        } else {
+            u64::from(self.available_cpu).saturating_mul(1_000)
+        }
+    }
+
+    /// Checks fail-closed isolation class, capability, cloud admission policy,
+    /// and hard `Container` tenant gate independently of CPU/RAM headroom.
+    #[must_use]
+    pub fn supports_isolation_and_capabilities(
+        &self,
+        tenant: &str,
+        isolation: &IsolationRequirement,
+        cloud_policy: Option<&CloudIsolationPolicy>,
+    ) -> Option<IsolationClass> {
+        let mut eligible_classes = self.effective_isolation_classes();
+        if let Some(cloud_policy) = cloud_policy {
+            eligible_classes.retain(|cls| cloud_policy.allowed_classes.contains(cls));
+            // Hard ADR-014 Container gate: in cloud mode, bare Linux containers
+            // are strictly restricted to single-tenant dedicated nodes (whose
+            // ownership lock can never be bypassed by another tenant) or
+            // unscoped nodes inside explicitly declared trusted internal clusters.
+            let container_allowed_for_tenant = match self.trusted_tenant_scope.as_deref() {
+                Some(scope) => scope == tenant,
+                None => cloud_policy.trusted_internal_cluster,
+            };
+            if !container_allowed_for_tenant {
+                eligible_classes.retain(|&cls| cls != IsolationClass::Container);
+            }
+        }
+        let effective_caps = self.effective_capabilities();
+        isolation.resolve_matching_class(&eligible_classes, &effective_caps)
+    }
+
+    /// Evaluates full ADR-014 fail-closed eligibility (CPU millicores, memory,
+    /// GPU count/model/driver, runtime capabilities, cloud allowed isolation
+    /// classes, hard `Container` tenant gate, and `[min_class, max_class]`
+    /// auto-upgrade matching). Returns the lowest matching [`IsolationClass`]
+    /// on success, or `None` when the node cannot safely host `req`.
+    #[must_use]
+    pub fn match_isolation_and_resources(
+        &self,
+        req: &SchedulingRequirements<'_>,
+    ) -> Option<IsolationClass> {
+        if !self.supports_compat(req.required_compat_class) {
+            return None;
+        }
+        if self.effective_available_cpu_millicores() < u64::from(req.cpu_millicores) {
+            return None;
+        }
+        if self.available_memory_mib < req.memory_mib {
+            return None;
+        }
+        if req.gpu_count > 0 {
+            if self.available_gpus < req.gpu_count {
+                return None;
+            }
+            if let Some(wanted_model) = req.gpu_model.map(str::trim).filter(|s| !s.is_empty())
+                && !self
+                    .gpu_model
+                    .as_deref()
+                    .is_some_and(|actual| actual.eq_ignore_ascii_case(wanted_model))
+            {
+                return None;
+            }
+            if let Some(min_driver) = req.min_cuda_driver.map(str::trim).filter(|s| !s.is_empty())
+                && !self
+                    .cuda_driver_version
+                    .as_deref()
+                    .is_some_and(|actual| driver_version_satisfies(actual, min_driver))
+            {
+                return None;
+            }
+        }
+        self.supports_isolation_and_capabilities(req.tenant, &req.isolation, req.cloud_policy)
     }
 }
 
@@ -4603,8 +5065,10 @@ impl ControlState {
     /// registered node. Paused, stopped, and failed sandboxes do not consume active
     /// runtime slots (especially with `evict_on_pause`).
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn node_capacities(&self) -> Vec<NodeCapacityView> {
-        let mut usage: HashMap<&str, (u32, u64, u64)> = HashMap::new();
+        // (allocated_cpu, allocated_cpu_millicores, allocated_memory_mib, allocated_gpus, active_sandboxes)
+        let mut usage: HashMap<&str, (u32, u64, u64, u32, u64)> = HashMap::new();
         for sandbox in &self.sandboxes {
             if !matches!(
                 sandbox.observed,
@@ -4613,17 +5077,29 @@ impl ControlState {
                 continue;
             }
             if let Some(node_id) = sandbox.assigned_node.as_deref() {
-                let entry = usage.entry(node_id).or_insert((0, 0, 0));
+                let entry = usage.entry(node_id).or_insert((0, 0, 0, 0, 0));
                 entry.0 = entry.0.saturating_add(u32::from(sandbox.spec.vcpu_count));
-                entry.1 = entry.1.saturating_add(u64::from(sandbox.spec.memory_mib));
-                entry.2 = entry.2.saturating_add(1);
+                entry.1 = entry
+                    .1
+                    .saturating_add(u64::from(sandbox.effective_cpu_millicores()));
+                entry.2 = entry.2.saturating_add(u64::from(sandbox.spec.memory_mib));
+                entry.3 = entry.3.saturating_add(u32::from(sandbox.policy.gpu_count));
+                entry.4 = entry.4.saturating_add(1);
             }
         }
         self.nodes
             .iter()
             .map(|node| {
-                let (allocated_cpu, allocated_memory_mib, active_sandboxes) =
-                    usage.get(node.id.as_str()).copied().unwrap_or((0, 0, 0));
+                let (
+                    allocated_cpu,
+                    allocated_cpu_millicores,
+                    allocated_memory_mib,
+                    allocated_gpus,
+                    active_sandboxes,
+                ) = usage
+                    .get(node.id.as_str())
+                    .copied()
+                    .unwrap_or((0, 0, 0, 0, 0));
                 let physical_cpu = if node.physical_cpu > 0 {
                     node.physical_cpu
                 } else {
@@ -4634,8 +5110,17 @@ impl ControlState {
                 } else {
                     node.capacity_memory_mib
                 };
-                let overcommitted = (physical_cpu > 0 && allocated_cpu > physical_cpu)
+                let capacity_cpu_millicores = if node.capacity_cpu_millicores > 0 {
+                    node.capacity_cpu_millicores
+                } else {
+                    u64::from(node.capacity_cpu).saturating_mul(1_000)
+                };
+                let physical_cpu_millicores = u64::from(physical_cpu).saturating_mul(1_000);
+                let overcommitted = (physical_cpu_millicores > 0
+                    && allocated_cpu_millicores > physical_cpu_millicores)
                     || (physical_memory_mib > 0 && allocated_memory_mib > physical_memory_mib);
+                let isolation_classes = normalize_isolation_classes(node.isolation_classes.clone());
+                let capabilities = normalize_runtime_capabilities(node.capabilities.clone());
                 NodeCapacityView {
                     id: node.id.clone(),
                     pool: node.pool_id().to_owned(),
@@ -4656,7 +5141,7 @@ impl ControlState {
                         .saturating_sub(allocated_memory_mib),
                     active_sandboxes,
                     overcommitted,
-                    schedulable: node.capacity_cpu > 0
+                    schedulable: (node.capacity_cpu > 0 || capacity_cpu_millicores > 0)
                         && node.capacity_memory_mib > 0
                         && !node.preempting
                         && node.lifecycle_state.is_schedulable(),
@@ -4675,7 +5160,64 @@ impl ControlState {
                     drain_reason: node.drain_reason.clone(),
                     drain_deadline_unix_ms: node.drain_deadline_unix_ms,
                     reattach_capable: node.reattach_capable,
+                    isolation_classes,
+                    capabilities,
+                    capacity_cpu_millicores,
+                    allocated_cpu_millicores,
+                    available_cpu_millicores: capacity_cpu_millicores
+                        .saturating_sub(allocated_cpu_millicores),
+                    capacity_gpus: node.capacity_gpus,
+                    allocated_gpus,
+                    available_gpus: node.capacity_gpus.saturating_sub(allocated_gpus),
+                    gpu_model: node.gpu_model.clone(),
+                    gpu_vram_mib: node.gpu_vram_mib,
+                    cuda_driver_version: node.cuda_driver_version.clone(),
+                    trusted_tenant_scope: node.trusted_tenant_scope.clone(),
                 }
+            })
+            .collect()
+    }
+
+    /// Returns running sandboxes whose [`SandboxPolicy::dormant_idle_ms`]
+    /// timeout has elapsed, whose hard lease has not expired, and that have no
+    /// active ingress connections on their assigned node (ADR-014 Decision 4).
+    ///
+    /// Nodes still verify that no background guest processes are running before
+    /// quiescing `Running -> Dormant` (falling back to `Paused` otherwise).
+    #[must_use]
+    pub fn dormant_candidates(&self, now_unix_ms: u64) -> Vec<&PersistedSandbox> {
+        let mut active_ingress_by_node: HashMap<&str, HashSet<&str>> = HashMap::new();
+        for node in &self.nodes {
+            if !node.active_ingress_sandboxes.is_empty() {
+                let set = active_ingress_by_node.entry(node.id.as_str()).or_default();
+                for sb in &node.active_ingress_sandboxes {
+                    set.insert(sb.as_str());
+                }
+            }
+        }
+        self.sandboxes
+            .iter()
+            .filter(|sandbox| {
+                let Some(idle_ms) = sandbox.policy.dormant_idle_ms else {
+                    return false;
+                };
+                if sandbox.desired != DesiredState::Running
+                    || sandbox.observed != SandboxStateWire::Running
+                    || sandbox.lease.is_hard_expired_at(now_unix_ms)
+                {
+                    return false;
+                }
+                if now_unix_ms < sandbox.last_activity_unix_ms.saturating_add(idle_ms) {
+                    return false;
+                }
+                if let Some(node_id) = sandbox.assigned_node.as_deref()
+                    && active_ingress_by_node
+                        .get(node_id)
+                        .is_some_and(|set| set.contains(sandbox.sandbox.as_str()))
+                {
+                    return false;
+                }
+                true
             })
             .collect()
     }
@@ -4748,7 +5290,7 @@ impl ControlState {
     /// 3. Inside the overcommit sponge zone, lower `host_memory_used_pct` comes
     ///    first to protect against host OOM, followed by `preferred_artifacts`.
     #[must_use]
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     pub fn select_node_for_spec_with_affinity_in_pool_and_compat(
         &self,
         vcpu_count: u32,
@@ -4760,29 +5302,78 @@ impl ControlState {
         preferred_artifacts: &[String],
         required_compat_class: Option<&str>,
     ) -> Option<NodeCapacityView> {
+        let req = SchedulingRequirements {
+            tenant: DEFAULT_TENANT,
+            cpu_millicores: vcpu_count.saturating_mul(1_000),
+            memory_mib,
+            gpu_count: 0,
+            gpu_model: None,
+            min_cuda_driver: None,
+            isolation: IsolationRequirement::default(),
+            required_compat_class,
+            cloud_policy: None,
+        };
+        self.select_node_for_requirements(
+            &req,
+            now_unix_ms,
+            max_heartbeat_age_ms,
+            strategy,
+            pool,
+            preferred_artifacts,
+        )
+    }
+
+    /// Selects the optimal schedulable fresh node satisfying full ADR-014
+    /// [`SchedulingRequirements`] (fail-closed isolation floor/ceiling,
+    /// orthogonal runtime capabilities, sub-core CPU millicores, GPU slots/model/driver,
+    /// hard `Container` tenant gate, and cloud isolation policy) with CHBL soft
+    /// cache affinity.
+    ///
+    /// When multiple isolation classes satisfy an `AutoUpgrade` workload, prefers
+    /// the lowest valid class first (cost-optimal while respecting the security
+    /// floor), then applies comfort-zone, cache-affinity, CHBL, and strategy tie-breaks.
+    #[must_use]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn select_node_for_requirements(
+        &self,
+        req: &SchedulingRequirements<'_>,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+        strategy: SchedulerStrategy,
+        pool: Option<&str>,
+        preferred_artifacts: &[String],
+    ) -> Option<NodeCapacityView> {
         let target_pool = pool.map(normalize_pool_id);
-        let candidates = self.node_capacities().into_iter().filter(|node| {
+        let need_millicores = u64::from(req.cpu_millicores);
+        let candidates = self.node_capacities().into_iter().filter_map(|node| {
             if !node.schedulable {
-                return false;
+                return None;
             }
             if let Some(expected_pool) = target_pool
                 && node.pool != expected_pool
             {
-                return false;
-            }
-            if !node.supports_compat(required_compat_class) {
-                return false;
+                return None;
             }
             if max_heartbeat_age_ms > 0
                 && now_unix_ms.saturating_sub(node.last_heartbeat_unix_ms) > max_heartbeat_age_ms
             {
-                return false;
+                return None;
             }
-            node.available_cpu >= vcpu_count && node.available_memory_mib >= memory_mib
+            let matched_class = node.match_isolation_and_resources(req)?;
+            Some((node, matched_class))
         });
         let fits_comfort = |node: &NodeCapacityView| -> bool {
-            node.allocated_cpu.saturating_add(vcpu_count) <= node.physical_cpu
-                && node.allocated_memory_mib.saturating_add(memory_mib) <= node.physical_memory_mib
+            let physical_millicores = u64::from(node.physical_cpu).saturating_mul(1_000);
+            let cpu_comfort = if physical_millicores > 0 {
+                node.allocated_cpu_millicores
+                    .saturating_add(need_millicores)
+                    <= physical_millicores
+            } else {
+                node.available_cpu_millicores >= need_millicores
+            };
+            cpu_comfort
+                && node.allocated_memory_mib.saturating_add(req.memory_mib)
+                    <= node.physical_memory_mib
         };
         let affinity_rank = |node: &NodeCapacityView| -> usize {
             if preferred_artifacts.is_empty() || node.cached_artifacts.is_empty() {
@@ -4795,13 +5386,6 @@ impl ControlState {
             }
             0
         };
-        // Consistent Hashing with Bounded Loads (CHBL) Home score keyed by the
-        // primary artifact (`cp:<src>/<ckpt>` or `cas:<sha256>`). When a
-        // template/checkpoint is cold (`affinity_rank == 0`) or multiple nodes
-        // tie on `affinity_rank`, CHBL converges requests onto `[Home #1, Home #2, ...]`
-        // while the node remains inside its bounded-load zone (preventing
-        // N-way cold stampedes under LeastLoaded and multi-template cache
-        // thrashing under MostLoaded/DensePack).
         let primary_artifact = preferred_artifacts.first().map(String::as_str);
         let chbl_score = |node: &NodeCapacityView| -> u64 {
             primary_artifact.map_or(0, |key| hrw_affinity_score(key, &node.id))
@@ -4809,155 +5393,182 @@ impl ControlState {
         let is_cool = |node: &NodeCapacityView| -> bool {
             node.host_memory_used_pct < 75 && node.host_cpu_used_pct < 75
         };
-        match strategy {
-            SchedulerStrategy::LeastLoaded => candidates.max_by(|left, right| {
-                let left_comfort = fits_comfort(left);
-                let right_comfort = fits_comfort(right);
-                let left_affinity = affinity_rank(left);
-                let right_affinity = affinity_rank(right);
-                let left_chbl_bound = left_comfort && is_cool(left);
-                let right_chbl_bound = right_comfort && is_cool(right);
-                let left_hrw = chbl_score(left);
-                let right_hrw = chbl_score(right);
-                left_comfort
-                    .cmp(&right_comfort)
-                    .then_with(|| {
-                        if left_comfort {
-                            left_affinity
-                                .cmp(&right_affinity)
-                                .then_with(|| left_chbl_bound.cmp(&right_chbl_bound))
-                                .then_with(|| {
-                                    if left_chbl_bound && primary_artifact.is_some() {
-                                        left_hrw.cmp(&right_hrw)
-                                    } else {
-                                        std::cmp::Ordering::Equal
-                                    }
-                                })
-                                .then_with(|| {
-                                    right.host_memory_used_pct.cmp(&left.host_memory_used_pct)
-                                })
-                                .then_with(|| right.host_cpu_used_pct.cmp(&left.host_cpu_used_pct))
-                        } else {
-                            right
-                                .host_memory_used_pct
-                                .cmp(&left.host_memory_used_pct)
-                                .then_with(|| right.host_cpu_used_pct.cmp(&left.host_cpu_used_pct))
-                                .then_with(|| left_affinity.cmp(&right_affinity))
-                                .then_with(|| left_hrw.cmp(&right_hrw))
-                        }
-                    })
-                    .then_with(|| left.available_memory_mib.cmp(&right.available_memory_mib))
-                    .then_with(|| left.available_cpu.cmp(&right.available_cpu))
-                    .then_with(|| right.id.cmp(&left.id))
-            }),
-            SchedulerStrategy::MostLoaded => candidates.max_by(|left, right| {
-                let left_comfort = fits_comfort(left);
-                let right_comfort = fits_comfort(right);
-                let left_affinity = affinity_rank(left);
-                let right_affinity = affinity_rank(right);
-                let left_chbl_bound = left_comfort && is_cool(left);
-                let right_chbl_bound = right_comfort && is_cool(right);
-                let left_hrw = chbl_score(left);
-                let right_hrw = chbl_score(right);
-                let left_active = left.active_sandboxes > 0;
-                let right_active = right.active_sandboxes > 0;
-                left_comfort
-                    .cmp(&right_comfort)
-                    .then_with(|| {
-                        if left_comfort {
-                            // Inside 1:1 comfort zone: prefer warm cache hits first,
-                            // then CHBL Home node (dispersing distinct cold templates
-                            // across nodes instead of thrashing a single node's cache),
-                            // then bin-pack onto active nodes with tightest headroom.
-                            left_affinity
-                                .cmp(&right_affinity)
-                                .then_with(|| left_chbl_bound.cmp(&right_chbl_bound))
-                                .then_with(|| {
-                                    if left_chbl_bound && primary_artifact.is_some() {
-                                        left_hrw.cmp(&right_hrw)
-                                    } else {
-                                        std::cmp::Ordering::Equal
-                                    }
-                                })
-                                .then_with(|| left_active.cmp(&right_active))
-                                .then_with(|| {
-                                    right.available_memory_mib.cmp(&left.available_memory_mib)
-                                })
-                                .then_with(|| right.available_cpu.cmp(&left.available_cpu))
-                        } else {
-                            // Inside mild overcommit sponge zone: prefer lower host RAM/CPU
-                            // pressure first so bursts spread safely, then warm cache hits.
-                            right
-                                .host_memory_used_pct
-                                .cmp(&left.host_memory_used_pct)
-                                .then_with(|| right.host_cpu_used_pct.cmp(&left.host_cpu_used_pct))
-                                .then_with(|| left_affinity.cmp(&right_affinity))
-                                .then_with(|| left_hrw.cmp(&right_hrw))
-                                .then_with(|| {
-                                    left.available_memory_mib.cmp(&right.available_memory_mib)
-                                })
-                                .then_with(|| left.available_cpu.cmp(&right.available_cpu))
-                        }
-                    })
-                    .then_with(|| right.id.cmp(&left.id))
-            }),
-            SchedulerStrategy::DensePack => candidates.max_by(|left, right| {
-                // High-density policy: pack active nodes all the way to their worker-advertised
-                // safe overcommit ceiling (e.g. 6x-8x for autonomous agents) while live host RAM
-                // and CPU stay below 75%, immediately steering new placements onto cooler peers
-                // whenever either physical resource heats up. When all candidates are hot,
-                // prefer lower physical pressure before tightest memory fit.
-                let left_cool = is_cool(left);
-                let right_cool = is_cool(right);
-                let left_affinity = affinity_rank(left);
-                let right_affinity = affinity_rank(right);
-                let left_hrw = chbl_score(left);
-                let right_hrw = chbl_score(right);
-                let left_active = left.active_sandboxes > 0;
-                let right_active = right.active_sandboxes > 0;
-                left_cool
-                    .cmp(&right_cool)
-                    .then_with(|| {
-                        if left_cool {
-                            left_affinity
-                                .cmp(&right_affinity)
-                                .then_with(|| {
-                                    if primary_artifact.is_some() {
-                                        left_hrw.cmp(&right_hrw)
-                                    } else {
-                                        std::cmp::Ordering::Equal
-                                    }
-                                })
-                                .then_with(|| left_active.cmp(&right_active))
-                                .then_with(|| {
-                                    right.available_memory_mib.cmp(&left.available_memory_mib)
-                                })
-                                .then_with(|| right.available_cpu.cmp(&left.available_cpu))
-                                .then_with(|| right.host_cpu_used_pct.cmp(&left.host_cpu_used_pct))
-                                .then_with(|| {
-                                    right.host_memory_used_pct.cmp(&left.host_memory_used_pct)
-                                })
-                        } else {
-                            let left_peak = left.host_cpu_used_pct.max(left.host_memory_used_pct);
-                            let right_peak =
-                                right.host_cpu_used_pct.max(right.host_memory_used_pct);
-                            right_peak
-                                .cmp(&left_peak)
-                                .then_with(|| right.host_cpu_used_pct.cmp(&left.host_cpu_used_pct))
-                                .then_with(|| {
-                                    right.host_memory_used_pct.cmp(&left.host_memory_used_pct)
-                                })
-                                .then_with(|| left_affinity.cmp(&right_affinity))
-                                .then_with(|| left_hrw.cmp(&right_hrw))
-                                .then_with(|| {
-                                    left.available_memory_mib.cmp(&right.available_memory_mib)
-                                })
-                                .then_with(|| left.available_cpu.cmp(&right.available_cpu))
-                        }
-                    })
-                    .then_with(|| right.id.cmp(&left.id))
-            }),
-        }
+        let chosen = match strategy {
+            SchedulerStrategy::LeastLoaded => {
+                candidates.max_by(|(left, left_class), (right, right_class)| {
+                    let left_comfort = fits_comfort(left);
+                    let right_comfort = fits_comfort(right);
+                    let left_affinity = affinity_rank(left);
+                    let right_affinity = affinity_rank(right);
+                    let left_chbl_bound = left_comfort && is_cool(left);
+                    let right_chbl_bound = right_comfort && is_cool(right);
+                    let left_hrw = chbl_score(left);
+                    let right_hrw = chbl_score(right);
+                    right_class
+                        .cmp(left_class)
+                        .then_with(|| left_comfort.cmp(&right_comfort))
+                        .then_with(|| {
+                            if left_comfort {
+                                left_affinity
+                                    .cmp(&right_affinity)
+                                    .then_with(|| left_chbl_bound.cmp(&right_chbl_bound))
+                                    .then_with(|| {
+                                        if left_chbl_bound && primary_artifact.is_some() {
+                                            left_hrw.cmp(&right_hrw)
+                                        } else {
+                                            std::cmp::Ordering::Equal
+                                        }
+                                    })
+                                    .then_with(|| {
+                                        right.host_memory_used_pct.cmp(&left.host_memory_used_pct)
+                                    })
+                                    .then_with(|| {
+                                        right.host_cpu_used_pct.cmp(&left.host_cpu_used_pct)
+                                    })
+                            } else {
+                                right
+                                    .host_memory_used_pct
+                                    .cmp(&left.host_memory_used_pct)
+                                    .then_with(|| {
+                                        right.host_cpu_used_pct.cmp(&left.host_cpu_used_pct)
+                                    })
+                                    .then_with(|| left_affinity.cmp(&right_affinity))
+                                    .then_with(|| left_hrw.cmp(&right_hrw))
+                            }
+                        })
+                        .then_with(|| left.available_memory_mib.cmp(&right.available_memory_mib))
+                        .then_with(|| {
+                            left.available_cpu_millicores
+                                .cmp(&right.available_cpu_millicores)
+                        })
+                        .then_with(|| right.id.cmp(&left.id))
+                })
+            }
+            SchedulerStrategy::MostLoaded => {
+                candidates.max_by(|(left, left_class), (right, right_class)| {
+                    let left_comfort = fits_comfort(left);
+                    let right_comfort = fits_comfort(right);
+                    let left_affinity = affinity_rank(left);
+                    let right_affinity = affinity_rank(right);
+                    let left_chbl_bound = left_comfort && is_cool(left);
+                    let right_chbl_bound = right_comfort && is_cool(right);
+                    let left_hrw = chbl_score(left);
+                    let right_hrw = chbl_score(right);
+                    let left_active = left.active_sandboxes > 0;
+                    let right_active = right.active_sandboxes > 0;
+                    right_class
+                        .cmp(left_class)
+                        .then_with(|| left_comfort.cmp(&right_comfort))
+                        .then_with(|| {
+                            if left_comfort {
+                                left_affinity
+                                    .cmp(&right_affinity)
+                                    .then_with(|| left_chbl_bound.cmp(&right_chbl_bound))
+                                    .then_with(|| {
+                                        if left_chbl_bound && primary_artifact.is_some() {
+                                            left_hrw.cmp(&right_hrw)
+                                        } else {
+                                            std::cmp::Ordering::Equal
+                                        }
+                                    })
+                                    .then_with(|| left_active.cmp(&right_active))
+                                    .then_with(|| {
+                                        right.available_memory_mib.cmp(&left.available_memory_mib)
+                                    })
+                                    .then_with(|| {
+                                        right
+                                            .available_cpu_millicores
+                                            .cmp(&left.available_cpu_millicores)
+                                    })
+                            } else {
+                                right
+                                    .host_memory_used_pct
+                                    .cmp(&left.host_memory_used_pct)
+                                    .then_with(|| {
+                                        right.host_cpu_used_pct.cmp(&left.host_cpu_used_pct)
+                                    })
+                                    .then_with(|| left_affinity.cmp(&right_affinity))
+                                    .then_with(|| left_hrw.cmp(&right_hrw))
+                                    .then_with(|| {
+                                        left.available_memory_mib.cmp(&right.available_memory_mib)
+                                    })
+                                    .then_with(|| {
+                                        left.available_cpu_millicores
+                                            .cmp(&right.available_cpu_millicores)
+                                    })
+                            }
+                        })
+                        .then_with(|| right.id.cmp(&left.id))
+                })
+            }
+            SchedulerStrategy::DensePack => {
+                candidates.max_by(|(left, left_class), (right, right_class)| {
+                    let left_cool = is_cool(left);
+                    let right_cool = is_cool(right);
+                    let left_affinity = affinity_rank(left);
+                    let right_affinity = affinity_rank(right);
+                    let left_hrw = chbl_score(left);
+                    let right_hrw = chbl_score(right);
+                    let left_active = left.active_sandboxes > 0;
+                    let right_active = right.active_sandboxes > 0;
+                    right_class
+                        .cmp(left_class)
+                        .then_with(|| left_cool.cmp(&right_cool))
+                        .then_with(|| {
+                            if left_cool {
+                                left_affinity
+                                    .cmp(&right_affinity)
+                                    .then_with(|| {
+                                        if primary_artifact.is_some() {
+                                            left_hrw.cmp(&right_hrw)
+                                        } else {
+                                            std::cmp::Ordering::Equal
+                                        }
+                                    })
+                                    .then_with(|| left_active.cmp(&right_active))
+                                    .then_with(|| {
+                                        right.available_memory_mib.cmp(&left.available_memory_mib)
+                                    })
+                                    .then_with(|| {
+                                        right
+                                            .available_cpu_millicores
+                                            .cmp(&left.available_cpu_millicores)
+                                    })
+                                    .then_with(|| {
+                                        right.host_cpu_used_pct.cmp(&left.host_cpu_used_pct)
+                                    })
+                                    .then_with(|| {
+                                        right.host_memory_used_pct.cmp(&left.host_memory_used_pct)
+                                    })
+                            } else {
+                                let left_peak =
+                                    left.host_cpu_used_pct.max(left.host_memory_used_pct);
+                                let right_peak =
+                                    right.host_cpu_used_pct.max(right.host_memory_used_pct);
+                                right_peak
+                                    .cmp(&left_peak)
+                                    .then_with(|| {
+                                        right.host_cpu_used_pct.cmp(&left.host_cpu_used_pct)
+                                    })
+                                    .then_with(|| {
+                                        right.host_memory_used_pct.cmp(&left.host_memory_used_pct)
+                                    })
+                                    .then_with(|| left_affinity.cmp(&right_affinity))
+                                    .then_with(|| left_hrw.cmp(&right_hrw))
+                                    .then_with(|| {
+                                        left.available_memory_mib.cmp(&right.available_memory_mib)
+                                    })
+                                    .then_with(|| {
+                                        left.available_cpu_millicores
+                                            .cmp(&right.available_cpu_millicores)
+                                    })
+                            }
+                        })
+                        .then_with(|| right.id.cmp(&left.id))
+                })
+            }
+        };
+        chosen.map(|(node, _)| node)
     }
 
     /// Selects a schedulable fresh node able to fit `(vcpu_count, memory_mib)` using
@@ -5489,9 +6100,37 @@ impl ControlState {
         strategy: SchedulerStrategy,
         preferred_artifacts: &[String],
     ) -> Result<Option<NodeCapacityView>, String> {
-        let vcpu_count = u32::from(sandbox.spec.vcpu_count);
-        let memory_mib = u64::from(sandbox.spec.memory_mib);
-        let required_compat = sandbox.policy.required_compat_class.as_deref();
+        self.select_node_for_sandbox_with_policy(
+            sandbox,
+            override_checkpoint_id,
+            now_unix_ms,
+            max_heartbeat_age_ms,
+            strategy,
+            preferred_artifacts,
+            None,
+        )
+    }
+
+    /// Selects a node for `sandbox` enforcing checkpoint durability affinity,
+    /// primary/fallback pool routing, and ADR-014 fail-closed isolation,
+    /// capability, sub-core CPU, GPU, and cloud admission constraints.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive reason string when placement must wait for remote
+    /// durability or when the checkpoint upload failed permanently.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn select_node_for_sandbox_with_policy(
+        &self,
+        sandbox: &PersistedSandbox,
+        override_checkpoint_id: Option<&str>,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+        strategy: SchedulerStrategy,
+        preferred_artifacts: &[String],
+        cloud_policy: Option<&CloudIsolationPolicy>,
+    ) -> Result<Option<NodeCapacityView>, String> {
+        let req = SchedulingRequirements::from_sandbox(sandbox, cloud_policy);
 
         if let Some((cp_ref, remote_state)) =
             resolve_checkpoint_remote_state(self, sandbox, override_checkpoint_id)
@@ -5507,12 +6146,10 @@ impl ControlState {
                     let owner = self.node_capacities().into_iter().find(|node| {
                         node.id == owner_node_id
                             && node.schedulable
-                            && node.supports_compat(required_compat)
                             && (max_heartbeat_age_ms == 0
                                 || now_unix_ms.saturating_sub(node.last_heartbeat_unix_ms)
                                     <= max_heartbeat_age_ms)
-                            && node.available_cpu >= vcpu_count
-                            && node.available_memory_mib >= memory_mib
+                            && node.match_isolation_and_resources(&req).is_some()
                     });
                     return match owner {
                         Some(node) => Ok(Some(node)),
@@ -5526,12 +6163,10 @@ impl ControlState {
                     let owner = self.node_capacities().into_iter().find(|node| {
                         node.id == owner_node_id
                             && node.schedulable
-                            && node.supports_compat(required_compat)
                             && (max_heartbeat_age_ms == 0
                                 || now_unix_ms.saturating_sub(node.last_heartbeat_unix_ms)
                                     <= max_heartbeat_age_ms)
-                            && node.available_cpu >= vcpu_count
-                            && node.available_memory_mib >= memory_mib
+                            && node.match_isolation_and_resources(&req).is_some()
                     });
                     if let Some(node) = owner {
                         return Ok(Some(node));
@@ -5550,17 +6185,14 @@ impl ControlState {
                             max_heartbeat_age_ms,
                         )
                         .is_empty()
-                        && let Some(peer_target) = self
-                            .select_node_for_spec_with_affinity_in_pool_and_compat(
-                                vcpu_count,
-                                memory_mib,
-                                now_unix_ms,
-                                max_heartbeat_age_ms,
-                                strategy,
-                                Some(sandbox.pool_id()),
-                                preferred_artifacts,
-                                required_compat,
-                            )
+                        && let Some(peer_target) = self.select_node_for_requirements(
+                            &req,
+                            now_unix_ms,
+                            max_heartbeat_age_ms,
+                            strategy,
+                            Some(sandbox.pool_id()),
+                            preferred_artifacts,
+                        )
                         && (peer_target.cached_artifacts.iter().any(|k| k == &cp_key)
                             || !self
                                 .healthy_peer_addrs_for_checkpoint(
@@ -5584,15 +6216,13 @@ impl ControlState {
             }
         }
 
-        if let Some(node) = self.select_node_for_spec_with_affinity_in_pool_and_compat(
-            vcpu_count,
-            memory_mib,
+        if let Some(node) = self.select_node_for_requirements(
+            &req,
             now_unix_ms,
             max_heartbeat_age_ms,
             strategy,
             Some(sandbox.pool_id()),
             preferred_artifacts,
-            required_compat,
         ) {
             return Ok(Some(node));
         }
@@ -5601,15 +6231,13 @@ impl ControlState {
             if fb == sandbox.pool_id() {
                 continue;
             }
-            if let Some(node) = self.select_node_for_spec_with_affinity_in_pool_and_compat(
-                vcpu_count,
-                memory_mib,
+            if let Some(node) = self.select_node_for_requirements(
+                &req,
                 now_unix_ms,
                 max_heartbeat_age_ms,
                 strategy,
                 Some(fb),
                 preferred_artifacts,
-                required_compat,
             ) {
                 return Ok(Some(node));
             }
@@ -5788,7 +6416,10 @@ impl ControlState {
                     break;
                 }
                 let need_cpu = u32::from(sandbox.spec.vcpu_count);
+                let need_millicores = u64::from(sandbox.effective_cpu_millicores());
                 let need_mem = u64::from(sandbox.spec.memory_mib);
+                let need_gpus = u32::from(sandbox.policy.gpu_count);
+                let sb_req = SchedulingRequirements::from_sandbox(sandbox, None);
 
                 let best_target_id = sim_nodes
                     .values()
@@ -5797,6 +6428,7 @@ impl ControlState {
                             && candidate.pool == source.pool
                             && !chosen_sources.contains(&candidate.id)
                             && candidate.active_sandboxes > 0
+                            && candidate.match_isolation_and_resources(&sb_req).is_some()
                             && candidate.available_cpu >= need_cpu
                             && candidate.available_memory_mib >= need_mem
                             && candidate.allocated_cpu.saturating_add(need_cpu)
@@ -5846,12 +6478,22 @@ impl ControlState {
                     if let Some(target_sim) = sim_nodes.get_mut(&target_id) {
                         target_sim.allocated_cpu =
                             target_sim.allocated_cpu.saturating_add(need_cpu);
+                        target_sim.allocated_cpu_millicores = target_sim
+                            .allocated_cpu_millicores
+                            .saturating_add(need_millicores);
                         target_sim.allocated_memory_mib =
                             target_sim.allocated_memory_mib.saturating_add(need_mem);
+                        target_sim.allocated_gpus =
+                            target_sim.allocated_gpus.saturating_add(need_gpus);
                         target_sim.available_cpu =
                             target_sim.available_cpu.saturating_sub(need_cpu);
+                        target_sim.available_cpu_millicores = target_sim
+                            .available_cpu_millicores
+                            .saturating_sub(need_millicores);
                         target_sim.available_memory_mib =
                             target_sim.available_memory_mib.saturating_sub(need_mem);
+                        target_sim.available_gpus =
+                            target_sim.available_gpus.saturating_sub(need_gpus);
                         target_sim.active_sandboxes = target_sim.active_sandboxes.saturating_add(1);
                     }
                     chosen_sources.insert(source.id.clone());
@@ -6081,8 +6723,10 @@ impl ControlState {
 
                 let source_pool = source_sim.pool.clone();
                 let need_cpu = u32::from(sandbox.spec.vcpu_count);
+                let need_millicores = u64::from(sandbox.effective_cpu_millicores());
                 let need_mem = u64::from(sandbox.spec.memory_mib);
-                let req_compat = sandbox.policy.required_compat_class.as_deref();
+                let need_gpus = u32::from(sandbox.policy.gpu_count);
+                let sb_req = SchedulingRequirements::from_sandbox(sandbox, None);
 
                 let allow_remote_park = config.migration_transport != MigrationTransport::Peer;
                 // Park idle sandboxes directly in remote object storage during
@@ -6094,12 +6738,19 @@ impl ControlState {
                 {
                     if let Some(src) = sim_nodes.get_mut(&source_id) {
                         src.allocated_cpu = src.allocated_cpu.saturating_sub(need_cpu);
+                        src.allocated_cpu_millicores =
+                            src.allocated_cpu_millicores.saturating_sub(need_millicores);
                         src.allocated_memory_mib =
                             src.allocated_memory_mib.saturating_sub(need_mem);
+                        src.allocated_gpus = src.allocated_gpus.saturating_sub(need_gpus);
                         src.available_cpu = src.capacity_cpu.saturating_sub(src.allocated_cpu);
+                        src.available_cpu_millicores = src
+                            .capacity_cpu_millicores
+                            .saturating_sub(src.allocated_cpu_millicores);
                         src.available_memory_mib = src
                             .capacity_memory_mib
                             .saturating_sub(src.allocated_memory_mib);
+                        src.available_gpus = src.capacity_gpus.saturating_sub(src.allocated_gpus);
                         src.active_sandboxes = src.active_sandboxes.saturating_sub(1);
                     }
                     shed_on_source += 1;
@@ -6142,7 +6793,7 @@ impl ControlState {
                             && !source_ids.contains(&candidate.id)
                             && candidate.schedulable
                             && !candidate.preempting
-                            && candidate.supports_compat(req_compat)
+                            && candidate.match_isolation_and_resources(&sb_req).is_some()
                             && (config.max_host_memory_used_pct == 0
                                 || candidate.host_memory_used_pct < config.max_host_memory_used_pct)
                             && (config.max_host_cpu_used_pct == 0
@@ -6608,6 +7259,9 @@ impl ControlState {
                 total_active_memory_gib_seconds: 0.0,
                 total_paused_storage_bytes: 0,
                 total_proxy_egress_bytes: 0,
+                total_request_count: 0,
+                total_active_cpu_ms: 0,
+                total_active_gpu_seconds: 0.0,
             };
         }
 
@@ -6715,7 +7369,7 @@ impl ControlState {
                             running_since = Some(event.at_unix_ms);
                         }
                     }
-                    "Paused" | "Stopped" | "Failed" => {
+                    "Dormant" | "Paused" | "Stopped" | "Failed" => {
                         if let Some(start) = running_since.take() {
                             active_ms = active_ms.saturating_add(clip_overlap_ms(
                                 start,
@@ -6762,6 +7416,7 @@ impl ControlState {
             let mut seen_telemetry: HashSet<(&str, u64, u64)> = HashSet::new();
             let mut proxy_egress_bytes: u64 = 0;
             let mut paused_storage_bytes: u64 = 0;
+            let mut request_count: u64 = 0;
 
             for event in telemetry {
                 let generation = event
@@ -6788,6 +7443,15 @@ impl ControlState {
                 {
                     proxy_egress_bytes = proxy_egress_bytes.saturating_add(egress);
                 }
+                if event.at_unix_ms >= from_unix_ms
+                    && event.at_unix_ms <= to_unix_ms
+                    && let Some(reqs) = event
+                        .details
+                        .get("request_count")
+                        .and_then(serde_json::Value::as_u64)
+                {
+                    request_count = request_count.saturating_add(reqs);
+                }
                 if event.at_unix_ms <= to_unix_ms
                     && let Some(storage) = event
                         .details
@@ -6805,9 +7469,16 @@ impl ControlState {
                 paused_storage_bytes = 0;
             }
 
+            let effective_millicores = persisted_opt.map_or_else(
+                || u64::from(vcpu_count).saturating_mul(1_000),
+                |sb| u64::from(sb.effective_cpu_millicores()),
+            );
+            let gpu_count = persisted_opt.map_or(0, |sb| sb.policy.gpu_count);
             let active_seconds = ms_to_seconds(active_ms);
             let active_vcpu_seconds = active_seconds * f64::from(vcpu_count);
             let active_memory_gib_seconds = active_seconds * (f64::from(memory_mib) / 1024.0);
+            let active_cpu_ms = active_ms.saturating_mul(effective_millicores) / 1_000;
+            let active_gpu_seconds = active_seconds * f64::from(gpu_count);
 
             tenants_map
                 .entry(tenant.clone())
@@ -6822,6 +7493,9 @@ impl ControlState {
                     active_memory_gib_seconds,
                     paused_storage_bytes,
                     proxy_egress_bytes,
+                    request_count,
+                    active_cpu_ms,
+                    active_gpu_seconds,
                 });
         }
 
@@ -6830,22 +7504,34 @@ impl ControlState {
         let mut total_active_memory_gib_seconds = 0.0;
         let mut total_paused_storage_bytes = 0_u64;
         let mut total_proxy_egress_bytes = 0_u64;
+        let mut total_request_count = 0_u64;
+        let mut total_active_cpu_ms = 0_u64;
+        let mut total_active_gpu_seconds = 0.0;
 
         for (tenant, sandboxes) in tenants_map {
             let mut tenant_vcpu_sec = 0.0;
             let mut tenant_mem_gib_sec = 0.0;
             let mut tenant_storage = 0_u64;
             let mut tenant_egress = 0_u64;
+            let mut tenant_reqs = 0_u64;
+            let mut tenant_cpu_ms = 0_u64;
+            let mut tenant_gpu_sec = 0.0;
             for usage in &sandboxes {
                 tenant_vcpu_sec += usage.active_vcpu_seconds;
                 tenant_mem_gib_sec += usage.active_memory_gib_seconds;
                 tenant_storage = tenant_storage.saturating_add(usage.paused_storage_bytes);
                 tenant_egress = tenant_egress.saturating_add(usage.proxy_egress_bytes);
+                tenant_reqs = tenant_reqs.saturating_add(usage.request_count);
+                tenant_cpu_ms = tenant_cpu_ms.saturating_add(usage.active_cpu_ms);
+                tenant_gpu_sec += usage.active_gpu_seconds;
             }
             total_active_vcpu_seconds += tenant_vcpu_sec;
             total_active_memory_gib_seconds += tenant_mem_gib_sec;
             total_paused_storage_bytes = total_paused_storage_bytes.saturating_add(tenant_storage);
             total_proxy_egress_bytes = total_proxy_egress_bytes.saturating_add(tenant_egress);
+            total_request_count = total_request_count.saturating_add(tenant_reqs);
+            total_active_cpu_ms = total_active_cpu_ms.saturating_add(tenant_cpu_ms);
+            total_active_gpu_seconds += tenant_gpu_sec;
             tenants.push(TenantUsage {
                 tenant,
                 sandbox_count: sandboxes.len(),
@@ -6853,6 +7539,9 @@ impl ControlState {
                 active_memory_gib_seconds: tenant_mem_gib_sec,
                 paused_storage_bytes: tenant_storage,
                 proxy_egress_bytes: tenant_egress,
+                request_count: tenant_reqs,
+                active_cpu_ms: tenant_cpu_ms,
+                active_gpu_seconds: tenant_gpu_sec,
                 sandboxes,
             });
         }
@@ -6865,6 +7554,9 @@ impl ControlState {
             total_active_memory_gib_seconds,
             total_paused_storage_bytes,
             total_proxy_egress_bytes,
+            total_request_count,
+            total_active_cpu_ms,
+            total_active_gpu_seconds,
         }
     }
 }
@@ -7223,7 +7915,7 @@ pub struct RebalanceExecutionReport {
     pub drained_nodes: Vec<String>,
 }
 
-/// Per-sandbox billable compute, storage, and egress metering totals.
+/// Per-sandbox billable compute, storage, GPU, request, and egress metering totals.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SandboxUsage {
     pub tenant: String,
@@ -7235,6 +7927,15 @@ pub struct SandboxUsage {
     pub active_memory_gib_seconds: f64,
     pub paused_storage_bytes: u64,
     pub proxy_egress_bytes: u64,
+    /// Total routed Serverless HTTP/RPC requests observed in this window (ADR-014 §5).
+    #[serde(default)]
+    pub request_count: u64,
+    /// Effective active CPU time in milliseconds scaled by sub-core `cpu_millicores` (ADR-014 §5).
+    #[serde(default)]
+    pub active_cpu_ms: u64,
+    /// Billable GPU-seconds (`active_seconds * gpu_count`, ADR-014 §5).
+    #[serde(default)]
+    pub active_gpu_seconds: f64,
 }
 
 /// Aggregated metering totals for one tenant across its sandboxes.
@@ -7246,6 +7947,12 @@ pub struct TenantUsage {
     pub active_memory_gib_seconds: f64,
     pub paused_storage_bytes: u64,
     pub proxy_egress_bytes: u64,
+    #[serde(default)]
+    pub request_count: u64,
+    #[serde(default)]
+    pub active_cpu_ms: u64,
+    #[serde(default)]
+    pub active_gpu_seconds: f64,
     pub sandboxes: Vec<SandboxUsage>,
 }
 
@@ -7259,6 +7966,12 @@ pub struct MeteringReport {
     pub total_active_memory_gib_seconds: f64,
     pub total_paused_storage_bytes: u64,
     pub total_proxy_egress_bytes: u64,
+    #[serde(default)]
+    pub total_request_count: u64,
+    #[serde(default)]
+    pub total_active_cpu_ms: u64,
+    #[serde(default)]
+    pub total_active_gpu_seconds: f64,
 }
 
 pub(crate) struct PendingDefragRestore {
@@ -7792,7 +8505,7 @@ impl<S: ControlStore> ControlPlane<S> {
     /// # Errors
     ///
     /// Returns a store error when the heartbeat cannot be persisted.
-    #[allow(clippy::needless_pass_by_value)]
+    #[allow(clippy::needless_pass_by_value, clippy::too_many_lines)]
     pub fn heartbeat_with_metrics(
         &mut self,
         node: NodeId,
@@ -7838,6 +8551,24 @@ impl<S: ControlStore> ControlPlane<S> {
                         .clone_from(&metrics.supported_compat_classes);
                 }
                 existing.reattach_capable = metrics.reattach_capable;
+                if !metrics.isolation_classes.is_empty() {
+                    existing.isolation_classes =
+                        normalize_isolation_classes(metrics.isolation_classes.clone());
+                }
+                if !metrics.capabilities.is_empty() {
+                    existing.capabilities =
+                        normalize_runtime_capabilities(metrics.capabilities.clone());
+                }
+                existing.capacity_cpu_millicores = metrics.capacity_cpu_millicores;
+                existing.capacity_gpus = metrics.capacity_gpus;
+                existing.gpu_model.clone_from(&metrics.gpu_model);
+                existing.gpu_vram_mib = metrics.gpu_vram_mib;
+                existing
+                    .cuda_driver_version
+                    .clone_from(&metrics.cuda_driver_version);
+                existing
+                    .trusted_tenant_scope
+                    .clone_from(&metrics.trusted_tenant_scope);
             } else {
                 state.nodes.push(PersistedNode {
                     id: node.0.clone(),
@@ -7860,6 +8591,22 @@ impl<S: ControlStore> ControlPlane<S> {
                     drain_reason: None,
                     drain_deadline_unix_ms: None,
                     reattach_capable: metrics.reattach_capable,
+                    isolation_classes: if metrics.isolation_classes.is_empty() {
+                        Vec::new()
+                    } else {
+                        normalize_isolation_classes(metrics.isolation_classes.clone())
+                    },
+                    capabilities: if metrics.capabilities.is_empty() {
+                        Vec::new()
+                    } else {
+                        normalize_runtime_capabilities(metrics.capabilities.clone())
+                    },
+                    capacity_cpu_millicores: metrics.capacity_cpu_millicores,
+                    capacity_gpus: metrics.capacity_gpus,
+                    gpu_model: metrics.gpu_model.clone(),
+                    gpu_vram_mib: metrics.gpu_vram_mib,
+                    cuda_driver_version: metrics.cuda_driver_version.clone(),
+                    trusted_tenant_scope: metrics.trusted_tenant_scope.clone(),
                 });
             }
             if !metrics.recent_activity_sandboxes.is_empty() {
@@ -9084,6 +9831,12 @@ impl<S: ControlStore> ControlPlane<S> {
                 return sandbox.to_public();
             }
             let prev_observed = sandbox.observed;
+            if prev_observed == SandboxStateWire::Paused && observed == SandboxStateWire::Dormant {
+                return Err(ControlError::InvalidNodeState(
+                    "cannot transition directly from Paused to Dormant; resume or discard memory checkpoint first"
+                        .into(),
+                ));
+            }
             let mut updated_sandbox = sandbox.clone();
             updated_sandbox.observed = observed;
             // On failed lifecycle transitions where the VM remains in a steady state
@@ -9096,6 +9849,7 @@ impl<S: ControlStore> ControlPlane<S> {
                     SandboxStateWire::Paused => updated_sandbox.desired = DesiredState::Paused,
                     SandboxStateWire::Stopped => updated_sandbox.desired = DesiredState::Stopped,
                     SandboxStateWire::Creating
+                    | SandboxStateWire::Dormant
                     | SandboxStateWire::Stopping
                     | SandboxStateWire::Failed => {}
                 }
@@ -11573,6 +12327,7 @@ fn push_operation_requested_audit(state: &mut ControlState, operation: &Persiste
 pub(crate) const fn sandbox_state_wire_str(state: SandboxStateWire) -> &'static str {
     match state {
         SandboxStateWire::Creating => "Creating",
+        SandboxStateWire::Dormant => "Dormant",
         SandboxStateWire::Running => "Running",
         SandboxStateWire::Paused => "Paused",
         SandboxStateWire::Stopping => "Stopping",
@@ -11775,15 +12530,23 @@ fn command_is_valid_for_state(command: &NodeCommandKind, observed: SandboxStateW
         NodeCommandKind::Pause | NodeCommandKind::Snapshot { .. } => {
             observed == SandboxStateWire::Running
         }
-        NodeCommandKind::Resume => observed == SandboxStateWire::Paused,
+        NodeCommandKind::Resume => {
+            matches!(
+                observed,
+                SandboxStateWire::Paused | SandboxStateWire::Dormant
+            )
+        }
         NodeCommandKind::Destroy => {
             matches!(
                 observed,
-                SandboxStateWire::Running | SandboxStateWire::Paused
+                SandboxStateWire::Running | SandboxStateWire::Paused | SandboxStateWire::Dormant
             )
         }
         NodeCommandKind::Start | NodeCommandKind::Restore { .. } => {
-            observed == SandboxStateWire::Creating
+            matches!(
+                observed,
+                SandboxStateWire::Creating | SandboxStateWire::Dormant
+            )
         }
     }
 }
@@ -15325,6 +16088,969 @@ mod tests {
             )
             .expect_err("failed checkpoint must fail closed");
         assert!(failed_err.contains("host disk lost"), "got: {failed_err}");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn isolation_scheduler_fail_closed_auto_upgrade_and_pin_exact() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        let cloud_all = CloudIsolationPolicy {
+            allowed_classes: vec![
+                IsolationClass::Container,
+                IsolationClass::UserKernel,
+                IsolationClass::MicroVm,
+            ],
+            trusted_internal_cluster: false,
+        };
+
+        plane
+            .heartbeat_with_metrics(
+                NodeId::new("n-container").expect("node"),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 4,
+                    capacity_memory_mib: 4_096,
+                    physical_cpu: 4,
+                    physical_memory_mib: 4_096,
+                    isolation_classes: vec![IsolationClass::Container],
+                    capabilities: vec![
+                        RuntimeCapability::InvokeHttp,
+                        RuntimeCapability::PosixExec,
+                        RuntimeCapability::FilesystemRpc,
+                        RuntimeCapability::SubCoreCpu,
+                    ],
+                    capacity_cpu_millicores: 4_000,
+                    trusted_tenant_scope: Some("acme".to_owned()),
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .expect("hb container");
+        plane
+            .heartbeat_with_metrics(
+                NodeId::new("n-gvisor").expect("node"),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 4,
+                    capacity_memory_mib: 4_096,
+                    physical_cpu: 4,
+                    physical_memory_mib: 4_096,
+                    isolation_classes: vec![IsolationClass::UserKernel],
+                    capabilities: vec![
+                        RuntimeCapability::InvokeHttp,
+                        RuntimeCapability::PosixExec,
+                        RuntimeCapability::FilesystemRpc,
+                        RuntimeCapability::Pty,
+                        RuntimeCapability::SubCoreCpu,
+                        RuntimeCapability::TapNetworking,
+                    ],
+                    capacity_cpu_millicores: 4_000,
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .expect("hb gvisor");
+        plane
+            .heartbeat_with_metrics(
+                NodeId::new("n-kvm").expect("node"),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 4,
+                    capacity_memory_mib: 4_096,
+                    physical_cpu: 4,
+                    physical_memory_mib: 4_096,
+                    isolation_classes: vec![IsolationClass::MicroVm],
+                    capabilities: default_micro_vm_capabilities(),
+                    capacity_cpu_millicores: 4_000,
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .expect("hb kvm");
+
+        let state = plane.state().expect("state");
+
+        // 1) Default MicroVm workload only lands on n-kvm and never downgrades.
+        let micro_req = SchedulingRequirements {
+            tenant: "acme",
+            cpu_millicores: 1_000,
+            memory_mib: 512,
+            gpu_count: 0,
+            gpu_model: None,
+            min_cuda_driver: None,
+            isolation: IsolationRequirement::default(),
+            required_compat_class: None,
+            cloud_policy: Some(&cloud_all),
+        };
+        let picked = state
+            .select_node_for_requirements(
+                &micro_req,
+                1_100,
+                60_000,
+                SchedulerStrategy::LeastLoaded,
+                None,
+                &[],
+            )
+            .expect("microvm matches n-kvm");
+        assert_eq!(picked.id, "n-kvm");
+
+        // When MicroVm cannot fit (too much memory), must fail closed (None) instead of downgrading.
+        let micro_too_big = SchedulingRequirements {
+            memory_mib: 8_192,
+            ..micro_req.clone()
+        };
+        assert!(
+            state
+                .select_node_for_requirements(
+                    &micro_too_big,
+                    1_100,
+                    60_000,
+                    SchedulerStrategy::LeastLoaded,
+                    None,
+                    &[],
+                )
+                .is_none(),
+            "MicroVm workload must never downgrade to weaker tiers"
+        );
+
+        // 2) Container + AutoUpgrade picks lowest valid tier (n-container) for trusted tenant "acme".
+        let container_auto = SchedulingRequirements {
+            tenant: "acme",
+            cpu_millicores: 500,
+            memory_mib: 256,
+            gpu_count: 0,
+            gpu_model: None,
+            min_cuda_driver: None,
+            isolation: IsolationRequirement {
+                min_class: IsolationClass::Container,
+                max_class: None,
+                upgrade_policy: IsolationUpgradePolicy::AutoUpgrade,
+                required_capabilities: vec![RuntimeCapability::InvokeHttp],
+            },
+            required_compat_class: None,
+            cloud_policy: Some(&cloud_all),
+        };
+        let picked_low = state
+            .select_node_for_requirements(
+                &container_auto,
+                1_100,
+                60_000,
+                SchedulerStrategy::LeastLoaded,
+                None,
+                &[],
+            )
+            .expect("auto-upgrade picks lowest cost valid tier");
+        assert_eq!(picked_low.id, "n-container");
+
+        // 3) Requiring TapNetworking upgrades Container -> UserKernel (n-gvisor).
+        let need_tap = SchedulingRequirements {
+            isolation: IsolationRequirement {
+                min_class: IsolationClass::Container,
+                max_class: Some(IsolationClass::UserKernel),
+                upgrade_policy: IsolationUpgradePolicy::AutoUpgrade,
+                required_capabilities: vec![RuntimeCapability::TapNetworking],
+            },
+            ..container_auto.clone()
+        };
+        let picked_gvisor = state
+            .select_node_for_requirements(
+                &need_tap,
+                1_100,
+                60_000,
+                SchedulerStrategy::LeastLoaded,
+                None,
+                &[],
+            )
+            .expect("upgrades to gVisor for TapNetworking");
+        assert_eq!(picked_gvisor.id, "n-gvisor");
+
+        // 4) Requiring MemoryCheckpoint with max_class=UserKernel fails closed (cannot exceed max_class).
+        let capped_checkpoint = SchedulingRequirements {
+            isolation: IsolationRequirement {
+                min_class: IsolationClass::Container,
+                max_class: Some(IsolationClass::UserKernel),
+                upgrade_policy: IsolationUpgradePolicy::AutoUpgrade,
+                required_capabilities: vec![RuntimeCapability::MemoryCheckpoint],
+            },
+            ..container_auto.clone()
+        };
+        assert!(
+            state
+                .select_node_for_requirements(
+                    &capped_checkpoint,
+                    1_100,
+                    60_000,
+                    SchedulerStrategy::LeastLoaded,
+                    None,
+                    &[],
+                )
+                .is_none(),
+            "max_class ceiling must prevent upgrading to MicroVm"
+        );
+
+        // Removing max_class ceiling lets MemoryCheckpoint auto-upgrade to n-kvm.
+        let uncapped_checkpoint = SchedulingRequirements {
+            cpu_millicores: 1_000,
+            isolation: IsolationRequirement {
+                min_class: IsolationClass::Container,
+                max_class: None,
+                upgrade_policy: IsolationUpgradePolicy::AutoUpgrade,
+                required_capabilities: vec![RuntimeCapability::MemoryCheckpoint],
+            },
+            ..container_auto.clone()
+        };
+        let picked_kvm = state
+            .select_node_for_requirements(
+                &uncapped_checkpoint,
+                1_100,
+                60_000,
+                SchedulerStrategy::LeastLoaded,
+                None,
+                &[],
+            )
+            .expect("uncapped checkpoint upgrades to MicroVm");
+        assert_eq!(picked_kvm.id, "n-kvm");
+
+        // 5) PinExact(Container) refuses to upgrade even when n-container lacks TapNetworking.
+        let pinned_container = SchedulingRequirements {
+            isolation: IsolationRequirement {
+                min_class: IsolationClass::Container,
+                max_class: None,
+                upgrade_policy: IsolationUpgradePolicy::PinExact,
+                required_capabilities: vec![RuntimeCapability::TapNetworking],
+            },
+            ..container_auto
+        };
+        assert!(
+            state
+                .select_node_for_requirements(
+                    &pinned_container,
+                    1_100,
+                    60_000,
+                    SchedulerStrategy::LeastLoaded,
+                    None,
+                    &[],
+                )
+                .is_none(),
+            "PinExact must never upgrade onto UserKernel or MicroVm"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn container_isolation_enforces_hard_tenant_gate() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        plane
+            .heartbeat_with_metrics(
+                NodeId::new("n-container-acme").expect("node"),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 4,
+                    capacity_memory_mib: 4_096,
+                    physical_cpu: 4,
+                    physical_memory_mib: 4_096,
+                    isolation_classes: vec![IsolationClass::Container],
+                    capabilities: vec![RuntimeCapability::InvokeHttp, RuntimeCapability::PosixExec],
+                    trusted_tenant_scope: Some("acme".to_owned()),
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .expect("hb acme container");
+        plane
+            .heartbeat_with_metrics(
+                NodeId::new("n-container-open").expect("node"),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 4,
+                    capacity_memory_mib: 4_096,
+                    physical_cpu: 4,
+                    physical_memory_mib: 4_096,
+                    isolation_classes: vec![IsolationClass::Container],
+                    capabilities: vec![RuntimeCapability::InvokeHttp, RuntimeCapability::PosixExec],
+                    trusted_tenant_scope: None,
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .expect("hb open container");
+        let state = plane.state().expect("state");
+
+        let allow_container_untrusted = CloudIsolationPolicy {
+            allowed_classes: vec![IsolationClass::Container, IsolationClass::MicroVm],
+            trusted_internal_cluster: false,
+        };
+        let allow_container_internal = CloudIsolationPolicy {
+            allowed_classes: vec![IsolationClass::Container, IsolationClass::MicroVm],
+            trusted_internal_cluster: true,
+        };
+        let default_cloud = CloudIsolationPolicy::default();
+
+        let pin_container = IsolationRequirement {
+            min_class: IsolationClass::Container,
+            max_class: None,
+            upgrade_policy: IsolationUpgradePolicy::PinExact,
+            required_capabilities: vec![RuntimeCapability::InvokeHttp],
+        };
+
+        // Tenant "acme" matches n-container-acme under allow_container_untrusted.
+        let req_acme = SchedulingRequirements {
+            tenant: "acme",
+            cpu_millicores: 1_000,
+            memory_mib: 256,
+            gpu_count: 0,
+            gpu_model: None,
+            min_cuda_driver: None,
+            isolation: pin_container,
+            required_compat_class: None,
+            cloud_policy: Some(&allow_container_untrusted),
+        };
+        assert_eq!(
+            state
+                .select_node_for_requirements(
+                    &req_acme,
+                    1_100,
+                    60_000,
+                    SchedulerStrategy::LeastLoaded,
+                    None,
+                    &[],
+                )
+                .expect("acme matches its own scoped container node")
+                .id,
+            "n-container-acme"
+        );
+
+        // Tenant "other" is blocked from BOTH container nodes when trusted_internal_cluster=false.
+        let req_other = SchedulingRequirements {
+            tenant: "other",
+            ..req_acme.clone()
+        };
+        assert!(
+            state
+                .select_node_for_requirements(
+                    &req_other,
+                    1_100,
+                    60_000,
+                    SchedulerStrategy::LeastLoaded,
+                    None,
+                    &[],
+                )
+                .is_none(),
+            "cross-tenant container scheduling must fail closed without internal cluster gate"
+        );
+
+        // With trusted_internal_cluster=true, "other" can use n-container-open, NEVER n-container-acme.
+        let req_other_internal = SchedulingRequirements {
+            cloud_policy: Some(&allow_container_internal),
+            ..req_other
+        };
+        assert_eq!(
+            state
+                .select_node_for_requirements(
+                    &req_other_internal,
+                    1_100,
+                    60_000,
+                    SchedulerStrategy::LeastLoaded,
+                    None,
+                    &[],
+                )
+                .expect("internal cluster allows unscoped container node")
+                .id,
+            "n-container-open"
+        );
+
+        // Default cloud policy ([MicroVm] only) blocks Container even for "acme".
+        let req_acme_default_cloud = SchedulingRequirements {
+            cloud_policy: Some(&default_cloud),
+            ..req_acme
+        };
+        assert!(
+            state
+                .select_node_for_requirements(
+                    &req_acme_default_cloud,
+                    1_100,
+                    60_000,
+                    SchedulerStrategy::LeastLoaded,
+                    None,
+                    &[],
+                )
+                .is_none(),
+            "default cloud policy must reject Container tier"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn gpu_cuda_driver_sub_core_millicores_and_legacy_v2_compat() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        let cloud_policy = CloudIsolationPolicy {
+            allowed_classes: vec![IsolationClass::UserKernel, IsolationClass::MicroVm],
+            trusted_internal_cluster: false,
+        };
+
+        // Legacy v2 node: empty isolation_classes & capabilities, capacity_cpu_millicores=0.
+        plane
+            .heartbeat_with_metrics(
+                NodeId::new("n-legacy-v2").expect("node"),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 4,
+                    capacity_memory_mib: 4_096,
+                    physical_cpu: 4,
+                    physical_memory_mib: 4_096,
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .expect("hb legacy");
+        // GPU node with older CUDA driver.
+        plane
+            .heartbeat_with_metrics(
+                NodeId::new("n-gpu-old").expect("node"),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 4,
+                    capacity_memory_mib: 8_192,
+                    physical_cpu: 4,
+                    physical_memory_mib: 8_192,
+                    isolation_classes: vec![IsolationClass::UserKernel],
+                    capabilities: vec![
+                        RuntimeCapability::InvokeHttp,
+                        RuntimeCapability::PosixExec,
+                        RuntimeCapability::FilesystemRpc,
+                        RuntimeCapability::SubCoreCpu,
+                        RuntimeCapability::GpuNvidia,
+                    ],
+                    capacity_cpu_millicores: 4_000,
+                    capacity_gpus: 2,
+                    gpu_model: Some("nvidia-l4".to_owned()),
+                    gpu_vram_mib: 24_576,
+                    cuda_driver_version: Some("535.104.05".to_owned()),
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .expect("hb gpu old");
+        // GPU node with newer CUDA driver and 1 GPU slot.
+        let gpu_new_id = NodeId::new("n-gpu-new").expect("node");
+        plane
+            .heartbeat_with_metrics(
+                gpu_new_id.clone(),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 4,
+                    capacity_memory_mib: 8_192,
+                    physical_cpu: 4,
+                    physical_memory_mib: 8_192,
+                    isolation_classes: vec![IsolationClass::UserKernel],
+                    capabilities: vec![
+                        RuntimeCapability::InvokeHttp,
+                        RuntimeCapability::PosixExec,
+                        RuntimeCapability::FilesystemRpc,
+                        RuntimeCapability::SubCoreCpu,
+                        RuntimeCapability::GpuNvidia,
+                    ],
+                    capacity_cpu_millicores: 4_000,
+                    capacity_gpus: 1,
+                    gpu_model: Some("nvidia-l4".to_owned()),
+                    gpu_vram_mib: 24_576,
+                    cuda_driver_version: Some("550.54.15".to_owned()),
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .expect("hb gpu new");
+
+        // Create a GPU sandbox requiring CUDA >= 550.54 and nvidia-l4.
+        let mut gpu_policy = SandboxPolicy {
+            isolation: IsolationRequirement {
+                min_class: IsolationClass::UserKernel,
+                max_class: None,
+                upgrade_policy: IsolationUpgradePolicy::AutoUpgrade,
+                required_capabilities: Vec::new(),
+            },
+            gpu_count: 1,
+            gpu_model: Some("nvidia-l4".to_owned()),
+            min_cuda_driver: Some("550.54".to_owned()),
+            ..SandboxPolicy::default()
+        };
+        gpu_policy.validate().expect("valid gpu policy");
+
+        let gpu_key = SandboxKey::new("t1", SandboxId::new("sb-gpu-1").expect("sb")).expect("key");
+        let gpu_spec = SandboxSpec {
+            image_ref: "nvcr.io/nvidia/pytorch:24.08".to_owned(),
+            vcpu_count: 2,
+            memory_mib: 2_048,
+            hard_ttl: Some(Duration::from_secs(60)),
+            lease_ttl: Some(Duration::from_secs(30)),
+            renewal_window: Duration::from_secs(5),
+        };
+        let created = plane
+            .create_with_policy(
+                CreateRequest {
+                    key: gpu_key.clone(),
+                    spec: gpu_spec,
+                    idempotency_key: IdempotencyKey::new("gpu-create-1").expect("idem"),
+                    now_unix_ms: 1_100,
+                },
+                gpu_policy.clone(),
+            )
+            .expect("create gpu sandbox");
+
+        let state = plane.state().expect("state");
+        let sb_gpu = state
+            .sandboxes
+            .iter()
+            .find(|s| s.sandbox == "sb-gpu-1")
+            .expect("sb-gpu-1");
+        let picked_gpu = state
+            .select_node_for_sandbox_with_policy(
+                sb_gpu,
+                None,
+                1_100,
+                60_000,
+                SchedulerStrategy::LeastLoaded,
+                &[],
+                Some(&cloud_policy),
+            )
+            .expect("select ok")
+            .expect("must pick n-gpu-new matching CUDA driver");
+        assert_eq!(picked_gpu.id, "n-gpu-new");
+
+        // Assign sb-gpu-1 to n-gpu-new and verify GPU capacity drops to 0.
+        plane
+            .assign_node(
+                &gpu_key,
+                &gpu_new_id,
+                created.sandbox.revision,
+                IdempotencyKey::new("gpu-assign-1").expect("idem"),
+            )
+            .expect("assign gpu");
+        let state_after = plane.state().expect("state");
+        let gpu_new_cap = state_after
+            .node_capacities()
+            .into_iter()
+            .find(|n| n.id == "n-gpu-new")
+            .expect("n-gpu-new cap");
+        assert_eq!(gpu_new_cap.allocated_gpus, 1);
+        assert_eq!(gpu_new_cap.available_gpus, 0);
+
+        // Second identical GPU sandbox cannot fit (n-gpu-new has 0 free GPUs, n-gpu-old has driver 535).
+        assert!(
+            state_after
+                .select_node_for_sandbox_with_policy(
+                    sb_gpu,
+                    None,
+                    1_200,
+                    60_000,
+                    SchedulerStrategy::LeastLoaded,
+                    &[],
+                    Some(&cloud_policy),
+                )
+                .expect("select ok")
+                .is_none(),
+            "exhausted GPU slots must fail closed"
+        );
+
+        // Sub-core 250m CPU workload auto-requires SubCoreCpu -> skips legacy MicroVm node.
+        let sub_core_req = SchedulingRequirements {
+            tenant: "t1",
+            cpu_millicores: 250,
+            memory_mib: 256,
+            gpu_count: 0,
+            gpu_model: None,
+            min_cuda_driver: None,
+            isolation: IsolationRequirement {
+                min_class: IsolationClass::UserKernel,
+                max_class: None,
+                upgrade_policy: IsolationUpgradePolicy::AutoUpgrade,
+                required_capabilities: vec![RuntimeCapability::SubCoreCpu],
+            },
+            required_compat_class: None,
+            cloud_policy: Some(&cloud_policy),
+        };
+        let picked_sub = state_after
+            .select_node_for_requirements(
+                &sub_core_req,
+                1_200,
+                60_000,
+                SchedulerStrategy::LeastLoaded,
+                None,
+                &[],
+            )
+            .expect("sub-core picks gVisor node");
+        assert_ne!(picked_sub.id, "n-legacy-v2");
+
+        // Default MicroVm workload remains 100% backward-compatible with legacy v2 worker.
+        let default_cloud = CloudIsolationPolicy::default();
+        let legacy_req = SchedulingRequirements {
+            tenant: "t1",
+            cpu_millicores: 1_000,
+            memory_mib: 256,
+            gpu_count: 0,
+            gpu_model: None,
+            min_cuda_driver: None,
+            isolation: IsolationRequirement::default(),
+            required_compat_class: None,
+            cloud_policy: Some(&default_cloud),
+        };
+        let picked_legacy = state_after
+            .select_node_for_requirements(
+                &legacy_req,
+                1_200,
+                60_000,
+                SchedulerStrategy::LeastLoaded,
+                None,
+                &[],
+            )
+            .expect("legacy v2 node serves default MicroVm workloads");
+        assert_eq!(picked_legacy.id, "n-legacy-v2");
+
+        // Policy validation rejects invalid isolation/millicore/GPU settings.
+        gpu_policy.cpu_millicores = Some(10);
+        assert!(gpu_policy.validate().is_err());
+        gpu_policy.cpu_millicores = None;
+        gpu_policy.gpu_count = 0;
+        assert!(gpu_policy.validate().is_err());
+        gpu_policy.gpu_model = None;
+        gpu_policy.min_cuda_driver = Some("not-a-version".to_owned());
+        gpu_policy.gpu_count = 1;
+        assert!(gpu_policy.validate().is_err());
+    }
+
+    #[test]
+    fn defrag_and_rebalance_never_cross_isolation_or_gpu_boundaries() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        let kvm_node = NodeId::new("n-kvm-sparse").expect("node");
+        plane
+            .heartbeat_with_metrics(
+                kvm_node.clone(),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 8_192,
+                    physical_cpu: 8,
+                    physical_memory_mib: 8_192,
+                    isolation_classes: vec![IsolationClass::MicroVm],
+                    capabilities: default_micro_vm_capabilities(),
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .expect("hb kvm");
+        plane
+            .heartbeat_with_metrics(
+                NodeId::new("n-gvisor-roomy").expect("node"),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 16,
+                    capacity_memory_mib: 16_384,
+                    physical_cpu: 16,
+                    physical_memory_mib: 16_384,
+                    isolation_classes: vec![IsolationClass::UserKernel],
+                    capabilities: vec![
+                        RuntimeCapability::InvokeHttp,
+                        RuntimeCapability::PosixExec,
+                        RuntimeCapability::FilesystemRpc,
+                        RuntimeCapability::SubCoreCpu,
+                    ],
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .expect("hb gvisor");
+
+        let key = SandboxKey::new("t1", SandboxId::new("sb-micro-1").expect("sb")).expect("key");
+        let created = plane
+            .create(CreateRequest {
+                key: key.clone(),
+                spec: SandboxSpec {
+                    image_ref: "alpine:3.20".to_owned(),
+                    vcpu_count: 1,
+                    memory_mib: 512,
+                    hard_ttl: Some(Duration::from_secs(60)),
+                    lease_ttl: Some(Duration::from_secs(30)),
+                    renewal_window: Duration::from_secs(5),
+                },
+                idempotency_key: IdempotencyKey::new("c-micro-1").expect("idem"),
+                now_unix_ms: 1_100,
+            })
+            .expect("create");
+        let cmd = plane
+            .assign_node(
+                &key,
+                &kvm_node,
+                created.sandbox.revision,
+                IdempotencyKey::new("a-micro-1").expect("idem"),
+            )
+            .expect("assign");
+        plane
+            .apply_node_event_at(
+                &key,
+                NodeEvent {
+                    operation_id: cmd.operation_id,
+                    sandbox: "sb-micro-1".to_owned(),
+                    generation: cmd.generation,
+                    fence_token: cmd.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                },
+                1_150,
+            )
+            .expect("started");
+
+        let state = plane.state().expect("state");
+        let defrag_plan = state.plan_defrag(&DefragConfig::default());
+        assert!(
+            defrag_plan.is_empty(),
+            "defrag must never migrate MicroVm sandbox onto UserKernel node: {defrag_plan:?}"
+        );
+        let rebalance_plan = state.plan_rebalance(&RebalanceConfig::default());
+        assert!(
+            rebalance_plan.is_empty(),
+            "rebalance must never migrate MicroVm sandbox onto UserKernel node: {rebalance_plan:?}"
+        );
+    }
+
+    #[test]
+    fn dormant_policy_validation_and_serde_round_trip() {
+        let mut policy = SandboxPolicy {
+            lazy_compute: true,
+            dormant_idle_ms: Some(30_000),
+            ..SandboxPolicy::default()
+        };
+        policy.validate().expect("valid dormant policy");
+        let encoded = serde_json::to_string(&policy).expect("serialize");
+        let decoded: SandboxPolicy = serde_json::from_str(&encoded).expect("deserialize");
+        assert!(decoded.lazy_compute);
+        assert_eq!(decoded.dormant_idle_ms, Some(30_000));
+        assert_eq!(
+            parse_sandbox_state_wire("dormant").expect("parse dormant"),
+            SandboxStateWire::Dormant
+        );
+
+        policy.dormant_idle_ms = Some(500);
+        assert!(matches!(
+            policy.validate(),
+            Err(ControlError::InvalidSpec(_))
+        ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn dormant_sandbox_allocates_zero_capacity_zero_billing_and_rejects_paused_to_dormant() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        let node_id = NodeId::new("node-dormant-1").expect("node");
+        plane
+            .heartbeat_with_metrics(
+                node_id.clone(),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 4,
+                    capacity_memory_mib: 8192,
+                    capacity_cpu_millicores: 4_000,
+                    capacity_gpus: 1,
+                    gpu_model: Some("nvidia-l4".to_owned()),
+                    cuda_driver_version: Some("550.54".to_owned()),
+                    isolation_classes: vec![IsolationClass::MicroVm],
+                    capabilities: vec![
+                        RuntimeCapability::InvokeHttp,
+                        RuntimeCapability::PosixExec,
+                        RuntimeCapability::FilesystemRpc,
+                        RuntimeCapability::GpuNvidia,
+                    ],
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .expect("hb");
+
+        let sb_key = key("t1", "sb-dormant-1");
+        let created = plane
+            .create_with_policy(
+                CreateRequest {
+                    key: sb_key.clone(),
+                    spec: SandboxSpec {
+                        image_ref: "oci://example/agent".into(),
+                        vcpu_count: 2,
+                        memory_mib: 1024,
+                        hard_ttl: Some(Duration::from_hours(1)),
+                        lease_ttl: Some(Duration::from_mins(30)),
+                        renewal_window: Duration::from_secs(30),
+                    },
+                    idempotency_key: IdempotencyKey::new("create-dormant-1").expect("idem"),
+                    now_unix_ms: 1_000,
+                },
+                SandboxPolicy {
+                    lazy_compute: true,
+                    dormant_idle_ms: Some(10_000),
+                    gpu_count: 1,
+                    ..SandboxPolicy::default()
+                },
+            )
+            .expect("create");
+        let start_cmd = plane
+            .assign_node(
+                &sb_key,
+                &node_id,
+                created.sandbox.revision,
+                IdempotencyKey::new("assign-dormant-1").expect("idem"),
+            )
+            .expect("assign");
+
+        // Transition Creating -> Dormant (zero compute allocated, zero billing).
+        let dormant_rec = plane
+            .apply_node_event_at(
+                &sb_key,
+                NodeEvent {
+                    operation_id: start_cmd.operation_id,
+                    sandbox: "sb-dormant-1".into(),
+                    generation: start_cmd.generation,
+                    fence_token: start_cmd.fence_token,
+                    observed: SandboxStateWire::Dormant,
+                    checkpoint: None,
+                    error: None,
+                },
+                2_000,
+            )
+            .expect("enter dormant");
+        assert_eq!(dormant_rec.observed, SandboxState::Dormant);
+
+        let state_dormant = plane.state().expect("state");
+        let cap_dormant = &state_dormant.node_capacities()[0];
+        assert_eq!(cap_dormant.allocated_cpu, 0);
+        assert_eq!(cap_dormant.allocated_cpu_millicores, 0);
+        assert_eq!(cap_dormant.allocated_memory_mib, 0);
+        assert_eq!(cap_dormant.allocated_gpus, 0);
+        assert_eq!(cap_dormant.active_sandboxes, 0);
+
+        let billing_dormant = state_dormant.compute_metering(Some("t1"), 1_000, 12_000);
+        assert!(
+            billing_dormant.total_active_vcpu_seconds.abs() < f64::EPSILON,
+            "dormant sandbox must incur 0 active vCPU-seconds: {billing_dormant:?}"
+        );
+        assert!(
+            billing_dormant.total_active_memory_gib_seconds.abs() < f64::EPSILON,
+            "dormant sandbox must incur 0 active GiB-seconds: {billing_dormant:?}"
+        );
+
+        // Wake Dormant -> Running via start command, then verify dormant_candidates.
+        let wake_cmd = plane
+            .assign_node(
+                &sb_key,
+                &node_id,
+                dormant_rec.revision,
+                IdempotencyKey::new("wake-dormant-1").expect("idem"),
+            )
+            .expect("wake assign");
+        let running_rec = plane
+            .apply_node_event_at(
+                &sb_key,
+                NodeEvent {
+                    operation_id: wake_cmd.operation_id,
+                    sandbox: "sb-dormant-1".into(),
+                    generation: wake_cmd.generation,
+                    fence_token: wake_cmd.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                },
+                12_000,
+            )
+            .expect("wake to running");
+        assert_eq!(running_rec.observed, SandboxState::Running);
+
+        // Verify dormant_candidates respects idle window and active ingress.
+        let state_running = plane.state().expect("state");
+        assert_eq!(state_running.dormant_candidates(5_000).len(), 0);
+        assert_eq!(state_running.dormant_candidates(25_000).len(), 1);
+        plane
+            .heartbeat_with_metrics(
+                node_id.clone(),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 4,
+                    capacity_memory_mib: 8192,
+                    capacity_cpu_millicores: 4_000,
+                    capacity_gpus: 1,
+                    gpu_model: Some("nvidia-l4".to_owned()),
+                    cuda_driver_version: Some("550.54".to_owned()),
+                    isolation_classes: vec![IsolationClass::MicroVm],
+                    capabilities: vec![
+                        RuntimeCapability::InvokeHttp,
+                        RuntimeCapability::PosixExec,
+                        RuntimeCapability::FilesystemRpc,
+                        RuntimeCapability::GpuNvidia,
+                    ],
+                    active_ingress_sandboxes: vec!["sb-dormant-1".to_owned()],
+                    ..NodeHeartbeatMetrics::default()
+                },
+                24_000,
+            )
+            .expect("hb ingress");
+        assert!(
+            plane
+                .state()
+                .expect("state")
+                .dormant_candidates(25_000)
+                .is_empty(),
+            "active ingress must suppress dormant quiesce"
+        );
+
+        // Pause sandbox, then verify direct Paused -> Dormant is strictly rejected.
+        let pause_cmd = plane
+            .pause(
+                &sb_key,
+                running_rec.revision,
+                IdempotencyKey::new("pause-dormant-1").expect("idem"),
+                "cp-1",
+            )
+            .expect("pause");
+        let paused_rec = plane
+            .apply_node_event_at(
+                &sb_key,
+                NodeEvent {
+                    operation_id: pause_cmd.operation_id,
+                    sandbox: "sb-dormant-1".into(),
+                    generation: pause_cmd.operation.generation,
+                    fence_token: pause_cmd.operation.fence_token,
+                    observed: SandboxStateWire::Paused,
+                    checkpoint: Some(CheckpointRef {
+                        source_sandbox: "sb-dormant-1".into(),
+                        checkpoint_id: "cp-1".into(),
+                    }),
+                    error: None,
+                },
+                17_000,
+            )
+            .expect("paused");
+        assert_eq!(paused_rec.observed, SandboxState::Paused);
+
+        // Billing window [1_000, 30_000]: Running only during [12_000, 17_000] = 5s * 2 vCPU = 10 vCPU-s.
+        let billing_after =
+            plane
+                .state()
+                .expect("state")
+                .compute_metering(Some("t1"), 1_000, 30_000);
+        assert!(
+            (billing_after.total_active_vcpu_seconds - 10.0).abs() < 1e-6,
+            "expected exactly 10.0 active vCPU-s, got {}",
+            billing_after.total_active_vcpu_seconds
+        );
+
+        let resume_cmd = plane
+            .resume(
+                &sb_key,
+                paused_rec.revision,
+                IdempotencyKey::new("resume-dormant-1").expect("idem"),
+            )
+            .expect("resume");
+        let rejected = plane.apply_node_event_at(
+            &sb_key,
+            NodeEvent {
+                operation_id: resume_cmd.operation_id,
+                sandbox: "sb-dormant-1".into(),
+                generation: resume_cmd.operation.generation,
+                fence_token: resume_cmd.operation.fence_token,
+                observed: SandboxStateWire::Dormant,
+                checkpoint: None,
+                error: None,
+            },
+            18_000,
+        );
+        assert!(
+            matches!(rejected, Err(ControlError::InvalidNodeState(_))),
+            "Paused -> Dormant must be rejected, got {rejected:?}"
+        );
     }
 
     #[test]

@@ -26,14 +26,14 @@ use tokio_postgres::Client as PgClient;
 use crate::{StoreError, unix_now_ms};
 
 /// Latest schema version defined by this binary.
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 4;
 /// Lowest database schema version this binary can safely operate against.
 pub const MIN_SUPPORTED_SCHEMA_VERSION: u32 = 1;
 /// Highest database schema version this binary can safely operate against.
 ///
 /// Starting this binary against a database whose highest applied version
 /// exceeds this constant fails closed to prevent silent schema corruption.
-pub const MAX_SUPPORTED_SCHEMA_VERSION: u32 = 2;
+pub const MAX_SUPPORTED_SCHEMA_VERSION: u32 = 4;
 
 /// Deterministic 64-bit PostgreSQL session advisory lock key (`"mabox_mi"`).
 pub const PG_MIGRATION_ADVISORY_LOCK_KEY: i64 = 0x6D61_626F_785F_6D69;
@@ -146,7 +146,6 @@ ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS lifecycle_state TEXT NOT NULL D
 ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS drain_reason TEXT;\
 ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS drain_deadline_unix_ms BIGINT;\
 ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS reattach_capable BOOLEAN NOT NULL DEFAULT FALSE;\
-ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS peer_advertise_addr TEXT NOT NULL DEFAULT '';\
 ALTER TABLE mabox_edges ADD COLUMN IF NOT EXISTS release_id TEXT NOT NULL DEFAULT '';\
 ALTER TABLE mabox_edges ADD COLUMN IF NOT EXISTS draining BOOLEAN NOT NULL DEFAULT FALSE;\
 CREATE TABLE IF NOT EXISTS mabox_releases (\
@@ -182,6 +181,108 @@ CREATE TABLE IF NOT EXISTS mabox_rollouts (\
 CREATE INDEX IF NOT EXISTS idx_mabox_rollouts_pool_status \
     ON mabox_rollouts (pool, status);";
 
+const PG_V3_EXPAND_SQL: &str = "\
+ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS peer_advertise_addr TEXT NOT NULL DEFAULT '';\
+ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS isolation_classes JSONB NOT NULL DEFAULT '[\"micro_vm\"]'::jsonb;\
+ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS capabilities JSONB NOT NULL DEFAULT '[\"invoke_http\",\"posix_exec\",\"filesystem_rpc\",\"pty\",\"memory_checkpoint\",\"cross_sandbox_fork\",\"tap_networking\"]'::jsonb;\
+ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS capacity_cpu_millicores BIGINT NOT NULL DEFAULT 0;\
+ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS capacity_gpus INTEGER NOT NULL DEFAULT 0;\
+ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS gpu_model TEXT;\
+ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS gpu_vram_mib INTEGER NOT NULL DEFAULT 0;\
+ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS cuda_driver_version TEXT;\
+ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS trusted_tenant_scope TEXT;\
+ALTER TABLE mabox_templates ADD COLUMN IF NOT EXISTS canonical_rootfs_digest TEXT;\
+ALTER TABLE mabox_templates ADD COLUMN IF NOT EXISTS artifacts_by_format_json JSONB NOT NULL DEFAULT '{}'::jsonb;";
+
+const SQLITE_V3_EXPAND_SQL: &str = "\
+CREATE INDEX IF NOT EXISTS idx_mabox_nodes_last_heartbeat \
+    ON mabox_nodes (last_heartbeat_unix_ms DESC);";
+
+const PG_V4_EXPAND_SQL: &str = "\
+CREATE TABLE IF NOT EXISTS mabox_services (\
+    tenant TEXT NOT NULL,\
+    service_id TEXT NOT NULL,\
+    pool TEXT NOT NULL DEFAULT 'default',\
+    auth_mode TEXT NOT NULL DEFAULT 'public',\
+    traffic_json JSONB NOT NULL DEFAULT '[]'::jsonb,\
+    isolation_json JSONB NOT NULL DEFAULT '{}'::jsonb,\
+    route_version BIGINT NOT NULL DEFAULT 1,\
+    created_at_ms BIGINT NOT NULL,\
+    updated_at_ms BIGINT NOT NULL,\
+    PRIMARY KEY (tenant, service_id)\
+);\
+CREATE TABLE IF NOT EXISTS mabox_service_revisions (\
+    tenant TEXT NOT NULL,\
+    service_id TEXT NOT NULL,\
+    revision_id TEXT NOT NULL,\
+    template_id TEXT NOT NULL,\
+    port INTEGER NOT NULL DEFAULT 8080,\
+    spec_json JSONB NOT NULL,\
+    policy_json JSONB NOT NULL DEFAULT '{}'::jsonb,\
+    scaling_json JSONB NOT NULL DEFAULT '{}'::jsonb,\
+    status TEXT NOT NULL DEFAULT 'active',\
+    created_at_ms BIGINT NOT NULL,\
+    PRIMARY KEY (tenant, service_id, revision_id)\
+);\
+CREATE TABLE IF NOT EXISTS mabox_service_domains (\
+    domain TEXT PRIMARY KEY,\
+    tenant TEXT NOT NULL,\
+    service_id TEXT NOT NULL,\
+    tls_mode TEXT NOT NULL DEFAULT 'auto'\
+);\
+CREATE INDEX IF NOT EXISTS idx_mabox_service_domains_owner \
+    ON mabox_service_domains (tenant, service_id);\
+CREATE TABLE IF NOT EXISTS mabox_service_replicas (\
+    tenant TEXT NOT NULL,\
+    service_id TEXT NOT NULL,\
+    revision_id TEXT NOT NULL,\
+    sandbox_id TEXT PRIMARY KEY,\
+    node_id TEXT,\
+    isolation_class TEXT NOT NULL DEFAULT 'micro_vm',\
+    health_state TEXT NOT NULL DEFAULT 'starting',\
+    created_at_ms BIGINT NOT NULL,\
+    last_active_ms BIGINT NOT NULL\
+);\
+CREATE INDEX IF NOT EXISTS idx_mabox_service_replicas_rev \
+    ON mabox_service_replicas (tenant, service_id, revision_id);";
+
+const SQLITE_V4_EXPAND_SQL: &str = "\
+CREATE TABLE IF NOT EXISTS mabox_services (\
+    tenant TEXT NOT NULL,\
+    service_id TEXT NOT NULL,\
+    pool TEXT NOT NULL DEFAULT 'default',\
+    auth_mode TEXT NOT NULL DEFAULT 'public',\
+    route_version INTEGER NOT NULL DEFAULT 1,\
+    updated_at_ms INTEGER NOT NULL,\
+    payload_json TEXT NOT NULL,\
+    PRIMARY KEY (tenant, service_id)\
+);\
+CREATE TABLE IF NOT EXISTS mabox_service_revisions (\
+    tenant TEXT NOT NULL,\
+    service_id TEXT NOT NULL,\
+    revision_id TEXT NOT NULL,\
+    created_at_ms INTEGER NOT NULL,\
+    payload_json TEXT NOT NULL,\
+    PRIMARY KEY (tenant, service_id, revision_id)\
+);\
+CREATE TABLE IF NOT EXISTS mabox_service_domains (\
+    domain TEXT PRIMARY KEY,\
+    tenant TEXT NOT NULL,\
+    service_id TEXT NOT NULL\
+);\
+CREATE INDEX IF NOT EXISTS idx_mabox_service_domains_owner \
+    ON mabox_service_domains (tenant, service_id);\
+CREATE TABLE IF NOT EXISTS mabox_service_replicas (\
+    sandbox_id TEXT PRIMARY KEY,\
+    tenant TEXT NOT NULL,\
+    service_id TEXT NOT NULL,\
+    revision_id TEXT NOT NULL,\
+    health_state TEXT NOT NULL DEFAULT 'starting',\
+    payload_json TEXT NOT NULL\
+);\
+CREATE INDEX IF NOT EXISTS idx_mabox_service_replicas_rev \
+    ON mabox_service_replicas (tenant, service_id, revision_id);";
+
 /// Returns the ordered catalog of all embedded Expand-Contract schema migrations.
 #[must_use]
 pub fn migration_catalog(
@@ -202,6 +303,20 @@ pub fn migration_catalog(
             phase: MigrationPhase::Expand,
             pg_sql: PG_V2_EXPAND_SQL,
             sqlite_sql: SQLITE_V2_EXPAND_SQL,
+        },
+        SchemaMigration {
+            version: 3,
+            name: "abstract_isolation_tiers_expand",
+            phase: MigrationPhase::Expand,
+            pg_sql: PG_V3_EXPAND_SQL,
+            sqlite_sql: SQLITE_V3_EXPAND_SQL,
+        },
+        SchemaMigration {
+            version: 4,
+            name: "serverless_services_expand",
+            phase: MigrationPhase::Expand,
+            pg_sql: PG_V4_EXPAND_SQL,
+            sqlite_sql: SQLITE_V4_EXPAND_SQL,
         },
     ]
 }
@@ -590,8 +705,16 @@ mod tests {
     use super::*;
 
     const TEST_PG_V1: &str = "CREATE TABLE IF NOT EXISTS t_base (id INT PRIMARY KEY);";
-    const TEST_SQLITE_V1: &str =
-        "CREATE TABLE IF NOT EXISTS t_base (id INTEGER PRIMARY KEY, val TEXT NOT NULL);";
+    const TEST_SQLITE_V1: &str = "\
+        CREATE TABLE IF NOT EXISTS t_base (id INTEGER PRIMARY KEY, val TEXT NOT NULL);\
+        CREATE TABLE IF NOT EXISTS mabox_nodes (\
+            id TEXT PRIMARY KEY,\
+            order_seq INTEGER NOT NULL,\
+            last_heartbeat_unix_ms INTEGER NOT NULL,\
+            capacity_cpu INTEGER NOT NULL,\
+            capacity_memory_mib INTEGER NOT NULL,\
+            payload_json TEXT NOT NULL\
+        );";
 
     #[test]
     fn sqlite_migrations_apply_idempotently_and_reject_tamper_or_future_version() {
@@ -599,13 +722,17 @@ mod tests {
 
         let before = check_sqlite_migrations(&conn, TEST_PG_V1, TEST_SQLITE_V1).expect("check");
         assert_eq!(before.current_version, 0);
-        assert_eq!(before.pending_versions, vec![1, 2]);
+        assert_eq!(before.pending_versions, vec![1, 2, 3, 4]);
 
         let applied = apply_sqlite_migrations(&conn, TEST_PG_V1, TEST_SQLITE_V1, "0.1.0-test")
             .expect("apply");
         assert_eq!(applied.current_version, CURRENT_SCHEMA_VERSION);
         assert_eq!(applied.pending_versions, Vec::<u32>::new());
-        assert_eq!(applied.applied.len(), 2);
+        assert_eq!(applied.applied.len(), 4);
+        assert_eq!(applied.applied[2].name, "abstract_isolation_tiers_expand");
+        assert_eq!(applied.applied[2].phase, "expand");
+        assert_eq!(applied.applied[3].name, "serverless_services_expand");
+        assert_eq!(applied.applied[3].phase, "expand");
 
         // Idempotent re-apply succeeds and keeps identical ledger.
         let again = apply_sqlite_migrations(&conn, TEST_PG_V1, TEST_SQLITE_V1, "0.1.0-test")

@@ -12,7 +12,7 @@
 //!   for remote cloud workers vs. zero-JSON typed in-process calls for
 //!   embedded `mabox dev`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::future::Future;
@@ -31,15 +31,17 @@ use mabox_control::{
     OutputStream, ProfileCatalog, ReattachedSandbox, SandboxDataRpcKind, SandboxStateWire,
     TemplateBuildEvent, TemplateStatus, VolumeSyncEvent, normalize_pool_id,
 };
-use mabox_core::{SandboxId, SandboxSpec, SandboxState};
+use mabox_core::{IsolationClass, RuntimeCapability, SandboxId, SandboxSpec, SandboxState};
 use mabox_proxy::ingress_tunnel::{SandboxIngressTarget, WorkerIngressRegistry};
-use mabox_storage::{CheckpointUploadManager, CheckpointUploadOutcome};
+use mabox_storage::{
+    CheckpointUploadManager, CheckpointUploadOutcome, DormantRootfsBacking, DormantRootfsStore,
+};
 use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, oneshot, watch};
 
 use super::{
-    CheckpointRef, HostMemoryInfo, LoopbackNode, ManagedRuntime, NodeMetrics, OvercommitConfig,
-    PreparedLoopbackExec, ReattachReport, RuntimeControl, SandboxTelemetrySnapshot,
-    UpgradeDrainReport, detect_local_host_memory_info,
+    CheckpointRef, DormantFsHandler, DormantLocalState, HostMemoryInfo, LoopbackNode,
+    ManagedRuntime, NodeMetrics, OvercommitConfig, PreparedLoopbackExec, ReattachReport,
+    RuntimeControl, SandboxTelemetrySnapshot, UpgradeDrainReport, detect_local_host_memory_info,
 };
 
 /// Default consistent-hash shard count for OS-backed runtimes (`Firecracker`,
@@ -104,6 +106,14 @@ pub struct WorkerPollRequest {
     pub reattached_sandboxes: Vec<ReattachedSandbox>,
     pub preserved_sandboxes: Vec<String>,
     pub supports_direct_exec: bool,
+    pub isolation_classes: Vec<IsolationClass>,
+    pub capabilities: Vec<RuntimeCapability>,
+    pub capacity_cpu_millicores: u64,
+    pub capacity_gpus: u32,
+    pub gpu_model: Option<String>,
+    pub gpu_vram_mib: u32,
+    pub cuda_driver_version: Option<String>,
+    pub trusted_tenant_scope: Option<String>,
 }
 
 /// Typed poll response returned by a [`ControlTransport`].
@@ -391,6 +401,25 @@ pub struct ShardedWorkerConfig {
     pub peer_hints: Option<mabox_storage::PeerHintDirectory>,
     /// Optional lock-free Prometheus metrics collector shared with the node `/metrics` endpoint.
     pub metrics: Option<Arc<NodeMetrics>>,
+    /// Ordered isolation tiers offered by this worker (ADR-014).
+    pub isolation_classes: Vec<IsolationClass>,
+    /// Orthogonal runtime capabilities offered by this worker (ADR-014).
+    pub capabilities: Vec<RuntimeCapability>,
+    /// Effective schedulable CPU capacity in millicores (`0` = derive from `capacity_cpu * 1000`).
+    pub capacity_cpu_millicores: u64,
+    /// Schedulable NVIDIA GPU slots on this worker (`0` = CPU-only).
+    pub capacity_gpus: u32,
+    /// GPU model advertised by this worker (e.g. `"nvidia-l4"`).
+    pub gpu_model: Option<String>,
+    /// Per-GPU VRAM in MiB (`0` = unreported).
+    pub gpu_vram_mib: u32,
+    /// Host NVIDIA driver version (e.g. `"550.54.15"`).
+    pub cuda_driver_version: Option<String>,
+    /// Single-tenant ownership lock enabling `IsolationClass::Container` (ADR-014).
+    pub trusted_tenant_scope: Option<String>,
+    /// Optional node-wide zero-compute `Dormant` rootfs handler wired into
+    /// `WorkerIngressRegistry` `MaboxMux (port 0)` and lifecycle transitions (ADR-014 §4).
+    pub dormant_handler: Option<Arc<DormantFsHandler>>,
 }
 
 #[derive(Clone, Debug)]
@@ -422,6 +451,36 @@ impl fmt::Debug for ShardedWorkerConfig {
     }
 }
 
+const MAX_COMPLETED_COMMAND_OPS: usize = 4_096;
+
+/// Bounded FIFO set of recently completed lifecycle `operation_id`s whose
+/// terminal event was accepted by the control plane. Prevents a stale
+/// in-flight `poll()` response from re-executing an operation immediately
+/// after it leaves `in_flight` (e.g., redelivering a `lazy_compute` `Start`
+/// right after the sandbox entered `Dormant`).
+#[derive(Default)]
+struct CompletedOpCache {
+    set: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl CompletedOpCache {
+    fn contains(&self, op_id: &str) -> bool {
+        self.set.contains(op_id)
+    }
+
+    fn insert(&mut self, op_id: String) {
+        if self.set.insert(op_id.clone()) {
+            self.order.push_back(op_id);
+            while self.order.len() > MAX_COMPLETED_COMMAND_OPS {
+                if let Some(evicted) = self.order.pop_front() {
+                    self.set.remove(&evicted);
+                }
+            }
+        }
+    }
+}
+
 struct WorkerShared<T> {
     node_id: String,
     transport: T,
@@ -431,6 +490,8 @@ struct WorkerShared<T> {
     prewarm_sem: Arc<Semaphore>,
     layer_store: Option<mabox_storage::LayerStore>,
     in_flight: Arc<StdMutex<HashSet<String>>>,
+    completed_ops: Arc<StdMutex<CompletedOpCache>>,
+    dormant_start_ops: Arc<StdMutex<HashMap<String, String>>>,
     sandbox_tenants: Arc<StdMutex<HashMap<String, String>>>,
     op_done_notify: Arc<Notify>,
     cache_scan_dirty: Arc<AtomicBool>,
@@ -446,6 +507,7 @@ struct WorkerShared<T> {
     warmed_affinity_keys: Arc<StdMutex<HashSet<String>>>,
     peer_hints: Option<mabox_storage::PeerHintDirectory>,
     metrics: Option<Arc<NodeMetrics>>,
+    dormant_handler: Option<Arc<DormantFsHandler>>,
 }
 
 impl<T: Clone> Clone for WorkerShared<T> {
@@ -459,6 +521,8 @@ impl<T: Clone> Clone for WorkerShared<T> {
             prewarm_sem: Arc::clone(&self.prewarm_sem),
             layer_store: self.layer_store.clone(),
             in_flight: Arc::clone(&self.in_flight),
+            completed_ops: Arc::clone(&self.completed_ops),
+            dormant_start_ops: Arc::clone(&self.dormant_start_ops),
             sandbox_tenants: Arc::clone(&self.sandbox_tenants),
             op_done_notify: Arc::clone(&self.op_done_notify),
             cache_scan_dirty: Arc::clone(&self.cache_scan_dirty),
@@ -474,6 +538,7 @@ impl<T: Clone> Clone for WorkerShared<T> {
             warmed_affinity_keys: Arc::clone(&self.warmed_affinity_keys),
             peer_hints: self.peer_hints.clone(),
             metrics: self.metrics.clone(),
+            dormant_handler: self.dormant_handler.clone(),
         }
     }
 }
@@ -659,6 +724,8 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         prewarm_sem: Arc::new(Semaphore::new(2)),
         layer_store: shared_layer_store,
         in_flight: Arc::new(StdMutex::new(HashSet::new())),
+        completed_ops: Arc::new(StdMutex::new(CompletedOpCache::default())),
+        dormant_start_ops: Arc::new(StdMutex::new(HashMap::new())),
         sandbox_tenants: Arc::new(StdMutex::new(HashMap::new())),
         op_done_notify: Arc::new(Notify::new()),
         cache_scan_dirty: Arc::new(AtomicBool::new(true)),
@@ -691,6 +758,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         warmed_affinity_keys: Arc::new(StdMutex::new(HashSet::new())),
         peer_hints: config.peer_hints.clone(),
         metrics: config.metrics.clone(),
+        dormant_handler: config.dormant_handler.clone(),
     };
 
     let node_pool = normalize_pool_id(&config.pool).to_owned();
@@ -986,6 +1054,11 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             last_active_at.map(|ts| ts.elapsed()),
         );
         let sent_recent_activity = recent_activity_sandboxes.clone();
+        let capacity_cpu_millicores = if config.capacity_cpu_millicores > 0 {
+            config.capacity_cpu_millicores
+        } else {
+            u64::from(poll_cpu).saturating_mul(1_000)
+        };
         let poll_req = WorkerPollRequest {
             node_id: config.node_id.clone(),
             pool: node_pool.clone(),
@@ -1023,6 +1096,14 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                 Vec::new()
             },
             supports_direct_exec: true,
+            isolation_classes: config.isolation_classes.clone(),
+            capabilities: config.capabilities.clone(),
+            capacity_cpu_millicores,
+            capacity_gpus: config.capacity_gpus,
+            gpu_model: config.gpu_model.clone(),
+            gpu_vram_mib: config.gpu_vram_mib,
+            cuda_driver_version: config.cuda_driver_version.clone(),
+            trusted_tenant_scope: config.trusted_tenant_scope.clone(),
         };
 
         let poll_result = if let Some(notify) = &node_notify {
@@ -1317,6 +1398,19 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         }
         uploader.clear_callback();
     }
+    if let (Some(handler), Some(store)) = (&shared.dormant_handler, &shared.layer_store) {
+        let flushed = handler.flush_all_uppers_to_cas(store);
+        for (sandbox_id, outcome) in flushed {
+            if let Err(err) = outcome {
+                tracing::warn!(
+                    component = config.log_prefix,
+                    sandbox_id = %sandbox_id,
+                    error = %err,
+                    "failed to flush dormant_upper to CAS during worker drain"
+                );
+            }
+        }
+    }
     if let Some(handle) = upload_reporter_handle {
         let _ = handle.await;
     }
@@ -1470,6 +1564,13 @@ fn dispatch_batch<T: ControlTransport>(
 
     for dispatch in response.commands {
         let op_id = dispatch.request.command.operation_id.clone();
+        if shared
+            .completed_ops
+            .lock()
+            .is_ok_and(|cache| cache.contains(&op_id))
+        {
+            continue;
+        }
         let inserted = shared
             .in_flight
             .lock()
@@ -2771,10 +2872,183 @@ async fn execute_command_dispatch<T: ControlTransport>(
     let cloud_rootfs = ctx.cloud_artifact_rootfs.clone();
     let allowed_rootfs_dirs = ctx.allowed_rootfs_dirs.clone();
     let ingress_registry = ctx.ingress_registry.clone();
+    let dormant_handler = ctx.dormant_handler.clone();
+    let dormant_start_ops = Arc::clone(&ctx.dormant_start_ops);
+    let tenant_for_dormant = tenant.clone();
 
     let (event, telemetry, volume_syncs, checkpoint_upload_pending, checkpoint_local_only) =
         tokio::task::spawn_blocking(move || {
             let mut node = owned_guard;
+            let sandbox_key = dispatch.request.command.sandbox.clone();
+            let fence_token = dispatch.request.command.fence_token;
+
+            // ADR-014 §4: Lazy-compute `Start` materializes zero-compute `Dormant`
+            // rootfs storage without booting a VM/container and registers
+            // `DormantLocal` on `MaboxMux (port 0)`.
+            let currently_dormant = dormant_handler
+                .as_ref()
+                .and_then(|h| h.status(&sandbox_key).ok())
+                .is_some_and(|snap| snap.state == DormantLocalState::Dormant);
+            let is_replayed_dormant_start = currently_dormant
+                && matches!(dispatch.request.command.kind, NodeCommandKind::Start)
+                && dormant_start_ops.lock().is_ok_and(|map| {
+                    map.get(&sandbox_key)
+                        .is_some_and(|id| id == &dispatch.request.command.operation_id)
+                });
+            if is_replayed_dormant_start {
+                return (
+                    NodeEvent {
+                        operation_id: dispatch.request.command.operation_id.clone(),
+                        sandbox: sandbox_key,
+                        observed: SandboxStateWire::Dormant,
+                        generation: dispatch.request.command.generation,
+                        fence_token,
+                        checkpoint: None,
+                        error: None,
+                    },
+                    SandboxTelemetrySnapshot::default(),
+                    Vec::new(),
+                    false,
+                    false,
+                );
+            }
+            if currently_dormant
+                && matches!(dispatch.request.command.kind, NodeCommandKind::Destroy)
+            {
+                if let Some(handler) = &dormant_handler {
+                    handler.unregister(&sandbox_key);
+                }
+                if let Ok(mut map) = dormant_start_ops.lock() {
+                    map.remove(&sandbox_key);
+                }
+                if let Some(registry) = &ingress_registry {
+                    registry.unregister(&sandbox_key);
+                }
+                let dormant_dir = node
+                    .agent()
+                    .runtime()
+                    .storage_root()
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join("dormant")
+                    .join(&sandbox_key);
+                let _ = fs::remove_dir_all(&dormant_dir);
+                return (
+                    NodeEvent {
+                        operation_id: dispatch.request.command.operation_id.clone(),
+                        sandbox: sandbox_key,
+                        observed: SandboxStateWire::Stopped,
+                        generation: dispatch.request.command.generation,
+                        fence_token,
+                        checkpoint: None,
+                        error: None,
+                    },
+                    SandboxTelemetrySnapshot::default(),
+                    Vec::new(),
+                    false,
+                    false,
+                );
+            }
+            if matches!(dispatch.request.command.kind, NodeCommandKind::Start)
+                && dispatch.request.spec.policy.lazy_compute
+                && !currently_dormant
+                && let Some(handler) = &dormant_handler
+            {
+                let event = match validate_apply_spec(
+                    &dispatch.request,
+                    &profiles,
+                    cloud_only,
+                    &cloud_rootfs,
+                    &allowed_rootfs_dirs,
+                ) {
+                    Ok(spec) => {
+                        let base_dir = node
+                            .agent()
+                            .runtime()
+                            .storage_root()
+                            .unwrap_or_else(std::env::temp_dir)
+                            .join("dormant")
+                            .join(&sandbox_key);
+                        let upper_dir = base_dir.join("upper");
+                        let image_path = PathBuf::from(&spec.image_ref);
+                        let backing = if image_path.is_file() {
+                            DormantRootfsBacking::Ext4Image(image_path)
+                        } else if image_path.is_dir() {
+                            DormantRootfsBacking::Directory(image_path)
+                        } else {
+                            let lower_dir = base_dir.join("lower");
+                            let _ = fs::create_dir_all(&lower_dir);
+                            DormantRootfsBacking::Directory(lower_dir)
+                        };
+                        match DormantRootfsStore::open(backing, upper_dir).and_then(|store| {
+                            handler
+                                .register_dormant(
+                                    sandbox_key.clone(),
+                                    tenant_for_dormant.clone(),
+                                    fence_token,
+                                    store,
+                                )
+                                .map_err(|err| {
+                                    mabox_storage::DormantFsError::Io(io::Error::other(
+                                        err.to_string(),
+                                    ))
+                                })
+                        }) {
+                            Ok(()) => {
+                                if let Ok(mut map) = dormant_start_ops.lock() {
+                                    map.insert(
+                                        sandbox_key.clone(),
+                                        dispatch.request.command.operation_id.clone(),
+                                    );
+                                }
+                                if let Some(registry) = &ingress_registry {
+                                    registry.register(
+                                        sandbox_key.clone(),
+                                        SandboxIngressTarget::DormantLocal { fence_token },
+                                    );
+                                }
+                                NodeEvent {
+                                    operation_id: dispatch.request.command.operation_id.clone(),
+                                    sandbox: sandbox_key,
+                                    observed: SandboxStateWire::Dormant,
+                                    generation: dispatch.request.command.generation,
+                                    fence_token,
+                                    checkpoint: None,
+                                    error: None,
+                                }
+                            }
+                            Err(err) => failed_event(
+                                &dispatch.request.command,
+                                format!("dormant rootfs setup failed: {err}"),
+                            ),
+                        }
+                    }
+                    Err(error) => failed_event(&dispatch.request.command, error),
+                };
+                return (
+                    event,
+                    SandboxTelemetrySnapshot::default(),
+                    Vec::new(),
+                    false,
+                    false,
+                );
+            }
+
+            // ADR-014 §4: Acquire exclusive `Waking` barrier when promoting a
+            // `Dormant` sandbox to `Running` so concurrent dormant FS writes
+            // cannot race against runtime launch.
+            let mut waking_acquired = false;
+            if currently_dormant
+                && matches!(
+                    dispatch.request.command.kind,
+                    NodeCommandKind::Start | NodeCommandKind::Resume
+                )
+                && let Some(handler) = &dormant_handler
+                && let Ok(snap) = handler.status(&sandbox_key)
+                && handler.begin_wake(&sandbox_key, snap.fence_token).is_ok()
+            {
+                waking_acquired = true;
+            }
+
             let event = match validate_apply_spec(
                 &dispatch.request,
                 &profiles,
@@ -2782,43 +3056,79 @@ async fn execute_command_dispatch<T: ControlTransport>(
                 &cloud_rootfs,
                 &allowed_rootfs_dirs,
             ) {
-                Ok(spec) => match node.apply_request_with_policy(
-                    &dispatch.request,
-                    &spec,
-                    &dispatch.request.spec.policy,
-                ) {
-                    Ok(event) => event,
-                    Err(error) => {
-                        // Preserve actual live runtime state when a transition fails
-                        // recoverably (e.g., Pause snapshot failed & runtime resumed to
-                        // Running, or Resume failed transiently while still Paused) so
-                        // live VMs keep ingress registered and never leak as `Failed`.
-                        let actual_observed =
-                            SandboxId::new(dispatch.request.command.sandbox.clone())
-                                .ok()
-                                .and_then(|id| node.agent().sandbox_state(&id))
-                                .map_or(SandboxStateWire::Failed, SandboxStateWire::from);
-                        failed_event_with_state(
-                            &dispatch.request.command,
-                            actual_observed,
-                            error.to_string(),
-                        )
+                Ok(spec) => {
+                    let mut effective_policy = dispatch.request.spec.policy.clone();
+                    if !dispatch.tenant.trim().is_empty() {
+                        // Authoritatively stamp the control-plane authenticated tenant onto the
+                        // runtime policy so L1 `CrunRuntime` single-tenant scope enforcement and
+                        // L0 `Workerd` per-tenant OS process isolation cannot be spoofed or left
+                        // unset by caller labels.
+                        effective_policy
+                            .labels
+                            .insert("mabox.tenant".to_owned(), dispatch.tenant.clone());
                     }
-                },
+                    // When promoting a zero-compute `Dormant` sandbox via `Resume`,
+                    // the underlying runtime has not booted a guest/container yet, so
+                    // execute `Start` to launch compute cleanly.
+                    let mut effective_request = dispatch.request.clone();
+                    if currently_dormant
+                        && matches!(effective_request.command.kind, NodeCommandKind::Resume)
+                    {
+                        effective_request.command.kind = NodeCommandKind::Start;
+                    }
+                    match node.apply_request_with_policy(
+                        &effective_request,
+                        &spec,
+                        &effective_policy,
+                    ) {
+                        Ok(event) => event,
+                        Err(error) => {
+                            // Preserve actual live runtime state when a transition fails
+                            // recoverably (e.g., Pause snapshot failed & runtime resumed to
+                            // Running, or Resume failed transiently while still Paused) so
+                            // live VMs keep ingress registered and never leak as `Failed`.
+                            let actual_observed =
+                                SandboxId::new(dispatch.request.command.sandbox.clone())
+                                    .ok()
+                                    .and_then(|id| node.agent().sandbox_state(&id))
+                                    .map_or(SandboxStateWire::Failed, SandboxStateWire::from);
+                            failed_event_with_state(
+                                &dispatch.request.command,
+                                actual_observed,
+                                error.to_string(),
+                            )
+                        }
+                    }
+                }
                 Err(error) => failed_event(&dispatch.request.command, error),
             };
+            if waking_acquired && let Some(handler) = &dormant_handler {
+                if event.observed == SandboxStateWire::Running {
+                    let _ = handler.finish_wake(&sandbox_key, fence_token);
+                    if let Ok(mut map) = dormant_start_ops.lock() {
+                        map.remove(&sandbox_key);
+                    }
+                } else {
+                    let _ = handler.abort_wake(&sandbox_key);
+                }
+            }
+            if matches!(dispatch.request.command.kind, NodeCommandKind::Destroy)
+                && let Some(handler) = &dormant_handler
+            {
+                handler.unregister(&sandbox_key);
+                if let Ok(mut map) = dormant_start_ops.lock() {
+                    map.remove(&sandbox_key);
+                }
+            }
             if let Some(registry) = &ingress_registry
                 && let Ok(sandbox_id) = SandboxId::new(dispatch.request.command.sandbox.clone())
             {
                 if event.observed == SandboxStateWire::Running {
-                    if let Some(vsock_path) = node.agent().runtime().sandbox_vsock_path(&sandbox_id)
+                    if let Some(target) = node.agent().runtime().sandbox_ingress_target(&sandbox_id)
                     {
-                        registry.register(
-                            dispatch.request.command.sandbox.clone(),
-                            SandboxIngressTarget::firecracker_vsock(vsock_path),
-                        );
+                        registry.register(dispatch.request.command.sandbox.clone(), target);
                     }
-                } else {
+                } else if event.observed != SandboxStateWire::Dormant {
                     registry.unregister(&dispatch.request.command.sandbox);
                 }
             }
@@ -2933,7 +3243,7 @@ async fn execute_command_dispatch<T: ControlTransport>(
     } else {
         None
     };
-    if let Err(error) = ctx
+    let posted_ok = match ctx
         .transport
         .post_event_with_durability(
             tenant,
@@ -2944,13 +3254,20 @@ async fn execute_command_dispatch<T: ControlTransport>(
         )
         .await
     {
-        tracing::warn!(
-            component = ctx.log_prefix,
-            error = %error,
-            "worker event delivery failed"
-        );
-    }
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(
+                component = ctx.log_prefix,
+                error = %error,
+                "worker event delivery failed"
+            );
+            false
+        }
+    };
 
+    if posted_ok && let Ok(mut cache) = ctx.completed_ops.lock() {
+        cache.insert(op_id.clone());
+    }
     if let Ok(mut guard) = ctx.in_flight.lock() {
         guard.remove(&op_id);
     }
@@ -3905,6 +4222,15 @@ mod tests {
             peer_advertise_addr: None,
             peer_hints: None,
             metrics: None,
+            isolation_classes: Vec::new(),
+            capabilities: Vec::new(),
+            capacity_cpu_millicores: 0,
+            capacity_gpus: 0,
+            gpu_model: None,
+            gpu_vram_mib: 0,
+            cuda_driver_version: None,
+            trusted_tenant_scope: None,
+            dormant_handler: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -4084,6 +4410,15 @@ mod tests {
             peer_advertise_addr: None,
             peer_hints: None,
             metrics: None,
+            isolation_classes: Vec::new(),
+            capabilities: Vec::new(),
+            capacity_cpu_millicores: 0,
+            capacity_gpus: 0,
+            gpu_model: None,
+            gpu_vram_mib: 0,
+            cuda_driver_version: None,
+            trusted_tenant_scope: None,
+            dormant_handler: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -4213,6 +4548,15 @@ mod tests {
             peer_advertise_addr: None,
             peer_hints: None,
             metrics: None,
+            isolation_classes: Vec::new(),
+            capabilities: Vec::new(),
+            capacity_cpu_millicores: 0,
+            capacity_gpus: 0,
+            gpu_model: None,
+            gpu_vram_mib: 0,
+            cuda_driver_version: None,
+            trusted_tenant_scope: None,
+            dormant_handler: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -4272,6 +4616,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn unified_sharded_worker_executes_volume_delete_and_reports_completion() {
         let transport = MockTransport::default();
         let shards: Arc<Vec<NodeShard>> = Arc::new(
@@ -4326,6 +4671,15 @@ mod tests {
             peer_advertise_addr: None,
             peer_hints: None,
             metrics: None,
+            isolation_classes: Vec::new(),
+            capabilities: Vec::new(),
+            capacity_cpu_millicores: 0,
+            capacity_gpus: 0,
+            gpu_model: None,
+            gpu_vram_mib: 0,
+            cuda_driver_version: None,
+            trusted_tenant_scope: None,
+            dormant_handler: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -4464,6 +4818,15 @@ mod tests {
             peer_advertise_addr: None,
             peer_hints: None,
             metrics: None,
+            isolation_classes: Vec::new(),
+            capabilities: Vec::new(),
+            capacity_cpu_millicores: 0,
+            capacity_gpus: 0,
+            gpu_model: None,
+            gpu_vram_mib: 0,
+            cuda_driver_version: None,
+            trusted_tenant_scope: None,
+            dormant_handler: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -4708,6 +5071,15 @@ mod tests {
             peer_advertise_addr: None,
             peer_hints: None,
             metrics: None,
+            isolation_classes: Vec::new(),
+            capabilities: Vec::new(),
+            capacity_cpu_millicores: 0,
+            capacity_gpus: 0,
+            gpu_model: None,
+            gpu_vram_mib: 0,
+            cuda_driver_version: None,
+            trusted_tenant_scope: None,
+            dormant_handler: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -4921,6 +5293,15 @@ mod tests {
             peer_advertise_addr: None,
             peer_hints: None,
             metrics: None,
+            isolation_classes: Vec::new(),
+            capabilities: Vec::new(),
+            capacity_cpu_millicores: 0,
+            capacity_gpus: 0,
+            gpu_model: None,
+            gpu_vram_mib: 0,
+            cuda_driver_version: None,
+            trusted_tenant_scope: None,
+            dormant_handler: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -5199,6 +5580,15 @@ mod tests {
                 peer_advertise_addr: None,
                 peer_hints: None,
                 metrics: None,
+                isolation_classes: Vec::new(),
+                capabilities: Vec::new(),
+                capacity_cpu_millicores: 0,
+                capacity_gpus: 0,
+                gpu_model: None,
+                gpu_vram_mib: 0,
+                cuda_driver_version: None,
+                trusted_tenant_scope: None,
+                dormant_handler: None,
             };
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let (ready_tx, ready_rx) = oneshot::channel();
@@ -5307,6 +5697,15 @@ mod tests {
                 peer_advertise_addr: None,
                 peer_hints: None,
                 metrics: None,
+                isolation_classes: Vec::new(),
+                capabilities: Vec::new(),
+                capacity_cpu_millicores: 0,
+                capacity_gpus: 0,
+                gpu_model: None,
+                gpu_vram_mib: 0,
+                cuda_driver_version: None,
+                trusted_tenant_scope: None,
+                dormant_handler: None,
             };
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let (ready_tx, ready_rx) = oneshot::channel();
@@ -5458,6 +5857,15 @@ mod tests {
             peer_advertise_addr: None,
             peer_hints: None,
             metrics: None,
+            isolation_classes: Vec::new(),
+            capabilities: Vec::new(),
+            capacity_cpu_millicores: 0,
+            capacity_gpus: 0,
+            gpu_model: None,
+            gpu_vram_mib: 0,
+            cuda_driver_version: None,
+            trusted_tenant_scope: None,
+            dormant_handler: None,
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -5637,6 +6045,15 @@ mod tests {
             peer_advertise_addr: Some("http://10.0.0.5:9201".to_owned()),
             peer_hints: Some(peer_hints.clone()),
             metrics: None,
+            isolation_classes: Vec::new(),
+            capabilities: Vec::new(),
+            capacity_cpu_millicores: 0,
+            capacity_gpus: 0,
+            gpu_model: None,
+            gpu_vram_mib: 0,
+            cuda_driver_version: None,
+            trusted_tenant_scope: None,
+            dormant_handler: None,
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = oneshot::channel();

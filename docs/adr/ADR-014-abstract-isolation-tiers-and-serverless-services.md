@@ -1,6 +1,6 @@
 # ADR-014 抽象隔离等级与任意语言 Serverless 服务分层架构
 
-- 状态：Accepted（Phase 1 实施中）
+- 状态：Accepted（Phase 1 隔离调度骨架 + `GVisorRuntime` + `Dormant` 零算力整盘引擎已实施；Phase 2 Service/Revision 路由待实施）
 - 日期：2026-12-04
 - 负责人：mabox
 - 关联文档：[ADR-001](ADR-001-sandbox-runtime-architecture.md)、[ADR-008](ADR-008-shared-template-lazy-memory-fast-path.md)、[ADR-010](ADR-010-local-dev-parity.md)、[ADR-011](ADR-011-oci-template-builder.md)、[ADR-012](ADR-012-native-release-and-sla-architecture.md)、[ADR-013](ADR-013-production-fast-path-snapshot-network-and-defaults.md)

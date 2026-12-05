@@ -53,6 +53,7 @@ use serde::{Deserialize, Serialize};
 
 mod container;
 pub mod cpu_pinning;
+pub mod dormant_fs;
 mod gvisor;
 mod linux_ns;
 mod local;
@@ -67,6 +68,10 @@ mod worker;
 mod wsl;
 
 pub use cpu_pinning::{CpuPinLease, HostCpuTopology, PhysicalCore, PhysicalCoreAllocator};
+pub use dormant_fs::{
+    DormantFsHandler, DormantHandlerError, DormantLocalState, DormantSandboxSnapshot,
+    DormantWakePlan, WakeStrategy,
+};
 pub use metrics::{NodeMetrics, NodeMetricsServerHandle, start_node_metrics_server};
 pub use preemption::{
     AwsImdsPreemptionProbe, AzureImdsPreemptionProbe, DEFAULT_CLOUD_METADATA_ADDR,

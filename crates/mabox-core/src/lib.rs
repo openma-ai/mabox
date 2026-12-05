@@ -61,6 +61,9 @@ impl std::error::Error for InvalidSandboxId {}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SandboxState {
     Creating,
+    /// Zero-compute whole-rootfs dormant state (ADR-014 Decision 4): `0` vCPU,
+    /// `0` guest RAM, host-served read/write over rootfs + `dormant_upper/`.
+    Dormant,
     Running,
     Paused,
     Stopping,
@@ -70,13 +73,22 @@ pub enum SandboxState {
 
 impl SandboxState {
     /// Returns whether a lifecycle transition is valid for this state machine.
+    ///
+    /// Note that `Paused -> Dormant` is strictly forbidden because a `Paused`
+    /// sandbox owns live guest RAM pages in its checkpoint.
     #[must_use]
     pub fn can_transition_to(self, next: Self) -> bool {
         matches!(
             (self, next),
-            (Self::Creating, Self::Running | Self::Failed)
-                | (Self::Running, Self::Paused | Self::Stopping | Self::Failed)
-                | (Self::Paused, Self::Running | Self::Stopping | Self::Failed)
+            (Self::Creating, Self::Dormant | Self::Running | Self::Failed)
+                | (
+                    Self::Dormant | Self::Paused,
+                    Self::Running | Self::Stopping | Self::Failed
+                )
+                | (
+                    Self::Running,
+                    Self::Dormant | Self::Paused | Self::Stopping | Self::Failed
+                )
                 | (Self::Stopping, Self::Stopped | Self::Failed)
         )
     }
@@ -202,6 +214,21 @@ mod tests {
     fn lifecycle_does_not_resume_a_stopped_sandbox() {
         assert!(!SandboxState::Stopped.can_transition_to(SandboxState::Running));
         assert!(SandboxState::Paused.can_transition_to(SandboxState::Running));
+    }
+
+    #[test]
+    fn dormant_state_transitions_forbid_paused_to_dormant() {
+        assert!(SandboxState::Creating.can_transition_to(SandboxState::Dormant));
+        assert!(SandboxState::Dormant.can_transition_to(SandboxState::Running));
+        assert!(SandboxState::Dormant.can_transition_to(SandboxState::Stopping));
+        assert!(SandboxState::Dormant.can_transition_to(SandboxState::Failed));
+        assert!(SandboxState::Running.can_transition_to(SandboxState::Dormant));
+
+        // ADR-014 invariant: Paused owns dirty RAM pages and must never
+        // transition directly to Dormant.
+        assert!(!SandboxState::Paused.can_transition_to(SandboxState::Dormant));
+        assert!(!SandboxState::Dormant.can_transition_to(SandboxState::Paused));
+        assert!(!SandboxState::Stopped.can_transition_to(SandboxState::Dormant));
     }
 
     #[test]

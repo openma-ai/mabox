@@ -5951,6 +5951,7 @@ fn str_to_desired_state(value: &str) -> Result<DesiredState, StoreError> {
 pub(crate) const fn sandbox_state_to_str(value: SandboxStateWire) -> &'static str {
     match value {
         SandboxStateWire::Creating => "Creating",
+        SandboxStateWire::Dormant => "Dormant",
         SandboxStateWire::Running => "Running",
         SandboxStateWire::Paused => "Paused",
         SandboxStateWire::Stopping => "Stopping",
@@ -5962,6 +5963,7 @@ pub(crate) const fn sandbox_state_to_str(value: SandboxStateWire) -> &'static st
 fn str_to_sandbox_state(value: &str) -> Result<SandboxStateWire, StoreError> {
     match value {
         "Creating" => Ok(SandboxStateWire::Creating),
+        "Dormant" => Ok(SandboxStateWire::Dormant),
         "Running" => Ok(SandboxStateWire::Running),
         "Paused" => Ok(SandboxStateWire::Paused),
         "Stopping" => Ok(SandboxStateWire::Stopping),
@@ -6080,6 +6082,7 @@ mod tests {
 
         for state in [
             SandboxStateWire::Creating,
+            SandboxStateWire::Dormant,
             SandboxStateWire::Running,
             SandboxStateWire::Paused,
             SandboxStateWire::Stopping,

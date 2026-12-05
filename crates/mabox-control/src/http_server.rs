@@ -597,6 +597,7 @@ const fn desired_state_str(state: DesiredState) -> &'static str {
 const fn sandbox_state_str(state: SandboxState) -> &'static str {
     match state {
         SandboxState::Creating => "Creating",
+        SandboxState::Dormant => "Dormant",
         SandboxState::Running => "Running",
         SandboxState::Paused => "Paused",
         SandboxState::Stopping => "Stopping",
@@ -1069,6 +1070,7 @@ impl IngressRouteResponse {
     const fn observed_label(state: SandboxStateWire) -> &'static str {
         match state {
             SandboxStateWire::Creating => "creating",
+            SandboxStateWire::Dormant => "dormant",
             SandboxStateWire::Running => "running",
             SandboxStateWire::Paused => "paused",
             SandboxStateWire::Stopping => "stopping",

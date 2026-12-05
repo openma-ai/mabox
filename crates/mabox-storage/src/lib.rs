@@ -6,12 +6,20 @@
 //! filesystem with the previous node.
 
 pub mod compat;
+pub mod dormant;
+pub mod ext4_reader;
 pub mod upload_queue;
 pub use compat::{
     DEFAULT_RETAINED_RUNTIME_SLOTS, RuntimeArtifactSlot, RuntimeCompatFingerprint,
     RuntimeSlotRegistry, compute_file_sha256, detect_host_virtualization_tier,
     parse_virtualization_tier_from_cpuinfo, stage_verified_artifact, verify_file_sha256,
 };
+pub use dormant::{
+    DEFAULT_DORMANT_UPPER_QUOTA_BYTES, DormantDirEntry, DormantFileData, DormantFlushStats,
+    DormantFsError, DormantPathStat, DormantRootfsBacking, DormantRootfsStore, OCI_OPAQUE_MARKER,
+    OCI_WHITEOUT_PREFIX, normalize_dormant_segments,
+};
+pub use ext4_reader::{Ext4DirEntry, Ext4Error, Ext4FileData, Ext4Reader, Ext4Stat};
 pub use upload_queue::{
     CheckpointLocalCommit, CheckpointUploadConfig, CheckpointUploadManager,
     CheckpointUploadOutcome, DEFAULT_SNAPSHOT_UPLOAD_CONCURRENCY, MAX_SNAPSHOT_UPLOAD_CONCURRENCY,

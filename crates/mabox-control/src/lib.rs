@@ -557,6 +557,16 @@ pub struct SandboxPolicy {
     /// Optional minimum host NVIDIA driver version (e.g. `"535.129"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_cuda_driver: Option<String>,
+    /// When `true`, sandbox creation enters [`SandboxStateWire::Dormant`] with
+    /// `0` vCPU and `0` guest RAM allocated, serving whole-rootfs file reads
+    /// and writes on the host until the first `exec` wakes compute (ADR-014).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lazy_compute: bool,
+    /// Optional idle duration in milliseconds after which a `Running` sandbox
+    /// with no active processes or ingress may transition to
+    /// [`SandboxStateWire::Dormant`] (minimum `1_000` ms when set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dormant_idle_ms: Option<u64>,
     /// Optional user-defined metadata labels for filtering via
     /// `GET /v1/sandboxes?label=key=value` (max 32 labels).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -809,6 +819,8 @@ impl Default for SandboxPolicy {
             gpu_count: 0,
             gpu_model: None,
             min_cuda_driver: None,
+            lazy_compute: false,
+            dormant_idle_ms: None,
             labels: BTreeMap::new(),
         }
     }
@@ -1053,6 +1065,13 @@ impl SandboxPolicy {
                     "policy min_cuda_driver requires gpu_count > 0".into(),
                 ));
             }
+        }
+        if let Some(dormant_idle_ms) = self.dormant_idle_ms
+            && dormant_idle_ms < 1_000
+        {
+            return Err(ControlError::InvalidSpec(format!(
+                "policy dormant_idle_ms {dormant_idle_ms} must be at least 1000 ms"
+            )));
         }
         validate_sandbox_labels(&self.labels)?;
         if self.autopause.enabled && self.autopause.idle_ttl_ms == 0 {
@@ -2352,13 +2371,14 @@ pub fn operation_matches_filter(
 pub fn parse_sandbox_state_wire(raw: &str) -> Result<SandboxStateWire, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "creating" => Ok(SandboxStateWire::Creating),
+        "dormant" => Ok(SandboxStateWire::Dormant),
         "running" => Ok(SandboxStateWire::Running),
         "pausing" | "paused" => Ok(SandboxStateWire::Paused),
         "stopping" => Ok(SandboxStateWire::Stopping),
         "stopped" => Ok(SandboxStateWire::Stopped),
         "failed" => Ok(SandboxStateWire::Failed),
         other => Err(format!(
-            "unknown sandbox status {other:?}; expected creating|running|paused|stopping|stopped|failed"
+            "unknown sandbox status {other:?}; expected creating|dormant|running|paused|stopping|stopped|failed"
         )),
     }
 }
@@ -2407,6 +2427,7 @@ pub fn parse_operation_phase(raw: &str) -> Result<OperationPhase, String> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum SandboxStateWire {
     Creating,
+    Dormant,
     Running,
     Paused,
     Stopping,
@@ -2418,6 +2439,7 @@ impl From<SandboxState> for SandboxStateWire {
     fn from(value: SandboxState) -> Self {
         match value {
             SandboxState::Creating => Self::Creating,
+            SandboxState::Dormant => Self::Dormant,
             SandboxState::Running => Self::Running,
             SandboxState::Paused => Self::Paused,
             SandboxState::Stopping => Self::Stopping,
@@ -2431,6 +2453,7 @@ impl From<SandboxStateWire> for SandboxState {
     fn from(value: SandboxStateWire) -> Self {
         match value {
             SandboxStateWire::Creating => Self::Creating,
+            SandboxStateWire::Dormant => Self::Dormant,
             SandboxStateWire::Running => Self::Running,
             SandboxStateWire::Paused => Self::Paused,
             SandboxStateWire::Stopping => Self::Stopping,
@@ -4770,6 +4793,50 @@ impl ControlState {
             .collect()
     }
 
+    /// Returns running sandboxes whose [`SandboxPolicy::dormant_idle_ms`]
+    /// timeout has elapsed, whose hard lease has not expired, and that have no
+    /// active ingress connections on their assigned node (ADR-014 Decision 4).
+    ///
+    /// Nodes still verify that no background guest processes are running before
+    /// quiescing `Running -> Dormant` (falling back to `Paused` otherwise).
+    #[must_use]
+    pub fn dormant_candidates(&self, now_unix_ms: u64) -> Vec<&PersistedSandbox> {
+        let mut active_ingress_by_node: HashMap<&str, HashSet<&str>> = HashMap::new();
+        for node in &self.nodes {
+            if !node.active_ingress_sandboxes.is_empty() {
+                let set = active_ingress_by_node.entry(node.id.as_str()).or_default();
+                for sb in &node.active_ingress_sandboxes {
+                    set.insert(sb.as_str());
+                }
+            }
+        }
+        self.sandboxes
+            .iter()
+            .filter(|sandbox| {
+                let Some(idle_ms) = sandbox.policy.dormant_idle_ms else {
+                    return false;
+                };
+                if sandbox.desired != DesiredState::Running
+                    || sandbox.observed != SandboxStateWire::Running
+                    || sandbox.lease.is_hard_expired_at(now_unix_ms)
+                {
+                    return false;
+                }
+                if now_unix_ms < sandbox.last_activity_unix_ms.saturating_add(idle_ms) {
+                    return false;
+                }
+                if let Some(node_id) = sandbox.assigned_node.as_deref()
+                    && active_ingress_by_node
+                        .get(node_id)
+                        .is_some_and(|set| set.contains(sandbox.sandbox.as_str()))
+                {
+                    return false;
+                }
+                true
+            })
+            .collect()
+    }
+
     /// Selects a schedulable fresh node able to fit `(vcpu_count, memory_mib)` using
     /// the requested [`SchedulerStrategy`], optionally restricted to `pool` and
     /// `required_compat_class` (ADR-012).
@@ -6312,7 +6379,7 @@ impl ControlState {
                             running_since = Some(event.at_unix_ms);
                         }
                     }
-                    "Paused" | "Stopped" | "Failed" => {
+                    "Dormant" | "Paused" | "Stopped" | "Failed" => {
                         if let Some(start) = running_since.take() {
                             active_ms = active_ms.saturating_add(clip_overlap_ms(
                                 start,
@@ -8579,6 +8646,12 @@ impl<S: ControlStore> ControlPlane<S> {
                 return sandbox.to_public();
             }
             let prev_observed = sandbox.observed;
+            if prev_observed == SandboxStateWire::Paused && observed == SandboxStateWire::Dormant {
+                return Err(ControlError::InvalidNodeState(
+                    "cannot transition directly from Paused to Dormant; resume or discard memory checkpoint first"
+                        .into(),
+                ));
+            }
             let mut updated_sandbox = sandbox.clone();
             updated_sandbox.observed = observed;
             // On failed lifecycle transitions where the VM remains in a steady state
@@ -8591,6 +8664,7 @@ impl<S: ControlStore> ControlPlane<S> {
                     SandboxStateWire::Paused => updated_sandbox.desired = DesiredState::Paused,
                     SandboxStateWire::Stopped => updated_sandbox.desired = DesiredState::Stopped,
                     SandboxStateWire::Creating
+                    | SandboxStateWire::Dormant
                     | SandboxStateWire::Stopping
                     | SandboxStateWire::Failed => {}
                 }
@@ -11044,6 +11118,7 @@ fn push_operation_requested_audit(state: &mut ControlState, operation: &Persiste
 pub(crate) const fn sandbox_state_wire_str(state: SandboxStateWire) -> &'static str {
     match state {
         SandboxStateWire::Creating => "Creating",
+        SandboxStateWire::Dormant => "Dormant",
         SandboxStateWire::Running => "Running",
         SandboxStateWire::Paused => "Paused",
         SandboxStateWire::Stopping => "Stopping",
@@ -11250,11 +11325,14 @@ fn command_is_valid_for_state(command: &NodeCommandKind, observed: SandboxStateW
         NodeCommandKind::Destroy => {
             matches!(
                 observed,
-                SandboxStateWire::Running | SandboxStateWire::Paused
+                SandboxStateWire::Running | SandboxStateWire::Paused | SandboxStateWire::Dormant
             )
         }
         NodeCommandKind::Start | NodeCommandKind::Restore { .. } => {
-            observed == SandboxStateWire::Creating
+            matches!(
+                observed,
+                SandboxStateWire::Creating | SandboxStateWire::Dormant
+            )
         }
     }
 }
@@ -15499,6 +15577,256 @@ mod tests {
         assert!(
             rebalance_plan.is_empty(),
             "rebalance must never migrate MicroVm sandbox onto UserKernel node: {rebalance_plan:?}"
+        );
+    }
+
+    #[test]
+    fn dormant_policy_validation_and_serde_round_trip() {
+        let mut policy = SandboxPolicy {
+            lazy_compute: true,
+            dormant_idle_ms: Some(30_000),
+            ..SandboxPolicy::default()
+        };
+        policy.validate().expect("valid dormant policy");
+        let encoded = serde_json::to_string(&policy).expect("serialize");
+        let decoded: SandboxPolicy = serde_json::from_str(&encoded).expect("deserialize");
+        assert!(decoded.lazy_compute);
+        assert_eq!(decoded.dormant_idle_ms, Some(30_000));
+        assert_eq!(
+            parse_sandbox_state_wire("dormant").expect("parse dormant"),
+            SandboxStateWire::Dormant
+        );
+
+        policy.dormant_idle_ms = Some(500);
+        assert!(matches!(
+            policy.validate(),
+            Err(ControlError::InvalidSpec(_))
+        ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn dormant_sandbox_allocates_zero_capacity_zero_billing_and_rejects_paused_to_dormant() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        let node_id = NodeId::new("node-dormant-1").expect("node");
+        plane
+            .heartbeat_with_metrics(
+                node_id.clone(),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 4,
+                    capacity_memory_mib: 8192,
+                    capacity_cpu_millicores: 4_000,
+                    capacity_gpus: 1,
+                    gpu_model: Some("nvidia-l4".to_owned()),
+                    cuda_driver_version: Some("550.54".to_owned()),
+                    isolation_classes: vec![IsolationClass::MicroVm],
+                    capabilities: vec![
+                        RuntimeCapability::InvokeHttp,
+                        RuntimeCapability::PosixExec,
+                        RuntimeCapability::FilesystemRpc,
+                        RuntimeCapability::GpuNvidia,
+                    ],
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .expect("hb");
+
+        let sb_key = key("t1", "sb-dormant-1");
+        let created = plane
+            .create_with_policy(
+                CreateRequest {
+                    key: sb_key.clone(),
+                    spec: SandboxSpec {
+                        image_ref: "oci://example/agent".into(),
+                        vcpu_count: 2,
+                        memory_mib: 1024,
+                        hard_ttl: Some(Duration::from_hours(1)),
+                        lease_ttl: Some(Duration::from_mins(30)),
+                        renewal_window: Duration::from_secs(30),
+                    },
+                    idempotency_key: IdempotencyKey::new("create-dormant-1").expect("idem"),
+                    now_unix_ms: 1_000,
+                },
+                SandboxPolicy {
+                    lazy_compute: true,
+                    dormant_idle_ms: Some(10_000),
+                    gpu_count: 1,
+                    ..SandboxPolicy::default()
+                },
+            )
+            .expect("create");
+        let start_cmd = plane
+            .assign_node(
+                &sb_key,
+                &node_id,
+                created.sandbox.revision,
+                IdempotencyKey::new("assign-dormant-1").expect("idem"),
+            )
+            .expect("assign");
+
+        // Transition Creating -> Dormant (zero compute allocated, zero billing).
+        let dormant_rec = plane
+            .apply_node_event_at(
+                &sb_key,
+                NodeEvent {
+                    operation_id: start_cmd.operation_id,
+                    sandbox: "sb-dormant-1".into(),
+                    generation: start_cmd.generation,
+                    fence_token: start_cmd.fence_token,
+                    observed: SandboxStateWire::Dormant,
+                    checkpoint: None,
+                    error: None,
+                },
+                2_000,
+            )
+            .expect("enter dormant");
+        assert_eq!(dormant_rec.observed, SandboxState::Dormant);
+
+        let state_dormant = plane.state().expect("state");
+        let cap_dormant = &state_dormant.node_capacities()[0];
+        assert_eq!(cap_dormant.allocated_cpu, 0);
+        assert_eq!(cap_dormant.allocated_cpu_millicores, 0);
+        assert_eq!(cap_dormant.allocated_memory_mib, 0);
+        assert_eq!(cap_dormant.allocated_gpus, 0);
+        assert_eq!(cap_dormant.active_sandboxes, 0);
+
+        let billing_dormant = state_dormant.compute_metering(Some("t1"), 1_000, 12_000);
+        assert!(
+            billing_dormant.total_active_vcpu_seconds.abs() < f64::EPSILON,
+            "dormant sandbox must incur 0 active vCPU-seconds: {billing_dormant:?}"
+        );
+        assert!(
+            billing_dormant.total_active_memory_gib_seconds.abs() < f64::EPSILON,
+            "dormant sandbox must incur 0 active GiB-seconds: {billing_dormant:?}"
+        );
+
+        // Wake Dormant -> Running via start command, then verify dormant_candidates.
+        let wake_cmd = plane
+            .assign_node(
+                &sb_key,
+                &node_id,
+                dormant_rec.revision,
+                IdempotencyKey::new("wake-dormant-1").expect("idem"),
+            )
+            .expect("wake assign");
+        let running_rec = plane
+            .apply_node_event_at(
+                &sb_key,
+                NodeEvent {
+                    operation_id: wake_cmd.operation_id,
+                    sandbox: "sb-dormant-1".into(),
+                    generation: wake_cmd.generation,
+                    fence_token: wake_cmd.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                },
+                12_000,
+            )
+            .expect("wake to running");
+        assert_eq!(running_rec.observed, SandboxState::Running);
+
+        // Verify dormant_candidates respects idle window and active ingress.
+        let state_running = plane.state().expect("state");
+        assert_eq!(state_running.dormant_candidates(5_000).len(), 0);
+        assert_eq!(state_running.dormant_candidates(25_000).len(), 1);
+        plane
+            .heartbeat_with_metrics(
+                node_id.clone(),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 4,
+                    capacity_memory_mib: 8192,
+                    capacity_cpu_millicores: 4_000,
+                    capacity_gpus: 1,
+                    gpu_model: Some("nvidia-l4".to_owned()),
+                    cuda_driver_version: Some("550.54".to_owned()),
+                    isolation_classes: vec![IsolationClass::MicroVm],
+                    capabilities: vec![
+                        RuntimeCapability::InvokeHttp,
+                        RuntimeCapability::PosixExec,
+                        RuntimeCapability::FilesystemRpc,
+                        RuntimeCapability::GpuNvidia,
+                    ],
+                    active_ingress_sandboxes: vec!["sb-dormant-1".to_owned()],
+                    ..NodeHeartbeatMetrics::default()
+                },
+                24_000,
+            )
+            .expect("hb ingress");
+        assert!(
+            plane
+                .state()
+                .expect("state")
+                .dormant_candidates(25_000)
+                .is_empty(),
+            "active ingress must suppress dormant quiesce"
+        );
+
+        // Pause sandbox, then verify direct Paused -> Dormant is strictly rejected.
+        let pause_cmd = plane
+            .pause(
+                &sb_key,
+                running_rec.revision,
+                IdempotencyKey::new("pause-dormant-1").expect("idem"),
+                "cp-1",
+            )
+            .expect("pause");
+        let paused_rec = plane
+            .apply_node_event_at(
+                &sb_key,
+                NodeEvent {
+                    operation_id: pause_cmd.operation_id,
+                    sandbox: "sb-dormant-1".into(),
+                    generation: pause_cmd.operation.generation,
+                    fence_token: pause_cmd.operation.fence_token,
+                    observed: SandboxStateWire::Paused,
+                    checkpoint: Some(CheckpointRef {
+                        source_sandbox: "sb-dormant-1".into(),
+                        checkpoint_id: "cp-1".into(),
+                    }),
+                    error: None,
+                },
+                17_000,
+            )
+            .expect("paused");
+        assert_eq!(paused_rec.observed, SandboxState::Paused);
+
+        // Billing window [1_000, 30_000]: Running only during [12_000, 17_000] = 5s * 2 vCPU = 10 vCPU-s.
+        let billing_after =
+            plane
+                .state()
+                .expect("state")
+                .compute_metering(Some("t1"), 1_000, 30_000);
+        assert!(
+            (billing_after.total_active_vcpu_seconds - 10.0).abs() < 1e-6,
+            "expected exactly 10.0 active vCPU-s, got {}",
+            billing_after.total_active_vcpu_seconds
+        );
+
+        let resume_cmd = plane
+            .resume(
+                &sb_key,
+                paused_rec.revision,
+                IdempotencyKey::new("resume-dormant-1").expect("idem"),
+            )
+            .expect("resume");
+        let rejected = plane.apply_node_event_at(
+            &sb_key,
+            NodeEvent {
+                operation_id: resume_cmd.operation_id,
+                sandbox: "sb-dormant-1".into(),
+                generation: resume_cmd.operation.generation,
+                fence_token: resume_cmd.operation.fence_token,
+                observed: SandboxStateWire::Dormant,
+                checkpoint: None,
+                error: None,
+            },
+            18_000,
+        );
+        assert!(
+            matches!(rejected, Err(ControlError::InvalidNodeState(_))),
+            "Paused -> Dormant must be rejected, got {rejected:?}"
         );
     }
 }

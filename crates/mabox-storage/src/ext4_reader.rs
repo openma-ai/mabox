@@ -1,0 +1,920 @@
+//! Pure-Rust, zero-`unsafe`, read-only `ext4` filesystem reader for ADR-014
+//! `Dormant` whole-rootfs access.
+//!
+//! Reads files, metadata, directory listings, and symlinks directly from a
+//! host-side `.ext4` rootfs image file without calling `mount(2)`, without
+//! root privileges, without FUSE, and without ever mutating the underlying
+//! disk image.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Component, Path};
+
+const SUPERBLOCK_OFFSET: u64 = 1024;
+const SUPERBLOCK_LEN: usize = 1024;
+const EXT4_SUPER_MAGIC: u16 = 0xEF53;
+const EXT4_ROOT_INO: u32 = 2;
+
+const EXT4_FEATURE_INCOMPAT_64BIT: u32 = 0x0080;
+const EXT4_EXTENTS_FL: u32 = 0x0008_0000;
+const EXT4_EXTENT_MAGIC: u16 = 0xF30A;
+
+const S_IFMT: u16 = 0xF000;
+const S_IFDIR: u16 = 0x4000;
+const S_IFREG: u16 = 0x8000;
+const S_IFLNK: u16 = 0xA000;
+
+const MAX_EXTENT_DEPTH: u16 = 5;
+const MAX_SYMLINK_DEPTH: usize = 40;
+const MAX_DIR_BYTES: usize = 32 * 1024 * 1024;
+
+/// Errors returned while reading an `ext4` image.
+#[derive(Debug)]
+pub enum Ext4Error {
+    Io(io::Error),
+    InvalidImage(String),
+    InvalidPath(String),
+    NotFound(String),
+    NotADirectory(String),
+    NotAFile(String),
+    SymlinkLoop(String),
+    Unsupported(String),
+}
+
+impl fmt::Display for Ext4Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(err) => write!(formatter, "ext4 I/O error: {err}"),
+            Self::InvalidImage(msg) => write!(formatter, "invalid ext4 image: {msg}"),
+            Self::InvalidPath(msg) => write!(formatter, "invalid ext4 path: {msg}"),
+            Self::NotFound(path) => write!(formatter, "ext4 path not found: {path}"),
+            Self::NotADirectory(path) => write!(formatter, "ext4 path is not a directory: {path}"),
+            Self::NotAFile(path) => write!(formatter, "ext4 path is not a regular file: {path}"),
+            Self::SymlinkLoop(path) => write!(formatter, "ext4 symlink loop resolving {path}"),
+            Self::Unsupported(msg) => write!(formatter, "unsupported ext4 feature: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for Ext4Error {}
+
+impl From<io::Error> for Ext4Error {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+/// Metadata for an inode inside an `ext4` filesystem image.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Ext4Stat {
+    pub inode: u32,
+    pub mode: u32,
+    pub is_dir: bool,
+    pub is_file: bool,
+    pub is_symlink: bool,
+    pub size_bytes: u64,
+}
+
+/// Directory entry inside an `ext4` filesystem image.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Ext4DirEntry {
+    pub name: String,
+    pub inode: u32,
+    pub is_dir: bool,
+    pub is_file: bool,
+    pub is_symlink: bool,
+    pub size_bytes: u64,
+    pub mode: u32,
+}
+
+/// File payload returned by [`Ext4Reader::read_file`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Ext4FileData {
+    pub data: Vec<u8>,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Superblock {
+    inodes_count: u32,
+    blocks_count: u64,
+    block_size: u64,
+    inodes_per_group: u32,
+    inode_size: u16,
+    desc_size: u16,
+    is_64bit: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Inode {
+    ino: u32,
+    mode: u16,
+    size: u64,
+    blocks_lo: u32,
+    flags: u32,
+    block_data: [u8; 60],
+}
+
+impl Inode {
+    fn file_type(&self) -> u16 {
+        self.mode & S_IFMT
+    }
+
+    fn is_dir(&self) -> bool {
+        self.file_type() == S_IFDIR
+    }
+
+    fn is_file(&self) -> bool {
+        self.file_type() == S_IFREG
+    }
+
+    fn is_symlink(&self) -> bool {
+        self.file_type() == S_IFLNK
+    }
+
+    fn uses_extents(&self) -> bool {
+        (self.flags & EXT4_EXTENTS_FL) != 0
+    }
+
+    fn stat(&self) -> Ext4Stat {
+        Ext4Stat {
+            inode: self.ino,
+            mode: u32::from(self.mode),
+            is_dir: self.is_dir(),
+            is_file: self.is_file(),
+            is_symlink: self.is_symlink(),
+            size_bytes: if self.is_file() || self.is_symlink() {
+                self.size
+            } else {
+                0
+            },
+        }
+    }
+}
+
+/// Pure-Rust read-only `ext4` image reader.
+#[derive(Debug)]
+pub struct Ext4Reader {
+    file: File,
+    file_len: u64,
+    sb: Superblock,
+}
+
+impl Ext4Reader {
+    /// Opens an `ext4` filesystem image in strictly read-only mode and
+    /// validates its superblock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Ext4Error`] when the file cannot be opened or does not
+    /// contain a valid `ext4` superblock.
+    pub fn open(path: &Path) -> Result<Self, Ext4Error> {
+        let mut file = File::open(path)?;
+        let file_len = file.metadata()?.len();
+        if file_len < SUPERBLOCK_OFFSET + u64::try_from(SUPERBLOCK_LEN).unwrap_or(1024) {
+            return Err(Ext4Error::InvalidImage(
+                "file is smaller than ext4 superblock".to_owned(),
+            ));
+        }
+        let mut raw = [0_u8; SUPERBLOCK_LEN];
+        file.seek(SeekFrom::Start(SUPERBLOCK_OFFSET))?;
+        file.read_exact(&mut raw)?;
+
+        let magic = read_u16_le(&raw, 0x38);
+        if magic != EXT4_SUPER_MAGIC {
+            return Err(Ext4Error::InvalidImage(format!(
+                "bad superblock magic 0x{magic:04x} (expected 0x{EXT4_SUPER_MAGIC:04x})"
+            )));
+        }
+
+        let inodes_count = read_u32_le(&raw, 0x00);
+        let blocks_lo = read_u32_le(&raw, 0x04);
+        let log_block_size = read_u32_le(&raw, 0x18);
+        if log_block_size > 6 {
+            return Err(Ext4Error::InvalidImage(format!(
+                "unsupported log_block_size {log_block_size}"
+            )));
+        }
+        let block_size = 1024_u64 << log_block_size;
+        let blocks_per_group = read_u32_le(&raw, 0x20);
+        let inodes_per_group = read_u32_le(&raw, 0x28);
+        if inodes_count == 0 || blocks_per_group == 0 || inodes_per_group == 0 {
+            return Err(Ext4Error::InvalidImage(
+                "zero inode or block group geometry".to_owned(),
+            ));
+        }
+
+        let rev_level = read_u32_le(&raw, 0x4C);
+        let inode_size = if rev_level == 0 {
+            128
+        } else {
+            let sz = read_u16_le(&raw, 0x58);
+            if sz < 128 { 128 } else { sz }
+        };
+        let feature_incompat = read_u32_le(&raw, 0x60);
+        let is_64bit = (feature_incompat & EXT4_FEATURE_INCOMPAT_64BIT) != 0;
+        let desc_size = if is_64bit {
+            let sz = read_u16_le(&raw, 0xFE);
+            if sz >= 64 { sz } else { 32 }
+        } else {
+            32
+        };
+        let blocks_hi = if is_64bit {
+            read_u32_le(&raw, 0x150)
+        } else {
+            0
+        };
+        let blocks_count = (u64::from(blocks_hi) << 32) | u64::from(blocks_lo);
+
+        Ok(Self {
+            file,
+            file_len,
+            sb: Superblock {
+                inodes_count,
+                blocks_count,
+                block_size,
+                inodes_per_group,
+                inode_size,
+                desc_size,
+                is_64bit,
+            },
+        })
+    }
+
+    /// Returns the filesystem block size in bytes.
+    #[must_use]
+    pub const fn block_size(&self) -> u64 {
+        self.sb.block_size
+    }
+
+    /// Queries metadata for `path` (following symlinks confined inside the image).
+    /// Returns `Ok(None)` when `path` does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Ext4Error`] on malformed paths, symlink loops, or image corruption.
+    pub fn stat(&mut self, path: &str) -> Result<Option<Ext4Stat>, Ext4Error> {
+        match self.resolve_path(path, true) {
+            Ok(inode) => Ok(Some(inode.stat())),
+            Err(Ext4Error::NotFound(_)) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Queries metadata for `path` without following a trailing symlink.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Ext4Error`] on malformed paths or image corruption.
+    pub fn lstat(&mut self, path: &str) -> Result<Option<Ext4Stat>, Ext4Error> {
+        match self.resolve_path(path, false) {
+            Ok(inode) => Ok(Some(inode.stat())),
+            Err(Ext4Error::NotFound(_)) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Reads the regular file at `path` (clamping to `max_bytes` when provided).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Ext4Error`] when `path` does not exist, is not a regular file,
+    /// or cannot be read.
+    pub fn read_file(
+        &mut self,
+        path: &str,
+        max_bytes: Option<u64>,
+    ) -> Result<Ext4FileData, Ext4Error> {
+        let inode = self.resolve_path(path, true)?;
+        if !inode.is_file() {
+            return Err(Ext4Error::NotAFile(path.to_owned()));
+        }
+        let limit = max_bytes.unwrap_or(u64::MAX);
+        let truncated = inode.size > limit;
+        let target_len = inode.size.min(limit);
+        let data = self.read_inode_data(&inode, target_len)?;
+        Ok(Ext4FileData { data, truncated })
+    }
+
+    /// Lists entries inside the directory at `path` sorted lexicographically by name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Ext4Error`] when `path` does not exist or is not a directory.
+    pub fn list_dir(&mut self, path: &str) -> Result<Vec<Ext4DirEntry>, Ext4Error> {
+        let dir_inode = self.resolve_path(path, true)?;
+        if !dir_inode.is_dir() {
+            return Err(Ext4Error::NotADirectory(path.to_owned()));
+        }
+        let raw_entries = self.read_dir_entries(&dir_inode)?;
+        let mut out = Vec::with_capacity(raw_entries.len());
+        for (name, child_ino) in raw_entries {
+            let child = self.read_inode(child_ino)?;
+            let stat = child.stat();
+            out.push(Ext4DirEntry {
+                name,
+                inode: child_ino,
+                is_dir: stat.is_dir,
+                is_file: stat.is_file,
+                is_symlink: stat.is_symlink,
+                size_bytes: stat.size_bytes,
+                mode: stat.mode,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Reads the link target string of a symlink at `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Ext4Error`] when `path` does not exist or is not a symlink.
+    pub fn read_symlink(&mut self, path: &str) -> Result<String, Ext4Error> {
+        let inode = self.resolve_path(path, false)?;
+        if !inode.is_symlink() {
+            return Err(Ext4Error::InvalidPath(format!(
+                "path is not a symlink: {path}"
+            )));
+        }
+        self.read_symlink_target(&inode)
+    }
+
+    fn resolve_path(&mut self, raw_path: &str, follow_final: bool) -> Result<Inode, Ext4Error> {
+        if raw_path.is_empty() || !raw_path.starts_with('/') || raw_path.as_bytes().contains(&0) {
+            return Err(Ext4Error::InvalidPath(format!(
+                "ext4 path must be a clean absolute path: {raw_path:?}"
+            )));
+        }
+        let mut queue: Vec<String> = split_clean_components(raw_path)?;
+        let mut resolved_stack: Vec<(String, u32)> = Vec::new();
+        let mut current = self.read_inode(EXT4_ROOT_INO)?;
+        let mut symlink_hops = 0_usize;
+
+        while !queue.is_empty() {
+            let comp = queue.remove(0);
+            if comp == "." || comp.is_empty() {
+                continue;
+            }
+            if comp == ".." {
+                resolved_stack.pop();
+                let parent_ino = resolved_stack.last().map_or(EXT4_ROOT_INO, |(_, ino)| *ino);
+                current = self.read_inode(parent_ino)?;
+                continue;
+            }
+            if !current.is_dir() {
+                return Err(Ext4Error::NotADirectory(raw_path.to_owned()));
+            }
+            let entries = self.read_dir_entries(&current)?;
+            let Some(&child_ino) = entries.get(&comp) else {
+                return Err(Ext4Error::NotFound(raw_path.to_owned()));
+            };
+            let child = self.read_inode(child_ino)?;
+            let is_last = queue.is_empty();
+            if child.is_symlink() && (follow_final || !is_last) {
+                symlink_hops += 1;
+                if symlink_hops > MAX_SYMLINK_DEPTH {
+                    return Err(Ext4Error::SymlinkLoop(raw_path.to_owned()));
+                }
+                let target = self.read_symlink_target(&child)?;
+                let mut target_parts = split_clean_components(&target)?;
+                if target.starts_with('/') {
+                    resolved_stack.clear();
+                    current = self.read_inode(EXT4_ROOT_INO)?;
+                }
+                target_parts.extend(queue);
+                queue = target_parts;
+            } else {
+                resolved_stack.push((comp, child_ino));
+                current = child;
+            }
+        }
+        Ok(current)
+    }
+
+    fn read_symlink_target(&mut self, inode: &Inode) -> Result<String, Ext4Error> {
+        let len = usize::try_from(inode.size).map_err(|_| {
+            Ext4Error::InvalidImage("symlink target size exceeds addressable memory".to_owned())
+        })?;
+        let bytes = if len <= 60 && (inode.blocks_lo == 0 || !inode.uses_extents()) {
+            inode.block_data[..len].to_vec()
+        } else {
+            self.read_inode_data(inode, inode.size)?
+        };
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn read_inode(&mut self, ino: u32) -> Result<Inode, Ext4Error> {
+        if ino == 0 || ino > self.sb.inodes_count {
+            return Err(Ext4Error::InvalidImage(format!(
+                "inode {ino} out of bounds (count={})",
+                self.sb.inodes_count
+            )));
+        }
+        let group = (ino - 1) / self.sb.inodes_per_group;
+        let index_in_group = (ino - 1) % self.sb.inodes_per_group;
+        let inode_table_block = self.read_group_inode_table_block(group)?;
+        let inode_offset = inode_table_block
+            .checked_mul(self.sb.block_size)
+            .and_then(|base| {
+                base.checked_add(u64::from(index_in_group) * u64::from(self.sb.inode_size))
+            })
+            .ok_or_else(|| Ext4Error::InvalidImage("inode offset overflow".to_owned()))?;
+
+        let mut buf = [0_u8; 128];
+        self.read_exact_at(inode_offset, &mut buf)?;
+
+        let mode = read_u16_le(&buf, 0x00);
+        let size_lo = read_u32_le(&buf, 0x04);
+        let blocks_lo = read_u32_le(&buf, 0x1C);
+        let flags = read_u32_le(&buf, 0x20);
+        let size_high = if (mode & S_IFMT) == S_IFREG {
+            read_u32_le(&buf, 0x6C)
+        } else {
+            0
+        };
+        let size = (u64::from(size_high) << 32) | u64::from(size_lo);
+        let mut block_data = [0_u8; 60];
+        block_data.copy_from_slice(&buf[0x28..0x64]);
+
+        Ok(Inode {
+            ino,
+            mode,
+            size,
+            blocks_lo,
+            flags,
+            block_data,
+        })
+    }
+
+    fn read_group_inode_table_block(&mut self, group: u32) -> Result<u64, Ext4Error> {
+        let gdt_offset = if self.sb.block_size == 1024 {
+            2048
+        } else {
+            self.sb.block_size
+        };
+        let desc_offset = gdt_offset
+            .checked_add(u64::from(group) * u64::from(self.sb.desc_size))
+            .ok_or_else(|| {
+                Ext4Error::InvalidImage("group descriptor offset overflow".to_owned())
+            })?;
+        let mut raw = vec![0_u8; usize::from(self.sb.desc_size)];
+        self.read_exact_at(desc_offset, &mut raw)?;
+
+        let lo = read_u32_le(&raw, 0x08);
+        let hi = if self.sb.is_64bit && raw.len() >= 0x2C {
+            read_u32_le(&raw, 0x28)
+        } else {
+            0
+        };
+        Ok((u64::from(hi) << 32) | u64::from(lo))
+    }
+
+    fn read_dir_entries(&mut self, inode: &Inode) -> Result<BTreeMap<String, u32>, Ext4Error> {
+        let dir_size = inode
+            .size
+            .min(u64::try_from(MAX_DIR_BYTES).unwrap_or(u64::MAX));
+        let data = self.read_inode_data(inode, dir_size)?;
+        let mut entries = BTreeMap::new();
+        let mut offset = 0_usize;
+        while offset + 8 <= data.len() {
+            let child_ino = read_u32_le(&data, offset);
+            let rec_len = usize::from(read_u16_le(&data, offset + 4));
+            let name_len = usize::from(data[offset + 6]);
+            if rec_len < 8 || offset + rec_len > data.len() {
+                break;
+            }
+            if child_ino != 0 && name_len > 0 && offset + 8 + name_len <= offset + rec_len {
+                let name =
+                    String::from_utf8_lossy(&data[offset + 8..offset + 8 + name_len]).into_owned();
+                if name != "." && name != ".." {
+                    entries.insert(name, child_ino);
+                }
+            }
+            offset += rec_len;
+        }
+        Ok(entries)
+    }
+
+    fn read_inode_data(&mut self, inode: &Inode, length: u64) -> Result<Vec<u8>, Ext4Error> {
+        let target_len = usize::try_from(length).map_err(|_| {
+            Ext4Error::InvalidImage("requested read length exceeds addressable memory".to_owned())
+        })?;
+        if target_len == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = vec![0_u8; target_len];
+        if inode.uses_extents() {
+            self.read_extent_node(&inode.block_data, 0, &mut out)?;
+        } else {
+            self.read_legacy_blocks(&inode.block_data, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    fn read_extent_node(
+        &mut self,
+        node_bytes: &[u8],
+        depth_guard: u16,
+        out: &mut [u8],
+    ) -> Result<(), Ext4Error> {
+        if depth_guard > MAX_EXTENT_DEPTH || node_bytes.len() < 12 {
+            return Err(Ext4Error::InvalidImage(
+                "corrupted ext4 extent tree header".to_owned(),
+            ));
+        }
+        let magic = read_u16_le(node_bytes, 0);
+        if magic != EXT4_EXTENT_MAGIC {
+            return Err(Ext4Error::InvalidImage(format!(
+                "bad extent header magic 0x{magic:04x}"
+            )));
+        }
+        let entries = usize::from(read_u16_le(node_bytes, 2));
+        let depth = read_u16_le(node_bytes, 6);
+        let max_entries = (node_bytes.len() - 12) / 12;
+        if entries > max_entries {
+            return Err(Ext4Error::InvalidImage(
+                "extent entry count exceeds node buffer".to_owned(),
+            ));
+        }
+
+        if depth == 0 {
+            for idx in 0..entries {
+                let off = 12 + idx * 12;
+                let logical_block = u64::from(read_u32_le(node_bytes, off));
+                let raw_len = read_u16_le(node_bytes, off + 4);
+                // Unwritten / preallocated extents have high bit set -> read as zeros.
+                if raw_len > 32_768 {
+                    continue;
+                }
+                let block_count = u64::from(raw_len);
+                let start_hi = u64::from(read_u16_le(node_bytes, off + 6));
+                let start_lo = u64::from(read_u32_le(node_bytes, off + 8));
+                let phys_start = (start_hi << 32) | start_lo;
+                self.copy_extent_into_buffer(logical_block, phys_start, block_count, out)?;
+            }
+        } else {
+            let block_len = usize::try_from(self.sb.block_size).unwrap_or(4096);
+            let mut child_buf = vec![0_u8; block_len];
+            for idx in 0..entries {
+                let off = 12 + idx * 12;
+                let leaf_lo = u64::from(read_u32_le(node_bytes, off + 4));
+                let leaf_hi = u64::from(read_u16_le(node_bytes, off + 8));
+                let child_block = (leaf_hi << 32) | leaf_lo;
+                let child_offset = self.checked_block_offset(child_block)?;
+                self.read_exact_at(child_offset, &mut child_buf)?;
+                self.read_extent_node(&child_buf, depth_guard + 1, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn copy_extent_into_buffer(
+        &mut self,
+        logical_block: u64,
+        phys_start: u64,
+        block_count: u64,
+        out: &mut [u8],
+    ) -> Result<(), Ext4Error> {
+        let out_len_u64 = u64::try_from(out.len()).unwrap_or(u64::MAX);
+        for rel in 0..block_count {
+            let byte_pos = logical_block
+                .saturating_add(rel)
+                .saturating_mul(self.sb.block_size);
+            if byte_pos >= out_len_u64 {
+                break;
+            }
+            let start = usize::try_from(byte_pos).unwrap_or(out.len());
+            let chunk_len =
+                usize::try_from(self.sb.block_size.min(out_len_u64 - byte_pos)).unwrap_or(0);
+            if chunk_len == 0 {
+                break;
+            }
+            let disk_offset = self.checked_block_offset(phys_start.saturating_add(rel))?;
+            self.read_exact_at(disk_offset, &mut out[start..start + chunk_len])?;
+        }
+        Ok(())
+    }
+
+    fn read_legacy_blocks(
+        &mut self,
+        block_data: &[u8; 60],
+        out: &mut [u8],
+    ) -> Result<(), Ext4Error> {
+        let mut pointers = [0_u32; 15];
+        for (i, slot) in pointers.iter_mut().enumerate() {
+            *slot = read_u32_le(block_data, i * 4);
+        }
+        let out_len_u64 = u64::try_from(out.len()).unwrap_or(u64::MAX);
+        let total_blocks = out_len_u64.div_ceil(self.sb.block_size);
+        let ptrs_per_block = self.sb.block_size / 4;
+
+        for logical_idx in 0..total_blocks {
+            let phys = if logical_idx < 12 {
+                u64::from(pointers[usize::try_from(logical_idx).unwrap_or(0)])
+            } else if logical_idx < 12 + ptrs_per_block {
+                let ind = u64::from(pointers[12]);
+                if ind == 0 {
+                    0
+                } else {
+                    self.read_u32_entry_in_block(ind, logical_idx - 12)?
+                }
+            } else if logical_idx < 12 + ptrs_per_block + ptrs_per_block * ptrs_per_block {
+                let dind = u64::from(pointers[13]);
+                if dind == 0 {
+                    0
+                } else {
+                    let rem = logical_idx - 12 - ptrs_per_block;
+                    let outer = self.read_u32_entry_in_block(dind, rem / ptrs_per_block)?;
+                    if outer == 0 {
+                        0
+                    } else {
+                        self.read_u32_entry_in_block(outer, rem % ptrs_per_block)?
+                    }
+                }
+            } else {
+                return Err(Ext4Error::Unsupported(
+                    "triple-indirect non-extent ext4 files are not supported".to_owned(),
+                ));
+            };
+            if phys == 0 {
+                continue;
+            }
+            let byte_pos = logical_idx.saturating_mul(self.sb.block_size);
+            let start = usize::try_from(byte_pos).unwrap_or(out.len());
+            let chunk_len =
+                usize::try_from(self.sb.block_size.min(out_len_u64 - byte_pos)).unwrap_or(0);
+            let disk_offset = self.checked_block_offset(phys)?;
+            self.read_exact_at(disk_offset, &mut out[start..start + chunk_len])?;
+        }
+        Ok(())
+    }
+
+    fn read_u32_entry_in_block(&mut self, block: u64, index: u64) -> Result<u64, Ext4Error> {
+        let base = self.checked_block_offset(block)?;
+        let mut raw = [0_u8; 4];
+        self.read_exact_at(base + index * 4, &mut raw)?;
+        Ok(u64::from(u32::from_le_bytes(raw)))
+    }
+
+    fn checked_block_offset(&self, block: u64) -> Result<u64, Ext4Error> {
+        if self.sb.blocks_count > 0 && block >= self.sb.blocks_count {
+            return Err(Ext4Error::InvalidImage(format!(
+                "block {block} exceeds superblock blocks_count {}",
+                self.sb.blocks_count
+            )));
+        }
+        let offset = block
+            .checked_mul(self.sb.block_size)
+            .ok_or_else(|| Ext4Error::InvalidImage("block offset overflow".to_owned()))?;
+        if offset.saturating_add(self.sb.block_size) > self.file_len {
+            return Err(Ext4Error::InvalidImage(format!(
+                "block {block} extends past end of image"
+            )));
+        }
+        Ok(offset)
+    }
+
+    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), Ext4Error> {
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.read_exact(buf)?;
+        Ok(())
+    }
+}
+
+fn split_clean_components(raw: &str) -> Result<Vec<String>, Ext4Error> {
+    let mut parts = Vec::new();
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => parts.push("..".to_owned()),
+            Component::Normal(seg) => parts.push(seg.to_string_lossy().into_owned()),
+            Component::Prefix(_) => {
+                return Err(Ext4Error::InvalidPath(format!(
+                    "unsupported path prefix in {raw:?}"
+                )));
+            }
+        }
+    }
+    Ok(parts)
+}
+
+fn read_u16_le(buf: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes([buf[offset], buf[offset + 1]])
+}
+
+fn read_u32_le(buf: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes([
+        buf[offset],
+        buf[offset + 1],
+        buf[offset + 2],
+        buf[offset + 3],
+    ])
+}
+
+#[cfg(test)]
+pub(crate) mod test_helpers {
+    use std::fs;
+    use std::path::Path;
+
+    /// Writes a minimal, spec-valid 4 KiB-block ext4 image containing:
+    /// - `/` (inode 2): `etc/`, `workspace/`, `link_to_readme` -> `/workspace/README.md`
+    /// - `/etc` (inode 12): `os-release` (inode 13, `"NAME=MaboxExt4\n"`)
+    /// - `/workspace` (inode 14): `README.md` (inode 15, multi-block 6000-byte extent file)
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn write_sample_ext4_image(path: &Path) {
+        const BLOCK_SIZE: usize = 4096;
+        const TOTAL_BLOCKS: usize = 32;
+        const INODE_SIZE: usize = 256;
+        const INODE_TABLE_BLOCK: usize = 3;
+
+        let mut img = vec![0_u8; TOTAL_BLOCKS * BLOCK_SIZE];
+
+        // --- Superblock at byte offset 1024 ---
+        let sb = &mut img[1024..2048];
+        put_u32(sb, 0x00, 64); // s_inodes_count
+        put_u32(sb, 0x04, u32::try_from(TOTAL_BLOCKS).unwrap_or(32)); // s_blocks_count_lo
+        put_u32(sb, 0x18, 2); // s_log_block_size (1024 << 2 = 4096)
+        put_u32(sb, 0x20, u32::try_from(TOTAL_BLOCKS).unwrap_or(32)); // s_blocks_per_group
+        put_u32(sb, 0x28, 64); // s_inodes_per_group
+        put_u16(sb, 0x38, 0xEF53); // s_magic
+        put_u32(sb, 0x4C, 1); // s_rev_level = EXT2_DYNAMIC_REV
+        put_u16(sb, 0x58, u16::try_from(INODE_SIZE).unwrap_or(256)); // s_inode_size
+        put_u32(sb, 0x60, 0x0042 | 0x0080); // FILETYPE | EXTENTS | 64BIT
+        put_u16(sb, 0xFE, 64); // s_desc_size
+
+        // --- Group Descriptor 0 at block 1 (offset 4096) ---
+        let gd = &mut img[BLOCK_SIZE..BLOCK_SIZE + 64];
+        put_u32(gd, 0x08, u32::try_from(INODE_TABLE_BLOCK).unwrap_or(3)); // bg_inode_table_lo
+
+        // Helper to write an inode with a single leaf extent.
+        let write_extent_inode =
+            |img: &mut [u8], ino: usize, mode: u16, size: u64, start_block: u32, block_len: u16| {
+                let off = INODE_TABLE_BLOCK * BLOCK_SIZE + (ino - 1) * INODE_SIZE;
+                let node = &mut img[off..off + INODE_SIZE];
+                put_u16(node, 0x00, mode);
+                put_u32(node, 0x04, u32::try_from(size & 0xFFFF_FFFF).unwrap_or(0));
+                put_u32(node, 0x1C, u32::from(block_len) * 8); // i_blocks (512-byte sectors)
+                put_u32(node, 0x20, 0x0008_0000); // EXT4_EXTENTS_FL
+                put_u32(node, 0x6C, u32::try_from(size >> 32).unwrap_or(0));
+                // Extent header at 0x28: magic=0xF30A, entries=1, max=4, depth=0
+                put_u16(node, 0x28, 0xF30A);
+                put_u16(node, 0x2A, 1);
+                put_u16(node, 0x2C, 4);
+                put_u16(node, 0x2E, 0);
+                // Extent 0 at 0x34: ee_block=0, ee_len, ee_start_hi=0, ee_start_lo
+                put_u32(node, 0x34, 0);
+                put_u16(node, 0x38, block_len);
+                put_u16(node, 0x3A, 0);
+                put_u32(node, 0x3C, start_block);
+            };
+
+        let write_dir_block = |img: &mut [u8], block: usize, entries: &[(u32, u8, &str)]| {
+            let blk = &mut img[block * BLOCK_SIZE..(block + 1) * BLOCK_SIZE];
+            let mut pos = 0_usize;
+            for (idx, &(ino, ftype, name)) in entries.iter().enumerate() {
+                let name_bytes = name.as_bytes();
+                let is_last = idx + 1 == entries.len();
+                let raw_len = (8 + name_bytes.len()).next_multiple_of(4);
+                let rec_len = if is_last { BLOCK_SIZE - pos } else { raw_len };
+                put_u32(blk, pos, ino);
+                put_u16(blk, pos + 4, u16::try_from(rec_len).unwrap_or(8));
+                blk[pos + 6] = u8::try_from(name_bytes.len()).unwrap_or(0);
+                blk[pos + 7] = ftype;
+                blk[pos + 8..pos + 8 + name_bytes.len()].copy_from_slice(name_bytes);
+                pos += rec_len;
+            }
+        };
+
+        // Block 10: `/` directory (inodes 12=etc, 14=workspace, 16=link_to_readme)
+        write_extent_inode(&mut img, 2, 0x41ED, 4096, 10, 1);
+        write_dir_block(
+            &mut img,
+            10,
+            &[
+                (2, 2, "."),
+                (2, 2, ".."),
+                (12, 2, "etc"),
+                (14, 2, "workspace"),
+                (16, 7, "link_to_readme"),
+            ],
+        );
+
+        // Block 11: `/etc` directory (inode 13=os-release)
+        write_extent_inode(&mut img, 12, 0x41ED, 4096, 11, 1);
+        write_dir_block(
+            &mut img,
+            11,
+            &[(12, 2, "."), (2, 2, ".."), (13, 1, "os-release")],
+        );
+
+        // Block 12: `/etc/os-release`
+        let os_release = b"NAME=MaboxExt4\n";
+        write_extent_inode(
+            &mut img,
+            13,
+            0x81A4,
+            u64::try_from(os_release.len()).unwrap_or(0),
+            12,
+            1,
+        );
+        img[12 * BLOCK_SIZE..12 * BLOCK_SIZE + os_release.len()].copy_from_slice(os_release);
+
+        // Block 13: `/workspace` directory (inode 15=README.md)
+        write_extent_inode(&mut img, 14, 0x41ED, 4096, 13, 1);
+        write_dir_block(
+            &mut img,
+            13,
+            &[(14, 2, "."), (2, 2, ".."), (15, 1, "README.md")],
+        );
+
+        // Blocks 14..16: `/workspace/README.md` (6000 bytes spanning 2 blocks)
+        let mut readme = vec![b'M'; 6000];
+        readme[0..11].copy_from_slice(b"HELLO-EXT4\n");
+        readme[5995..6000].copy_from_slice(b"-END\n");
+        write_extent_inode(&mut img, 15, 0x81A4, 6000, 14, 2);
+        img[14 * BLOCK_SIZE..14 * BLOCK_SIZE + 6000].copy_from_slice(&readme);
+
+        // Inode 16: fast inline symlink `/link_to_readme` -> `/workspace/README.md`
+        let target = b"/workspace/README.md";
+        let sym_off = INODE_TABLE_BLOCK * BLOCK_SIZE + (16 - 1) * INODE_SIZE;
+        let sym = &mut img[sym_off..sym_off + INODE_SIZE];
+        put_u16(sym, 0x00, 0xA1FF); // S_IFLNK | 0777
+        put_u32(sym, 0x04, u32::try_from(target.len()).unwrap_or(0));
+        put_u32(sym, 0x1C, 0); // i_blocks = 0 -> fast inline symlink
+        sym[0x28..0x28 + target.len()].copy_from_slice(target);
+
+        fs::write(path, img).expect("write sample ext4 image");
+    }
+
+    fn put_u16(buf: &mut [u8], off: usize, val: u16) {
+        buf[off..off + 2].copy_from_slice(&val.to_le_bytes());
+    }
+
+    fn put_u32(buf: &mut [u8], off: usize, val: u32) {
+        buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    #[test]
+    fn ext4_reader_reads_dirs_multiblock_files_and_symlinks_without_mount() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let img_path = std::env::temp_dir().join(format!(
+            "mabox-ext4-reader-{}-{stamp}.ext4",
+            std::process::id()
+        ));
+        test_helpers::write_sample_ext4_image(&img_path);
+
+        let mut reader = Ext4Reader::open(&img_path).expect("open ext4");
+        assert_eq!(reader.block_size(), 4096);
+
+        let root_entries = reader.list_dir("/").expect("list /");
+        let names: Vec<&str> = root_entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["etc", "link_to_readme", "workspace"]);
+
+        let os_rel = reader.read_file("/etc/os-release", None).expect("read");
+        assert_eq!(os_rel.data, b"NAME=MaboxExt4\n");
+        assert!(!os_rel.truncated);
+
+        // Multi-block file read + truncation limit.
+        let readme = reader
+            .read_file("/workspace/README.md", None)
+            .expect("read multiblock");
+        assert_eq!(readme.data.len(), 6000);
+        assert!(readme.data.starts_with(b"HELLO-EXT4\n"));
+        assert!(readme.data.ends_with(b"-END\n"));
+
+        let short = reader
+            .read_file("/workspace/README.md", Some(11))
+            .expect("truncated read");
+        assert_eq!(short.data, b"HELLO-EXT4\n");
+        assert!(short.truncated);
+
+        // Symlink resolution & lstat.
+        let via_link = reader
+            .read_file("/link_to_readme", Some(11))
+            .expect("read through symlink");
+        assert_eq!(via_link.data, b"HELLO-EXT4\n");
+        let lstat = reader
+            .lstat("/link_to_readme")
+            .expect("lstat")
+            .expect("exists");
+        assert!(lstat.is_symlink);
+        assert_eq!(
+            reader.read_symlink("/link_to_readme").expect("readlink"),
+            "/workspace/README.md"
+        );
+
+        assert!(reader.stat("/does/not/exist").expect("stat").is_none());
+        let _ = std::fs::remove_file(&img_path);
+    }
+}

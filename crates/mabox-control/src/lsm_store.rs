@@ -3219,6 +3219,14 @@ impl LsmStore {
                         expected_fence: current.item.fence_token,
                     });
                 }
+                if current.item.observed == SandboxStateWire::Paused
+                    && event.observed == SandboxStateWire::Dormant
+                {
+                    return Operation::Abort(ControlError::InvalidNodeState(
+                        "cannot transition directly from Paused to Dormant; resume or discard memory checkpoint first"
+                            .into(),
+                    ));
+                }
                 let mut updated = current.item.clone();
                 updated.observed = event.observed;
                 if event.error.is_some() {
@@ -3227,6 +3235,7 @@ impl LsmStore {
                         SandboxStateWire::Paused => updated.desired = DesiredState::Paused,
                         SandboxStateWire::Stopped => updated.desired = DesiredState::Stopped,
                         SandboxStateWire::Creating
+                        | SandboxStateWire::Dormant
                         | SandboxStateWire::Stopping
                         | SandboxStateWire::Failed => {}
                     }

@@ -525,6 +525,39 @@ pub fn publish_local_volume_dir_to_cas(
     Ok(digest_hex)
 }
 
+/// Archives a directory tree deterministically into a `tar` file at `tar_path`.
+///
+/// # Errors
+///
+/// Returns a descriptive error on I/O or archive failure.
+pub(crate) fn pack_directory_to_tar(src_dir: &Path, tar_path: &Path) -> Result<(), String> {
+    if !src_dir.is_dir() {
+        return Err(format!(
+            "source directory {} does not exist",
+            src_dir.display()
+        ));
+    }
+    let file = fs::File::create(tar_path)
+        .map_err(|err| format!("create tar {}: {err}", tar_path.display()))?;
+    let mut builder = tar::Builder::new(file);
+    append_volume_dir_to_tar(&mut builder, src_dir, Path::new(""))?;
+    builder
+        .finish()
+        .map_err(|err| format!("finish tar {}: {err}", tar_path.display()))?;
+    Ok(())
+}
+
+/// Safely unpacks a `tar` file into `dest_dir` with strict zip-slip path validation.
+///
+/// # Errors
+///
+/// Returns a descriptive error on path traversal or I/O failure.
+pub(crate) fn unpack_directory_from_tar(tar_path: &Path, dest_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dest_dir)
+        .map_err(|err| format!("create unpack destination {}: {err}", dest_dir.display()))?;
+    unpack_volume_tar_safely(tar_path, dest_dir)
+}
+
 fn append_volume_dir_to_tar<W: io::Write>(
     builder: &mut tar::Builder<W>,
     dir: &Path,

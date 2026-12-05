@@ -68,3 +68,23 @@
 | **L1 `crun` + 按租户专属云 VM（本 ADR）** | 任意廉价云 VM（AMD/ARM Spot，无 KVM） | **硬件级跨租户（外层云 VM）** + 容器级同租户 | 同租户热机 `20–50ms`；首台冷机 `15–25s` | 低（`~0.50×`，活跃租户摊薄后） | 付费/中大型租户 CI、任意 OCI HTTP Serverless、无 KVM 区域 |
 | **L2 `gVisor` (`runsc` + `--nvproxy`)** | 无 KVM 云 VM / GPU 节点 | 用户态内核强多租户 | `80–250ms` | 中（`~0.75×`） | 无 KVM 多租户混跑、NVIDIA GPU Serverless 推理 |
 | **L3 `Firecracker` MicroVM** | KVM / 嵌套虚拟化 / 裸金属 | 硬件虚拟化每实例独立内核 | Golden Snapshot `15–50ms` | 基准（`1.0×`） | 公网海量长尾免费租户、开源外部 PR CI、DinD / 内存快照 Fork |
+
+---
+
+## 6. 引擎无关优化底座（`engine_kit` / `EnginePlatform`）
+
+为避免 Firecracker（L3）上积累的节点级优化与特定运行时强耦合，以及保证后续新增任何引擎（如 `kata`、`youki`、`libkrun`）**开箱即用**获得同等生产性能与韧性，`mabox-node` 将所有非 KVM 专属优化抽离为可组合底座 `crates/mabox-node/src/engine_kit/`：
+
+| 底座组件 | 迁移自 Firecracker 的优化 | 覆盖运行时 | 核心能力 |
+|---|---|---|---|
+| `engine_kit::net_pool::VethSlotPool` | ADR-013 PR D（TAP 池 + 单表 `nftables`） | `crun`、`gVisor`、未来 OCI 引擎 | 单表 `table inet mbx_<tag>_fw`、无条件丢弃 `169.254.169.254` IMDS、后台预热 `(netns, veth)` 槽位实现 O(1) 获取与异步回收、`reserve_slot` 支持 Track A 接管防冲突 |
+| `engine_kit::reattach::DetachedSandboxLedger` | ADR-012 Track A 热升级 0ms 接管 | `crun`、`gVisor`、未来 detached 引擎 | 原子持久化 `<work_dir>/reattach/<id>.json`，与 `KillMode=process` 配合在 `mabox-node-agent` 热重启期间零中断保留在运容器（自动回填 CPU/内存/GPU/网络槽位，有进程内代理的实例 Fail-Closed） |
+| `engine_kit::resources` | `cpu_pinning.rs` + ADR-013 PR B（语义 Preset + Balloon） | `crun`、`gVisor`、`Isolate` | SMT/NUMA 物理核绑核（OCI `cpuset.cpus`/`cpuset.mems` 或进程亲和性）、`cgroup v2` `memory.high` 软超卖与 Linux 6.1+ `memory.reclaim` 主动回收、`HostPreset`（`balanced`/`agent_density`/`ci_dedicated`）零配置解析 |
+| `engine_kit::async_cas::AsyncCasWriteback` | ADR-013 PR C（本地先落盘 + WAL 异步远端回写） | `crun`、`gVisor`、未来引擎 | `<10ms` 本地 CAS 提交（`put_file_local_only`）+ GC Pin + `<storage>/pending_engine_uploads/` 崩溃恢复 WAL + 后台指数退避上传（`publish_local_blob_remote`），同时加速 Durable Volume、L2 `runsc checkpoint` 跨节点恢复与 L1 `upperdir` Disk-Only Snapshot |
+| `engine_kit::oci_rootfs` | 真实 GCP 验证修复 + PR #66 `mabox-vfs` | `crun`、`gVisor`、未来 OCI 引擎 | 统一 `overlayfs` CoW / reflink 回退、ELF `PT_INTERP` 静态 `mabox-pause` 校验、可选 `mabox-vfs` `MountKind::OciImage` 懒加载 `lowerdir`、便携 `upperdir` 仅磁盘快照 |
+
+### 新增一个运行时引擎的最小接入契约
+
+1. 在引擎结构体中嵌入一个 `EnginePlatform`（通过 `EnginePlatformConfig::new(tag, backend_kind, work_dir, storage)` 创建，按需挂载 `VethPoolConfig`）。
+2. 在启动路径调用 `platform.acquire_network`、`platform.pin_cpus`、`platform.cgroup_memory_high_bytes`、`platform.record_detached`，在销毁路径调用 `platform.release_network`、`platform.remove_detached`、`platform.publish_volume_dir_async`。
+3. 在 `ManagedRuntime` 中转发 `reattach_sandboxes_matching`、`cleanup_orphans_skipping`、`prepare_for_upgrade`，并在 `mabox-node-agent` 中复用 `resolve_engine_host_settings(backend)`，即可自动接入全套零配置预设、热升级接管、网络池、绑核与异步 CAS 回写。

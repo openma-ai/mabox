@@ -1,0 +1,444 @@
+//! Engine-agnostic runtime optimization platform (`engine_kit`).
+//!
+//! Previously, production optimizations such as pre-allocated network slot
+//! pools, single-table host `nftables`, SMT/NUMA CPU pinning, `cgroup v2`
+//! soft overcommit, non-blocking local-first CAS writeback with WAL, and
+//! Track A 0 ms hot-upgrade reattach lived only inside the Firecracker backend.
+//!
+//! `engine_kit` extracts every non-KVM optimization into composable primitives
+//! unified behind [`EnginePlatform`]:
+//! - [`net_pool::VethSlotPool`]: O(1) pre-warmed `(netns, veth)` slot pool +
+//!   single-table host `nftables` with unconditional cloud IMDS drop.
+//! - [`reattach::DetachedSandboxLedger`]: atomic per-sandbox Track A reattach
+//!   ledger for 0 ms interruption `mabox-node-agent` hot reloads.
+//! - [`resources::EngineCpuPinPool`] & [`resources::EngineHostPresetConfig`]:
+//!   SMT/NUMA physical core pinning, `cgroup v2` `memory.high` /
+//!   `memory.reclaim`, and zero-config semantic host presets.
+//! - [`async_cas::AsyncCasWriteback`]: <10 ms local-first CAS commits with
+//!   crash-safe WAL and bounded background remote upload for volumes and
+//!   checkpoints.
+//! - [`oci_rootfs`]: unified `overlayfs` `CoW` layering, lazy `mabox-vfs` OCI
+//!   `lowerdir` integration, `PT_INTERP`-safe static `mabox-pause` discovery,
+//!   and portable `upperdir` disk-only snapshots.
+//!
+//! ## Adding a New Sandbox Engine
+//! Any new runtime backend (e.g. `kata`, `youki`, `libkrun`) embeds a single
+//! [`EnginePlatform`] initialized via [`EnginePlatform::new`], and immediately
+//! inherits all five optimization pillars without re-implementing networking,
+//! firewalls, CPU pinning, async storage writeback, or hot-upgrade reattach.
+
+pub mod async_cas;
+pub mod net_pool;
+pub mod oci_rootfs;
+pub mod reattach;
+pub mod resources;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use mabox_control::NetworkPolicy;
+use mabox_storage::{Digest, LayerStore};
+
+pub use async_cas::{AsyncCasStats, AsyncCasWriteback, PendingEngineUpload};
+pub use net_pool::{
+    VethPoolBackend, VethPoolConfig, VethSlotAttachment, VethSlotPool, VethSlotPoolStats,
+};
+pub use oci_rootfs::{
+    UpperdirSnapshotManifest, attach_lazy_oci_vfs_lowerdir, clone_tree_cow,
+    copy_tree_cow_with_hides, discover_static_pause_bin, is_dynamically_linked_linux_elf,
+    materialize_overlay_or_cow, restore_overlay_upperdir, snapshot_overlay_upperdir,
+    unmount_overlay_if_mounted,
+};
+pub use reattach::{DetachedSandboxLedger, DetachedSandboxRecord, ReattachScanResult};
+pub use resources::{
+    EngineCpuPinPool, EngineHostPresetConfig, PinnedEngineCpus, apply_cgroup_v2_memory_high,
+    compute_cgroup_memory_high, trigger_cgroup_v2_memory_reclaim,
+};
+
+use crate::{HostPreset, RuntimeBackendKind};
+
+/// Construction configuration for [`EnginePlatform`].
+#[derive(Clone, Debug)]
+pub struct EnginePlatformConfig {
+    /// Short engine identifier (`"crun"`, `"gvisor"`, `"isolate"`, `"kata"`, ...).
+    pub engine_tag: String,
+    /// Runtime backend kind used to resolve semantic [`EngineHostPresetConfig`] defaults.
+    pub backend_kind: RuntimeBackendKind,
+    /// Per-engine working directory (`<work_dir>/reattach`, `<work_dir>/volumes`, etc.).
+    pub work_dir: PathBuf,
+    /// Shared node-local (+ optional remote) CAS store.
+    pub storage: LayerStore,
+    /// Optional pre-warmed `netns` + `veth` + single-table `nftables` pool config.
+    /// `None` for engines that do not allocate per-sandbox `veth` namespaces
+    /// (such as host-network or L0 process `Isolate`).
+    pub net_pool: Option<VethPoolConfig>,
+    /// Semantic host preset (`Balanced`, `AgentDensity`, `CiDedicated`).
+    pub host_preset: HostPreset,
+    /// Optional override for physical core pinning (`None` inherits `host_preset`).
+    pub pin_physical_cores: Option<bool>,
+    /// Optional override for `cgroup v2` soft memory high-watermark percentage
+    /// (`None` inherits `host_preset`).
+    pub cgroup_memory_high_pct: Option<u8>,
+}
+
+impl EnginePlatformConfig {
+    /// Builds a minimal configuration with zero-config semantic defaults for
+    /// `backend_kind` and `host_preset`.
+    #[must_use]
+    pub fn new(
+        engine_tag: impl Into<String>,
+        backend_kind: RuntimeBackendKind,
+        work_dir: impl Into<PathBuf>,
+        storage: LayerStore,
+    ) -> Self {
+        Self {
+            engine_tag: engine_tag.into(),
+            backend_kind,
+            work_dir: work_dir.into(),
+            storage,
+            net_pool: None,
+            host_preset: HostPreset::Balanced,
+            pin_physical_cores: None,
+            cgroup_memory_high_pct: None,
+        }
+    }
+}
+
+/// Composable engine platform bundling all five Firecracker-grade node
+/// optimizations for any sandbox runtime backend.
+#[derive(Debug)]
+pub struct EnginePlatform {
+    engine_tag: String,
+    work_dir: PathBuf,
+    storage: LayerStore,
+    net_pool: Option<Arc<VethSlotPool>>,
+    reattach_ledger: DetachedSandboxLedger,
+    async_cas: AsyncCasWriteback,
+    cpu_pins: Option<EngineCpuPinPool>,
+    preset: EngineHostPresetConfig,
+}
+
+impl EnginePlatform {
+    /// Initializes an [`EnginePlatform`] from `config`, starting the background
+    /// network pre-warmer (if configured) and replaying any crash-surviving
+    /// async CAS WAL entries.
+    #[must_use]
+    pub fn new(config: EnginePlatformConfig) -> Self {
+        let mut preset = EngineHostPresetConfig::resolve(config.backend_kind, config.host_preset);
+        if let Some(pin) = config.pin_physical_cores {
+            preset.pin_physical_cores = pin;
+        }
+        if let Some(pct) = config.cgroup_memory_high_pct {
+            preset.cgroup_memory_high_pct = if pct == 0 { 0 } else { pct.clamp(10, 99) };
+        }
+
+        let net_pool = config.net_pool.map(|cfg| Arc::new(VethSlotPool::new(cfg)));
+        let reattach_ledger = DetachedSandboxLedger::new(&config.work_dir);
+        let async_cas = AsyncCasWriteback::new(config.storage.clone());
+        let cpu_pins = preset
+            .pin_physical_cores
+            .then(EngineCpuPinPool::detect_host);
+
+        Self {
+            engine_tag: config.engine_tag,
+            work_dir: config.work_dir,
+            storage: config.storage,
+            net_pool,
+            reattach_ledger,
+            async_cas,
+            cpu_pins,
+            preset,
+        }
+    }
+
+    /// Returns this engine's short identifier (`"crun"`, `"gvisor"`, etc.).
+    #[must_use]
+    pub fn engine_tag(&self) -> &str {
+        &self.engine_tag
+    }
+
+    /// Returns the engine working directory.
+    #[must_use]
+    pub fn work_dir(&self) -> &Path {
+        &self.work_dir
+    }
+
+    /// Returns the underlying [`LayerStore`].
+    #[must_use]
+    pub fn storage(&self) -> &LayerStore {
+        &self.storage
+    }
+
+    /// Returns the resolved semantic host preset parameters.
+    #[must_use]
+    pub const fn preset(&self) -> EngineHostPresetConfig {
+        self.preset
+    }
+
+    /// Returns the optional pre-warmed [`VethSlotPool`].
+    #[must_use]
+    pub fn net_pool(&self) -> Option<&Arc<VethSlotPool>> {
+        self.net_pool.as_ref()
+    }
+
+    /// Returns the Track A [`DetachedSandboxLedger`].
+    #[must_use]
+    pub fn reattach_ledger(&self) -> &DetachedSandboxLedger {
+        &self.reattach_ledger
+    }
+
+    /// Returns the asynchronous local-first CAS writeback coordinator.
+    #[must_use]
+    pub fn async_cas(&self) -> &AsyncCasWriteback {
+        &self.async_cas
+    }
+
+    /// Returns the optional SMT/NUMA physical core pinning pool.
+    #[must_use]
+    pub fn cpu_pins(&self) -> Option<&EngineCpuPinPool> {
+        self.cpu_pins.as_ref()
+    }
+
+    /// Acquires a pre-warmed (or freshly provisioned) `(netns, veth)` slot with
+    /// single-table `nftables` firewall rules applied.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string when networking pool is not configured or slot
+    /// provisioning fails.
+    pub fn acquire_network(
+        &self,
+        policy: &NetworkPolicy,
+        proxy_port: Option<u16>,
+        bundle_dir: &Path,
+    ) -> Result<VethSlotAttachment, String> {
+        let pool = self.net_pool.as_ref().ok_or_else(|| {
+            format!(
+                "engine {:?} has no configured VethSlotPool",
+                self.engine_tag
+            )
+        })?;
+        pool.acquire(policy, proxy_port, bundle_dir)
+    }
+
+    /// Resets and asynchronously recycles a slot back into the warm pool.
+    pub fn release_network(&self, attachment: &VethSlotAttachment) {
+        if let Some(pool) = &self.net_pool {
+            pool.release(attachment);
+        }
+    }
+
+    /// Marks an existing slot index as in-use during Track A hot-upgrade
+    /// reattach so future launches never collide with live containers.
+    pub fn reserve_reattached_slot(&self, slot: u32) {
+        if let Some(pool) = &self.net_pool {
+            pool.reserve_slot(slot);
+        }
+    }
+
+    /// Allocates `physical_cores` SMT-clean physical cores when CPU pinning is
+    /// enabled by the host preset or explicit configuration.
+    #[must_use]
+    pub fn pin_cpus(&self, cpu_millicores: u32) -> Option<PinnedEngineCpus> {
+        let pool = self.cpu_pins.as_ref()?;
+        let cores = usize::try_from(cpu_millicores.div_ceil(1000))
+            .unwrap_or(1)
+            .max(1);
+        pool.allocate(cores)
+    }
+
+    /// Computes the OCI `cgroup v2` `memory.high` soft limit in bytes (if
+    /// enabled by the resolved preset or override).
+    #[must_use]
+    pub fn cgroup_memory_high_bytes(&self, memory_limit_bytes: u64) -> Option<u64> {
+        compute_cgroup_memory_high(memory_limit_bytes, self.preset.cgroup_memory_high_pct)
+    }
+
+    /// Persists a Track A detached sandbox record atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`std::io::Error`] if writing the ledger record fails.
+    pub fn record_detached(&self, record: &DetachedSandboxRecord) -> std::io::Result<()> {
+        self.reattach_ledger.record(record)
+    }
+
+    /// Removes a Track A detached sandbox record when a sandbox is destroyed.
+    pub fn remove_detached(&self, sandbox_id: &str) {
+        self.reattach_ledger.remove(sandbox_id);
+    }
+
+    /// Commits a directory-backed writable volume locally into CAS and enqueues
+    /// background remote replication.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error string on packing or local CAS failure.
+    pub fn publish_volume_dir_async(
+        &self,
+        volume_id: &str,
+        vol_dir: &Path,
+    ) -> Result<String, String> {
+        self.async_cas
+            .publish_volume_dir_async(&self.work_dir, volume_id, vol_dir)
+    }
+
+    /// Commits an arbitrary directory (e.g., `runsc checkpoint` directory or
+    /// `overlayfs` `upperdir`) locally into CAS and schedules background remote
+    /// replication.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error string on packing or local CAS failure.
+    pub fn publish_dir_async(&self, label: &str, src_dir: &Path) -> Result<Digest, String> {
+        let staging = self.work_dir.join(".cas-staging");
+        self.async_cas.publish_dir_async(label, src_dir, &staging)
+    }
+
+    /// Hydrates a directory from local or remote CAS.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error string on CAS fetch or tar unpack failure.
+    pub fn hydrate_dir_from_cas(&self, digest: &Digest, dest_dir: &Path) -> Result<(), String> {
+        self.async_cas.hydrate_dir_from_cas(digest, dest_dir)
+    }
+
+    /// Waits for all pending background remote CAS uploads to finish.
+    pub fn flush_async_uploads(&self, timeout: Duration) -> bool {
+        self.async_cas.flush_all(timeout)
+    }
+
+    /// Gracefully stops background pool & writeback workers.
+    pub fn shutdown(&self) {
+        if let Some(pool) = &self.net_pool {
+            pool.shutdown();
+        }
+        self.async_cas.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mabox_storage::{
+        ArtifactBackend, FilesystemObjectStore, LayerStoreConfig, ObjectArtifactBackend,
+    };
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-engine-platform-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn minimal_new_engine_gets_all_five_optimizations_out_of_the_box() {
+        let dir = temp_dir("mock-engine");
+        let remote: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(
+            FilesystemObjectStore::new(dir.join("remote")),
+        ));
+        let storage = LayerStore::with_backend(
+            dir.join("cas"),
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        );
+
+        let mut cfg = EnginePlatformConfig::new(
+            "kata-demo",
+            RuntimeBackendKind::Crun,
+            dir.join("work"),
+            storage,
+        );
+        cfg.host_preset = HostPreset::AgentDensity;
+        cfg.pin_physical_cores = Some(true);
+        cfg.net_pool = Some(VethPoolConfig {
+            engine_tag: "kata".to_owned(),
+            iface_prefix: "mbxk".to_owned(),
+            subnet_prefix: (10, 202),
+            nft_table: "mbx_kata_fw".to_owned(),
+            prewarm_target: 2,
+            max_slots: 64,
+            backend: VethPoolBackend::DryRun,
+        });
+
+        let platform = EnginePlatform::new(cfg);
+
+        // 1. Pre-warmed netns + single-table nftables slot acquisition.
+        let bundle = dir.join("work/bundles/sb-1");
+        fs::create_dir_all(&bundle).expect("mkdir bundle");
+        let net = platform
+            .acquire_network(&NetworkPolicy::default(), Some(18080), &bundle)
+            .expect("acquire pooled slot");
+        assert_eq!(net.nft_table, "mbx_kata_fw");
+        let rules = fs::read_to_string(&net.ruleset_path).expect("read nft rules");
+        assert!(rules.contains("169.254.169.254"));
+
+        // 2. SMT/NUMA CPU pinning + cgroup v2 soft memory overcommit.
+        let cpus = platform.pin_cpus(1000).expect("pin 1 core");
+        assert_ne!(cpus.cpuset_cpus(), "");
+        assert_eq!(
+            platform.cgroup_memory_high_bytes(1024 * 1024 * 1024),
+            Some(80 * 1024 * 1024 * 1024 / 100)
+        );
+
+        // 3. Track A 0ms hot-upgrade reattach ledger.
+        let rec = DetachedSandboxRecord {
+            sandbox_id: "sb-1".to_owned(),
+            engine: "kata-demo".to_owned(),
+            tenant: Some("tenant-a".to_owned()),
+            bundle_dir: bundle.clone(),
+            rootfs_dir: bundle.join("rootfs"),
+            overlay_mounted: false,
+            net_slot: Some(net.slot),
+            host_ip: Some(net.host_ip),
+            container_ip: Some(net.container_ip),
+            netns_name: Some(net.netns_name.clone()),
+            host_veth: Some(net.host_veth.clone()),
+            container_veth: Some(net.container_veth.clone()),
+            nft_table: Some(net.nft_table.clone()),
+            proxy_port: Some(18080),
+            share_host_network: false,
+            pinned_cpus: cpus.logical_cpus().to_vec(),
+            cpu_millicores: 1000,
+            memory_mib: 512,
+            allocated_gpus: Vec::new(),
+            writable_volumes: Vec::new(),
+            service_port: None,
+            nvproxy_enabled: false,
+            started_unix_ms: 1,
+        };
+        platform.record_detached(&rec).expect("record detached");
+        let scan = platform
+            .reattach_ledger()
+            .scan(|id| id == "sb-1", |_| true)
+            .expect("scan reattach ledger");
+        assert_eq!(scan.live.len(), 1);
+
+        // 4. Async local-first CAS commit + remote replication.
+        let vol_dir = dir.join("work/volumes/data");
+        fs::create_dir_all(&vol_dir).expect("mkdir vol");
+        fs::write(vol_dir.join("hello.txt"), b"from-kata").expect("write vol");
+        let digest = platform
+            .publish_volume_dir_async("data", &vol_dir)
+            .expect("publish vol async");
+        assert_eq!(digest.len(), 64);
+        assert!(platform.flush_async_uploads(Duration::from_secs(5)));
+
+        // 5. Async slot recycle & clean shutdown.
+        platform.release_network(&net);
+        platform.remove_detached("sb-1");
+        platform.shutdown();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

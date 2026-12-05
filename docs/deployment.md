@@ -70,18 +70,15 @@ Build and publish the runtime artifact image with
 `deploy/images/Dockerfile.artifacts`, then pin `artifacts.image.digest` for a
 repeatable rollout.
 
-The cloud storage contract is mandatory for the cloud profile. Set
-`storage.backend=object` and provide `storage.objectStore.provider` (`gcs`, `s3`,
-or `oss`), an endpoint, bucket, and region. The `gcs` provider uses the native
-Google Cloud Rust client with Application Default Credentials. In GKE, bind the
-chart ServiceAccount to a Google service account with Workload Identity and
-grant that identity access to the bucket. Credentials may come from a dedicated
-`storage.objectStore.credentialsSecret` with keys configured by
-`accessKeyIdKey`, `secretAccessKeyKey`, and `sessionTokenKey`. The node image includes a synchronous S3-compatible adapter for S3,
-OSS, and MinIO endpoints. Those providers use the configured access and secret
-keys or an AWS-compatible credential chain. Access and secret keys must be
-supplied together. A `file://` endpoint remains available for shared-filesystem
-migration tests.
+The cloud profile supports three artifact storage modes depending on your cluster infrastructure:
+
+1. **Remote object storage (`storage.backend=object`, `provider=gcs|s3|oss`)**: Set `storage.objectStore.endpoint`, `bucket`, and `region`. The `gcs` provider uses the native Google Cloud Rust client with Application Default Credentials (Workload Identity in GKE). S3, OSS, and MinIO endpoints use `storage.objectStore.credentialsSecret` (or an AWS-compatible credential chain). Access and secret keys must be supplied together.
+2. **OSS-free shared POSIX filesystem (`storage.backend=object`, `provider=file`, `endpoint=file:///mnt/shared/mabox-cas`)**: Ideal for clusters with Lustre, CPFS, 3FS, JuiceFS, Weka, or high-speed NFS already mounted across workers. No object-store credentials or bucket are required. Workers hydrate immutable blobs via `FilesystemObjectStore::new_local_fast` (retaining `fsync` on `put`, skipping redundant `fsync` on local cache `get`) and serve chunked lazy UFFD restores via native `pread` (`get_range`) while keeping `MABOX_STATE_DIR` writable rootfs layers strictly on node-local NVMe (XFS `reflink=1`).
+3. **OSS-free node-local storage (`storage.backend=local`)**: Runs multi-node clusters with zero external object-store credentials or shared mounts, using each worker's local NVMe CAS (best paired with pre-staged rootfs images, `MABOX_SHUTDOWN_CHECKPOINT=false` on disposable RL worker pools, and intra-cluster peer transfer).
+
+### Allowlisted Pre-Built Rootfs Directories (`MABOX_ALLOWED_ROOTFS_DIRS`)
+
+In addition to `artifacts.rootfsMountPath` (`/rootfs.ext4`), profile `rootfs_ref`, and `cas://<sha256>` templates, you can set `artifacts.allowedRootfsDirs` (rendered as `MABOX_ALLOWED_ROOTFS_DIRS=/mnt/shared/images,/artifacts/rootfs` on both control and node pods) to allow launching pre-built `.ext4` rootfs images directly from controlled local or shared POSIX directories without OCI rebuilds. Both the control plane and node agent reject relative paths, `..` traversal components, root `/`, and symlink escapes outside the canonical allowlisted directory tree.
 
 ## Transport boundary
 

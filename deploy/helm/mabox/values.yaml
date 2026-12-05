@@ -184,6 +184,10 @@ artifacts:
   mode: hostPath
   mountPath: /opt/mabox/artifacts
   rootfsMountPath: /rootfs.ext4
+  # Optional comma-separated allowlisted absolute directory prefixes for
+  # pre-built `.ext4` rootfs images on local NVMe or shared POSIX mounts
+  # (e.g., "/mnt/shared/images,/artifacts/rootfs").
+  allowedRootfsDirs: ""
   files:
     firecracker: firecracker
     kernel: vmlinux

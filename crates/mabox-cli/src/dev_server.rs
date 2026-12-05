@@ -580,6 +580,7 @@ pub async fn start_dev_server(
         local_gc_interval: None,
         cloud_only: false,
         cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+        allowed_rootfs_dirs: Vec::new(),
         profiles: profiles.clone(),
         log_prefix: "mabox dev",
         on_sandbox_started: None,

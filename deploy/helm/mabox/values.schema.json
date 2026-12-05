@@ -140,6 +140,7 @@
         "mode": {"type": "string", "enum": ["hostPath", "image"]},
         "mountPath": {"type": "string", "minLength": 1},
         "rootfsMountPath": {"type": "string", "minLength": 1},
+        "allowedRootfsDirs": {"type": "string"},
         "files": {
           "type": "object",
           "properties": {
@@ -200,9 +201,9 @@
         "objectStore": {
           "type": "object",
           "properties": {
-            "provider": {"type": "string", "enum": ["gcs", "s3", "oss"]},
+            "provider": {"type": "string", "enum": ["gcs", "s3", "oss", "file", ""]},
             "endpoint": {"type": "string"},
-            "bucket": {"type": "string", "minLength": 1},
+            "bucket": {"type": "string"},
             "region": {"type": "string"},
             "credentialsSecret": {"type": "string"},
             "accessKeyIdKey": {"type": "string", "minLength": 1},

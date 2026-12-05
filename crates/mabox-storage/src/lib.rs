@@ -17873,4 +17873,100 @@ mod tests {
             .expect("cold node restore from remote checkpoint");
         assert_eq!(restored.manifest.base_layer.digest, base.digest);
     }
+
+    #[test]
+    fn shared_posix_file_fast_backend_supports_template_and_chunked_uffd_range_restore() {
+        let dir = TestDirectory::new("shared-posix-fast");
+        let shared_posix_root = dir.path.join("shared-posix-mount");
+        let node1_root = dir.path.join("node-1-nvme");
+        let node2_root = dir.path.join("node-2-nvme");
+
+        // Shared POSIX backend (`file://` path using `new_local_fast`) shared by 2 separate worker nodes.
+        let backend: Arc<dyn ArtifactBackend> = Arc::new(
+            ObjectArtifactBackend::new(FilesystemObjectStore::new_local_fast(&shared_posix_root))
+                .with_positive_existence_cache(),
+        );
+        let node1 = LayerStore::with_backend(
+            &node1_root,
+            LayerStoreConfig::default(),
+            Arc::clone(&backend),
+        )
+        .with_chunked_lazy_memory(true)
+        .with_memory_chunk_bytes(64 * 1024);
+
+        let rootfs_src = dir.path.join("template.ext4");
+        let vmstate_src = dir.path.join("vmstate.bin");
+        let mem_src = dir.path.join("mem.bin");
+        fs::write(&rootfs_src, vec![0x33_u8; 128 * 1024]).expect("write rootfs");
+        fs::write(&vmstate_src, b"vmstate-shared-posix").expect("write vmstate");
+        let mut mem_bytes = vec![0_u8; 256 * 1024];
+        for (idx, chunk) in mem_bytes.chunks_mut(4096).enumerate() {
+            if idx % 2 == 0 {
+                chunk.fill(u8::try_from((idx % 251) + 1).unwrap_or(1));
+            }
+        }
+        fs::write(&mem_src, &mem_bytes).expect("write mem");
+
+        let base = node1
+            .put_file(&rootfs_src)
+            .expect("publish template rootfs");
+        let manifest = node1
+            .commit_checkpoint(
+                "tmpl-shared",
+                "golden-v1",
+                &base.digest,
+                &rootfs_src,
+                &vmstate_src,
+                &mem_src,
+            )
+            .expect("commit chunked golden snapshot to shared POSIX store");
+        assert!(
+            manifest.memory_chunk_index.is_some(),
+            "chunked memory index must be created for shared POSIX fast backend"
+        );
+
+        // Cold Node 2 hydrates template rootfs and opens a lazy UFFD MemorySnapshotView
+        // backed by native `pread` (`get_range`) on the shared POSIX store.
+        let node2 = LayerStore::with_backend(
+            &node2_root,
+            LayerStoreConfig::default(),
+            Arc::clone(&backend),
+        )
+        .with_chunked_lazy_memory(true)
+        .with_remote_eager_prefetch_mib(0);
+        let (hydrated_base, local_rootfs) = node2
+            .ensure_blob_local(&base.digest)
+            .expect("hydrate template rootfs from shared POSIX");
+        assert_eq!(hydrated_base.digest, base.digest);
+        assert!(local_rootfs.is_file());
+
+        let prepared = node2
+            .prepare_checkpoint_for_lazy_uffd("sb-node2", "tmpl-shared", "golden-v1")
+            .expect("prepare lazy checkpoint over shared POSIX");
+        assert_eq!(prepared.manifest.base_layer.digest, base.digest);
+        let view = node2
+            .open_memory_snapshot_view(&prepared.manifest)
+            .expect("open lazy memory view over shared POSIX");
+        assert!(
+            view.is_lazy_remote(),
+            "cold node restore over shared POSIX must serve via lazy get_range (pread)"
+        );
+
+        let mut read_back = vec![0_u8; 4096];
+        for page_idx in [0_usize, 1, 16, 32, 62, 63] {
+            let offset = (page_idx * 4096) as u64;
+            let _ = view
+                .read_at(offset, &mut read_back)
+                .expect("read page via shared POSIX get_range");
+            assert_eq!(
+                &read_back[..],
+                &mem_bytes[page_idx * 4096..(page_idx + 1) * 4096],
+                "page {page_idx} bytes must match exact memory snapshot"
+            );
+        }
+        assert!(
+            view.lazy_stats().remote_range_fetches > 0,
+            "lazy restore must perform at least one pread range fetch against shared POSIX"
+        );
+    }
 }

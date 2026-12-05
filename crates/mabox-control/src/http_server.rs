@@ -1830,6 +1830,7 @@ struct ServerConfig {
     node_bind_cert_cn: bool,
     cloud_only: bool,
     artifact_rootfs: PathBuf,
+    allowed_rootfs_dirs: Vec<PathBuf>,
     max_vcpu: Option<u8>,
     max_memory_mib: Option<u32>,
     max_disk_size_mib: Option<u32>,
@@ -1925,6 +1926,7 @@ impl ServerConfig {
             artifact_rootfs: artifact_rootfs
                 .or_else(|| env::var_os("MABOX_ARTIFACT_ROOTFS").map(PathBuf::from))
                 .unwrap_or_else(|| PathBuf::from("/rootfs.ext4")),
+            allowed_rootfs_dirs: Vec::new(),
             max_vcpu: None,
             max_memory_mib: None,
             max_disk_size_mib: None,
@@ -1979,6 +1981,9 @@ impl ServerConfig {
 
     #[allow(clippy::too_many_lines)]
     fn apply_env_cost_controls(&mut self) -> Result<(), ControlError> {
+        self.allowed_rootfs_dirs = crate::parse_allowed_rootfs_dirs(
+            env::var("MABOX_ALLOWED_ROOTFS_DIRS").ok().as_deref(),
+        )?;
         self.max_vcpu = env_u8("MABOX_MAX_VCPU").filter(|&v| v > 0);
         self.max_memory_mib = env_u32("MABOX_MAX_MEMORY_MIB").filter(|&v| v > 0);
         self.max_disk_size_mib = env_u32("MABOX_MAX_DISK_SIZE_MIB").filter(|&v| v > 0);
@@ -2143,12 +2148,15 @@ impl ServerConfig {
                     let hex = hex.strip_prefix("sha256:").unwrap_or(hex);
                     hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
                 });
+            let allowed_rootfs_dir =
+                crate::is_path_in_allowed_rootfs_dirs(&spec.image_ref, &self.allowed_rootfs_dirs);
             let allowed = spec.image_ref == default_rootfs
                 || profile_rootfs.is_some_and(|allowed_rootfs| spec.image_ref == allowed_rootfs)
-                || allowed_template_cas;
+                || allowed_template_cas
+                || allowed_rootfs_dir;
             if !allowed {
                 return Err(ControlError::InvalidSpec(format!(
-                    "cloud profile only accepts the controlled artifact rootfs {default_rootfs} or a Ready template CAS rootfs"
+                    "cloud profile only accepts the controlled artifact rootfs {default_rootfs}, an allowlisted rootfs directory, or a Ready template CAS rootfs"
                 )));
             }
         }
@@ -17935,5 +17943,116 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[tokio::test]
+    async fn cloud_only_create_honors_allowed_rootfs_dirs_and_rejects_escapes() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "mabox-http-allowed-rootfs-{}-{stamp}",
+            std::process::id()
+        ));
+        let allowed_dir = root.join("shared-images");
+        let outside_dir = root.join("outside");
+        std::fs::create_dir_all(&allowed_dir).expect("mkdir allowed");
+        std::fs::create_dir_all(&outside_dir).expect("mkdir outside");
+        let ok_img = allowed_dir.join("task-001.ext4");
+        let bad_img = outside_dir.join("secret.ext4");
+        std::fs::write(&ok_img, b"img").expect("write ok");
+        std::fs::write(&bad_img, b"bad").expect("write bad");
+
+        let state_path = root.join("state.json");
+        let lsm_dir = super::derive_lsm_dir(&state_path);
+        let mut config = super::ServerConfig::from_mode(true, Some(PathBuf::from("/rootfs.ext4")));
+        config.allowed_rootfs_dirs =
+            crate::parse_allowed_rootfs_dirs(Some(allowed_dir.to_str().expect("utf8")))
+                .expect("parse allowed dirs");
+        let server = ControlServer::build_with_config(
+            state_path,
+            Some(lsm_dir),
+            None,
+            DatabaseSchema::Lsm,
+            false,
+            config,
+        )
+        .expect("cloud-only server");
+
+        // 1. Valid path inside MABOX_ALLOWED_ROOTFS_DIRS succeeds in cloud_only mode.
+        let req_ok = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "rl",
+            "sandbox": "sb-allowed-dir",
+            "spec": {
+                "image_ref": ok_img.to_string_lossy(),
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "renewal_window_ms": 5_000,
+            },
+            "idempotency_key": "idem-allowed-dir",
+            "now_unix_ms": 1_000,
+        }))
+        .expect("json");
+        let resp_ok = server
+            .dispatch_async("POST", "/v1/command", None, &req_ok)
+            .await;
+        assert_eq!(resp_ok.status, 200);
+
+        // 2. Outside path and traversal attempts are rejected with 400.
+        for (idx, rejected_path) in [
+            bad_img.to_string_lossy().into_owned(),
+            format!("{}/../outside/secret.ext4", allowed_dir.display()),
+            "/etc/passwd".to_owned(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let req_bad = serde_json::to_vec(&serde_json::json!({
+                "op": "create",
+                "tenant": "rl",
+                "sandbox": format!("sb-bad-{idx}"),
+                "spec": {
+                    "image_ref": rejected_path,
+                    "vcpu_count": 1,
+                    "memory_mib": 256,
+                    "renewal_window_ms": 5_000,
+                },
+                "idempotency_key": format!("idem-bad-{idx}"),
+                "now_unix_ms": 1_000,
+            }))
+            .expect("json");
+            let resp_bad = server
+                .dispatch_async("POST", "/v1/command", None, &req_bad)
+                .await;
+            assert_eq!(resp_bad.status, 400);
+        }
+
+        #[cfg(unix)]
+        {
+            let escape_link = allowed_dir.join("escape.ext4");
+            std::os::unix::fs::symlink(&bad_img, &escape_link).expect("symlink");
+            let req_sym = serde_json::to_vec(&serde_json::json!({
+                "op": "create",
+                "tenant": "rl",
+                "sandbox": "sb-sym-escape",
+                "spec": {
+                    "image_ref": escape_link.to_string_lossy(),
+                    "vcpu_count": 1,
+                    "memory_mib": 256,
+                    "renewal_window_ms": 5_000,
+                },
+                "idempotency_key": "idem-sym-escape",
+                "now_unix_ms": 1_000,
+            }))
+            .expect("json");
+            let resp_sym = server
+                .dispatch_async("POST", "/v1/command", None, &req_sym)
+                .await;
+            assert_eq!(resp_sym.status, 400);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

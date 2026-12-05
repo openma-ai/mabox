@@ -299,6 +299,7 @@ pub struct ShardedWorkerConfig {
     pub local_gc_interval: Option<Duration>,
     pub cloud_only: bool,
     pub cloud_artifact_rootfs: String,
+    pub allowed_rootfs_dirs: Vec<PathBuf>,
     pub profiles: ProfileCatalog,
     pub log_prefix: &'static str,
     pub on_sandbox_started: Option<Arc<dyn Fn(u8, u32) + Send + Sync>>,
@@ -383,6 +384,7 @@ struct WorkerShared<T> {
     profiles: ProfileCatalog,
     cloud_only: bool,
     cloud_artifact_rootfs: String,
+    allowed_rootfs_dirs: Vec<PathBuf>,
     log_prefix: &'static str,
     on_sandbox_started: Option<Arc<dyn Fn(u8, u32) + Send + Sync>>,
     ingress_registry: Option<Arc<WorkerIngressRegistry>>,
@@ -408,6 +410,7 @@ impl<T: Clone> Clone for WorkerShared<T> {
             profiles: self.profiles.clone(),
             cloud_only: self.cloud_only,
             cloud_artifact_rootfs: self.cloud_artifact_rootfs.clone(),
+            allowed_rootfs_dirs: self.allowed_rootfs_dirs.clone(),
             log_prefix: self.log_prefix,
             on_sandbox_started: self.on_sandbox_started.clone(),
             ingress_registry: self.ingress_registry.clone(),
@@ -605,6 +608,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         profiles: config.profiles.clone(),
         cloud_only: config.cloud_only,
         cloud_artifact_rootfs: config.cloud_artifact_rootfs.clone(),
+        allowed_rootfs_dirs: config.allowed_rootfs_dirs.clone(),
         log_prefix: config.log_prefix,
         on_sandbox_started: config.on_sandbox_started.clone(),
         ingress_registry: config.ingress_registry.clone(),
@@ -2395,6 +2399,7 @@ fn validate_apply_spec(
     profiles: &ProfileCatalog,
     cloud_only: bool,
     cloud_artifact_rootfs: &str,
+    allowed_rootfs_dirs: &[PathBuf],
 ) -> Result<SandboxSpec, String> {
     let spec = request.spec.to_spec().map_err(|error| error.to_string())?;
     if !cloud_only {
@@ -2413,15 +2418,18 @@ fn validate_apply_spec(
         spec.image_ref.trim().to_ascii_lowercase().as_str(),
         "macos" | "macos://default"
     );
+    let allowed_rootfs_dir =
+        mabox_control::is_path_in_allowed_rootfs_dirs(&spec.image_ref, allowed_rootfs_dirs);
     if spec.image_ref == cloud_artifact_rootfs
         || profile_rootfs.is_some_and(|allowed| spec.image_ref == allowed)
         || allowed_template_cas
         || allowed_controlled_macos
+        || allowed_rootfs_dir
     {
         return Ok(spec);
     }
     Err(format!(
-        "cloud-only worker accepts only controlled artifact rootfs {cloud_artifact_rootfs}, an allowlisted profile rootfs, or a Ready template CAS rootfs"
+        "cloud-only worker accepts only controlled artifact rootfs {cloud_artifact_rootfs}, an allowlisted profile/directory rootfs, or a Ready template CAS rootfs"
     ))
 }
 
@@ -2455,6 +2463,7 @@ async fn execute_command_dispatch<T: ControlTransport>(
     let profiles = ctx.profiles.clone();
     let cloud_only = ctx.cloud_only;
     let cloud_rootfs = ctx.cloud_artifact_rootfs.clone();
+    let allowed_rootfs_dirs = ctx.allowed_rootfs_dirs.clone();
     let ingress_registry = ctx.ingress_registry.clone();
 
     let (event, telemetry, volume_syncs, checkpoint_upload_pending) =
@@ -2465,6 +2474,7 @@ async fn execute_command_dispatch<T: ControlTransport>(
                 &profiles,
                 cloud_only,
                 &cloud_rootfs,
+                &allowed_rootfs_dirs,
             ) {
                 Ok(spec) => match node.apply_with_policy(
                     &dispatch.request.command,
@@ -3274,6 +3284,7 @@ mod tests {
             local_gc_interval: None,
             cloud_only: false,
             cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+            allowed_rootfs_dirs: Vec::new(),
             profiles: ProfileCatalog::builtin(),
             log_prefix: "test-worker",
             on_sandbox_started: None,
@@ -3445,6 +3456,7 @@ mod tests {
             local_gc_interval: None,
             cloud_only: false,
             cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+            allowed_rootfs_dirs: Vec::new(),
             profiles: ProfileCatalog::builtin(),
             log_prefix: "test-builder",
             on_sandbox_started: None,
@@ -3568,6 +3580,7 @@ mod tests {
             local_gc_interval: None,
             cloud_only: false,
             cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+            allowed_rootfs_dirs: Vec::new(),
             profiles: ProfileCatalog::builtin(),
             log_prefix: "test-gc",
             on_sandbox_started: None,
@@ -3674,6 +3687,7 @@ mod tests {
             local_gc_interval: None,
             cloud_only: false,
             cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+            allowed_rootfs_dirs: Vec::new(),
             profiles: ProfileCatalog::builtin(),
             log_prefix: "test-vol-gc",
             on_sandbox_started: None,
@@ -3807,6 +3821,7 @@ mod tests {
             local_gc_interval: None,
             cloud_only: false,
             cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+            allowed_rootfs_dirs: Vec::new(),
             profiles: ProfileCatalog::builtin(),
             log_prefix: "test-track-a",
             on_sandbox_started: None,
@@ -4043,6 +4058,7 @@ mod tests {
             local_gc_interval: None,
             cloud_only: false,
             cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+            allowed_rootfs_dirs: Vec::new(),
             profiles: ProfileCatalog::builtin(),
             log_prefix: "test-direct-exec",
             on_sandbox_started: None,
@@ -4248,6 +4264,7 @@ mod tests {
             local_gc_interval: None,
             cloud_only: false,
             cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+            allowed_rootfs_dirs: Vec::new(),
             profiles: ProfileCatalog::builtin(),
             log_prefix: "test-spot-drain",
             on_sandbox_started: None,
@@ -4515,6 +4532,7 @@ mod tests {
                 local_gc_interval: None,
                 cloud_only: false,
                 cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+                allowed_rootfs_dirs: Vec::new(),
                 profiles: ProfileCatalog::builtin(),
                 log_prefix: "test-no-cp",
                 on_sandbox_started: None,
@@ -4618,6 +4636,7 @@ mod tests {
                 local_gc_interval: None,
                 cloud_only: false,
                 cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+                allowed_rootfs_dirs: Vec::new(),
                 profiles: ProfileCatalog::builtin(),
                 log_prefix: "test-mixed-cp",
                 on_sandbox_started: None,

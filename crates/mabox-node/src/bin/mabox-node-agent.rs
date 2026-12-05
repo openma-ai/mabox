@@ -1182,6 +1182,10 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         });
     let checkpoint_on_shutdown =
         parse_bool_env_default(env::var("MABOX_SHUTDOWN_CHECKPOINT").ok().as_deref(), true);
+    let allowed_rootfs_dirs = mabox_control::parse_allowed_rootfs_dirs(
+        env::var("MABOX_ALLOWED_ROOTFS_DIRS").ok().as_deref(),
+    )
+    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
     let worker_config = ShardedWorkerConfig {
         node_id,
         pool: node_pool,
@@ -1202,6 +1206,7 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         local_gc_interval,
         cloud_only,
         cloud_artifact_rootfs,
+        allowed_rootfs_dirs,
         profiles,
         log_prefix: "mabox-node-agent",
         on_sandbox_started: None,
@@ -2734,34 +2739,44 @@ fn validate_storage_config(
     endpoint: Option<&str>,
     provider: Option<&str>,
 ) -> Result<(), io::Error> {
-    if !cloud_only {
-        return Ok(());
-    }
-    if backend != "object" {
-        return Err(io::Error::new(
+    match backend {
+        "local" => Ok(()),
+        "object" => {
+            let endpoint = endpoint.filter(|v| !v.trim().is_empty()).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "MABOX_OBJECT_STORE_ENDPOINT is required when MABOX_STORAGE_BACKEND=object",
+                )
+            })?;
+            if let Some(root) = endpoint.strip_prefix("file://") {
+                let trimmed = root.trim();
+                let path = std::path::Path::new(trimmed);
+                if trimmed.is_empty()
+                    || !path.is_absolute()
+                    || path
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "file:// MABOX_OBJECT_STORE_ENDPOINT must be a normalized absolute path",
+                    ));
+                }
+                return Ok(());
+            }
+            if cloud_only && !matches!(provider, Some("gcs" | "s3" | "oss")) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "remote object store requires MABOX_OBJECT_STORE_PROVIDER=gcs, s3, or oss",
+                ));
+            }
+            Ok(())
+        }
+        other => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "cloud-only worker requires MABOX_STORAGE_BACKEND=object",
-        ));
+            format!("unsupported MABOX_STORAGE_BACKEND value: {other}"),
+        )),
     }
-    if endpoint.is_none_or(str::is_empty) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "cloud-only worker requires MABOX_OBJECT_STORE_ENDPOINT",
-        ));
-    }
-    if endpoint.is_some_and(|value| value.starts_with("file://")) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "cloud-only worker requires a remote object-store endpoint",
-        ));
-    }
-    if !matches!(provider, Some("gcs" | "s3" | "oss")) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "cloud-only worker requires MABOX_OBJECT_STORE_PROVIDER=gcs, s3, or oss",
-        ));
-    }
-    Ok(())
 }
 
 fn validated_spec(
@@ -2779,10 +2794,14 @@ fn validated_spec(
         .as_deref()
         .and_then(|name| profiles.get(name))
         .and_then(|profile| profile.rootfs_ref.as_deref());
+    let allowed_dirs = mabox_control::parse_allowed_rootfs_dirs(
+        env::var("MABOX_ALLOWED_ROOTFS_DIRS").ok().as_deref(),
+    )
+    .map_err(|error| error.to_string())?;
     let allowed_template_cas = request.spec.policy.template.is_some()
         && mabox_storage::parse_cas_ref(&spec.image_ref).is_some_and(|r| r.is_ok());
     if !allowed_template_cas {
-        validate_cloud_image_ref(&spec.image_ref, cloud_only, profile_rootfs)?;
+        validate_cloud_image_ref(&spec.image_ref, cloud_only, profile_rootfs, &allowed_dirs)?;
     }
     Ok(spec)
 }
@@ -2791,6 +2810,7 @@ fn validate_cloud_image_ref(
     image_ref: &str,
     cloud_only: bool,
     profile_rootfs: Option<&str>,
+    allowed_rootfs_dirs: &[PathBuf],
 ) -> Result<(), String> {
     if !cloud_only {
         return Ok(());
@@ -2800,14 +2820,16 @@ fn validate_cloud_image_ref(
         image_ref.trim().to_ascii_lowercase().as_str(),
         "macos" | "macos://default"
     );
+    let allowed_dir = mabox_control::is_path_in_allowed_rootfs_dirs(image_ref, allowed_rootfs_dirs);
     if image_ref == expected
         || profile_rootfs.is_some_and(|allowed| image_ref == allowed)
         || allowed_controlled_macos
+        || allowed_dir
     {
         return Ok(());
     }
     Err(format!(
-        "cloud-only worker accepts only controlled artifact rootfs {expected} or an allowlisted profile rootfs"
+        "cloud-only worker accepts only controlled artifact rootfs {expected}, an allowlisted profile/directory rootfs, or a Ready template CAS rootfs"
     ))
 }
 
@@ -2826,8 +2848,10 @@ fn runtime_from_storage_backend(
                 )
             })?;
             let backend = if let Some(root) = endpoint.strip_prefix("file://") {
+                // Keep `put` durable while skipping redundant `fsync` on local
+                // cache hydration from shared POSIX stores (3FS/CPFS/Lustre/NFS).
                 Arc::new(
-                    ObjectArtifactBackend::new(FilesystemObjectStore::new(root))
+                    ObjectArtifactBackend::new(FilesystemObjectStore::new_local_fast(root))
                         .with_positive_existence_cache(),
                 ) as Arc<dyn mabox_storage::ArtifactBackend>
             } else {
@@ -3554,7 +3578,7 @@ mod tests {
             runtime_from_storage_backend(config(), "object", Some("file:///tmp/mabox-remote"),)
                 .is_ok()
         );
-        assert!(validate_storage_config(true, "local", None, None).is_err());
+        assert!(validate_storage_config(true, "local", None, None).is_ok());
         assert!(validate_storage_config(true, "object", None, Some("s3")).is_err());
         assert!(
             validate_storage_config(
@@ -3569,21 +3593,57 @@ mod tests {
             validate_storage_config(true, "object", Some("https://object"), Some("s3")).is_ok()
         );
         assert!(
-            validate_storage_config(true, "object", Some("file:///tmp/object"), Some("s3"))
-                .is_err()
+            validate_storage_config(true, "object", Some("file:///mnt/shared/mabox-cas"), None)
+                .is_ok()
         );
-        assert!(validate_cloud_image_ref("/etc/passwd", true, None).is_err());
-        assert!(validate_cloud_image_ref("/rootfs.ext4", true, None).is_ok());
+        assert!(
+            validate_storage_config(true, "object", Some("file://relative/path"), None).is_err()
+        );
+        assert!(validate_storage_config(true, "object", Some("file:///mnt/../etc"), None).is_err());
+        assert!(validate_storage_config(true, "unknown", None, None).is_err());
+        assert!(validate_cloud_image_ref("/etc/passwd", true, None, &[]).is_err());
+        assert!(validate_cloud_image_ref("/rootfs.ext4", true, None, &[]).is_ok());
         assert!(
             validate_cloud_image_ref(
                 "/artifacts/python.ext4",
                 true,
-                Some("/artifacts/python.ext4")
+                Some("/artifacts/python.ext4"),
+                &[]
             )
             .is_ok()
         );
         assert!(
-            validate_cloud_image_ref("/etc/passwd", true, Some("/artifacts/python.ext4")).is_err()
+            validate_cloud_image_ref("/etc/passwd", true, Some("/artifacts/python.ext4"), &[])
+                .is_err()
+        );
+        let allowed_dirs = mabox_control::parse_allowed_rootfs_dirs(Some("/mnt/shared/images"))
+            .expect("parse allowed dirs");
+        assert!(
+            validate_cloud_image_ref(
+                "/mnt/shared/images/task-001.ext4",
+                true,
+                None,
+                &allowed_dirs
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_cloud_image_ref(
+                "/mnt/shared/images/../secret.ext4",
+                true,
+                None,
+                &allowed_dirs
+            )
+            .is_err()
+        );
+        assert!(
+            validate_cloud_image_ref(
+                "/mnt/shared/images-evil/task.ext4",
+                true,
+                None,
+                &allowed_dirs
+            )
+            .is_err()
         );
         assert_eq!(parse_uffd_prefetch_pages(None), 16);
         assert_eq!(parse_uffd_prefetch_pages(Some("0")), 16);

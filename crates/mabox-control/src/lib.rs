@@ -467,6 +467,124 @@ pub fn validate_pool_name(name: &str) -> Result<(), ControlError> {
     Ok(())
 }
 
+/// Parses a comma-separated list of allowed rootfs directory prefixes (e.g.
+/// `MABOX_ALLOWED_ROOTFS_DIRS=/mnt/shared/images,/artifacts/rootfs`).
+///
+/// Each entry must be an absolute path with no NUL bytes or `..` traversal
+/// components. Existing directories are stored in lexically normalized form
+/// and symlink-checked at match time via [`is_path_in_allowed_rootfs_dirs`].
+///
+/// # Errors
+///
+/// Returns [`ControlError::InvalidSpec`] when an entry is relative, contains
+/// NUL bytes, includes parent-directory (`..`) components, or tries to
+/// allowlist `/`.
+pub fn parse_allowed_rootfs_dirs(raw: Option<&str>) -> Result<Vec<PathBuf>, ControlError> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let mut dirs = Vec::new();
+    for entry in raw.split(',') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.contains('\0') {
+            return Err(ControlError::InvalidSpec(format!(
+                "invalid MABOX_ALLOWED_ROOTFS_DIRS entry {trimmed:?}: NUL byte forbidden"
+            )));
+        }
+        let path = Path::new(trimmed);
+        if !path.is_absolute() {
+            return Err(ControlError::InvalidSpec(format!(
+                "invalid MABOX_ALLOWED_ROOTFS_DIRS entry {trimmed:?}: must be an absolute path"
+            )));
+        }
+        let mut normalized = PathBuf::new();
+        for component in path.components() {
+            match component {
+                std::path::Component::ParentDir => {
+                    return Err(ControlError::InvalidSpec(format!(
+                        "invalid MABOX_ALLOWED_ROOTFS_DIRS entry {trimmed:?}: parent traversal (..) forbidden"
+                    )));
+                }
+                std::path::Component::CurDir => {}
+                other => normalized.push(other.as_os_str()),
+            }
+        }
+        if normalized.as_os_str() == "/" {
+            return Err(ControlError::InvalidSpec(
+                "invalid MABOX_ALLOWED_ROOTFS_DIRS entry \"/\": root directory cannot be allowlisted"
+                    .to_owned(),
+            ));
+        }
+        if !dirs.contains(&normalized) {
+            dirs.push(normalized);
+        }
+    }
+    Ok(dirs)
+}
+
+/// Validates whether `image_ref` is a safe file path strictly inside one of
+/// `allowed_dirs`.
+///
+/// Enforces both lexical validation (absolute path, no NUL bytes, no `..`
+/// components, strict child of an allowlisted directory) and filesystem
+/// canonicalization whenever the target or an existing ancestor is present on
+/// disk, preventing symlink escapes out of the allowlisted directory tree.
+#[must_use]
+pub fn is_path_in_allowed_rootfs_dirs(image_ref: &str, allowed_dirs: &[PathBuf]) -> bool {
+    if allowed_dirs.is_empty() || image_ref.is_empty() || image_ref.contains('\0') {
+        return false;
+    }
+    let path = Path::new(image_ref);
+    if !path.is_absolute() {
+        return false;
+    }
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::ParentDir => return false,
+            std::path::Component::CurDir => {}
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    for dir in allowed_dirs {
+        if !normalized.starts_with(dir) || normalized == *dir {
+            continue;
+        }
+        if let Ok(canonical_dir) = std::fs::canonicalize(dir) {
+            if let Ok(canonical_target) = std::fs::canonicalize(&normalized) {
+                if canonical_target.starts_with(&canonical_dir) && canonical_target != canonical_dir
+                {
+                    return true;
+                }
+                continue;
+            }
+            let mut probe = normalized.as_path();
+            let mut escaped = false;
+            while let Some(parent) = probe.parent() {
+                if parent == dir.as_path() {
+                    break;
+                }
+                if let Ok(canonical_parent) = std::fs::canonicalize(parent) {
+                    if !canonical_parent.starts_with(&canonical_dir) {
+                        escaped = true;
+                    }
+                    break;
+                }
+                probe = parent;
+            }
+            if !escaped {
+                return true;
+            }
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
 /// Controller-owned semantic policy attached to a sandbox.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SandboxPolicy {
@@ -14195,5 +14313,105 @@ mod tests {
             )
             .expect_err("failed checkpoint must fail closed");
         assert!(failed_err.contains("host disk lost"), "got: {failed_err}");
+    }
+
+    #[test]
+    fn allowed_rootfs_dirs_validates_children_and_blocks_traversal_and_symlink_escapes() {
+        // Parser rejects relative paths, parent traversal, root `/`, and NUL bytes.
+        assert!(parse_allowed_rootfs_dirs(Some("relative/dir")).is_err());
+        assert!(parse_allowed_rootfs_dirs(Some("/mnt/../etc")).is_err());
+        assert!(parse_allowed_rootfs_dirs(Some("/")).is_err());
+        assert!(parse_allowed_rootfs_dirs(Some("/mnt/bad\0dir")).is_err());
+
+        let parsed = parse_allowed_rootfs_dirs(Some(
+            " /mnt/shared/images/ , /artifacts , /mnt/shared/images ",
+        ))
+        .expect("valid allowlist");
+        assert_eq!(
+            parsed,
+            vec![
+                PathBuf::from("/mnt/shared/images"),
+                PathBuf::from("/artifacts")
+            ]
+        );
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "mabox-allowed-rootfs-{}-{stamp}",
+            std::process::id()
+        ));
+        let allowed_dir = root.join("images");
+        let nested_dir = allowed_dir.join("swe");
+        let outside_dir = root.join("outside");
+        std::fs::create_dir_all(&nested_dir).expect("mkdir nested");
+        std::fs::create_dir_all(&outside_dir).expect("mkdir outside");
+
+        let real_img = nested_dir.join("task-001.ext4");
+        let outside_secret = outside_dir.join("secret.ext4");
+        std::fs::write(&real_img, b"ext4").expect("write real img");
+        std::fs::write(&outside_secret, b"secret").expect("write outside");
+
+        let dirs = parse_allowed_rootfs_dirs(Some(allowed_dir.to_str().expect("utf8")))
+            .expect("parse real temp dir");
+
+        // Regular child and nested child are allowed.
+        assert!(is_path_in_allowed_rootfs_dirs(
+            real_img.to_str().expect("utf8"),
+            &dirs
+        ));
+        // Exact directory itself, sibling prefix, outside path, and `..` traversal are rejected.
+        assert!(!is_path_in_allowed_rootfs_dirs(
+            allowed_dir.to_str().expect("utf8"),
+            &dirs
+        ));
+        assert!(!is_path_in_allowed_rootfs_dirs(
+            outside_secret.to_str().expect("utf8"),
+            &dirs
+        ));
+        assert!(!is_path_in_allowed_rootfs_dirs(
+            &format!("{}/../outside/secret.ext4", allowed_dir.display()),
+            &dirs
+        ));
+        assert!(!is_path_in_allowed_rootfs_dirs(
+            &format!("{}-evil/task.ext4", allowed_dir.display()),
+            &dirs
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // Symlink pointing outside the allowlisted directory MUST be rejected.
+            let escaping_file = allowed_dir.join("escape.ext4");
+            symlink(&outside_secret, &escaping_file).expect("symlink file");
+            assert!(!is_path_in_allowed_rootfs_dirs(
+                escaping_file.to_str().expect("utf8"),
+                &dirs
+            ));
+
+            // Directory symlink pointing outside MUST also be rejected (even for non-existent children).
+            let escaping_dir = allowed_dir.join("escape-dir");
+            symlink(&outside_dir, &escaping_dir).expect("symlink dir");
+            assert!(!is_path_in_allowed_rootfs_dirs(
+                escaping_dir.join("secret.ext4").to_str().expect("utf8"),
+                &dirs
+            ));
+            assert!(!is_path_in_allowed_rootfs_dirs(
+                escaping_dir.join("future.ext4").to_str().expect("utf8"),
+                &dirs
+            ));
+
+            // Internal symlink staying within the allowlisted directory is permitted.
+            let internal_link = allowed_dir.join("alias.ext4");
+            symlink(&real_img, &internal_link).expect("internal symlink");
+            assert!(is_path_in_allowed_rootfs_dirs(
+                internal_link.to_str().expect("utf8"),
+                &dirs
+            ));
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

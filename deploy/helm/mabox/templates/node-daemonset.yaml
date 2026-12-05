@@ -162,6 +162,10 @@ spec:
               value: {{ .Values.node.kernelImage | quote }}
             - name: MABOX_ARTIFACT_ROOTFS
               value: {{ .Values.artifacts.rootfsMountPath | quote }}
+            {{- if .Values.artifacts.allowedRootfsDirs }}
+            - name: MABOX_ALLOWED_ROOTFS_DIRS
+              value: {{ .Values.artifacts.allowedRootfsDirs | quote }}
+            {{- end }}
             - name: MABOX_CONTROL_ENDPOINT
               # Use the namespace-qualified Service name so the worker does
               # not depend on a pod's DNS search list. The explicit endpoint

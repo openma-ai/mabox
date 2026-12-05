@@ -2903,6 +2903,7 @@ fn bin_packing_defrag_fencing_metering_and_autoscaler_oracle() {
         machine_type: "n4-highcpu-8".to_owned(),
         spot: true,
         created_unix_ms: 1_000,
+        trusted_tenant_scope: None,
     }];
     let d_before_cd =
         auto_state.reconcile(&policy_zero, &empty_plane.state().unwrap(), &inst, 10_000);
@@ -3147,6 +3148,7 @@ fn wave7_mild_overcommit_sponge_rebalance_ha_autoscaler_and_https_oracle() {
         machine_type: "c3-highcpu-4".to_owned(),
         spot: true,
         created_unix_ms: 1_000,
+        trusted_tenant_scope: None,
     };
     let policy_warm = AutoscalerPolicy {
         min_nodes: 1,

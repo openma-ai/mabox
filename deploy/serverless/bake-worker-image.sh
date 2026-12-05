@@ -39,8 +39,14 @@ case "$WORKER_PROFILE" in
         ;;
 esac
 RUNSC_URL="${RUNSC_URL:-https://storage.googleapis.com/gvisor/releases/release/latest/x86_64/runsc}"
+WASMTIME_VERSION="${WASMTIME_VERSION:-v29.0.1}"
+WORKERD_URL="${WORKERD_URL:-}"
 BUILDER_VM="${BUILDER_VM:-mabox-image-builder-$(date -u +%s)}"
-BUILDER_MACHINE_TYPE="${BUILDER_MACHINE_TYPE:-n4-highcpu-4}"
+if [[ "$WORKER_PROFILE" == "kvm" ]]; then
+    BUILDER_MACHINE_TYPE="${BUILDER_MACHINE_TYPE:-n4-highcpu-4}"
+else
+    BUILDER_MACHINE_TYPE="${BUILDER_MACHINE_TYPE:-e2-standard-4}"
+fi
 SOURCE_IMAGE_FAMILY="${SOURCE_IMAGE_FAMILY:-debian-12}"
 SOURCE_IMAGE_PROJECT="${SOURCE_IMAGE_PROJECT:-debian-cloud}"
 WORKER_SA="${WORKER_SA:-mabox-worker@${PROJECT_ID}.iam.gserviceaccount.com}"
@@ -53,18 +59,22 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "[bake-worker-image] Launching temporary builder VM ${BUILDER_VM} (${BUILDER_MACHINE_TYPE}) in ${ZONE}..."
-gcloud compute instances create "$BUILDER_VM" \
-    --project="$PROJECT_ID" \
-    --zone="$ZONE" \
-    --machine-type="$BUILDER_MACHINE_TYPE" \
-    --enable-nested-virtualization \
-    --image-family="$SOURCE_IMAGE_FAMILY" \
-    --image-project="$SOURCE_IMAGE_PROJECT" \
-    --service-account="$WORKER_SA" \
-    --scopes=cloud-platform \
-    --boot-disk-size=20GB \
+echo "[bake-worker-image] Launching temporary builder VM ${BUILDER_VM} (${BUILDER_MACHINE_TYPE}, profile=${WORKER_PROFILE}) in ${ZONE}..."
+CREATE_ARGS=(
+    --project="$PROJECT_ID"
+    --zone="$ZONE"
+    --machine-type="$BUILDER_MACHINE_TYPE"
+    --image-family="$SOURCE_IMAGE_FAMILY"
+    --image-project="$SOURCE_IMAGE_PROJECT"
+    --service-account="$WORKER_SA"
+    --scopes=cloud-platform
+    --boot-disk-size=20GB
     --quiet
+)
+if [[ "$WORKER_PROFILE" == "kvm" ]]; then
+    CREATE_ARGS+=(--enable-nested-virtualization)
+fi
+gcloud compute instances create "$BUILDER_VM" "${CREATE_ARGS[@]}"
 
 echo "[bake-worker-image] Waiting for SSH readiness and staging xfsprogs + runtime artifacts..."
 PREFIX="${ARTIFACTS_GCS_PREFIX%/}"
@@ -92,7 +102,12 @@ gcloud storage cp \"${PREFIX}/mabox-node-agent\" /usr/local/bin/mabox-node-agent
 if gcloud storage cp \"${PREFIX}/mabox-vm-shim\" /usr/local/bin/mabox-vm-shim 2>/dev/null; then
     chmod 0755 /usr/local/bin/mabox-vm-shim
 fi
+if gcloud storage cp \"${PREFIX}/mabox-pause\" /opt/mabox/artifacts/mabox-pause 2>/dev/null; then
+    chmod 0755 /opt/mabox/artifacts/mabox-pause
+    ln -sfn /opt/mabox/artifacts/mabox-pause /usr/local/bin/mabox-pause
+fi
 if [[ \"${WORKER_PROFILE}\" == \"gvisor-gpu\" ]]; then
+    apt-get install -y -qq --no-install-recommends iproute2 nftables
     if curl -fsSL \"${RUNSC_URL}\" -o /usr/local/bin/runsc 2>/dev/null; then
         chmod 0755 /usr/local/bin/runsc
     else
@@ -106,18 +121,43 @@ if [[ \"${WORKER_PROFILE}\" == \"gvisor-gpu\" ]]; then
     cat >/etc/mabox/gvisor-worker.env <<EOF
 MABOX_RUNTIME=gvisor
 MABOX_GVISOR_PLATFORM=systrap
-MABOX_GVISOR_NETWORK=none
+MABOX_GVISOR_NETWORK=sandbox
+MABOX_GVISOR_OVERLAYFS=true
+MABOX_GVISOR_PULL_OCI=true
+MABOX_GVISOR_READ_ONLY_ROOTFS=false
 MABOX_GVISOR_NVPROXY=true
 MABOX_ALLOWED_CLOUD_ISOLATION_CLASSES=user_kernel
 MABOX_RUNSC_BIN=/usr/local/bin/runsc
+MABOX_PAUSE_BIN=/opt/mabox/artifacts/mabox-pause
 EOF
 elif [[ \"${WORKER_PROFILE}\" == \"crun\" ]]; then
-    apt-get install -y -qq --no-install-recommends crun
+    apt-get install -y -qq --no-install-recommends crun iproute2 nftables
     cat >/etc/mabox/crun-worker.env <<EOF
+MABOX_RUNTIME=crun
 MABOX_ALLOWED_CLOUD_ISOLATION_CLASSES=container
+MABOX_CRUN_NETWORK_MODE=veth
+MABOX_CRUN_OVERLAYFS=true
+MABOX_CRUN_PULL_OCI=true
+MABOX_CRUN_READ_ONLY_ROOTFS=false
+MABOX_PAUSE_BIN=/opt/mabox/artifacts/mabox-pause
 EOF
 elif [[ \"${WORKER_PROFILE}\" == \"isolate\" ]]; then
+    apt-get install -y -qq --no-install-recommends xz-utils nftables
+    ARCH=\$(uname -m)
+    WT_URL=\"https://github.com/bytecodealliance/wasmtime/releases/download/${WASMTIME_VERSION}/wasmtime-${WASMTIME_VERSION}-\${ARCH}-linux.tar.xz\"
+    curl -fsSL \"\${WT_URL}\" | tar -xJ --strip-components=1 -C /usr/local/bin --wildcards '*/wasmtime'
+    chmod 0755 /usr/local/bin/wasmtime
+    if [[ -n \"${WORKERD_URL}\" ]]; then
+        curl -fsSL \"${WORKERD_URL}\" -o /usr/local/bin/workerd
+        chmod 0755 /usr/local/bin/workerd
+    fi
     cat >/etc/mabox/isolate-worker.env <<EOF
+MABOX_RUNTIME=isolate
+MABOX_ISOLATE_ENGINE=wasmtime
+MABOX_ISOLATE_PRECOMPILE=true
+MABOX_ISOLATE_PULL_OCI=true
+MABOX_ISOLATE_READINESS_TIMEOUT_MS=5000
+MABOX_WASMTIME_BIN=/usr/local/bin/wasmtime
 MABOX_ALLOWED_CLOUD_ISOLATION_CLASSES=isolate
 EOF
 else
@@ -144,13 +184,19 @@ gcloud compute instances stop "$BUILDER_VM" \
     --zone="$ZONE" \
     --quiet
 
-echo "[bake-worker-image] Creating custom GCE image ${IMAGE_NAME} (family: ${IMAGE_FAMILY}) with nested-virt license..."
-gcloud compute images create "$IMAGE_NAME" \
-    --project="$PROJECT_ID" \
-    --source-disk="$BUILDER_VM" \
-    --source-disk-zone="$ZONE" \
-    --family="$IMAGE_FAMILY" \
-    --licenses="https://www.googleapis.com/compute/v1/projects/vm-options/global/licenses/enable-vmx" \
+IMAGE_CREATE_ARGS=(
+    --project="$PROJECT_ID"
+    --source-disk="$BUILDER_VM"
+    --source-disk-zone="$ZONE"
+    --family="$IMAGE_FAMILY"
     --quiet
+)
+if [[ "$WORKER_PROFILE" == "kvm" ]]; then
+    echo "[bake-worker-image] Creating custom GCE KVM image ${IMAGE_NAME} (family: ${IMAGE_FAMILY}) with nested-virt license..."
+    IMAGE_CREATE_ARGS+=(--licenses="https://www.googleapis.com/compute/v1/projects/vm-options/global/licenses/enable-vmx")
+else
+    echo "[bake-worker-image] Creating custom KVM-free GCE image ${IMAGE_NAME} (family: ${IMAGE_FAMILY}, profile=${WORKER_PROFILE})..."
+fi
+gcloud compute images create "$IMAGE_NAME" "${IMAGE_CREATE_ARGS[@]}"
 
 echo "[bake-worker-image] Done! Set MABOX_GCE_IMAGE=${IMAGE_NAME} (or MABOX_GCE_IMAGE_FAMILY=${IMAGE_FAMILY}, MABOX_GCE_IMAGE_PROJECT=${PROJECT_ID})."

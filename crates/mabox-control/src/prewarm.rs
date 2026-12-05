@@ -204,11 +204,12 @@ fn dispatch_dedup_key(dispatch: &NodeArtifactPrewarmDispatch) -> String {
             format!("{}/{}", g.source_sandbox, g.checkpoint_id)
         });
     format!(
-        "{}:{}:{}:{}:{}:{}:{}",
+        "{}:{}:{}:{}:{}:{}:{}:{}",
         dispatch.tenant,
         dispatch.template_id,
         dispatch.rootfs_digest.as_deref().unwrap_or(""),
         dispatch.rootfs_path.as_deref().unwrap_or(""),
+        dispatch.oci_image_ref.as_deref().unwrap_or(""),
         dispatch.affinity_key.as_deref().unwrap_or(""),
         golden,
         dispatch.include_memory
@@ -793,6 +794,7 @@ mod tests {
             template_id: "dev-std".to_owned(),
             rootfs_digest: tmpl.rootfs_digest.clone(),
             rootfs_path: None,
+            oci_image_ref: None,
             affinity_key: None,
             golden_snapshot: tmpl.golden_snapshot.clone(),
             peer_hints: Vec::new(),

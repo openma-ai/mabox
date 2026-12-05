@@ -1631,11 +1631,12 @@ fn dispatch_batch<T: ControlTransport>(
                 format!("{}/{}", g.source_sandbox, g.checkpoint_id)
             });
         let op_id = format!(
-            "artifact-prewarm:{}:{}:{}:{}:{}:{}",
+            "artifact-prewarm:{}:{}:{}:{}:{}:{}:{}",
             prewarm.tenant,
             prewarm.template_id,
             prewarm.rootfs_digest.as_deref().unwrap_or(""),
             prewarm.rootfs_path.as_deref().unwrap_or(""),
+            prewarm.oci_image_ref.as_deref().unwrap_or(""),
             prewarm.affinity_key.as_deref().unwrap_or(""),
             golden_key
         );
@@ -1694,6 +1695,19 @@ async fn execute_artifact_prewarm_dispatch<T: ControlTransport>(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
+    let oci_image_ref = prewarm
+        .oci_image_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let oci_prewarm_target: Option<(PathBuf, &'static str)> = if oci_image_ref.is_some()
+        && let Some(shard) = ctx.shards.first()
+    {
+        shard.lock().await.agent().runtime().oci_prewarm_target()
+    } else {
+        None
+    };
     let affinity_key = prewarm
         .affinity_key
         .as_deref()
@@ -1748,6 +1762,59 @@ async fn execute_artifact_prewarm_dispatch<T: ControlTransport>(
             }
             if let Some(path_key) = mabox_control::format_rootfs_path_affinity_key(path_str) {
                 warmed_keys.push(path_key);
+            }
+        }
+        if let Some(oci_ref) = &oci_image_ref {
+            if cloud_only && !mabox_control::is_valid_cloud_remote_oci_image_ref(oci_ref) {
+                return Err(format!(
+                    "rejected unsafe cloud prewarm oci_image_ref {oci_ref:?}"
+                ));
+            }
+            if let Some((cache_work_dir, cache_ns)) = &oci_prewarm_target {
+                let cache_key = mabox_oci::compute_step_cache_key(cache_ns, oci_ref.as_bytes());
+                let cache_entry = cache_work_dir
+                    .join("oci-cache")
+                    .join(format!("oci-{}", &cache_key[..24.min(cache_key.len())]));
+                let cached_rootfs = cache_entry.join("rootfs");
+                let meta_path = cache_entry.join("oci-metadata.json");
+                let marker = cache_entry.join(".complete");
+                if !(marker.is_file() && cached_rootfs.is_dir()) {
+                    let staging = cache_entry.join("staging");
+                    let _ = std::fs::remove_dir_all(&staging);
+                    std::fs::create_dir_all(&staging)
+                        .map_err(|e| format!("create OCI prewarm staging dir: {e}"))?;
+                    let req = mabox_oci::OciBuildRequest {
+                        image_ref: oci_ref.clone(),
+                        platform: mabox_oci::OciPlatform::host_linux(),
+                        auth: mabox_oci::RegistryAuth::Anonymous,
+                        cache_dir: Some(cache_work_dir.join("oci-blobs")),
+                        output_dir: staging.clone(),
+                        guest_agent_bin: None,
+                        pack_ext4: false,
+                        ext4_options: mabox_oci::Ext4PackOptions::default(),
+                    };
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| format!("tokio runtime for OCI prewarm: {e}"))?;
+                    let built = rt
+                        .block_on(mabox_oci::build_rootfs_from_oci(&req))
+                        .map_err(|e| format!("OCI prewarm {oci_ref:?} failed: {e}"))?;
+                    let oci_metadata =
+                        crate::template_builder::oci_config_to_metadata(&built.config);
+                    let _ = std::fs::remove_dir_all(&cached_rootfs);
+                    std::fs::rename(&built.rootfs_dir, &cached_rootfs)
+                        .map_err(|e| format!("finalize prewarmed OCI rootfs: {e}"))?;
+                    let _ = std::fs::remove_dir_all(&staging);
+                    if let Ok(encoded) = serde_json::to_vec_pretty(&oci_metadata) {
+                        let _ = std::fs::write(&meta_path, encoded);
+                    }
+                    std::fs::write(&marker, built.resolved_manifest_digest.as_bytes())
+                        .map_err(|e| format!("write OCI prewarm marker: {e}"))?;
+                }
+                if let Some(oci_key) = mabox_control::format_oci_image_affinity_key(oci_ref) {
+                    warmed_keys.push(oci_key);
+                }
             }
         }
         if (rootfs_digest.is_some() || golden.is_some())
@@ -2793,6 +2860,7 @@ fn validate_apply_spec(
     cloud_only: bool,
     cloud_artifact_rootfs: &str,
     allowed_rootfs_dirs: &[PathBuf],
+    allow_remote_oci_refs: bool,
 ) -> Result<SandboxSpec, String> {
     let spec = request.spec.to_spec().map_err(|error| error.to_string())?;
     if !cloud_only {
@@ -2813,11 +2881,22 @@ fn validate_apply_spec(
     );
     let allowed_rootfs_dir =
         mabox_control::is_path_in_allowed_rootfs_dirs(&spec.image_ref, allowed_rootfs_dirs);
+    // For cloud OCI-capable nodes (`crun`, `gVisor`, `Isolate`), admit public
+    // remote OCI registry references (`python:3.12-slim`, `ghcr.io/org/app:v1`),
+    // while strictly rejecting local host paths (`oci-layout:///...`, `/...`),
+    // plaintext `http://`, and loopback/private/IMDS SSRF targets.
+    let allowed_remote_oci = allow_remote_oci_refs
+        && mabox_control::is_valid_cloud_remote_oci_image_ref(&spec.image_ref)
+        && matches!(
+            mabox_oci::OciSource::parse(&spec.image_ref),
+            Ok(mabox_oci::OciSource::Registry(_))
+        );
     if spec.image_ref == cloud_artifact_rootfs
         || profile_rootfs.is_some_and(|allowed| spec.image_ref == allowed)
         || allowed_template_cas
         || allowed_controlled_macos
         || allowed_rootfs_dir
+        || allowed_remote_oci
     {
         return Ok(spec);
     }
@@ -3137,13 +3216,19 @@ async fn execute_command_dispatch<T: ControlTransport>(
             {
                 waking_acquired = true;
             }
-
+            let allow_remote_oci = matches!(
+                node.agent().runtime().backend_kind(),
+                crate::RuntimeBackendKind::Crun
+                    | crate::RuntimeBackendKind::GVisor
+                    | crate::RuntimeBackendKind::Isolate
+            );
             let event = match validate_apply_spec(
                 &dispatch.request,
                 &profiles,
                 cloud_only,
                 &cloud_rootfs,
                 &allowed_rootfs_dirs,
+                allow_remote_oci,
             ) {
                 Ok(spec) => {
                     let mut effective_policy = dispatch.request.spec.policy.clone();

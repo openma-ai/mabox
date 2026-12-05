@@ -1,18 +1,21 @@
 #!/usr/bin/env bash
 #
-# GCE KVM Worker startup script for K8s-free 0->N mabox deployments.
+# GCE Worker startup script for K8s-free 0->N mabox deployments.
 #
-# Responsibilities:
-#   1. Verify /dev/kvm, /dev/vhost-vsock, and /dev/net/tun availability.
+# Supports both KVM (`firecracker`) and KVM-free (`crun`, `gvisor`, `isolate`)
+# worker profiles (ADR-014 & ADR-016):
+#   1. Verify runtime prerequisites (`/dev/kvm`+`vhost-vsock` for Firecracker;
+#      `crun`+`cgroup v2`+`overlayfs`+IMDS nftables block for `crun` nodes).
 #   2. Provision an XFS (reflink=1,crc=1) volume at /var/lib/mabox on an
 #      attached NVMe Local SSD, or fall back to a sparse XFS reflink=1
 #      loopback image so Linux FICLONE CoW always works.
-#   3. Read configuration from GCE instance metadata and secrets from Google
-#      Secret Manager.
+#   3. Read configuration (including `mabox-runtime` and per-tenant lock
+#      `mabox-trusted-tenant-scope`) from GCE instance metadata and secrets
+#      from Google Secret Manager.
 #   4. Stage runtime artifacts (optional GCS prefix download) and write
-#      /etc/mabox/node-agent.env in strict 1:1 non-overcommit mode.
+#      /etc/mabox/node-agent.env.
 #   5. Install and start mabox-node-agent.service with TimeoutStopSec=60 so
-#      Spot preemption SIGTERM cleanly checkpoints active sandboxes to GCS.
+#      Spot preemption SIGTERM cleanly drains/checkpoints active sandboxes.
 
 set -euo pipefail
 
@@ -95,6 +98,139 @@ verify_kvm_devices() {
     done
 
     log "Verified /dev/kvm, /dev/vhost-vsock, and /dev/net/tun"
+}
+
+verify_crun_host() {
+    log "Verifying KVM-free daemonless crun + cgroup v2 + overlayfs + nftables prerequisites..."
+    command -v crun >/dev/null 2>&1 || die "crun binary not found in PATH (bake with WORKER_PROFILE=crun)"
+    [[ -f /sys/fs/cgroup/cgroup.controllers ]] || die "Linux cgroup v2 controllers are not mounted at /sys/fs/cgroup"
+    modprobe overlay 2>/dev/null || true
+    command -v ip >/dev/null 2>&1 || die "iproute2 (ip) is required for crun veth networking"
+    command -v nft >/dev/null 2>&1 || die "nftables (nft) is required for crun IMDS/egress isolation"
+
+    sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+
+    # Baseline host-level IMDS guard (defense-in-depth alongside per-container
+    # nftables rules): unconditionally block the crun container subnet 10.200.0.0/16
+    # from reaching cloud metadata 169.254.169.254 / 169.254.0.0/16.
+    nft -f - <<'EOF'
+table inet mbx_crun_imds_guard
+delete table inet mbx_crun_imds_guard
+table inet mbx_crun_imds_guard {
+  chain forward {
+    type filter hook forward priority -10; policy accept;
+    ip saddr 10.200.0.0/16 ip daddr 169.254.169.254 drop
+    ip saddr 10.200.0.0/16 ip daddr 169.254.0.0/16 drop
+    iifname "mbxc*" ip6 daddr fe80::/10 drop
+  }
+  chain input {
+    type filter hook input priority -10; policy accept;
+    ip saddr 10.200.0.0/16 ip daddr 169.254.169.254 drop
+  }
+}
+EOF
+    log "Verified crun ($(crun --version | head -n1)), cgroup v2, overlayfs, and IMDS 169.254.169.254 nftables guard"
+}
+
+verify_gvisor_host() {
+    log "Verifying KVM-free gVisor (runsc) + overlayfs + nftables prerequisites..."
+    command -v runsc >/dev/null 2>&1 || die "runsc binary not found in PATH (bake with WORKER_PROFILE=gvisor-gpu)"
+    modprobe overlay 2>/dev/null || true
+    command -v ip >/dev/null 2>&1 || die "iproute2 (ip) is required for gVisor sandbox veth networking"
+    command -v nft >/dev/null 2>&1 || die "nftables (nft) is required for gVisor IMDS/egress isolation"
+
+    sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+
+    # Baseline host-level IMDS guard (defense-in-depth alongside per-sandbox
+    # nftables rules): unconditionally block the gVisor subnet 10.201.0.0/16
+    # from reaching cloud metadata 169.254.169.254 / 169.254.0.0/16.
+    nft -f - <<'EOF'
+table inet mbx_gvisor_imds_guard
+delete table inet mbx_gvisor_imds_guard
+table inet mbx_gvisor_imds_guard {
+  chain forward {
+    type filter hook forward priority -10; policy accept;
+    ip saddr 10.201.0.0/16 ip daddr 169.254.169.254 drop
+    ip saddr 10.201.0.0/16 ip daddr 169.254.0.0/16 drop
+    iifname "mbxg*" ip6 daddr fe80::/10 drop
+  }
+  chain input {
+    type filter hook input priority -10; policy accept;
+    ip saddr 10.201.0.0/16 ip daddr 169.254.169.254 drop
+  }
+}
+EOF
+    log "Verified gVisor ($(runsc --version | head -n1)), overlayfs, and IMDS 169.254.169.254 nftables guard"
+}
+
+ISOLATE_RUN_AS_UID=""
+ISOLATE_RUN_AS_GID=""
+
+verify_isolate_host() {
+    log "Verifying KVM-free L0 isolate (wasmtime/workerd) + nftables IMDS guard prerequisites..."
+    if ! command -v wasmtime >/dev/null 2>&1 && ! command -v workerd >/dev/null 2>&1; then
+        die "neither wasmtime nor workerd found in PATH (bake with WORKER_PROFILE=isolate)"
+    fi
+    command -v nft >/dev/null 2>&1 || die "nftables (nft) is required for L0 isolate IMDS isolation"
+
+    # Dedicated unprivileged system user so kernel-level `meta skuid` nftables
+    # rules unconditionally block cloud IMDS (169.254.169.254) for both
+    # `wasmtime` (`wasi:http`) and `workerd` without blocking root node-agent
+    # GCE metadata / preemption probes.
+    if ! id -u mabox-isolate >/dev/null 2>&1; then
+        useradd --system --no-create-home --shell /usr/sbin/nologin mabox-isolate \
+            || die "failed to create unprivileged mabox-isolate user"
+    fi
+    ISOLATE_RUN_AS_UID="$(id -u mabox-isolate)"
+    ISOLATE_RUN_AS_GID="$(id -g mabox-isolate)"
+
+    nft -f - <<EOF
+table inet mbx_isolate_imds_guard
+delete table inet mbx_isolate_imds_guard
+table inet mbx_isolate_imds_guard {
+  chain output {
+    type filter hook output priority -10; policy accept;
+    meta skuid ${ISOLATE_RUN_AS_UID} ip daddr 169.254.169.254 drop
+    meta skuid ${ISOLATE_RUN_AS_UID} ip daddr 169.254.0.0/16 drop
+    meta skuid ${ISOLATE_RUN_AS_UID} ip6 daddr fe80::/10 drop
+  }
+}
+EOF
+
+    local wt_ver="none" wd_ver="none"
+    if command -v wasmtime >/dev/null 2>&1; then
+        wt_ver="$(wasmtime --version | head -n1)"
+    fi
+    if command -v workerd >/dev/null 2>&1; then
+        wd_ver="$(workerd --version | head -n1)"
+    fi
+    log "Verified KVM-free L0 isolate engines (wasmtime=${wt_ver}, workerd=${wd_ver}, run_as_uid=${ISOLATE_RUN_AS_UID}, IMDS skuid nftables guard active)"
+}
+
+stage_agent_only_if_needed() {
+    local prefix="$1"
+    local node_agent_bin="$2"
+    local node_agent_sha="${3:-}"
+    local pause_bin="${4:-/opt/mabox/artifacts/mabox-pause}"
+    if [[ -n "$prefix" && ! -x "$node_agent_bin" ]]; then
+        prefix="${prefix%/}"
+        mkdir -p "$(dirname "$node_agent_bin")"
+        log "Downloading mabox-node-agent from ${prefix}/mabox-node-agent..."
+        download_gcs_object "${prefix}/mabox-node-agent" "$node_agent_bin"
+        verify_sha256_if_present "$node_agent_bin" "$node_agent_sha"
+        chmod 0755 "$node_agent_bin"
+    fi
+    if [[ -n "$prefix" && -n "$pause_bin" && ! -x "$pause_bin" ]]; then
+        prefix="${prefix%/}"
+        mkdir -p "$(dirname "$pause_bin")"
+        if download_gcs_object "${prefix}/mabox-pause" "$pause_bin" 2>/dev/null; then
+            chmod 0755 "$pause_bin"
+            log "Staged static pause helper at ${pause_bin}"
+        else
+            rm -f "$pause_bin"
+        fi
+    fi
+    [[ -x "$node_agent_bin" ]] || die "mabox-node-agent binary missing or not executable: ${node_agent_bin}"
 }
 
 configure_host_ksm() {
@@ -310,7 +446,65 @@ main() {
         die "must run as root"
     fi
 
-    verify_kvm_devices
+    # Detect baked worker profile defaults if present (e.g. /etc/mabox/crun-worker.env).
+    local baked_runtime="" baked_allowed_classes=""
+    if [[ -f /etc/mabox/crun-worker.env ]]; then
+        baked_runtime="crun"
+        baked_allowed_classes="container"
+    elif [[ -f /etc/mabox/gvisor-worker.env ]]; then
+        baked_runtime="gvisor"
+        baked_allowed_classes="user_kernel"
+    elif [[ -f /etc/mabox/isolate-worker.env ]]; then
+        baked_runtime="isolate"
+        baked_allowed_classes="isolate"
+    fi
+
+    local worker_runtime allowed_cloud_classes trusted_tenant_scope trusted_internal_cluster
+    local crun_network_mode crun_read_only_rootfs crun_pull_oci
+    local gvisor_platform gvisor_network gvisor_nvproxy gvisor_pull_oci gvisor_read_only_rootfs
+    local capacity_gpus gpu_devices runsc_bin pause_bin
+    local isolate_engine isolate_precompile isolate_pull_oci isolate_readiness_ms
+    worker_runtime="$(gce_attr "mabox-runtime" "${baked_runtime:-firecracker}")"
+    allowed_cloud_classes="$(gce_attr "mabox-allowed-cloud-isolation-classes" "${baked_allowed_classes}")"
+    trusted_tenant_scope="$(gce_attr "mabox-trusted-tenant-scope")"
+    trusted_internal_cluster="$(gce_attr "mabox-trusted-internal-cluster")"
+    crun_network_mode="$(gce_attr "mabox-crun-network-mode" "veth")"
+    crun_read_only_rootfs="$(gce_attr "mabox-crun-read-only-rootfs" "false")"
+    crun_pull_oci="$(gce_attr "mabox-crun-pull-oci" "true")"
+    gvisor_platform="$(gce_attr "mabox-gvisor-platform" "systrap")"
+    gvisor_network="$(gce_attr "mabox-gvisor-network" "sandbox")"
+    gvisor_nvproxy="$(gce_attr "mabox-gvisor-nvproxy" "false")"
+    gvisor_pull_oci="$(gce_attr "mabox-gvisor-pull-oci" "true")"
+    gvisor_read_only_rootfs="$(gce_attr "mabox-gvisor-read-only-rootfs" "false")"
+    capacity_gpus="$(gce_attr "mabox-capacity-gpus")"
+    gpu_devices="$(gce_attr "mabox-gpu-devices")"
+    runsc_bin="$(gce_attr "mabox-runsc-bin" "$(command -v runsc 2>/dev/null || printf '/usr/local/bin/runsc')")"
+    pause_bin="$(gce_attr "mabox-pause-bin" "/opt/mabox/artifacts/mabox-pause")"
+    isolate_engine="$(gce_attr "mabox-isolate-engine" "wasmtime")"
+    isolate_precompile="$(gce_attr "mabox-isolate-precompile" "true")"
+    isolate_pull_oci="$(gce_attr "mabox-isolate-pull-oci" "true")"
+    isolate_readiness_ms="$(gce_attr "mabox-isolate-readiness-timeout-ms" "5000")"
+
+    case "${worker_runtime,,}" in
+        crun)
+            verify_crun_host
+            ;;
+        gvisor)
+            verify_gvisor_host
+            if [[ -z "$capacity_gpus" ]] && command -v nvidia-smi >/dev/null 2>&1; then
+                capacity_gpus="$(nvidia-smi -L 2>/dev/null | wc -l | tr -d ' ' || true)"
+            fi
+            if [[ -n "$capacity_gpus" && "$capacity_gpus" =~ ^[1-9][0-9]*$ ]]; then
+                gvisor_nvproxy="true"
+            fi
+            ;;
+        isolate|wasmtime|workerd)
+            verify_isolate_host
+            ;;
+        *)
+            verify_kvm_devices
+            ;;
+    esac
     provision_xfs_state_dir
 
     local project_id instance_name zone_path zone region
@@ -353,10 +547,14 @@ main() {
     free_page_reporting="$(gce_attr "mabox-free-page-reporting" "true")"
     hot_cache_mib="$(gce_attr "mabox-hot-cache-mib" "2048")"
     warm_cache_mib="$(gce_attr "mabox-warm-cache-mib" "16384")"
-    configure_host_ksm "$enable_ksm"
+    if [[ "${worker_runtime,,}" == "firecracker" || "${worker_runtime,,}" == "auto" ]]; then
+        configure_host_ksm "$enable_ksm"
+    fi
 
     [[ -n "$control_endpoint" ]] || die "instance metadata 'mabox-control-endpoint' is required"
-    [[ -n "$gcs_bucket" ]] || die "instance metadata 'mabox-gcs-bucket' is required"
+    if [[ "${worker_runtime,,}" == "firecracker" || "${worker_runtime,,}" == "auto" ]]; then
+        [[ -n "$gcs_bucket" ]] || die "instance metadata 'mabox-gcs-bucket' is required for Firecracker workers"
+    fi
 
     local node_agent_bin vm_shim_bin firecracker_bin kernel_image staged_rootfs artifact_rootfs boot_args artifacts_prefix
     local release_id cpu_template reattach_enabled runtime_slots_dir stream_drain_timeout_secs
@@ -379,13 +577,17 @@ main() {
     firecracker_sha="$(gce_attr "mabox-firecracker-sha256")"
     kernel_sha="$(gce_attr "mabox-kernel-sha256")"
 
-    stage_artifacts_if_needed "$artifacts_prefix" "$node_agent_bin" "$vm_shim_bin" \
-        "$firecracker_bin" "$kernel_image" "$staged_rootfs" "$runtime_slots_dir" \
-        "$node_agent_sha" "$vm_shim_sha" "$firecracker_sha" "$kernel_sha"
+    if [[ "${worker_runtime,,}" == "firecracker" || "${worker_runtime,,}" == "auto" ]]; then
+        stage_artifacts_if_needed "$artifacts_prefix" "$node_agent_bin" "$vm_shim_bin" \
+            "$firecracker_bin" "$kernel_image" "$staged_rootfs" "$runtime_slots_dir" \
+            "$node_agent_sha" "$vm_shim_sha" "$firecracker_sha" "$kernel_sha"
 
-    if [[ "$artifact_rootfs" != "$staged_rootfs" ]]; then
-        rm -f "$artifact_rootfs"
-        ln -f "$staged_rootfs" "$artifact_rootfs" 2>/dev/null || cp -f "$staged_rootfs" "$artifact_rootfs"
+        if [[ "$artifact_rootfs" != "$staged_rootfs" ]]; then
+            rm -f "$artifact_rootfs"
+            ln -f "$staged_rootfs" "$artifact_rootfs" 2>/dev/null || cp -f "$staged_rootfs" "$artifact_rootfs"
+        fi
+    else
+        stage_agent_only_if_needed "$artifacts_prefix" "$node_agent_bin" "$node_agent_sha" "$pause_bin"
     fi
 
     # Resolve control plane and node registration tokens from Secret Manager
@@ -412,6 +614,53 @@ main() {
     umask 077
     {
         printf 'MABOX_CLOUD_ONLY=true\n'
+        printf 'MABOX_RUNTIME=%s\n' "$worker_runtime"
+        if [[ -n "$allowed_cloud_classes" ]]; then
+            printf 'MABOX_ALLOWED_CLOUD_ISOLATION_CLASSES=%s\n' "$allowed_cloud_classes"
+        fi
+        if [[ -n "$trusted_tenant_scope" ]]; then
+            printf 'MABOX_TRUSTED_TENANT_SCOPE=%s\n' "$trusted_tenant_scope"
+        fi
+        if [[ -n "$trusted_internal_cluster" ]]; then
+            printf 'MABOX_TRUSTED_INTERNAL_CLUSTER=%s\n' "$trusted_internal_cluster"
+        fi
+        if [[ "${worker_runtime,,}" == "crun" ]]; then
+            printf 'MABOX_CRUN_NETWORK_MODE=%s\n' "$crun_network_mode"
+            printf 'MABOX_CRUN_READ_ONLY_ROOTFS=%s\n' "$crun_read_only_rootfs"
+            printf 'MABOX_CRUN_OVERLAYFS=true\n'
+            printf 'MABOX_CRUN_PULL_OCI=%s\n' "$crun_pull_oci"
+            if [[ -x "$pause_bin" ]]; then
+                printf 'MABOX_PAUSE_BIN=%s\n' "$pause_bin"
+            fi
+        elif [[ "${worker_runtime,,}" == "gvisor" ]]; then
+            printf 'MABOX_RUNSC_BIN=%s\n' "$runsc_bin"
+            printf 'MABOX_GVISOR_PLATFORM=%s\n' "$gvisor_platform"
+            printf 'MABOX_GVISOR_NETWORK=%s\n' "$gvisor_network"
+            printf 'MABOX_GVISOR_OVERLAYFS=true\n'
+            printf 'MABOX_GVISOR_PULL_OCI=%s\n' "$gvisor_pull_oci"
+            printf 'MABOX_GVISOR_READ_ONLY_ROOTFS=%s\n' "$gvisor_read_only_rootfs"
+            printf 'MABOX_GVISOR_NVPROXY=%s\n' "$gvisor_nvproxy"
+            if [[ -x "$pause_bin" ]]; then
+                printf 'MABOX_PAUSE_BIN=%s\n' "$pause_bin"
+            fi
+            if [[ -n "$capacity_gpus" ]]; then
+                printf 'MABOX_CAPACITY_GPUS=%s\n' "$capacity_gpus"
+            fi
+            if [[ -n "$gpu_devices" ]]; then
+                printf 'MABOX_GPU_DEVICES=%s\n' "$gpu_devices"
+            fi
+        elif [[ "${worker_runtime,,}" == "isolate" || "${worker_runtime,,}" == "wasmtime" || "${worker_runtime,,}" == "workerd" ]]; then
+            printf 'MABOX_ISOLATE_ENGINE=%s\n' "$isolate_engine"
+            printf 'MABOX_ISOLATE_PRECOMPILE=%s\n' "$isolate_precompile"
+            printf 'MABOX_ISOLATE_PULL_OCI=%s\n' "$isolate_pull_oci"
+            printf 'MABOX_ISOLATE_READINESS_TIMEOUT_MS=%s\n' "$isolate_readiness_ms"
+            if [[ -n "$ISOLATE_RUN_AS_UID" ]]; then
+                printf 'MABOX_ISOLATE_RUN_AS_UID=%s\n' "$ISOLATE_RUN_AS_UID"
+            fi
+            if [[ -n "$ISOLATE_RUN_AS_GID" ]]; then
+                printf 'MABOX_ISOLATE_RUN_AS_GID=%s\n' "$ISOLATE_RUN_AS_GID"
+            fi
+        fi
         printf 'MABOX_NODE_ID=%s\n' "$instance_name"
         printf 'MABOX_NODE_POOL=%s\n' "$node_pool"
         printf 'MABOX_RELEASE_ID=%s\n' "$release_id"
@@ -433,11 +682,15 @@ main() {
         printf 'MABOX_KERNEL_IMAGE=%s\n' "$kernel_image"
         printf 'MABOX_ARTIFACT_ROOTFS=%s\n' "$artifact_rootfs"
         printf 'MABOX_BOOT_ARGS=%s\n' "$boot_args"
-        printf 'MABOX_STORAGE_BACKEND=object\n'
-        printf 'MABOX_OBJECT_STORE_PROVIDER=gcs\n'
-        printf 'MABOX_OBJECT_STORE_ENDPOINT=%s\n' "$gcs_endpoint"
-        printf 'MABOX_OBJECT_STORE_BUCKET=%s\n' "$gcs_bucket"
-        printf 'MABOX_OBJECT_STORE_REGION=%s\n' "$gcs_region"
+        if [[ -n "$gcs_bucket" ]]; then
+            printf 'MABOX_STORAGE_BACKEND=object\n'
+            printf 'MABOX_OBJECT_STORE_PROVIDER=gcs\n'
+            printf 'MABOX_OBJECT_STORE_ENDPOINT=%s\n' "$gcs_endpoint"
+            printf 'MABOX_OBJECT_STORE_BUCKET=%s\n' "$gcs_bucket"
+            printf 'MABOX_OBJECT_STORE_REGION=%s\n' "$gcs_region"
+        else
+            printf 'MABOX_STORAGE_BACKEND=local\n'
+        fi
         # Controlled capacity ratios (1.0/1.0 strict or e.g. 1.5/1.35 mild sponge)
         # + live Spot preemption probe + lazy chunked UFFD + incremental checkpoints.
         printf 'MABOX_CPU_OVERCOMMIT_RATIO=%s\n' "$cpu_overcommit_ratio"

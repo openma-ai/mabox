@@ -1,0 +1,1518 @@
+//! Arbitrary-language Serverless `Service`, `Revision`, `Replica`, domain
+//! routing, and multi-Edge target-state demand scaling (ADR-014 Decision 3).
+//!
+//! Layers 1:N elastic Serverless orchestration directly over `mabox`'s existing
+//! `Sandbox` primitive with zero Kubernetes dependency:
+//!
+//! - [`ServiceRecord`] — stable logical service with globally unique hostnames,
+//!   atomic weighted traffic splits across immutable revisions, auth mode, and
+//!   declarative [`IsolationRequirement`].
+//! - [`ServiceRevision`] — immutable deployment binding a template, container
+//!   port, compute spec, [`SandboxPolicy`], [`ServiceScalingPolicy`], and
+//!   health check.
+//! - [`ServiceReplica`] — live managed replica pointing to a real sandbox,
+//!   tracking its active [`IsolationClass`] and [`ReplicaHealthState`].
+//! - [`ServiceDemandAggregator`] — aggregates per-Edge `{inflight, queued}`
+//!   demand reports into target replica counts protected by a sliding
+//!   `scale_down_stabilization_window_ms` (default 60s) to eliminate multi-Edge
+//!   overshoot and scale-down flapping.
+//! - [`ServiceRegistryHub`] — thread-safe service registry, domain table,
+//!   replica directory, and Edge route snapshot builder.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Mutex, PoisonError, RwLock};
+
+use mabox_core::{IsolationClass, IsolationRequirement};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    ControlError, PersistedSpec, SandboxPolicy, default_pool_id, is_default_pool_id,
+    normalize_pool_id, validate_pool_name, validate_template_id,
+};
+
+/// Default HTTP service port exposed inside guest sandboxes.
+pub const DEFAULT_SERVICE_PORT: u16 = 8080;
+/// Default scale-down stabilization window (60 seconds, ADR-014 §3.3).
+pub const DEFAULT_SCALE_DOWN_STABILIZATION_MS: u64 = 60_000;
+/// Default freshness TTL for per-Edge scale-demand reports (15 seconds).
+pub const DEFAULT_EDGE_DEMAND_TTL_MS: u64 = 15_000;
+/// Maximum number of custom domains allowed per service.
+pub const MAX_DOMAINS_PER_SERVICE: usize = 16;
+/// Maximum number of traffic split targets per service.
+pub const MAX_TRAFFIC_TARGETS: usize = 16;
+
+/// Validates a logical service identifier (`[a-z0-9-]`, 1..=63 DNS label).
+///
+/// # Errors
+///
+/// Returns [`ControlError::InvalidSpec`] when `id` is not a valid DNS-safe label.
+pub fn validate_service_id(id: &str) -> Result<(), ControlError> {
+    if id.is_empty() || id.len() > 63 {
+        return Err(ControlError::InvalidSpec(format!(
+            "service_id {id:?} must be 1..=63 characters"
+        )));
+    }
+    let bytes = id.as_bytes();
+    if bytes.first() == Some(&b'-') || bytes.last() == Some(&b'-') {
+        return Err(ControlError::InvalidSpec(format!(
+            "service_id {id:?} must not start or end with '-'"
+        )));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+    {
+        return Err(ControlError::InvalidSpec(format!(
+            "service_id {id:?} must contain only lowercase ASCII [a-z0-9-]"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates an immutable revision identifier (`[a-zA-Z0-9._-]`, 1..=64 chars).
+///
+/// # Errors
+///
+/// Returns [`ControlError::InvalidSpec`] when `id` is invalid.
+pub fn validate_revision_id(id: &str) -> Result<(), ControlError> {
+    if id.is_empty() || id.len() > 64 {
+        return Err(ControlError::InvalidSpec(format!(
+            "revision_id {id:?} must be 1..=64 characters"
+        )));
+    }
+    if id == "."
+        || id == ".."
+        || id.contains("..")
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(ControlError::InvalidSpec(format!(
+            "revision_id {id:?} must contain only ASCII [a-zA-Z0-9._-] without '..'"
+        )));
+    }
+    Ok(())
+}
+
+/// Normalizes and validates a service hostname (lowercase, stripped trailing dot,
+/// optional `:port` stripped).
+///
+/// # Errors
+///
+/// Returns [`ControlError::InvalidSpec`] when the domain is malformed.
+pub fn normalize_service_domain(raw: &str) -> Result<String, ControlError> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let without_port = trimmed
+        .split_once(':')
+        .map_or(trimmed.as_str(), |(host, _)| host);
+    let host = without_port.trim_end_matches('.');
+    if host.is_empty() || host.len() > 253 || !host.contains('.') {
+        return Err(ControlError::InvalidSpec(format!(
+            "service domain {raw:?} must be a valid FQDN (1..=253 chars with at least one '.')"
+        )));
+    }
+    for label in host.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(ControlError::InvalidSpec(format!(
+                "service domain {raw:?} contains invalid DNS label {label:?}"
+            )));
+        }
+    }
+    Ok(host.to_owned())
+}
+
+/// Authentication mode enforced by `mabox-edge-proxy` on public Service traffic.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceAuthMode {
+    /// Open public HTTPS endpoint (default for web apps / webhooks).
+    #[default]
+    Public,
+    /// Requires a valid tenant or service Bearer token on every request.
+    BearerToken,
+    /// Requires a signed HMAC preview token/cookie.
+    HmacPreview,
+}
+
+/// Behavior when a revision scales down to zero replicas.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScaleToZeroMode {
+    /// Retain the final replica's paused memory snapshot for sub-50ms wake.
+    #[default]
+    Pause,
+    /// Destroy all replicas on idle; next request clones from Golden Snapshot.
+    Destroy,
+}
+
+/// Health probe executed against each managed replica before routing traffic.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ServiceHealthCheck {
+    Tcp {
+        port: u16,
+    },
+    Http {
+        port: u16,
+        #[serde(default = "default_health_path")]
+        path: String,
+        #[serde(default = "default_expected_status")]
+        expected_status: u16,
+    },
+}
+
+fn default_health_path() -> String {
+    "/healthz".to_owned()
+}
+
+const fn default_expected_status() -> u16 {
+    200
+}
+
+impl Default for ServiceHealthCheck {
+    fn default() -> Self {
+        Self::Tcp {
+            port: DEFAULT_SERVICE_PORT,
+        }
+    }
+}
+
+impl ServiceHealthCheck {
+    /// Validates probe port and HTTP path/status bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] when invalid.
+    pub fn validate(&self) -> Result<(), ControlError> {
+        match self {
+            Self::Tcp { port } => {
+                if *port == 0 {
+                    return Err(ControlError::InvalidSpec(
+                        "health_check.port must be > 0".into(),
+                    ));
+                }
+            }
+            Self::Http {
+                port,
+                path,
+                expected_status,
+            } => {
+                if *port == 0 {
+                    return Err(ControlError::InvalidSpec(
+                        "health_check.port must be > 0".into(),
+                    ));
+                }
+                if !path.starts_with('/') || path.contains('\r') || path.contains('\n') {
+                    return Err(ControlError::InvalidSpec(format!(
+                        "health_check.path {path:?} must start with '/' and have no CRLF"
+                    )));
+                }
+                if !(100..=599).contains(expected_status) {
+                    return Err(ControlError::InvalidSpec(format!(
+                        "health_check.expected_status {expected_status} must be 100..=599"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Declarative concurrency and scale-to-zero policy for one [`ServiceRevision`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ServiceScalingPolicy {
+    /// Minimum active replicas (`0` enables Scale-to-Zero).
+    #[serde(default)]
+    pub min_replicas: u32,
+    /// Hard upper bound on concurrent replicas for this revision.
+    #[serde(default = "default_max_replicas")]
+    pub max_replicas: u32,
+    /// Target in-flight requests per replica used for autoscaling calculation
+    /// (e.g. `50..100` for web servers, `1` for `FaaS` single-concurrency).
+    #[serde(default = "default_target_concurrency")]
+    pub target_concurrency: u32,
+    /// Hard per-replica concurrency ceiling enforced authoritatively by the
+    /// hosting worker (`MaboxMux` `FRAME_OPEN` returns `BUSY` above this cap).
+    #[serde(default = "default_hard_concurrency")]
+    pub hard_concurrency: u32,
+    /// Idle period before scaling down to zero.
+    #[serde(default = "default_scale_down_idle_ms")]
+    pub scale_down_idle_ms: u64,
+    /// Sliding stabilization window preventing rapid scale-down flapping
+    /// across multiple active-active Edges (default 60s).
+    #[serde(default = "default_stabilization_window_ms")]
+    pub scale_down_stabilization_window_ms: u64,
+    #[serde(default)]
+    pub scale_to_zero_mode: ScaleToZeroMode,
+    /// Maximum time Edge Proxy holds a request waiting for `0->1` / `1->N` wake.
+    #[serde(default = "default_cold_start_timeout_ms")]
+    pub cold_start_timeout_ms: u64,
+    /// Per-request upstream deadline.
+    #[serde(default = "default_request_timeout_ms")]
+    pub request_timeout_ms: u64,
+}
+
+const fn default_max_replicas() -> u32 {
+    10
+}
+const fn default_target_concurrency() -> u32 {
+    50
+}
+const fn default_hard_concurrency() -> u32 {
+    100
+}
+const fn default_scale_down_idle_ms() -> u64 {
+    60_000
+}
+const fn default_stabilization_window_ms() -> u64 {
+    DEFAULT_SCALE_DOWN_STABILIZATION_MS
+}
+const fn default_cold_start_timeout_ms() -> u64 {
+    15_000
+}
+const fn default_request_timeout_ms() -> u64 {
+    30_000
+}
+
+impl Default for ServiceScalingPolicy {
+    fn default() -> Self {
+        Self {
+            min_replicas: 0,
+            max_replicas: default_max_replicas(),
+            target_concurrency: default_target_concurrency(),
+            hard_concurrency: default_hard_concurrency(),
+            scale_down_idle_ms: default_scale_down_idle_ms(),
+            scale_down_stabilization_window_ms: default_stabilization_window_ms(),
+            scale_to_zero_mode: ScaleToZeroMode::default(),
+            cold_start_timeout_ms: default_cold_start_timeout_ms(),
+            request_timeout_ms: default_request_timeout_ms(),
+        }
+    }
+}
+
+impl ServiceScalingPolicy {
+    /// Validates scaling and concurrency invariants.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] when bounds are inconsistent.
+    pub fn validate(&self) -> Result<(), ControlError> {
+        if self.max_replicas == 0 {
+            return Err(ControlError::InvalidSpec(
+                "scaling.max_replicas must be >= 1".into(),
+            ));
+        }
+        if self.min_replicas > self.max_replicas {
+            return Err(ControlError::InvalidSpec(format!(
+                "scaling.min_replicas ({}) cannot exceed max_replicas ({})",
+                self.min_replicas, self.max_replicas
+            )));
+        }
+        if self.target_concurrency == 0 {
+            return Err(ControlError::InvalidSpec(
+                "scaling.target_concurrency must be >= 1".into(),
+            ));
+        }
+        if self.hard_concurrency < self.target_concurrency {
+            return Err(ControlError::InvalidSpec(format!(
+                "scaling.hard_concurrency ({}) must be >= target_concurrency ({})",
+                self.hard_concurrency, self.target_concurrency
+            )));
+        }
+        if self.cold_start_timeout_ms == 0 || self.request_timeout_ms == 0 {
+            return Err(ControlError::InvalidSpec(
+                "scaling cold_start_timeout_ms and request_timeout_ms must be > 0".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Weighted traffic target pointing to one immutable [`ServiceRevision`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TrafficTarget {
+    pub revision_id: String,
+    pub weight: u8,
+}
+
+/// Validates a traffic split (sum of weights == 100, unique revisions, every
+/// referenced revision exists).
+///
+/// # Errors
+///
+/// Returns [`ControlError::InvalidSpec`] when the traffic split is invalid.
+pub fn validate_traffic_targets<S: std::hash::BuildHasher>(
+    targets: &[TrafficTarget],
+    known_revisions: &HashSet<&str, S>,
+) -> Result<(), ControlError> {
+    if targets.is_empty() {
+        return Err(ControlError::InvalidSpec(
+            "traffic targets must not be empty".into(),
+        ));
+    }
+    if targets.len() > MAX_TRAFFIC_TARGETS {
+        return Err(ControlError::InvalidSpec(format!(
+            "traffic targets count {} exceeds maximum {MAX_TRAFFIC_TARGETS}",
+            targets.len()
+        )));
+    }
+    let mut sum = 0_u16;
+    let mut seen = HashSet::new();
+    for target in targets {
+        validate_revision_id(&target.revision_id)?;
+        if !seen.insert(target.revision_id.as_str()) {
+            return Err(ControlError::InvalidSpec(format!(
+                "duplicate revision_id {:?} in traffic split",
+                target.revision_id
+            )));
+        }
+        if !known_revisions.contains(target.revision_id.as_str()) {
+            return Err(ControlError::InvalidSpec(format!(
+                "traffic target references unknown revision {:?}",
+                target.revision_id
+            )));
+        }
+        sum = sum.saturating_add(u16::from(target.weight));
+    }
+    if sum != 100 {
+        return Err(ControlError::InvalidSpec(format!(
+            "traffic weights must sum to 100, got {sum}"
+        )));
+    }
+    Ok(())
+}
+
+/// Stable logical Serverless service managed by the control plane.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ServiceRecord {
+    pub tenant: String,
+    pub service_id: String,
+    #[serde(
+        default = "default_pool_id",
+        skip_serializing_if = "is_default_pool_id"
+    )]
+    pub pool: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub traffic: Vec<TrafficTarget>,
+    #[serde(default)]
+    pub auth_mode: ServiceAuthMode,
+    #[serde(default, skip_serializing_if = "IsolationRequirement::is_default")]
+    pub default_isolation: IsolationRequirement,
+    #[serde(default = "default_route_version")]
+    pub route_version: u64,
+    pub created_unix_ms: u64,
+    pub updated_unix_ms: u64,
+}
+
+const fn default_route_version() -> u64 {
+    1
+}
+
+/// Lifecycle phase of an immutable [`ServiceRevision`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceRevisionStatus {
+    #[default]
+    Active,
+    Draining,
+    Inactive,
+}
+
+/// Immutable deployment revision belonging to a [`ServiceRecord`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ServiceRevision {
+    pub tenant: String,
+    pub service_id: String,
+    pub revision_id: String,
+    pub template_id: String,
+    #[serde(default = "default_service_port")]
+    pub port: u16,
+    pub spec: PersistedSpec,
+    #[serde(default)]
+    pub policy: SandboxPolicy,
+    #[serde(default)]
+    pub scaling: ServiceScalingPolicy,
+    #[serde(default)]
+    pub health_check: ServiceHealthCheck,
+    #[serde(default)]
+    pub status: ServiceRevisionStatus,
+    pub created_unix_ms: u64,
+}
+
+const fn default_service_port() -> u16 {
+    DEFAULT_SERVICE_PORT
+}
+
+impl ServiceRevision {
+    /// Validates revision identifiers, port, scaling policy, and sandbox policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] when any field is invalid.
+    pub fn validate(&self) -> Result<(), ControlError> {
+        validate_service_id(&self.service_id)?;
+        validate_revision_id(&self.revision_id)?;
+        validate_template_id(&self.template_id)?;
+        if self.port == 0 {
+            return Err(ControlError::InvalidSpec(
+                "revision.port must be > 0".into(),
+            ));
+        }
+        if self.spec.vcpu_count == 0 || self.spec.memory_mib == 0 {
+            return Err(ControlError::InvalidSpec(
+                "revision spec vcpu_count and memory_mib must be > 0".into(),
+            ));
+        }
+        self.policy.validate()?;
+        self.scaling.validate()?;
+        self.health_check.validate()?;
+        Ok(())
+    }
+}
+
+/// Health state of one managed replica backing a [`ServiceRevision`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplicaHealthState {
+    #[default]
+    Starting,
+    Ready,
+    Draining,
+    Unhealthy,
+    Paused,
+    Stopped,
+}
+
+impl ReplicaHealthState {
+    /// Returns `true` when `mabox-edge-proxy` may route live requests to this replica.
+    #[must_use]
+    pub const fn is_routable(self) -> bool {
+        matches!(self, Self::Ready)
+    }
+
+    /// Returns `true` when the replica counts toward active/provisioning capacity.
+    #[must_use]
+    pub const fn is_active_capacity(self) -> bool {
+        matches!(self, Self::Starting | Self::Ready)
+    }
+}
+
+/// Managed Serverless replica mapped 1:1 to an underlying `Sandbox`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ServiceReplica {
+    pub tenant: String,
+    pub service_id: String,
+    pub revision_id: String,
+    pub sandbox_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(default)]
+    pub isolation_class: IsolationClass,
+    #[serde(default)]
+    pub health_state: ReplicaHealthState,
+    pub created_unix_ms: u64,
+    pub last_active_unix_ms: u64,
+}
+
+/// Wire endpoint for one replica included in [`ServiceRouteSnapshot`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ServiceReplicaEndpoint {
+    pub sandbox_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    pub isolation_class: IsolationClass,
+    pub health_state: ReplicaHealthState,
+    pub last_active_unix_ms: u64,
+}
+
+/// Wire revision routing summary returned by `GET /v1/ingress/service-route`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ServiceRevisionRoute {
+    pub revision_id: String,
+    pub port: u16,
+    pub target_concurrency: u32,
+    pub hard_concurrency: u32,
+    pub min_replicas: u32,
+    pub max_replicas: u32,
+    pub cold_start_timeout_ms: u64,
+    pub request_timeout_ms: u64,
+    pub replicas: Vec<ServiceReplicaEndpoint>,
+}
+
+/// Versioned Edge routing snapshot returned by `GET /v1/ingress/service-route?host=<host>`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ServiceRouteSnapshot {
+    pub tenant: String,
+    pub service_id: String,
+    pub pool: String,
+    pub host: String,
+    pub route_version: u64,
+    pub auth_mode: ServiceAuthMode,
+    pub traffic: Vec<TrafficTarget>,
+    pub revisions: Vec<ServiceRevisionRoute>,
+}
+
+/// Target-state concurrency demand reported by one `mabox-edge-proxy` instance
+/// to `POST /v1/services/{service_id}/scale-demand` (ADR-014 §3.3).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct EdgeScaleDemand {
+    pub edge_id: String,
+    pub revision_id: String,
+    pub inflight: u32,
+    pub queued: u32,
+    pub observed_unix_ms: u64,
+}
+
+/// Target-state autoscaling decision computed across all active Edges.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ScaleReconcileDecision {
+    pub revision_id: String,
+    pub active_edges: usize,
+    pub total_inflight: u64,
+    pub total_queued: u64,
+    pub total_demand: u64,
+    pub raw_desired_replicas: u32,
+    pub stabilized_desired_replicas: u32,
+    pub current_ready_replicas: u32,
+    pub current_active_replicas: u32,
+    pub scale_up_delta: u32,
+    pub drain_delta: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+struct RevisionDemandWindow {
+    by_edge: HashMap<String, EdgeScaleDemand>,
+    /// Sliding history of `(observed_unix_ms, raw_desired_replicas)` for
+    /// `scale_down_stabilization_window_ms`.
+    history: Vec<(u64, u32)>,
+}
+
+/// Multi-Edge target-state demand aggregator with scale-down stabilization
+/// (eliminates blind `+1` overshoot and thrashing across stateless Edges).
+#[derive(Clone, Debug)]
+pub struct ServiceDemandAggregator {
+    demand_ttl_ms: u64,
+    windows: HashMap<(String, String, String), RevisionDemandWindow>,
+}
+
+impl Default for ServiceDemandAggregator {
+    fn default() -> Self {
+        Self::new(DEFAULT_EDGE_DEMAND_TTL_MS)
+    }
+}
+
+impl ServiceDemandAggregator {
+    /// Creates an aggregator that expires silent Edge reports after `demand_ttl_ms`.
+    #[must_use]
+    pub fn new(demand_ttl_ms: u64) -> Self {
+        Self {
+            demand_ttl_ms: demand_ttl_ms.max(1_000),
+            windows: HashMap::new(),
+        }
+    }
+
+    /// Records one Edge's demand report and computes the stabilized desired
+    /// replica count for `(tenant, service_id, revision_id)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_and_reconcile(
+        &mut self,
+        tenant: &str,
+        service_id: &str,
+        scaling: &ServiceScalingPolicy,
+        current_ready_replicas: u32,
+        current_active_replicas: u32,
+        report: EdgeScaleDemand,
+        now_unix_ms: u64,
+    ) -> ScaleReconcileDecision {
+        let key = (
+            tenant.to_owned(),
+            service_id.to_owned(),
+            report.revision_id.clone(),
+        );
+        let window = self.windows.entry(key).or_default();
+        let entry_ts = report.observed_unix_ms.max(now_unix_ms);
+        window.by_edge.insert(report.edge_id.clone(), report);
+
+        // Prune expired Edge reports.
+        let expire_before = now_unix_ms.saturating_sub(self.demand_ttl_ms);
+        window
+            .by_edge
+            .retain(|_, sample| sample.observed_unix_ms >= expire_before);
+
+        let active_edges = window.by_edge.len();
+        let mut total_inflight = 0_u64;
+        let mut total_queued = 0_u64;
+        for sample in window.by_edge.values() {
+            total_inflight = total_inflight.saturating_add(u64::from(sample.inflight));
+            total_queued = total_queued.saturating_add(u64::from(sample.queued));
+        }
+        let total_demand = total_inflight.saturating_add(total_queued);
+        let target_c = u64::from(scaling.target_concurrency.max(1));
+        let needed = if total_demand == 0 {
+            0
+        } else {
+            total_demand.div_ceil(target_c)
+        };
+        let raw_desired = u32::try_from(needed)
+            .unwrap_or(u32::MAX)
+            .clamp(scaling.min_replicas, scaling.max_replicas);
+
+        // Record into sliding stabilization window and prune older samples.
+        window.history.push((entry_ts, raw_desired));
+        let stab_cutoff = now_unix_ms.saturating_sub(scaling.scale_down_stabilization_window_ms);
+        window.history.retain(|(ts, _)| *ts >= stab_cutoff);
+
+        let window_max = window
+            .history
+            .iter()
+            .map(|(_, desired)| *desired)
+            .max()
+            .unwrap_or(raw_desired);
+        let stabilized_desired = raw_desired
+            .max(window_max)
+            .clamp(scaling.min_replicas, scaling.max_replicas);
+
+        let scale_up_delta = stabilized_desired.saturating_sub(current_active_replicas);
+        let drain_delta = current_active_replicas.saturating_sub(stabilized_desired);
+
+        ScaleReconcileDecision {
+            revision_id: window
+                .by_edge
+                .values()
+                .next()
+                .map_or_default(|r| r.revision_id.clone()),
+            active_edges,
+            total_inflight,
+            total_queued,
+            total_demand,
+            raw_desired_replicas: raw_desired,
+            stabilized_desired_replicas: stabilized_desired,
+            current_ready_replicas,
+            current_active_replicas,
+            scale_up_delta,
+            drain_delta,
+        }
+    }
+
+    /// Removes all tracked demand windows for a deleted service.
+    pub fn remove_service(&mut self, tenant: &str, service_id: &str) {
+        self.windows
+            .retain(|(t, s, _), _| !(t == tenant && s == service_id));
+    }
+}
+
+/// Serializable snapshot of all Services, Revisions, and Replicas.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ServiceStoreState {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<ServiceRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revisions: Vec<ServiceRevision>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replicas: Vec<ServiceReplica>,
+}
+
+#[derive(Default)]
+struct ServiceRegistryInner {
+    /// `(tenant, service_id) -> ServiceRecord`
+    services: BTreeMap<(String, String), ServiceRecord>,
+    /// `(tenant, service_id, revision_id) -> ServiceRevision`
+    revisions: BTreeMap<(String, String, String), ServiceRevision>,
+    /// `sandbox_id -> ServiceReplica`
+    replicas: BTreeMap<String, ServiceReplica>,
+    /// `normalized_domain -> (tenant, service_id)` (globally unique across tenants)
+    domains: HashMap<String, (String, String)>,
+}
+
+/// Thread-safe control-plane Serverless Service registry and route resolver.
+#[derive(Default)]
+pub struct ServiceRegistryHub {
+    inner: RwLock<ServiceRegistryInner>,
+    demand: Mutex<ServiceDemandAggregator>,
+}
+
+impl std::fmt::Debug for ServiceRegistryHub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let guard = self.inner.read().unwrap_or_else(PoisonError::into_inner);
+        f.debug_struct("ServiceRegistryHub")
+            .field("service_count", &guard.services.len())
+            .field("revision_count", &guard.revisions.len())
+            .field("replica_count", &guard.replicas.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ServiceRegistryHub {
+    /// Creates an empty [`ServiceRegistryHub`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Hydrates the hub from a persisted [`ServiceStoreState`].
+    pub fn load_state(&self, snapshot: &ServiceStoreState) {
+        let mut inner = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        inner.services.clear();
+        inner.revisions.clear();
+        inner.replicas.clear();
+        inner.domains.clear();
+        for svc in &snapshot.services {
+            let key = (svc.tenant.clone(), svc.service_id.clone());
+            for domain in &svc.domains {
+                inner.domains.insert(domain.clone(), key.clone());
+            }
+            inner.services.insert(key, svc.clone());
+        }
+        for rev in &snapshot.revisions {
+            inner.revisions.insert(
+                (
+                    rev.tenant.clone(),
+                    rev.service_id.clone(),
+                    rev.revision_id.clone(),
+                ),
+                rev.clone(),
+            );
+        }
+        for rep in &snapshot.replicas {
+            inner.replicas.insert(rep.sandbox_id.clone(), rep.clone());
+        }
+    }
+
+    /// Exports the full state for persistence.
+    #[must_use]
+    pub fn export_state(&self) -> ServiceStoreState {
+        let inner = self.inner.read().unwrap_or_else(PoisonError::into_inner);
+        ServiceStoreState {
+            services: inner.services.values().cloned().collect(),
+            revisions: inner.revisions.values().cloned().collect(),
+            replicas: inner.replicas.values().cloned().collect(),
+        }
+    }
+
+    /// Creates or updates a [`ServiceRecord`] and optionally publishes an
+    /// immutable [`ServiceRevision`] atomically while enforcing global hostname
+    /// uniqueness across tenants.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] on validation failure, cross-tenant
+    /// domain collision, or invalid traffic split.
+    #[allow(clippy::too_many_lines)]
+    pub fn upsert_service(
+        &self,
+        mut service: ServiceRecord,
+        initial_revision: Option<ServiceRevision>,
+        now_unix_ms: u64,
+    ) -> Result<(ServiceRecord, Option<ServiceRevision>), ControlError> {
+        if service.tenant.trim().is_empty() {
+            return Err(ControlError::InvalidSpec(
+                "service tenant must not be empty".into(),
+            ));
+        }
+        validate_service_id(&service.service_id)?;
+        let normalized_pool = normalize_pool_id(&service.pool).to_owned();
+        service.pool = normalized_pool;
+        validate_pool_name(&service.pool)?;
+        service
+            .default_isolation
+            .validate()
+            .map_err(ControlError::InvalidSpec)?;
+
+        if service.domains.len() > MAX_DOMAINS_PER_SERVICE {
+            return Err(ControlError::InvalidSpec(format!(
+                "service domains count {} exceeds maximum {MAX_DOMAINS_PER_SERVICE}",
+                service.domains.len()
+            )));
+        }
+        let mut normalized_domains = Vec::with_capacity(service.domains.len());
+        let mut seen_domains = HashSet::new();
+        for raw in &service.domains {
+            let norm = normalize_service_domain(raw)?;
+            if seen_domains.insert(norm.clone()) {
+                normalized_domains.push(norm);
+            }
+        }
+        service.domains = normalized_domains;
+
+        if let Some(rev) = &initial_revision {
+            if rev.tenant != service.tenant || rev.service_id != service.service_id {
+                return Err(ControlError::InvalidSpec(
+                    "initial revision tenant/service_id must match service".into(),
+                ));
+            }
+            rev.validate()?;
+        }
+
+        let mut inner = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        let svc_key = (service.tenant.clone(), service.service_id.clone());
+
+        // Enforce global domain uniqueness across all tenants/services.
+        for domain in &service.domains {
+            if let Some(owner) = inner.domains.get(domain)
+                && owner != &svc_key
+            {
+                return Err(ControlError::InvalidSpec(format!(
+                    "domain {domain:?} is already bound to another service"
+                )));
+            }
+        }
+
+        // Collect all known revisions (existing + initial_revision).
+        let mut known_revs: Vec<String> = inner
+            .revisions
+            .keys()
+            .filter(|(t, s, _)| t == &service.tenant && s == &service.service_id)
+            .map(|(_, _, r)| r.clone())
+            .collect();
+        if let Some(rev) = &initial_revision {
+            let rev_key = (
+                rev.tenant.clone(),
+                rev.service_id.clone(),
+                rev.revision_id.clone(),
+            );
+            if let Some(existing) = inner.revisions.get(&rev_key)
+                && existing != rev
+            {
+                return Err(ControlError::InvalidSpec(format!(
+                    "revision {:?} is immutable and already exists with different spec",
+                    rev.revision_id
+                )));
+            }
+            known_revs.push(rev.revision_id.clone());
+        }
+
+        if service.traffic.is_empty()
+            && let Some(rev) = &initial_revision
+        {
+            service.traffic.push(TrafficTarget {
+                revision_id: rev.revision_id.clone(),
+                weight: 100,
+            });
+        }
+        if !service.traffic.is_empty() {
+            let rev_set: HashSet<&str> = known_revs.iter().map(String::as_str).collect();
+            validate_traffic_targets(&service.traffic, &rev_set)?;
+        }
+
+        // Remove stale domain bindings for this service if updating.
+        if let Some(prev) = inner.services.get(&svc_key).cloned() {
+            for old_domain in &prev.domains {
+                if !service.domains.contains(old_domain) {
+                    inner.domains.remove(old_domain);
+                }
+            }
+            service.created_unix_ms = prev.created_unix_ms;
+            service.route_version = prev.route_version.saturating_add(1);
+        } else {
+            service.created_unix_ms = if service.created_unix_ms == 0 {
+                now_unix_ms
+            } else {
+                service.created_unix_ms
+            };
+            service.route_version = service.route_version.max(1);
+        }
+        service.updated_unix_ms = now_unix_ms;
+
+        for domain in &service.domains {
+            inner.domains.insert(domain.clone(), svc_key.clone());
+        }
+        if let Some(rev) = &initial_revision {
+            inner.revisions.insert(
+                (
+                    rev.tenant.clone(),
+                    rev.service_id.clone(),
+                    rev.revision_id.clone(),
+                ),
+                rev.clone(),
+            );
+        }
+        inner.services.insert(svc_key, service.clone());
+        Ok((service, initial_revision))
+    }
+
+    /// Publishes an immutable [`ServiceRevision`] to an existing service.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] when the service does not exist or
+    /// the revision conflicts with an existing immutable revision.
+    pub fn publish_revision(
+        &self,
+        revision: ServiceRevision,
+        now_unix_ms: u64,
+    ) -> Result<ServiceRevision, ControlError> {
+        revision.validate()?;
+        let mut inner = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        let svc_key = (revision.tenant.clone(), revision.service_id.clone());
+        if !inner.services.contains_key(&svc_key) {
+            return Err(ControlError::InvalidSpec(format!(
+                "service {:?} not found for tenant {:?}",
+                revision.service_id, revision.tenant
+            )));
+        }
+        let rev_key = (
+            revision.tenant.clone(),
+            revision.service_id.clone(),
+            revision.revision_id.clone(),
+        );
+        if let Some(existing) = inner.revisions.get(&rev_key) {
+            if existing == &revision {
+                return Ok(existing.clone());
+            }
+            return Err(ControlError::InvalidSpec(format!(
+                "revision {:?} already exists and is immutable",
+                revision.revision_id
+            )));
+        }
+        inner.revisions.insert(rev_key, revision.clone());
+        if let Some(svc) = inner.services.get_mut(&svc_key) {
+            svc.updated_unix_ms = now_unix_ms;
+            svc.route_version = svc.route_version.saturating_add(1);
+        }
+        Ok(revision)
+    }
+
+    /// Atomically updates traffic weights across revisions of a service.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] when the service is absent or
+    /// weights do not sum to 100 / reference missing revisions.
+    pub fn set_traffic(
+        &self,
+        tenant: &str,
+        service_id: &str,
+        targets: Vec<TrafficTarget>,
+        now_unix_ms: u64,
+    ) -> Result<ServiceRecord, ControlError> {
+        let mut inner = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        let svc_key = (tenant.to_owned(), service_id.to_owned());
+        if !inner.services.contains_key(&svc_key) {
+            return Err(ControlError::InvalidSpec(format!(
+                "service {service_id:?} not found for tenant {tenant:?}"
+            )));
+        }
+        let known_revs: Vec<String> = inner
+            .revisions
+            .keys()
+            .filter(|(t, s, _)| t == tenant && s == service_id)
+            .map(|(_, _, r)| r.clone())
+            .collect();
+        let rev_set: HashSet<&str> = known_revs.iter().map(String::as_str).collect();
+        validate_traffic_targets(&targets, &rev_set)?;
+
+        let svc = inner.services.get_mut(&svc_key).ok_or_else(|| {
+            ControlError::InvalidSpec(format!(
+                "service {service_id:?} not found for tenant {tenant:?}"
+            ))
+        })?;
+        svc.traffic = targets;
+        svc.updated_unix_ms = now_unix_ms;
+        svc.route_version = svc.route_version.saturating_add(1);
+        Ok(svc.clone())
+    }
+
+    /// Upserts one managed replica record (e.g. provisioned, ready, draining,
+    /// unhealthy) and increments the service's `route_version`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] when the owning service or revision
+    /// does not exist.
+    pub fn upsert_replica(
+        &self,
+        replica: ServiceReplica,
+        now_unix_ms: u64,
+    ) -> Result<ServiceReplica, ControlError> {
+        if replica.sandbox_id.trim().is_empty() {
+            return Err(ControlError::InvalidSpec(
+                "replica sandbox_id must not be empty".into(),
+            ));
+        }
+        let mut inner = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        let svc_key = (replica.tenant.clone(), replica.service_id.clone());
+        let rev_key = (
+            replica.tenant.clone(),
+            replica.service_id.clone(),
+            replica.revision_id.clone(),
+        );
+        if !inner.revisions.contains_key(&rev_key) {
+            return Err(ControlError::InvalidSpec(format!(
+                "revision {:?} not found for service {:?}",
+                replica.revision_id, replica.service_id
+            )));
+        }
+        inner
+            .replicas
+            .insert(replica.sandbox_id.clone(), replica.clone());
+        if let Some(svc) = inner.services.get_mut(&svc_key) {
+            svc.updated_unix_ms = now_unix_ms;
+            svc.route_version = svc.route_version.saturating_add(1);
+        }
+        Ok(replica)
+    }
+
+    /// Fetches one service by `(tenant, service_id)`.
+    #[must_use]
+    pub fn get_service(&self, tenant: &str, service_id: &str) -> Option<ServiceRecord> {
+        let inner = self.inner.read().unwrap_or_else(PoisonError::into_inner);
+        inner
+            .services
+            .get(&(tenant.to_owned(), service_id.to_owned()))
+            .cloned()
+    }
+
+    /// Lists services optionally filtered by `tenant`.
+    #[must_use]
+    pub fn list_services(&self, tenant: Option<&str>) -> Vec<ServiceRecord> {
+        let inner = self.inner.read().unwrap_or_else(PoisonError::into_inner);
+        inner
+            .services
+            .values()
+            .filter(|svc| tenant.is_none_or(|t| svc.tenant == t))
+            .cloned()
+            .collect()
+    }
+
+    /// Lists revisions belonging to `(tenant, service_id)`.
+    #[must_use]
+    pub fn list_revisions(&self, tenant: &str, service_id: &str) -> Vec<ServiceRevision> {
+        let inner = self.inner.read().unwrap_or_else(PoisonError::into_inner);
+        inner
+            .revisions
+            .values()
+            .filter(|rev| rev.tenant == tenant && rev.service_id == service_id)
+            .cloned()
+            .collect()
+    }
+
+    /// Lists replicas belonging to `(tenant, service_id)`.
+    #[must_use]
+    pub fn list_replicas(&self, tenant: &str, service_id: &str) -> Vec<ServiceReplica> {
+        let inner = self.inner.read().unwrap_or_else(PoisonError::into_inner);
+        inner
+            .replicas
+            .values()
+            .filter(|rep| rep.tenant == tenant && rep.service_id == service_id)
+            .cloned()
+            .collect()
+    }
+
+    /// Deletes a service together with its domains, revisions, replicas, and
+    /// demand windows.
+    #[must_use]
+    pub fn delete_service(&self, tenant: &str, service_id: &str) -> Option<ServiceRecord> {
+        let mut inner = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        let key = (tenant.to_owned(), service_id.to_owned());
+        let removed = inner.services.remove(&key)?;
+        for domain in &removed.domains {
+            inner.domains.remove(domain);
+        }
+        inner
+            .revisions
+            .retain(|(t, s, _), _| !(t == tenant && s == service_id));
+        inner
+            .replicas
+            .retain(|_, rep| !(rep.tenant == tenant && rep.service_id == service_id));
+        drop(inner);
+        self.demand
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove_service(tenant, service_id);
+        Some(removed)
+    }
+
+    /// Resolves a public hostname (`Host` header) into a versioned
+    /// [`ServiceRouteSnapshot`] for `mabox-edge-proxy`
+    /// (`GET /v1/ingress/service-route?host=<host>`).
+    #[must_use]
+    pub fn resolve_service_route(&self, raw_host: &str) -> Option<ServiceRouteSnapshot> {
+        let host = normalize_service_domain(raw_host).ok()?;
+        let inner = self.inner.read().unwrap_or_else(PoisonError::into_inner);
+        let svc_key = inner.domains.get(&host)?;
+        let svc = inner.services.get(svc_key)?;
+
+        let mut revisions = Vec::new();
+        for target in &svc.traffic {
+            let rev_key = (
+                svc.tenant.clone(),
+                svc.service_id.clone(),
+                target.revision_id.clone(),
+            );
+            let Some(rev) = inner.revisions.get(&rev_key) else {
+                continue;
+            };
+            let replicas: Vec<ServiceReplicaEndpoint> = inner
+                .replicas
+                .values()
+                .filter(|rep| {
+                    rep.tenant == svc.tenant
+                        && rep.service_id == svc.service_id
+                        && rep.revision_id == rev.revision_id
+                })
+                .map(|rep| ServiceReplicaEndpoint {
+                    sandbox_id: rep.sandbox_id.clone(),
+                    node_id: rep.node_id.clone(),
+                    isolation_class: rep.isolation_class,
+                    health_state: rep.health_state,
+                    last_active_unix_ms: rep.last_active_unix_ms,
+                })
+                .collect();
+            revisions.push(ServiceRevisionRoute {
+                revision_id: rev.revision_id.clone(),
+                port: rev.port,
+                target_concurrency: rev.scaling.target_concurrency,
+                hard_concurrency: rev.scaling.hard_concurrency,
+                min_replicas: rev.scaling.min_replicas,
+                max_replicas: rev.scaling.max_replicas,
+                cold_start_timeout_ms: rev.scaling.cold_start_timeout_ms,
+                request_timeout_ms: rev.scaling.request_timeout_ms,
+                replicas,
+            });
+        }
+
+        Some(ServiceRouteSnapshot {
+            tenant: svc.tenant.clone(),
+            service_id: svc.service_id.clone(),
+            pool: svc.pool.clone(),
+            host,
+            route_version: svc.route_version,
+            auth_mode: svc.auth_mode,
+            traffic: svc.traffic.clone(),
+            revisions,
+        })
+    }
+
+    /// Records one Edge's demand report and returns the aggregated target-state
+    /// scaling decision (`POST /v1/services/{service_id}/scale-demand`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] when the service or revision does
+    /// not exist or `edge_id` is empty.
+    pub fn report_scale_demand(
+        &self,
+        tenant: &str,
+        service_id: &str,
+        report: EdgeScaleDemand,
+        now_unix_ms: u64,
+    ) -> Result<ScaleReconcileDecision, ControlError> {
+        if report.edge_id.trim().is_empty() {
+            return Err(ControlError::InvalidSpec(
+                "scale demand edge_id must not be empty".into(),
+            ));
+        }
+        let (scaling, ready_count, active_count) = {
+            let inner = self.inner.read().unwrap_or_else(PoisonError::into_inner);
+            let rev_key = (
+                tenant.to_owned(),
+                service_id.to_owned(),
+                report.revision_id.clone(),
+            );
+            let rev = inner.revisions.get(&rev_key).ok_or_else(|| {
+                ControlError::InvalidSpec(format!(
+                    "revision {:?} not found for service {service_id:?}",
+                    report.revision_id
+                ))
+            })?;
+            let mut ready = 0_u32;
+            let mut active = 0_u32;
+            for rep in inner.replicas.values() {
+                if rep.tenant == tenant
+                    && rep.service_id == service_id
+                    && rep.revision_id == report.revision_id
+                {
+                    if rep.health_state.is_routable() {
+                        ready = ready.saturating_add(1);
+                    }
+                    if rep.health_state.is_active_capacity() {
+                        active = active.saturating_add(1);
+                    }
+                }
+            }
+            (rev.scaling.clone(), ready, active)
+        };
+
+        let mut agg = self.demand.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(agg.record_and_reconcile(
+            tenant,
+            service_id,
+            &scaling,
+            ready_count,
+            active_count,
+            report,
+            now_unix_ms,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_spec() -> PersistedSpec {
+        PersistedSpec {
+            image_ref: "oci://example/api:v1".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 512,
+            hard_ttl_ms: None,
+            lease_ttl_ms: None,
+            renewal_window_ms: 10_000,
+        }
+    }
+
+    fn sample_service(tenant: &str, service_id: &str, domain: &str) -> ServiceRecord {
+        ServiceRecord {
+            tenant: tenant.to_owned(),
+            service_id: service_id.to_owned(),
+            pool: "default".to_owned(),
+            domains: vec![domain.to_owned()],
+            traffic: Vec::new(),
+            auth_mode: ServiceAuthMode::Public,
+            default_isolation: IsolationRequirement::default(),
+            route_version: 1,
+            created_unix_ms: 1_000,
+            updated_unix_ms: 1_000,
+        }
+    }
+
+    fn sample_revision(
+        tenant: &str,
+        service_id: &str,
+        revision_id: &str,
+        scaling: ServiceScalingPolicy,
+    ) -> ServiceRevision {
+        ServiceRevision {
+            tenant: tenant.to_owned(),
+            service_id: service_id.to_owned(),
+            revision_id: revision_id.to_owned(),
+            template_id: "tpl-node-api".to_owned(),
+            port: 8080,
+            spec: sample_spec(),
+            policy: SandboxPolicy::default(),
+            scaling,
+            health_check: ServiceHealthCheck::Http {
+                port: 8080,
+                path: "/healthz".to_owned(),
+                expected_status: 200,
+            },
+            status: ServiceRevisionStatus::Active,
+            created_unix_ms: 1_000,
+        }
+    }
+
+    #[test]
+    fn enforces_domain_uniqueness_atomic_traffic_split_and_route_resolution() {
+        let hub = ServiceRegistryHub::new();
+        let rev1 = sample_revision("acme", "api", "rev-1", ServiceScalingPolicy::default());
+        let (svc, _) = hub
+            .upsert_service(
+                sample_service("acme", "api", "API.Acme.Example.COM:443"),
+                Some(rev1),
+                1_000,
+            )
+            .expect("create service");
+        assert_eq!(svc.domains, vec!["api.acme.example.com"]);
+        assert_eq!(svc.traffic.len(), 1);
+        assert_eq!(svc.traffic[0].weight, 100);
+
+        // Cross-tenant hijack of the same domain must fail closed.
+        let hijack = hub.upsert_service(
+            sample_service("evil", "api", "api.acme.example.com"),
+            None,
+            1_100,
+        );
+        assert!(matches!(hijack, Err(ControlError::InvalidSpec(_))));
+
+        // Publish immutable rev-2 and split traffic 80 / 20.
+        let rev2 = sample_revision("acme", "api", "rev-2", ServiceScalingPolicy::default());
+        hub.publish_revision(rev2, 1_200).expect("publish rev-2");
+
+        // Invalid sum (90) rejected.
+        assert!(
+            hub.set_traffic(
+                "acme",
+                "api",
+                vec![
+                    TrafficTarget {
+                        revision_id: "rev-1".to_owned(),
+                        weight: 70
+                    },
+                    TrafficTarget {
+                        revision_id: "rev-2".to_owned(),
+                        weight: 20
+                    },
+                ],
+                1_250,
+            )
+            .is_err()
+        );
+
+        let updated = hub
+            .set_traffic(
+                "acme",
+                "api",
+                vec![
+                    TrafficTarget {
+                        revision_id: "rev-1".to_owned(),
+                        weight: 80,
+                    },
+                    TrafficTarget {
+                        revision_id: "rev-2".to_owned(),
+                        weight: 20,
+                    },
+                ],
+                1_300,
+            )
+            .expect("split traffic");
+        assert!(updated.route_version >= 3);
+
+        // Register a live replica on rev-1 and resolve route by Host header.
+        hub.upsert_replica(
+            ServiceReplica {
+                tenant: "acme".to_owned(),
+                service_id: "api".to_owned(),
+                revision_id: "rev-1".to_owned(),
+                sandbox_id: "sb-api-1".to_owned(),
+                node_id: Some("node-1".to_owned()),
+                isolation_class: IsolationClass::UserKernel,
+                health_state: ReplicaHealthState::Ready,
+                created_unix_ms: 1_350,
+                last_active_unix_ms: 1_350,
+            },
+            1_350,
+        )
+        .expect("upsert replica");
+
+        let route = hub
+            .resolve_service_route("api.acme.example.com:443")
+            .expect("route exists");
+        assert_eq!(route.tenant, "acme");
+        assert_eq!(route.service_id, "api");
+        assert_eq!(route.revisions.len(), 2);
+        assert_eq!(route.revisions[0].replicas.len(), 1);
+        assert_eq!(
+            route.revisions[0].replicas[0].isolation_class,
+            IsolationClass::UserKernel
+        );
+    }
+
+    #[test]
+    fn multi_edge_target_state_demand_coalesces_and_stabilizes_scale_down() {
+        let hub = ServiceRegistryHub::new();
+        let scaling = ServiceScalingPolicy {
+            min_replicas: 0,
+            max_replicas: 5,
+            target_concurrency: 10,
+            hard_concurrency: 20,
+            scale_down_stabilization_window_ms: 60_000,
+            ..ServiceScalingPolicy::default()
+        };
+        let rev = sample_revision("acme", "fn", "rev-1", scaling);
+        hub.upsert_service(
+            sample_service("acme", "fn", "fn.acme.example.com"),
+            Some(rev),
+            1_000,
+        )
+        .expect("create");
+
+        // Edge-1 reports 12 requests (queued + inflight) -> raw desired = ceil(12/10) = 2.
+        let d1 = hub
+            .report_scale_demand(
+                "acme",
+                "fn",
+                EdgeScaleDemand {
+                    edge_id: "edge-1".to_owned(),
+                    revision_id: "rev-1".to_owned(),
+                    inflight: 7,
+                    queued: 5,
+                    observed_unix_ms: 10_000,
+                },
+                10_000,
+            )
+            .expect("d1");
+        assert_eq!(d1.total_demand, 12);
+        assert_eq!(d1.stabilized_desired_replicas, 2);
+        assert_eq!(d1.scale_up_delta, 2);
+
+        // Edge-2 simultaneously reports 15 requests -> total across 2 Edges = 27 -> desired = 3 (no overshoot!).
+        let d2 = hub
+            .report_scale_demand(
+                "acme",
+                "fn",
+                EdgeScaleDemand {
+                    edge_id: "edge-2".to_owned(),
+                    revision_id: "rev-1".to_owned(),
+                    inflight: 10,
+                    queued: 5,
+                    observed_unix_ms: 11_000,
+                },
+                11_000,
+            )
+            .expect("d2");
+        assert_eq!(d2.active_edges, 2);
+        assert_eq!(d2.total_demand, 27);
+        assert_eq!(d2.stabilized_desired_replicas, 3);
+
+        // Traffic drops to 0 at t=20_000 (inside 60s stabilization window):
+        // raw_desired = 0, but stabilized_desired stays at 3 (no flapping!).
+        let _ = hub
+            .report_scale_demand(
+                "acme",
+                "fn",
+                EdgeScaleDemand {
+                    edge_id: "edge-1".to_owned(),
+                    revision_id: "rev-1".to_owned(),
+                    inflight: 0,
+                    queued: 0,
+                    observed_unix_ms: 20_000,
+                },
+                20_000,
+            )
+            .expect("d3a");
+        let d3 = hub
+            .report_scale_demand(
+                "acme",
+                "fn",
+                EdgeScaleDemand {
+                    edge_id: "edge-2".to_owned(),
+                    revision_id: "rev-1".to_owned(),
+                    inflight: 0,
+                    queued: 0,
+                    observed_unix_ms: 20_000,
+                },
+                20_000,
+            )
+            .expect("d3b");
+        assert_eq!(d3.total_demand, 0);
+        assert_eq!(d3.raw_desired_replicas, 0);
+        assert_eq!(d3.stabilized_desired_replicas, 3);
+
+        // After stabilization window elapses (t=85_000 > 11_000 + 60_000), scales cleanly to 0.
+        let d4 = hub
+            .report_scale_demand(
+                "acme",
+                "fn",
+                EdgeScaleDemand {
+                    edge_id: "edge-1".to_owned(),
+                    revision_id: "rev-1".to_owned(),
+                    inflight: 0,
+                    queued: 0,
+                    observed_unix_ms: 85_000,
+                },
+                85_000,
+            )
+            .expect("d4");
+        assert_eq!(d4.raw_desired_replicas, 0);
+        assert_eq!(d4.stabilized_desired_replicas, 0);
+    }
+}

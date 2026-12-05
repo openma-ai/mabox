@@ -5002,6 +5002,9 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
         api_keys,
         releases,
         rollouts,
+        services: Vec::new(),
+        service_revisions: Vec::new(),
+        service_replicas: Vec::new(),
         next_sequence: meta_seq.max(ctrl_seq),
     })
 }

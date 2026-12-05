@@ -1759,6 +1759,9 @@ impl LsmStore {
             api_keys,
             releases,
             rollouts,
+            services: Vec::new(),
+            service_revisions: Vec::new(),
+            service_replicas: Vec::new(),
             next_sequence: self.inner.next_sequence.load(Ordering::Acquire),
         })
     }

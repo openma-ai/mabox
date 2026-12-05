@@ -42,6 +42,7 @@ pub mod prewarm;
 pub mod quotas;
 pub mod releases;
 pub mod repository;
+pub mod services;
 mod sqlite_store;
 pub mod templates;
 pub mod tenant_store;
@@ -95,6 +96,15 @@ pub use releases::{
 };
 pub use repository::{
     ControlRepository, ControlStoreRepository, OperationLookup, PendingNodeDispatches, RepoFuture,
+};
+pub use services::{
+    DEFAULT_EDGE_DEMAND_TTL_MS, DEFAULT_SCALE_DOWN_STABILIZATION_MS, DEFAULT_SERVICE_PORT,
+    EdgeScaleDemand, MAX_DOMAINS_PER_SERVICE, MAX_TRAFFIC_TARGETS, ReplicaHealthState,
+    ScaleReconcileDecision, ScaleToZeroMode, ServiceAuthMode, ServiceDemandAggregator,
+    ServiceHealthCheck, ServiceRecord, ServiceRegistryHub, ServiceReplica, ServiceReplicaEndpoint,
+    ServiceRevision, ServiceRevisionRoute, ServiceRevisionStatus, ServiceRouteSnapshot,
+    ServiceScalingPolicy, ServiceStoreState, TrafficTarget, normalize_service_domain,
+    validate_revision_id, validate_service_id, validate_traffic_targets,
 };
 pub use sqlite_store::{SqliteDurability, SqliteStore};
 pub use templates::{
@@ -3911,6 +3921,12 @@ pub struct ControlState {
     pub releases: Vec<ReleaseManifest>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rollouts: Vec<RolloutRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<ServiceRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub service_revisions: Vec<ServiceRevision>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub service_replicas: Vec<ServiceReplica>,
     next_sequence: u64,
 }
 
@@ -6272,6 +6288,9 @@ impl ControlState {
                 total_active_memory_gib_seconds: 0.0,
                 total_paused_storage_bytes: 0,
                 total_proxy_egress_bytes: 0,
+                total_request_count: 0,
+                total_active_cpu_ms: 0,
+                total_active_gpu_seconds: 0.0,
             };
         }
 
@@ -6426,6 +6445,7 @@ impl ControlState {
             let mut seen_telemetry: HashSet<(&str, u64, u64)> = HashSet::new();
             let mut proxy_egress_bytes: u64 = 0;
             let mut paused_storage_bytes: u64 = 0;
+            let mut request_count: u64 = 0;
 
             for event in telemetry {
                 let generation = event
@@ -6452,6 +6472,15 @@ impl ControlState {
                 {
                     proxy_egress_bytes = proxy_egress_bytes.saturating_add(egress);
                 }
+                if event.at_unix_ms >= from_unix_ms
+                    && event.at_unix_ms <= to_unix_ms
+                    && let Some(reqs) = event
+                        .details
+                        .get("request_count")
+                        .and_then(serde_json::Value::as_u64)
+                {
+                    request_count = request_count.saturating_add(reqs);
+                }
                 if event.at_unix_ms <= to_unix_ms
                     && let Some(storage) = event
                         .details
@@ -6469,9 +6498,16 @@ impl ControlState {
                 paused_storage_bytes = 0;
             }
 
+            let effective_millicores = persisted_opt.map_or_else(
+                || u64::from(vcpu_count).saturating_mul(1_000),
+                |sb| u64::from(sb.effective_cpu_millicores()),
+            );
+            let gpu_count = persisted_opt.map_or(0, |sb| sb.policy.gpu_count);
             let active_seconds = ms_to_seconds(active_ms);
             let active_vcpu_seconds = active_seconds * f64::from(vcpu_count);
             let active_memory_gib_seconds = active_seconds * (f64::from(memory_mib) / 1024.0);
+            let active_cpu_ms = active_ms.saturating_mul(effective_millicores) / 1_000;
+            let active_gpu_seconds = active_seconds * f64::from(gpu_count);
 
             tenants_map
                 .entry(tenant.clone())
@@ -6486,6 +6522,9 @@ impl ControlState {
                     active_memory_gib_seconds,
                     paused_storage_bytes,
                     proxy_egress_bytes,
+                    request_count,
+                    active_cpu_ms,
+                    active_gpu_seconds,
                 });
         }
 
@@ -6494,22 +6533,34 @@ impl ControlState {
         let mut total_active_memory_gib_seconds = 0.0;
         let mut total_paused_storage_bytes = 0_u64;
         let mut total_proxy_egress_bytes = 0_u64;
+        let mut total_request_count = 0_u64;
+        let mut total_active_cpu_ms = 0_u64;
+        let mut total_active_gpu_seconds = 0.0;
 
         for (tenant, sandboxes) in tenants_map {
             let mut tenant_vcpu_sec = 0.0;
             let mut tenant_mem_gib_sec = 0.0;
             let mut tenant_storage = 0_u64;
             let mut tenant_egress = 0_u64;
+            let mut tenant_reqs = 0_u64;
+            let mut tenant_cpu_ms = 0_u64;
+            let mut tenant_gpu_sec = 0.0;
             for usage in &sandboxes {
                 tenant_vcpu_sec += usage.active_vcpu_seconds;
                 tenant_mem_gib_sec += usage.active_memory_gib_seconds;
                 tenant_storage = tenant_storage.saturating_add(usage.paused_storage_bytes);
                 tenant_egress = tenant_egress.saturating_add(usage.proxy_egress_bytes);
+                tenant_reqs = tenant_reqs.saturating_add(usage.request_count);
+                tenant_cpu_ms = tenant_cpu_ms.saturating_add(usage.active_cpu_ms);
+                tenant_gpu_sec += usage.active_gpu_seconds;
             }
             total_active_vcpu_seconds += tenant_vcpu_sec;
             total_active_memory_gib_seconds += tenant_mem_gib_sec;
             total_paused_storage_bytes = total_paused_storage_bytes.saturating_add(tenant_storage);
             total_proxy_egress_bytes = total_proxy_egress_bytes.saturating_add(tenant_egress);
+            total_request_count = total_request_count.saturating_add(tenant_reqs);
+            total_active_cpu_ms = total_active_cpu_ms.saturating_add(tenant_cpu_ms);
+            total_active_gpu_seconds += tenant_gpu_sec;
             tenants.push(TenantUsage {
                 tenant,
                 sandbox_count: sandboxes.len(),
@@ -6517,6 +6568,9 @@ impl ControlState {
                 active_memory_gib_seconds: tenant_mem_gib_sec,
                 paused_storage_bytes: tenant_storage,
                 proxy_egress_bytes: tenant_egress,
+                request_count: tenant_reqs,
+                active_cpu_ms: tenant_cpu_ms,
+                active_gpu_seconds: tenant_gpu_sec,
                 sandboxes,
             });
         }
@@ -6529,6 +6583,9 @@ impl ControlState {
             total_active_memory_gib_seconds,
             total_paused_storage_bytes,
             total_proxy_egress_bytes,
+            total_request_count,
+            total_active_cpu_ms,
+            total_active_gpu_seconds,
         }
     }
 }
@@ -6759,7 +6816,7 @@ pub struct RebalanceExecutionReport {
     pub drained_nodes: Vec<String>,
 }
 
-/// Per-sandbox billable compute, storage, and egress metering totals.
+/// Per-sandbox billable compute, storage, GPU, request, and egress metering totals.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SandboxUsage {
     pub tenant: String,
@@ -6771,6 +6828,15 @@ pub struct SandboxUsage {
     pub active_memory_gib_seconds: f64,
     pub paused_storage_bytes: u64,
     pub proxy_egress_bytes: u64,
+    /// Total routed Serverless HTTP/RPC requests observed in this window (ADR-014 §5).
+    #[serde(default)]
+    pub request_count: u64,
+    /// Effective active CPU time in milliseconds scaled by sub-core `cpu_millicores` (ADR-014 §5).
+    #[serde(default)]
+    pub active_cpu_ms: u64,
+    /// Billable GPU-seconds (`active_seconds * gpu_count`, ADR-014 §5).
+    #[serde(default)]
+    pub active_gpu_seconds: f64,
 }
 
 /// Aggregated metering totals for one tenant across its sandboxes.
@@ -6782,6 +6848,12 @@ pub struct TenantUsage {
     pub active_memory_gib_seconds: f64,
     pub paused_storage_bytes: u64,
     pub proxy_egress_bytes: u64,
+    #[serde(default)]
+    pub request_count: u64,
+    #[serde(default)]
+    pub active_cpu_ms: u64,
+    #[serde(default)]
+    pub active_gpu_seconds: f64,
     pub sandboxes: Vec<SandboxUsage>,
 }
 
@@ -6795,6 +6867,12 @@ pub struct MeteringReport {
     pub total_active_memory_gib_seconds: f64,
     pub total_paused_storage_bytes: u64,
     pub total_proxy_egress_bytes: u64,
+    #[serde(default)]
+    pub total_request_count: u64,
+    #[serde(default)]
+    pub total_active_cpu_ms: u64,
+    #[serde(default)]
+    pub total_active_gpu_seconds: f64,
 }
 
 pub(crate) struct PendingDefragRestore {

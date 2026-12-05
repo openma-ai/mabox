@@ -1330,6 +1330,7 @@ struct ServerRuntime {
     node_db_work_epoch: LockFreeMap<String, Arc<AtomicU64>>,
     last_db_poll_at: LockFreeMap<String, Instant>,
     direct_activity: LockFreeMap<String, Arc<std::sync::Mutex<HashSet<String>>>>,
+    services: crate::ServiceRegistryHub,
     metrics: Arc<ControlMetrics>,
 }
 
@@ -1364,6 +1365,7 @@ impl Default for ServerRuntime {
             node_db_work_epoch: LockFreeMap::new(),
             last_db_poll_at: LockFreeMap::new(),
             direct_activity: LockFreeMap::new(),
+            services: crate::ServiceRegistryHub::new(),
             metrics: Arc::new(ControlMetrics::new()),
         }
     }
@@ -4960,6 +4962,73 @@ impl ControlServer {
                 }
             }
         }
+        if method == "GET" && route_path == "/v1/ingress/service-route" {
+            return self.handle_get_service_route(query, &principal);
+        }
+        if method == "GET" && route_path == "/v1/services" {
+            let tenant = match principal
+                .resolve_list_tenant(parse_query_string(query, "tenant").as_deref())
+            {
+                Ok(t) => t,
+                Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+            };
+            let services = self.runtime.services.list_services(tenant.as_deref());
+            return HttpResponse::json(200, serde_json::json!({ "services": services }));
+        }
+        if method == "POST" && route_path == "/v1/services" {
+            return self.handle_upsert_service(body, &principal);
+        }
+        if let Some(rest) = route_path.strip_prefix("/v1/services/") {
+            if let Some(service_id) = rest.strip_suffix("/revisions")
+                && !service_id.is_empty()
+                && !service_id.contains('/')
+                && method == "POST"
+            {
+                return self.handle_publish_service_revision(service_id, body, &principal);
+            }
+            if let Some(service_id) = rest.strip_suffix("/traffic")
+                && !service_id.is_empty()
+                && !service_id.contains('/')
+                && method == "POST"
+            {
+                return self.handle_set_service_traffic(service_id, body, &principal);
+            }
+            if let Some(service_id) = rest.strip_suffix("/replicas")
+                && !service_id.is_empty()
+                && !service_id.contains('/')
+            {
+                if method == "GET" {
+                    return self.handle_list_service_replicas(service_id, query, &principal);
+                }
+                if method == "POST" {
+                    return self.handle_upsert_service_replica(service_id, body, &principal);
+                }
+            }
+            if let Some(service_id) = rest.strip_suffix("/scale-demand")
+                && !service_id.is_empty()
+                && !service_id.contains('/')
+                && method == "POST"
+            {
+                return self.handle_service_scale_demand(service_id, body, &principal);
+            }
+            if !rest.is_empty() && !rest.contains('/') {
+                let tenant = match principal
+                    .resolve_tenant(parse_query_string(query, "tenant").as_deref())
+                {
+                    Ok(t) => t,
+                    Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+                };
+                if method == "GET" {
+                    return self.handle_get_service(&tenant, rest);
+                }
+                if method == "DELETE" {
+                    return match self.runtime.services.delete_service(&tenant, rest) {
+                        Some(deleted) => HttpResponse::json(200, &deleted),
+                        None => HttpResponse::error(404, "service not found"),
+                    };
+                }
+            }
+        }
         if method == "GET" && route_path == "/v1/checkpoints" {
             let tenant = match principal
                 .resolve_list_tenant(parse_query_string(query, "tenant").as_deref())
@@ -6283,6 +6352,371 @@ impl ControlServer {
                 )
             }
             Err(error) => error_response(error),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn handle_upsert_service(&self, body: &[u8], principal: &AuthPrincipal) -> HttpResponse {
+        #[derive(Deserialize)]
+        struct InitialRevisionInput {
+            revision_id: String,
+            template_id: String,
+            #[serde(default = "default_svc_port")]
+            port: u16,
+            #[serde(default = "default_svc_vcpu")]
+            vcpu_count: u8,
+            #[serde(default = "default_svc_mem")]
+            memory_mib: u32,
+            #[serde(default)]
+            image_ref: Option<String>,
+            #[serde(default)]
+            policy: SandboxPolicy,
+            #[serde(default)]
+            scaling: crate::ServiceScalingPolicy,
+            #[serde(default)]
+            health_check: crate::ServiceHealthCheck,
+        }
+        const fn default_svc_port() -> u16 {
+            crate::DEFAULT_SERVICE_PORT
+        }
+        const fn default_svc_vcpu() -> u8 {
+            1
+        }
+        const fn default_svc_mem() -> u32 {
+            512
+        }
+        #[derive(Deserialize)]
+        struct UpsertServiceBody {
+            #[serde(default)]
+            tenant: Option<String>,
+            service_id: String,
+            #[serde(default = "crate::default_pool_id")]
+            pool: String,
+            #[serde(default)]
+            domains: Vec<String>,
+            #[serde(default)]
+            traffic: Vec<crate::TrafficTarget>,
+            #[serde(default)]
+            auth_mode: crate::ServiceAuthMode,
+            #[serde(default)]
+            default_isolation: crate::IsolationRequirement,
+            #[serde(default)]
+            revision: Option<InitialRevisionInput>,
+        }
+
+        let req = match serde_json::from_slice::<UpsertServiceBody>(body) {
+            Ok(parsed) => parsed,
+            Err(err) => return HttpResponse::error(400, format!("invalid service request: {err}")),
+        };
+        let tenant = match resolve_request_tenant(principal, req.tenant.as_deref()) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        let now = unix_now_ms();
+        let mut domains = req.domains;
+        if domains.is_empty() {
+            let base = self.config.preview_domain.trim().trim_start_matches('.');
+            let suffix = if base.is_empty() { "mabox.local" } else { base };
+            domains.push(format!("{}.{}.{}", req.service_id, tenant, suffix));
+        }
+        let initial_rev = req.revision.map(|r| crate::ServiceRevision {
+            tenant: tenant.clone(),
+            service_id: req.service_id.clone(),
+            revision_id: r.revision_id,
+            template_id: r.template_id.clone(),
+            port: r.port,
+            spec: crate::PersistedSpec {
+                image_ref: r
+                    .image_ref
+                    .unwrap_or_else(|| format!("template://{}", r.template_id)),
+                vcpu_count: r.vcpu_count,
+                memory_mib: r.memory_mib,
+                hard_ttl_ms: None,
+                lease_ttl_ms: None,
+                renewal_window_ms: 10_000,
+            },
+            policy: r.policy,
+            scaling: r.scaling,
+            health_check: r.health_check,
+            status: crate::ServiceRevisionStatus::Active,
+            created_unix_ms: now,
+        });
+        let record = crate::ServiceRecord {
+            tenant,
+            service_id: req.service_id,
+            pool: req.pool,
+            domains,
+            traffic: req.traffic,
+            auth_mode: req.auth_mode,
+            default_isolation: req.default_isolation,
+            route_version: 1,
+            created_unix_ms: now,
+            updated_unix_ms: now,
+        };
+        match self
+            .runtime
+            .services
+            .upsert_service(record, initial_rev, now)
+        {
+            Ok((service, revision)) => HttpResponse::json(
+                200,
+                serde_json::json!({ "service": service, "revision": revision }),
+            ),
+            Err(err) => error_response(err),
+        }
+    }
+
+    fn handle_get_service(&self, tenant: &str, service_id: &str) -> HttpResponse {
+        let Some(service) = self.runtime.services.get_service(tenant, service_id) else {
+            return HttpResponse::error(404, "service not found");
+        };
+        let revisions = self.runtime.services.list_revisions(tenant, service_id);
+        let replicas = self.runtime.services.list_replicas(tenant, service_id);
+        HttpResponse::json(
+            200,
+            serde_json::json!({
+                "service": service,
+                "revisions": revisions,
+                "replicas": replicas,
+            }),
+        )
+    }
+
+    fn handle_publish_service_revision(
+        &self,
+        service_id: &str,
+        body: &[u8],
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        #[derive(Deserialize)]
+        struct PublishRevisionBody {
+            #[serde(default)]
+            tenant: Option<String>,
+            revision_id: String,
+            template_id: String,
+            #[serde(default = "default_rev_port")]
+            port: u16,
+            #[serde(default = "default_rev_vcpu")]
+            vcpu_count: u8,
+            #[serde(default = "default_rev_mem")]
+            memory_mib: u32,
+            #[serde(default)]
+            image_ref: Option<String>,
+            #[serde(default)]
+            policy: SandboxPolicy,
+            #[serde(default)]
+            scaling: crate::ServiceScalingPolicy,
+            #[serde(default)]
+            health_check: crate::ServiceHealthCheck,
+        }
+        const fn default_rev_port() -> u16 {
+            crate::DEFAULT_SERVICE_PORT
+        }
+        const fn default_rev_vcpu() -> u8 {
+            1
+        }
+        const fn default_rev_mem() -> u32 {
+            512
+        }
+
+        let req = match serde_json::from_slice::<PublishRevisionBody>(body) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return HttpResponse::error(400, format!("invalid revision request: {err}"));
+            }
+        };
+        let tenant = match resolve_request_tenant(principal, req.tenant.as_deref()) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        let now = unix_now_ms();
+        let rev = crate::ServiceRevision {
+            tenant,
+            service_id: service_id.to_owned(),
+            revision_id: req.revision_id,
+            template_id: req.template_id.clone(),
+            port: req.port,
+            spec: crate::PersistedSpec {
+                image_ref: req
+                    .image_ref
+                    .unwrap_or_else(|| format!("template://{}", req.template_id)),
+                vcpu_count: req.vcpu_count,
+                memory_mib: req.memory_mib,
+                hard_ttl_ms: None,
+                lease_ttl_ms: None,
+                renewal_window_ms: 10_000,
+            },
+            policy: req.policy,
+            scaling: req.scaling,
+            health_check: req.health_check,
+            status: crate::ServiceRevisionStatus::Active,
+            created_unix_ms: now,
+        };
+        match self.runtime.services.publish_revision(rev, now) {
+            Ok(published) => HttpResponse::json(201, &published),
+            Err(err) => error_response(err),
+        }
+    }
+
+    fn handle_set_service_traffic(
+        &self,
+        service_id: &str,
+        body: &[u8],
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        #[derive(Deserialize)]
+        struct SetTrafficBody {
+            #[serde(default)]
+            tenant: Option<String>,
+            traffic: Vec<crate::TrafficTarget>,
+        }
+        let req = match serde_json::from_slice::<SetTrafficBody>(body) {
+            Ok(parsed) => parsed,
+            Err(err) => return HttpResponse::error(400, format!("invalid traffic request: {err}")),
+        };
+        let tenant = match resolve_request_tenant(principal, req.tenant.as_deref()) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        match self
+            .runtime
+            .services
+            .set_traffic(&tenant, service_id, req.traffic, unix_now_ms())
+        {
+            Ok(updated) => HttpResponse::json(200, &updated),
+            Err(err) => error_response(err),
+        }
+    }
+
+    fn handle_list_service_replicas(
+        &self,
+        service_id: &str,
+        query: Option<&str>,
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        let tenant = match principal.resolve_tenant(parse_query_string(query, "tenant").as_deref())
+        {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        if self
+            .runtime
+            .services
+            .get_service(&tenant, service_id)
+            .is_none()
+        {
+            return HttpResponse::error(404, "service not found");
+        }
+        let replicas = self.runtime.services.list_replicas(&tenant, service_id);
+        HttpResponse::json(200, serde_json::json!({ "replicas": replicas }))
+    }
+
+    fn handle_upsert_service_replica(
+        &self,
+        service_id: &str,
+        body: &[u8],
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        #[derive(Deserialize)]
+        struct UpsertReplicaBody {
+            #[serde(default)]
+            tenant: Option<String>,
+            revision_id: String,
+            sandbox_id: String,
+            #[serde(default)]
+            node_id: Option<String>,
+            #[serde(default)]
+            isolation_class: crate::IsolationClass,
+            #[serde(default)]
+            health_state: crate::ReplicaHealthState,
+        }
+        let req = match serde_json::from_slice::<UpsertReplicaBody>(body) {
+            Ok(parsed) => parsed,
+            Err(err) => return HttpResponse::error(400, format!("invalid replica request: {err}")),
+        };
+        let tenant = match resolve_request_tenant(principal, req.tenant.as_deref()) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        let now = unix_now_ms();
+        let rep = crate::ServiceReplica {
+            tenant,
+            service_id: service_id.to_owned(),
+            revision_id: req.revision_id,
+            sandbox_id: req.sandbox_id,
+            node_id: req.node_id,
+            isolation_class: req.isolation_class,
+            health_state: req.health_state,
+            created_unix_ms: now,
+            last_active_unix_ms: now,
+        };
+        match self.runtime.services.upsert_replica(rep, now) {
+            Ok(saved) => HttpResponse::json(200, &saved),
+            Err(err) => error_response(err),
+        }
+    }
+
+    fn handle_get_service_route(
+        &self,
+        query: Option<&str>,
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        let Some(host) = parse_query_string(query, "host") else {
+            return HttpResponse::error(400, "missing required query parameter 'host'");
+        };
+        let Some(snapshot) = self.runtime.services.resolve_service_route(&host) else {
+            return HttpResponse::error(404, "service route not found");
+        };
+        if let Err(err) = principal.check_tenant_access(&snapshot.tenant) {
+            return HttpResponse::error(err.status_code(), err.message());
+        }
+        HttpResponse::json(200, &snapshot)
+    }
+
+    fn handle_service_scale_demand(
+        &self,
+        service_id: &str,
+        body: &[u8],
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        #[derive(Deserialize)]
+        struct ScaleDemandBody {
+            #[serde(default)]
+            tenant: Option<String>,
+            edge_id: String,
+            revision_id: String,
+            #[serde(default)]
+            inflight: u32,
+            #[serde(default)]
+            queued: u32,
+            #[serde(default)]
+            observed_unix_ms: Option<u64>,
+        }
+        let req = match serde_json::from_slice::<ScaleDemandBody>(body) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return HttpResponse::error(400, format!("invalid scale-demand request: {err}"));
+            }
+        };
+        let tenant = match resolve_request_tenant(principal, req.tenant.as_deref()) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        let now = req.observed_unix_ms.unwrap_or_else(unix_now_ms);
+        let demand = crate::EdgeScaleDemand {
+            edge_id: req.edge_id,
+            revision_id: req.revision_id,
+            inflight: req.inflight,
+            queued: req.queued,
+            observed_unix_ms: now,
+        };
+        match self
+            .runtime
+            .services
+            .report_scale_demand(&tenant, service_id, demand, now)
+        {
+            Ok(decision) => HttpResponse::json(200, &decision),
+            Err(err) => error_response(err),
         }
     }
 
@@ -18069,6 +18503,173 @@ mod tests {
         let acme_json: serde_json::Value =
             serde_json::from_slice(&sched_acme_resp.body).expect("json");
         assert_eq!(acme_json["node"]["id"], "w-container");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn serverless_services_http_lifecycle_domain_isolation_and_multi_edge_scale_demand() {
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-http-services-{}-{}",
+            std::process::id(),
+            super::unix_now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let mut server = ControlServer::open_local_sqlite(dir.join("control.db")).expect("sqlite");
+        server.config.preview_domain = "apps.mabox.dev".to_owned();
+
+        // 1. POST /v1/services creates service + initial rev-1 + default domain.
+        let create_body = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "service_id": "payments",
+            "auth_mode": "public",
+            "revision": {
+                "revision_id": "rev-1",
+                "template_id": "tpl-payments",
+                "port": 8080,
+                "scaling": {
+                    "min_replicas": 0,
+                    "max_replicas": 4,
+                    "target_concurrency": 10,
+                    "hard_concurrency": 20,
+                    "scale_down_stabilization_window_ms": 60_000
+                }
+            }
+        }))
+        .expect("json");
+        let created = server
+            .dispatch_async("POST", "/v1/services", None, &create_body)
+            .await;
+        assert_eq!(created.status, 200);
+        let created_json: serde_json::Value =
+            serde_json::from_slice(&created.body).expect("parse created");
+        assert_eq!(
+            created_json["service"]["domains"][0],
+            "payments.acme.apps.mabox.dev"
+        );
+        assert_eq!(created_json["service"]["traffic"][0]["weight"], 100);
+
+        // 2. Cross-tenant hijack of payments.acme.apps.mabox.dev is rejected.
+        let hijack_body = serde_json::to_vec(&serde_json::json!({
+            "tenant": "evil",
+            "service_id": "payments",
+            "domains": ["payments.acme.apps.mabox.dev"]
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/services", None, &hijack_body)
+                .await
+                .status,
+            400
+        );
+
+        // 3. Publish immutable rev-2 and split traffic 75 / 25.
+        let rev2_body = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "revision_id": "rev-2",
+            "template_id": "tpl-payments-v2",
+            "port": 8080
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/services/payments/revisions", None, &rev2_body)
+                .await
+                .status,
+            201
+        );
+
+        let split_body = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "traffic": [
+                { "revision_id": "rev-1", "weight": 75 },
+                { "revision_id": "rev-2", "weight": 25 }
+            ]
+        }))
+        .expect("json");
+        let split_resp = server
+            .dispatch_async("POST", "/v1/services/payments/traffic", None, &split_body)
+            .await;
+        assert_eq!(split_resp.status, 200);
+
+        // 4. Register ready replica on rev-1 and query GET /v1/ingress/service-route.
+        let rep_body = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "revision_id": "rev-1",
+            "sandbox_id": "sb-pay-1",
+            "node_id": "worker-gvisor-1",
+            "isolation_class": "user_kernel",
+            "health_state": "ready"
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/services/payments/replicas", None, &rep_body)
+                .await
+                .status,
+            200
+        );
+
+        let route_resp = server
+            .dispatch_async(
+                "GET",
+                "/v1/ingress/service-route?host=payments.acme.apps.mabox.dev",
+                None,
+                b"",
+            )
+            .await;
+        assert_eq!(route_resp.status, 200);
+        let route_json: serde_json::Value =
+            serde_json::from_slice(&route_resp.body).expect("route json");
+        assert_eq!(route_json["service_id"], "payments");
+        assert_eq!(route_json["revisions"].as_array().expect("revs").len(), 2);
+        assert_eq!(
+            route_json["revisions"][0]["replicas"][0]["sandbox_id"],
+            "sb-pay-1"
+        );
+
+        // 5. Multi-Edge scale-demand coalescing and stabilization window.
+        let d1_body = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "edge_id": "edge-a",
+            "revision_id": "rev-1",
+            "inflight": 15,
+            "queued": 5,
+            "observed_unix_ms": 50_000
+        }))
+        .expect("json");
+        let d1_resp = server
+            .dispatch_async("POST", "/v1/services/payments/scale-demand", None, &d1_body)
+            .await;
+        assert_eq!(d1_resp.status, 200);
+        let d1_json: serde_json::Value = serde_json::from_slice(&d1_resp.body).expect("d1");
+        assert_eq!(d1_json["stabilized_desired_replicas"], 2);
+        assert_eq!(d1_json["current_ready_replicas"], 1);
+        assert_eq!(d1_json["scale_up_delta"], 1);
+
+        // 6. DELETE /v1/services/payments cleans up service and route table.
+        assert_eq!(
+            server
+                .dispatch_async("DELETE", "/v1/services/payments?tenant=acme", None, b"")
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "GET",
+                    "/v1/ingress/service-route?host=payments.acme.apps.mabox.dev",
+                    None,
+                    b"",
+                )
+                .await
+                .status,
+            404
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

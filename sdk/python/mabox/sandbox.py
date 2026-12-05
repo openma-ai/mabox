@@ -970,6 +970,10 @@ class Checkpoint:
         node_id: Optional[str] = None,
         tenant: Optional[str] = None,
         policy_override: Optional[Mapping[str, Any]] = None,
+        restore_mode: Optional[str] = None,
+        vcpu_count: Optional[int] = None,
+        memory_mib: Optional[int] = None,
+        disk_size_mib: Optional[int] = None,
         ready_timeout_ms: int = 30_000,
     ) -> Sandbox:
         return self.sandbox.fork(
@@ -978,7 +982,31 @@ class Checkpoint:
             node_id=node_id,
             tenant=tenant,
             policy_override=policy_override,
+            restore_mode=restore_mode,
+            vcpu_count=vcpu_count,
+            memory_mib=memory_mib,
+            disk_size_mib=disk_size_mib,
             ready_timeout_ms=ready_timeout_ms,
+        )
+
+    def restore(
+        self,
+        *,
+        node_id: Optional[str] = None,
+        restore_mode: Optional[str] = None,
+        vcpu_count: Optional[int] = None,
+        memory_mib: Optional[int] = None,
+        disk_size_mib: Optional[int] = None,
+        timeout_ms: int = 30_000,
+    ) -> Dict[str, Any]:
+        return self.sandbox.restore(
+            self.id,
+            node_id=node_id,
+            restore_mode=restore_mode,
+            vcpu_count=vcpu_count,
+            memory_mib=memory_mib,
+            disk_size_mib=disk_size_mib,
+            timeout_ms=timeout_ms,
         )
 
     def delete(self, *, wait_ms: Optional[int] = None) -> Dict[str, Any]:
@@ -1112,6 +1140,7 @@ class Sandbox:
         disk_size_mib: Optional[int] = None,
         ephemeral: Optional[bool] = None,
         checkpoint_durability: Optional[str] = None,
+        restore_mode: Optional[str] = None,
         disruption: Optional[str] = None,
         affinity_key: Optional[str] = None,
         hard_ttl_ms: Optional[int] = None,
@@ -1150,6 +1179,7 @@ class Sandbox:
             disk_size_mib=disk_size_mib,
             ephemeral=ephemeral,
             checkpoint_durability=checkpoint_durability,
+            restore_mode=restore_mode,
             disruption=disruption,
             affinity_key=affinity_key,
             network=network,
@@ -1296,17 +1326,47 @@ class Sandbox:
         return self._record
 
     def restore(
-        self, checkpoint_id: Optional[str] = None, *, timeout_ms: int = 30_000
+        self,
+        checkpoint_id: Optional[str] = None,
+        *,
+        node_id: Optional[str] = None,
+        restore_mode: Optional[str] = None,
+        vcpu_count: Optional[int] = None,
+        memory_mib: Optional[int] = None,
+        disk_size_mib: Optional[int] = None,
+        timeout_ms: int = 30_000,
     ) -> Dict[str, Any]:
+        resizing = (
+            vcpu_count is not None
+            or memory_mib is not None
+            or disk_size_mib is not None
+        )
+        target_node = (
+            node_id
+            or (
+                "auto"
+                if (restore_mode in ("disk", "auto") or resizing)
+                else (self._record.get("assigned_node") or "auto")
+            )
+        )
         payload: Dict[str, Any] = {
             "op": "restore",
             "tenant": self.tenant,
             "sandbox": self.id,
+            "node_id": target_node,
             "expected_revision": self._record["revision"],
             "idempotency_key": _random_id("restore"),
         }
         if checkpoint_id:
             payload["checkpoint_id"] = checkpoint_id
+        if restore_mode:
+            payload["restore_mode"] = restore_mode
+        if vcpu_count is not None:
+            payload["vcpu_count"] = int(vcpu_count)
+        if memory_mib is not None:
+            payload["memory_mib"] = int(memory_mib)
+        if disk_size_mib is not None:
+            payload["disk_size_mib"] = int(disk_size_mib)
         res = self.client.command(payload)
         op_res = self.client.wait_for_operation(res["operation_id"], timeout_ms)
         if op_res.get("phase") == "Failed":
@@ -1335,6 +1395,10 @@ class Sandbox:
         node_id: Optional[str] = None,
         tenant: Optional[str] = None,
         policy_override: Optional[Mapping[str, Any]] = None,
+        restore_mode: Optional[str] = None,
+        vcpu_count: Optional[int] = None,
+        memory_mib: Optional[int] = None,
+        disk_size_mib: Optional[int] = None,
         ready_timeout_ms: int = 30_000,
     ) -> Sandbox:
         child_id = sandbox_id or _random_id("sb-fork")
@@ -1351,17 +1415,39 @@ class Sandbox:
         }
         if checkpoint_id:
             fork_payload["checkpoint_id"] = checkpoint_id
+        if restore_mode:
+            fork_payload["restore_mode"] = restore_mode
+        if vcpu_count is not None:
+            fork_payload["vcpu_count"] = int(vcpu_count)
+        if memory_mib is not None:
+            fork_payload["memory_mib"] = int(memory_mib)
+        if disk_size_mib is not None:
+            fork_payload["disk_size_mib"] = int(disk_size_mib)
         if policy_override:
             fork_payload["policy_override"] = (
                 build_policy_wire(**policy_override)
-                if any(k in policy_override for k in ("disk_size_mib", "secrets", "mounts", "labels"))
+                if any(
+                    k in policy_override
+                    for k in ("disk_size_mib", "secrets", "mounts", "labels", "restore_mode")
+                )
                 else dict(policy_override)
             )
         forked = self.client.command(fork_payload)
+        resizing = (
+            vcpu_count is not None
+            or memory_mib is not None
+            or disk_size_mib is not None
+        )
         target_node = (
             node_id
-            or self._record.get("assigned_node")
-            or self.client.select_healthy_node()
+            or (
+                "auto"
+                if (restore_mode in ("disk", "auto") or resizing)
+                else (
+                    self._record.get("assigned_node")
+                    or self.client.select_healthy_node()
+                )
+            )
         )
         assigned = self.client.command(
             {
@@ -2323,6 +2409,10 @@ class AsyncCheckpoint:
         node_id: Optional[str] = None,
         tenant: Optional[str] = None,
         policy_override: Optional[Mapping[str, Any]] = None,
+        restore_mode: Optional[str] = None,
+        vcpu_count: Optional[int] = None,
+        memory_mib: Optional[int] = None,
+        disk_size_mib: Optional[int] = None,
         ready_timeout_ms: int = 30_000,
     ) -> AsyncSandbox:
         return await self.sandbox.fork(
@@ -2331,7 +2421,31 @@ class AsyncCheckpoint:
             node_id=node_id,
             tenant=tenant,
             policy_override=policy_override,
+            restore_mode=restore_mode,
+            vcpu_count=vcpu_count,
+            memory_mib=memory_mib,
+            disk_size_mib=disk_size_mib,
             ready_timeout_ms=ready_timeout_ms,
+        )
+
+    async def restore(
+        self,
+        *,
+        node_id: Optional[str] = None,
+        restore_mode: Optional[str] = None,
+        vcpu_count: Optional[int] = None,
+        memory_mib: Optional[int] = None,
+        disk_size_mib: Optional[int] = None,
+        timeout_ms: int = 30_000,
+    ) -> Dict[str, Any]:
+        return await self.sandbox.restore(
+            self.id,
+            node_id=node_id,
+            restore_mode=restore_mode,
+            vcpu_count=vcpu_count,
+            memory_mib=memory_mib,
+            disk_size_mib=disk_size_mib,
+            timeout_ms=timeout_ms,
         )
 
     async def delete(self, *, wait_ms: Optional[int] = None) -> Dict[str, Any]:
@@ -2467,6 +2581,7 @@ class AsyncSandbox:
         disk_size_mib: Optional[int] = None,
         ephemeral: Optional[bool] = None,
         checkpoint_durability: Optional[str] = None,
+        restore_mode: Optional[str] = None,
         disruption: Optional[str] = None,
         affinity_key: Optional[str] = None,
         hard_ttl_ms: Optional[int] = None,
@@ -2505,6 +2620,7 @@ class AsyncSandbox:
             disk_size_mib=disk_size_mib,
             ephemeral=ephemeral,
             checkpoint_durability=checkpoint_durability,
+            restore_mode=restore_mode,
             disruption=disruption,
             affinity_key=affinity_key,
             network=network,
@@ -2657,17 +2773,47 @@ class AsyncSandbox:
         return self._record
 
     async def restore(
-        self, checkpoint_id: Optional[str] = None, *, timeout_ms: int = 30_000
+        self,
+        checkpoint_id: Optional[str] = None,
+        *,
+        node_id: Optional[str] = None,
+        restore_mode: Optional[str] = None,
+        vcpu_count: Optional[int] = None,
+        memory_mib: Optional[int] = None,
+        disk_size_mib: Optional[int] = None,
+        timeout_ms: int = 30_000,
     ) -> Dict[str, Any]:
+        resizing = (
+            vcpu_count is not None
+            or memory_mib is not None
+            or disk_size_mib is not None
+        )
+        target_node = (
+            node_id
+            or (
+                "auto"
+                if (restore_mode in ("disk", "auto") or resizing)
+                else (self._record.get("assigned_node") or "auto")
+            )
+        )
         payload: Dict[str, Any] = {
             "op": "restore",
             "tenant": self.tenant,
             "sandbox": self.id,
+            "node_id": target_node,
             "expected_revision": self._record["revision"],
             "idempotency_key": _random_id("restore"),
         }
         if checkpoint_id:
             payload["checkpoint_id"] = checkpoint_id
+        if restore_mode:
+            payload["restore_mode"] = restore_mode
+        if vcpu_count is not None:
+            payload["vcpu_count"] = int(vcpu_count)
+        if memory_mib is not None:
+            payload["memory_mib"] = int(memory_mib)
+        if disk_size_mib is not None:
+            payload["disk_size_mib"] = int(disk_size_mib)
         res = await self.client.command(payload)
         op_res = await self.client.wait_for_operation(res["operation_id"], timeout_ms)
         if op_res.get("phase") == "Failed":
@@ -2698,6 +2844,10 @@ class AsyncSandbox:
         node_id: Optional[str] = None,
         tenant: Optional[str] = None,
         policy_override: Optional[Mapping[str, Any]] = None,
+        restore_mode: Optional[str] = None,
+        vcpu_count: Optional[int] = None,
+        memory_mib: Optional[int] = None,
+        disk_size_mib: Optional[int] = None,
         ready_timeout_ms: int = 30_000,
     ) -> AsyncSandbox:
         child_id = sandbox_id or _random_id("sb-fork")
@@ -2714,17 +2864,39 @@ class AsyncSandbox:
         }
         if checkpoint_id:
             fork_payload["checkpoint_id"] = checkpoint_id
+        if restore_mode:
+            fork_payload["restore_mode"] = restore_mode
+        if vcpu_count is not None:
+            fork_payload["vcpu_count"] = int(vcpu_count)
+        if memory_mib is not None:
+            fork_payload["memory_mib"] = int(memory_mib)
+        if disk_size_mib is not None:
+            fork_payload["disk_size_mib"] = int(disk_size_mib)
         if policy_override:
             fork_payload["policy_override"] = (
                 build_policy_wire(**policy_override)
-                if any(k in policy_override for k in ("disk_size_mib", "secrets", "mounts", "labels"))
+                if any(
+                    k in policy_override
+                    for k in ("disk_size_mib", "secrets", "mounts", "labels", "restore_mode")
+                )
                 else dict(policy_override)
             )
         forked = await self.client.command(fork_payload)
+        resizing = (
+            vcpu_count is not None
+            or memory_mib is not None
+            or disk_size_mib is not None
+        )
         target_node = (
             node_id
-            or self._record.get("assigned_node")
-            or await self.client.select_healthy_node()
+            or (
+                "auto"
+                if (restore_mode in ("disk", "auto") or resizing)
+                else (
+                    self._record.get("assigned_node")
+                    or await self.client.select_healthy_node()
+                )
+            )
         )
         assigned = await self.client.command(
             {

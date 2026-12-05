@@ -714,6 +714,34 @@ pub(crate) async fn op_assign_node_with_checkpoint(
     override_checkpoint: Option<&CheckpointRef>,
     external_audit: Option<&dyn crate::AuditStore>,
 ) -> Result<NodeCommand, ControlError> {
+    op_assign_node_with_checkpoint_and_overrides(
+        client,
+        key,
+        node,
+        expected_revision,
+        idempotency_key,
+        require_checkpoint,
+        override_checkpoint,
+        None,
+        None,
+        external_audit,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+pub(crate) async fn op_assign_node_with_checkpoint_and_overrides(
+    client: &Client,
+    key: &SandboxKey,
+    node: &NodeId,
+    expected_revision: u64,
+    idempotency_key: &IdempotencyKey,
+    require_checkpoint: bool,
+    override_checkpoint: Option<&CheckpointRef>,
+    override_spec: Option<&PersistedSpec>,
+    override_policy: Option<&SandboxPolicy>,
+    external_audit: Option<&dyn crate::AuditStore>,
+) -> Result<NodeCommand, ControlError> {
     let tenant = key.tenant.as_str();
     let sandbox_id = key.sandbox.as_str();
     let node_id = node.0.as_str();
@@ -722,6 +750,8 @@ pub(crate) async fn op_assign_node_with_checkpoint(
     let audit_now_ms = unix_now_ms();
     let audit_at = u64_to_i64(audit_now_ms, "audit_event.at_unix_ms")?;
     let override_cp_json = override_checkpoint.map(Json);
+    let override_spec_json = override_spec.map(Json);
+    let override_policy_json = override_policy.map(Json);
     let audit_guard = if external_audit.is_some() {
         " WHERE FALSE"
     } else {
@@ -736,6 +766,8 @@ pub(crate) async fn op_assign_node_with_checkpoint(
                      desired = 'Running', \
                      observed = 'Creating', \
                      checkpoint = COALESCE($8, checkpoint), \
+                     spec = COALESCE($9, spec), \
+                     policy = COALESCE($10, policy), \
                      runtime_generation = CASE \
                          WHEN fence_token > 0 THEN runtime_generation + 1 \
                          ELSE runtime_generation \
@@ -825,6 +857,8 @@ pub(crate) async fn op_assign_node_with_checkpoint(
                     &audit_at,
                     &require_checkpoint,
                     &override_cp_json,
+                    &override_spec_json,
+                    &override_policy_json,
                 ],
             )
             .await
@@ -1841,7 +1875,7 @@ pub(crate) async fn op_apply_node_exec_result(
 
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn op_fork_from_checkpoint(
+pub(crate) async fn op_fork_from_checkpoint_with_options(
     client: &Client,
     source: &SandboxKey,
     child: &SandboxKey,
@@ -1849,6 +1883,7 @@ pub(crate) async fn op_fork_from_checkpoint(
     now_unix_ms: u64,
     policy_override: Option<&SandboxPolicy>,
     checkpoint_id: Option<&str>,
+    options: &crate::RestoreOptions,
     external_audit: Option<&dyn crate::AuditStore>,
 ) -> Result<OperationRef, ControlError> {
     if let Some(cp_id) = checkpoint_id {
@@ -1864,7 +1899,8 @@ pub(crate) async fn op_fork_from_checkpoint(
         None => None,
     };
 
-    // Resolve and validate requested checkpoint (rejects missing or Deleting).
+    // Resolve and validate requested checkpoint (rejects missing or Deleting)
+    // and pre-validate RestoreOptions before mutating the database.
     let resolved_cp = if fetch_idempotency(client, &child.tenant, &idempotency_key.0)
         .await?
         .is_some()
@@ -1874,6 +1910,13 @@ pub(crate) async fn op_fork_from_checkpoint(
         let src_sb = fetch_sandbox(client, source)
             .await?
             .ok_or_else(|| ControlError::NotFound(source.clone()))?;
+        if !options.is_empty() {
+            let mut probe_spec = src_sb.spec.clone();
+            let mut probe_policy = normalized_override
+                .clone()
+                .unwrap_or_else(|| src_sb.policy.clone());
+            options.validate_and_apply(&mut probe_spec, &mut probe_policy)?;
+        }
         let cp = resolve_pg_checkpoint(client, source, src_sb.checkpoint.as_ref(), checkpoint_id)
             .await?;
         Some(cp)
@@ -1903,9 +1946,15 @@ pub(crate) async fn op_fork_from_checkpoint(
                 .map_err(backend_err)?;
             op_ref.sandbox.checkpoint = Some(cp);
         }
-        if let Some(mut normalized) = normalized_override {
+        if normalized_override.is_some() || !options.is_empty() {
+            let mut normalized =
+                normalized_override.unwrap_or_else(|| op_ref.sandbox.policy.clone());
             if normalized.pool.trim().is_empty() || is_default_pool_id(&normalized.pool) {
                 normalized.pool.clone_from(&op_ref.sandbox.policy.pool);
+            }
+            let mut next_spec = PersistedSpec::from_spec(&op_ref.sandbox.spec);
+            if !options.is_empty() {
+                options.validate_and_apply(&mut next_spec, &mut normalized)?;
             }
             let ap_enabled = normalized.autopause.enabled;
             let ap_idle = u64_to_i64(normalized.autopause.idle_ttl_ms, "autopause_idle_ttl_ms")?;
@@ -1923,11 +1972,12 @@ pub(crate) async fn op_fork_from_checkpoint(
             let stmt = client
                 .prepare_cached(
                     "UPDATE mabox_sandboxes \
-                     SET policy = $3, \
-                         autopause_enabled = $4, \
-                         autopause_idle_ttl_ms = $5, \
-                         autopause_grace_period_ms = $6, \
-                         autopause_due_at_unix_ms = $7 \
+                     SET spec = $3, \
+                         policy = $4, \
+                         autopause_enabled = $5, \
+                         autopause_idle_ttl_ms = $6, \
+                         autopause_grace_period_ms = $7, \
+                         autopause_due_at_unix_ms = $8 \
                      WHERE tenant_id = $1 AND sandbox_id = $2",
                 )
                 .await
@@ -1938,6 +1988,7 @@ pub(crate) async fn op_fork_from_checkpoint(
                     &[
                         &child.tenant,
                         &child.sandbox.as_str(),
+                        &Json(&next_spec),
                         &Json(&normalized),
                         &ap_enabled,
                         &ap_idle,
@@ -1947,6 +1998,7 @@ pub(crate) async fn op_fork_from_checkpoint(
                 )
                 .await
                 .map_err(backend_err)?;
+            op_ref.sandbox.spec = next_spec.to_spec()?;
             op_ref.sandbox.policy = normalized;
         }
     }

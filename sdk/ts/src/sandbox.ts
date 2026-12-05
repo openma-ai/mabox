@@ -25,6 +25,8 @@ import {
   type IsolationRequirementWire,
   type MountConfig,
   type NetworkPolicyWire,
+  type RestoreMode,
+  type RestoreOutcomeWire,
   type SandboxPolicyWire,
   type SecretConfig,
 } from "./policy.ts";
@@ -91,6 +93,7 @@ export interface SandboxRecordView {
     renewal_window_ms: number;
   };
   policy: SandboxPolicyWire;
+  restore_outcome?: RestoreOutcomeWire;
 }
 
 export interface OperationResponseView {
@@ -488,21 +491,44 @@ export interface SandboxCreateOptions extends MaboxClientOptions {
   queueIfUnavailable?: boolean;
 }
 
+export interface RestoreOptions {
+  /** Optional target worker node ID or `"auto"` for scheduler placement. */
+  nodeId?: string;
+  /** Checkpoint restore mode: `"memory"` (strict default), `"disk"`, or `"auto"`. */
+  restoreMode?: RestoreMode;
+  /** Optional resized vCPU count (requires `restoreMode: "disk"` or `"auto"`). */
+  vcpuCount?: number;
+  /** Optional resized guest memory in MiB (requires `restoreMode: "disk"` or `"auto"`). */
+  memoryMib?: number;
+  /** Optional resized writable rootfs target capacity in MiB. */
+  diskSizeMib?: number;
+  timeoutMs?: number;
+}
+
 export interface ForkOptions {
   /** Optional explicit child sandbox ID; auto-generated if omitted. */
   sandboxId?: string;
   /** Optional explicit historical checkpoint ID to fork from (defaults to handle/latest checkpoint). */
   checkpointId?: string;
-  /** Optional target worker node ID; defaults to the parent's assigned node. */
+  /** Optional target worker node ID (or `"auto"`); defaults to the parent's assigned node. */
   nodeId?: string;
   /** Optional child tenant; defaults to parent tenant. */
   tenant?: string;
+  /** Checkpoint restore mode: `"memory"` (strict default), `"disk"`, or `"auto"`. */
+  restoreMode?: RestoreMode;
+  /** Optional resized vCPU count (requires `restoreMode: "disk"` or `"auto"`). */
+  vcpuCount?: number;
+  /** Optional resized guest memory in MiB (requires `restoreMode: "disk"` or `"auto"`). */
+  memoryMib?: number;
+  /** Optional resized writable rootfs target capacity in MiB. */
+  diskSizeMib?: number;
   /** Optional policy override decoupled from parent sandbox (e.g. fresh egress allowlists, secrets, or mounts). */
   policyOverride?: {
     profile?: string;
     pool?: string;
     ephemeral?: boolean;
     checkpointDurability?: CheckpointDurability;
+    restoreMode?: RestoreMode;
     disruption?: DisruptionPolicy;
     network?: NetworkPolicyWire;
     secrets?: Record<string, SecretConfig>;
@@ -1648,8 +1674,15 @@ export class Checkpoint {
     const childTenant = options?.tenant ?? this.tenant;
     const timeoutMs = options?.readyTimeoutMs ?? 30_000;
     const parentState = await this.#parent.refresh();
+    const resizing =
+      options?.vcpuCount !== undefined ||
+      options?.memoryMib !== undefined ||
+      options?.diskSizeMib !== undefined;
     const targetNode =
-      options?.nodeId ?? parentState.assigned_node ?? (await this.#client.selectHealthyNode());
+      options?.nodeId ??
+      (options?.restoreMode === "disk" || options?.restoreMode === "auto" || resizing
+        ? "auto"
+        : (parentState.assigned_node ?? (await this.#client.selectHealthyNode())));
 
     const policyOverride = options?.policyOverride
       ? buildPolicyWire(options.policyOverride)
@@ -1665,6 +1698,10 @@ export class Checkpoint {
       idempotency_key: randomId("fork"),
       now_unix_ms: Date.now(),
       ...(policyOverride ? { policy_override: policyOverride } : {}),
+      ...(options?.restoreMode ? { restore_mode: options.restoreMode } : {}),
+      ...(options?.vcpuCount !== undefined ? { vcpu_count: options.vcpuCount } : {}),
+      ...(options?.memoryMib !== undefined ? { memory_mib: options.memoryMib } : {}),
+      ...(options?.diskSizeMib !== undefined ? { disk_size_mib: options.diskSizeMib } : {}),
     });
     const assigned = await this.#client.command<OperationResponseView>({
       op: "assign",
@@ -1688,7 +1725,7 @@ export class Checkpoint {
   }
 
   /** Rolls back the parent sandbox to this exact checkpoint. */
-  async restore(options?: { nodeId?: string; timeoutMs?: number }): Promise<SandboxRecordView> {
+  async restore(options?: RestoreOptions): Promise<SandboxRecordView> {
     return this.#parent.restore(this.id, options);
   }
 
@@ -1955,6 +1992,7 @@ export class Sandbox {
       diskSizeMib: options.diskSizeMib,
       ephemeral: options.ephemeral,
       checkpointDurability: options.checkpointDurability,
+      restoreMode: options.restoreMode,
       disruption: options.disruption,
       affinityKey: options.affinityKey,
       network: options.network,
@@ -2319,12 +2357,19 @@ export class Sandbox {
    */
   async restore(
     checkpointId?: string,
-    options?: { nodeId?: string; timeoutMs?: number },
+    options?: RestoreOptions,
   ): Promise<SandboxRecordView> {
     const timeoutMs = options?.timeoutMs ?? 30_000;
     const latest = await this.refresh();
+    const resizing =
+      options?.vcpuCount !== undefined ||
+      options?.memoryMib !== undefined ||
+      options?.diskSizeMib !== undefined;
     const targetNode =
-      options?.nodeId ?? latest.assigned_node ?? (await this.client.selectHealthyNode());
+      options?.nodeId ??
+      (options?.restoreMode === "disk" || options?.restoreMode === "auto" || resizing
+        ? "auto"
+        : (latest.assigned_node ?? (await this.client.selectHealthyNode())));
     const restored = await this.client.command<OperationResponseView>({
       op: "restore",
       tenant: this.tenant,
@@ -2333,6 +2378,10 @@ export class Sandbox {
       expected_revision: latest.revision,
       idempotency_key: randomId("restore"),
       ...(checkpointId ? { checkpoint_id: checkpointId } : {}),
+      ...(options?.restoreMode ? { restore_mode: options.restoreMode } : {}),
+      ...(options?.vcpuCount !== undefined ? { vcpu_count: options.vcpuCount } : {}),
+      ...(options?.memoryMib !== undefined ? { memory_mib: options.memoryMib } : {}),
+      ...(options?.diskSizeMib !== undefined ? { disk_size_mib: options.diskSizeMib } : {}),
     });
     const opResult = await this.client.waitForOperation(restored.operation_id, timeoutMs);
     if (opResult.phase === "Failed") {
@@ -2356,8 +2405,15 @@ export class Sandbox {
     const childTenant = options?.tenant ?? this.tenant;
     const timeoutMs = options?.readyTimeoutMs ?? 30_000;
     const parentState = await this.refresh();
+    const resizing =
+      options?.vcpuCount !== undefined ||
+      options?.memoryMib !== undefined ||
+      options?.diskSizeMib !== undefined;
     const targetNode =
-      options?.nodeId ?? parentState.assigned_node ?? (await this.client.selectHealthyNode());
+      options?.nodeId ??
+      (options?.restoreMode === "disk" || options?.restoreMode === "auto" || resizing
+        ? "auto"
+        : (parentState.assigned_node ?? (await this.client.selectHealthyNode())));
     const policyOverride = options?.policyOverride
       ? buildPolicyWire(options.policyOverride)
       : undefined;
@@ -2371,6 +2427,10 @@ export class Sandbox {
       idempotency_key: randomId("fork"),
       now_unix_ms: Date.now(),
       ...(policyOverride ? { policy_override: policyOverride } : {}),
+      ...(options?.restoreMode ? { restore_mode: options.restoreMode } : {}),
+      ...(options?.vcpuCount !== undefined ? { vcpu_count: options.vcpuCount } : {}),
+      ...(options?.memoryMib !== undefined ? { memory_mib: options.memoryMib } : {}),
+      ...(options?.diskSizeMib !== undefined ? { disk_size_mib: options.diskSizeMib } : {}),
     });
     const assigned = await this.client.command<OperationResponseView>({
       op: "assign",

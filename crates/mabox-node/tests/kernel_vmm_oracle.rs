@@ -6306,3 +6306,249 @@ fn chunked_lazy_rootfs_restore_fallback_and_cow_delta_oracle() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn restore_mode_cross_tier_disk_only_resize_and_auto_fallback_oracle() {
+    use mabox_control::{RestoreMode, RestoreOutcome};
+    use mabox_node::FirecrackerRuntimeError;
+    use mabox_storage::{
+        ArtifactBackend, CompressedObjectStore, FilesystemObjectStore, ObjectArtifactBackend,
+    };
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::sync::Arc;
+
+    let root = unique_temp_dir("restore-mode-oracle");
+    let fake_fc = write_fake_firecracker(&root);
+    let kernel = root.join("vmlinux");
+    let rootfs_src = root.join("base-rootfs.ext4");
+    fs::write(&kernel, b"vmlinux-restore-mode").expect("write kernel");
+    fs::write(&rootfs_src, vec![0x44_u8; 64 * 1024]).expect("write rootfs");
+
+    let remote_dir = root.join("remote-cas");
+    let compressed = CompressedObjectStore::with_defaults(FilesystemObjectStore::new(&remote_dir));
+    let backend: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(compressed));
+
+    // L0 bare-metal host commits a checkpoint with a dirty disk patch + L0 compat metadata.
+    let l0_state = root.join("l0-state");
+    let mut cfg_l0 = FirecrackerRuntimeConfig::new(&fake_fc, &kernel, &l0_state);
+    cfg_l0.host_virtualization_tier = Some("l0".to_owned());
+    cfg_l0.uffd_lazy_memory = false;
+    let mut rt_l0 = FirecrackerRuntime::new_with_backend(cfg_l0, Arc::clone(&backend));
+
+    let base_blob = rt_l0.storage().put_file(&rootfs_src).expect("put base");
+    let writable = rt_l0
+        .storage()
+        .create_writable_layer("sb-l0-src", &base_blob.digest)
+        .expect("create writable");
+    {
+        let mut wf = fs::OpenOptions::new()
+            .write(true)
+            .open(&writable.path)
+            .expect("open writable");
+        wf.seek(SeekFrom::Start(2048)).expect("seek");
+        wf.write_all(b"PERSISTED-DISK-STATE-42")
+            .expect("write delta");
+        wf.sync_all().expect("sync");
+    }
+    let vmstate = root.join("l0.vmstate");
+    let mem = root.join("l0.mem");
+    fs::write(&vmstate, b"l0-bare-metal-msr-vmstate").expect("write vmstate");
+    fs::write(&mem, vec![0x7A_u8; 64 * 1024]).expect("write mem");
+    let manifest = rt_l0
+        .storage()
+        .commit_checkpoint(
+            "sb-l0-src",
+            "cp-l0",
+            &base_blob.digest,
+            &writable.path,
+            &vmstate,
+            &mem,
+        )
+        .expect("commit checkpoint");
+    let l0_compat = rt_l0
+        .host_runtime_compat()
+        .with_vm_shape(Some(1), Some(256), Some(false));
+    rt_l0
+        .storage()
+        .stamp_checkpoint_compat("sb-l0-src", "cp-l0", l0_compat)
+        .expect("stamp compat");
+    let _ = rt_l0
+        .storage()
+        .publish_checkpoint_remote("sb-l0-src", "cp-l0")
+        .expect("publish remote");
+    rt_l0.storage().unpin_owner("sb-l0-src").expect("unpin");
+
+    // Cold L1 nested-KVM host sharing only remote CAS.
+    let l1_state = root.join("l1-state");
+    let mut cfg_l1 = FirecrackerRuntimeConfig::new(&fake_fc, &kernel, &l1_state);
+    cfg_l1.host_virtualization_tier = Some("l1".to_owned());
+    cfg_l1.uffd_lazy_memory = false;
+    let mut rt_l1 = FirecrackerRuntime::new_with_backend(cfg_l1, Arc::clone(&backend));
+
+    let spec_1c_256m = SandboxSpec {
+        image_ref: format!("cas://{}", base_blob.digest.as_str()),
+        vcpu_count: 1,
+        memory_mib: 256,
+        hard_ttl: Some(Duration::from_secs(3600)),
+        lease_ttl: Some(Duration::from_secs(600)),
+        renewal_window: Duration::from_secs(30),
+    };
+    let cp_ref = CheckpointRef::new("cp-l0");
+
+    // A) Default `RestoreMode::Memory` on L1 host MUST fail closed with zero memory download!
+    let sb_mem = SandboxId::new("sb-l1-mem-strict").expect("id");
+    let policy_memory = SandboxPolicy {
+        restore_mode: RestoreMode::Memory,
+        ..SandboxPolicy::default()
+    };
+    let err = rt_l1
+        .restore_from_with_spec_and_policy(
+            &sb_mem,
+            &spec_1c_256m,
+            "sb-l0-src",
+            &cp_ref,
+            &policy_memory,
+        )
+        .expect_err("strict memory restore across L0->L1 must fail closed");
+    assert!(
+        matches!(
+            err,
+            FirecrackerRuntimeError::IncompatibleCheckpoint {
+                reason: "virtualization_tier_mismatch"
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert!(!rt_l1.storage().has_local_blob(&manifest.vm_state.digest));
+    assert!(!rt_l1.storage().has_local_blob(&manifest.memory.digest));
+
+    // B) `RestoreMode::Auto` on L1 host transparently falls back to disk-only cold boot,
+    //    preserves DiskDelta, skips vm_state/memory fetch, and reports explicit RestoreOutcome!
+    let sb_auto = SandboxId::new("sb-l1-auto-fallback").expect("id");
+    let sb_auto_dir = l1_state.join("sandboxes").join("sb-l1-auto-fallback");
+    let (auto_srv, auto_rx) = spawn_mock_fc_server(
+        sb_auto_dir.join("firecracker.sock"),
+        sb_auto_dir.join("firecracker.pid"),
+        "PUT /actions ",
+    );
+    let policy_auto = SandboxPolicy {
+        restore_mode: RestoreMode::Auto,
+        ..SandboxPolicy::default()
+    };
+    rt_l1
+        .restore_from_with_spec_and_policy(
+            &sb_auto,
+            &spec_1c_256m,
+            "sb-l0-src",
+            &cp_ref,
+            &policy_auto,
+        )
+        .expect("auto mode must fall back cleanly to disk-only cold boot across L0->L1");
+    auto_srv.join().expect("auto srv");
+    let auto_reqs = auto_rx.recv().expect("auto reqs");
+    assert!(
+        auto_reqs
+            .iter()
+            .any(|(line, _)| line.starts_with("PUT /boot-source ")),
+        "auto fallback must cold-boot kernel; got {auto_reqs:?}"
+    );
+    assert!(
+        !auto_reqs
+            .iter()
+            .any(|(line, _)| line.starts_with("PUT /snapshot/load ")),
+        "auto fallback must NOT call PUT /snapshot/load on mismatched L1 host"
+    );
+    assert_eq!(
+        rt_l1.take_last_restore_outcome(&sb_auto),
+        Some(RestoreOutcome::disk("virtualization_tier_mismatch"))
+    );
+    assert!(
+        !rt_l1.storage().has_local_blob(&manifest.vm_state.digest)
+            && !rt_l1.storage().has_local_blob(&manifest.memory.digest),
+        "cross-tier auto fallback must never download unusable vm_state or memory blobs"
+    );
+    let mut probe = vec![0_u8; 23];
+    let mut rf = fs::File::open(sb_auto_dir.join("rootfs.ext4")).expect("open auto rootfs");
+    rf.seek(SeekFrom::Start(2048)).expect("seek");
+    rf.read_exact(&mut probe).expect("read");
+    assert_eq!(&probe, b"PERSISTED-DISK-STATE-42");
+    drop(rf);
+    rt_l1.destroy(&sb_auto).expect("destroy auto");
+
+    // C) Explicit `RestoreMode::Disk` with resized shape (4 vCPU / 2048 MiB) cold-boots with new shape!
+    let sb_disk = SandboxId::new("sb-l1-disk-resize").expect("id");
+    let sb_disk_dir = l1_state.join("sandboxes").join("sb-l1-disk-resize");
+    let (disk_srv, disk_rx) = spawn_mock_fc_server(
+        sb_disk_dir.join("firecracker.sock"),
+        sb_disk_dir.join("firecracker.pid"),
+        "PUT /actions ",
+    );
+    let mut spec_4c_2048m = spec_1c_256m.clone();
+    spec_4c_2048m.vcpu_count = 4;
+    spec_4c_2048m.memory_mib = 2048;
+    let policy_disk = SandboxPolicy {
+        restore_mode: RestoreMode::Disk,
+        ..SandboxPolicy::default()
+    };
+    rt_l1
+        .restore_from_with_spec_and_policy(
+            &sb_disk,
+            &spec_4c_2048m,
+            "sb-l0-src",
+            &cp_ref,
+            &policy_disk,
+        )
+        .expect("disk-only resize restore must succeed");
+    disk_srv.join().expect("disk srv");
+    let disk_reqs = disk_rx.recv().expect("disk reqs");
+    let mc_req = disk_reqs
+        .iter()
+        .find(|(line, _)| line.starts_with("PUT /machine-config "))
+        .expect("must configure resized machine-config");
+    assert_eq!(mc_req.1["vcpu_count"], 4);
+    assert_eq!(mc_req.1["mem_size_mib"], 2048);
+    assert_eq!(
+        rt_l1.take_last_restore_outcome(&sb_disk),
+        Some(RestoreOutcome::disk("requested_disk_only"))
+    );
+    let mut rf2 = fs::File::open(sb_disk_dir.join("rootfs.ext4")).expect("open disk rootfs");
+    rf2.seek(SeekFrom::Start(2048)).expect("seek");
+    rf2.read_exact(&mut probe).expect("read");
+    assert_eq!(&probe, b"PERSISTED-DISK-STATE-42");
+    drop(rf2);
+    rt_l1.destroy(&sb_disk).expect("destroy disk");
+
+    // D) Same-tier L0 `RestoreMode::Auto` preserves full memory + disk snapshot restore!
+    let sb_l0_auto = SandboxId::new("sb-l0-auto-memory").expect("id");
+    let sb_l0_dir = l0_state.join("sandboxes").join("sb-l0-auto-memory");
+    let (l0_srv, l0_rx) = spawn_mock_fc_server(
+        sb_l0_dir.join("firecracker.sock"),
+        sb_l0_dir.join("firecracker.pid"),
+        "PATCH /vm ",
+    );
+    rt_l0
+        .restore_from_with_spec_and_policy(
+            &sb_l0_auto,
+            &spec_1c_256m,
+            "sb-l0-src",
+            &cp_ref,
+            &policy_auto,
+        )
+        .expect("same-tier L0 auto must restore full memory snapshot");
+    l0_srv.join().expect("l0 srv");
+    let l0_reqs = l0_rx.recv().expect("l0 reqs");
+    assert!(
+        l0_reqs
+            .iter()
+            .any(|(line, _)| line.starts_with("PUT /snapshot/load ")),
+        "same-tier auto must take fast memory restore path; got {l0_reqs:?}"
+    );
+    assert_eq!(
+        rt_l0.take_last_restore_outcome(&sb_l0_auto),
+        Some(RestoreOutcome::memory())
+    );
+    rt_l0.destroy(&sb_l0_auto).expect("destroy l0 auto");
+
+    let _ = fs::remove_dir_all(&root);
+}

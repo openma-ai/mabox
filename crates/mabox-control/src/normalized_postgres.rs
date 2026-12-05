@@ -1361,6 +1361,32 @@ impl NormalizedPostgresStore {
         idempotency_key: &IdempotencyKey,
         checkpoint_id: Option<&str>,
     ) -> Result<NodeCommand, ControlError> {
+        self.restore_checkpoint_with_options_async(
+            key,
+            node,
+            expected_revision,
+            idempotency_key,
+            checkpoint_id,
+            &crate::RestoreOptions::default(),
+        )
+        .await
+    }
+
+    /// Async lock-free `restore_checkpoint` with optional [`crate::RestoreOptions`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when checkpoint is missing/deleting, resize
+    /// violates strict memory restore, or assignment fails.
+    pub async fn restore_checkpoint_with_options_async(
+        &self,
+        key: &SandboxKey,
+        node: &NodeId,
+        expected_revision: u64,
+        idempotency_key: &IdempotencyKey,
+        checkpoint_id: Option<&str>,
+        options: &crate::RestoreOptions,
+    ) -> Result<NodeCommand, ControlError> {
         if let Some(cp_id) = checkpoint_id {
             validate_checkpoint_id(cp_id)?;
         }
@@ -1376,8 +1402,8 @@ impl NormalizedPostgresStore {
             .await
             .map_err(backend_err)?
             .is_some();
-        let override_cp = if is_replay {
-            None
+        let (override_cp, override_spec, override_policy) = if is_replay {
+            (None, None, None)
         } else {
             let sb = self
                 .get_sandbox_async(key)
@@ -1390,10 +1416,18 @@ impl NormalizedPostgresStore {
                 checkpoint_id,
             )
             .await?;
-            checkpoint_id.map(|_| resolved)
+            let (next_spec, next_policy) = if options.is_empty() {
+                (None, None)
+            } else {
+                let mut spec = sb.spec.clone();
+                let mut policy = sb.policy.clone();
+                options.validate_and_apply(&mut spec, &mut policy)?;
+                (Some(spec), Some(policy))
+            };
+            (checkpoint_id.map(|_| resolved), next_spec, next_policy)
         };
         let ext = self.external_audit_sink();
-        normalized_ops::op_assign_node_with_checkpoint(
+        normalized_ops::op_assign_node_with_checkpoint_and_overrides(
             &client,
             key,
             node,
@@ -1401,6 +1435,8 @@ impl NormalizedPostgresStore {
             idempotency_key,
             true,
             override_cp.as_ref(),
+            override_spec.as_ref(),
+            override_policy.as_ref(),
             ext.as_deref(),
         )
         .await
@@ -2608,9 +2644,37 @@ impl NormalizedPostgresStore {
         policy_override: Option<&SandboxPolicy>,
         checkpoint_id: Option<&str>,
     ) -> Result<OperationRef, ControlError> {
+        self.fork_from_checkpoint_with_options_async(
+            source,
+            child,
+            idempotency_key,
+            now_unix_ms,
+            policy_override,
+            checkpoint_id,
+            &crate::RestoreOptions::default(),
+        )
+        .await
+    }
+
+    /// Async lock-free `fork_from_checkpoint` with optional [`crate::RestoreOptions`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing source/checkpoint or invalid options.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fork_from_checkpoint_with_options_async(
+        &self,
+        source: &SandboxKey,
+        child: &SandboxKey,
+        idempotency_key: &IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<&SandboxPolicy>,
+        checkpoint_id: Option<&str>,
+        options: &crate::RestoreOptions,
+    ) -> Result<OperationRef, ControlError> {
         let client = self.get_client().await?;
         let ext = self.external_audit_sink();
-        normalized_ops::op_fork_from_checkpoint(
+        normalized_ops::op_fork_from_checkpoint_with_options(
             &client,
             source,
             child,
@@ -2618,6 +2682,7 @@ impl NormalizedPostgresStore {
             now_unix_ms,
             policy_override,
             checkpoint_id,
+            options,
             ext.as_deref(),
         )
         .await
@@ -5730,6 +5795,7 @@ pub(crate) fn decode_sandbox(row: &Row, offset: usize) -> Result<PersistedSandbo
         policy: policy.0,
         last_activity_unix_ms,
         pending_assignment,
+        restore_outcome: None,
     })
 }
 

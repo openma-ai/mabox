@@ -1170,6 +1170,73 @@ class TestPythonSdk(unittest.TestCase):
         )
         self.assertEqual(build_policy_wire(checkpoint_durability="remote"), {})
 
+    def test_restore_mode_cross_tier_resize_and_policy_wire(self) -> None:
+        from mabox.policy import build_policy_wire
+
+        self.assertEqual(build_policy_wire(restore_mode="disk"), {"restore_mode": "disk"})
+        self.assertEqual(build_policy_wire(restore_mode="auto"), {"restore_mode": "auto"})
+        self.assertEqual(build_policy_wire(restore_mode="memory"), {})
+
+        state = MockState()
+        server, endpoint = start_mock_server(state)
+        try:
+            with Sandbox.create(
+                endpoint=endpoint,
+                token="test-tok",
+                tenant="acme",
+                sandbox_id="sb-py-rm",
+                restore_mode="auto",
+            ) as sb:
+                self.assertEqual(sb.policy.get("restore_mode"), "auto")
+                cp = sb.checkpoint("cp-py-rm-1")
+                cp.restore(
+                    restore_mode="disk",
+                    vcpu_count=8,
+                    memory_mib=16384,
+                    disk_size_mib=8192,
+                )
+                restore_reqs = [
+                    b
+                    for _, p, b in state.recorded
+                    if p == "/v1/command" and b and b.get("op") == "restore"
+                ]
+                self.assertEqual(len(restore_reqs), 1)
+                self.assertEqual(restore_reqs[0]["node_id"], "auto")
+                self.assertEqual(restore_reqs[0]["restore_mode"], "disk")
+                self.assertEqual(restore_reqs[0]["vcpu_count"], 8)
+                self.assertEqual(restore_reqs[0]["memory_mib"], 16384)
+                self.assertEqual(restore_reqs[0]["disk_size_mib"], 8192)
+
+                with cp.fork(
+                    sandbox_id="sb-py-fork-disk",
+                    restore_mode="disk",
+                    vcpu_count=4,
+                    memory_mib=4096,
+                    disk_size_mib=4096,
+                ) as child:
+                    self.assertEqual(child.id, "sb-py-fork-disk")
+                fork_reqs = [
+                    b
+                    for _, p, b in state.recorded
+                    if p == "/v1/command" and b and b.get("op") == "fork"
+                ]
+                self.assertEqual(fork_reqs[0]["restore_mode"], "disk")
+                self.assertEqual(fork_reqs[0]["vcpu_count"], 4)
+                self.assertEqual(fork_reqs[0]["memory_mib"], 4096)
+                self.assertEqual(fork_reqs[0]["disk_size_mib"], 4096)
+                assign_reqs = [
+                    b
+                    for _, p, b in state.recorded
+                    if p == "/v1/command"
+                    and b
+                    and b.get("op") == "assign"
+                    and b.get("sandbox") == "sb-py-fork-disk"
+                ]
+                self.assertEqual(assign_reqs[0]["node_id"], "auto")
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

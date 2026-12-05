@@ -87,6 +87,8 @@ cleanup() {
         [[ -n "$mnt" ]] || continue
         umount -l "$mnt" >/dev/null 2>&1 || true
     done
+    # runsc creates a bind-mounted null-netns under its --root directory.
+    umount -l "${TMP_ROOT}/gvisor-state/null-netns" >/dev/null 2>&1 || true
     rm -rf "$TMP_ROOT"
 }
 trap cleanup EXIT

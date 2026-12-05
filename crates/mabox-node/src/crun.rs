@@ -1106,9 +1106,13 @@ fn resolve_crun_process_args(
     }
 
     // 3. Sandbox / CI keepalive: prefer a static pause binary when configured so
-    //    `scratch` / `distroless` images without `/bin/sh` launch cleanly.
+    //    `scratch` / `distroless` / `alpine` images without `/bin/sh` launch cleanly.
+    //    Skip dynamically-linked host Linux ELF binaries (`PT_INTERP` present)
+    //    when mounting into arbitrary guest rootfs images (e.g. musl Alpine or
+    //    scratch lacks `/lib64/ld-linux-x86-64.so.2`).
     if let Some(pause_bin) = cfg.pause_bin.as_deref()
         && pause_bin.is_file()
+        && !is_dynamically_linked_linux_elf(pause_bin)
     {
         let mount = json!({
             "destination": CRUN_PAUSE_GUEST_PATH,
@@ -1134,6 +1138,51 @@ fn resolve_crun_process_args(
         ],
         None,
     )
+}
+
+/// Returns `true` when `path` is a dynamically-linked Linux ELF binary
+/// containing a `PT_INTERP` program header (e.g. glibc `/lib64/ld-linux-x86-64.so.2`).
+///
+/// Dynamically-linked host binaries fail with `ENOENT` when bind-mounted into
+/// musl (`alpine`), `distroless`, or `scratch` containers; static musl ELF
+/// binaries (`statically linked` / `static-pie`) omit `PT_INTERP` and return `false`.
+pub(crate) fn is_dynamically_linked_linux_elf(path: &Path) -> bool {
+    const PT_INTERP: u32 = 3;
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = vec![0_u8; 4096];
+    let Ok(n) = std::io::Read::read(&mut file, &mut buf) else {
+        return false;
+    };
+    let bytes = &buf[..n];
+    // ELF64 little-endian magic check (`\x7fELF`, class=2 ELF64, data=1 LSB).
+    if bytes.len() < 64 || &bytes[0..4] != b"\x7fELF" || bytes[4] != 2 || bytes[5] != 1 {
+        return false;
+    }
+    let e_phoff = usize::try_from(u64::from_le_bytes(
+        bytes[32..40].try_into().unwrap_or([0; 8]),
+    ))
+    .unwrap_or(usize::MAX);
+    let e_phentsize = usize::from(u16::from_le_bytes([bytes[54], bytes[55]]));
+    let e_phnum = usize::from(u16::from_le_bytes([bytes[56], bytes[57]]));
+    if e_phentsize < 4 || e_phnum == 0 {
+        return false;
+    }
+    for idx in 0..e_phnum {
+        let Some(off) = e_phoff.checked_add(idx.saturating_mul(e_phentsize)) else {
+            break;
+        };
+        if off + 4 > bytes.len() {
+            break;
+        }
+        let p_type =
+            u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+        if p_type == PT_INTERP {
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) fn resolve_oci_user_uid_gid(
@@ -2413,6 +2462,9 @@ impl CrunRuntime {
                         mount.name
                     )));
                 }
+                MountKind::ObjectStore | MountKind::OciImage | MountKind::VirtualFs => {
+                    // Handled by host-managed `SandboxVfsManager` (ADR-015).
+                }
             }
         }
         Ok((extra_mounts, writable_volumes))
@@ -3004,6 +3056,10 @@ fn apply_linux_veth_and_nft(att: &CrunNetworkAttachment, ruleset: &str) -> Resul
     let gw = att.host_ip.to_string();
 
     let setup_res: Result<(), String> = (|| {
+        // Defensively clear any leftover netns/veth from a previous host crash
+        // before creating this slot cleanly.
+        let _ = run_ip(&["link", "del", &att.host_veth]);
+        let _ = run_ip(&["netns", "delete", &att.netns_name]);
         run_ip(&["netns", "add", &att.netns_name])?;
         run_ip(&[
             "link",
@@ -3835,6 +3891,9 @@ mod tests {
             hide_paths: Vec::new(),
             volume_digest: None,
             volume_size_mib: None,
+            object_store: None,
+            oci_image: None,
+            virtual_fs: None,
         });
         svc_policy.mounts.push(MountSpec {
             name: "scratch-tmp".to_owned(),
@@ -3846,6 +3905,9 @@ mod tests {
             hide_paths: Vec::new(),
             volume_digest: None,
             volume_size_mib: None,
+            object_store: None,
+            oci_image: None,
+            virtual_fs: None,
         });
 
         let svc_spec = SandboxSpec {
@@ -4060,6 +4122,9 @@ mod tests {
             hide_paths: Vec::new(),
             volume_digest: None,
             volume_size_mib: None,
+            object_store: None,
+            oci_image: None,
+            virtual_fs: None,
         });
         let sb_a = SandboxId::new("sb-crun-node-a").expect("sb-a");
         rt_a.launch_with_policy(&sb_a, &sample_spec(), &pol_a)
@@ -4164,6 +4229,60 @@ mod tests {
         assert_eq!(hydrated, b"compiled-artifact-v1");
 
         rt_b.destroy(&sb_b).expect("destroy node-b");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn elf_pt_interp_detector_rejects_dynamic_pause_and_accepts_static_musl_elf() {
+        let dir = unique_dir("elf-interp");
+
+        // Build minimal synthetic 64-bit LSB ELF header with 1 program header at offset 64.
+        let make_elf = |p_type: u32| {
+            let mut bytes = vec![0_u8; 128];
+            bytes[0..4].copy_from_slice(b"\x7fELF");
+            bytes[4] = 2; // ELFCLASS64
+            bytes[5] = 1; // ELFDATA2LSB
+            bytes[32..40].copy_from_slice(&64_u64.to_le_bytes()); // e_phoff = 64
+            bytes[54..56].copy_from_slice(&56_u16.to_le_bytes()); // e_phentsize = 56
+            bytes[56..58].copy_from_slice(&1_u16.to_le_bytes()); // e_phnum = 1
+            bytes[64..68].copy_from_slice(&p_type.to_le_bytes()); // phdr[0].p_type
+            bytes
+        };
+
+        let dynamic_elf = dir.join("pause-glibc");
+        fs::write(&dynamic_elf, make_elf(3)).expect("write PT_INTERP elf");
+        assert!(is_dynamically_linked_linux_elf(&dynamic_elf));
+
+        let static_elf = dir.join("pause-musl-static");
+        fs::write(&static_elf, make_elf(1)).expect("write PT_LOAD-only static elf");
+        assert!(!is_dynamically_linked_linux_elf(&static_elf));
+
+        let script = dir.join("pause-script.sh");
+        fs::write(&script, b"#!/bin/sh\n").expect("write script");
+        assert!(!is_dynamically_linked_linux_elf(&script));
+
+        // Verify resolve_crun_process_args skips dynamic ELF and mounts static ELF.
+        let mut cfg = CrunRuntimeConfig::new(dir.join("work"), dir.join("rootfs"))
+            .with_pause_bin(&dynamic_elf);
+        let (args_dyn, mnt_dyn) = resolve_crun_process_args(
+            &SandboxPolicy::default(),
+            &cfg,
+            &TemplateOciMetadata::default(),
+            None,
+        );
+        assert_eq!(args_dyn[0], "/bin/sh");
+        assert!(mnt_dyn.is_none());
+
+        cfg = cfg.with_pause_bin(&static_elf);
+        let (args_static, mnt_static) = resolve_crun_process_args(
+            &SandboxPolicy::default(),
+            &cfg,
+            &TemplateOciMetadata::default(),
+            None,
+        );
+        assert_eq!(args_static, vec![CRUN_PAUSE_GUEST_PATH.to_owned()]);
+        assert!(mnt_static.is_some());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

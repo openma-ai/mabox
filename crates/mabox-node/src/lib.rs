@@ -107,7 +107,8 @@ pub use gvisor::{
     GVisorExecHandle, GVisorNetworkAttachment, GVisorNetworkBackend, GVisorNetworkMode,
     GVisorPlatform, GVisorRuntime, GVisorRuntimeConfig, GVisorRuntimeError, GVisorSpecOverrides,
     allocate_gvisor_slot_ips, build_gvisor_oci_spec_json_with_options, build_oci_runtime_spec_json,
-    build_runsc_base_args, render_gvisor_nftables_ruleset, resolve_confined_rootfs_path,
+    build_oci_runtime_spec_json_with_mounts, build_runsc_base_args, render_gvisor_nftables_ruleset,
+    resolve_confined_rootfs_path,
 };
 pub use isolate::{
     IsolateCapabilities, IsolateEndpoint, IsolateEngineKind, IsolateMeteringSnapshot,

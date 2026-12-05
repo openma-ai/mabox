@@ -93,8 +93,16 @@ if gcloud storage cp \"${PREFIX}/mabox-vm-shim\" /usr/local/bin/mabox-vm-shim 2>
     chmod 0755 /usr/local/bin/mabox-vm-shim
 fi
 if [[ \"${WORKER_PROFILE}\" == \"gvisor-gpu\" ]]; then
-    curl -fsSL \"${RUNSC_URL}\" -o /usr/local/bin/runsc
-    chmod 0755 /usr/local/bin/runsc
+    if curl -fsSL \"${RUNSC_URL}\" -o /usr/local/bin/runsc 2>/dev/null; then
+        chmod 0755 /usr/local/bin/runsc
+    else
+        apt-get install -y -qq --no-install-recommends gnupg
+        curl -fsSL https://gvisor.dev/archive.key | gpg --dearmor -o /usr/share/keyrings/gvisor-archive-keyring.gpg
+        echo \"deb [arch=amd64 signed-by=/usr/share/keyrings/gvisor-archive-keyring.gpg] https://storage.googleapis.com/gvisor/releases release main\" >/etc/apt/sources.list.d/gvisor.list
+        apt-get update -qq
+        apt-get install -y -qq --no-install-recommends runsc
+        ln -sfn \"\$(command -v runsc)\" /usr/local/bin/runsc
+    fi
     cat >/etc/mabox/gvisor-worker.env <<EOF
 MABOX_RUNTIME=gvisor
 MABOX_GVISOR_PLATFORM=systrap

@@ -252,7 +252,7 @@ pub fn build_wasmtime_serve_args(
         format!("max-wasm-stack={}", cfg.max_wasm_stack_bytes),
     ];
     if cfg.pooling_allocator {
-        args.push("-W".to_owned());
+        args.push("-O".to_owned());
         args.push("pooling-allocator=y".to_owned());
     }
     if cfg.epoch_interruption {
@@ -752,8 +752,8 @@ mod tests {
         assert_eq!(args[0], "serve");
         assert!(args.contains(&"--addr".to_owned()));
         assert!(args.contains(&"127.0.0.1:18080".to_owned()));
-        assert!(args.contains(&"pooling-allocator=y".to_owned()));
-        assert!(args.contains(&"epoch-interruption=y".to_owned()));
+        assert!(args.windows(2).any(|w| w == ["-O", "pooling-allocator=y"]));
+        assert!(args.windows(2).any(|w| w == ["-W", "epoch-interruption=y"]));
         assert!(args.contains(&"--allow-precompiled".to_owned()));
 
         let env = BTreeMap::from([("API_KEY".to_owned(), "placeholder_1".to_owned())]);

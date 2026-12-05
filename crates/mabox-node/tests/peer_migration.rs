@@ -503,7 +503,7 @@ impl PeerTestNode {
             initial_reattached_sandboxes: Vec::new(),
             preserved_sandboxes: Vec::new(),
             handover_flag: None,
-            preserve_on_shutdown: false,
+            preserve_on_shutdown: true,
             checkpoint_on_shutdown: false,
             drain_strategy,
             drain_handoff_timeout,

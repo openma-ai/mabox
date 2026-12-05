@@ -1226,11 +1226,24 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         return WorkerDrainReport::default();
     }
 
+    let effective_drain_strategy =
+        config
+            .drain_strategy
+            .unwrap_or(if config.checkpoint_on_shutdown {
+                mabox_control::DrainStrategy::Remote
+            } else {
+                mabox_control::DrainStrategy::Destroy
+            });
     let host_preempting = config
         .preemption_checker
         .as_ref()
         .is_some_and(|check| check());
-    if config.preserve_on_shutdown && !host_preempting {
+    let mut detached_for_reattach = HashSet::new();
+    if should_prepare_for_upgrade_on_shutdown(
+        config.preserve_on_shutdown,
+        host_preempting,
+        effective_drain_strategy,
+    ) {
         let upgrade_report = prepare_for_upgrade_all_shards(&shared.shards).await;
         if !upgrade_report.detached_for_reattach.is_empty()
             || !upgrade_report.marked_fail_closed.is_empty()
@@ -1242,16 +1255,10 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                 "prepared rolling upgrade"
             );
         }
+        detached_for_reattach.extend(upgrade_report.detached_for_reattach);
+        detached_for_reattach.extend(upgrade_report.marked_fail_closed);
     }
 
-    let effective_drain_strategy =
-        config
-            .drain_strategy
-            .unwrap_or(if config.checkpoint_on_shutdown {
-                mabox_control::DrainStrategy::Remote
-            } else {
-                mabox_control::DrainStrategy::Destroy
-            });
     let drain_report = drain_all_shards_with_reporting(
         &shared.shards,
         &shared.transport,
@@ -1264,6 +1271,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             .drain_handoff_timeout
             .unwrap_or(DEFAULT_DRAIN_HANDOFF_TIMEOUT),
         effective_drain_concurrency(config.drain_concurrency),
+        &detached_for_reattach,
         config.log_prefix,
     )
     .await;
@@ -1413,6 +1421,24 @@ pub fn reattach_sharded_sandboxes(
             .map_err(|err| err.to_string())?;
     }
     Ok(combined)
+}
+
+/// Decides whether graceful shutdown should detach live VMs for an in-place
+/// rolling worker restart (`prepare_for_upgrade_all_shards`).
+///
+/// Detach is skipped when the host is being preempted OR when the operator
+/// explicitly selected `DrainStrategy::Peer`, because peer handoff needs the
+/// live runtime handles intact in order to pause, hand off via Peer CAS, and
+/// tear down the departing node cleanly.
+#[must_use]
+const fn should_prepare_for_upgrade_on_shutdown(
+    preserve_on_shutdown: bool,
+    host_preempting: bool,
+    drain_strategy: mabox_control::DrainStrategy,
+) -> bool {
+    preserve_on_shutdown
+        && !host_preempting
+        && !matches!(drain_strategy, mabox_control::DrainStrategy::Peer)
 }
 
 /// Detaches reattachable live microVMs across all worker shards during a
@@ -3102,6 +3128,7 @@ async fn drain_all_shards_with_reporting<T: ControlTransport>(
     drain_strategy: mabox_control::DrainStrategy,
     drain_handoff_timeout: Duration,
     drain_concurrency: usize,
+    detached_for_reattach: &HashSet<String>,
     log_prefix: &'static str,
 ) -> WorkerDrainReport {
     let fence_snapshot: HashMap<String, ActiveSandboxFence> =
@@ -3113,6 +3140,7 @@ async fn drain_all_shards_with_reporting<T: ControlTransport>(
             .map(|(sandbox_id, _)| sandbox_id.clone())
             .collect(),
     );
+    let detached_ids: Arc<HashSet<String>> = Arc::new(detached_for_reattach.clone());
     let concurrency = effective_drain_concurrency(drain_concurrency);
     let semaphore = Arc::new(Semaphore::new(concurrency));
 
@@ -3141,6 +3169,7 @@ async fn drain_all_shards_with_reporting<T: ControlTransport>(
             let sem = Arc::clone(&semaphore);
             let tx = checkpoint_tx.clone();
             let skip_ids = Arc::clone(&skip_checkpoint_ids);
+            let skip_detached = Arc::clone(&detached_ids);
             handles.push(tokio::spawn(async move {
                 let Ok(_permit) = sem.acquire_owned().await else {
                     return WorkerDrainReport::default();
@@ -3156,6 +3185,7 @@ async fn drain_all_shards_with_reporting<T: ControlTransport>(
                         log_prefix,
                         checkpoint_on_shutdown,
                         Some(&skip_ids),
+                        Some(&skip_detached),
                         Some(&tx),
                     )
                 })
@@ -3497,7 +3527,7 @@ pub async fn drain_all_shards_bounded(
             }
             tokio::task::spawn_blocking(move || {
                 let mut node = owned;
-                drain_single_node_with_checkpoints(&mut node, log_prefix, true, None, None)
+                drain_single_node_with_checkpoints(&mut node, log_prefix, true, None, None, None)
             })
             .await
             .unwrap_or_default()
@@ -3519,6 +3549,7 @@ fn drain_single_node_with_checkpoints<R>(
     log_prefix: &str,
     checkpoint_on_shutdown: bool,
     skip_checkpoint_ids: Option<&HashSet<String>>,
+    skip_detached_ids: Option<&HashSet<String>>,
     checkpoint_tx: Option<&mpsc::UnboundedSender<(String, String, u64)>>,
 ) -> WorkerDrainReport
 where
@@ -3539,6 +3570,9 @@ where
 
     let timestamp = unix_now_ms();
     for (index, id) in active_ids.into_iter().enumerate() {
+        if skip_detached_ids.is_some_and(|detached| detached.contains(id.as_str())) {
+            continue;
+        }
         let Some(status) = node.agent().status(&id) else {
             continue;
         };
@@ -5641,5 +5675,88 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         let _ = handle.await;
+    }
+
+    #[test]
+    fn should_prepare_for_upgrade_skips_peer_drain_and_preemption() {
+        assert!(!super::should_prepare_for_upgrade_on_shutdown(
+            false,
+            false,
+            mabox_control::DrainStrategy::Destroy
+        ));
+        assert!(super::should_prepare_for_upgrade_on_shutdown(
+            true,
+            false,
+            mabox_control::DrainStrategy::Destroy
+        ));
+        assert!(super::should_prepare_for_upgrade_on_shutdown(
+            true,
+            false,
+            mabox_control::DrainStrategy::Remote
+        ));
+        // Spot preemption must evacuate rather than detach in-place.
+        assert!(!super::should_prepare_for_upgrade_on_shutdown(
+            true,
+            true,
+            mabox_control::DrainStrategy::Remote
+        ));
+        // Explicit `MABOX_DRAIN_STRATEGY=peer` must keep live runtimes attached
+        // so peer handoff can pause & migrate them before exiting.
+        assert!(!super::should_prepare_for_upgrade_on_shutdown(
+            true,
+            false,
+            mabox_control::DrainStrategy::Peer
+        ));
+        assert!(!super::should_prepare_for_upgrade_on_shutdown(
+            true,
+            true,
+            mabox_control::DrainStrategy::Peer
+        ));
+    }
+
+    #[test]
+    fn drain_single_node_skips_detached_reattach_sandboxes() {
+        let mut node = LoopbackNode::new(NodeAgent::new(InMemoryRuntime::new(
+            InMemoryRuntimeConfig::default(),
+        )));
+        let kept = mabox_core::SandboxId::new("sb-detached").expect("id");
+        let drained = mabox_core::SandboxId::new("sb-drained").expect("id");
+        let spec = mabox_core::SandboxSpec {
+            image_ref: "alpine:latest".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(5),
+        };
+        node.agent_mut().create(&kept, &spec).expect("create kept");
+        node.agent_mut()
+            .create(&drained, &spec)
+            .expect("create drained");
+
+        let detached: std::collections::HashSet<String> =
+            [kept.as_str().to_owned()].into_iter().collect();
+        let report = super::drain_single_node_with_checkpoints(
+            &mut node,
+            "test-detached-skip",
+            false,
+            None,
+            Some(&detached),
+            None,
+        );
+        assert_eq!(report.destroyed, 1);
+        assert_eq!(report.failed, 0);
+        assert_eq!(
+            node.agent().status(&kept).map(|s| s.state),
+            Some(mabox_core::SandboxState::Running),
+            "detached sandbox must be left untouched during rolling-restart drain"
+        );
+        assert!(
+            matches!(
+                node.agent().status(&drained).map(|s| s.state),
+                None | Some(mabox_core::SandboxState::Stopped)
+            ),
+            "non-detached sandbox must be destroyed"
+        );
     }
 }

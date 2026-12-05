@@ -1442,6 +1442,7 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
     }
     tracing::info!(
         checkpointed = report.checkpointed,
+        peer_handed_off = report.peer_handed_off,
         destroyed = report.destroyed,
         failed = report.failed,
         "mabox-node-agent shutdown drain completed"

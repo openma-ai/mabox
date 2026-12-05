@@ -26,7 +26,7 @@ fn firecracker_create_exec_pause_resume_destroy() {
     let host_secret = format!("{state_dir}/host-secret");
     fs::write(&host_secret, b"host-only-secret").expect("host marker should be writable");
 
-    let runtime = FirecrackerRuntime::new(FirecrackerRuntimeConfig::new(
+    let runtime = FirecrackerRuntime::new(build_runtime_config(
         &firecracker_bin,
         &kernel_image,
         &state_dir,
@@ -46,8 +46,14 @@ fn firecracker_create_exec_pause_resume_destroy() {
     agent.create(&id, &spec).expect("Firecracker should boot");
     let create_elapsed = create_started.elapsed();
 
-    let isolation = exec_shell(&mut agent, &id, 0, format!("test ! -e {host_secret}"))
-        .expect("guest isolation probe should execute");
+    let isolation = exec_shell_when_ready(
+        &mut agent,
+        &id,
+        0,
+        &format!("test ! -e {host_secret}"),
+        Duration::from_secs(10),
+    )
+    .expect("guest isolation probe should execute");
     assert_eq!(isolation.exit_code, 0, "guest must not see host files");
 
     let exec_started = Instant::now();
@@ -83,7 +89,7 @@ fn firecracker_create_exec_pause_resume_destroy() {
         .expect("the paused checkpoint runtime should be destroyable");
     let destroy_for_restore_elapsed = destroy_for_restore_started.elapsed();
 
-    let restore_runtime = FirecrackerRuntime::new(FirecrackerRuntimeConfig::new(
+    let restore_runtime = FirecrackerRuntime::new(build_runtime_config(
         &firecracker_bin,
         &kernel_image,
         &state_dir,
@@ -123,6 +129,44 @@ fn firecracker_create_exec_pause_resume_destroy() {
 
 fn required_path(name: &str) -> String {
     env::var(name).unwrap_or_else(|_| panic!("{name} must point to a Linux test artifact"))
+}
+
+fn build_runtime_config(
+    firecracker_bin: &str,
+    kernel_image: &str,
+    state_dir: &str,
+) -> FirecrackerRuntimeConfig {
+    let mut config = FirecrackerRuntimeConfig::new(firecracker_bin, kernel_image, state_dir);
+    if let Ok(boot_args) = env::var("MABOX_BOOT_ARGS")
+        && !boot_args.trim().is_empty()
+    {
+        config.boot_args = boot_args;
+    }
+    config
+}
+
+fn exec_shell_when_ready<R>(
+    agent: &mut NodeAgent<R>,
+    id: &SandboxId,
+    request_id: u64,
+    command: &str,
+    timeout: Duration,
+) -> Result<GuestExecResult, NodeError<R::Error>>
+where
+    R: RuntimeControl,
+    R::Error: std::fmt::Display,
+{
+    let deadline = Instant::now() + timeout;
+    loop {
+        match exec_shell(agent, id, request_id, command.to_owned()) {
+            Ok(result) => return Ok(result),
+            Err(err) if Instant::now() < deadline => {
+                let _ = err;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 fn exec_shell<R>(

@@ -23,7 +23,10 @@ use papaya::HashMap as LockFreeMap;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, mpsc, oneshot};
 
-use crate::{OperationPhase, PersistedExecResult, SandboxRecord};
+use crate::{
+    MountSpec, OperationPhase, PersistedExecResult, SandboxRecord, VfsDiffReport, VfsFlushReport,
+    VfsInvalidateReport, VfsRollbackReport,
+};
 
 /// Unified hyper response body supporting both buffered (`Full`) and live
 /// HTTP/1.1 chunked streaming (`ChannelBody`) responses.
@@ -345,6 +348,36 @@ pub enum SandboxDataRpcKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_ms: Option<u64>,
     },
+    /// Commits staged mutations for a `BarrierSync` host-managed VFS mount
+    /// using the sandbox's active `fence_token` (ADR-015).
+    MountFlush {
+        mount_name: String,
+        fence_token: u64,
+    },
+    /// Inspects uncommitted staged mutations for a host-managed VFS mount (ADR-015).
+    MountDiff {
+        mount_name: String,
+    },
+    /// Discards uncommitted staged mutations for a `BarrierSync` VFS mount (ADR-015).
+    MountRollback {
+        mount_name: String,
+    },
+    /// Evicts cached metadata/negative-dentry/chunk entries for a VFS mount (ADR-015).
+    MountInvalidate {
+        mount_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefix: Option<String>,
+    },
+    /// Hot-attaches a new host-managed VFS mount to an active or dormant sandbox (ADR-015).
+    MountAttach {
+        mount: Box<MountSpec>,
+        fence_token: u64,
+    },
+    /// Hot-detaches a host-managed VFS mount (flushing `BarrierSync` if needed; ADR-015).
+    MountDetach {
+        mount_name: String,
+        fence_token: u64,
+    },
 }
 
 /// One queued control-plane direct binary `fs` / streaming `archive` RPC for a worker.
@@ -388,6 +421,17 @@ pub enum DataRpcResultPayload {
         exit_code: Option<i32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+    },
+    MountFlush(VfsFlushReport),
+    MountDiff(VfsDiffReport),
+    MountRollback(VfsRollbackReport),
+    MountInvalidate(VfsInvalidateReport),
+    MountAttach {
+        mount_name: String,
+        mount_path: String,
+    },
+    MountDetach {
+        mount_name: String,
     },
     Error {
         status: u16,

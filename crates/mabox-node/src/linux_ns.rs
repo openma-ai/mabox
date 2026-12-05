@@ -596,6 +596,12 @@ impl LinuxNamespaceRuntime {
                         mount.name
                     )));
                 }
+                MountKind::ObjectStore | MountKind::OciImage | MountKind::VirtualFs => {
+                    return Err(LinuxNamespaceError::Policy(format!(
+                        "host-managed VFS mount {} ({:?}) requires Dormant, crun, or gVisor runtime",
+                        mount.name, mount.kind
+                    )));
+                }
             }
         }
         Ok(())

@@ -26,9 +26,10 @@ use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use mabox_control::{ProfileCatalog, SandboxPolicy};
-use mabox_core::{SandboxId, SandboxSpec, effective_cpu_millicores};
+use mabox_control::{MountKind, ProfileCatalog, SandboxPolicy};
+use mabox_core::{RuntimeCapability, SandboxId, SandboxSpec, effective_cpu_millicores};
 use mabox_storage::{LayerStore, StorageError, clone_file_cow};
+use mabox_vfs::{PreparedHostVfsBind, SandboxVfsManager, VfsError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -167,6 +168,8 @@ pub struct GVisorRuntimeConfig {
     pub startup_timeout: Duration,
     /// Runtime profile catalog for workload defaults.
     pub profiles: ProfileCatalog,
+    /// Optional host-managed VFS manager for zero-credential `ObjectStore` mounts.
+    pub vfs_manager: Option<Arc<SandboxVfsManager>>,
 }
 
 impl GVisorRuntimeConfig {
@@ -196,7 +199,15 @@ impl GVisorRuntimeConfig {
             pids_limit: DEFAULT_PIDS_LIMIT,
             startup_timeout: Duration::from_secs(10),
             profiles: ProfileCatalog::builtin(),
+            vfs_manager: None,
         }
+    }
+
+    /// Attaches a node-wide [`SandboxVfsManager`] for host-managed VFS mounts.
+    #[must_use]
+    pub fn with_vfs_manager(mut self, manager: Arc<SandboxVfsManager>) -> Self {
+        self.vfs_manager = Some(manager);
+        self
     }
 
     /// Sets the aggregate vCPU and memory budget used before starting a container.
@@ -388,7 +399,6 @@ pub fn build_runsc_base_args(
 /// ADR-014 sub-core CPU millicores, memory & PID limits, minimal capabilities,
 /// and optional NVIDIA `--nvproxy` GPU exposure.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn build_oci_runtime_spec_json(
     sandbox_id: &str,
     spec: &SandboxSpec,
@@ -396,6 +406,31 @@ pub fn build_oci_runtime_spec_json(
     allocated_gpus: &[String],
     network_mode: GVisorNetworkMode,
     pids_limit: i64,
+) -> Value {
+    build_oci_runtime_spec_json_with_mounts(
+        sandbox_id,
+        spec,
+        policy,
+        allocated_gpus,
+        network_mode,
+        pids_limit,
+        &[],
+    )
+}
+
+/// Generates a hardened OCI Runtime Spec v1.0.2 `config.json` for gVisor with
+/// host-managed VFS bind mounts (served via `gofer`) and optional Sentry
+/// `/dev/fuse` device exposure for `RuntimeCapability::GuestFuse` (ADR-015 §5).
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn build_oci_runtime_spec_json_with_mounts(
+    sandbox_id: &str,
+    spec: &SandboxSpec,
+    policy: &SandboxPolicy,
+    allocated_gpus: &[String],
+    network_mode: GVisorNetworkMode,
+    pids_limit: i64,
+    extra_vfs_binds: &[PreparedHostVfsBind],
 ) -> Value {
     let cpu_millicores = effective_cpu_millicores(spec.vcpu_count, policy.cpu_millicores);
     // Exact Linux CFS quota: 1000m -> 100_000 / 100_000 (1.0 core),
@@ -461,7 +496,7 @@ pub fn build_oci_runtime_spec_json(
         namespaces.push(json!({ "type": "network" }));
     }
 
-    let mounts = vec![
+    let mut mounts = vec![
         json!({ "destination": "/proc", "type": "proc", "source": "proc" }),
         json!({
             "destination": "/dev",
@@ -488,6 +523,67 @@ pub fn build_oci_runtime_spec_json(
             "options": ["nosuid", "noexec", "nodev", "ro"]
         }),
     ];
+    for vfs_bind in extra_vfs_binds {
+        let rw_flag = if vfs_bind.read_only { "ro" } else { "rw" };
+        mounts.push(json!({
+            "destination": vfs_bind.guest_mount_path,
+            "type": "bind",
+            "source": vfs_bind.host_dir.display().to_string(),
+            "options": ["rbind", rw_flag, "nosuid", "nodev"]
+        }));
+    }
+
+    let mut linux = json!({
+        "resources": {
+            "cpu": {
+                "quota": cpu_quota_us,
+                "period": CFS_PERIOD_US
+            },
+            "memory": {
+                "limit": memory_limit_bytes
+            },
+            "pids": {
+                "limit": pids_limit.max(16)
+            }
+        },
+        "namespaces": namespaces,
+        "maskedPaths": [
+            "/proc/acpi",
+            "/proc/kcore",
+            "/proc/keys",
+            "/proc/latency_stats",
+            "/proc/timer_list",
+            "/proc/timer_stats",
+            "/proc/sched_debug",
+            "/proc/scsi",
+            "/sys/firmware"
+        ],
+        "readonlyPaths": [
+            "/proc/asound",
+            "/proc/bus",
+            "/proc/fs",
+            "/proc/irq",
+            "/proc/sys",
+            "/proc/sysrq-trigger"
+        ]
+    });
+    if policy
+        .isolation
+        .required_capabilities
+        .contains(&RuntimeCapability::GuestFuse)
+    {
+        linux["devices"] = json!([
+            {
+                "path": "/dev/fuse",
+                "type": "c",
+                "major": 10,
+                "minor": 229,
+                "fileMode": 0o666,
+                "uid": 0,
+                "gid": 0
+            }
+        ]);
+    }
 
     json!({
         "ociVersion": "1.0.2",
@@ -511,40 +607,7 @@ pub fn build_oci_runtime_spec_json(
             "readonly": false
         },
         "mounts": mounts,
-        "linux": {
-            "resources": {
-                "cpu": {
-                    "quota": cpu_quota_us,
-                    "period": CFS_PERIOD_US
-                },
-                "memory": {
-                    "limit": memory_limit_bytes
-                },
-                "pids": {
-                    "limit": pids_limit.max(16)
-                }
-            },
-            "namespaces": namespaces,
-            "maskedPaths": [
-                "/proc/acpi",
-                "/proc/kcore",
-                "/proc/keys",
-                "/proc/latency_stats",
-                "/proc/timer_list",
-                "/proc/timer_stats",
-                "/proc/sched_debug",
-                "/proc/scsi",
-                "/sys/firmware"
-            ],
-            "readonlyPaths": [
-                "/proc/asound",
-                "/proc/bus",
-                "/proc/fs",
-                "/proc/irq",
-                "/proc/sys",
-                "/proc/sysrq-trigger"
-            ]
-        }
+        "linux": linux
     })
 }
 
@@ -638,6 +701,7 @@ pub struct GVisorExecHandle {
     nvproxy: bool,
     rootfs_dir: PathBuf,
     active_execs: Arc<Mutex<HashMap<String, GVisorActiveExec>>>,
+    vfs_manager: Option<Arc<SandboxVfsManager>>,
 }
 
 struct GVisorExecGuard {
@@ -832,6 +896,14 @@ impl GVisorExecHandle {
         path: &str,
         max_bytes: Option<u64>,
     ) -> Result<GuestFileData, GVisorRuntimeError> {
+        if let Some(mgr) = &self.vfs_manager
+            && let Some((engine, rel_path)) = mgr.resolve_mount_for_path(&self.sandbox_id, path)
+        {
+            let (data, truncated) = engine
+                .direct_read_file(&rel_path, max_bytes)
+                .map_err(|err| GVisorRuntimeError::Fs(err.to_string()))?;
+            return Ok(GuestFileData { data, truncated });
+        }
         let host_path = resolve_confined_rootfs_path(&self.rootfs_dir, path, false)?;
         let mut file = fs::File::open(&host_path)
             .map_err(|err| GVisorRuntimeError::Fs(format!("failed to open {path:?}: {err}")))?;
@@ -856,6 +928,13 @@ impl GVisorExecHandle {
         mode: Option<u32>,
         create_parents: bool,
     ) -> Result<u64, GVisorRuntimeError> {
+        if let Some(mgr) = &self.vfs_manager
+            && let Some((engine, rel_path)) = mgr.resolve_mount_for_path(&self.sandbox_id, path)
+        {
+            return engine
+                .direct_write_file(&rel_path, &data, create_parents)
+                .map_err(|err| GVisorRuntimeError::Fs(err.to_string()));
+        }
         let host_path = resolve_confined_rootfs_path(&self.rootfs_dir, path, true)?;
         let canonical_root = fs::canonicalize(&self.rootfs_dir)?;
         if host_path == canonical_root {
@@ -896,6 +975,21 @@ impl GVisorExecHandle {
     ///
     /// Returns [`GVisorRuntimeError::Fs`] when the path is malformed or escapes rootfs.
     pub fn stat_path(&self, path: &str) -> Result<GuestPathStat, GVisorRuntimeError> {
+        if let Some(mgr) = &self.vfs_manager
+            && let Some((engine, rel_path)) = mgr.resolve_mount_for_path(&self.sandbox_id, path)
+        {
+            return match engine.getattr_by_path(&rel_path) {
+                Ok(attr) => Ok(GuestPathStat {
+                    exists: true,
+                    is_dir: attr.is_dir,
+                    is_file: !attr.is_dir,
+                    size_bytes: attr.size,
+                    mode: attr.mode,
+                }),
+                Err(VfsError::NotFound(_)) => Ok(GuestPathStat::default()),
+                Err(err) => Err(GVisorRuntimeError::Fs(err.to_string())),
+            };
+        }
         let host_path = match resolve_confined_rootfs_path(&self.rootfs_dir, path, false) {
             Ok(p) => p,
             Err(GVisorRuntimeError::Fs(msg)) if msg.starts_with("No such file") => {
@@ -932,6 +1026,23 @@ impl GVisorExecHandle {
     ///
     /// Returns [`GVisorRuntimeError::Fs`] if the directory does not exist or escapes rootfs.
     pub fn list_dir(&self, path: &str) -> Result<Vec<GuestDirEntry>, GVisorRuntimeError> {
+        if let Some(mgr) = &self.vfs_manager
+            && let Some((engine, rel_path)) = mgr.resolve_mount_for_path(&self.sandbox_id, path)
+        {
+            let entries = engine
+                .readdir_by_path(&rel_path)
+                .map_err(|err| GVisorRuntimeError::Fs(err.to_string()))?;
+            return Ok(entries
+                .into_iter()
+                .map(|e| GuestDirEntry {
+                    name: e.name,
+                    is_dir: e.is_dir,
+                    is_file: !e.is_dir,
+                    size_bytes: e.size_bytes,
+                    mode: e.mode,
+                })
+                .collect());
+        }
         let host_path = resolve_confined_rootfs_path(&self.rootfs_dir, path, false)?;
         if !host_path.is_dir() {
             return Err(GVisorRuntimeError::Fs(format!(
@@ -1204,6 +1315,7 @@ impl GVisorRuntime {
             nvproxy: record.nvproxy_enabled,
             rootfs_dir: record.rootfs_dir.clone(),
             active_execs: Arc::clone(&record.active_execs),
+            vfs_manager: self.config.vfs_manager.clone(),
         })
     }
 
@@ -1301,13 +1413,45 @@ impl GVisorRuntime {
         let rootfs_dir = bundle_dir.join("rootfs");
         clone_tree_cow(&source_rootfs, &rootfs_dir)?;
 
-        let spec_json = build_oci_runtime_spec_json(
+        let mut extra_vfs_binds = Vec::new();
+        if let Some(vfs_mgr) = &self.config.vfs_manager {
+            let tenant_id = policy
+                .labels
+                .get("mabox.tenant")
+                .map_or("default", String::as_str);
+            let empty_secrets = HashMap::new();
+            for mount in &policy.mounts {
+                if mount.kind == MountKind::ObjectStore {
+                    match vfs_mgr.attach_mount_spec(
+                        id.as_str(),
+                        tenant_id,
+                        1,
+                        mount,
+                        &empty_secrets,
+                        cfg!(target_os = "linux"),
+                    ) {
+                        Ok(Some(bind)) => extra_vfs_binds.push(bind),
+                        Ok(None) => {}
+                        Err(err) => {
+                            vfs_mgr.teardown_sandbox(id.as_str(), None);
+                            return Err(GVisorRuntimeError::InvalidBundle(format!(
+                                "failed to attach VFS mount {:?}: {err}",
+                                mount.name
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        let spec_json = build_oci_runtime_spec_json_with_mounts(
             id.as_str(),
             spec,
             policy,
             allocated_gpus,
             self.config.network_mode,
             self.config.pids_limit,
+            &extra_vfs_binds,
         );
         let rendered = serde_json::to_vec_pretty(&spec_json).map_err(|err| {
             GVisorRuntimeError::InvalidBundle(format!("failed to serialize OCI config.json: {err}"))
@@ -1734,6 +1878,9 @@ impl RuntimeControl for GVisorRuntime {
         delete.arg("delete").arg("--force").arg(id.as_str());
         Self::run_command("delete", delete)?;
         self.sandboxes.remove(id);
+        if let Some(vfs_mgr) = &self.config.vfs_manager {
+            vfs_mgr.teardown_sandbox(id.as_str(), None);
+        }
         self.release_resources(
             record.cpu_millicores,
             record.memory_mib,
@@ -1951,5 +2098,46 @@ mod tests {
         assert!(inv_log.contains("restore"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gvisor_oci_spec_injects_vfs_bind_mounts_and_sentry_guest_fuse_device() {
+        let spec = SandboxSpec {
+            image_ref: "alpine:3.20".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        let mut policy = SandboxPolicy::default();
+        policy
+            .isolation
+            .required_capabilities
+            .push(RuntimeCapability::GuestFuse);
+
+        let binds = vec![PreparedHostVfsBind {
+            mount_name: "outputs".into(),
+            host_dir: PathBuf::from("/var/lib/mabox/vfs/mnt/outputs"),
+            guest_mount_path: "/mnt/outputs".into(),
+            read_only: false,
+        }];
+        let oci = build_oci_runtime_spec_json_with_mounts(
+            "sb-gv-vfs",
+            &spec,
+            &policy,
+            &[],
+            GVisorNetworkMode::None,
+            256,
+            &binds,
+        );
+        let mounts_arr = oci["mounts"].as_array().unwrap();
+        assert!(mounts_arr.iter().any(|m| {
+            m["destination"] == "/mnt/outputs"
+                && m["source"] == "/var/lib/mabox/vfs/mnt/outputs"
+                && m["options"].as_array().unwrap().iter().any(|o| o == "rw")
+        }));
+        let devs = oci["linux"]["devices"].as_array().unwrap();
+        assert!(devs.iter().any(|d| d["path"] == "/dev/fuse"));
     }
 }

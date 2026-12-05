@@ -935,6 +935,12 @@ impl ContainerRuntime {
                         mount.mount_path
                     )));
                 }
+                MountKind::ObjectStore | MountKind::OciImage | MountKind::VirtualFs => {
+                    return Err(ContainerRuntimeError::Mount(format!(
+                        "host-managed VFS mount {} ({:?}) requires Dormant, crun, or gVisor runtime",
+                        mount.mount_path, mount.kind
+                    )));
+                }
             }
         }
         Ok((args, shadows))

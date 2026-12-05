@@ -47,6 +47,7 @@ mod sqlite_store;
 pub mod templates;
 pub mod tenant_store;
 pub mod tls;
+pub mod vfs;
 pub mod volumes;
 pub use audit_store::{
     AuditStore, AuditStoreMode, ControlRepoAuditAdapter, DisabledAuditStore, PostgresAuditStore,
@@ -124,6 +125,17 @@ pub use tenant_store::{
 pub use tls::{
     PeerTlsIdentity, TlsClientOptions, TlsServerOptions, build_rustls_client_config,
     build_rustls_server_config, extract_peer_identity, install_rustls_crypto_provider,
+};
+pub use vfs::{
+    DEFAULT_OCI_MAX_UNPACKED_BYTES, DEFAULT_VFS_CACHE_TTL_MS, DEFAULT_VFS_MAX_DELETES_PER_FLUSH,
+    DEFAULT_VFS_MAX_DIRTY_FILES, DEFAULT_VFS_MAX_INODES, DEFAULT_VFS_MAX_PENDING_UPLOADS,
+    DEFAULT_VFS_MAX_STAGING_BYTES, FORBIDDEN_VFS_MOUNT_PATHS, MAX_OBJECT_KEY_BYTES,
+    ObjectStoreAddressingStyle, ObjectStoreMountConfig, ObjectStorePermissions,
+    ObjectStoreProvider, OciImageMountConfig, VfsCommitGuard, VfsDiffEntry, VfsDiffKind,
+    VfsDiffReport, VfsFlushReport, VfsInvalidateReport, VfsMountQuotas, VfsRollbackReport,
+    VfsSyncMode, VirtualFsMountConfig, normalize_posix_mount_path,
+    validate_object_store_mount_config, validate_oci_image_mount_config, validate_vfs_mount_path,
+    validate_virtual_fs_mount_config,
 };
 pub use volumes::{
     MAX_DISK_SIZE_MIB, MIN_DISK_SIZE_MIB, NodeVolumeDeleteDispatch, VolumeAttachment, VolumeRecord,
@@ -1359,20 +1371,78 @@ fn validate_secret_bindings(secrets: &[SecretBinding]) -> Result<(), ControlErro
     Ok(())
 }
 
-fn validate_mount_specs(mounts: &[MountSpec]) -> Result<(), ControlError> {
+/// Validates a slice of [`MountSpec`] entries, enforcing unique names/paths,
+/// forbidden system paths for VFS mounts, and backend-specific configs.
+///
+/// # Errors
+///
+/// Returns [`ControlError::InvalidSpec`] when any mount entry is malformed.
+pub fn validate_mount_specs(mounts: &[MountSpec]) -> Result<(), ControlError> {
+    let mut seen_names: HashSet<&str> = HashSet::with_capacity(mounts.len());
+    let mut seen_paths: HashSet<String> = HashSet::with_capacity(mounts.len());
     for mount in mounts {
-        if mount.name.trim().is_empty() || !mount.mount_path.starts_with('/') {
+        let name = mount.name.trim();
+        if name.is_empty()
+            || name.contains('/')
+            || name.chars().any(|c| c.is_control() || c.is_whitespace())
+            || !mount.mount_path.starts_with('/')
+        {
             return Err(ControlError::InvalidSpec(
-                "mount name must be set and mount_path must be absolute".into(),
+                "mount name must be set (no `/` or whitespace) and mount_path must be absolute"
+                    .into(),
             ));
         }
-        if mount.kind != MountKind::Memory && mount.source.trim().is_empty() {
-            return Err(ControlError::InvalidSpec(
-                "mount source must not be empty".into(),
-            ));
+        if !seen_names.insert(name) {
+            return Err(ControlError::InvalidSpec(format!(
+                "duplicate mount name {name:?}"
+            )));
         }
-        if mount.kind == MountKind::Volume {
-            validate_volume_id(&mount.source)?;
+        let normalized_path = normalize_posix_mount_path(&mount.mount_path);
+        if !seen_paths.insert(normalized_path) {
+            return Err(ControlError::InvalidSpec(format!(
+                "duplicate mount_path {:?}",
+                mount.mount_path
+            )));
+        }
+        match mount.kind {
+            MountKind::Memory => {}
+            MountKind::ObjectStore => {
+                validate_vfs_mount_path(&mount.mount_path)?;
+                let cfg = mount.object_store.as_ref().ok_or_else(|| {
+                    ControlError::InvalidSpec(format!(
+                        "mount {name:?} of kind object_store requires `object_store` configuration"
+                    ))
+                })?;
+                validate_object_store_mount_config(cfg)?;
+            }
+            MountKind::OciImage => {
+                validate_vfs_mount_path(&mount.mount_path)?;
+                let cfg = mount.oci_image.as_ref().ok_or_else(|| {
+                    ControlError::InvalidSpec(format!(
+                        "mount {name:?} of kind oci_image requires `oci_image` configuration"
+                    ))
+                })?;
+                validate_oci_image_mount_config(cfg)?;
+            }
+            MountKind::VirtualFs => {
+                validate_vfs_mount_path(&mount.mount_path)?;
+                let cfg = mount.virtual_fs.as_ref().ok_or_else(|| {
+                    ControlError::InvalidSpec(format!(
+                        "mount {name:?} of kind virtual_fs requires `virtual_fs` configuration"
+                    ))
+                })?;
+                validate_virtual_fs_mount_config(cfg)?;
+            }
+            MountKind::HostPath | MountKind::Shadow | MountKind::Volume | MountKind::Block => {
+                if mount.source.trim().is_empty() {
+                    return Err(ControlError::InvalidSpec(
+                        "mount source must not be empty".into(),
+                    ));
+                }
+                if mount.kind == MountKind::Volume {
+                    validate_volume_id(&mount.source)?;
+                }
+            }
         }
         for hidden in &mount.hide_paths {
             if hidden.trim().is_empty()
@@ -1591,6 +1661,15 @@ pub enum MountKind {
     /// Raw ext4 block disk image attached as an extra `virtio-blk` device
     /// (`/dev/vdb`) for O(1) `CoW` cloning and native Linux block I/O.
     Block,
+    /// Host-managed cloud object storage mount (S3 / Aliyun OSS / R2 / GCS / `MinIO`;
+    /// ADR-015). Credentials stay strictly on the host; in-place random writes are
+    /// forbidden (`-EOPNOTSUPP`).
+    ObjectStore,
+    /// Host-managed OCI image or artifact mount backed by `mabox-oci` + CAS
+    /// (default read-only or optional `ephemeral_cow`; ADR-015).
+    OciImage,
+    /// Host-managed virtual filesystem plugin mount (ADR-015).
+    VirtualFs,
 }
 
 /// Write semantics enforced for a sandbox mount.
@@ -1623,6 +1702,15 @@ pub struct MountSpec {
     /// Hydrated by the control plane for `MountKind::Volume`: latest committed CAS digest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_digest: Option<String>,
+    /// Configuration for `MountKind::ObjectStore` (ADR-015).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_store: Option<ObjectStoreMountConfig>,
+    /// Configuration for `MountKind::OciImage` (ADR-015).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oci_image: Option<OciImageMountConfig>,
+    /// Configuration for `MountKind::VirtualFs` (ADR-015).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtual_fs: Option<VirtualFsMountConfig>,
 }
 
 /// Checkpoint reference identifying a pre-warmed Golden Snapshot template
@@ -15422,6 +15510,7 @@ mod tests {
                     hide_paths: Vec::new(),
                     volume_size_mib: Some(20_480),
                     volume_digest: Some(vol_digest.clone()),
+                    ..MountSpec::default()
                 }],
                 ..SandboxPolicy::default()
             },

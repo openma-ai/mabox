@@ -766,6 +766,12 @@ pub fn prepare_firecracker_mounts(
                     mount.name
                 ));
             }
+            MountKind::ObjectStore | MountKind::OciImage | MountKind::VirtualFs => {
+                return Err(format!(
+                    "mount {} uses host-managed VFS kind {:?}; Firecracker FUSE-over-vsock activates in ADR-015 Phase 2 (supported today on Dormant, crun, and gVisor)",
+                    mount.name, mount.kind
+                ));
+            }
         }
     }
 

@@ -4490,10 +4490,18 @@ impl ControlServer {
                     }
                     return HttpResponse::error(if status == 0 { 400 } else { status }, message);
                 }
-                Ok(Ok(DataRpcResultPayload::Exec { .. })) => {
+                Ok(Ok(
+                    DataRpcResultPayload::Exec { .. }
+                    | DataRpcResultPayload::MountFlush(_)
+                    | DataRpcResultPayload::MountDiff(_)
+                    | DataRpcResultPayload::MountRollback(_)
+                    | DataRpcResultPayload::MountInvalidate(_)
+                    | DataRpcResultPayload::MountAttach { .. }
+                    | DataRpcResultPayload::MountDetach { .. },
+                )) => {
                     return HttpResponse::error(
                         502,
-                        "unexpected exec payload returned for fs/archive data RPC",
+                        "unexpected payload returned for fs/archive data RPC",
                     );
                 }
                 Ok(Err(_)) | Err(_) => {
@@ -4503,6 +4511,229 @@ impl ControlServer {
                         format!("timed out waiting for worker {node_id} to complete data RPC"),
                     );
                 }
+            }
+        }
+    }
+
+    async fn resolve_vfs_sandbox_route_uncached(
+        &self,
+        tenant: &str,
+        sandbox_id: &str,
+    ) -> Result<(crate::SandboxRecord, String), HttpResponse> {
+        let sandbox = match self.repo.find_sandbox_by_id(sandbox_id).await {
+            Ok(Some(sb)) if sb.tenant == tenant => sb,
+            Ok(_) => return Err(HttpResponse::error(404, "sandbox not found")),
+            Err(error) => return Err(error_response(ControlError::Store(error))),
+        };
+        if !matches!(
+            sandbox.observed,
+            SandboxStateWire::Running | SandboxStateWire::Dormant
+        ) {
+            return Err(HttpResponse::error(
+                409,
+                format!(
+                    "sandbox {sandbox_id} must be Running or Dormant for VFS mount RPCs (observed={:?})",
+                    sandbox.observed
+                ),
+            ));
+        }
+        let Some(node_id) = sandbox.assigned_node.clone() else {
+            return Err(HttpResponse::error(
+                409,
+                format!("sandbox {sandbox_id} has no assigned node"),
+            ));
+        };
+        let record = sandbox.to_public().map_err(error_response)?;
+        Ok((record, node_id))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn handle_sandbox_mount_rpc_async(
+        &self,
+        method: &str,
+        sandbox_id: &str,
+        tail: &str,
+        query: Option<&str>,
+        body: &[u8],
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        #[derive(Deserialize)]
+        struct FlushBody {
+            #[serde(default)]
+            fence_token: Option<u64>,
+        }
+        #[derive(Deserialize)]
+        struct InvalidateBody {
+            #[serde(default)]
+            prefix: Option<String>,
+        }
+        #[derive(Serialize)]
+        struct MountAttachResponse {
+            mount_name: String,
+            mount_path: String,
+            attached: bool,
+        }
+        #[derive(Serialize)]
+        struct MountDetachResponse {
+            mount_name: String,
+            detached: bool,
+        }
+
+        let tenant = match principal.resolve_tenant(parse_query_string(query, "tenant").as_deref())
+        {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+
+        let (record, node_id) = match self
+            .resolve_vfs_sandbox_route_uncached(&tenant, sandbox_id)
+            .await
+        {
+            Ok(resolved) => resolved,
+            Err(resp) => return resp,
+        };
+        let wait_ms = parse_wait_ms_opt(query)
+            .unwrap_or(DEFAULT_DATA_RPC_TIMEOUT_MS)
+            .clamp(1_000, 120_000);
+
+        let kind = if tail.is_empty() {
+            if method != "POST" {
+                return HttpResponse::error(405, "use POST /v1/sandboxes/{id}/mounts to attach");
+            }
+            let mount: crate::MountSpec = match serde_json::from_slice(body) {
+                Ok(spec) => spec,
+                Err(error) => {
+                    return HttpResponse::error(400, format!("invalid mount spec: {error}"));
+                }
+            };
+            if let Err(err) = crate::validate_mount_specs(std::slice::from_ref(&mount)) {
+                return error_response(err);
+            }
+            let fence_token = parse_query_u64(query, "fence_token").unwrap_or(record.fence_token);
+            SandboxDataRpcKind::MountAttach {
+                mount: Box::new(mount),
+                fence_token,
+            }
+        } else if let Some(rest) = tail.strip_prefix('/') {
+            let parts: Vec<&str> = rest.split('/').collect();
+            match (method, parts.as_slice()) {
+                ("DELETE", [mount_name]) if !mount_name.is_empty() => {
+                    let fence_token =
+                        parse_query_u64(query, "fence_token").unwrap_or(record.fence_token);
+                    SandboxDataRpcKind::MountDetach {
+                        mount_name: percent_decode_query_value(mount_name),
+                        fence_token,
+                    }
+                }
+                ("POST", [mount_name, "flush"]) if !mount_name.is_empty() => {
+                    let body_fence = if body.is_empty() {
+                        None
+                    } else {
+                        match serde_json::from_slice::<FlushBody>(body) {
+                            Ok(parsed) => parsed.fence_token,
+                            Err(error) => {
+                                return HttpResponse::error(
+                                    400,
+                                    format!("invalid flush request body: {error}"),
+                                );
+                            }
+                        }
+                    };
+                    let fence_token = body_fence
+                        .or_else(|| parse_query_u64(query, "fence_token"))
+                        .unwrap_or(record.fence_token);
+                    SandboxDataRpcKind::MountFlush {
+                        mount_name: percent_decode_query_value(mount_name),
+                        fence_token,
+                    }
+                }
+                ("GET", [mount_name, "diff"]) if !mount_name.is_empty() => {
+                    SandboxDataRpcKind::MountDiff {
+                        mount_name: percent_decode_query_value(mount_name),
+                    }
+                }
+                ("POST", [mount_name, "rollback"]) if !mount_name.is_empty() => {
+                    SandboxDataRpcKind::MountRollback {
+                        mount_name: percent_decode_query_value(mount_name),
+                    }
+                }
+                ("POST", [mount_name, "invalidate"]) if !mount_name.is_empty() => {
+                    let body_prefix = if body.is_empty() {
+                        None
+                    } else {
+                        match serde_json::from_slice::<InvalidateBody>(body) {
+                            Ok(parsed) => parsed.prefix,
+                            Err(error) => {
+                                return HttpResponse::error(
+                                    400,
+                                    format!("invalid invalidate request body: {error}"),
+                                );
+                            }
+                        }
+                    };
+                    let prefix = body_prefix.or_else(|| {
+                        parse_query_string(query, "prefix")
+                            .map(|raw| percent_decode_query_value(&raw))
+                    });
+                    SandboxDataRpcKind::MountInvalidate {
+                        mount_name: percent_decode_query_value(mount_name),
+                        prefix,
+                    }
+                }
+                _ => {
+                    return HttpResponse::error(404, "unknown sandbox mount route");
+                }
+            }
+        } else {
+            return HttpResponse::error(404, "unknown sandbox mount route");
+        };
+
+        self.runtime.metrics.inc_data_rpc();
+        let pending =
+            self.runtime
+                .data_rpcs
+                .enqueue(&node_id, tenant, sandbox_id.to_owned(), kind, None);
+        self.runtime.record_direct_activity(&node_id, sandbox_id);
+        self.runtime.notify_node_data_rpc(&node_id);
+
+        match tokio::time::timeout(Duration::from_millis(wait_ms), pending.result_rx).await {
+            Ok(Ok(DataRpcResultPayload::MountFlush(report))) => HttpResponse::json(200, report),
+            Ok(Ok(DataRpcResultPayload::MountDiff(report))) => HttpResponse::json(200, report),
+            Ok(Ok(DataRpcResultPayload::MountRollback(report))) => HttpResponse::json(200, report),
+            Ok(Ok(DataRpcResultPayload::MountInvalidate(report))) => {
+                HttpResponse::json(200, report)
+            }
+            Ok(Ok(DataRpcResultPayload::MountAttach {
+                mount_name,
+                mount_path,
+            })) => HttpResponse::json(
+                200,
+                MountAttachResponse {
+                    mount_name,
+                    mount_path,
+                    attached: true,
+                },
+            ),
+            Ok(Ok(DataRpcResultPayload::MountDetach { mount_name })) => HttpResponse::json(
+                200,
+                MountDetachResponse {
+                    mount_name,
+                    detached: true,
+                },
+            ),
+            Ok(Ok(DataRpcResultPayload::Error { status, message })) => {
+                HttpResponse::error(if status == 0 { 400 } else { status }, message)
+            }
+            Ok(Ok(_)) => HttpResponse::error(
+                502,
+                "unexpected payload returned for sandbox mount data RPC",
+            ),
+            Ok(Err(_)) | Err(_) => {
+                self.runtime.data_rpcs.cleanup(&pending.rpc_id);
+                HttpResponse::error(
+                    504,
+                    format!("timed out waiting for worker {node_id} to complete mount RPC"),
+                )
             }
         }
     }
@@ -5462,6 +5693,16 @@ impl ControlServer {
                         .await;
                 }
             }
+        }
+        if let Some(rest) = route_path.strip_prefix("/v1/sandboxes/")
+            && let Some((sandbox_id, tail)) = rest.split_once("/mounts")
+            && !sandbox_id.is_empty()
+            && !sandbox_id.contains('/')
+            && (tail.is_empty() || tail.starts_with('/'))
+        {
+            return self
+                .handle_sandbox_mount_rpc_async(method, sandbox_id, tail, query, body, &principal)
+                .await;
         }
         if let Some(rest) = route_path.strip_prefix("/v1/sandboxes/")
             && let Some((sandbox_id, tail)) = rest.split_once('/')
@@ -21074,5 +21315,214 @@ mod tests {
             .dispatch_async("POST", "/v1/command", None, &assign_cross)
             .await;
         assert_eq!(cross_resp.status, 400);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::too_many_lines)]
+    async fn sandbox_vfs_mount_lifecycle_routes_work_for_dormant_and_reject_forbidden_paths() {
+        use std::time::Duration;
+
+        use crate::{
+            ControlRepository, ControlStoreRepository, DataRpcResultPayload, SandboxDataRpcKind,
+        };
+        use serde_json::Value;
+
+        let repo: Arc<dyn ControlRepository> = Arc::new(
+            ControlStoreRepository::spawn("memory", crate::MemoryStore::default()).expect("repo"),
+        );
+        let server = Arc::new(ControlServer::from_repository(repo).expect("server"));
+        let now = crate::unix_now_ms();
+
+        // Register a worker node and move sandbox into Dormant state.
+        let poll_reg = serde_json::to_vec(&serde_json::json!({
+            "node_id": "node-vfs",
+            "pool": "default",
+            "capacity_cpu": 4,
+            "capacity_memory_mib": 4096,
+            "now_unix_ms": now
+        }))
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/node/poll", None, &poll_reg)
+                .await
+                .status,
+            200
+        );
+        let create = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "t-vfs",
+            "sandbox": "sb-vfs-1",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "hard_ttl_ms": 600_000,
+                "lease_ttl_ms": 300_000,
+                "renewal_window_ms": 30_000
+            },
+            "policy": { "lazy_compute": true },
+            "idempotency_key": "create-vfs-1",
+            "now_unix_ms": now + 1
+        }))
+        .unwrap();
+        let created = server
+            .dispatch_async("POST", "/v1/command", None, &create)
+            .await;
+        assert_eq!(created.status, 200);
+        let rev = serde_json::from_slice::<Value>(&created.body).unwrap()["sandbox"]["revision"]
+            .as_u64()
+            .unwrap();
+        let assign = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "t-vfs",
+            "sandbox": "sb-vfs-1",
+            "node_id": "node-vfs",
+            "expected_revision": rev,
+            "idempotency_key": "assign-vfs-1"
+        }))
+        .unwrap();
+        let assigned = server
+            .dispatch_async("POST", "/v1/command", None, &assign)
+            .await;
+        assert_eq!(assigned.status, 200);
+        let aj: Value = serde_json::from_slice(&assigned.body).unwrap();
+        let dormant_ev = crate::NodeEvent {
+            operation_id: aj["operation_id"].as_str().unwrap().to_owned(),
+            sandbox: "sb-vfs-1".to_owned(),
+            observed: crate::SandboxStateWire::Dormant,
+            generation: aj["generation"].as_u64().unwrap(),
+            fence_token: aj["fence_token"].as_u64().unwrap(),
+            checkpoint: None,
+            error: None,
+        };
+        server
+            .apply_node_event_typed("t-vfs", "sb-vfs-1", &dormant_ev, None, None)
+            .await
+            .unwrap();
+
+        // 1) Forbidden system path `/tmp` MUST be rejected synchronously with 400.
+        let bad_mount = serde_json::to_vec(&serde_json::json!({
+            "name": "bad",
+            "mount_path": "/tmp",
+            "kind": "object_store",
+            "object_store": {
+                "endpoint": "https://oss.example.com",
+                "bucket": "b1"
+            }
+        }))
+        .unwrap();
+        let bad_resp = server
+            .dispatch_async(
+                "POST",
+                "/v1/sandboxes/sb-vfs-1/mounts?tenant=t-vfs",
+                None,
+                &bad_mount,
+            )
+            .await;
+        assert_eq!(bad_resp.status, 400);
+
+        // 2) Spawn mock worker responder answering MountAttach -> MountDiff -> MountFlush -> MountDetach.
+        let responder = Arc::clone(&server);
+        let worker_task = tokio::spawn(async move {
+            for _ in 0..80 {
+                for rpc in responder.runtime.data_rpcs.drain_for_node("node-vfs") {
+                    let payload = match rpc.kind {
+                        SandboxDataRpcKind::MountAttach { mount, .. } => {
+                            DataRpcResultPayload::MountAttach {
+                                mount_name: mount.name,
+                                mount_path: mount.mount_path,
+                            }
+                        }
+                        SandboxDataRpcKind::MountDiff { mount_name } => {
+                            DataRpcResultPayload::MountDiff(crate::VfsDiffReport {
+                                mount_name,
+                                creates: 1,
+                                staged_bytes: 12,
+                                ..crate::VfsDiffReport::default()
+                            })
+                        }
+                        SandboxDataRpcKind::MountFlush {
+                            mount_name,
+                            fence_token,
+                        } => DataRpcResultPayload::MountFlush(crate::VfsFlushReport {
+                            mount_name,
+                            fence_token,
+                            uploaded_files: 1,
+                            uploaded_bytes: 12,
+                            ..crate::VfsFlushReport::default()
+                        }),
+                        SandboxDataRpcKind::MountDetach { mount_name, .. } => {
+                            DataRpcResultPayload::MountDetach { mount_name }
+                        }
+                        _ => DataRpcResultPayload::Error {
+                            status: 400,
+                            message: "unexpected".into(),
+                        },
+                    };
+                    let _ = responder.runtime.data_rpcs.complete(&rpc.rpc_id, payload);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+
+        let good_mount = serde_json::to_vec(&serde_json::json!({
+            "name": "mem",
+            "mount_path": "/mnt/memory",
+            "kind": "object_store",
+            "object_store": {
+                "endpoint": "https://oss.example.com",
+                "bucket": "b1",
+                "sync_mode": "barrier_sync",
+                "permissions": { "allow_create": true }
+            }
+        }))
+        .unwrap();
+        let attach_resp = server
+            .dispatch_async(
+                "POST",
+                "/v1/sandboxes/sb-vfs-1/mounts?tenant=t-vfs",
+                None,
+                &good_mount,
+            )
+            .await;
+        assert_eq!(attach_resp.status, 200);
+
+        let diff_resp = server
+            .dispatch_async(
+                "GET",
+                "/v1/sandboxes/sb-vfs-1/mounts/mem/diff?tenant=t-vfs",
+                None,
+                b"",
+            )
+            .await;
+        assert_eq!(diff_resp.status, 200);
+        let diff_json: Value = serde_json::from_slice(&diff_resp.body).unwrap();
+        assert_eq!(diff_json["creates"], 1);
+
+        let flush_resp = server
+            .dispatch_async(
+                "POST",
+                "/v1/sandboxes/sb-vfs-1/mounts/mem/flush?tenant=t-vfs",
+                None,
+                b"{}",
+            )
+            .await;
+        assert_eq!(flush_resp.status, 200);
+        let flush_json: Value = serde_json::from_slice(&flush_resp.body).unwrap();
+        assert_eq!(flush_json["uploaded_files"], 1);
+        assert_eq!(flush_json["fence_token"], dormant_ev.fence_token);
+
+        let detach_resp = server
+            .dispatch_async(
+                "DELETE",
+                "/v1/sandboxes/sb-vfs-1/mounts/mem?tenant=t-vfs",
+                None,
+                b"",
+            )
+            .await;
+        assert_eq!(detach_resp.status, 200);
+
+        worker_task.abort();
     }
 }

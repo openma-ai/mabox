@@ -1552,6 +1552,7 @@ impl RuntimeControl for GVisorRuntime {
         let mut command = self.command(record.nvproxy_enabled);
         command
             .arg("checkpoint")
+            .arg("--leave-running")
             .arg("--image-path")
             .arg(image_dir.as_os_str())
             .arg(id.as_str());

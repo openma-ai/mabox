@@ -106,6 +106,29 @@ pub fn build_isolated_build_policy(
     spec: &TemplateSpec,
     init_path: Option<String>,
 ) -> SandboxPolicy {
+    build_isolated_build_policy_for_host(spec, init_path, false)
+}
+
+/// Host-aware variant of [`build_isolated_build_policy`].
+///
+/// When `tap_networking_enabled` is `true`, selects [`mabox_control::NetworkMode::Tap`]
+/// while preserving `default_egress = Deny` (and concurrent L7 `mabox-proxy`
+/// allowlisting whenever `spec.build_network_allowed_hosts` is non-empty) so:
+/// 1. the build VM passes policy enforcement via built-in `nftables` without
+///    requiring `MABOX_NETWORK_HOOK`, and
+/// 2. the baked Golden Snapshot attaches `virtio-net`/`eth0` (`golden_tap_enabled = true`)
+///    for `<50 ms` Golden Snapshot fast-boot of TAP sandboxes.
+#[must_use]
+pub fn build_isolated_build_policy_for_host(
+    spec: &TemplateSpec,
+    init_path: Option<String>,
+    tap_networking_enabled: bool,
+) -> SandboxPolicy {
+    let mode = if tap_networking_enabled {
+        mabox_control::NetworkMode::Tap
+    } else {
+        mabox_control::NetworkMode::Airgapped
+    };
     let network = NetworkPolicy {
         default_ingress: NetworkAction::Deny,
         default_egress: NetworkAction::Deny,
@@ -113,7 +136,7 @@ pub fn build_isolated_build_policy(
         allowed_hosts: spec.build_network_allowed_hosts.clone(),
         blocked_hosts: Vec::new(),
         allow_private_ips: false,
-        ..NetworkPolicy::default()
+        mode,
     };
     SandboxPolicy {
         profile: None,

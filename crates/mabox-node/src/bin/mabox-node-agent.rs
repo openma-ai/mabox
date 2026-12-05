@@ -3053,6 +3053,7 @@ fn bake_golden() -> Result<(), Box<dyn std::error::Error>> {
     // cross-node Range-GET UFFD out of the box.
     config.incremental_snapshots = true;
     config.chunked_lazy_memory = true;
+    let tap_enabled = config.tap_network.enabled;
     let mut runtime = runtime_from_env(config)?;
 
     let spec = SandboxSpec {
@@ -3067,12 +3068,16 @@ fn bake_golden() -> Result<(), Box<dyn std::error::Error>> {
     let warmup_command = parsed
         .warmup_cmd
         .map(|cmd| ("/bin/sh".to_owned(), vec!["-c".to_owned(), cmd]));
+    let mut bake_policy = SandboxPolicy::default();
+    if tap_enabled {
+        bake_policy.network.mode = mabox_control::NetworkMode::Tap;
+    }
     let request = GoldenBakeRequest {
         profile_name: parsed.profile,
         sandbox_id: parsed.sandbox_id,
         checkpoint_id: parsed.checkpoint_id,
         spec,
-        policy: SandboxPolicy::default(),
+        policy: bake_policy,
         warmup_command,
         ready_timeout: Duration::from_secs(parsed.ready_timeout_secs),
     };

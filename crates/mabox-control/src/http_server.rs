@@ -3253,6 +3253,268 @@ impl ControlServer {
         {
             eprintln!("mabox-control-server external audit pruner error: {error}");
         }
+        let _ = self.reconcile_services_tick(now_unix_ms).await;
+    }
+
+    /// Runs one Serverless `ServiceReconciler` pass: promotes `Starting`
+    /// replicas whose underlying sandboxes reached `Running`, marks failed or
+    /// missing sandboxes `Unhealthy`, provisions/assigns new sandboxes for
+    /// scale-up demand, marks excess replicas `Draining`, and destroys expired
+    /// draining/unhealthy sandboxes (ADR-014 §3.3).
+    #[allow(clippy::too_many_lines)]
+    pub async fn reconcile_services_tick(&self, now_unix_ms: u64) -> crate::ServiceReconcileReport {
+        self.reconcile_services_tick_with_grace(
+            now_unix_ms,
+            crate::DEFAULT_REPLICA_DRAIN_GRACE_MS,
+            crate::DEFAULT_UNHEALTHY_REPLICA_GC_MS,
+        )
+        .await
+    }
+
+    /// Runs one Serverless `ServiceReconciler` pass with explicit drain and
+    /// unhealthy GC grace windows.
+    #[allow(clippy::too_many_lines)]
+    pub async fn reconcile_services_tick_with_grace(
+        &self,
+        now_unix_ms: u64,
+        drain_grace_ms: u64,
+        unhealthy_gc_ms: u64,
+    ) -> crate::ServiceReconcileReport {
+        let mut report = crate::ServiceReconcileReport::default();
+        if !self.runtime.services.has_any_services() {
+            return report;
+        }
+        let Ok(state) = self.repo.load_state().await else {
+            return report;
+        };
+
+        // Pass 1: synchronize tracked replica health against live SandboxRecords.
+        for replica in self.runtime.services.all_replicas() {
+            if replica.health_state == crate::ReplicaHealthState::Draining {
+                continue;
+            }
+            let sb = state
+                .sandboxes
+                .iter()
+                .find(|s| s.tenant == replica.tenant && s.sandbox == replica.sandbox_id);
+            match sb {
+                Some(persisted) if persisted.observed == SandboxStateWire::Running => {
+                    let node_id = persisted.assigned_node.clone();
+                    let iso = node_id
+                        .as_deref()
+                        .and_then(|nid| state.nodes.iter().find(|n| n.id == nid))
+                        .and_then(|n| n.isolation_classes.iter().max().copied())
+                        .or(Some(replica.isolation_class));
+                    if replica.health_state != crate::ReplicaHealthState::Ready
+                        || replica.node_id != node_id
+                    {
+                        self.runtime.services.update_replica_health(
+                            &replica.sandbox_id,
+                            crate::ReplicaHealthState::Ready,
+                            node_id,
+                            iso,
+                            now_unix_ms,
+                        );
+                        if replica.health_state != crate::ReplicaHealthState::Ready {
+                            report.replicas_promoted_ready =
+                                report.replicas_promoted_ready.saturating_add(1);
+                        }
+                    }
+                }
+                Some(persisted)
+                    if matches!(
+                        persisted.observed,
+                        SandboxStateWire::Failed | SandboxStateWire::Stopped
+                    ) =>
+                {
+                    if replica.health_state != crate::ReplicaHealthState::Unhealthy {
+                        self.runtime.services.update_replica_health(
+                            &replica.sandbox_id,
+                            crate::ReplicaHealthState::Unhealthy,
+                            None,
+                            None,
+                            now_unix_ms,
+                        );
+                        report.replicas_marked_unhealthy =
+                            report.replicas_marked_unhealthy.saturating_add(1);
+                    }
+                }
+                None if replica.health_state == crate::ReplicaHealthState::Starting
+                    && now_unix_ms.saturating_sub(replica.created_unix_ms) >= unhealthy_gc_ms =>
+                {
+                    self.runtime.services.update_replica_health(
+                        &replica.sandbox_id,
+                        crate::ReplicaHealthState::Unhealthy,
+                        None,
+                        None,
+                        now_unix_ms,
+                    );
+                    report.replicas_marked_unhealthy =
+                        report.replicas_marked_unhealthy.saturating_add(1);
+                }
+                _ => {}
+            }
+        }
+
+        // Pass 2: evaluate target-state scaling plan.
+        let plan = self.runtime.services.compute_reconcile_plan(
+            now_unix_ms,
+            drain_grace_ms,
+            unhealthy_gc_ms,
+        );
+
+        for action in plan.provision {
+            let Ok(key) = make_key(&action.tenant, &action.sandbox_id) else {
+                continue;
+            };
+            let Ok(spec) = action.spec.to_spec() else {
+                continue;
+            };
+            let mut policy = action.policy.clone();
+            policy.pool = action.pool.clone();
+            policy.isolation = action.isolation.clone();
+            policy
+                .labels
+                .insert("mabox.service_id".to_owned(), action.service_id.clone());
+            policy
+                .labels
+                .insert("mabox.revision_id".to_owned(), action.revision_id.clone());
+            policy
+                .labels
+                .insert("mabox.service_port".to_owned(), action.port.to_string());
+            policy
+                .labels
+                .insert("mabox.tenant".to_owned(), action.tenant.clone());
+            if policy.template.is_none() {
+                policy.template = Some(action.template_id.clone());
+            }
+            let Ok(idem_create) = IdempotencyKey::new(format!(
+                "svc-reconcile-create-{}-{now_unix_ms}",
+                action.sandbox_id
+            )) else {
+                continue;
+            };
+            let create_req = CreateRequest {
+                key: key.clone(),
+                spec,
+                idempotency_key: idem_create,
+                now_unix_ms,
+            };
+            let Ok(op) = self.repo.create_with_policy(&create_req, &policy).await else {
+                continue;
+            };
+            report.replicas_provisioned = report.replicas_provisioned.saturating_add(1);
+
+            let mut assigned_node: Option<String> = None;
+            let mut assigned_iso = action.isolation.min_class;
+            if let Ok(fresh_state) = self.repo.load_state().await
+                && let Some(sb) = fresh_state
+                    .sandboxes
+                    .iter()
+                    .find(|s| s.tenant == action.tenant && s.sandbox == action.sandbox_id)
+            {
+                let preferred =
+                    crate::sandbox_preferred_artifacts(sb, None, Some(&self.config.profiles));
+                if let Ok(Some(node)) = fresh_state.select_node_for_sandbox_with_policy(
+                    sb,
+                    None,
+                    now_unix_ms,
+                    60_000,
+                    self.config.scheduler_strategy,
+                    &preferred,
+                    self.config.cloud_isolation_policy.as_ref(),
+                ) && let Ok(node_id) = NodeId::new(node.id.clone())
+                    && let Ok(assign_idem) = IdempotencyKey::new(format!(
+                        "svc-reconcile-assign-{}-{now_unix_ms}",
+                        action.sandbox_id
+                    ))
+                    && self
+                        .repo
+                        .assign_node(&key, &node_id, op.sandbox.revision, &assign_idem)
+                        .await
+                        .is_ok()
+                {
+                    self.runtime.notify_node(node_id.as_str());
+                    assigned_node = Some(node.id.clone());
+                    if let Some(node_iso) = node.isolation_classes.iter().max().copied() {
+                        assigned_iso = node_iso;
+                    }
+                    report.replicas_assigned = report.replicas_assigned.saturating_add(1);
+                } else if self
+                    .repo
+                    .queue_pending_assignment(&key, op.sandbox.revision)
+                    .await
+                    .is_ok()
+                {
+                    report.replicas_queued = report.replicas_queued.saturating_add(1);
+                }
+            }
+
+            let _ = self.runtime.services.upsert_replica(
+                crate::ServiceReplica {
+                    tenant: action.tenant,
+                    service_id: action.service_id,
+                    revision_id: action.revision_id,
+                    sandbox_id: action.sandbox_id,
+                    node_id: assigned_node,
+                    isolation_class: assigned_iso,
+                    health_state: crate::ReplicaHealthState::Starting,
+                    created_unix_ms: now_unix_ms,
+                    last_active_unix_ms: now_unix_ms,
+                },
+                now_unix_ms,
+            );
+        }
+
+        for action in plan.drain {
+            if self
+                .runtime
+                .services
+                .update_replica_health(
+                    &action.sandbox_id,
+                    crate::ReplicaHealthState::Draining,
+                    None,
+                    None,
+                    now_unix_ms,
+                )
+                .is_some()
+            {
+                report.replicas_drained = report.replicas_drained.saturating_add(1);
+            }
+        }
+
+        for action in plan.destroy {
+            if let Ok(key) = make_key(&action.tenant, &action.sandbox_id)
+                && let Ok(sb) = self.repo.get_public_sandbox(&key).await
+                && let Ok(idem) = IdempotencyKey::new(format!(
+                    "svc-reconcile-destroy-{}-{now_unix_ms}",
+                    action.sandbox_id
+                ))
+                && let Ok(op) = self
+                    .repo
+                    .request_node_command(
+                        &key,
+                        sb.revision,
+                        &idem,
+                        OperationKind::Destroy,
+                        DesiredState::Stopped,
+                        &NodeCommandKind::Destroy,
+                    )
+                    .await
+            {
+                notify_operations(&self.runtime, &[op]);
+            }
+            if self
+                .runtime
+                .services
+                .remove_replica(&action.sandbox_id, now_unix_ms)
+                .is_some()
+            {
+                report.replicas_destroyed = report.replicas_destroyed.saturating_add(1);
+            }
+        }
+
+        report
     }
 
     async fn get_operation_async(&self, op_id: &str) -> OperationLookupResult {
@@ -5009,7 +5271,9 @@ impl ControlServer {
                 && !service_id.contains('/')
                 && method == "POST"
             {
-                return self.handle_service_scale_demand(service_id, body, &principal);
+                return self
+                    .handle_service_scale_demand(service_id, body, &principal)
+                    .await;
             }
             if !rest.is_empty() && !rest.contains('/') {
                 let tenant = match principal
@@ -6673,7 +6937,7 @@ impl ControlServer {
         HttpResponse::json(200, &snapshot)
     }
 
-    fn handle_service_scale_demand(
+    async fn handle_service_scale_demand(
         &self,
         service_id: &str,
         body: &[u8],
@@ -6715,7 +6979,12 @@ impl ControlServer {
             .services
             .report_scale_demand(&tenant, service_id, demand, now)
         {
-            Ok(decision) => HttpResponse::json(200, &decision),
+            Ok(decision) => {
+                if decision.scale_up_delta > 0 {
+                    let _ = self.reconcile_services_tick(now).await;
+                }
+                HttpResponse::json(200, &decision)
+            }
             Err(err) => error_response(err),
         }
     }
@@ -18669,6 +18938,163 @@ mod tests {
                 .await
                 .status,
             404
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn service_reconciler_scales_up_promotes_ready_drains_and_destroys_real_sandboxes() {
+        use super::make_key;
+        use crate::{NodeEvent, NodeHeartbeatMetrics, NodeId, SandboxStateWire};
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-svc-reconciler-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let server = ControlServer::open_local_sqlite(dir.join("control.db")).expect("sqlite");
+
+        // 1. Register a live MicroVm worker node via heartbeat.
+        let node_id = NodeId::new("node-svc-1").expect("node");
+        server
+            .repo
+            .heartbeat_with_metrics(
+                &node_id,
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 8192,
+                    physical_cpu: 8,
+                    physical_memory_mib: 8192,
+                    isolation_classes: vec![mabox_core::IsolationClass::MicroVm],
+                    capabilities: crate::default_micro_vm_capabilities(),
+                    ..NodeHeartbeatMetrics::default()
+                },
+                10_000,
+            )
+            .await
+            .expect("heartbeat");
+
+        // 2. Deploy a scale-to-zero Serverless Service (min=0, max=3, target_concurrency=2).
+        let deploy_body = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "service_id": "checkout",
+            "domains": ["checkout.acme.apps.mabox.dev"],
+            "revision": {
+                "revision_id": "rev-1",
+                "template_id": "node22-web",
+                "port": 8080,
+                "spec": { "image_ref": "/rootfs.ext4", "vcpu_count": 1, "memory_mib": 256 },
+                "scaling": {
+                    "min_replicas": 0,
+                    "max_replicas": 3,
+                    "target_concurrency": 2,
+                    "hard_concurrency": 4,
+                    "scale_down_stabilization_window_ms": 5_000
+                }
+            }
+        }))
+        .expect("deploy body");
+        let deploy_resp = server
+            .dispatch_async("POST", "/v1/services", None, &deploy_body)
+            .await;
+        assert_eq!(deploy_resp.status, 200);
+
+        // 3. Edge reports scale-demand (queued=3 -> desired=2 replicas); handler
+        // immediately runs ServiceReconciler to create & assign 2 real sandboxes!
+        let demand_body = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "edge_id": "edge-1",
+            "revision_id": "rev-1",
+            "inflight": 0,
+            "queued": 3,
+            "observed_unix_ms": 11_000
+        }))
+        .expect("demand body");
+        let demand_resp = server
+            .dispatch_async(
+                "POST",
+                "/v1/services/checkout/scale-demand",
+                None,
+                &demand_body,
+            )
+            .await;
+        assert_eq!(demand_resp.status, 200);
+
+        let replicas_starting = server.runtime.services.list_replicas("acme", "checkout");
+        assert_eq!(replicas_starting.len(), 2);
+        for rep in &replicas_starting {
+            assert_eq!(rep.health_state, crate::ReplicaHealthState::Starting);
+            assert_eq!(rep.node_id.as_deref(), Some("node-svc-1"));
+        }
+
+        // 4. Simulate worker reporting Running events for both provisioned sandboxes.
+        let dispatches = server
+            .repo
+            .pending_dispatches(&node_id)
+            .await
+            .expect("pending dispatches");
+        assert_eq!(dispatches.0.len(), 2);
+        for disp in dispatches.0 {
+            let key = make_key(&disp.tenant, &disp.request.command.sandbox).expect("key");
+            server
+                .repo
+                .apply_node_event(
+                    &key,
+                    &NodeEvent {
+                        operation_id: disp.request.command.operation_id,
+                        sandbox: disp.request.command.sandbox,
+                        observed: SandboxStateWire::Running,
+                        generation: disp.request.command.generation,
+                        fence_token: disp.request.command.fence_token,
+                        checkpoint: None,
+                        error: None,
+                    },
+                )
+                .await
+                .expect("apply running");
+        }
+
+        let promote_report = server
+            .reconcile_services_tick_with_grace(12_000, 1_000, 5_000)
+            .await;
+        assert_eq!(promote_report.replicas_promoted_ready, 2);
+        let route = server
+            .runtime
+            .services
+            .resolve_service_route("checkout.acme.apps.mabox.dev")
+            .expect("route");
+        let ready_count = route.revisions[0]
+            .replicas
+            .iter()
+            .filter(|r| r.health_state == crate::ReplicaHealthState::Ready)
+            .count();
+        assert_eq!(ready_count, 2);
+
+        // 5. Advance time past demand TTL (15s) and scale-down stabilization (5s) ->
+        // reconciler drains both excess replicas, then after drain_grace_ms destroys them!
+        let drain_report = server
+            .reconcile_services_tick_with_grace(40_000, 1_000, 5_000)
+            .await;
+        assert_eq!(drain_report.replicas_drained, 2);
+        assert_eq!(drain_report.replicas_destroyed, 0);
+
+        let destroy_report = server
+            .reconcile_services_tick_with_grace(42_000, 1_000, 5_000)
+            .await;
+        assert_eq!(destroy_report.replicas_destroyed, 2);
+        assert_eq!(
+            server
+                .runtime
+                .services
+                .list_replicas("acme", "checkout")
+                .len(),
+            0
         );
 
         let _ = std::fs::remove_dir_all(&dir);

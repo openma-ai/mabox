@@ -98,13 +98,16 @@ pub use repository::{
     ControlRepository, ControlStoreRepository, OperationLookup, PendingNodeDispatches, RepoFuture,
 };
 pub use services::{
-    DEFAULT_EDGE_DEMAND_TTL_MS, DEFAULT_SCALE_DOWN_STABILIZATION_MS, DEFAULT_SERVICE_PORT,
-    EdgeScaleDemand, MAX_DOMAINS_PER_SERVICE, MAX_TRAFFIC_TARGETS, ReplicaHealthState,
-    ScaleReconcileDecision, ScaleToZeroMode, ServiceAuthMode, ServiceDemandAggregator,
-    ServiceHealthCheck, ServiceRecord, ServiceRegistryHub, ServiceReplica, ServiceReplicaEndpoint,
-    ServiceRevision, ServiceRevisionRoute, ServiceRevisionStatus, ServiceRouteSnapshot,
-    ServiceScalingPolicy, ServiceStoreState, TrafficTarget, normalize_service_domain,
-    validate_revision_id, validate_service_id, validate_traffic_targets,
+    DEFAULT_EDGE_DEMAND_TTL_MS, DEFAULT_REPLICA_DRAIN_GRACE_MS,
+    DEFAULT_SCALE_DOWN_STABILIZATION_MS, DEFAULT_SERVICE_PORT, DEFAULT_UNHEALTHY_REPLICA_GC_MS,
+    EdgeScaleDemand, MAX_DOMAINS_PER_SERVICE, MAX_TRAFFIC_TARGETS, ReplicaDestroyAction,
+    ReplicaDrainAction, ReplicaHealthState, ReplicaProvisionAction, ScaleReconcileDecision,
+    ScaleToZeroMode, ServiceAuthMode, ServiceDemandAggregator, ServiceHealthCheck,
+    ServiceReconcilePlan, ServiceReconcileReport, ServiceRecord, ServiceRegistryHub,
+    ServiceReplica, ServiceReplicaEndpoint, ServiceRevision, ServiceRevisionRoute,
+    ServiceRevisionStatus, ServiceRouteSnapshot, ServiceScalingPolicy, ServiceStoreState,
+    TrafficTarget, normalize_service_domain, validate_revision_id, validate_service_id,
+    validate_traffic_targets,
 };
 pub use sqlite_store::{SqliteDurability, SqliteStore};
 pub use templates::{

@@ -20,6 +20,7 @@
 //!   replica directory, and Edge route snapshot builder.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError, RwLock};
 
 use mabox_core::{IsolationClass, IsolationRequirement};
@@ -36,6 +37,10 @@ pub const DEFAULT_SERVICE_PORT: u16 = 8080;
 pub const DEFAULT_SCALE_DOWN_STABILIZATION_MS: u64 = 60_000;
 /// Default freshness TTL for per-Edge scale-demand reports (15 seconds).
 pub const DEFAULT_EDGE_DEMAND_TTL_MS: u64 = 15_000;
+/// Default grace period before a `Draining` Serverless replica is destroyed (15 seconds).
+pub const DEFAULT_REPLICA_DRAIN_GRACE_MS: u64 = 15_000;
+/// Default grace period before an `Unhealthy` Serverless replica is reaped (30 seconds).
+pub const DEFAULT_UNHEALTHY_REPLICA_GC_MS: u64 = 30_000;
 /// Maximum number of custom domains allowed per service.
 pub const MAX_DOMAINS_PER_SERVICE: usize = 16;
 /// Maximum number of traffic split targets per service.
@@ -703,11 +708,141 @@ impl ServiceDemandAggregator {
         }
     }
 
+    /// Re-evaluates desired replica count for `(tenant, service_id, revision_id)`
+    /// without inserting a new Edge report (expiring stale Edge demand samples
+    /// and advancing the scale-down stabilization window for background
+    /// reconciliation).
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_without_report(
+        &mut self,
+        tenant: &str,
+        service_id: &str,
+        revision_id: &str,
+        scaling: &ServiceScalingPolicy,
+        effective_min_replicas: u32,
+        current_ready_replicas: u32,
+        current_active_replicas: u32,
+        now_unix_ms: u64,
+    ) -> ScaleReconcileDecision {
+        let key = (
+            tenant.to_owned(),
+            service_id.to_owned(),
+            revision_id.to_owned(),
+        );
+        let window = self.windows.entry(key).or_default();
+        let expire_before = now_unix_ms.saturating_sub(self.demand_ttl_ms);
+        window
+            .by_edge
+            .retain(|_, sample| sample.observed_unix_ms >= expire_before);
+
+        let active_edges = window.by_edge.len();
+        let mut total_inflight = 0_u64;
+        let mut total_queued = 0_u64;
+        for sample in window.by_edge.values() {
+            total_inflight = total_inflight.saturating_add(u64::from(sample.inflight));
+            total_queued = total_queued.saturating_add(u64::from(sample.queued));
+        }
+        let total_demand = total_inflight.saturating_add(total_queued);
+        let target_c = u64::from(scaling.target_concurrency.max(1));
+        let needed = if total_demand == 0 {
+            0
+        } else {
+            total_demand.div_ceil(target_c)
+        };
+        let min_r = effective_min_replicas.min(scaling.max_replicas);
+        let raw_desired = u32::try_from(needed)
+            .unwrap_or(u32::MAX)
+            .clamp(min_r, scaling.max_replicas);
+
+        let stab_cutoff = now_unix_ms.saturating_sub(scaling.scale_down_stabilization_window_ms);
+        window.history.retain(|(ts, _)| *ts >= stab_cutoff);
+        let window_max = window
+            .history
+            .iter()
+            .map(|(_, desired)| *desired)
+            .max()
+            .unwrap_or(raw_desired);
+        let stabilized_desired = raw_desired
+            .max(window_max)
+            .clamp(min_r, scaling.max_replicas);
+
+        let scale_up_delta = stabilized_desired.saturating_sub(current_active_replicas);
+        let drain_delta = current_active_replicas.saturating_sub(stabilized_desired);
+
+        ScaleReconcileDecision {
+            revision_id: revision_id.to_owned(),
+            active_edges,
+            total_inflight,
+            total_queued,
+            total_demand,
+            raw_desired_replicas: raw_desired,
+            stabilized_desired_replicas: stabilized_desired,
+            current_ready_replicas,
+            current_active_replicas,
+            scale_up_delta,
+            drain_delta,
+        }
+    }
+
     /// Removes all tracked demand windows for a deleted service.
     pub fn remove_service(&mut self, tenant: &str, service_id: &str) {
         self.windows
             .retain(|(t, s, _), _| !(t == tenant && s == service_id));
     }
+}
+
+/// Planned action to create and schedule one new Serverless replica sandbox.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReplicaProvisionAction {
+    pub tenant: String,
+    pub service_id: String,
+    pub revision_id: String,
+    pub pool: String,
+    pub sandbox_id: String,
+    pub template_id: String,
+    pub port: u16,
+    pub spec: PersistedSpec,
+    pub policy: SandboxPolicy,
+    pub isolation: IsolationRequirement,
+}
+
+/// Planned action to transition an excess active replica to `Draining`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReplicaDrainAction {
+    pub tenant: String,
+    pub service_id: String,
+    pub revision_id: String,
+    pub sandbox_id: String,
+    pub node_id: Option<String>,
+}
+
+/// Planned action to destroy an expired `Draining` or `Unhealthy` replica sandbox.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReplicaDestroyAction {
+    pub tenant: String,
+    pub service_id: String,
+    pub revision_id: String,
+    pub sandbox_id: String,
+}
+
+/// Target-state reconciliation actions computed across all services/revisions.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ServiceReconcilePlan {
+    pub provision: Vec<ReplicaProvisionAction>,
+    pub drain: Vec<ReplicaDrainAction>,
+    pub destroy: Vec<ReplicaDestroyAction>,
+}
+
+/// Summary counters returned by one `ServiceReconciler` tick.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ServiceReconcileReport {
+    pub replicas_promoted_ready: u32,
+    pub replicas_marked_unhealthy: u32,
+    pub replicas_provisioned: u32,
+    pub replicas_assigned: u32,
+    pub replicas_queued: u32,
+    pub replicas_drained: u32,
+    pub replicas_destroyed: u32,
 }
 
 /// Serializable snapshot of all Services, Revisions, and Replicas.
@@ -738,6 +873,7 @@ struct ServiceRegistryInner {
 pub struct ServiceRegistryHub {
     inner: RwLock<ServiceRegistryInner>,
     demand: Mutex<ServiceDemandAggregator>,
+    next_replica_seq: AtomicU64,
 }
 
 impl std::fmt::Debug for ServiceRegistryHub {
@@ -1253,6 +1389,228 @@ impl ServiceRegistryHub {
             now_unix_ms,
         ))
     }
+
+    /// Returns `true` when at least one Serverless service is registered.
+    #[must_use]
+    pub fn has_any_services(&self) -> bool {
+        !self
+            .inner
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .services
+            .is_empty()
+    }
+
+    /// Returns a snapshot of every managed [`ServiceReplica`] across all services.
+    #[must_use]
+    pub fn all_replicas(&self) -> Vec<ServiceReplica> {
+        self.inner
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replicas
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// Updates one replica's health state (and optional `node_id` /
+    /// `isolation_class`), bumping its parent service's `route_version`.
+    pub fn update_replica_health(
+        &self,
+        sandbox_id: &str,
+        health_state: ReplicaHealthState,
+        node_id: Option<String>,
+        isolation_class: Option<IsolationClass>,
+        now_unix_ms: u64,
+    ) -> Option<ServiceReplica> {
+        let mut inner = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        let mut updated = inner.replicas.get(sandbox_id)?.clone();
+        let changed = updated.health_state != health_state
+            || (node_id.is_some() && updated.node_id != node_id)
+            || isolation_class.is_some_and(|iso| updated.isolation_class != iso);
+        updated.health_state = health_state;
+        if let Some(node) = node_id {
+            updated.node_id = Some(node);
+        }
+        if let Some(iso) = isolation_class {
+            updated.isolation_class = iso;
+        }
+        if changed {
+            updated.last_active_unix_ms = now_unix_ms;
+            let svc_key = (updated.tenant.clone(), updated.service_id.clone());
+            if let Some(svc) = inner.services.get_mut(&svc_key) {
+                svc.updated_unix_ms = now_unix_ms;
+                svc.route_version = svc.route_version.saturating_add(1);
+            }
+        }
+        inner
+            .replicas
+            .insert(sandbox_id.to_owned(), updated.clone());
+        Some(updated)
+    }
+
+    /// Removes one replica from the registry and increments its parent
+    /// service's `route_version`.
+    pub fn remove_replica(&self, sandbox_id: &str, now_unix_ms: u64) -> Option<ServiceReplica> {
+        let mut inner = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        let removed = inner.replicas.remove(sandbox_id)?;
+        let svc_key = (removed.tenant.clone(), removed.service_id.clone());
+        if let Some(svc) = inner.services.get_mut(&svc_key) {
+            svc.updated_unix_ms = now_unix_ms;
+            svc.route_version = svc.route_version.saturating_add(1);
+        }
+        Some(removed)
+    }
+
+    /// Computes scale-up, drain, and destroy reconciliation actions across all
+    /// services and revisions (ADR-014 §3.3).
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn compute_reconcile_plan(
+        &self,
+        now_unix_ms: u64,
+        drain_grace_ms: u64,
+        unhealthy_gc_ms: u64,
+    ) -> ServiceReconcilePlan {
+        let mut plan = ServiceReconcilePlan::default();
+        let (services, revisions, replicas) = {
+            let inner = self.inner.read().unwrap_or_else(PoisonError::into_inner);
+            (
+                inner.services.clone(),
+                inner.revisions.clone(),
+                inner.replicas.values().cloned().collect::<Vec<_>>(),
+            )
+        };
+
+        let mut agg = self.demand.lock().unwrap_or_else(PoisonError::into_inner);
+        for rev in revisions.values() {
+            let Some(svc) = services.get(&(rev.tenant.clone(), rev.service_id.clone())) else {
+                continue;
+            };
+            let traffic_weight = svc
+                .traffic
+                .iter()
+                .find(|t| t.revision_id == rev.revision_id)
+                .map_or(0, |t| t.weight);
+            let effective_min = if traffic_weight > 0 && rev.status == ServiceRevisionStatus::Active
+            {
+                rev.scaling.min_replicas
+            } else {
+                0
+            };
+
+            let mut rev_replicas: Vec<&ServiceReplica> = replicas
+                .iter()
+                .filter(|rep| {
+                    rep.tenant == rev.tenant
+                        && rep.service_id == rev.service_id
+                        && rep.revision_id == rev.revision_id
+                })
+                .collect();
+
+            let mut ready_count = 0_u32;
+            let mut active_count = 0_u32;
+            for rep in &rev_replicas {
+                if rep.health_state.is_routable() {
+                    ready_count = ready_count.saturating_add(1);
+                }
+                if rep.health_state.is_active_capacity() {
+                    active_count = active_count.saturating_add(1);
+                }
+                let should_destroy = (rep.health_state == ReplicaHealthState::Draining
+                    && now_unix_ms.saturating_sub(rep.last_active_unix_ms) >= drain_grace_ms)
+                    || (rep.health_state == ReplicaHealthState::Unhealthy
+                        && now_unix_ms.saturating_sub(rep.last_active_unix_ms) >= unhealthy_gc_ms);
+                if should_destroy {
+                    plan.destroy.push(ReplicaDestroyAction {
+                        tenant: rep.tenant.clone(),
+                        service_id: rep.service_id.clone(),
+                        revision_id: rep.revision_id.clone(),
+                        sandbox_id: rep.sandbox_id.clone(),
+                    });
+                }
+            }
+
+            let decision = agg.evaluate_without_report(
+                &rev.tenant,
+                &rev.service_id,
+                &rev.revision_id,
+                &rev.scaling,
+                effective_min,
+                ready_count,
+                active_count,
+                now_unix_ms,
+            );
+
+            for _ in 0..decision.scale_up_delta {
+                let seq = self.next_replica_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                let sandbox_id =
+                    format_service_replica_sandbox_id(&rev.service_id, &rev.revision_id, seq);
+                let isolation = if rev.policy.isolation.is_default() {
+                    svc.default_isolation.clone()
+                } else {
+                    rev.policy.isolation.clone()
+                };
+                plan.provision.push(ReplicaProvisionAction {
+                    tenant: rev.tenant.clone(),
+                    service_id: rev.service_id.clone(),
+                    revision_id: rev.revision_id.clone(),
+                    pool: svc.pool.clone(),
+                    sandbox_id,
+                    template_id: rev.template_id.clone(),
+                    port: rev.port,
+                    spec: rev.spec.clone(),
+                    policy: rev.policy.clone(),
+                    isolation,
+                });
+            }
+
+            if decision.drain_delta > 0 {
+                // Drain least-recently-active replicas first (preferring Ready/Starting).
+                rev_replicas.sort_by_key(|rep| (rep.last_active_unix_ms, rep.sandbox_id.as_str()));
+                let mut remaining = decision.drain_delta;
+                for rep in rev_replicas {
+                    if remaining == 0 {
+                        break;
+                    }
+                    if rep.health_state.is_active_capacity() {
+                        plan.drain.push(ReplicaDrainAction {
+                            tenant: rep.tenant.clone(),
+                            service_id: rep.service_id.clone(),
+                            revision_id: rep.revision_id.clone(),
+                            sandbox_id: rep.sandbox_id.clone(),
+                            node_id: rep.node_id.clone(),
+                        });
+                        remaining -= 1;
+                    }
+                }
+            }
+        }
+        plan
+    }
+}
+
+fn format_service_replica_sandbox_id(service_id: &str, revision_id: &str, seq: u64) -> String {
+    let rev_clean: String = revision_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let suffix = format!("-{seq}");
+    let max_prefix = 63_usize.saturating_sub(suffix.len() + 4);
+    let mut base = format!("svc-{service_id}-{rev_clean}");
+    if base.len() > max_prefix + 4 {
+        base.truncate(max_prefix + 4);
+    }
+    while base.ends_with('-') {
+        base.pop();
+    }
+    format!("{base}{suffix}")
 }
 
 #[cfg(test)]

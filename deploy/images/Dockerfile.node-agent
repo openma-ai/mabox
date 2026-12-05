@@ -9,6 +9,12 @@ RUN if [ "${AWS_LC_SYS_NO_ASM}" = "1" ]; then \
       && rm -rf /var/lib/apt/lists/*; \
     fi
 RUN cargo build --release --locked -p mabox-node --bin mabox-node-agent -p mabox-ublk --bin mabox-ublk-daemon
+# Build mabox-pause as a 100% statically linked Linux musl binary so it executes
+# cleanly when bind-mounted into scratch, distroless, alpine (musl), or Debian images.
+RUN MUSL_TARGET="$(uname -m)-unknown-linux-musl" \
+    && rustup target add "${MUSL_TARGET}" \
+    && cargo build --release --locked --target "${MUSL_TARGET}" -p mabox-pause \
+    && cp "/src/target/${MUSL_TARGET}/release/mabox-pause" /src/target/release/mabox-pause
 
 FROM debian:bookworm-slim
 RUN apt-get update \
@@ -16,6 +22,7 @@ RUN apt-get update \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /tmp/* /var/tmp/*
 COPY --from=build /src/target/release/mabox-node-agent /usr/local/bin/mabox-node-agent
+COPY --from=build /src/target/release/mabox-pause /usr/local/bin/mabox-pause
 COPY --from=build /src/target/release/mabox-ublk-daemon /usr/local/bin/mabox-ublk-daemon
 USER 0:0
 EXPOSE 9090

@@ -1,49 +1,117 @@
 //! Production daemonless hardened Linux OCI container runtime (`CrunRuntime`,
-//! `IsolationClass::Container`, ADR-014 §2.2B).
+//! `IsolationClass::Container`, ADR-014 §2.2B & ADR-016).
 //!
-//! Designed strictly for single-tenant trusted pools and BYOC internal
-//! clusters with **zero Docker / Podman / containerd daemon**:
+//! Designed strictly for single-tenant dedicated Cloud VMs (`trusted_tenant_scope`)
+//! and BYOC internal clusters with **zero Docker / Podman / containerd daemon**:
 //!
-//! - **Kernel hardening baseline**: independent `pid`/`ipc`/`uts`/`mount`/
-//!   `network` (and optional `user`) namespaces, `noNewPrivileges: true`,
-//!   `CAP_ALL` stripped, read-only rootfs (`readonly: true`) + isolated
-//!   `tmpfs` `/tmp`, masked `/proc` & `/sys` sensitive paths, mandatory
-//!   `cgroup v2` CPU (`cpu_millicores`) / memory / PID ceilings, and an
-//!   embedded `seccomp-bpf` deny-list blocking high-risk kernel syscalls.
+//! - **Arbitrary OCI image ingestion**: pulls and unpacks remote OCI images
+//!   (`python:3.12-slim`, `ghcr.io/...`), local `oci-layout://` directories,
+//!   and `cas://` tar rootfs templates via `mabox-oci` into a shared
+//!   content-addressed local cache, preserving OCI `ENTRYPOINT`, `CMD`, `ENV`,
+//!   `WORKDIR`, and `USER`.
+//! - **Fast `overlayfs` writable layers (with `CoW` fallback)**: mounts an
+//!   immutable cached OCI `lowerdir` beneath a per-sandbox `upperdir`/`workdir`
+//!   so general OCI services and CI builds can write `/var`, `/etc`, and
+//!   `$HOME/.cache` with millisecond startup while keeping the base image clean.
+//! - **Both CI/Sandbox and HTTP Serverless Services**:
+//!   - Serverless Services (`mabox.service_id` / `run_oci_entrypoint`) execute
+//!     the image's real `ENTRYPOINT`/`CMD` (or explicit `StartCmd`) and expose
+//!     `SandboxIngressTarget::DirectTcp` directly to `mabox-edge-proxy`.
+//!   - Sandbox/CI workloads support `scratch`/`distroless`-safe PID 1 keepalive
+//!     via an optional static pause binary (`/.mabox/pause`), `policy.mounts`
+//!     bind mounts for persistent CI caches (`MountKind::Volume`/`Shadow`/`Memory`),
+//!     and lock-free `crun exec` + symlink-confined host `fs/*` RPCs.
+//! - **Zero-trust networking & mandatory IMDS blocking**: `VethNftables` mode
+//!   allocates an isolated `/30` point-to-point `veth` + Linux `netns` per
+//!   container, applies an atomic `nftables` ruleset that unconditionally drops
+//!   cloud metadata `169.254.169.254` / `169.254.0.0/16` (preventing host VM
+//!   IAM credential theft), and wires `mabox-proxy` for L7 allowlisting and
+//!   placeholder secret injection (zero plaintext secrets enter the container).
 //! - **Fail-closed tenant admission**: cloud nodes MUST either pin a single
 //!   `trusted_tenant_scope` or explicitly enable
 //!   `allow_trusted_internal_cluster`; unauthorized tenants are rejected before
 //!   spawning any container process.
-//! - **Confined host FS**: [`CrunExecHandle`] reuses symlink-confined
-//!   [`crate::resolve_confined_rootfs_path`] for `fs/*` RPCs without escaping
-//!   the sandbox rootfs.
 
-use std::collections::{BTreeMap, HashMap};
-use std::fmt;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::env;
+use std::fmt::{self, Write as _};
 use std::fs;
 use std::io::{self, Read};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use mabox_control::{MountKind, SandboxPolicy};
-use mabox_core::{RuntimeCapability, SandboxId, SandboxSpec, effective_cpu_millicores};
-use mabox_storage::{LayerStore, StorageError, clone_file_cow};
+use mabox_control::{
+    MountKind, MountWriteMode, NetworkAction, NetworkDirection, NetworkPolicy, SandboxPolicy,
+    TemplateOciMetadata, TemplateSpec, validate_network_rule,
+};
+use mabox_core::{
+    RuntimeCapability, SandboxId, SandboxSpec, SandboxState, effective_cpu_millicores,
+};
+use mabox_oci::{
+    Ext4PackOptions, OciBuildRequest, OciPlatform, OciSource, RegistryAuth, build_rootfs_from_oci,
+};
+use mabox_proxy::ingress_tunnel::SandboxIngressTarget;
+use mabox_proxy::{
+    AuditCallback, EgressProxyPolicy, EgressProxyServer, ProxyAuditEvent, ProxyDecision,
+    ProxyError, ProxySecretBinding, ProxyServerHandle,
+};
+use mabox_storage::{LayerStore, StorageError, parse_cas_ref};
 use mabox_vfs::{PreparedHostVfsBind, SandboxVfsManager, VfsError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::gvisor::resolve_confined_rootfs_path;
+use crate::engine_kit::{
+    DetachedSandboxRecord, EnginePlatform, EnginePlatformConfig, PinnedEngineCpus,
+    UpperdirSnapshotManifest, VethPoolBackend, VethPoolConfig, VethSlotAttachment,
+    VethSlotPoolStats, attach_lazy_oci_vfs_lowerdir, clone_tree_cow, copy_tree_cow_with_hides,
+    discover_static_pause_bin, materialize_overlay_or_cow, restore_overlay_upperdir,
+    snapshot_overlay_upperdir, trigger_cgroup_v2_memory_reclaim,
+};
+pub(crate) use crate::engine_kit::{is_dynamically_linked_linux_elf, unmount_overlay_if_mounted};
+use crate::gvisor::{resolve_confined_rootfs_path, stream_child_output};
+use crate::template_builder::{self, TemplateBuildOutcome};
 use crate::{
     ActiveExecProcess, CheckpointRef, ExecRequest, ExecSignal, GuestArchiveStats, GuestDirEntry,
     GuestExecResult, GuestExecSignalResult, GuestFileData, GuestOutputStream, GuestPathStat,
     RuntimeControl,
 };
+use crate::{
+    HostPreset, ReattachReport, ReattachedSandboxInfo, RuntimeBackendKind, UpgradeDrainReport,
+    storage_mounts,
+};
 
 const CFS_PERIOD_US: u64 = 100_000;
 const DEFAULT_PIDS_LIMIT: i64 = 512;
 const DEFAULT_MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_CRUN_NET_SLOTS: u32 = 16_382;
+const CRUN_PROXY_CA_REL: &str = "etc/mabox/proxy-ca.pem";
+const CRUN_PROXY_CA_PATH: &str = "/etc/mabox/proxy-ca.pem";
+const CRUN_PAUSE_GUEST_PATH: &str = "/.mabox/pause";
+const DEFAULT_DNS_SERVERS: &[&str] = &["1.1.1.1", "8.8.8.8"];
+
+const ANTI_SSRF_IPV4_CIDRS: &[&str] = &[
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
+];
+
+const ANTI_SSRF_IPV6_CIDRS: &[&str] = &[
+    "::/128",
+    "::1/128",
+    "::ffff:0:0/96",
+    "fc00::/7",
+    "fe80::/10",
+    "ff00::/8",
+];
 
 /// High-risk Linux syscalls blocked by default via OCI `seccomp-bpf`
 /// (`SCMP_ACT_ERRNO`, `EPERM = 1`) in [`build_hardened_crun_oci_spec_json`].
@@ -73,6 +141,273 @@ pub const DEFAULT_DENIED_SYSCALLS: &[&str] = &[
     "unshare",
     "userfaultfd",
 ];
+
+/// Container network wiring mode for [`CrunRuntime`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrunNetworkMode {
+    /// Fail-closed empty network namespace with zero interfaces (default for unit tests).
+    #[default]
+    Airgapped,
+    /// Per-sandbox Linux `netns` + `/30` `veth` pair + atomic `nftables` ruleset
+    /// with unconditional cloud IMDS (`169.254.169.254`) blocking, `mabox-proxy`
+    /// L7 egress, and `DirectTcp` ingress for Serverless Services.
+    VethNftables,
+    /// Shares the host network namespace (trusted single-tenant / local dev only).
+    Host,
+}
+
+impl CrunNetworkMode {
+    /// Canonical lowercase mode identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Airgapped => "airgapped",
+            Self::VethNftables => "veth",
+            Self::Host => "host",
+        }
+    }
+
+    /// Parses `MABOX_CRUN_NETWORK_MODE` (`airgapped`, `veth` / `veth_nftables`, or `host`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error on unrecognized mode names.
+    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+        let Some(value) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+            return Ok(Self::Airgapped);
+        };
+        match value.to_ascii_lowercase().as_str() {
+            "airgapped" | "none" => Ok(Self::Airgapped),
+            "veth" | "veth_nftables" | "veth-nftables" | "netns" | "tap" => Ok(Self::VethNftables),
+            "host" => Ok(Self::Host),
+            other => Err(format!(
+                "unsupported crun network mode {other:?}; use airgapped, veth, or host"
+            )),
+        }
+    }
+}
+
+/// Host execution backend for `crun` container networking (`ip` + `nft`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrunNetworkBackend {
+    /// Invokes native Linux `ip` and `nft` commands with rollback on failure.
+    #[default]
+    LinuxSystem,
+    /// Deterministic dry-run backend allocating `/30` subnets and rendering full
+    /// `nftables` rulesets without privileged host syscalls (portable to macOS/CI).
+    DryRun,
+}
+
+/// Live per-sandbox `veth` + `netns` + `nftables` attachment for a `crun` container.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CrunNetworkAttachment {
+    pub slot: u32,
+    pub netns_name: String,
+    pub netns_path: PathBuf,
+    pub host_veth: String,
+    pub container_veth: String,
+    pub host_ip: Ipv4Addr,
+    pub container_ip: Ipv4Addr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_port: Option<u16>,
+    pub imds_blocked: bool,
+    pub nft_table: String,
+    pub ruleset_path: PathBuf,
+}
+
+impl From<&VethSlotAttachment> for CrunNetworkAttachment {
+    fn from(att: &VethSlotAttachment) -> Self {
+        Self {
+            slot: att.slot,
+            netns_name: att.netns_name.clone(),
+            netns_path: att.netns_path.clone(),
+            host_veth: att.host_veth.clone(),
+            container_veth: att.container_veth.clone(),
+            host_ip: att.host_ip,
+            container_ip: att.container_ip,
+            proxy_port: att.proxy_port,
+            imds_blocked: att.imds_blocked,
+            nft_table: att.nft_table.clone(),
+            ruleset_path: att.ruleset_path.clone(),
+        }
+    }
+}
+
+/// Computes the deterministic `/30` point-to-point IPv4 pair `(host_ip, container_ip)`
+/// for a `crun` network slot (`1..=16_382`) inside `10.200.0.0/16`.
+///
+/// # Errors
+///
+/// Returns an error if `slot` is zero or exceeds [`MAX_CRUN_NET_SLOTS`].
+pub fn allocate_crun_slot_ips(slot: u32) -> Result<(Ipv4Addr, Ipv4Addr), String> {
+    if slot == 0 || slot > MAX_CRUN_NET_SLOTS {
+        return Err(format!(
+            "crun network slot {slot} out of range 1..={MAX_CRUN_NET_SLOTS}"
+        ));
+    }
+    let base = slot * 4;
+    let third = u8::try_from((base >> 8) & 0xff).unwrap_or(0);
+    let fourth = u8::try_from(base & 0xff).unwrap_or(0);
+    Ok((
+        Ipv4Addr::new(10, 200, third, fourth.saturating_add(1)),
+        Ipv4Addr::new(10, 200, third, fourth.saturating_add(2)),
+    ))
+}
+
+/// Renders an atomic `nftables` `inet` firewall ruleset for one `crun` container
+/// attached to `att`, enforcing:
+/// - anti-spoofing (`ip saddr != container_ip drop`),
+/// - **unconditional cloud IMDS (`169.254.169.254`, `169.254.0.0/16`, `fe80::/10`)
+///   blocking** even when `allow_private_ips` is enabled,
+/// - optional L7 `mabox-proxy` host access on `<host_ip>:<proxy_port>` while
+///   blocking all other container-to-host input,
+/// - anti-SSRF private CIDR filtering when `!policy.allow_private_ips`,
+/// - explicit L3 `NetworkRule` allow/deny rules, and
+/// - host-to-container ingress for `MaboxMux` (`DirectTcp`).
+///
+/// # Errors
+///
+/// Returns an error if any [`mabox_control::NetworkRule`] fails validation.
+#[allow(clippy::too_many_lines)]
+pub fn render_crun_nftables_ruleset(
+    att: &CrunNetworkAttachment,
+    policy: &NetworkPolicy,
+) -> Result<String, String> {
+    for rule in &policy.rules {
+        validate_network_rule(rule).map_err(|err| err.to_string())?;
+    }
+
+    let mut out = String::with_capacity(2048);
+    let table = &att.nft_table;
+    let veth = &att.host_veth;
+    let host_ip = att.host_ip;
+    let container_ip = att.container_ip;
+
+    let _ = writeln!(out, "table inet {table}");
+    let _ = writeln!(out, "delete table inet {table}");
+    let _ = writeln!(out, "table inet {table} {{");
+
+    // 1. Host INPUT chain: isolate host services from the container, allowing only
+    //    established traffic and the sandbox's dedicated mabox-proxy listener.
+    let _ = writeln!(out, "  chain input {{");
+    let _ = writeln!(out, "    type filter hook input priority 0; policy accept;");
+    let _ = writeln!(
+        out,
+        "    iifname \"{veth}\" ip saddr != {container_ip} drop"
+    );
+    let _ = writeln!(
+        out,
+        "    iifname \"{veth}\" ct state established,related accept"
+    );
+    if let Some(proxy_port) = att.proxy_port {
+        let _ = writeln!(
+            out,
+            "    iifname \"{veth}\" ip saddr {container_ip} ip daddr {host_ip} tcp dport {proxy_port} accept"
+        );
+    }
+    let _ = writeln!(out, "    iifname \"{veth}\" drop");
+    let _ = writeln!(out, "  }}");
+
+    // 2. FORWARD chain: anti-spoofing, unconditional IMDS block, anti-SSRF,
+    //    explicit L3 rules, and controlled egress/ingress.
+    let _ = writeln!(out, "  chain forward {{");
+    let _ = writeln!(
+        out,
+        "    type filter hook forward priority 0; policy accept;"
+    );
+    let _ = writeln!(
+        out,
+        "    iifname \"{veth}\" ip saddr != {container_ip} drop"
+    );
+    // Unconditional cloud metadata protection (GCP/AWS/Azure IMDS) — NEVER bypassable.
+    let _ = writeln!(out, "    iifname \"{veth}\" ip daddr 169.254.169.254 drop");
+    let _ = writeln!(out, "    iifname \"{veth}\" ip daddr 169.254.0.0/16 drop");
+    let _ = writeln!(out, "    iifname \"{veth}\" ip6 daddr fe80::/10 drop");
+
+    let _ = writeln!(
+        out,
+        "    iifname \"{veth}\" ct state established,related accept"
+    );
+    let _ = writeln!(
+        out,
+        "    oifname \"{veth}\" ct state established,related accept"
+    );
+    // Allow host-originated / edge-mux ingress into the container IP.
+    let _ = writeln!(out, "    oifname \"{veth}\" ip daddr {container_ip} accept");
+
+    if !policy.allow_private_ips {
+        for cidr in ANTI_SSRF_IPV4_CIDRS {
+            let _ = writeln!(out, "    iifname \"{veth}\" ip daddr {cidr} drop");
+        }
+        for cidr in ANTI_SSRF_IPV6_CIDRS {
+            let _ = writeln!(out, "    iifname \"{veth}\" ip6 daddr {cidr} drop");
+        }
+    }
+
+    for rule in &policy.rules {
+        let verdict = match rule.action {
+            NetworkAction::Allow => "accept",
+            NetworkAction::Deny => "drop",
+        };
+        let is_v6 = rule.cidr.contains(':');
+        let family = if is_v6 { "ip6" } else { "ip" };
+        let proto = rule.protocol.trim().to_ascii_lowercase();
+        let port_clause = if rule.port_start > 0 && matches!(proto.as_str(), "tcp" | "udp") {
+            let end = rule.port_end.max(rule.port_start);
+            if end == rule.port_start {
+                format!(" {proto} dport {}", rule.port_start)
+            } else {
+                format!(" {proto} dport {}-{end}", rule.port_start)
+            }
+        } else {
+            String::new()
+        };
+        match rule.direction {
+            NetworkDirection::Egress => {
+                let _ = writeln!(
+                    out,
+                    "    iifname \"{veth}\" {family} daddr {}{port_clause} {verdict}",
+                    rule.cidr
+                );
+            }
+            NetworkDirection::Ingress => {
+                let _ = writeln!(
+                    out,
+                    "    oifname \"{veth}\" {family} saddr {}{port_clause} {verdict}",
+                    rule.cidr
+                );
+            }
+        }
+    }
+
+    let allow_direct_egress =
+        policy.default_egress == NetworkAction::Allow && policy.allowed_hosts.is_empty();
+    if allow_direct_egress {
+        let _ = writeln!(out, "    iifname \"{veth}\" accept");
+    } else {
+        let _ = writeln!(out, "    iifname \"{veth}\" drop");
+    }
+    let _ = writeln!(out, "  }}");
+
+    // 3. NAT postrouting masquerade when direct egress is allowed.
+    if allow_direct_egress {
+        let _ = writeln!(out, "  chain postrouting {{");
+        let _ = writeln!(
+            out,
+            "    type nat hook postrouting priority srcnat; policy accept;"
+        );
+        let _ = writeln!(
+            out,
+            "    ip saddr {container_ip} oifname != \"{veth}\" masquerade"
+        );
+        let _ = writeln!(out, "  }}");
+    }
+
+    let _ = writeln!(out, "}}");
+    Ok(out)
+}
 
 /// Observational probe of host daemonless `crun` + `cgroup v2` readiness.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -142,10 +477,32 @@ pub struct CrunRuntimeConfig {
     pub crun_bin: PathBuf,
     /// Per-sandbox bundle & state working directory.
     pub work_dir: PathBuf,
-    /// Default extracted Linux rootfs directory cloned `CoW` for each sandbox.
+    /// Default extracted Linux rootfs directory used when `spec.image_ref` is
+    /// empty or remote OCI pulling is disabled.
     pub default_rootfs_dir: PathBuf,
-    /// Mount sandbox rootfs read-only with writable `/tmp` & `/workspace` (default `true`).
+    /// Mount sandbox rootfs read-only with writable `/tmp` & `/workspace`
+    /// (default `true` in `CrunRuntimeConfig::new`; `false` for general OCI/CI
+    /// overlayfs mode in production `mabox-node-agent`).
     pub read_only_rootfs: bool,
+    /// Use Linux `overlayfs` (`lowerdir` cached OCI image + per-sandbox `upperdir`)
+    /// when supported, falling back to `CoW` directory cloning otherwise.
+    pub use_overlayfs: bool,
+    /// Allow executing binaries inside `/tmp` (important for CI compilers/tests).
+    pub allow_tmp_exec: bool,
+    /// Automatically pull and cache remote OCI registry references (`python:3.12-slim`,
+    /// `ghcr.io/...`) via `mabox-oci`. Local `oci-layout://` and `cas://` tar
+    /// artifacts are always unpacked regardless of this flag.
+    pub pull_remote_oci_images: bool,
+    /// When `true`, launches the OCI image's `ENTRYPOINT`/`CMD` as PID 1 by
+    /// default even without `mabox.service_id`.
+    pub run_oci_entrypoint: bool,
+    /// Optional static Linux pause binary bind-mounted at `/.mabox/pause` for
+    /// `scratch`/`distroless`-safe Sandbox/CI keepalive without `/bin/sh`.
+    pub pause_bin: Option<PathBuf>,
+    /// Container networking mode (`Airgapped`, `VethNftables`, or `Host`).
+    pub network_mode: CrunNetworkMode,
+    /// Execution backend for `VethNftables` (`LinuxSystem` or `DryRun`).
+    pub network_backend: CrunNetworkBackend,
     /// Enforce default `seccomp-bpf` syscall deny-list (default `true`).
     pub enable_seccomp: bool,
     /// Enable isolated `user` namespace mapping (default `true`).
@@ -156,7 +513,8 @@ pub struct CrunRuntimeConfig {
     pub trusted_tenant_scope: Option<String>,
     /// Explicitly authorizes cross-tenant trusted internal clusters (ADR-014).
     pub allow_trusted_internal_cluster: bool,
-    /// Local development mode relaxes the cloud single-tenant scope lock.
+    /// Local development mode relaxes the cloud single-tenant scope lock and
+    /// permits `MountKind::HostPath`.
     pub local_dev: bool,
     /// Explicitly permits guest-side `/dev/fuse` inside isolated single-tenant
     /// `user` namespaces (`MABOX_CRUN_ALLOW_USERNS_FUSE=true`; default `false`
@@ -164,6 +522,27 @@ pub struct CrunRuntimeConfig {
     pub allow_userns_fuse: bool,
     /// Optional host-managed VFS manager for zero-credential `ObjectStore` mounts.
     pub vfs_manager: Option<Arc<SandboxVfsManager>>,
+    /// Optional secret values keyed by `secret_ref` (used by `mabox-proxy` for
+    /// zero-trust placeholder substitution without touching real host env/vaults).
+    pub secret_overrides: BTreeMap<String, String>,
+    /// Optional extra upstream CA PEM trusted by `mabox-proxy` (tests / internal PKI).
+    pub proxy_extra_upstream_ca_pem: Option<String>,
+    /// Optional DNS overrides for `mabox-proxy` (deterministic loopback tests).
+    pub proxy_dns_overrides: BTreeMap<String, IpAddr>,
+    /// Semantic host preset controlling overcommit, `cgroup v2` `memory.high`,
+    /// physical core pinning, and network slot pre-warming (`Balanced` by default).
+    pub host_preset: HostPreset,
+    /// Optional override for pre-warmed `(netns, veth)` slot pool size
+    /// (`None` uses the semantic `host_preset` default on `LinuxSystem`).
+    pub net_prewarm_slots: Option<usize>,
+    /// Optional override for SMT/NUMA physical core pinning (`None` inherits `host_preset`).
+    pub pin_physical_cores: Option<bool>,
+    /// Optional override for `cgroup v2` soft `memory.high` percentage (`0` disables;
+    /// `None` inherits `host_preset`).
+    pub cgroup_memory_high_pct: Option<u8>,
+    /// When `true` and `vfs_manager` is attached, attempts lazy `mabox-vfs`
+    /// `MountKind::OciImage` host-FUSE `lowerdir` before eager `mabox-oci` unpack.
+    pub prefer_lazy_oci_vfs: bool,
     /// Unified CAS `LayerStore`.
     pub storage: LayerStore,
 }
@@ -179,6 +558,13 @@ impl CrunRuntimeConfig {
             work_dir,
             default_rootfs_dir: default_rootfs_dir.into(),
             read_only_rootfs: true,
+            use_overlayfs: true,
+            allow_tmp_exec: false,
+            pull_remote_oci_images: false,
+            run_oci_entrypoint: false,
+            pause_bin: discover_pause_bin(),
+            network_mode: CrunNetworkMode::Airgapped,
+            network_backend: CrunNetworkBackend::LinuxSystem,
             enable_seccomp: true,
             enable_user_namespace: true,
             pids_limit: DEFAULT_PIDS_LIMIT,
@@ -187,6 +573,14 @@ impl CrunRuntimeConfig {
             local_dev: false,
             allow_userns_fuse: false,
             vfs_manager: None,
+            secret_overrides: BTreeMap::new(),
+            proxy_extra_upstream_ca_pem: None,
+            proxy_dns_overrides: BTreeMap::new(),
+            host_preset: HostPreset::Balanced,
+            net_prewarm_slots: None,
+            pin_physical_cores: None,
+            cgroup_memory_high_pct: None,
+            prefer_lazy_oci_vfs: false,
             storage,
         }
     }
@@ -215,6 +609,25 @@ impl CrunRuntimeConfig {
             && (self.trusted_tenant_scope.is_some() || self.local_dev)
     }
 
+    /// Creates a production general-OCI / CI / HTTP Serverless configuration
+    /// suitable for per-tenant dedicated Cloud VMs (`overlayfs` writable upperdir,
+    /// remote OCI image pull, `/tmp` exec enabled for CI, and `VethNftables`
+    /// networking with unconditional cloud IMDS blocking).
+    #[must_use]
+    pub fn for_per_tenant_cloud_oci(
+        work_dir: impl Into<PathBuf>,
+        default_rootfs_dir: impl Into<PathBuf>,
+        tenant_scope: impl Into<String>,
+    ) -> Self {
+        Self::new(work_dir, default_rootfs_dir)
+            .with_trusted_tenant_scope(tenant_scope)
+            .with_read_only_rootfs(false)
+            .with_overlayfs(true)
+            .with_allow_tmp_exec(true)
+            .with_pull_remote_oci_images(true)
+            .with_network_mode(CrunNetworkMode::VethNftables)
+    }
+
     /// Pins this node's `crun` runtime exclusively to a single `tenant`.
     #[must_use]
     pub fn with_trusted_tenant_scope(mut self, tenant: impl Into<String>) -> Self {
@@ -235,6 +648,114 @@ impl CrunRuntimeConfig {
         self.crun_bin = bin.into();
         self
     }
+
+    /// Configures whether the container rootfs is mounted strictly read-only.
+    #[must_use]
+    pub const fn with_read_only_rootfs(mut self, read_only: bool) -> Self {
+        self.read_only_rootfs = read_only;
+        self
+    }
+
+    /// Configures whether Linux `overlayfs` is preferred over directory `CoW` clones.
+    #[must_use]
+    pub const fn with_overlayfs(mut self, enabled: bool) -> Self {
+        self.use_overlayfs = enabled;
+        self
+    }
+
+    /// Configures whether `/tmp` allows executing compiled/staged binaries (CI workloads).
+    #[must_use]
+    pub const fn with_allow_tmp_exec(mut self, allow: bool) -> Self {
+        self.allow_tmp_exec = allow;
+        self
+    }
+
+    /// Enables or disables automatic pulling of remote OCI registry images via `mabox-oci`.
+    #[must_use]
+    pub const fn with_pull_remote_oci_images(mut self, enabled: bool) -> Self {
+        self.pull_remote_oci_images = enabled;
+        self
+    }
+
+    /// Configures whether OCI `ENTRYPOINT`/`CMD` runs as PID 1 by default.
+    #[must_use]
+    pub const fn with_run_oci_entrypoint(mut self, enabled: bool) -> Self {
+        self.run_oci_entrypoint = enabled;
+        self
+    }
+
+    /// Sets the optional static pause helper binary for `scratch`/`distroless` keepalive.
+    #[must_use]
+    pub fn with_pause_bin(mut self, bin: impl Into<PathBuf>) -> Self {
+        self.pause_bin = Some(bin.into());
+        self
+    }
+
+    /// Selects the container network wiring mode (`Airgapped`, `VethNftables`, or `Host`).
+    #[must_use]
+    pub const fn with_network_mode(mut self, mode: CrunNetworkMode) -> Self {
+        self.network_mode = mode;
+        self
+    }
+
+    /// Selects the network execution backend (`LinuxSystem` or `DryRun`).
+    #[must_use]
+    pub const fn with_network_backend(mut self, backend: CrunNetworkBackend) -> Self {
+        self.network_backend = backend;
+        self
+    }
+
+    /// Adds a secret value override used by built-in `mabox-proxy` substitution.
+    #[must_use]
+    pub fn with_secret_override(
+        mut self,
+        secret_ref: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        self.secret_overrides
+            .insert(secret_ref.into(), value.into());
+        self
+    }
+
+    /// Sets the semantic [`HostPreset`] (`Balanced`, `AgentDensity`, `CiDedicated`).
+    #[must_use]
+    pub const fn with_host_preset(mut self, preset: HostPreset) -> Self {
+        self.host_preset = preset;
+        self
+    }
+
+    /// Overrides the pre-warmed `(netns, veth)` slot pool size.
+    #[must_use]
+    pub const fn with_net_prewarm_slots(mut self, slots: usize) -> Self {
+        self.net_prewarm_slots = Some(slots);
+        self
+    }
+
+    /// Enables or disables SMT/NUMA physical CPU core pinning (`cpuset.cpus` / `cpuset.mems`).
+    #[must_use]
+    pub const fn with_pin_physical_cores(mut self, enabled: bool) -> Self {
+        self.pin_physical_cores = Some(enabled);
+        self
+    }
+
+    /// Overrides the `cgroup v2` soft `memory.high` watermark percentage (`0` disables).
+    #[must_use]
+    pub const fn with_cgroup_memory_high_pct(mut self, pct: u8) -> Self {
+        self.cgroup_memory_high_pct = Some(pct);
+        self
+    }
+
+    /// Enables lazy `mabox-vfs` `MountKind::OciImage` `lowerdir` mounting when
+    /// `vfs_manager` is configured (falls back transparently to eager `mabox-oci`).
+    #[must_use]
+    pub const fn with_prefer_lazy_oci_vfs(mut self, enabled: bool) -> Self {
+        self.prefer_lazy_oci_vfs = enabled;
+        self
+    }
+}
+
+pub(crate) fn discover_pause_bin() -> Option<PathBuf> {
+    discover_static_pause_bin(None)
 }
 
 /// Errors produced by [`CrunRuntime`].
@@ -244,6 +765,7 @@ pub enum CrunRuntimeError {
     Config(String),
     Io(io::Error),
     Storage(StorageError),
+    Proxy(ProxyError),
     CommandFailed {
         subcommand: String,
         exit_code: Option<i32>,
@@ -261,6 +783,7 @@ impl fmt::Display for CrunRuntimeError {
             Self::Config(msg) => write!(formatter, "crun config error: {msg}"),
             Self::Io(err) => write!(formatter, "crun I/O error: {err}"),
             Self::Storage(err) => write!(formatter, "crun storage error: {err}"),
+            Self::Proxy(err) => write!(formatter, "crun proxy error: {err}"),
             Self::CommandFailed {
                 subcommand,
                 exit_code,
@@ -293,9 +816,40 @@ impl From<StorageError> for CrunRuntimeError {
     }
 }
 
+impl From<ProxyError> for CrunRuntimeError {
+    fn from(err: ProxyError) -> Self {
+        Self::Proxy(err)
+    }
+}
+
+/// Extra runtime-resolved OCI overrides fed into [`build_crun_oci_spec_json_with_options`].
+#[derive(Clone, Debug, Default)]
+pub struct CrunSpecOverrides {
+    /// OCI image metadata (`ENTRYPOINT`, `CMD`, `ENV`, `WORKDIR`, `USER`).
+    pub oci_metadata: TemplateOciMetadata,
+    /// Optional host rootfs directory (used to detect `/bin/sh` and resolve `/etc/passwd` users).
+    pub rootfs_dir: Option<PathBuf>,
+    /// Additional OCI mount entries (`Volume`, `Memory`, `Shadow`, pause helper, etc.).
+    pub extra_mounts: Vec<Value>,
+    /// Additional environment variables (e.g. `mabox-proxy` `HTTP_PROXY`/`SSL_CERT_FILE`).
+    pub extra_env: BTreeMap<String, String>,
+    /// Optional pre-created Linux network namespace path (for `VethNftables`).
+    pub netns_path: Option<PathBuf>,
+    /// When `true`, omits the `network` namespace to share the host stack (`CrunNetworkMode::Host`).
+    pub share_host_network: bool,
+    /// Host-managed VFS bind mounts (`nosuid,nodev,rslave`, ADR-015 §5).
+    pub extra_vfs_binds: Vec<PreparedHostVfsBind>,
+    /// Optional SMT/NUMA pinned logical CPU list (`linux.resources.cpu.cpus`).
+    pub cpuset_cpus: Option<String>,
+    /// Optional NUMA memory node list (`linux.resources.cpu.mems`).
+    pub cpuset_mems: Option<String>,
+    /// Optional `cgroup v2` soft memory high watermark (`linux.resources.unified["memory.high"]`).
+    pub memory_high_bytes: Option<u64>,
+}
+
 /// Builds a hardened OCI Runtime Spec v1.0.2 `config.json` tailored for
 /// daemonless `crun` with `cgroup v2`, dropped `CAP_ALL`, `noNewPrivileges`,
-/// read-only rootfs, masked kernel paths, and `seccomp-bpf` syscall filtering.
+/// masked kernel paths, and `seccomp-bpf` syscall filtering.
 #[must_use]
 pub fn build_hardened_crun_oci_spec_json(
     sandbox_id: &str,
@@ -304,13 +858,13 @@ pub fn build_hardened_crun_oci_spec_json(
     cfg: &CrunRuntimeConfig,
     workspace_host_dir: Option<&Path>,
 ) -> Value {
-    build_hardened_crun_oci_spec_json_with_mounts(
+    build_crun_oci_spec_json_with_options(
         sandbox_id,
         spec,
         policy,
         cfg,
         workspace_host_dir,
-        &[],
+        &CrunSpecOverrides::default(),
     )
 }
 
@@ -318,7 +872,6 @@ pub fn build_hardened_crun_oci_spec_json(
 /// host-managed VFS bind mounts (`nosuid,nodev,rslave`) and optional trusted
 /// single-tenant `userns` `/dev/fuse` exposure (ADR-015 §5).
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn build_hardened_crun_oci_spec_json_with_mounts(
     sandbox_id: &str,
     spec: &SandboxSpec,
@@ -326,6 +879,35 @@ pub fn build_hardened_crun_oci_spec_json_with_mounts(
     cfg: &CrunRuntimeConfig,
     workspace_host_dir: Option<&Path>,
     extra_vfs_binds: &[PreparedHostVfsBind],
+) -> Value {
+    let overrides = CrunSpecOverrides {
+        extra_vfs_binds: extra_vfs_binds.to_vec(),
+        ..CrunSpecOverrides::default()
+    };
+    build_crun_oci_spec_json_with_options(
+        sandbox_id,
+        spec,
+        policy,
+        cfg,
+        workspace_host_dir,
+        &overrides,
+    )
+}
+
+/// Builds a full OCI Runtime Spec v1.0.2 `config.json` for `crun` incorporating
+/// parsed OCI image metadata (`ENTRYPOINT`/`CMD`/`ENV`/`WORKDIR`/`USER`),
+/// `scratch`/`distroless`-safe PID 1 keepalive, `policy.mounts`, host-managed
+/// VFS binds (ADR-015), `mabox-proxy` environment variables, and optional
+/// `veth` `netns` attachment.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn build_crun_oci_spec_json_with_options(
+    sandbox_id: &str,
+    spec: &SandboxSpec,
+    policy: &SandboxPolicy,
+    cfg: &CrunRuntimeConfig,
+    workspace_host_dir: Option<&Path>,
+    overrides: &CrunSpecOverrides,
 ) -> Value {
     let millicores = effective_cpu_millicores(spec.vcpu_count, policy.cpu_millicores);
     let cpu_quota = u64::from(millicores).saturating_mul(100);
@@ -336,12 +918,26 @@ pub fn build_hardened_crun_oci_spec_json_with_mounts(
         "PATH".to_owned(),
         "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_owned(),
     );
+    // 1) Base OCI image ENV
+    for (k, v) in &overrides.oci_metadata.env {
+        env_map.insert(k.clone(), v.clone());
+    }
     env_map.insert("MABOX_SANDBOX_ID".to_owned(), sandbox_id.to_owned());
     env_map.insert("MABOX_ISOLATION_CLASS".to_owned(), "container".to_owned());
+    if let Some(service_port) = policy.labels.get("mabox.service_port") {
+        env_map
+            .entry("PORT".to_owned())
+            .or_insert_with(|| service_port.clone());
+    }
+    // 2) Policy / template ENV overrides
     for (k, v) in &policy.template_env {
         env_map.insert(k.clone(), v.clone());
     }
-    // Zero-trust: inject ONLY secret placeholders (real secret values remain in mabox-proxy).
+    // 3) Proxy ENV (HTTP_PROXY/HTTPS_PROXY/SSL_CERT_FILE/...)
+    for (k, v) in &overrides.extra_env {
+        env_map.insert(k.clone(), v.clone());
+    }
+    // 4) Zero-trust: inject ONLY secret placeholders (real secret values remain in mabox-proxy).
     for secret in &policy.secrets {
         env_map.insert(secret.env_name.clone(), secret.placeholder.clone());
     }
@@ -353,7 +949,15 @@ pub fn build_hardened_crun_oci_spec_json_with_mounts(
     let cwd = policy
         .template_workdir
         .clone()
+        .or_else(|| overrides.oci_metadata.working_dir.clone())
+        .filter(|dir| dir.starts_with('/'))
         .unwrap_or_else(|| "/workspace".to_owned());
+
+    let tmp_opts: Vec<&str> = if cfg.allow_tmp_exec {
+        vec!["nosuid", "nodev", "mode=1777", "size=524288k"]
+    } else {
+        vec!["nosuid", "nodev", "noexec", "mode=1777", "size=262144k"]
+    };
 
     let mut mounts = vec![
         json!({
@@ -372,7 +976,7 @@ pub fn build_hardened_crun_oci_spec_json_with_mounts(
             "destination": "/tmp",
             "type": "tmpfs",
             "source": "tmpfs",
-            "options": ["nosuid", "nodev", "noexec", "mode=1777", "size=262144k"]
+            "options": tmp_opts
         }),
     ];
     if let Some(ws_dir) = workspace_host_dir {
@@ -383,7 +987,7 @@ pub fn build_hardened_crun_oci_spec_json_with_mounts(
             "options": ["rbind", "rw", "nosuid", "nodev"]
         }));
     }
-    for vfs_bind in extra_vfs_binds {
+    for vfs_bind in &overrides.extra_vfs_binds {
         let rw_flag = if vfs_bind.read_only { "ro" } else { "rw" };
         mounts.push(json!({
             "destination": vfs_bind.guest_mount_path,
@@ -393,31 +997,71 @@ pub fn build_hardened_crun_oci_spec_json_with_mounts(
         }));
     }
 
+    let (process_args, pause_mount) = resolve_crun_process_args(
+        policy,
+        cfg,
+        &overrides.oci_metadata,
+        overrides.rootfs_dir.as_deref(),
+    );
+    if let Some(pm) = pause_mount {
+        mounts.push(pm);
+    }
+    mounts.extend(overrides.extra_mounts.iter().cloned());
+
+    let (uid, gid) = resolve_oci_user_uid_gid(
+        overrides.oci_metadata.user.as_deref(),
+        overrides.rootfs_dir.as_deref(),
+    );
+
     let mut namespaces = vec![
         json!({ "type": "pid" }),
         json!({ "type": "ipc" }),
         json!({ "type": "uts" }),
         json!({ "type": "mount" }),
-        json!({ "type": "network" }),
     ];
+    if !overrides.share_host_network {
+        if let Some(netns_path) = &overrides.netns_path {
+            namespaces.push(json!({
+                "type": "network",
+                "path": netns_path.display().to_string()
+            }));
+        } else {
+            namespaces.push(json!({ "type": "network" }));
+        }
+    }
     if cfg.enable_user_namespace {
         namespaces.push(json!({ "type": "user" }));
     }
 
+    let mut cpu_resources = json!({
+        "quota": cpu_quota,
+        "period": CFS_PERIOD_US
+    });
+    if let Some(cpus) = &overrides.cpuset_cpus {
+        cpu_resources["cpus"] = json!(cpus);
+    }
+    if let Some(mems) = &overrides.cpuset_mems {
+        cpu_resources["mems"] = json!(mems);
+    }
+
+    let mut resources = json!({
+        "cpu": cpu_resources,
+        "memory": {
+            "limit": mem_bytes
+        },
+        "pids": {
+            "limit": cfg.pids_limit.max(32)
+        }
+    });
+    if let Some(high_bytes) = overrides.memory_high_bytes {
+        resources["unified"] = json!({
+            "memory.high": high_bytes.to_string()
+        });
+    }
+
     let mut linux = json!({
         "namespaces": namespaces,
-        "resources": {
-            "cpu": {
-                "quota": cpu_quota,
-                "period": CFS_PERIOD_US
-            },
-            "memory": {
-                "limit": mem_bytes
-            },
-            "pids": {
-                "limit": cfg.pids_limit.max(32)
-            }
-        },
+        "resources": resources,
         "maskedPaths": [
             "/proc/acpi",
             "/proc/asound",
@@ -485,8 +1129,8 @@ pub fn build_hardened_crun_oci_spec_json_with_mounts(
         "ociVersion": "1.0.2",
         "process": {
             "terminal": false,
-            "user": { "uid": 0, "gid": 0 },
-            "args": ["/bin/sh", "-c", "trap 'exit 0' TERM INT; while :; do sleep 60; done"],
+            "user": { "uid": uid, "gid": gid },
+            "args": process_args,
             "env": env_vec,
             "cwd": cwd,
             "noNewPrivileges": true,
@@ -511,12 +1155,147 @@ pub fn build_hardened_crun_oci_spec_json_with_mounts(
     })
 }
 
+fn resolve_crun_process_args(
+    policy: &SandboxPolicy,
+    cfg: &CrunRuntimeConfig,
+    oci_meta: &TemplateOciMetadata,
+    rootfs_dir: Option<&Path>,
+) -> (Vec<String>, Option<Value>) {
+    // 1. Explicit service command override label (JSON array of strings).
+    if let Some(raw_cmd) = policy.labels.get("mabox.service_cmd_json")
+        && let Ok(parsed) = serde_json::from_str::<Vec<String>>(raw_cmd)
+        && !parsed.is_empty()
+    {
+        return (parsed, None);
+    }
+
+    let mut oci_argv = Vec::new();
+    oci_argv.extend(oci_meta.entrypoint.iter().cloned());
+    oci_argv.extend(oci_meta.cmd.iter().cloned());
+
+    let wants_service_entrypoint = cfg.run_oci_entrypoint
+        || policy.labels.contains_key("mabox.service_id")
+        || policy
+            .labels
+            .get("mabox.run_oci_entrypoint")
+            .is_some_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+            });
+
+    // 2. Serverless Service / explicit OCI entrypoint execution.
+    if wants_service_entrypoint && !oci_argv.is_empty() {
+        return (oci_argv, None);
+    }
+
+    // 3. Sandbox / CI keepalive: prefer a static pause binary when configured so
+    //    `scratch` / `distroless` / `alpine` images without `/bin/sh` launch cleanly.
+    //    Skip dynamically-linked host Linux ELF binaries (`PT_INTERP` present)
+    //    when mounting into arbitrary guest rootfs images (e.g. musl Alpine or
+    //    scratch lacks `/lib64/ld-linux-x86-64.so.2`).
+    if let Some(pause_bin) = cfg.pause_bin.as_deref()
+        && pause_bin.is_file()
+        && !is_dynamically_linked_linux_elf(pause_bin)
+    {
+        let mount = json!({
+            "destination": CRUN_PAUSE_GUEST_PATH,
+            "type": "bind",
+            "source": pause_bin.display().to_string(),
+            "options": ["bind", "ro", "nosuid", "nodev"]
+        });
+        return (vec![CRUN_PAUSE_GUEST_PATH.to_owned()], Some(mount));
+    }
+
+    // 4. If rootfs lacks `/bin/sh` (e.g. distroless/scratch) and OCI specifies an
+    //    ENTRYPOINT/CMD, run the OCI argv instead of failing on missing `/bin/sh`.
+    let has_shell = rootfs_dir.is_none_or(|dir| dir.join("bin/sh").exists());
+    if !has_shell && !oci_argv.is_empty() {
+        return (oci_argv, None);
+    }
+
+    (
+        vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            "trap 'exit 0' TERM INT; while :; do sleep 60; done".to_owned(),
+        ],
+        None,
+    )
+}
+
+pub(crate) fn resolve_oci_user_uid_gid(
+    user_spec: Option<&str>,
+    rootfs_dir: Option<&Path>,
+) -> (u32, u32) {
+    let Some(raw) = user_spec.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (0, 0);
+    };
+    let (user_part, group_part) = match raw.split_once(':') {
+        Some((u, g)) => (u.trim(), Some(g.trim())),
+        None => (raw, None),
+    };
+    let parsed_uid = user_part.parse::<u32>().ok();
+    let parsed_gid = group_part.and_then(|g| g.parse::<u32>().ok());
+    if let Some(uid) = parsed_uid {
+        return (uid, parsed_gid.unwrap_or(uid));
+    }
+    if let Some(dir) = rootfs_dir
+        && let Ok(passwd) = fs::read_to_string(dir.join("etc/passwd"))
+    {
+        for line in passwd.lines() {
+            let mut fields = line.split(':');
+            let Some(name) = fields.next() else { continue };
+            if name == user_part {
+                let _pw = fields.next();
+                let uid = fields
+                    .next()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(0);
+                let gid = parsed_gid
+                    .or_else(|| fields.next().and_then(|s| s.parse::<u32>().ok()))
+                    .unwrap_or(uid);
+                return (uid, gid);
+            }
+        }
+    }
+    (0, parsed_gid.unwrap_or(0))
+}
+
 #[derive(Clone, Debug)]
+struct CrunActiveExec {
+    request_id: u64,
+    exec_id: Option<String>,
+    pid: u32,
+    program: String,
+    started_unix_ms: u64,
+}
+
+struct CrunExecGuard {
+    active_execs: Arc<Mutex<HashMap<String, CrunActiveExec>>>,
+    key: String,
+}
+
+impl Drop for CrunExecGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.active_execs.lock() {
+            guard.remove(&self.key);
+        }
+    }
+}
+
+#[derive(Debug)]
 struct CrunSandboxEntry {
     bundle_dir: PathBuf,
     rootfs_dir: PathBuf,
+    image_ref: String,
+    overlay_mounted: bool,
+    network: Option<VethSlotAttachment>,
+    share_host_network: bool,
+    proxy_handle: Option<ProxyServerHandle>,
+    pinned_cpus: Option<PinnedEngineCpus>,
     paused: bool,
     started_unix_ms: u64,
+    active_execs: Arc<Mutex<HashMap<String, CrunActiveExec>>>,
+    writable_volumes: Vec<(String, PathBuf)>,
 }
 
 /// Lock-free concurrent handle for exec and confined host-side FS RPCs on one
@@ -528,6 +1307,7 @@ pub struct CrunExecHandle {
     state_root: PathBuf,
     rootfs_dir: PathBuf,
     vfs_manager: Option<Arc<SandboxVfsManager>>,
+    active_execs: Arc<Mutex<HashMap<String, CrunActiveExec>>>,
 }
 
 impl CrunExecHandle {
@@ -537,6 +1317,23 @@ impl CrunExecHandle {
     ///
     /// Returns [`CrunRuntimeError`] on process spawn error.
     pub fn exec(&self, request: &ExecRequest) -> Result<GuestExecResult, CrunRuntimeError> {
+        let mut noop = |_: GuestOutputStream, _: &[u8]| {};
+        self.exec_streaming(request, None, &mut noop)
+    }
+
+    /// Executes one command inside the container via `crun exec`, streaming
+    /// live stdout/stderr chunks to `on_chunk` as bytes arrive while tracking
+    /// the active child PID for [`Self::list_processes`] and [`Self::signal_exec`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrunRuntimeError`] on process spawn or wait error.
+    pub fn exec_streaming(
+        &self,
+        request: &ExecRequest,
+        exec_id: Option<&str>,
+        on_chunk: &mut dyn FnMut(GuestOutputStream, &[u8]),
+    ) -> Result<GuestExecResult, CrunRuntimeError> {
         let mut cmd = Command::new(&self.crun_bin);
         cmd.arg("--root").arg(&self.state_root).arg("exec");
         if let Some(cwd) = &request.cwd {
@@ -551,47 +1348,98 @@ impl CrunExecHandle {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let output: Output = cmd.output()?;
-        Ok(GuestExecResult {
-            stdout: output.stdout,
-            stderr: output.stderr,
-            exit_code: output.status.code().unwrap_or(1),
-        })
+
+        let child = cmd.spawn()?;
+        let pid = child.id();
+        let key = exec_id.map_or_else(|| format!("req:{}", request.request_id), ToOwned::to_owned);
+        let started_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        {
+            let mut guard = self
+                .active_execs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.insert(
+                key.clone(),
+                CrunActiveExec {
+                    request_id: request.request_id,
+                    exec_id: exec_id.map(ToOwned::to_owned),
+                    pid,
+                    program: request.program.clone(),
+                    started_unix_ms,
+                },
+            );
+        }
+        let _guard = CrunExecGuard {
+            active_execs: Arc::clone(&self.active_execs),
+            key,
+        };
+
+        Ok(stream_child_output(child, on_chunk)?)
     }
 
-    /// Executes one command inside the container via `crun exec`, streaming
-    /// captured stdout/stderr chunks to `on_chunk`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CrunRuntimeError`] on process spawn error.
-    pub fn exec_streaming(
-        &self,
-        request: &ExecRequest,
-        _exec_id: Option<&str>,
-        on_chunk: &mut dyn FnMut(GuestOutputStream, &[u8]),
-    ) -> Result<GuestExecResult, CrunRuntimeError> {
-        let res = self.exec(request)?;
-        if !res.stdout.is_empty() {
-            on_chunk(GuestOutputStream::Stdout, &res.stdout);
-        }
-        if !res.stderr.is_empty() {
-            on_chunk(GuestOutputStream::Stderr, &res.stderr);
-        }
-        Ok(res)
-    }
-
-    /// Sends a POSIX signal to the container process via `crun kill`.
+    /// Sends a POSIX signal to a targeted active `crun exec` child process
+    /// (when `exec_id` or `target_request_id` is supplied), or to the container
+    /// PID 1 via `crun kill` when no specific exec target is named.
     ///
     /// # Errors
     ///
     /// Never fails hard if the process already exited; returns delivery status.
     pub fn signal_exec(
         &self,
-        _target_request_id: Option<u64>,
-        _exec_id: Option<&str>,
+        target_request_id: Option<u64>,
+        exec_id: Option<&str>,
         signal: ExecSignal,
     ) -> Result<GuestExecSignalResult, CrunRuntimeError> {
+        if exec_id.is_some() || target_request_id.is_some() {
+            let target_pid = {
+                let guard = self
+                    .active_execs
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(eid) = exec_id {
+                    guard.get(eid).map(|e| e.pid)
+                } else {
+                    target_request_id
+                        .and_then(|rid| guard.values().find(|e| e.request_id == rid).map(|e| e.pid))
+                }
+            };
+            let Some(pid) = target_pid else {
+                return Ok(GuestExecSignalResult {
+                    delivered: false,
+                    pid: None,
+                });
+            };
+            #[cfg(unix)]
+            {
+                let sig = match signal {
+                    ExecSignal::Interrupt => nix::sys::signal::Signal::SIGINT,
+                    ExecSignal::Terminate => nix::sys::signal::Signal::SIGTERM,
+                    ExecSignal::Kill => nix::sys::signal::Signal::SIGKILL,
+                    ExecSignal::Hangup => nix::sys::signal::Signal::SIGHUP,
+                    ExecSignal::Quit => nix::sys::signal::Signal::SIGQUIT,
+                    ExecSignal::Usr1 => nix::sys::signal::Signal::SIGUSR1,
+                    ExecSignal::Usr2 => nix::sys::signal::Signal::SIGUSR2,
+                };
+                let raw_pid = i32::try_from(pid).unwrap_or(i32::MAX);
+                let delivered =
+                    nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw_pid), sig).is_ok();
+                return Ok(GuestExecSignalResult {
+                    delivered,
+                    pid: delivered.then_some(pid),
+                });
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (pid, signal);
+                return Ok(GuestExecSignalResult {
+                    delivered: false,
+                    pid: None,
+                });
+            }
+        }
+
         let sig_name = match signal {
             ExecSignal::Interrupt => "SIGINT",
             ExecSignal::Terminate => "SIGTERM",
@@ -618,13 +1466,28 @@ impl CrunExecHandle {
         })
     }
 
-    /// Lists active processes currently tracked for this `crun` sandbox.
+    /// Lists active `crun exec` processes currently running in this sandbox.
     ///
     /// # Errors
     ///
-    /// Returns [`CrunRuntimeError`] only on unexpected probe failures.
+    /// Never fails; returns an ordered snapshot of active tracked processes.
     pub fn list_processes(&self) -> Result<Vec<ActiveExecProcess>, CrunRuntimeError> {
-        Ok(Vec::new())
+        let guard = self
+            .active_execs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut out: Vec<ActiveExecProcess> = guard
+            .values()
+            .map(|entry| ActiveExecProcess {
+                request_id: entry.request_id,
+                exec_id: entry.exec_id.clone(),
+                pid: entry.pid,
+                program: entry.program.clone(),
+                started_unix_ms: entry.started_unix_ms,
+            })
+            .collect();
+        out.sort_by_key(|p| p.started_unix_ms);
+        Ok(out)
     }
 
     /// Reads a file inside the container rootfs with strict symlink confinement.
@@ -905,16 +1768,33 @@ impl CrunExecHandle {
     }
 }
 
+type PreparedPolicyMounts = (Vec<Value>, Vec<(String, PathBuf)>);
+
+struct ResolvedCrunImage {
+    rootfs_dir: PathBuf,
+    oci_metadata: TemplateOciMetadata,
+}
+
+#[derive(Default)]
+struct StartedCrunProxy {
+    handle: Option<ProxyServerHandle>,
+    env: BTreeMap<String, String>,
+    port: Option<u16>,
+}
+
 /// Production daemonless hardened Linux OCI container runtime (`crun`).
 #[derive(Debug)]
 pub struct CrunRuntime {
     config: CrunRuntimeConfig,
     state_root: PathBuf,
+    platform: EnginePlatform,
     sandboxes: Arc<Mutex<HashMap<String, CrunSandboxEntry>>>,
+    last_volume_syncs: HashMap<String, Vec<(String, String)>>,
 }
 
 impl CrunRuntime {
-    /// Creates a new [`CrunRuntime`], initializing its bundle and `crun` state directories.
+    /// Creates a new [`CrunRuntime`], initializing its bundle, OCI cache,
+    /// `crun` state directories, and shared [`EnginePlatform`].
     ///
     /// # Errors
     ///
@@ -922,12 +1802,110 @@ impl CrunRuntime {
     pub fn new(config: CrunRuntimeConfig) -> Result<Self, CrunRuntimeError> {
         let state_root = config.work_dir.join("crun-state");
         fs::create_dir_all(config.work_dir.join("bundles"))?;
+        fs::create_dir_all(config.work_dir.join("oci-cache"))?;
         fs::create_dir_all(&state_root)?;
+
+        let mut platform_cfg = EnginePlatformConfig::new(
+            "crun",
+            RuntimeBackendKind::Crun,
+            &config.work_dir,
+            config.storage.clone(),
+        );
+        platform_cfg.host_preset = config.host_preset;
+        platform_cfg.pin_physical_cores = config.pin_physical_cores;
+        platform_cfg.cgroup_memory_high_pct = config.cgroup_memory_high_pct;
+
+        let pool_backend = match config.network_backend {
+            CrunNetworkBackend::LinuxSystem => VethPoolBackend::LinuxSystem,
+            CrunNetworkBackend::DryRun => VethPoolBackend::DryRun,
+        };
+        let preset_resolved = crate::engine_kit::EngineHostPresetConfig::resolve(
+            RuntimeBackendKind::Crun,
+            config.host_preset,
+        );
+        let prewarm_target = config.net_prewarm_slots.unwrap_or_else(|| {
+            if config.network_mode == CrunNetworkMode::VethNftables
+                && config.network_backend == CrunNetworkBackend::LinuxSystem
+            {
+                preset_resolved.net_prewarm_slots
+            } else {
+                0
+            }
+        });
+        platform_cfg.net_pool = Some(VethPoolConfig::for_crun(pool_backend, prewarm_target));
+        let platform = EnginePlatform::new(platform_cfg);
+
         Ok(Self {
             config,
             state_root,
+            platform,
             sandboxes: Arc::new(Mutex::new(HashMap::new())),
+            last_volume_syncs: HashMap::new(),
         })
+    }
+
+    /// Returns the shared [`EnginePlatform`] powering this runtime.
+    #[must_use]
+    pub const fn platform(&self) -> &EnginePlatform {
+        &self.platform
+    }
+
+    /// Returns live [`VethSlotPoolStats`] for this runtime's pre-warmed network pool.
+    #[must_use]
+    pub fn net_pool_stats(&self) -> Option<VethSlotPoolStats> {
+        self.platform.net_pool().map(|p| p.stats())
+    }
+
+    /// Waits for all queued background async CAS uploads (volumes & disk
+    /// snapshots) to finish replicating to remote object storage.
+    pub fn flush_async_uploads(&self, timeout: Duration) -> bool {
+        self.platform.flush_async_uploads(timeout)
+    }
+
+    /// Triggers proactive Linux 6.1+ `cgroup v2` `memory.reclaim` for `id` if
+    /// its cgroup path is resolvable (container equivalent of `virtio-balloon`).
+    pub fn reclaim_memory(&self, id: &SandboxId, reclaim_bytes: u64) -> bool {
+        let Some(pid) = self.query_crun_container_pid(id.as_str()) else {
+            return false;
+        };
+        let Ok(cgroup_raw) = fs::read_to_string(format!("/proc/{pid}/cgroup")) else {
+            return false;
+        };
+        let Some(rel) = cgroup_raw
+            .lines()
+            .find_map(|line| line.strip_prefix("0::"))
+            .map(|p| p.trim().trim_start_matches('/'))
+            .filter(|p| !p.is_empty())
+        else {
+            return false;
+        };
+        let cgroup_dir = Path::new("/sys/fs/cgroup").join(rel);
+        trigger_cgroup_v2_memory_reclaim(&cgroup_dir, reclaim_bytes)
+    }
+
+    /// Returns the root working directory hosting bundles and OCI caches.
+    #[must_use]
+    pub fn work_dir(&self) -> &Path {
+        &self.config.work_dir
+    }
+
+    /// Takes any `(volume_id, storage_digest_hex)` CAS sync results published
+    /// when `id` paused or was destroyed.
+    #[must_use]
+    pub fn take_last_volume_syncs(&mut self, id: &SandboxId) -> Vec<(String, String)> {
+        self.last_volume_syncs
+            .remove(id.as_str())
+            .unwrap_or_default()
+    }
+
+    /// Removes one local directory-backed persistent volume from `<work_dir>/volumes/`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrunRuntimeError::Io`] if deletion fails.
+    pub fn remove_volume(&mut self, volume_id: &str) -> Result<(), CrunRuntimeError> {
+        storage_mounts::remove_local_volume_dir(&self.config.work_dir, volume_id)?;
+        Ok(())
     }
 
     /// Enforces ADR-014 fail-closed container tenant admission before starting a sandbox.
@@ -954,6 +1932,40 @@ impl CrunRuntime {
         ))
     }
 
+    /// Returns the live [`SandboxIngressTarget`] (`DirectTcp`) for `id` so
+    /// `mabox-edge-proxy` / `MaboxMux` can route HTTP/WebSocket Serverless
+    /// traffic directly to the container's IP.
+    #[must_use]
+    pub fn ingress_target(&self, id: &SandboxId) -> Option<SandboxIngressTarget> {
+        let guard = self
+            .sandboxes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entry = guard.get(id.as_str())?;
+        if let Some(net) = &entry.network {
+            return Some(SandboxIngressTarget::DirectTcp {
+                host_ip: IpAddr::V4(net.container_ip),
+            });
+        }
+        if entry.share_host_network {
+            return Some(SandboxIngressTarget::DirectTcp {
+                host_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            });
+        }
+        None
+    }
+
+    /// Returns the active [`CrunNetworkAttachment`] for `id`, if `VethNftables`
+    /// networking was provisioned for this container.
+    #[must_use]
+    pub fn network_attachment(&self, id: &SandboxId) -> Option<CrunNetworkAttachment> {
+        self.sandboxes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id.as_str())
+            .and_then(|entry| entry.network.as_ref().map(CrunNetworkAttachment::from))
+    }
+
     /// Returns a lock-free [`CrunExecHandle`] for `id`.
     ///
     /// # Errors
@@ -973,6 +1985,7 @@ impl CrunRuntime {
             state_root: self.state_root.clone(),
             rootfs_dir: entry.rootfs_dir.clone(),
             vfs_manager: self.config.vfs_manager.clone(),
+            active_execs: Arc::clone(&entry.active_execs),
         })
     }
 
@@ -982,17 +1995,184 @@ impl CrunRuntime {
         &self.config.storage
     }
 
+    /// Builds a reusable OCI template directly on a daemonless `crun` node:
+    /// pulls/unpacks `spec.base_image` via `mabox-oci` (zero Docker/BuildKit),
+    /// executes any declarative `spec.steps` inside an isolated build container,
+    /// archives the resulting rootfs tar into `LayerStore` CAS, and returns a
+    /// [`TemplateBuildOutcome`] ready for `cas://` launches.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrunRuntimeError`] on OCI pull/unpack, build step, or CAS error.
+    #[allow(clippy::too_many_lines)]
+    pub fn build_template(
+        &mut self,
+        tenant: &str,
+        template_id: &str,
+        version: u64,
+        spec: &TemplateSpec,
+    ) -> Result<TemplateBuildOutcome, CrunRuntimeError> {
+        let mut logs = Vec::new();
+        let tmpl_dir = self
+            .config
+            .work_dir
+            .join("templates")
+            .join(format!("{template_id}-v{version}"));
+        let _ = fs::remove_dir_all(&tmpl_dir);
+        fs::create_dir_all(&tmpl_dir)?;
+
+        let mut resolved_oci_digest = None;
+        let mut oci_metadata = TemplateOciMetadata::default();
+        let rootfs_dir = if template_builder::is_oci_base_image(&spec.base_image) {
+            let blob_cache = self.config.work_dir.join("oci-blobs");
+            let built = template_builder::prepare_oci_rootfs_blocking(
+                spec,
+                &tmpl_dir,
+                Some(blob_cache),
+                false,
+            )
+            .map_err(CrunRuntimeError::Config)?;
+            resolved_oci_digest = Some(built.resolved_manifest_digest.clone());
+            oci_metadata = template_builder::oci_config_to_metadata(&built.config);
+            logs.push(format!(
+                "pulled OCI base {} ({}, {} files)",
+                spec.base_image,
+                built.resolved_manifest_digest,
+                built.unpack_report.files_extracted
+            ));
+            built.rootfs_dir
+        } else {
+            let src = PathBuf::from(&spec.base_image);
+            let dst = tmpl_dir.join("rootfs");
+            if src.is_dir() {
+                clone_tree_cow(&src, &dst)?;
+                if let Some(meta) = load_oci_metadata_from_rootfs(&dst) {
+                    oci_metadata = meta;
+                }
+            } else {
+                fs::create_dir_all(&dst)?;
+            }
+            dst
+        };
+
+        let mut final_rootfs = rootfs_dir.clone();
+        if !spec.steps.is_empty() {
+            let bake_name = format!(
+                "tmpl-crun-{}-v{version}-{}",
+                sanitize_id_fragment(template_id),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() % 1_000_000)
+            );
+            let bake_id = SandboxId::new(bake_name)
+                .map_err(|err| CrunRuntimeError::Config(err.to_string()))?;
+            let build_spec = SandboxSpec {
+                image_ref: rootfs_dir.display().to_string(),
+                vcpu_count: spec.vcpu_count.max(1),
+                memory_mib: spec.memory_mib.max(128),
+                hard_ttl: Some(Duration::from_secs(3600)),
+                lease_ttl: Some(Duration::from_secs(600)),
+                renewal_window: Duration::from_secs(30),
+            };
+            let mut build_policy = template_builder::build_isolated_build_policy(spec, None);
+            if !tenant.trim().is_empty() {
+                build_policy
+                    .labels
+                    .insert("mabox.tenant".to_owned(), tenant.to_owned());
+            } else if let Some(scope) = self.config.trusted_tenant_scope.clone() {
+                build_policy.labels.insert("mabox.tenant".to_owned(), scope);
+            }
+
+            let prev_ro = self.config.read_only_rootfs;
+            let prev_tmp_exec = self.config.allow_tmp_exec;
+            self.config.read_only_rootfs = false;
+            self.config.allow_tmp_exec = true;
+            let launch_res = self.launch_with_policy(&bake_id, &build_spec, &build_policy);
+            self.config.read_only_rootfs = prev_ro;
+            self.config.allow_tmp_exec = prev_tmp_exec;
+            launch_res?;
+
+            let mut req_id = 1_u64;
+            let step_res = template_builder::run_build_steps_on_runtime(
+                self,
+                &bake_id,
+                &spec.steps,
+                &mut oci_metadata,
+                &mut req_id,
+                &mut logs,
+            );
+            let baked_rootfs_copy = tmpl_dir.join("baked-rootfs");
+            if step_res.is_ok()
+                && let Ok(handle) = self.exec_handle(&bake_id)
+            {
+                clone_tree_cow(&handle.rootfs_dir, &baked_rootfs_copy)?;
+                final_rootfs = baked_rootfs_copy;
+            }
+            let _ = self.destroy(&bake_id);
+            step_res.map_err(CrunRuntimeError::Config)?;
+        }
+
+        // Persist updated OCI metadata inside the rootfs so downstream `cas://`
+        // launches preserve ENTRYPOINT/CMD/ENV/WORKDIR/USER.
+        write_oci_metadata_to_rootfs(&final_rootfs, &oci_metadata)?;
+
+        // Pack the finalized rootfs directory into a deterministic tar archive in CAS.
+        let tar_path = tmpl_dir.join("rootfs.tar");
+        {
+            let tar_file = fs::File::create(&tar_path)?;
+            let mut builder = tar::Builder::new(tar_file);
+            let _ = append_crun_dir_to_tar(&mut builder, &final_rootfs, Path::new(""))?;
+            builder.finish()?;
+        }
+        let blob_ref = self.config.storage.put_file(&tar_path)?;
+        let rootfs_digest = blob_ref.digest.as_str().to_owned();
+        let base_key = resolved_oci_digest.as_deref().unwrap_or(&spec.base_image);
+        let cache_key = template_builder::compute_template_cache_key(base_key, &spec.steps);
+        logs.push(format!(
+            "packed crun OCI template rootfs tar into CAS ({rootfs_digest}, {} bytes)",
+            blob_ref.bytes
+        ));
+        template_builder::cleanup_staging_dir(&tmpl_dir);
+
+        Ok(TemplateBuildOutcome {
+            resolved_oci_digest,
+            rootfs_digest: Some(rootfs_digest),
+            golden_snapshot: None,
+            compat_class_id: None,
+            golden_vcpu_count: None,
+            golden_memory_mib: None,
+            golden_tap_enabled: None,
+            init_path: None,
+            oci_metadata,
+            cache_key: Some(cache_key),
+            logs,
+        })
+    }
+
     /// Cleans up orphaned bundle directories left by a prior crashed node agent.
     ///
     /// # Errors
     ///
     /// Returns [`CrunRuntimeError::Io`] if scanning the bundle directory fails.
     pub fn cleanup_orphaned_sandboxes(&self) -> Result<usize, CrunRuntimeError> {
+        self.cleanup_orphaned_sandboxes_skipping(&HashSet::new())
+    }
+
+    /// Cleans up orphaned bundle directories while sparing active tracked
+    /// sandboxes and any IDs in `skip_sandboxes` (e.g. Track A reattached containers).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrunRuntimeError::Io`] if scanning the bundle directory fails.
+    pub fn cleanup_orphaned_sandboxes_skipping(
+        &self,
+        skip_sandboxes: &HashSet<String>,
+    ) -> Result<usize, CrunRuntimeError> {
         let bundles_dir = self.config.work_dir.join("bundles");
         if !bundles_dir.is_dir() {
             return Ok(0);
         }
-        let active: std::collections::HashSet<String> = self
+        let active: HashSet<String> = self
             .sandboxes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1003,15 +2183,270 @@ impl CrunRuntime {
         for item in fs::read_dir(&bundles_dir)? {
             let item = item?;
             let name = item.file_name().to_string_lossy().into_owned();
-            if active.contains(&name) {
+            if active.contains(&name) || skip_sandboxes.contains(&name) {
                 continue;
             }
-            let _ = self.run_crun("delete", &["--force".to_owned(), name]);
-            if fs::remove_dir_all(item.path()).is_ok() {
+            let _ = self.run_crun("delete", &["--force".to_owned(), name.clone()]);
+            let bundle_path = item.path();
+            if let Ok(raw) = fs::read(bundle_path.join("crun-network.json"))
+                && let Ok(att) = serde_json::from_slice::<VethSlotAttachment>(&raw)
+            {
+                self.platform.release_network(&att);
+            }
+            self.platform.remove_detached(&name);
+            unmount_overlay_if_mounted(&bundle_path.join("rootfs"));
+            if fs::remove_dir_all(&bundle_path).is_ok() {
                 cleaned = cleaned.saturating_add(1);
             }
         }
         Ok(cleaned)
+    }
+
+    /// Scans the Track A detached ledger and reattaches live `crun` containers
+    /// whose IDs satisfy `predicate` with **0 ms container interruption**.
+    ///
+    /// Probes `crun state <id>` for `"running"` / `"paused"`, reserves any
+    /// active `VethSlotPool` slot so future launches never collide, and cleans
+    /// up stale ledger entries for exited containers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrunRuntimeError::Io`] if reading the reattach ledger fails.
+    pub fn reattach_sandboxes_matching<F>(
+        &mut self,
+        predicate: F,
+    ) -> Result<ReattachReport, CrunRuntimeError>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let mut report = ReattachReport::default();
+        let scan = self.platform.reattach_ledger().scan(predicate, |rec| {
+            rec.engine == "crun"
+                && rec.proxy_port.is_none()
+                && self.query_crun_state(&rec.sandbox_id).is_some()
+        })?;
+
+        for stale in scan.stale {
+            self.platform.remove_detached(&stale.sandbox_id);
+        }
+
+        for rec in scan.live {
+            let Ok(sb_id) = SandboxId::new(rec.sandbox_id.clone()) else {
+                report.failed.push((
+                    rec.sandbox_id.clone(),
+                    "invalid sandbox_id in reattach record".to_owned(),
+                ));
+                continue;
+            };
+            let Some((state, pid)) = self.query_crun_state(&rec.sandbox_id) else {
+                self.platform.remove_detached(&rec.sandbox_id);
+                continue;
+            };
+
+            let network = if let (
+                Some(slot),
+                Some(host_ip),
+                Some(container_ip),
+                Some(netns_name),
+                Some(host_veth),
+                Some(container_veth),
+                Some(nft_table),
+            ) = (
+                rec.net_slot,
+                rec.host_ip,
+                rec.container_ip,
+                rec.netns_name.clone(),
+                rec.host_veth.clone(),
+                rec.container_veth.clone(),
+                rec.nft_table.clone(),
+            ) {
+                self.platform.reserve_reattached_slot(slot);
+                Some(VethSlotAttachment {
+                    slot,
+                    netns_name: netns_name.clone(),
+                    netns_path: PathBuf::from(format!("/var/run/netns/{netns_name}")),
+                    host_veth,
+                    container_veth,
+                    host_ip,
+                    container_ip,
+                    proxy_port: rec.proxy_port,
+                    imds_blocked: true,
+                    nft_table,
+                    ruleset_path: rec.bundle_dir.join("nftables.conf"),
+                    from_prewarm_pool: false,
+                })
+            } else {
+                None
+            };
+
+            let paused = state == SandboxState::Paused;
+            let mut guard = self
+                .sandboxes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.insert(
+                rec.sandbox_id.clone(),
+                CrunSandboxEntry {
+                    bundle_dir: rec.bundle_dir.clone(),
+                    rootfs_dir: rec.rootfs_dir.clone(),
+                    image_ref: String::new(),
+                    overlay_mounted: rec.overlay_mounted,
+                    network,
+                    share_host_network: rec.share_host_network,
+                    proxy_handle: None,
+                    pinned_cpus: None,
+                    paused,
+                    started_unix_ms: rec.started_unix_ms,
+                    active_execs: Arc::new(Mutex::new(HashMap::new())),
+                    writable_volumes: rec.writable_volumes.clone(),
+                },
+            );
+            drop(guard);
+
+            report.reattached.push(ReattachedSandboxInfo {
+                sandbox_id: sb_id,
+                pid,
+                state,
+                vsock_path: rec.bundle_dir.clone(),
+                last_checkpoint: None,
+            });
+        }
+        Ok(report)
+    }
+
+    /// Prepares live `crun` containers for a rolling `mabox-node-agent` hot
+    /// upgrade (`KillMode=process`): drains pending async CAS uploads, keeps
+    /// proxy-less containers alive for Track A 0 ms reattach, marks containers
+    /// with an in-process `mabox-proxy` fail-closed, and stops idle pre-warmed
+    /// network slots without touching live container `veth`s.
+    pub fn prepare_for_upgrade(&mut self) -> UpgradeDrainReport {
+        let _ = self.platform.flush_async_uploads(Duration::from_secs(10));
+        let mut report = UpgradeDrainReport::default();
+        let guard = self
+            .sandboxes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (id, entry) in guard.iter() {
+            if entry.proxy_handle.is_none() {
+                report.detached_for_reattach.push(id.clone());
+            } else {
+                self.platform.remove_detached(id);
+                report.marked_fail_closed.push(id.clone());
+            }
+        }
+        drop(guard);
+        self.platform.shutdown();
+        report
+    }
+
+    /// Captures a portable **Disk-Only Snapshot** of a running or paused `crun`
+    /// container's mutable `overlayfs` `upperdir` (or rootfs fallback) into CAS
+    /// via [`crate::engine_kit::AsyncCasWriteback`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrunRuntimeError`] when `id` is not running or snapshotting fails.
+    pub fn snapshot_disk(
+        &mut self,
+        id: &SandboxId,
+        checkpoint_id: &str,
+    ) -> Result<UpperdirSnapshotManifest, CrunRuntimeError> {
+        let id_str = id.as_str();
+        let (image_ref, bundle_dir, rootfs_dir, overlay_mounted) = {
+            let guard = self
+                .sandboxes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let entry = guard
+                .get(id_str)
+                .ok_or_else(|| CrunRuntimeError::SandboxNotFound(id_str.to_owned()))?;
+            (
+                entry.image_ref.clone(),
+                entry.bundle_dir.clone(),
+                entry.rootfs_dir.clone(),
+                entry.overlay_mounted,
+            )
+        };
+        snapshot_overlay_upperdir(
+            self.platform.async_cas(),
+            &self.config.work_dir,
+            id_str,
+            checkpoint_id,
+            "crun",
+            &image_ref,
+            &bundle_dir,
+            &rootfs_dir,
+            overlay_mounted,
+        )
+        .map_err(CrunRuntimeError::Config)
+    }
+
+    /// Restores a portable **Disk-Only Snapshot** (`upperdir` delta from CAS)
+    /// into a fresh `crun` container `id` (hydrating across peer nodes via
+    /// remote CAS automatically when needed).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrunRuntimeError`] if the snapshot cannot be restored or container launch fails.
+    pub fn restore_disk_snapshot(
+        &mut self,
+        id: &SandboxId,
+        source_sandbox_id: &str,
+        checkpoint_id: &str,
+        spec: &SandboxSpec,
+        policy: &SandboxPolicy,
+    ) -> Result<UpperdirSnapshotManifest, CrunRuntimeError> {
+        let seed_dir = self
+            .config
+            .work_dir
+            .join("disk-snapshots")
+            .join(".restore-seed")
+            .join(format!(
+                "{}-{}",
+                sanitize_id_fragment(id.as_str()),
+                sanitize_id_fragment(checkpoint_id)
+            ));
+        let _ = fs::remove_dir_all(&seed_dir);
+        let manifest = restore_overlay_upperdir(
+            self.platform.async_cas(),
+            &self.config.work_dir,
+            source_sandbox_id,
+            checkpoint_id,
+            &seed_dir,
+        )
+        .map_err(CrunRuntimeError::Config)?;
+
+        let mut effective_spec = spec.clone();
+        if effective_spec.image_ref.trim().is_empty() && !manifest.image_ref.is_empty() {
+            effective_spec.image_ref.clone_from(&manifest.image_ref);
+        }
+        let launch_res =
+            self.launch_with_policy_and_upper_seed(id, &effective_spec, policy, Some(&seed_dir));
+        let _ = fs::remove_dir_all(&seed_dir);
+        launch_res?;
+        Ok(manifest)
+    }
+
+    fn query_crun_state(&self, sandbox_id: &str) -> Option<(SandboxState, u32)> {
+        let out = self.run_crun("state", &[sandbox_id.to_owned()]).ok()?;
+        let parsed: Value = serde_json::from_slice(&out.stdout).ok()?;
+        let status = parsed.get("status").and_then(Value::as_str)?;
+        let pid = parsed
+            .get("pid")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
+        match status {
+            "running" | "created" => Some((SandboxState::Running, pid)),
+            "paused" => Some((SandboxState::Paused, pid)),
+            _ => None,
+        }
+    }
+
+    fn query_crun_container_pid(&self, sandbox_id: &str) -> Option<u32> {
+        self.query_crun_state(sandbox_id)
+            .map(|(_, pid)| pid)
+            .filter(|&pid| pid > 0)
     }
 
     /// Returns the UNIX epoch timestamp (ms) when `id` started, if tracked.
@@ -1022,6 +2457,379 @@ impl CrunRuntime {
             .unwrap_or_else(PoisonError::into_inner)
             .get(id.as_str())
             .map(|entry| entry.started_unix_ms)
+    }
+
+    fn resolve_secret_value(
+        &self,
+        secret_ref: &str,
+        env_name: &str,
+    ) -> Result<String, CrunRuntimeError> {
+        if let Some(val) = self.config.secret_overrides.get(secret_ref) {
+            return Ok(val.clone());
+        }
+        if let Some(var) = secret_ref.strip_prefix("env://") {
+            return env::var(var).map_err(|_| {
+                CrunRuntimeError::Config(format!(
+                    "secret {env_name} references env://{var}, which is not set on host"
+                ))
+            });
+        }
+        if let Some(path) = secret_ref.strip_prefix("file://") {
+            let raw = fs::read_to_string(path).map_err(|err| {
+                CrunRuntimeError::Config(format!(
+                    "secret {env_name} failed to read file://{path}: {err}"
+                ))
+            })?;
+            return Ok(raw.trim_end_matches(['\r', '\n']).to_owned());
+        }
+        Err(CrunRuntimeError::Config(format!(
+            "secret {env_name} uses unresolved secret_ref {secret_ref:?} (provide secret_overrides, env://, or file://)"
+        )))
+    }
+
+    fn policy_uses_builtin_proxy(policy: &SandboxPolicy) -> bool {
+        !policy.secrets.is_empty()
+            || !policy.network.allowed_hosts.is_empty()
+            || !policy.network.blocked_hosts.is_empty()
+    }
+
+    fn start_egress_proxy_if_needed(
+        &self,
+        id: &SandboxId,
+        policy: &SandboxPolicy,
+        rootfs_dir: &Path,
+        bind_ip: IpAddr,
+        advertise_ip: IpAddr,
+    ) -> Result<StartedCrunProxy, CrunRuntimeError> {
+        let mut normalized = policy.clone();
+        normalized.ensure_secret_placeholders();
+        if !Self::policy_uses_builtin_proxy(&normalized) {
+            return Ok(StartedCrunProxy::default());
+        }
+
+        let mut proxy_env = BTreeMap::new();
+        let mut proxy_secrets = Vec::with_capacity(normalized.secrets.len());
+        for secret in &normalized.secrets {
+            let secret_value = self.resolve_secret_value(&secret.secret_ref, &secret.env_name)?;
+            proxy_env.insert(secret.env_name.clone(), secret.placeholder.clone());
+            proxy_secrets.push(ProxySecretBinding {
+                env_name: secret.env_name.clone(),
+                placeholder: secret.placeholder.clone(),
+                secret_value,
+                allowed_hosts: secret.allowed_hosts.clone(),
+            });
+        }
+
+        let default_allow = normalized.network.default_egress == NetworkAction::Allow
+            && normalized.network.allowed_hosts.is_empty();
+        let proxy_policy = EgressProxyPolicy {
+            default_allow,
+            allowed_hosts: normalized.network.allowed_hosts.clone(),
+            blocked_hosts: normalized.network.blocked_hosts.clone(),
+            allow_private_ips: normalized.network.allow_private_ips,
+            allow_plaintext_secret_injection: false,
+            mitm_all_allowed_https: false,
+            secrets: proxy_secrets,
+            extra_upstream_ca_pem: self.config.proxy_extra_upstream_ca_pem.clone(),
+            dns_overrides: self.config.proxy_dns_overrides.clone(),
+            ..EgressProxyPolicy::default()
+        };
+
+        let sandbox_name = id.as_str().to_owned();
+        let emit_all = env::var_os("MABOX_PROXY_AUDIT").is_some();
+        let audit: AuditCallback = Arc::new(move |event: ProxyAuditEvent| {
+            let alert = matches!(
+                event.decision,
+                ProxyDecision::BlockedCrossHostExfil | ProxyDecision::BlockedPlaintextSecret
+            );
+            if (emit_all || alert)
+                && let Ok(encoded) = event.to_json()
+            {
+                eprintln!("mabox_proxy_audit sandbox_id={sandbox_name} event={encoded}");
+            }
+        });
+
+        let bind_addr = SocketAddr::new(bind_ip, 0);
+        let handle = EgressProxyServer::spawn_tcp(bind_addr, proxy_policy, Some(audit))?;
+        let Some(bound_addr) = handle.local_addr() else {
+            let mut handle = handle;
+            handle.shutdown();
+            return Err(CrunRuntimeError::Config(
+                "TCP egress proxy did not report a bound local address".to_owned(),
+            ));
+        };
+        let port = bound_addr.port();
+        let proxy_url = format!("http://{advertise_ip}:{port}");
+
+        let ca_dst = rootfs_dir.join(CRUN_PROXY_CA_REL);
+        if let Some(parent) = ca_dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&ca_dst, handle.ca_cert_pem())?;
+
+        proxy_env.insert("HTTP_PROXY".to_owned(), proxy_url.clone());
+        proxy_env.insert("HTTPS_PROXY".to_owned(), proxy_url.clone());
+        proxy_env.insert("http_proxy".to_owned(), proxy_url.clone());
+        proxy_env.insert("https_proxy".to_owned(), proxy_url);
+        proxy_env.insert("NO_PROXY".to_owned(), "127.0.0.1,localhost".to_owned());
+        proxy_env.insert("SSL_CERT_FILE".to_owned(), CRUN_PROXY_CA_PATH.to_owned());
+        proxy_env.insert(
+            "NODE_EXTRA_CA_CERTS".to_owned(),
+            CRUN_PROXY_CA_PATH.to_owned(),
+        );
+        proxy_env.insert("CURL_CA_BUNDLE".to_owned(), CRUN_PROXY_CA_PATH.to_owned());
+        proxy_env.insert(
+            "REQUESTS_CA_BUNDLE".to_owned(),
+            CRUN_PROXY_CA_PATH.to_owned(),
+        );
+
+        Ok(StartedCrunProxy {
+            handle: Some(handle),
+            env: proxy_env,
+            port: Some(port),
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn resolve_and_materialize_oci_source(
+        &self,
+        image_ref: &str,
+        policy: &SandboxPolicy,
+    ) -> Result<ResolvedCrunImage, CrunRuntimeError> {
+        let trimmed = image_ref.trim();
+
+        // 1. Existing local rootfs directory path.
+        let local_candidate = Path::new(trimmed);
+        if local_candidate.is_absolute() && local_candidate.is_dir() {
+            let oci_metadata = load_oci_metadata_from_rootfs(local_candidate).unwrap_or_default();
+            return Ok(ResolvedCrunImage {
+                rootfs_dir: local_candidate.to_path_buf(),
+                oci_metadata,
+            });
+        }
+
+        // 2. CAS tar rootfs archive (`cas://<sha256>`), cached under `oci-cache/cas-<hex>/`.
+        if let Some(cas_res) = parse_cas_ref(trimmed) {
+            let digest = cas_res?;
+            let hex = digest.as_str();
+            let cache_entry = self
+                .config
+                .work_dir
+                .join("oci-cache")
+                .join(format!("cas-{hex}"));
+            let cached_rootfs = cache_entry.join("rootfs");
+            let marker = cache_entry.join(".complete");
+            if !marker.is_file() {
+                let (_blob_ref, blob_path) = self.config.storage.ensure_blob_local(&digest)?;
+                let staging = cache_entry.join("rootfs.staging");
+                let _ = fs::remove_dir_all(&staging);
+                fs::create_dir_all(&staging)?;
+                unpack_tar_safely(&blob_path, &staging)?;
+                let _ = fs::remove_dir_all(&cached_rootfs);
+                fs::rename(&staging, &cached_rootfs)?;
+                fs::write(&marker, b"ok\n")?;
+            }
+            let oci_metadata = load_oci_metadata_from_rootfs(&cached_rootfs).unwrap_or_default();
+            return Ok(ResolvedCrunImage {
+                rootfs_dir: cached_rootfs,
+                oci_metadata,
+            });
+        }
+
+        // 3. Local OCI Image Layout (`oci-layout:///...`) — always supported offline.
+        //    Remote OCI registry refs (`python:3.12-slim`, `ghcr.io/...`) — pulled when enabled.
+        let is_local_layout = trimmed.starts_with("oci-layout://");
+        let should_pull_oci = is_local_layout
+            || (self.config.pull_remote_oci_images
+                && template_builder::is_oci_base_image(trimmed)
+                && OciSource::parse(trimmed).is_ok());
+
+        if should_pull_oci {
+            let cache_key = mabox_oci::compute_step_cache_key("crun-oci-v1", trimmed.as_bytes());
+            let cache_entry = self
+                .config
+                .work_dir
+                .join("oci-cache")
+                .join(format!("oci-{}", &cache_key[..24.min(cache_key.len())]));
+            let cached_rootfs = cache_entry.join("rootfs");
+            let meta_path = cache_entry.join("oci-metadata.json");
+            let marker = cache_entry.join(".complete");
+
+            if marker.is_file() && cached_rootfs.is_dir() {
+                let oci_metadata = fs::read(&meta_path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_slice::<TemplateOciMetadata>(&raw).ok())
+                    .or_else(|| load_oci_metadata_from_rootfs(&cached_rootfs))
+                    .unwrap_or_default();
+                return Ok(ResolvedCrunImage {
+                    rootfs_dir: cached_rootfs,
+                    oci_metadata,
+                });
+            }
+
+            let auth = match policy
+                .labels
+                .get("mabox.registry_auth_ref")
+                .map(String::as_str)
+            {
+                Some(secret_ref) => RegistryAuth::from_secret_ref(secret_ref)
+                    .map_err(|err| CrunRuntimeError::Config(err.to_string()))?,
+                None => RegistryAuth::Anonymous,
+            };
+            let staging = cache_entry.join("staging");
+            let _ = fs::remove_dir_all(&staging);
+            fs::create_dir_all(&staging)?;
+            let req = OciBuildRequest {
+                image_ref: trimmed.to_owned(),
+                platform: OciPlatform::host_linux(),
+                auth,
+                cache_dir: Some(self.config.work_dir.join("oci-blobs")),
+                output_dir: staging.clone(),
+                guest_agent_bin: None,
+                pack_ext4: false,
+                ext4_options: Ext4PackOptions::default(),
+            };
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|err| {
+                    CrunRuntimeError::Config(format!("tokio runtime for OCI pull: {err}"))
+                })?;
+            let built = rt.block_on(build_rootfs_from_oci(&req)).map_err(|err| {
+                CrunRuntimeError::Config(format!("OCI image pull/unpack {trimmed:?} failed: {err}"))
+            })?;
+            let oci_metadata = template_builder::oci_config_to_metadata(&built.config);
+            let _ = fs::remove_dir_all(&cached_rootfs);
+            fs::rename(&built.rootfs_dir, &cached_rootfs)?;
+            let _ = fs::remove_dir_all(&staging);
+            if let Ok(encoded) = serde_json::to_vec_pretty(&oci_metadata) {
+                let _ = fs::write(&meta_path, encoded);
+            }
+            fs::write(&marker, built.resolved_manifest_digest.as_bytes())?;
+            return Ok(ResolvedCrunImage {
+                rootfs_dir: cached_rootfs,
+                oci_metadata,
+            });
+        }
+
+        // 4. Fallback to configured default rootfs directory.
+        let oci_metadata = if self.config.default_rootfs_dir.is_dir() {
+            load_oci_metadata_from_rootfs(&self.config.default_rootfs_dir).unwrap_or_default()
+        } else {
+            TemplateOciMetadata::default()
+        };
+        Ok(ResolvedCrunImage {
+            rootfs_dir: self.config.default_rootfs_dir.clone(),
+            oci_metadata,
+        })
+    }
+
+    fn prepare_policy_mounts(
+        &self,
+        bundle_dir: &Path,
+        policy: &SandboxPolicy,
+    ) -> Result<PreparedPolicyMounts, CrunRuntimeError> {
+        let mut extra_mounts = Vec::new();
+        let mut writable_volumes = Vec::new();
+        for mount in &policy.mounts {
+            let read_only = mount.read_only || mount.write_mode == MountWriteMode::ReadOnly;
+            let rw_opt = if read_only { "ro" } else { "rw" };
+            match mount.kind {
+                MountKind::Volume => {
+                    let vol_dir = storage_mounts::hydrate_local_volume_dir_from_cas(
+                        &self.config.storage,
+                        &self.config.work_dir,
+                        &mount.source,
+                        mount.volume_digest.as_deref(),
+                    )
+                    .map_err(CrunRuntimeError::Config)?;
+                    let mount_src = if !read_only && mount.write_mode == MountWriteMode::Ephemeral {
+                        let eph_dir = bundle_dir
+                            .join("ephemeral-volumes")
+                            .join(sanitize_id_fragment(&mount.name));
+                        clone_tree_cow(&vol_dir, &eph_dir)?;
+                        eph_dir
+                    } else {
+                        if !read_only {
+                            writable_volumes.push((mount.source.clone(), vol_dir.clone()));
+                        }
+                        vol_dir
+                    };
+                    extra_mounts.push(json!({
+                        "destination": mount.mount_path,
+                        "type": "bind",
+                        "source": mount_src.display().to_string(),
+                        "options": ["rbind", rw_opt, "nosuid", "nodev"]
+                    }));
+                }
+                MountKind::Memory => {
+                    extra_mounts.push(json!({
+                        "destination": mount.mount_path,
+                        "type": "tmpfs",
+                        "source": "tmpfs",
+                        "options": ["nosuid", "nodev", rw_opt, "mode=1777", "size=262144k"]
+                    }));
+                }
+                MountKind::Shadow => {
+                    let src = PathBuf::from(&mount.source);
+                    if !src.is_dir() {
+                        return Err(CrunRuntimeError::Config(format!(
+                            "shadow mount {} source {} must be a directory",
+                            mount.name, mount.source
+                        )));
+                    }
+                    let dst = bundle_dir
+                        .join("shadows")
+                        .join(sanitize_id_fragment(&mount.name));
+                    copy_tree_cow_with_hides(&src, &dst, &mount.hide_paths)?;
+                    extra_mounts.push(json!({
+                        "destination": mount.mount_path,
+                        "type": "bind",
+                        "source": dst.display().to_string(),
+                        "options": ["rbind", rw_opt, "nosuid", "nodev"]
+                    }));
+                }
+                MountKind::HostPath => {
+                    if !self.config.local_dev {
+                        return Err(CrunRuntimeError::Config(format!(
+                            "host_path mount {} is forbidden in cloud crun mode; use Volume or Shadow",
+                            mount.name
+                        )));
+                    }
+                    extra_mounts.push(json!({
+                        "destination": mount.mount_path,
+                        "type": "bind",
+                        "source": mount.source,
+                        "options": ["rbind", rw_opt, "nosuid", "nodev"]
+                    }));
+                }
+                MountKind::Block => {
+                    return Err(CrunRuntimeError::UnsupportedOperation(format!(
+                        "block mount {} requires a microVM runtime",
+                        mount.name
+                    )));
+                }
+                MountKind::ObjectStore | MountKind::OciImage | MountKind::VirtualFs => {
+                    // Handled by host-managed `SandboxVfsManager` (ADR-015).
+                }
+            }
+        }
+        Ok((extra_mounts, writable_volumes))
+    }
+
+    fn publish_writable_volumes(&mut self, sandbox_id: &str, volumes: &[(String, PathBuf)]) {
+        if volumes.is_empty() {
+            return;
+        }
+        let mut synced = Vec::new();
+        for (vol_id, vol_dir) in volumes {
+            if let Ok(digest_hex) = self.platform.publish_volume_dir_async(vol_id, vol_dir) {
+                synced.push((vol_id.clone(), digest_hex));
+            }
+        }
+        if !synced.is_empty() {
+            self.last_volume_syncs.insert(sandbox_id.to_owned(), synced);
+        }
     }
 
     fn run_crun_detached(
@@ -1071,22 +2879,14 @@ impl CrunRuntime {
         }
         Ok(out)
     }
-}
-
-impl RuntimeControl for CrunRuntime {
-    type Error = CrunRuntimeError;
-
-    fn launch(&mut self, id: &SandboxId, spec: &SandboxSpec) -> Result<(), Self::Error> {
-        self.launch_with_policy(id, spec, &SandboxPolicy::default())
-    }
-
     #[allow(clippy::too_many_lines)]
-    fn launch_with_policy(
+    fn launch_with_policy_and_upper_seed(
         &mut self,
         id: &SandboxId,
         spec: &SandboxSpec,
         policy: &SandboxPolicy,
-    ) -> Result<(), Self::Error> {
+        preseeded_upper_dir: Option<&Path>,
+    ) -> Result<(), CrunRuntimeError> {
         let tenant = policy.labels.get("mabox.tenant").map(String::as_str);
         self.authorize_tenant(tenant)?;
 
@@ -1116,15 +2916,68 @@ impl RuntimeControl for CrunRuntime {
         let bundle_dir = self.config.work_dir.join("bundles").join(&id_str);
         let rootfs_dir = bundle_dir.join("rootfs");
         if bundle_dir.exists() {
+            unmount_overlay_if_mounted(&rootfs_dir);
             let _ = fs::remove_dir_all(&bundle_dir);
         }
         fs::create_dir_all(&rootfs_dir)?;
 
-        let source_rootfs = resolve_source_rootfs(&self.config.default_rootfs_dir, &spec.image_ref);
-        if source_rootfs.is_dir() {
-            clone_tree_cow(&source_rootfs, &rootfs_dir)?;
+        // Optional lazy `mabox-vfs` OCI `lowerdir` (PR #66 integration): when enabled
+        // for a remote OCI image, mount the read-only OCI image via host FUSE and layer
+        // per-sandbox `overlayfs` directly on top without eager multi-GB unpacking.
+        let mut lazy_oci_lower: Option<PathBuf> = None;
+        if self.config.prefer_lazy_oci_vfs
+            && self.config.use_overlayfs
+            && let Some(vfs_mgr) = &self.config.vfs_manager
+            && !spec.image_ref.trim().is_empty()
+            && !Path::new(spec.image_ref.trim()).is_dir()
+            && !spec.image_ref.trim().starts_with("cas://")
+            && !spec.image_ref.trim().starts_with("oci-layout://")
+        {
+            let tenant_id = tenant.unwrap_or("default");
+            let reg_auth = policy
+                .labels
+                .get("mabox.registry_auth_ref")
+                .map(String::as_str);
+            let secrets_map: HashMap<String, String> = self
+                .config
+                .secret_overrides
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if let Ok(Some(bind)) = attach_lazy_oci_vfs_lowerdir(
+                vfs_mgr,
+                &id_str,
+                tenant_id,
+                spec.image_ref.trim(),
+                reg_auth,
+                None,
+                &secrets_map,
+            ) {
+                lazy_oci_lower = Some(bind.host_dir);
+            }
         }
-        // Keep `/workspace` inside `rootfs_dir` and bind-mount it RW over the RO rootfs
+
+        let resolved_img = if let Some(lower_dir) = lazy_oci_lower {
+            ResolvedCrunImage {
+                rootfs_dir: lower_dir,
+                oci_metadata: TemplateOciMetadata::default(),
+            }
+        } else {
+            self.resolve_and_materialize_oci_source(&spec.image_ref, policy)?
+        };
+        let overlay_mounted = if resolved_img.rootfs_dir.is_dir() {
+            materialize_overlay_or_cow(
+                &resolved_img.rootfs_dir,
+                &bundle_dir,
+                &rootfs_dir,
+                self.config.use_overlayfs,
+                preseeded_upper_dir,
+            )?
+        } else {
+            false
+        };
+
+        // Keep `/workspace` inside `rootfs_dir` and bind-mount it RW over the rootfs
         // so host-side confined FS RPCs and in-container `/workspace` share the exact directory.
         let workspace_dir = rootfs_dir.join("workspace");
         fs::create_dir_all(&workspace_dir)?;
@@ -1150,6 +3003,10 @@ impl RuntimeControl for CrunRuntime {
                         Ok(None) => {}
                         Err(err) => {
                             vfs_mgr.teardown_sandbox(&id_str, None);
+                            if overlay_mounted {
+                                unmount_overlay_if_mounted(&rootfs_dir);
+                            }
+                            let _ = fs::remove_dir_all(&bundle_dir);
                             return Err(CrunRuntimeError::Config(format!(
                                 "failed to attach VFS mount {:?}: {err}",
                                 mount.name
@@ -1160,13 +3017,159 @@ impl RuntimeControl for CrunRuntime {
             }
         }
 
-        let oci_spec = build_hardened_crun_oci_spec_json_with_mounts(
+        // Prepare OCI mounts for persistent volumes (hydrated from CAS when `volume_digest` is set)
+        // plus shadow repos and tmpfs mounts.
+        let (extra_mounts, writable_volumes) = match self.prepare_policy_mounts(&bundle_dir, policy)
+        {
+            Ok(m) => m,
+            Err(err) => {
+                if let Some(vfs_mgr) = &self.config.vfs_manager {
+                    vfs_mgr.teardown_sandbox(&id_str, None);
+                }
+                if overlay_mounted {
+                    unmount_overlay_if_mounted(&rootfs_dir);
+                }
+                let _ = fs::remove_dir_all(&bundle_dir);
+                return Err(err);
+            }
+        };
+
+        // Determine container networking & zero-trust egress proxy wiring via shared VethSlotPool.
+        let effective_net_mode = if matches!(policy.network.mode, mabox_control::NetworkMode::Tap)
+            && self.config.network_mode == CrunNetworkMode::Airgapped
+        {
+            CrunNetworkMode::VethNftables
+        } else {
+            self.config.network_mode
+        };
+
+        let mut net_attachment: Option<VethSlotAttachment> = None;
+        let mut proxy_handle: Option<ProxyServerHandle> = None;
+        let mut proxy_env = BTreeMap::new();
+        let share_host_network = effective_net_mode == CrunNetworkMode::Host;
+
+        if effective_net_mode == CrunNetworkMode::VethNftables {
+            let bind_ip = match self.config.network_backend {
+                CrunNetworkBackend::LinuxSystem => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                CrunNetworkBackend::DryRun => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            };
+            let proxy_res = self.start_egress_proxy_if_needed(
+                id,
+                policy,
+                &rootfs_dir,
+                bind_ip,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+            );
+            let StartedCrunProxy {
+                handle: p_handle,
+                env: mut p_env,
+                port: proxy_port,
+            } = match proxy_res {
+                Ok(v) => v,
+                Err(err) => {
+                    if let Some(vfs_mgr) = &self.config.vfs_manager {
+                        vfs_mgr.teardown_sandbox(&id_str, None);
+                    }
+                    if overlay_mounted {
+                        unmount_overlay_if_mounted(&rootfs_dir);
+                    }
+                    let _ = fs::remove_dir_all(&bundle_dir);
+                    return Err(err);
+                }
+            };
+            proxy_handle = p_handle;
+
+            match self
+                .platform
+                .acquire_network(&policy.network, proxy_port, &bundle_dir)
+            {
+                Ok(att) => {
+                    if let Some(port) = proxy_port {
+                        let proxy_url = format!("http://{}:{port}", att.host_ip);
+                        p_env.insert("HTTP_PROXY".to_owned(), proxy_url.clone());
+                        p_env.insert("HTTPS_PROXY".to_owned(), proxy_url.clone());
+                        p_env.insert("http_proxy".to_owned(), proxy_url.clone());
+                        p_env.insert("https_proxy".to_owned(), proxy_url);
+                    }
+                    proxy_env = p_env;
+                    if let Ok(meta_bytes) = serde_json::to_vec_pretty(&att) {
+                        let _ = fs::write(bundle_dir.join("crun-network.json"), meta_bytes);
+                    }
+                    write_container_resolv_conf(&rootfs_dir)?;
+                    net_attachment = Some(att);
+                }
+                Err(err) => {
+                    if let Some(mut h) = proxy_handle {
+                        h.shutdown();
+                    }
+                    if let Some(vfs_mgr) = &self.config.vfs_manager {
+                        vfs_mgr.teardown_sandbox(&id_str, None);
+                    }
+                    if overlay_mounted {
+                        unmount_overlay_if_mounted(&rootfs_dir);
+                    }
+                    let _ = fs::remove_dir_all(&bundle_dir);
+                    return Err(CrunRuntimeError::Config(err));
+                }
+            }
+        } else if share_host_network {
+            let StartedCrunProxy {
+                handle: p_handle,
+                env: p_env,
+                ..
+            } = self.start_egress_proxy_if_needed(
+                id,
+                policy,
+                &rootfs_dir,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+            )?;
+            proxy_handle = p_handle;
+            proxy_env = p_env;
+        }
+
+        // Ensure configured working directory exists inside the rootfs so `crun run`
+        // never fails on missing OCI `WORKDIR`.
+        let effective_cwd = policy
+            .template_workdir
+            .as_deref()
+            .or(resolved_img.oci_metadata.working_dir.as_deref())
+            .filter(|dir| dir.starts_with('/'));
+        if let Some(cwd_path) = effective_cwd {
+            let rel = cwd_path.trim_start_matches('/');
+            if !rel.is_empty() && !rel.contains("..") {
+                let _ = fs::create_dir_all(rootfs_dir.join(rel));
+            }
+        }
+
+        // Resolve SMT/NUMA CPU pinning + cgroup v2 soft memory.high via EnginePlatform.
+        let cpu_millicores = effective_cpu_millicores(spec.vcpu_count, policy.cpu_millicores);
+        let mem_bytes = u64::from(spec.memory_mib).saturating_mul(1024 * 1024);
+        let pinned_cpus = self.platform.pin_cpus(cpu_millicores);
+        let memory_high_bytes = self.platform.cgroup_memory_high_bytes(mem_bytes);
+
+        let overrides = CrunSpecOverrides {
+            oci_metadata: resolved_img.oci_metadata,
+            rootfs_dir: Some(rootfs_dir.clone()),
+            extra_mounts,
+            extra_env: proxy_env,
+            netns_path: net_attachment.as_ref().map(|a| a.netns_path.clone()),
+            share_host_network,
+            extra_vfs_binds,
+            cpuset_cpus: pinned_cpus.as_ref().map(|p| p.cpuset_cpus().to_owned()),
+            cpuset_mems: pinned_cpus
+                .as_ref()
+                .and_then(|p| p.cpuset_mems().map(str::to_owned)),
+            memory_high_bytes,
+        };
+
+        let oci_spec = build_crun_oci_spec_json_with_options(
             &id_str,
             spec,
             policy,
             &self.config,
             Some(&workspace_dir),
-            &extra_vfs_binds,
+            &overrides,
         );
         let config_path = bundle_dir.join("config.json");
         fs::write(
@@ -1175,7 +3178,7 @@ impl RuntimeControl for CrunRuntime {
                 .map_err(|err| CrunRuntimeError::Config(err.to_string()))?,
         )?;
 
-        self.run_crun_detached(
+        if let Err(err) = self.run_crun_detached(
             "run",
             &[
                 "-d".to_owned(),
@@ -1184,13 +3187,61 @@ impl RuntimeControl for CrunRuntime {
                 id_str.clone(),
             ],
             &bundle_dir.join("runtime.log"),
-        )?;
+        ) {
+            if let Some(mut h) = proxy_handle {
+                h.shutdown();
+            }
+            if let Some(att) = &net_attachment {
+                self.platform.release_network(att);
+            }
+            if let Some(vfs_mgr) = &self.config.vfs_manager {
+                vfs_mgr.teardown_sandbox(&id_str, None);
+            }
+            if overlay_mounted {
+                unmount_overlay_if_mounted(&rootfs_dir);
+            }
+            let _ = fs::remove_dir_all(&bundle_dir);
+            return Err(err);
+        }
 
         let started_unix_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .ok()
             .and_then(|d| u64::try_from(d.as_millis()).ok())
             .unwrap_or(0);
+
+        let detached_rec = DetachedSandboxRecord {
+            sandbox_id: id_str.clone(),
+            engine: "crun".to_owned(),
+            tenant: tenant.map(str::to_owned),
+            bundle_dir: bundle_dir.clone(),
+            rootfs_dir: rootfs_dir.clone(),
+            overlay_mounted,
+            net_slot: net_attachment.as_ref().map(|a| a.slot),
+            host_ip: net_attachment.as_ref().map(|a| a.host_ip),
+            container_ip: net_attachment.as_ref().map(|a| a.container_ip),
+            netns_name: net_attachment.as_ref().map(|a| a.netns_name.clone()),
+            host_veth: net_attachment.as_ref().map(|a| a.host_veth.clone()),
+            container_veth: net_attachment.as_ref().map(|a| a.container_veth.clone()),
+            nft_table: net_attachment.as_ref().map(|a| a.nft_table.clone()),
+            proxy_port: net_attachment.as_ref().and_then(|a| a.proxy_port),
+            share_host_network,
+            pinned_cpus: pinned_cpus
+                .as_ref()
+                .map_or_default(|p| p.logical_cpus().to_vec()),
+            cpu_millicores,
+            memory_mib: u64::from(spec.memory_mib),
+            allocated_gpus: Vec::new(),
+            writable_volumes: writable_volumes.clone(),
+            service_port: policy
+                .labels
+                .get("mabox.service_port")
+                .and_then(|p| p.parse::<u16>().ok()),
+            nvproxy_enabled: false,
+            started_unix_ms,
+        };
+        let _ = self.platform.record_detached(&detached_rec);
+
         self.sandboxes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1199,11 +3250,36 @@ impl RuntimeControl for CrunRuntime {
                 CrunSandboxEntry {
                     bundle_dir,
                     rootfs_dir,
+                    image_ref: spec.image_ref.clone(),
+                    overlay_mounted,
+                    network: net_attachment,
+                    share_host_network,
+                    proxy_handle,
+                    pinned_cpus,
                     paused: false,
                     started_unix_ms,
+                    active_execs: Arc::new(Mutex::new(HashMap::new())),
+                    writable_volumes,
                 },
             );
         Ok(())
+    }
+}
+
+impl RuntimeControl for CrunRuntime {
+    type Error = CrunRuntimeError;
+
+    fn launch(&mut self, id: &SandboxId, spec: &SandboxSpec) -> Result<(), Self::Error> {
+        self.launch_with_policy(id, spec, &SandboxPolicy::default())
+    }
+
+    fn launch_with_policy(
+        &mut self,
+        id: &SandboxId,
+        spec: &SandboxSpec,
+        policy: &SandboxPolicy,
+    ) -> Result<(), Self::Error> {
+        self.launch_with_policy_and_upper_seed(id, spec, policy, None)
     }
 
     fn exec(
@@ -1217,14 +3293,19 @@ impl RuntimeControl for CrunRuntime {
     fn pause(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
         let id_str = id.as_str();
         self.run_crun("pause", &[id_str.to_owned()])?;
-        if let Some(entry) = self
-            .sandboxes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get_mut(id_str)
-        {
-            entry.paused = true;
-        }
+        let volumes = {
+            let mut guard = self
+                .sandboxes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = guard.get_mut(id_str) {
+                entry.paused = true;
+                entry.writable_volumes.clone()
+            } else {
+                Vec::new()
+            }
+        };
+        self.publish_writable_volumes(id_str, &volumes);
         Ok(())
     }
 
@@ -1261,7 +3342,7 @@ impl RuntimeControl for CrunRuntime {
 
     fn destroy(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
         let id_str = id.as_str();
-        let entry = self
+        let mut entry = self
             .sandboxes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1272,46 +3353,117 @@ impl RuntimeControl for CrunRuntime {
         if let Some(vfs_mgr) = &self.config.vfs_manager {
             vfs_mgr.teardown_sandbox(id_str, None);
         }
+        self.publish_writable_volumes(id_str, &entry.writable_volumes);
+        if let Some(mut handle) = entry.proxy_handle.take() {
+            handle.shutdown();
+        }
+        if let Some(att) = entry.network.take() {
+            self.platform.release_network(&att);
+        }
+        self.platform.remove_detached(id_str);
+        drop(entry.pinned_cpus.take());
+        if entry.overlay_mounted {
+            unmount_overlay_if_mounted(&entry.rootfs_dir);
+        }
         let _ = fs::remove_dir_all(&entry.bundle_dir);
         Ok(())
     }
 }
 
-fn resolve_source_rootfs(default_rootfs_dir: &Path, image_ref: &str) -> PathBuf {
-    let candidate = Path::new(image_ref);
-    if candidate.is_absolute() && candidate.is_dir() {
-        candidate.to_path_buf()
-    } else {
-        default_rootfs_dir.to_path_buf()
+fn write_container_resolv_conf(rootfs_dir: &Path) -> Result<(), CrunRuntimeError> {
+    let etc = rootfs_dir.join("etc");
+    fs::create_dir_all(&etc)?;
+    let mut content = String::new();
+    for ns in DEFAULT_DNS_SERVERS {
+        let _ = writeln!(content, "nameserver {ns}");
     }
+    fs::write(etc.join("resolv.conf"), content)?;
+    Ok(())
 }
 
-fn clone_tree_cow(src: &Path, dst: &Path) -> Result<(), CrunRuntimeError> {
-    fs::create_dir_all(dst)?;
-    let src_dir_meta = fs::symlink_metadata(src)?;
-    for item in fs::read_dir(src)? {
-        let item = item?;
-        let src_path = item.path();
-        let dst_path = dst.join(item.file_name());
-        let meta = fs::symlink_metadata(&src_path)?;
-        let ft = meta.file_type();
-        if ft.is_dir() {
-            clone_tree_cow(&src_path, &dst_path)?;
-        } else if ft.is_file() {
-            clone_file_cow(&src_path, &dst_path)?;
-            // `clone_file_cow` normalizes single-disk images to `0o600`; restore the
-            // original rootfs file mode so executables (`/bin/busybox`, shared libs) stay runnable.
-            let _ = fs::set_permissions(&dst_path, meta.permissions());
-        } else if ft.is_symlink() {
+pub(crate) fn load_oci_metadata_from_rootfs(rootfs_dir: &Path) -> Option<TemplateOciMetadata> {
+    let raw = fs::read(rootfs_dir.join("etc/mabox/image-config.json")).ok()?;
+    serde_json::from_slice::<TemplateOciMetadata>(&raw).ok()
+}
+
+fn write_oci_metadata_to_rootfs(
+    rootfs_dir: &Path,
+    meta: &TemplateOciMetadata,
+) -> Result<(), CrunRuntimeError> {
+    let dir = rootfs_dir.join("etc/mabox");
+    fs::create_dir_all(&dir)?;
+    let encoded =
+        serde_json::to_vec_pretty(meta).map_err(|err| CrunRuntimeError::Config(err.to_string()))?;
+    fs::write(dir.join("image-config.json"), encoded)?;
+    Ok(())
+}
+
+fn unpack_tar_safely(tar_path: &Path, dest_dir: &Path) -> Result<(), CrunRuntimeError> {
+    let file = fs::File::open(tar_path)?;
+    let mut archive = tar::Archive::new(file);
+    for entry_res in archive.entries()? {
+        let mut entry = entry_res?;
+        let rel = entry.path()?.into_owned();
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
+        {
+            return Err(CrunRuntimeError::Config(format!(
+                "CAS tar entry escapes rootfs: {}",
+                rel.display()
+            )));
+        }
+        let target = dest_dir.join(&rel);
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_dir() {
+            fs::create_dir_all(&target)?;
+        } else if entry_type.is_file() {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mode = entry.header().mode().ok();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data)?;
+            fs::write(&target, &data)?;
             #[cfg(unix)]
-            {
-                let target = fs::read_link(&src_path)?;
-                std::os::unix::fs::symlink(target, &dst_path)?;
+            if let Some(m) = mode {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = fs::set_permissions(&target, fs::Permissions::from_mode(m & 0o7777));
+            }
+            #[cfg(not(unix))]
+            let _ = mode;
+        } else if entry_type.is_symlink() {
+            #[cfg(unix)]
+            if let Ok(Some(link_target)) = entry.link_name() {
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let _ = fs::remove_file(&target);
+                let _ = std::os::unix::fs::symlink(link_target.as_ref(), &target);
             }
         }
     }
-    let _ = fs::set_permissions(dst, src_dir_meta.permissions());
     Ok(())
+}
+
+pub(crate) fn sanitize_id_fragment(raw: &str) -> String {
+    let out: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .take(32)
+        .collect();
+    if out.is_empty() {
+        "item".to_owned()
+    } else {
+        out
+    }
 }
 
 #[cfg(unix)]
@@ -1343,6 +3495,17 @@ fn append_crun_dir_to_tar<W: io::Write>(
         } else if meta.is_file() {
             builder.append_path_with_name(&path, &rel)?;
             entries = entries.saturating_add(1);
+        } else if meta.file_type().is_symlink() {
+            #[cfg(unix)]
+            {
+                let target = fs::read_link(&path)?;
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_size(0);
+                header.set_mode(0o777);
+                builder.append_link(&mut header, &rel, &target)?;
+                entries = entries.saturating_add(1);
+            }
         }
     }
     Ok(entries)
@@ -1351,8 +3514,8 @@ fn append_crun_dir_to_tar<W: io::Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mabox_control::SecretBinding;
-    use std::time::Duration;
+    use mabox_control::{MountSpec, NetworkRule, SecretBinding, TemplateBuildStep};
+    use mabox_storage::{Digest, format_cas_ref};
 
     fn unique_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -1374,6 +3537,135 @@ mod tests {
             lease_ttl: Some(Duration::from_secs(30)),
             renewal_window: Duration::from_secs(5),
         }
+    }
+
+    #[cfg(unix)]
+    fn write_mock_crun(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mock_crun = dir.join("mock-crun.sh");
+        fs::write(
+            &mock_crun,
+            "#!/bin/sh\n\
+             while [ \"$#\" -gt 0 ]; do\n\
+               case \"$1\" in\n\
+                 --root) shift 2 ;;\n\
+                 run|pause|resume|kill|delete) exit 0 ;;\n\
+                 exec)\n\
+                   shift\n\
+                   while [ \"$#\" -gt 0 ]; do\n\
+                     case \"$1\" in\n\
+                       --cwd|--env) shift 2 ;;\n\
+                       *) shift; break ;;\n\
+                     esac\n\
+                   done\n\
+                   printf 'mock-crun-exec:%s' \"$*\"\n\
+                   exit 0 ;;\n\
+                 *) shift ;;\n\
+               esac\n\
+             done\n\
+             exit 0\n",
+        )
+        .expect("write mock crun");
+        fs::set_permissions(&mock_crun, fs::Permissions::from_mode(0o755)).expect("chmod");
+        mock_crun
+    }
+
+    fn build_local_oci_layout(
+        dir: &Path,
+        entrypoint: &[&str],
+        cmd: &[&str],
+        user: Option<&str>,
+        working_dir: &str,
+        files: &[(&str, &[u8])],
+    ) -> PathBuf {
+        let layout = dir.join("oci-layout");
+        let blobs = layout.join("blobs/sha256");
+        fs::create_dir_all(&blobs).expect("mkdir blobs");
+        fs::write(
+            layout.join("oci-layout"),
+            r#"{"imageLayoutVersion":"1.0.0"}"#,
+        )
+        .expect("oci-layout marker");
+
+        // Build uncompressed tar layer (accepted by mabox-oci layer unpacker).
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            for (rel, content) in files {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(content.len() as u64);
+                header.set_mode(0o755);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, rel, *content)
+                    .expect("append tar entry");
+            }
+            builder.finish().expect("finish tar");
+        }
+        let layer_digest = Digest::from_bytes(&tar_bytes).as_str().to_owned();
+        fs::write(blobs.join(&layer_digest), &tar_bytes).expect("write layer blob");
+
+        let config_json = json!({
+            "architecture": OciPlatform::host_linux().architecture,
+            "os": "linux",
+            "config": {
+                "Env": ["APP_MODE=prod", "PATH=/usr/local/bin:/usr/bin:/bin"],
+                "Entrypoint": entrypoint,
+                "Cmd": cmd,
+                "WorkingDir": working_dir,
+                "User": user.unwrap_or("")
+            },
+            "rootfs": {
+                "type": "layers",
+                "diff_ids": [format!("sha256:{layer_digest}")]
+            }
+        });
+        let config_bytes = serde_json::to_vec(&config_json).expect("encode cfg");
+        let config_digest = Digest::from_bytes(&config_bytes).as_str().to_owned();
+        fs::write(blobs.join(&config_digest), &config_bytes).expect("write cfg blob");
+
+        let manifest_json = json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": format!("sha256:{config_digest}"),
+                "size": config_bytes.len()
+            },
+            "layers": [
+                {
+                    "mediaType": "application/vnd.oci.image.layer.v1.tar",
+                    "digest": format!("sha256:{layer_digest}"),
+                    "size": tar_bytes.len()
+                }
+            ]
+        });
+        let manifest_bytes = serde_json::to_vec(&manifest_json).expect("encode manifest");
+        let manifest_digest = Digest::from_bytes(&manifest_bytes).as_str().to_owned();
+        fs::write(blobs.join(&manifest_digest), &manifest_bytes).expect("write manifest");
+
+        let index_json = json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [
+                {
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "digest": format!("sha256:{manifest_digest}"),
+                    "size": manifest_bytes.len(),
+                    "platform": {
+                        "os": "linux",
+                        "architecture": OciPlatform::host_linux().architecture
+                    }
+                }
+            ]
+        });
+        fs::write(
+            layout.join("index.json"),
+            serde_json::to_vec_pretty(&index_json).expect("encode index"),
+        )
+        .expect("write index");
+        layout
     }
 
     #[test]
@@ -1435,42 +3727,65 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn renders_nftables_with_unconditional_imds_block_proxy_and_ingress() {
+        let dir = unique_dir("nft");
+        let (host_ip, container_ip) = allocate_crun_slot_ips(1).expect("slot 1");
+        assert_eq!(host_ip, Ipv4Addr::new(10, 200, 0, 5));
+        assert_eq!(container_ip, Ipv4Addr::new(10, 200, 0, 6));
+
+        let att = CrunNetworkAttachment {
+            slot: 1,
+            netns_name: "mbx_crun_1".to_owned(),
+            netns_path: PathBuf::from("/var/run/netns/mbx_crun_1"),
+            host_veth: "mbxc1h".to_owned(),
+            container_veth: "mbxc1c".to_owned(),
+            host_ip,
+            container_ip,
+            proxy_port: Some(18_443),
+            imds_blocked: true,
+            nft_table: "mbx_crun_fw_1".to_owned(),
+            ruleset_path: dir.join("nftables.conf"),
+        };
+
+        // Even with allow_private_ips=true, cloud IMDS 169.254.169.254 MUST stay blocked!
+        let policy = NetworkPolicy {
+            default_egress: NetworkAction::Deny,
+            default_ingress: NetworkAction::Deny,
+            allowed_hosts: vec!["registry.npmjs.org".to_owned()],
+            blocked_hosts: Vec::new(),
+            allow_private_ips: true,
+            rules: vec![NetworkRule {
+                direction: NetworkDirection::Egress,
+                cidr: "203.0.113.0/24".to_owned(),
+                protocol: "tcp".to_owned(),
+                port_start: 443,
+                port_end: 443,
+                action: NetworkAction::Allow,
+            }],
+            mode: mabox_control::NetworkMode::Tap,
+        };
+        let rules = render_crun_nftables_ruleset(&att, &policy).expect("render rules");
+        assert!(rules.contains("ip daddr 169.254.169.254 drop"));
+        assert!(rules.contains("ip daddr 169.254.0.0/16 drop"));
+        assert!(rules.contains("ip6 daddr fe80::/10 drop"));
+        assert!(rules.contains("ip daddr 10.200.0.5 tcp dport 18443 accept"));
+        assert!(rules.contains("oifname \"mbxc1h\" ip daddr 10.200.0.6 accept"));
+        assert!(rules.contains("ip daddr 203.0.113.0/24 tcp dport 443 accept"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[cfg(unix)]
     #[test]
     #[allow(clippy::too_many_lines)]
     fn enforces_trusted_tenant_scope_and_runs_mock_crun_lifecycle_and_confined_fs() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = unique_dir("lifecycle");
         let base_rootfs = dir.join("base-rootfs");
         fs::create_dir_all(base_rootfs.join("etc")).expect("mkdir etc");
         fs::write(base_rootfs.join("etc/hostname"), b"crun-box\n").expect("write hostname");
 
-        let mock_crun = dir.join("mock-crun.sh");
-        fs::write(
-            &mock_crun,
-            "#!/bin/sh\n\
-             while [ \"$#\" -gt 0 ]; do\n\
-               case \"$1\" in\n\
-                 --root) shift 2 ;;\n\
-                 run|pause|resume|kill|delete) exit 0 ;;\n\
-                 exec)\n\
-                   shift\n\
-                   while [ \"$#\" -gt 0 ]; do\n\
-                     case \"$1\" in\n\
-                       --cwd|--env) shift 2 ;;\n\
-                       *) shift; break ;;\n\
-                     esac\n\
-                   done\n\
-                   printf 'mock-crun-exec:%s' \"$*\"\n\
-                   exit 0 ;;\n\
-                 *) shift ;;\n\
-               esac\n\
-             done\n\
-             exit 0\n",
-        )
-        .expect("write mock crun");
-        fs::set_permissions(&mock_crun, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let mock_crun = write_mock_crun(&dir);
 
         // 1. Default cloud config without tenant scope or trusted cluster flag MUST fail closed.
         let locked_cfg =
@@ -1619,6 +3934,654 @@ mod tests {
         );
         let devs = fuse_oci["linux"]["devices"].as_array().unwrap();
         assert!(devs.iter().any(|d| d["path"] == "/dev/fuse"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn launches_arbitrary_oci_layout_for_serverless_service_and_ci_with_mounts_proxy_and_ingress() {
+        let dir = unique_dir("oci-full");
+        let mock_crun = write_mock_crun(&dir);
+        let pause_bin = dir.join("mabox-pause");
+        fs::write(&pause_bin, b"#!/bin/sh\nsleep 3600\n").expect("write pause");
+
+        // Build a distroless-style OCI layout with NO /bin/sh, custom ENTRYPOINT/CMD,
+        // non-root numeric USER 65532:65532, custom WORKDIR /srv/app, and /srv/app/server.py.
+        let layout_dir = build_local_oci_layout(
+            &dir,
+            &["/usr/bin/python3", "-m"],
+            &["http.server", "8080"],
+            Some("65532:65532"),
+            "/srv/app",
+            &[("srv/app/server.py", b"print('hello oci')\n")],
+        );
+        let oci_ref = format!("oci-layout://{}", layout_dir.display());
+
+        let cfg = CrunRuntimeConfig::for_per_tenant_cloud_oci(
+            dir.join("work"),
+            dir.join("unused-default"),
+            "acme",
+        )
+        .with_crun_bin(&mock_crun)
+        .with_pause_bin(&pause_bin)
+        .with_network_backend(CrunNetworkBackend::DryRun)
+        .with_secret_override("vault://github", "ghs_real_secret_do_not_leak");
+
+        let mut rt = CrunRuntime::new(cfg).expect("new crun");
+
+        // 1) HTTP Serverless Service launch: runs real OCI ENTRYPOINT+CMD, binds DirectTcp
+        //    ingress target, blocks IMDS 169.254.169.254, and injects proxy + placeholder secret.
+        let mut svc_policy = SandboxPolicy {
+            cpu_millicores: Some(500),
+            ..SandboxPolicy::default()
+        };
+        svc_policy
+            .labels
+            .insert("mabox.tenant".to_owned(), "acme".to_owned());
+        svc_policy
+            .labels
+            .insert("mabox.service_id".to_owned(), "payments-api".to_owned());
+        svc_policy
+            .labels
+            .insert("mabox.service_port".to_owned(), "8080".to_owned());
+        svc_policy
+            .network
+            .allowed_hosts
+            .push("api.github.com".to_owned());
+        svc_policy.secrets.push(SecretBinding {
+            env_name: "GITHUB_TOKEN".to_owned(),
+            placeholder: "mabox_gh_placeholder".to_owned(),
+            secret_ref: "vault://github".to_owned(),
+            allowed_hosts: vec!["api.github.com".to_owned()],
+        });
+        svc_policy.mounts.push(MountSpec {
+            name: "cargo-cache".to_owned(),
+            kind: MountKind::Volume,
+            source: "acme-cargo-cache".to_owned(),
+            mount_path: "/root/.cargo".to_owned(),
+            read_only: false,
+            write_mode: MountWriteMode::ReadWrite,
+            hide_paths: Vec::new(),
+            volume_digest: None,
+            volume_size_mib: None,
+            object_store: None,
+            oci_image: None,
+            virtual_fs: None,
+        });
+        svc_policy.mounts.push(MountSpec {
+            name: "scratch-tmp".to_owned(),
+            kind: MountKind::Memory,
+            source: String::new(),
+            mount_path: "/cache/tmp".to_owned(),
+            read_only: false,
+            write_mode: MountWriteMode::ReadWrite,
+            hide_paths: Vec::new(),
+            volume_digest: None,
+            volume_size_mib: None,
+            object_store: None,
+            oci_image: None,
+            virtual_fs: None,
+        });
+
+        let svc_spec = SandboxSpec {
+            image_ref: oci_ref.clone(),
+            ..sample_spec()
+        };
+        let svc_id = SandboxId::new("sb-crun-svc-1").expect("svc id");
+        rt.launch_with_policy(&svc_id, &svc_spec, &svc_policy)
+            .expect("launch oci service");
+
+        // Verify unpacked OCI file exists inside sandbox rootfs.
+        let handle = rt.exec_handle(&svc_id).expect("handle");
+        assert_eq!(
+            handle
+                .read_file("/srv/app/server.py", None)
+                .expect("read server.py")
+                .data,
+            b"print('hello oci')\n"
+        );
+        // Verify CA cert & resolv.conf were materialized.
+        assert!(handle.stat_path(CRUN_PROXY_CA_PATH).expect("ca").exists);
+        assert!(handle.stat_path("/etc/resolv.conf").expect("resolv").exists);
+
+        // Verify DirectTcp ingress target & nftables IMDS block.
+        let att = rt.network_attachment(&svc_id).expect("network attachment");
+        assert!(att.imds_blocked);
+        assert!(att.proxy_port.is_some());
+        assert_eq!(
+            rt.ingress_target(&svc_id),
+            Some(SandboxIngressTarget::DirectTcp {
+                host_ip: IpAddr::V4(att.container_ip)
+            })
+        );
+        let nft_rules = fs::read_to_string(&att.ruleset_path).expect("read nft");
+        assert!(nft_rules.contains("169.254.169.254 drop"));
+
+        // Verify generated OCI config.json honors ENTRYPOINT+CMD, USER, WORKDIR, RW overlay,
+        // Volume/Memory mounts, netns path, proxy env, and zero plaintext secret leak.
+        let raw_cfg = fs::read_to_string(dir.join("work/bundles/sb-crun-svc-1/config.json"))
+            .expect("read config.json");
+        assert!(!raw_cfg.contains("ghs_real_secret_do_not_leak"));
+        let parsed_cfg: Value = serde_json::from_str(&raw_cfg).expect("parse config.json");
+        assert_eq!(parsed_cfg["root"]["readonly"], false);
+        assert_eq!(parsed_cfg["process"]["cwd"], "/srv/app");
+        assert_eq!(parsed_cfg["process"]["user"]["uid"], 65532);
+        assert_eq!(parsed_cfg["process"]["user"]["gid"], 65532);
+        assert_eq!(
+            parsed_cfg["process"]["args"],
+            json!(["/usr/bin/python3", "-m", "http.server", "8080"])
+        );
+        let envs = parsed_cfg["process"]["env"].as_array().expect("env");
+        assert!(envs.iter().any(|e| e == "APP_MODE=prod"));
+        assert!(envs.iter().any(|e| e == "PORT=8080"));
+        assert!(
+            envs.iter()
+                .any(|e| e == "GITHUB_TOKEN=mabox_gh_placeholder")
+        );
+        assert!(envs.iter().any(|e| {
+            e.as_str()
+                .is_some_and(|s| s.starts_with("HTTPS_PROXY=http://10.200."))
+        }));
+        let mounts = parsed_cfg["mounts"].as_array().expect("mounts");
+        assert!(mounts.iter().any(|m| m["destination"] == "/root/.cargo"));
+        assert!(mounts.iter().any(|m| m["destination"] == "/cache/tmp"));
+        let namespaces = parsed_cfg["linux"]["namespaces"].as_array().expect("ns");
+        assert!(namespaces.iter().any(|n| {
+            n["type"] == "network" && n["path"] == att.netns_path.display().to_string()
+        }));
+
+        // 2) CI/Sandbox session on the SAME distroless image (no /bin/sh) uses static
+        //    pause binary bind-mounted at /.mabox/pause as PID 1!
+        let mut ci_policy = SandboxPolicy::default();
+        ci_policy
+            .labels
+            .insert("mabox.tenant".to_owned(), "acme".to_owned());
+        let ci_id = SandboxId::new("sb-crun-ci-1").expect("ci id");
+        rt.launch_with_policy(&ci_id, &svc_spec, &ci_policy)
+            .expect("launch ci");
+        let ci_cfg: Value = serde_json::from_str(
+            &fs::read_to_string(dir.join("work/bundles/sb-crun-ci-1/config.json"))
+                .expect("read ci cfg"),
+        )
+        .expect("parse ci cfg");
+        assert_eq!(ci_cfg["process"]["args"], json!([CRUN_PAUSE_GUEST_PATH]));
+        assert!(
+            ci_cfg["mounts"]
+                .as_array()
+                .expect("mounts")
+                .iter()
+                .any(|m| m["destination"] == CRUN_PAUSE_GUEST_PATH)
+        );
+
+        // 3) CrunRuntime::build_template packs OCI layout into CAS tar and launches via cas://.
+        let tmpl_spec = TemplateSpec {
+            base_image: oci_ref,
+            steps: vec![TemplateBuildStep::Env {
+                vars: BTreeMap::from([("CI_TEMPLATE".to_owned(), "1".to_owned())]),
+            }],
+            vcpu_count: 1,
+            memory_mib: 256,
+            disk_size_mib: None,
+            arch: OciPlatform::host_linux().architecture,
+            pool: "crun-ci".to_owned(),
+            build_network_allowed_hosts: Vec::new(),
+            registry_auth_ref: None,
+            bake_snapshot: false,
+            profile: None,
+            auto_prewarm: false,
+            prewarm_replicas: None,
+        };
+        let outcome = rt
+            .build_template("acme", "py-ci", 1, &tmpl_spec)
+            .expect("build crun template");
+        let digest_hex = outcome.rootfs_digest.expect("cas rootfs digest");
+        let cas_ref = format_cas_ref(&Digest::parse(&digest_hex).expect("digest"));
+        assert_eq!(
+            outcome
+                .oci_metadata
+                .env
+                .get("CI_TEMPLATE")
+                .map(String::as_str),
+            Some("1")
+        );
+
+        let cas_id = SandboxId::new("sb-crun-cas-1").expect("cas id");
+        let cas_spec = SandboxSpec {
+            image_ref: cas_ref,
+            ..sample_spec()
+        };
+        rt.launch_with_policy(&cas_id, &cas_spec, &ci_policy)
+            .expect("launch cas tar template");
+        let cas_handle = rt.exec_handle(&cas_id).expect("cas handle");
+        assert_eq!(
+            cas_handle
+                .read_file("/srv/app/server.py", None)
+                .expect("read cas file")
+                .data,
+            b"print('hello oci')\n"
+        );
+
+        rt.destroy(&svc_id).expect("destroy svc");
+        rt.destroy(&ci_id).expect("destroy ci");
+        rt.destroy(&cas_id).expect("destroy cas");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn crun_live_streaming_exec_process_signaling_and_cross_node_cas_volume_sync() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = unique_dir("stream-vol");
+        let base_rootfs = dir.join("base-rootfs");
+        fs::create_dir_all(base_rootfs.join("etc")).expect("mkdir etc");
+
+        // Mock crun binary that supports streaming multi-chunk output and sleeping execs.
+        let mock_crun = dir.join("mock-crun-stream.sh");
+        fs::write(
+            &mock_crun,
+            "#!/bin/sh\n\
+             while [ \"$#\" -gt 0 ]; do\n\
+               case \"$1\" in\n\
+                 --root) shift 2 ;;\n\
+                 run|pause|resume|kill|delete) exit 0 ;;\n\
+                 exec)\n\
+                   shift\n\
+                   while [ \"$#\" -gt 0 ]; do\n\
+                     case \"$1\" in\n\
+                       --cwd|--env) shift 2 ;;\n\
+                       *) shift; break ;;\n\
+                     esac\n\
+                   done\n\
+                   if [ \"$1\" = \"stream-two\" ]; then\n\
+                     printf 'chunk-1\\n'\n\
+                     sleep 0.15\n\
+                     printf 'chunk-2\\n'\n\
+                     exit 0\n\
+                   elif [ \"$1\" = \"sleep-long\" ]; then\n\
+                     exec sleep 30\n\
+                   fi\n\
+                   exit 0 ;;\n\
+                 *) shift ;;\n\
+               esac\n\
+             done\n\
+             exit 0\n",
+        )
+        .expect("write stream mock crun");
+        fs::set_permissions(&mock_crun, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let shared_cas = LayerStore::open_local_fs(dir.join("shared-cas"));
+
+        // Node A: mount writable Volume `ci-cargo-cache`, write a file into the volume,
+        // exercise live streaming + process list + targeted signal, then destroy() -> publish CAS digest!
+        let mut cfg_a = CrunRuntimeConfig::new(dir.join("node-a"), &base_rootfs)
+            .with_crun_bin(&mock_crun)
+            .with_trusted_tenant_scope("acme");
+        cfg_a.storage = shared_cas.clone();
+        let mut rt_a = CrunRuntime::new(cfg_a).expect("node-a");
+
+        let mut pol_a = SandboxPolicy::default();
+        pol_a
+            .labels
+            .insert("mabox.tenant".to_owned(), "acme".to_owned());
+        pol_a.mounts.push(MountSpec {
+            name: "cargo".to_owned(),
+            kind: MountKind::Volume,
+            source: "ci-cargo-cache".to_owned(),
+            mount_path: "/root/.cargo".to_owned(),
+            read_only: false,
+            write_mode: MountWriteMode::ReadWrite,
+            hide_paths: Vec::new(),
+            volume_digest: None,
+            volume_size_mib: None,
+            object_store: None,
+            oci_image: None,
+            virtual_fs: None,
+        });
+        let sb_a = SandboxId::new("sb-crun-node-a").expect("sb-a");
+        rt_a.launch_with_policy(&sb_a, &sample_spec(), &pol_a)
+            .expect("launch node-a");
+
+        // 1) Verify live chunked streaming arrives BEFORE command completes.
+        let handle_a = rt_a.exec_handle(&sb_a).expect("handle a");
+        let mut arrival_times = Vec::new();
+        let mut chunks = Vec::new();
+        let stream_res = handle_a
+            .exec_streaming(
+                &ExecRequest {
+                    request_id: 10,
+                    program: "stream-two".to_owned(),
+                    args: Vec::new(),
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: None,
+                },
+                Some("exec-stream-1"),
+                &mut |stream, data| {
+                    assert_eq!(stream, GuestOutputStream::Stdout);
+                    arrival_times.push(std::time::Instant::now());
+                    chunks.push(String::from_utf8_lossy(data).into_owned());
+                },
+            )
+            .expect("stream exec");
+        assert_eq!(stream_res.exit_code, 0);
+        assert!(
+            chunks.len() >= 2,
+            "expected >=2 live chunks, got {chunks:?}"
+        );
+        assert!(
+            arrival_times[chunks.len() - 1]
+                .duration_since(arrival_times[0])
+                .as_millis()
+                >= 80,
+            "first chunk must be delivered live before process exit"
+        );
+
+        // 2) Verify list_processes() + targeted signal_exec() terminates only that exec.
+        let bg_handle = handle_a.clone();
+        let bg_thread = std::thread::spawn(move || {
+            let mut noop = |_: GuestOutputStream, _: &[u8]| {};
+            bg_handle.exec_streaming(
+                &ExecRequest {
+                    request_id: 99,
+                    program: "sleep-long".to_owned(),
+                    args: Vec::new(),
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: None,
+                },
+                Some("exec-sleep-99"),
+                &mut noop,
+            )
+        });
+        let mut saw_proc = false;
+        for _ in 0..40 {
+            let procs = handle_a.list_processes().expect("list procs");
+            if procs
+                .iter()
+                .any(|p| p.exec_id.as_deref() == Some("exec-sleep-99"))
+            {
+                saw_proc = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(saw_proc, "active crun exec must appear in list_processes");
+        let sig_res = handle_a
+            .signal_exec(None, Some("exec-sleep-99"), ExecSignal::Kill)
+            .expect("signal exec");
+        assert!(sig_res.delivered && sig_res.pid.is_some());
+        let _ = bg_thread.join().expect("join signaled exec");
+
+        // 3) Simulate CI writing a cached crate into Node A's volume dir, then destroy() Node A.
+        let node_a_vol_dir = dir.join("node-a/volumes/ci-cargo-cache");
+        fs::write(node_a_vol_dir.join("crate.rlib"), b"compiled-artifact-v1")
+            .expect("write vol cache");
+        rt_a.destroy(&sb_a).expect("destroy node-a");
+        let syncs = rt_a.take_last_volume_syncs(&sb_a);
+        assert_eq!(syncs.len(), 1);
+        assert_eq!(syncs[0].0, "ci-cargo-cache");
+        let published_digest = syncs[0].1.clone();
+        assert_ne!(published_digest, "");
+
+        // 4) Brand-new Node B (fresh work_dir, sharing only CAS) hydrates `volume_digest`!
+        let mut cfg_b = CrunRuntimeConfig::new(dir.join("node-b"), &base_rootfs)
+            .with_crun_bin(&mock_crun)
+            .with_trusted_tenant_scope("acme");
+        cfg_b.storage = shared_cas;
+        let mut rt_b = CrunRuntime::new(cfg_b).expect("node-b");
+        let mut pol_b = pol_a;
+        pol_b.mounts[0].volume_digest = Some(published_digest);
+        let sb_b = SandboxId::new("sb-crun-node-b").expect("sb-b");
+        rt_b.launch_with_policy(&sb_b, &sample_spec(), &pol_b)
+            .expect("launch node-b");
+
+        let hydrated = fs::read(dir.join("node-b/volumes/ci-cargo-cache/crate.rlib"))
+            .expect("hydrated volume file on node B");
+        assert_eq!(hydrated, b"compiled-artifact-v1");
+
+        rt_b.destroy(&sb_b).expect("destroy node-b");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn elf_pt_interp_detector_rejects_dynamic_pause_and_accepts_static_musl_elf() {
+        let dir = unique_dir("elf-interp");
+
+        // Build minimal synthetic 64-bit LSB ELF header with 1 program header at offset 64.
+        let make_elf = |p_type: u32| {
+            let mut bytes = vec![0_u8; 128];
+            bytes[0..4].copy_from_slice(b"\x7fELF");
+            bytes[4] = 2; // ELFCLASS64
+            bytes[5] = 1; // ELFDATA2LSB
+            bytes[32..40].copy_from_slice(&64_u64.to_le_bytes()); // e_phoff = 64
+            bytes[54..56].copy_from_slice(&56_u16.to_le_bytes()); // e_phentsize = 56
+            bytes[56..58].copy_from_slice(&1_u16.to_le_bytes()); // e_phnum = 1
+            bytes[64..68].copy_from_slice(&p_type.to_le_bytes()); // phdr[0].p_type
+            bytes
+        };
+
+        let dynamic_elf = dir.join("pause-glibc");
+        fs::write(&dynamic_elf, make_elf(3)).expect("write PT_INTERP elf");
+        assert!(is_dynamically_linked_linux_elf(&dynamic_elf));
+
+        let static_elf = dir.join("pause-musl-static");
+        fs::write(&static_elf, make_elf(1)).expect("write PT_LOAD-only static elf");
+        assert!(!is_dynamically_linked_linux_elf(&static_elf));
+
+        let script = dir.join("pause-script.sh");
+        fs::write(&script, b"#!/bin/sh\n").expect("write script");
+        assert!(!is_dynamically_linked_linux_elf(&script));
+
+        // Verify resolve_crun_process_args skips dynamic ELF and mounts static ELF.
+        let mut cfg = CrunRuntimeConfig::new(dir.join("work"), dir.join("rootfs"))
+            .with_pause_bin(&dynamic_elf);
+        let (args_dyn, mnt_dyn) = resolve_crun_process_args(
+            &SandboxPolicy::default(),
+            &cfg,
+            &TemplateOciMetadata::default(),
+            None,
+        );
+        assert_eq!(args_dyn[0], "/bin/sh");
+        assert!(mnt_dyn.is_none());
+
+        cfg = cfg.with_pause_bin(&static_elf);
+        let (args_static, mnt_static) = resolve_crun_process_args(
+            &SandboxPolicy::default(),
+            &cfg,
+            &TemplateOciMetadata::default(),
+            None,
+        );
+        assert_eq!(args_static, vec![CRUN_PAUSE_GUEST_PATH.to_owned()]);
+        assert!(mnt_static.is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn crun_engine_kit_pooled_net_cpu_pinning_track_a_reattach_and_disk_snapshot() {
+        use mabox_storage::{
+            ArtifactBackend, FilesystemObjectStore, LayerStoreConfig, ObjectArtifactBackend,
+        };
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = unique_dir("engine-kit-e2e");
+        let base_rootfs = dir.join("base-rootfs");
+        fs::create_dir_all(base_rootfs.join("workspace")).expect("mkdir workspace");
+
+        // Mock `crun` supporting `run`, `state`, `pause`, `resume`, `kill`, `delete`.
+        let mock_crun = dir.join("mock-crun.sh");
+        fs::write(
+            &mock_crun,
+            r#"#!/bin/sh
+set -eu
+ROOT=""
+if [ "${1:-}" = "--root" ]; then
+  ROOT="$2"; shift 2
+fi
+CMD="${1:-}"; shift || true
+case "$CMD" in
+  run)
+    # args: -d --bundle <bundle> <id>
+    ID=""
+    for arg in "$@"; do ID="$arg"; done
+    mkdir -p "$ROOT/$ID"
+    echo "running" > "$ROOT/$ID/status"
+    ;;
+  state)
+    ID="$1"
+    if [ -f "$ROOT/$ID/status" ]; then
+      ST="$(cat "$ROOT/$ID/status")"
+      printf '{"id":"%s","status":"%s","pid":4242}\n' "$ID" "$ST"
+    else
+      exit 1
+    fi
+    ;;
+  delete)
+    ID=""
+    for arg in "$@"; do ID="$arg"; done
+    rm -rf "$ROOT/$ID"
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"#,
+        )
+        .expect("write mock crun");
+        fs::set_permissions(&mock_crun, fs::Permissions::from_mode(0o755)).expect("chmod mock");
+
+        let remote: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(
+            FilesystemObjectStore::new(dir.join("remote-cas")),
+        ));
+        let store_a = LayerStore::with_backend(
+            dir.join("node-a-cas"),
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        );
+        let store_b = LayerStore::with_backend(
+            dir.join("node-b-cas"),
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        );
+
+        let mut cfg_a = CrunRuntimeConfig::new(dir.join("work-a"), &base_rootfs)
+            .with_crun_bin(&mock_crun)
+            .with_trusted_tenant_scope("acme")
+            .with_overlayfs(false)
+            .with_network_mode(CrunNetworkMode::VethNftables)
+            .with_network_backend(CrunNetworkBackend::DryRun)
+            .with_net_prewarm_slots(2)
+            .with_host_preset(HostPreset::AgentDensity)
+            .with_pin_physical_cores(true);
+        cfg_a.storage = store_a.clone();
+
+        let mut rt_a = CrunRuntime::new(cfg_a.clone()).expect("init crun A");
+        let mut pol = SandboxPolicy::default();
+        pol.labels
+            .insert("mabox.tenant".to_owned(), "acme".to_owned());
+
+        let sb1 = SandboxId::new("sb-crun-kit-1").expect("sb1");
+        rt_a.launch_with_policy(&sb1, &sample_spec(), &pol)
+            .expect("launch sb1");
+
+        // 1. Pooled single-table nftables + CPU pinning + cgroup v2 memory.high in OCI config.json!
+        let att1 = rt_a.network_attachment(&sb1).expect("net attachment");
+        assert_eq!(att1.nft_table, "mbx_crun_fw");
+        let cfg_json: Value = serde_json::from_slice(
+            &fs::read(dir.join("work-a/bundles/sb-crun-kit-1/config.json")).expect("read oci cfg"),
+        )
+        .expect("parse oci cfg");
+        assert!(
+            cfg_json["linux"]["resources"]["cpu"]["cpus"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "cpuset.cpus must be populated when physical core pinning is enabled"
+        );
+        assert_eq!(
+            cfg_json["linux"]["resources"]["unified"]["memory.high"].as_str(),
+            Some("214748364"),
+            "AgentDensity preset must set cgroup v2 memory.high to 80% of 256 MiB"
+        );
+
+        // 2. Portable upperdir Disk-Only Snapshot replicated asynchronously to remote CAS!
+        fs::write(
+            dir.join("work-a/bundles/sb-crun-kit-1/rootfs/workspace/state.txt"),
+            b"disk-snapshot-data",
+        )
+        .expect("write state");
+        let snap = rt_a
+            .snapshot_disk(&sb1, "cp-disk-1")
+            .expect("disk snapshot");
+        assert!(rt_a.flush_async_uploads(Duration::from_secs(5)));
+
+        // 3. Track A 0ms hot-upgrade reattach: simulate worker restart preserving live container!
+        let drain = rt_a.prepare_for_upgrade();
+        assert_eq!(
+            drain.detached_for_reattach,
+            vec!["sb-crun-kit-1".to_owned()]
+        );
+        drop(rt_a);
+
+        let mut rt_restarted = CrunRuntime::new(cfg_a).expect("restarted worker");
+        let reattach = rt_restarted
+            .reattach_sandboxes_matching(|_| true)
+            .expect("reattach live crun");
+        assert_eq!(reattach.reattached.len(), 1);
+        assert_eq!(reattach.reattached[0].sandbox_id.as_str(), "sb-crun-kit-1");
+        assert_eq!(reattach.reattached[0].pid, 4242);
+
+        // Orphan cleanup skipping reattached IDs must leave the live container untouched.
+        let cleaned = rt_restarted
+            .cleanup_orphaned_sandboxes_skipping(&reattach.reattached_ids())
+            .expect("cleanup orphans");
+        assert_eq!(cleaned, 0);
+
+        // Launching sb2 after reattach MUST NOT collide with sb1's reserved network slot!
+        let sb2 = SandboxId::new("sb-crun-kit-2").expect("sb2");
+        rt_restarted
+            .launch_with_policy(&sb2, &sample_spec(), &pol)
+            .expect("launch sb2");
+        let att2 = rt_restarted.network_attachment(&sb2).expect("att2");
+        assert_ne!(att1.slot, att2.slot, "reattached slot must stay reserved");
+        rt_restarted.destroy(&sb2).expect("destroy sb2");
+        rt_restarted.destroy(&sb1).expect("destroy sb1");
+
+        // 4. Cold peer Node B restores the disk-only snapshot from remote CAS!
+        // Copy manifest file (metadata synced by control plane / shared state) and hydrate blob from remote CAS.
+        let src_manifest = dir.join("work-a/disk-snapshots/sb-crun-kit-1/cp-disk-1.json");
+        let dst_manifest = dir.join("work-b/disk-snapshots/sb-crun-kit-1/cp-disk-1.json");
+        fs::create_dir_all(dst_manifest.parent().expect("parent")).expect("mkdir");
+        fs::copy(&src_manifest, &dst_manifest).expect("copy manifest");
+
+        let mut cfg_b = CrunRuntimeConfig::new(dir.join("work-b"), &base_rootfs)
+            .with_crun_bin(&mock_crun)
+            .with_trusted_tenant_scope("acme")
+            .with_overlayfs(false);
+        cfg_b.storage = store_b;
+        let mut rt_b = CrunRuntime::new(cfg_b).expect("init crun B");
+        let sb_restored = SandboxId::new("sb-crun-restored").expect("sb restored");
+        let restored_manifest = rt_b
+            .restore_disk_snapshot(
+                &sb_restored,
+                "sb-crun-kit-1",
+                "cp-disk-1",
+                &sample_spec(),
+                &pol,
+            )
+            .expect("restore disk snapshot on cold peer node");
+        assert_eq!(restored_manifest.upperdir_digest, snap.upperdir_digest);
+        assert_eq!(
+            fs::read(dir.join("work-b/bundles/sb-crun-restored/rootfs/workspace/state.txt"))
+                .expect("read restored file"),
+            b"disk-snapshot-data"
+        );
+        rt_b.destroy(&sb_restored).expect("destroy restored");
 
         let _ = fs::remove_dir_all(&dir);
     }

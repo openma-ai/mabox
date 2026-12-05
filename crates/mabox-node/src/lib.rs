@@ -55,6 +55,7 @@ mod container;
 pub mod cpu_pinning;
 pub mod crun;
 pub mod dormant_fs;
+pub mod engine_kit;
 mod gvisor;
 pub mod isolate;
 mod linux_ns;
@@ -72,8 +73,10 @@ mod wsl;
 
 pub use cpu_pinning::{CpuPinLease, HostCpuTopology, PhysicalCore, PhysicalCoreAllocator};
 pub use crun::{
-    CrunCapabilities, CrunExecHandle, CrunRuntime, CrunRuntimeConfig, CrunRuntimeError,
-    DEFAULT_DENIED_SYSCALLS, build_hardened_crun_oci_spec_json, probe_crun_capabilities,
+    CrunCapabilities, CrunExecHandle, CrunNetworkAttachment, CrunNetworkBackend, CrunNetworkMode,
+    CrunRuntime, CrunRuntimeConfig, CrunRuntimeError, CrunSpecOverrides, DEFAULT_DENIED_SYSCALLS,
+    allocate_crun_slot_ips, build_crun_oci_spec_json_with_options,
+    build_hardened_crun_oci_spec_json, probe_crun_capabilities, render_crun_nftables_ruleset,
 };
 pub use dormant_fs::{
     DormantFsHandler, DormantHandlerError, DormantLocalState, DormantSandboxSnapshot,
@@ -102,14 +105,17 @@ pub use container::{
     ContainerRuntimeError, DEFAULT_LOCAL_CONTAINER_IMAGE, probe_container_capabilities,
 };
 pub use gvisor::{
-    GVisorExecHandle, GVisorNetworkMode, GVisorPlatform, GVisorRuntime, GVisorRuntimeConfig,
-    GVisorRuntimeError, build_oci_runtime_spec_json, build_runsc_base_args,
+    GVisorExecHandle, GVisorNetworkAttachment, GVisorNetworkBackend, GVisorNetworkMode,
+    GVisorPlatform, GVisorRuntime, GVisorRuntimeConfig, GVisorRuntimeError, GVisorSpecOverrides,
+    allocate_gvisor_slot_ips, build_gvisor_oci_spec_json_with_options, build_oci_runtime_spec_json,
+    build_oci_runtime_spec_json_with_mounts, build_runsc_base_args, render_gvisor_nftables_ruleset,
     resolve_confined_rootfs_path,
 };
 pub use isolate::{
     IsolateCapabilities, IsolateEndpoint, IsolateEngineKind, IsolateMeteringSnapshot,
     IsolateRuntime, IsolateRuntimeConfig, IsolateRuntimeError, build_wasmtime_serve_args,
-    build_workerd_capnp_config, probe_isolate_capabilities,
+    build_wasmtime_serve_args_with_env, build_workerd_capnp_config,
+    build_workerd_capnp_config_with_network, probe_isolate_capabilities,
 };
 pub use linux_ns::{
     LinuxNamespaceCapabilities, LinuxNamespaceConfig, LinuxNamespaceError, LinuxNamespaceRuntime,

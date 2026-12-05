@@ -5697,6 +5697,36 @@ impl LayerStore {
         self.put_file_unlocked_with_remote(source, false)
     }
 
+    /// Publishes an already-committed local CAS blob to the configured writable
+    /// remote backend (if any) and promotes it into the hot tier.
+    ///
+    /// Returns `Ok(true)` when a writable remote backend is configured and the
+    /// blob was published, or `Ok(false)` when the store is local-only (or the
+    /// remote is read-only). Used by engine-agnostic asynchronous CAS writeback
+    /// so container volumes and checkpoints commit locally in milliseconds and
+    /// replicate to object storage off the hot path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::BlobNotFound`] if the blob is not present locally,
+    /// or an I/O / remote backend error if upload fails.
+    pub fn publish_local_blob_remote(&self, digest: &Digest) -> Result<bool, StorageError> {
+        let Some(remote) = self.writable_remote() else {
+            return Ok(false);
+        };
+        let object = self.object_path(digest);
+        let meta = fs::metadata(&object).map_err(|err| {
+            if err.kind() == io::ErrorKind::NotFound {
+                StorageError::BlobNotFound(digest.clone())
+            } else {
+                StorageError::Io(err)
+            }
+        })?;
+        remote.publish_verified_blob(digest, &object, meta.len())?;
+        self.promote_hot_with_protected(digest, &[])?;
+        Ok(true)
+    }
+
     fn put_file_unlocked(&self, source: &Path) -> Result<BlobRef, StorageError> {
         self.put_file_unlocked_with_remote(source, true)
     }
@@ -19625,5 +19655,61 @@ mod tests {
         store3
             .abort_prepared_disk_restore(&prepared_lazy)
             .expect("abort lazy");
+    }
+
+    #[test]
+    fn publish_local_blob_remote_replicates_local_only_blob_to_peer_node() {
+        let dir = TestDirectory::new("publish-local-blob-remote");
+        let remote_root = dir.path.join("remote");
+        let node1_root = dir.path.join("node1");
+        let node2_root = dir.path.join("node2");
+
+        let raw_obj = FilesystemObjectStore::new(&remote_root);
+        let remote: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(raw_obj));
+
+        let local_only_store = LayerStore::new(dir.path.join("local-only"));
+        let sample = dir.path.join("sample.tar");
+        fs::write(&sample, b"hello-async-cas-writeback").expect("write sample");
+        let local_ref = local_only_store
+            .put_file_local_only(&sample)
+            .expect("put local only");
+        assert!(
+            !local_only_store
+                .publish_local_blob_remote(&local_ref.digest)
+                .expect("local-only publish returns false")
+        );
+
+        let store1 = LayerStore::with_backend(
+            &node1_root,
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        );
+        let store2 = LayerStore::with_backend(
+            &node2_root,
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        );
+
+        let blob = store1
+            .put_file_local_only(&sample)
+            .expect("commit local only on node1");
+        // Not yet in remote so peer node2 cannot fetch it yet.
+        assert!(store2.ensure_blob_local(&blob.digest).is_err());
+
+        // Async worker publishes local blob to remote.
+        assert!(
+            store1
+                .publish_local_blob_remote(&blob.digest)
+                .expect("publish local blob remote")
+        );
+
+        // Peer node2 can now hydrate the verified blob from remote.
+        let (_peer_ref, peer_path) = store2
+            .ensure_blob_local(&blob.digest)
+            .expect("peer hydrate after remote publish");
+        assert_eq!(
+            fs::read(peer_path).expect("read peer blob"),
+            b"hello-async-cas-writeback"
+        );
     }
 }

@@ -818,6 +818,9 @@ impl RuntimeControl for WslRuntime {
             .sandboxes
             .get_mut(id)
             .ok_or_else(|| WslRuntimeError::NotFound(id.clone()))?;
+        if let Some(handle) = sandbox.proxy_handle.as_ref() {
+            handle.fence();
+        }
         sandbox.paused = true;
         Ok(())
     }
@@ -902,6 +905,9 @@ impl RuntimeControl for WslRuntime {
             .sandboxes
             .get_mut(id)
             .ok_or_else(|| WslRuntimeError::NotFound(id.clone()))?;
+        if let Some(handle) = sandbox.proxy_handle.as_ref() {
+            handle.unfence();
+        }
         sandbox.paused = false;
         Ok(())
     }
@@ -911,10 +917,27 @@ impl RuntimeControl for WslRuntime {
             return Ok(());
         };
         if let Some(mut handle) = sandbox.proxy_handle.take() {
+            handle.fence();
             handle.shutdown();
         }
         let _ = self.run_wsl_sh(&format!("rm -rf '{}'", sandbox.guest_dir));
         Ok(())
+    }
+
+    fn fence_egress(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
+        if let Some(sandbox) = self.sandboxes.get(id)
+            && let Some(handle) = sandbox.proxy_handle.as_ref()
+        {
+            handle.fence();
+        }
+        Ok(())
+    }
+
+    fn is_egress_fenced(&self, id: &SandboxId) -> bool {
+        self.sandboxes
+            .get(id)
+            .and_then(|sandbox| sandbox.proxy_handle.as_ref())
+            .is_some_and(ProxyServerHandle::is_fenced)
     }
 }
 

@@ -1255,6 +1255,15 @@ pub struct FirecrackerRuntimeConfig {
     /// so cold nodes restore via on-demand HTTP Range-GET UFFD without blocking
     /// on a full base memory download.
     pub chunked_lazy_memory: bool,
+    /// Publishes seekable 256 KiB zstd [`mabox_storage::RootfsChunkIndex`]
+    /// sidecars for base rootfs images so cold nodes boot and restore via Linux
+    /// `ublk` on-demand Range-GET without downloading multi-GiB rootfs images.
+    pub chunked_lazy_rootfs: bool,
+    /// Enables mounting remote chunked rootfs images via Linux `/dev/ublkb<id>`
+    /// read-write `CoW` block devices when the base rootfs blob is not yet cached
+    /// locally and `/dev/ublk-control` is available. Transparently falls back
+    /// to local `reflink` / `ensure_blob_local` when unavailable or already cached.
+    pub ublk_lazy_rootfs: bool,
     /// Number of contiguous remote chunks to coalesce and prefetch ahead on a
     /// cold-node lazy UFFD Range-GET miss.
     pub remote_prefetch_chunks: usize,
@@ -1575,6 +1584,8 @@ impl fmt::Debug for FirecrackerRuntimeConfig {
             )
             .field("uffd_prefetch_pages", &self.uffd_prefetch_pages)
             .field("chunked_lazy_memory", &self.chunked_lazy_memory)
+            .field("chunked_lazy_rootfs", &self.chunked_lazy_rootfs)
+            .field("ublk_lazy_rootfs", &self.ublk_lazy_rootfs)
             .field("remote_prefetch_chunks", &self.remote_prefetch_chunks)
             .field("remote_eager_prefetch_mib", &self.remote_eager_prefetch_mib)
             .field("max_memory_layers", &self.max_memory_layers)
@@ -1635,6 +1646,8 @@ impl FirecrackerRuntimeConfig {
             prefer_shared_local_memory: true,
             uffd_prefetch_pages: DEFAULT_PREFETCH_PAGES,
             chunked_lazy_memory: false,
+            chunked_lazy_rootfs: false,
+            ublk_lazy_rootfs: true,
             remote_prefetch_chunks: DEFAULT_REMOTE_PREFETCH_CHUNKS,
             remote_eager_prefetch_mib: DEFAULT_REMOTE_EAGER_PREFETCH_MIB,
             max_memory_layers: Some(DEFAULT_MAX_MEMORY_LAYERS),
@@ -1871,6 +1884,35 @@ impl FirecrackerProcess {
     }
 }
 
+struct ActiveUblkRootfs {
+    base: mabox_storage::BlobRef,
+    device: Arc<mabox_ublk::LazyCowRootfsDevice>,
+    backend: mabox_ublk::LinuxUblkCowBackend,
+}
+
+impl std::fmt::Debug for ActiveUblkRootfs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActiveUblkRootfs")
+            .field("base", &self.base)
+            .field("block_path", &self.backend.block_path())
+            .field("device_id", &self.backend.device_id())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ActiveUblkRootfs {
+    fn shutdown_and_cleanup(&mut self) {
+        self.backend.shutdown();
+        self.device.remove_overlay_file();
+    }
+}
+
+impl Drop for ActiveUblkRootfs {
+    fn drop(&mut self) {
+        self.shutdown_and_cleanup();
+    }
+}
+
 #[derive(Debug)]
 struct FirecrackerRecord {
     process: FirecrackerProcess,
@@ -1880,6 +1922,7 @@ struct FirecrackerRecord {
     vsock_path: PathBuf,
     base_layer: Digest,
     writable_rootfs: PathBuf,
+    ublk_rootfs: Option<ActiveUblkRootfs>,
     memory_file: Option<PathBuf>,
     owns_memory_file: bool,
     uffd_server: Option<UffdServerHandle>,
@@ -1912,7 +1955,7 @@ impl FirecrackerRecord {
             writable_rootfs: self.writable_rootfs.clone(),
             memory_file: self.memory_file.clone(),
             owns_memory_file: self.owns_memory_file,
-            uffd_active: self.uffd_server.is_some(),
+            uffd_active: self.uffd_server.is_some() || self.ublk_rootfs.is_some(),
             balloon_enabled: self.balloon_enabled,
             balloon_mib: self.balloon_mib,
             last_checkpoint: self.last_checkpoint.clone(),
@@ -2034,6 +2077,7 @@ impl FirecrackerRuntime {
         )
         .with_max_memory_layers(config.max_memory_layers)
         .with_chunked_lazy_memory(config.chunked_lazy_memory)
+        .with_chunked_lazy_rootfs(config.chunked_lazy_rootfs)
         .with_remote_prefetch_chunks(config.remote_prefetch_chunks)
         .with_remote_eager_prefetch_mib(config.remote_eager_prefetch_mib);
         storage_mounts::cleanup_stale_volume_staging_files(&storage);
@@ -2072,6 +2116,7 @@ impl FirecrackerRuntime {
             LayerStore::with_backend(storage_root, config.storage_config.clone(), backend)
                 .with_max_memory_layers(config.max_memory_layers)
                 .with_chunked_lazy_memory(config.chunked_lazy_memory)
+                .with_chunked_lazy_rootfs(config.chunked_lazy_rootfs)
                 .with_remote_prefetch_chunks(config.remote_prefetch_chunks)
                 .with_remote_eager_prefetch_mib(config.remote_eager_prefetch_mib);
         storage_mounts::cleanup_stale_volume_staging_files(&storage);
@@ -2699,6 +2744,26 @@ impl FirecrackerRuntime {
             };
 
             let rootfs_digest = base_blob.digest.as_str().to_owned();
+            if self.config.chunked_lazy_rootfs && self.storage.has_remote() {
+                match self
+                    .storage
+                    .build_and_publish_rootfs_chunk_index(&base_blob.digest)
+                {
+                    Ok(Some(idx)) => {
+                        logs.push(format!(
+                            "published lazy rootfs chunk index ({} chunks, {} compressed bytes)",
+                            idx.chunk_index.chunks.len(),
+                            idx.chunk_index.chunked_blob.bytes
+                        ));
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        logs.push(format!(
+                            "warning: rootfs chunk index publish skipped ({error})"
+                        ));
+                    }
+                }
+            }
             let base_cache_seed = resolved_oci_digest
                 .as_deref()
                 .unwrap_or(rootfs_digest.as_str());
@@ -3887,6 +3952,7 @@ impl FirecrackerRuntime {
                 vsock_path: manifest.vsock_path.clone(),
                 base_layer,
                 writable_rootfs: manifest.writable_rootfs.clone(),
+                ublk_rootfs: None,
                 memory_file: manifest.memory_file.clone(),
                 owns_memory_file: manifest.owns_memory_file,
                 uffd_server: None,
@@ -4005,6 +4071,9 @@ impl FirecrackerRuntime {
     }
 
     fn cleanup_writable_rootfs(&self, writable_rootfs: &Path) {
+        if writable_rootfs.as_os_str().is_empty() || writable_rootfs.starts_with("/dev/") {
+            return;
+        }
         let _ = remove_file_if_exists(writable_rootfs);
         let writable_root = self.storage.root().join("writable");
         if let Some(parent) = writable_rootfs.parent()
@@ -4025,6 +4094,10 @@ impl FirecrackerRuntime {
             .remove(id)
             .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
         let _ = record.process.terminate();
+        if let Some(mut ublk) = record.ublk_rootfs.take() {
+            emit_ublk_rootfs_stats(id.as_str(), "evict_on_pause", ublk.device.stats());
+            ublk.shutdown_and_cleanup();
+        }
         if let Some(mut uffd) = record.uffd_server.take() {
             emit_uffd_stats(id.as_str(), "evict_on_pause", uffd.stats());
             uffd.shutdown();
@@ -4599,13 +4672,87 @@ impl RuntimeControl for FirecrackerRuntime {
                 }
             }
         }
-        let base_blob = if let Some(parsed) = parse_cas_ref(&spec.image_ref) {
+        let sandbox_dir = self.sandbox_dir(id);
+        let mut ublk_rootfs: Option<ActiveUblkRootfs> = None;
+        let (base_blob, writable_rootfs) = if let Some(parsed) = parse_cas_ref(&spec.image_ref) {
             let digest = parsed.map_err(FirecrackerRuntimeError::Storage)?;
-            let (blob, _cached_path) = self
-                .storage
-                .ensure_blob_local(&digest)
-                .map_err(FirecrackerRuntimeError::Storage)?;
-            blob
+            let try_ublk = self.config.ublk_lazy_rootfs
+                && policy.disk_size_mib.is_none()
+                && mabox_ublk::is_ublk_supported()
+                && !self.storage.has_local_blob(&digest);
+            let mut ublk_ready: Option<(mabox_storage::BlobRef, PathBuf, ActiveUblkRootfs)> = None;
+            if try_ublk
+                && let Ok(Some(lazy_rootfs)) = self.storage.open_lazy_rootfs(&digest)
+                && fs::create_dir_all(&sandbox_dir).is_ok()
+            {
+                let overlay_path = sandbox_dir.join("cow.overlay");
+                match mabox_ublk::LazyCowRootfsDevice::new(lazy_rootfs, &overlay_path) {
+                    Ok(dev) => {
+                        let dev = Arc::new(dev);
+                        match mabox_ublk::LinuxUblkCowBackend::start(
+                            Arc::clone(&dev) as Arc<dyn mabox_ublk::CowBlockDevice>
+                        ) {
+                            Ok(backend) => {
+                                dev.base().prefetch_ext4_metadata(
+                                    mabox_storage::DEFAULT_ROOTFS_EAGER_PREFETCH_BYTES,
+                                );
+                                let block_path = backend.block_path().to_path_buf();
+                                let base_ref = mabox_storage::BlobRef {
+                                    digest: digest.clone(),
+                                    bytes: dev.base().logical_bytes(),
+                                };
+                                let _ = self.storage.pin_lazy_digests(
+                                    id.as_str(),
+                                    &[digest.clone(), dev.base().chunked_blob_digest().clone()],
+                                );
+                                ublk_ready = Some((
+                                    base_ref.clone(),
+                                    block_path,
+                                    ActiveUblkRootfs {
+                                        base: base_ref,
+                                        device: dev,
+                                        backend,
+                                    },
+                                ));
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "mabox ublk lazy rootfs launch fallback sandbox_id={} digest={} error={error}",
+                                    id.as_str(),
+                                    digest.as_str()
+                                );
+                                dev.remove_overlay_file();
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "mabox ublk lazy rootfs overlay fallback sandbox_id={} digest={} error={error}",
+                            id.as_str(),
+                            digest.as_str()
+                        );
+                    }
+                }
+            }
+            if let Some((blob, block_path, active_ublk)) = ublk_ready {
+                ublk_rootfs = Some(active_ublk);
+                (blob, block_path)
+            } else {
+                let (blob, _cached_path) = self
+                    .storage
+                    .ensure_blob_local(&digest)
+                    .map_err(FirecrackerRuntimeError::Storage)?;
+                let writable = self
+                    .storage
+                    .create_writable_layer(id.as_str(), &blob.digest)
+                    .map_err(FirecrackerRuntimeError::Storage)?;
+                if let Err(error) = fs::create_dir_all(&sandbox_dir) {
+                    let _ = self.storage.unpin_owner(id.as_str());
+                    self.cleanup_writable_rootfs(&writable.path);
+                    return Err(FirecrackerRuntimeError::Io(error));
+                }
+                (blob, writable.path)
+            }
         } else {
             let rootfs = Path::new(&spec.image_ref);
             if !rootfs.is_absolute() {
@@ -4616,20 +4763,18 @@ impl RuntimeControl for FirecrackerRuntime {
             if !rootfs.is_file() {
                 return Err(FirecrackerRuntimeError::MissingRootfs(rootfs.to_owned()));
             }
-            self.resolve_or_import_base_rootfs(rootfs)?
+            let blob = self.resolve_or_import_base_rootfs(rootfs)?;
+            let writable = self
+                .storage
+                .create_writable_layer(id.as_str(), &blob.digest)
+                .map_err(FirecrackerRuntimeError::Storage)?;
+            if let Err(error) = fs::create_dir_all(&sandbox_dir) {
+                let _ = self.storage.unpin_owner(id.as_str());
+                self.cleanup_writable_rootfs(&writable.path);
+                return Err(FirecrackerRuntimeError::Io(error));
+            }
+            (blob, writable.path)
         };
-        let writable = self
-            .storage
-            .create_writable_layer(id.as_str(), &base_blob.digest)
-            .map_err(FirecrackerRuntimeError::Storage)?;
-
-        let sandbox_dir = self.sandbox_dir(id);
-        if let Err(error) = fs::create_dir_all(&sandbox_dir) {
-            let _ = self.storage.unpin_owner(id.as_str());
-            self.cleanup_writable_rootfs(&writable.path);
-            return Err(FirecrackerRuntimeError::Io(error));
-        }
-        let writable_rootfs = writable.path;
         let mut needs_online_grow = false;
         if let Some(target_disk_mib) = policy.disk_size_mib {
             match storage_mounts::expand_ext4_disk_image(&writable_rootfs, target_disk_mib) {
@@ -4821,6 +4966,7 @@ impl RuntimeControl for FirecrackerRuntime {
             vsock_path,
             base_layer: base_blob.digest,
             writable_rootfs,
+            ublk_rootfs,
             memory_file: None,
             owns_memory_file: false,
             uffd_server: None,
@@ -4940,6 +5086,7 @@ impl RuntimeControl for FirecrackerRuntime {
         let (
             base_layer,
             writable_rootfs,
+            ublk_cow_snapshot,
             parent_checkpoint,
             incremental,
             spec_vcpu,
@@ -4952,7 +5099,10 @@ impl RuntimeControl for FirecrackerRuntime {
                 .sandboxes
                 .get_mut(id)
                 .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
-            let incremental = settings.track_dirty_pages && record.last_checkpoint.is_some();
+            let has_ublk_rootfs = record.ublk_rootfs.is_some();
+            let incremental = settings.track_dirty_pages
+                && record.last_checkpoint.is_some()
+                && (!has_ublk_rootfs || self.storage.has_local_blob(&record.base_layer));
             let snapshot_started_at = Instant::now();
             let snapshot_result = record
                 .session
@@ -4972,9 +5122,22 @@ impl RuntimeControl for FirecrackerRuntime {
                     sync_snapshot_files: Some(false),
                 })
                 .map_err(FirecrackerRuntimeError::Api);
+            let ublk_cow_snapshot = if snapshot_result.is_ok()
+                && let Some(ublk) = record.ublk_rootfs.as_ref()
+            {
+                let _ = mabox_ublk::CowBlockDevice::flush(ublk.device.as_ref());
+                Some((
+                    ublk.base.clone(),
+                    ublk.device.overlay_path().to_path_buf(),
+                    ublk.device.export_dirty_extents(),
+                ))
+            } else {
+                None
+            };
             (
                 record.base_layer.clone(),
                 record.writable_rootfs.clone(),
+                ublk_cow_snapshot,
                 record.last_checkpoint.clone(),
                 incremental,
                 record.spec.as_ref().map(|spec| spec.vcpu_count),
@@ -4999,7 +5162,39 @@ impl RuntimeControl for FirecrackerRuntime {
             self.host_runtime_compat()
                 .with_vm_shape(spec_vcpu, spec_memory_mib, Some(tap_enabled));
         let commit_started_at = Instant::now();
-        let commit_result = if let Some(uploader) = self.upload_manager.as_ref() {
+        let commit_result = if let Some((base_ref, overlay_path, dirty_extents)) = ublk_cow_snapshot
+        {
+            let local_commit = self
+                .storage
+                .commit_checkpoint_from_cow_extents_local_with_compat(
+                    id.as_str(),
+                    checkpoint.id.as_str(),
+                    &base_ref,
+                    &overlay_path,
+                    &dirty_extents,
+                    &snapshot_path,
+                    &mem_file_path,
+                    Some(snapshot_compat),
+                );
+            local_commit.and_then(|commit| {
+                if let Some(uploader) = self.upload_manager.as_ref() {
+                    let pending = if let Some(upload) = commit.pending_upload {
+                        uploader.enqueue(upload);
+                        true
+                    } else {
+                        false
+                    };
+                    Ok((commit.manifest, pending))
+                } else if self.storage.has_remote() {
+                    let published = self
+                        .storage
+                        .publish_checkpoint_remote(id.as_str(), checkpoint.id.as_str())?;
+                    Ok((published, false))
+                } else {
+                    Ok((commit.manifest, false))
+                }
+            })
+        } else if let Some(uploader) = self.upload_manager.as_ref() {
             let local_res = if incremental {
                 let Some(parent) = parent_checkpoint else {
                     return Err(FirecrackerRuntimeError::Storage(StorageError::Backend(
@@ -5155,17 +5350,16 @@ impl RuntimeControl for FirecrackerRuntime {
             .as_deref()
             .unwrap_or_else(|| id.as_str());
         let restore_storage_started_at = Instant::now();
-        let prepare_res = if settings.prefer_uffd && mabox_uffd::is_supported() {
-            self.storage.prepare_checkpoint_for_lazy_uffd(
-                id.as_str(),
-                source_sandbox,
-                checkpoint.id.as_str(),
-            )
-        } else {
-            self.storage
-                .prepare_checkpoint_as(id.as_str(), source_sandbox, checkpoint.id.as_str())
-        };
-        let prepared = match prepare_res {
+        let allow_lazy_memory = settings.prefer_uffd && mabox_uffd::is_supported();
+        let allow_lazy_rootfs = self.config.ublk_lazy_rootfs && mabox_ublk::is_ublk_supported();
+        let prepare_res = self.storage.prepare_checkpoint_for_lazy_restore(
+            id.as_str(),
+            source_sandbox,
+            checkpoint.id.as_str(),
+            allow_lazy_memory,
+            allow_lazy_rootfs,
+        );
+        let mut prepared = match prepare_res {
             Ok(prepared) => prepared,
             Err(error) => {
                 eprintln!(
@@ -5182,16 +5376,73 @@ impl RuntimeControl for FirecrackerRuntime {
             "restore_storage",
             restore_storage_started_at.elapsed(),
         );
-        let snapshot_path = prepared.snapshot_path.clone();
-        let writable_rootfs = prepared.writable_rootfs.clone();
-        let base_layer = prepared.manifest.base_layer.digest.clone();
-        let checkpoint_compat = prepared.manifest.runtime_compat.clone();
-
         let sandbox_dir = self.sandbox_dir(id);
         if let Err(error) = fs::create_dir_all(&sandbox_dir) {
             let _ = self.storage.abort_prepared_checkpoint(&prepared);
             return Err(FirecrackerRuntimeError::Io(error));
         }
+
+        // If `prepare_checkpoint_for_lazy_restore` deferred downloading the multi-GiB
+        // base rootfs, mount a per-sandbox `/dev/ublkb<id>` CoW block device and
+        // replay any compact `writable_delta` onto `cow.overlay`. If starting `ublk`
+        // fails at runtime, transparently fall back to full local rootfs preparation.
+        let mut ublk_rootfs: Option<ActiveUblkRootfs> = None;
+        if let Some(lazy_rootfs) = prepared.lazy_rootfs.take() {
+            let overlay_path = sandbox_dir.join("cow.overlay");
+            let ublk_attempt = mabox_ublk::LazyCowRootfsDevice::new(lazy_rootfs, &overlay_path)
+                .map_err(|e| format!("create cow.overlay: {e}"))
+                .and_then(|dev| {
+                    if let Some(delta) = prepared.manifest.writable_delta.as_ref() {
+                        dev.apply_disk_delta(&self.storage, delta)
+                            .map_err(|e| format!("apply writable_delta: {e}"))?;
+                    }
+                    let dev = Arc::new(dev);
+                    let backend = mabox_ublk::LinuxUblkCowBackend::start(
+                        Arc::clone(&dev) as Arc<dyn mabox_ublk::CowBlockDevice>
+                    )
+                    .map_err(|e| {
+                        dev.remove_overlay_file();
+                        format!("start ublk cow backend: {e}")
+                    })?;
+                    dev.base()
+                        .prefetch_ext4_metadata(mabox_storage::DEFAULT_ROOTFS_EAGER_PREFETCH_BYTES);
+                    Ok((dev, backend))
+                });
+            match ublk_attempt {
+                Ok((dev, backend)) => {
+                    let block_path = backend.block_path().to_path_buf();
+                    prepared.writable_rootfs = block_path;
+                    ublk_rootfs = Some(ActiveUblkRootfs {
+                        base: prepared.manifest.base_layer.clone(),
+                        device: dev,
+                        backend,
+                    });
+                }
+                Err(reason) => {
+                    eprintln!(
+                        "mabox ublk lazy rootfs restore fallback sandbox_id={} checkpoint_id={} reason={reason}",
+                        id.as_str(),
+                        checkpoint.id.as_str()
+                    );
+                    let _ = self.storage.abort_prepared_checkpoint(&prepared);
+                    prepared = self
+                        .storage
+                        .prepare_checkpoint_for_lazy_restore(
+                            id.as_str(),
+                            source_sandbox,
+                            checkpoint.id.as_str(),
+                            allow_lazy_memory,
+                            false,
+                        )
+                        .map_err(FirecrackerRuntimeError::Storage)?;
+                }
+            }
+        }
+
+        let snapshot_path = prepared.snapshot_path.clone();
+        let writable_rootfs = prepared.writable_rootfs.clone();
+        let base_layer = prepared.manifest.base_layer.digest.clone();
+        let checkpoint_compat = prepared.manifest.runtime_compat.clone();
         let mut tap_attachment =
             match self.provision_sandbox_tap(&normalized_policy.network, &sandbox_dir) {
                 Ok(att) => att,
@@ -5666,6 +5917,7 @@ impl RuntimeControl for FirecrackerRuntime {
             vsock_path,
             base_layer,
             writable_rootfs,
+            ublk_rootfs,
             memory_file: mem_file_path,
             owns_memory_file,
             uffd_server,
@@ -5788,6 +6040,10 @@ impl RuntimeControl for FirecrackerRuntime {
                 .process
                 .terminate()
                 .map_err(FirecrackerRuntimeError::Io)?;
+            if let Some(mut ublk) = record.ublk_rootfs.take() {
+                emit_ublk_rootfs_stats(id.as_str(), "destroy", ublk.device.stats());
+                ublk.shutdown_and_cleanup();
+            }
             if let Some(mut uffd) = record.uffd_server.take() {
                 emit_uffd_stats(id.as_str(), "destroy", uffd.stats());
                 uffd.shutdown();
@@ -5861,6 +6117,24 @@ fn emit_checkpoint_timing(sandbox_id: &str, checkpoint_id: &str, phase: &str, el
         eprintln!(
             "mabox_checkpoint_timing sandbox_id={sandbox_id} checkpoint_id={checkpoint_id} phase={phase} elapsed_ms={}",
             elapsed.as_secs_f64() * 1000.0
+        );
+    }
+}
+
+fn emit_ublk_rootfs_stats(sandbox_id: &str, phase: &str, stats: mabox_ublk::LazyCowRootfsStats) {
+    if std::env::var_os("MABOX_CHECKPOINT_TIMING").is_some() {
+        eprintln!(
+            "mabox_ublk_rootfs_stats sandbox_id={sandbox_id} phase={phase} reads={} writes={} base_read_bytes={} overlay_read_bytes={} written_bytes={} dirty_blocks={} remote_fetches={} remote_bytes={} cache_hits={} zero_hits={}",
+            stats.reads,
+            stats.writes,
+            stats.read_bytes_from_base,
+            stats.read_bytes_from_overlay,
+            stats.written_bytes,
+            stats.dirty_blocks,
+            stats.base_lazy_stats.remote_range_fetches,
+            stats.base_lazy_stats.remote_bytes_fetched,
+            stats.base_lazy_stats.cache_hits,
+            stats.base_lazy_stats.zero_chunk_hits,
         );
     }
 }
@@ -9329,6 +9603,7 @@ mod tests {
                 vsock_path,
                 base_layer: base_blob.digest,
                 writable_rootfs: writable.path.clone(),
+                ublk_rootfs: None,
                 memory_file: Some(memory_file.clone()),
                 owns_memory_file: true,
                 uffd_server: None,
@@ -9480,6 +9755,7 @@ mod tests {
                 vsock_path,
                 base_layer: base_blob.digest,
                 writable_rootfs: writable.path.clone(),
+                ublk_rootfs: None,
                 memory_file: None,
                 owns_memory_file: false,
                 uffd_server: None,
@@ -10238,6 +10514,7 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
                 vsock_path: vsock_path.clone(),
                 base_layer: base_blob.digest.clone(),
                 writable_rootfs: writable.path.clone(),
+                ublk_rootfs: None,
                 memory_file: None,
                 owns_memory_file: false,
                 uffd_server: None,

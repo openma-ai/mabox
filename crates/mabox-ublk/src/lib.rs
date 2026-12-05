@@ -12,6 +12,7 @@ pub mod bench;
 pub mod lease;
 pub mod linux_ublk;
 pub mod protocol;
+pub mod rootfs;
 pub mod server;
 
 use std::fmt;
@@ -23,11 +24,14 @@ pub use backend::{
 };
 pub use bench::{RamDensityBenchConfig, RamDensityBenchReport, run_ram_density_benchmark};
 pub use lease::{LeaseManager, UblkProviderStats, compute_graph_digest};
-pub use linux_ublk::{UBLK_CONTROL_DEV, is_ublk_supported};
+pub use linux_ublk::{
+    LinuxUblkCowBackend, UBLK_CONTROL_DEV, build_rw_ublk_params, is_ublk_supported,
+};
 pub use protocol::{
     AcquireResponse, ErrorResponse, GraphSummary, LAZY_MEMORY_PROTOCOL_VERSION, LeaseSummary,
     ProviderRequest, ProviderStatusReport, ReleaseResponse,
 };
+pub use rootfs::{COW_BLOCK_BYTES, CowBlockDevice, LazyCowRootfsDevice, LazyCowRootfsStats};
 pub use server::{UblkMetricsServerHandle, UblkProviderServer, start_metrics_server};
 
 /// Errors returned by the ADR-008 shared-memory provider daemon.

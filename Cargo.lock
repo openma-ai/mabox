@@ -1904,6 +1904,7 @@ dependencies = [
  "mabox-protocol",
  "mabox-proxy",
  "mabox-storage",
+ "mabox-ublk",
  "mabox-uffd",
  "mabox-vm-shim",
  "nix 0.31.4",

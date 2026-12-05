@@ -31,6 +31,7 @@ const OCI_OPAQUE_MARKER: &str = ".wh..wh..opq";
 const EXIT_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const INTERACTIVE_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const DEFAULT_GUEST_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+#[cfg(unix)]
 const GUEST_IMAGE_CONFIG_FILE: &str = "/etc/mabox/image-config.json";
 
 #[derive(Default)]
@@ -41,7 +42,7 @@ struct GuestImageDefaults {
     cmd: Vec<String>,
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg(unix)]
 fn parse_guest_image_defaults(bytes: &[u8]) -> GuestImageDefaults {
     let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) else {
         return GuestImageDefaults::default();

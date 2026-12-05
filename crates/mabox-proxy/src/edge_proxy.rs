@@ -2796,11 +2796,33 @@ mod tests {
             let mut ops = Vec::new();
             for _ in 0..2 {
                 let (mut sock, _) = listener.accept().await.expect("accept");
-                let mut buf = vec![0_u8; 4096];
-                let n = sock.read(&mut buf).await.expect("read");
-                let raw = String::from_utf8_lossy(&buf[..n]);
-                let body = raw.split_once("\r\n\r\n").map_or("", |(_, b)| b);
-                let json: serde_json::Value = serde_json::from_str(body).expect("cmd json");
+                let mut raw_bytes = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                let body = loop {
+                    let n = sock.read(&mut chunk).await.expect("read");
+                    assert!(n > 0, "unexpected EOF reading request");
+                    raw_bytes.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = raw_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&raw_bytes[..pos]);
+                        let content_len = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        let body_start = pos + 4;
+                        if raw_bytes.len().saturating_sub(body_start) >= content_len {
+                            break String::from_utf8_lossy(
+                                &raw_bytes[body_start..body_start + content_len],
+                            )
+                            .into_owned();
+                        }
+                    }
+                };
+                let json: serde_json::Value = serde_json::from_str(&body).expect("cmd json");
                 ops.push(json["op"].as_str().unwrap_or("").to_owned());
                 sock.write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",

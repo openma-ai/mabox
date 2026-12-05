@@ -122,6 +122,8 @@ export {
   type TemplateBuildOptions,
   type TemplateBuildStepWire,
   type TemplateOciMetadataView,
+  type TemplatePrewarmOptions,
+  type TemplatePrewarmView,
   type TemplateRecordView,
   type TemplateSpecWire,
   type TemplateStatus,

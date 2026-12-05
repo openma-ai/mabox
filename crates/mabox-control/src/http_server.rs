@@ -158,6 +158,8 @@ struct PollView<'a> {
     exec_signals: Vec<NodeExecSignalDispatch>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     data_rpcs: Vec<NodeDataRpcDispatch>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    artifact_prewarms: Vec<crate::NodeArtifactPrewarmDispatch>,
 }
 
 /// Typed result of an in-process node poll (`ControlServer::poll_node_all_typed`).
@@ -170,6 +172,7 @@ pub struct TypedPollOutcome {
     pub volume_deletes: Vec<NodeVolumeDeleteDispatch>,
     pub exec_signals: Vec<NodeExecSignalDispatch>,
     pub data_rpcs: Vec<NodeDataRpcDispatch>,
+    pub artifact_prewarms: Vec<crate::NodeArtifactPrewarmDispatch>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1276,6 +1279,10 @@ struct ServerRuntime {
     exec_streams: LiveExecStreamHub,
     exec_signals: ExecSignalHub,
     data_rpcs: DataRpcHub,
+    in_flight_affinity: crate::InFlightAffinityHub,
+    template_heat: crate::TemplateHeatTracker,
+    artifact_prewarms: crate::ArtifactPrewarmHub,
+    prewarm_notify: Arc<Notify>,
     route_cache: SandboxRouteCache,
     direct_execs: DirectExecHub,
     direct_exec_rpc_to_op: LockFreeMap<String, String>,
@@ -1306,6 +1313,10 @@ impl Default for ServerRuntime {
             exec_streams: LiveExecStreamHub::default(),
             exec_signals: ExecSignalHub::default(),
             data_rpcs: DataRpcHub::default(),
+            in_flight_affinity: crate::InFlightAffinityHub::default(),
+            template_heat: crate::TemplateHeatTracker::default(),
+            artifact_prewarms: crate::ArtifactPrewarmHub::default(),
+            prewarm_notify: Arc::new(Notify::new()),
             route_cache: SandboxRouteCache::new(Duration::from_millis(DEFAULT_ROUTE_CACHE_TTL_MS)),
             direct_execs: DirectExecHub::default(),
             direct_exec_rpc_to_op: LockFreeMap::new(),
@@ -4787,6 +4798,28 @@ impl ControlServer {
         if method == "POST" && route_path == "/v1/templates/event" {
             return self.handle_template_event_async(body, peer_tls).await;
         }
+        if let Some(rest) = route_path.strip_prefix("/v1/templates/")
+            && let Some(template_id) = rest.strip_suffix("/prewarm")
+            && !template_id.is_empty()
+            && !template_id.contains('/')
+        {
+            if method == "POST" {
+                return self
+                    .handle_post_template_prewarm_async(
+                        template_id,
+                        query,
+                        body,
+                        parse_wait_ms(query),
+                        &principal,
+                    )
+                    .await;
+            }
+            if method == "GET" {
+                return self
+                    .handle_get_template_prewarm_async(template_id, query, &principal)
+                    .await;
+            }
+        }
         if let Some(template_id) = route_path.strip_prefix("/v1/templates/")
             && !template_id.is_empty()
             && !template_id.contains('/')
@@ -5654,12 +5687,254 @@ impl ControlServer {
             Ok(updated) => {
                 record_builder_template_affinity_async(self.repo.as_ref(), &self.runtime, &updated)
                     .await;
+                if updated.status == TemplateStatus::Ready {
+                    maybe_auto_prewarm_template_async(
+                        self.repo.as_ref(),
+                        &self.runtime,
+                        &updated,
+                        unix_now_ms(),
+                        "auto_prewarm",
+                    )
+                    .await;
+                }
                 self.runtime
                     .notify_template(&updated.tenant, &updated.template_id);
                 HttpResponse::json(200, &updated)
             }
             Err(error) => error_response(error),
         }
+    }
+
+    async fn handle_get_template_prewarm_async(
+        &self,
+        id_or_alias: &str,
+        query: Option<&str>,
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        let tenant = match principal.resolve_tenant(parse_query_string(query, "tenant").as_deref())
+        {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        let pool_override = parse_query_string(query, "pool");
+        let tmpl = match self.repo.get_template(&tenant, id_or_alias).await {
+            Ok(Some(t)) => t,
+            Ok(None) => return HttpResponse::error(404, "template not found"),
+            Err(error) => return error_response(error),
+        };
+        let state = match self.repo.load_state().await {
+            Ok(s) => s,
+            Err(error) => return error_response(error),
+        };
+        let now_ms = unix_now_ms();
+        let heat = self
+            .runtime
+            .template_heat
+            .heat(&tmpl.tenant, &tmpl.template_id, now_ms);
+        let plan = crate::plan_template_prewarm(
+            &tmpl,
+            pool_override.as_deref(),
+            &state.node_capacities(),
+            now_ms,
+            60_000,
+            heat,
+            None,
+            false,
+        );
+        let pending_nodes = plan.cold_target_nodes.clone();
+        let ready = pending_nodes.is_empty();
+        HttpResponse::json(
+            200,
+            crate::TemplatePrewarmResponse {
+                tenant: tmpl.tenant,
+                template_id: tmpl.template_id,
+                pool: plan.pool,
+                primary_affinity_key: plan.primary_affinity_key,
+                target_nodes: plan.target_nodes,
+                desired_auto_replicas: plan.desired_auto_replicas,
+                heat_launches_15m: heat,
+                total_pool_nodes: plan.chbl_home_order.len(),
+                chbl_home_order: plan.chbl_home_order,
+                already_warm_nodes: plan.already_warm_nodes,
+                dispatched_nodes: Vec::new(),
+                warm_nodes: plan.all_warm_nodes,
+                pending_nodes,
+                ready,
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn handle_post_template_prewarm_async(
+        &self,
+        id_or_alias: &str,
+        query: Option<&str>,
+        body: &[u8],
+        wait_ms: u64,
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        let req = if body.is_empty() {
+            crate::TemplatePrewarmRequest::default()
+        } else {
+            match serde_json::from_slice::<crate::TemplatePrewarmRequest>(body) {
+                Ok(r) => r,
+                Err(error) => {
+                    return HttpResponse::error(
+                        400,
+                        format!("invalid template prewarm request: {error}"),
+                    );
+                }
+            }
+        };
+        let tenant = match principal.resolve_tenant(
+            req.tenant
+                .as_deref()
+                .or(parse_query_string(query, "tenant").as_deref()),
+        ) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        let tmpl = match self.repo.get_template(&tenant, id_or_alias).await {
+            Ok(Some(t)) => t,
+            Ok(None) => return HttpResponse::error(404, "template not found"),
+            Err(error) => return error_response(error),
+        };
+        if tmpl.status != TemplateStatus::Ready {
+            return HttpResponse::error(
+                409,
+                format!(
+                    "template {} is not ready for prewarm (status={})",
+                    tmpl.template_id,
+                    tmpl.status.as_str()
+                ),
+            );
+        }
+        let include_memory = req.include_memory.unwrap_or(true);
+        let pool_override = req.pool.or_else(|| parse_query_string(query, "pool"));
+        let state = match self.repo.load_state().await {
+            Ok(s) => s,
+            Err(error) => return error_response(error),
+        };
+        let now_ms = unix_now_ms();
+        let heat = self
+            .runtime
+            .template_heat
+            .heat(&tmpl.tenant, &tmpl.template_id, now_ms);
+        let explicit_target = if req.all_nodes {
+            None
+        } else {
+            Some(req.target_nodes.unwrap_or_else(|| {
+                tmpl.spec
+                    .prewarm_replicas
+                    .map_or(2, |r| usize::try_from(r).unwrap_or(2))
+            }))
+        };
+        let initial_plan = crate::plan_template_prewarm(
+            &tmpl,
+            pool_override.as_deref(),
+            &state.node_capacities(),
+            now_ms,
+            60_000,
+            heat,
+            explicit_target,
+            req.all_nodes,
+        );
+        let affinity_keys = tmpl.affinity_keys(None);
+        let mut dispatched_nodes = Vec::new();
+        for node_id in &initial_plan.cold_target_nodes {
+            let dispatch = crate::NodeArtifactPrewarmDispatch {
+                tenant: tmpl.tenant.clone(),
+                template_id: tmpl.template_id.clone(),
+                rootfs_digest: tmpl.rootfs_digest.clone(),
+                golden_snapshot: tmpl.golden_snapshot.clone(),
+                include_memory,
+                reason: "explicit_api".to_owned(),
+            };
+            if self
+                .runtime
+                .artifact_prewarms
+                .enqueue(node_id, dispatch, now_ms, true)
+            {
+                self.runtime
+                    .in_flight_affinity
+                    .record(node_id, &affinity_keys, now_ms);
+                self.runtime.notify_node(node_id);
+            }
+            dispatched_nodes.push(node_id.clone());
+        }
+
+        let mut final_plan = initial_plan.clone();
+        if wait_ms > 0 && !final_plan.cold_target_nodes.is_empty() {
+            let deadline = tokio::time::Instant::now()
+                + Duration::from_millis(wait_ms.min(MAX_LONG_POLL_WAIT_MS));
+            loop {
+                let notified = self.runtime.prewarm_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if let Ok(cur_state) = self.repo.load_state().await {
+                    let cur_now = unix_now_ms();
+                    final_plan = crate::plan_template_prewarm(
+                        &tmpl,
+                        pool_override.as_deref(),
+                        &cur_state.node_capacities(),
+                        cur_now,
+                        60_000,
+                        heat,
+                        explicit_target,
+                        req.all_nodes,
+                    );
+                    if final_plan.cold_target_nodes.is_empty()
+                        || tokio::time::Instant::now() >= deadline
+                    {
+                        break;
+                    }
+                }
+                tokio::select! {
+                    () = notified => {}
+                    () = tokio::time::sleep_until(deadline) => {
+                        if let Ok(cur_state) = self.repo.load_state().await {
+                            final_plan = crate::plan_template_prewarm(
+                                &tmpl,
+                                pool_override.as_deref(),
+                                &cur_state.node_capacities(),
+                                unix_now_ms(),
+                                60_000,
+                                heat,
+                                explicit_target,
+                                req.all_nodes,
+                            );
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        let ready = final_plan.cold_target_nodes.is_empty();
+        let status = if ready || dispatched_nodes.is_empty() {
+            200
+        } else {
+            202
+        };
+        HttpResponse::json(
+            status,
+            crate::TemplatePrewarmResponse {
+                tenant: tmpl.tenant,
+                template_id: tmpl.template_id,
+                pool: final_plan.pool,
+                primary_affinity_key: final_plan.primary_affinity_key,
+                target_nodes: final_plan.target_nodes,
+                desired_auto_replicas: final_plan.desired_auto_replicas,
+                heat_launches_15m: heat,
+                total_pool_nodes: final_plan.chbl_home_order.len(),
+                chbl_home_order: final_plan.chbl_home_order,
+                already_warm_nodes: initial_plan.already_warm_nodes,
+                dispatched_nodes,
+                warm_nodes: final_plan.all_warm_nodes,
+                pending_nodes: final_plan.cold_target_nodes,
+                ready,
+            },
+        )
     }
 
     async fn handle_list_sandbox_checkpoints_async(
@@ -6846,6 +7121,7 @@ fn parse_rebalance_request(body: &[u8]) -> Result<(RebalanceConfig, bool), Strin
 
 fn handle_schedule_on_state(
     state: &crate::ControlState,
+    runtime: &ServerRuntime,
     config: &ServerConfig,
     body: &[u8],
 ) -> HttpResponse {
@@ -6864,7 +7140,11 @@ fn handle_schedule_on_state(
     };
     let now = req.now_unix_ms.unwrap_or_else(unix_now_ms);
     let max_age = req.max_heartbeat_age_ms.unwrap_or(60_000);
-    let node = state.select_node_for_spec_with_affinity_in_pool_and_compat(
+    let mut effective_state = state.clone();
+    runtime
+        .in_flight_affinity
+        .merge_into_state(&mut effective_state, now);
+    let node = effective_state.select_node_for_spec_with_affinity_in_pool_and_compat(
         req.vcpu_count,
         req.memory_mib,
         now,
@@ -7064,6 +7344,7 @@ fn queued_assign_response(key: &SandboxKey, revision: u64) -> HttpResponse {
 #[allow(clippy::too_many_arguments)]
 fn resolve_auto_node(
     state: &crate::ControlState,
+    runtime: &ServerRuntime,
     key: &SandboxKey,
     idempotency_key: &str,
     strategy: SchedulerStrategy,
@@ -7071,7 +7352,12 @@ fn resolve_auto_node(
     override_checkpoint_id: Option<&str>,
     profiles: &ProfileCatalog,
 ) -> Result<Option<NodeId>, HttpResponse> {
-    let Some(sandbox) = state
+    let mut effective_state = state.clone();
+    let now_ms = unix_now_ms();
+    runtime
+        .in_flight_affinity
+        .merge_into_state(&mut effective_state, now_ms);
+    let Some(sandbox) = effective_state
         .sandboxes
         .iter()
         .find(|sb| sb.tenant == key.tenant && sb.sandbox == key.sandbox.as_str())
@@ -7080,8 +7366,7 @@ fn resolve_auto_node(
     };
     let preferred_artifacts =
         crate::sandbox_preferred_artifacts(sandbox, override_checkpoint_id, Some(profiles));
-    let now_ms = unix_now_ms();
-    match state.select_node_for_sandbox_with_checkpoint_durability(
+    match effective_state.select_node_for_sandbox_with_checkpoint_durability(
         sandbox,
         override_checkpoint_id,
         now_ms,
@@ -7089,7 +7374,12 @@ fn resolve_auto_node(
         strategy,
         &preferred_artifacts,
     ) {
-        Ok(Some(node)) => return NodeId::new(node.id).map(Some).map_err(error_response),
+        Ok(Some(node)) => {
+            runtime
+                .in_flight_affinity
+                .record(&node.id, &preferred_artifacts, now_ms);
+            return NodeId::new(node.id).map(Some).map_err(error_response);
+        }
         Ok(None) => {}
         Err(reason) => return Err(HttpResponse::error(409, reason)),
     }
@@ -7606,7 +7896,7 @@ async fn dispatch_repository_async(
             Err(error) => error_response(ControlError::Store(error)),
         },
         ("POST", "/v1/schedule") => match repo.load_state().await {
-            Ok(state) => handle_schedule_on_state(&state, config, body),
+            Ok(state) => handle_schedule_on_state(&state, runtime, config, body),
             Err(error) => error_response(ControlError::Store(error)),
         },
         ("POST", "/v1/nodes/defrag") => match parse_defrag_request(body) {
@@ -8258,6 +8548,7 @@ async fn dispatch_repository_async(
                                 volume_deletes: out.volume_deletes,
                                 exec_signals: out.exec_signals,
                                 data_rpcs: out.data_rpcs,
+                                artifact_prewarms: out.artifact_prewarms,
                             },
                         )
                     }
@@ -8416,6 +8707,7 @@ async fn command_repository_async(
             }
             merge_create_profile(profile, &mut policy)?;
             merge_create_pool(pool, &mut policy)?;
+            let mut resolved_template: Option<crate::TemplateRecord> = None;
             if let Some(template_name) = template
                 .as_deref()
                 .map(str::trim)
@@ -8444,6 +8736,7 @@ async fn command_repository_async(
                         tmpl.status.as_str()
                     )));
                 }
+                resolved_template = Some(tmpl.clone());
                 // Bind runtime artifact metadata from the template while keeping
                 // the caller's runtime network/secrets/mounts/autopause completely
                 // decoupled from build-time network allowlists.
@@ -8563,7 +8856,24 @@ async fn command_repository_async(
                 now_unix_ms,
             };
             match repo.create_with_policy(&request, &policy).await {
-                Ok(op) => Ok(HttpResponse::json(200, OperationView::from_operation(&op))),
+                Ok(op) => {
+                    if let Some(tmpl) = resolved_template.as_ref() {
+                        let _ = runtime.template_heat.record_launch(
+                            &tmpl.tenant,
+                            &tmpl.template_id,
+                            now_unix_ms,
+                        );
+                        maybe_auto_prewarm_template_async(
+                            repo,
+                            runtime,
+                            tmpl,
+                            now_unix_ms,
+                            "auto_hot_heat",
+                        )
+                        .await;
+                    }
+                    Ok(HttpResponse::json(200, OperationView::from_operation(&op)))
+                }
                 Err(error) => {
                     for vol_id in &attached_volumes {
                         let _ = repo
@@ -8588,8 +8898,9 @@ async fn command_repository_async(
             active_ingress_sandboxes,
             recent_activity_sandboxes,
             cached_artifacts,
-        } => repo
-            .heartbeat_with_metrics(
+        } => {
+            let has_artifacts = !cached_artifacts.is_empty();
+            repo.heartbeat_with_metrics(
                 &NodeId::new(node_id)?,
                 NodeHeartbeatMetrics {
                     capacity_cpu,
@@ -8607,8 +8918,12 @@ async fn command_repository_async(
                 },
                 now_unix_ms,
             )
-            .await
-            .map(|()| HttpResponse::static_json(200, ACCEPTED_JSON)),
+            .await?;
+            if has_artifacts {
+                runtime.prewarm_notify.notify_waiters();
+            }
+            Ok(HttpResponse::static_json(200, ACCEPTED_JSON))
+        }
         CommandRequest::Assign {
             tenant,
             sandbox,
@@ -8626,6 +8941,7 @@ async fn command_repository_async(
                 let state = repo.load_state().await?;
                 match resolve_auto_node(
                     &state,
+                    runtime,
                     &key,
                     &idempotency_key,
                     config.scheduler_strategy,
@@ -8740,6 +9056,7 @@ async fn command_repository_async(
                 let state = repo.load_state().await?;
                 match resolve_auto_node(
                     &state,
+                    runtime,
                     &key,
                     &idempotency_key,
                     config.scheduler_strategy,
@@ -9122,6 +9439,136 @@ async fn record_builder_template_affinity_async(
             .heartbeat_cache
             .pin()
             .insert(builder_node_id.to_owned(), (ts, metrics));
+        runtime.prewarm_notify.notify_waiters();
+    }
+}
+
+/// Evaluates CHBL Home-ring coverage for `template` and automatically enqueues
+/// low-priority background artifact pre-warm dispatches to cold Home nodes up
+/// to `desired_auto_prewarm_replicas` (driven by `auto_prewarm`, explicit
+/// `prewarm_replicas`, 15-minute launch heat, or Home #1 utilization >= 60%).
+async fn maybe_auto_prewarm_template_async(
+    repo: &dyn ControlRepository,
+    runtime: &ServerRuntime,
+    template: &TemplateRecord,
+    now_unix_ms: u64,
+    reason: &str,
+) {
+    if template.status != TemplateStatus::Ready {
+        return;
+    }
+    let Ok(state) = repo.load_state().await else {
+        return;
+    };
+    let heat = runtime
+        .template_heat
+        .heat(&template.tenant, &template.template_id, now_unix_ms);
+    let plan = crate::plan_template_prewarm(
+        template,
+        None,
+        &state.node_capacities(),
+        now_unix_ms,
+        60_000,
+        heat,
+        None,
+        false,
+    );
+    // Avoid broadcasting cold, single-replica templates away from a warm builder
+    // when neither `auto_prewarm` nor launch heat requests additional replicas.
+    if plan.desired_auto_replicas <= 1
+        && !template.spec.auto_prewarm
+        && !plan.all_warm_nodes.is_empty()
+    {
+        return;
+    }
+    let affinity_keys = template.affinity_keys(None);
+    for node_id in &plan.cold_target_nodes {
+        let dispatch = crate::NodeArtifactPrewarmDispatch {
+            tenant: template.tenant.clone(),
+            template_id: template.template_id.clone(),
+            rootfs_digest: template.rootfs_digest.clone(),
+            golden_snapshot: template.golden_snapshot.clone(),
+            include_memory: true,
+            reason: reason.to_owned(),
+        };
+        if runtime
+            .artifact_prewarms
+            .enqueue(node_id, dispatch, now_unix_ms, false)
+        {
+            runtime
+                .in_flight_affinity
+                .record(node_id, &affinity_keys, now_unix_ms);
+            runtime.notify_node(node_id);
+        }
+    }
+}
+
+/// When a newly started or scaled-out worker joins `pool`, automatically
+/// dispatches background pre-warm for any `Ready` templates in that pool where
+/// this node falls inside `desired_auto_prewarm_replicas` on the CHBL Home ring
+/// (capped at 4 templates per startup so scale-out never storms object storage).
+async fn maybe_auto_prewarm_for_joining_node_async(
+    repo: &dyn ControlRepository,
+    runtime: &ServerRuntime,
+    node_id: &str,
+    pool: &str,
+    now_unix_ms: u64,
+) {
+    let Ok(templates) = repo.list_templates(None).await else {
+        return;
+    };
+    let Ok(state) = repo.load_state().await else {
+        return;
+    };
+    let nodes = state.node_capacities();
+    let mut ranked: Vec<(usize, bool, TemplateRecord)> = templates
+        .into_iter()
+        .filter(|t| t.status == TemplateStatus::Ready && t.pool() == pool)
+        .map(|t| {
+            let heat = runtime
+                .template_heat
+                .heat(&t.tenant, &t.template_id, now_unix_ms);
+            let explicit = t.spec.auto_prewarm || t.spec.prewarm_replicas.is_some();
+            (heat, explicit, t)
+        })
+        .filter(|(heat, explicit, _)| *explicit || *heat >= 4)
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+
+    let mut dispatched = 0_usize;
+    for (heat, _, tmpl) in ranked {
+        if dispatched >= crate::prewarm::MAX_AUTO_HEAT_REPLICAS {
+            break;
+        }
+        let plan = crate::plan_template_prewarm(
+            &tmpl,
+            Some(pool),
+            &nodes,
+            now_unix_ms,
+            60_000,
+            heat,
+            None,
+            false,
+        );
+        if plan.cold_target_nodes.iter().any(|id| id == node_id) {
+            let dispatch = crate::NodeArtifactPrewarmDispatch {
+                tenant: tmpl.tenant.clone(),
+                template_id: tmpl.template_id.clone(),
+                rootfs_digest: tmpl.rootfs_digest.clone(),
+                golden_snapshot: tmpl.golden_snapshot.clone(),
+                include_memory: true,
+                reason: "node_scale_out".to_owned(),
+            };
+            if runtime
+                .artifact_prewarms
+                .enqueue(node_id, dispatch, now_unix_ms, false)
+            {
+                runtime
+                    .in_flight_affinity
+                    .record(node_id, &tmpl.affinity_keys(None), now_unix_ms);
+                dispatched += 1;
+            }
+        }
     }
 }
 
@@ -9215,6 +9662,9 @@ async fn poll_repository_async(
         repo.heartbeat_with_metrics(&node, metrics, req.now_unix_ms)
             .await?;
         runtime.record_persisted_heartbeat(node.as_str(), &cached_metrics, req.now_unix_ms);
+        if !cached_metrics.cached_artifacts.is_empty() {
+            runtime.prewarm_notify.notify_waiters();
+        }
         if should_claim {
             for (claimed_node, _) in repo
                 .claim_pending_assignments(config.scheduler_strategy, req.now_unix_ms, 60_000)
@@ -9225,6 +9675,16 @@ async fn poll_repository_async(
         }
     }
     let pool = normalize_pool_id(&req.pool).to_owned();
+    if req.restarted && should_claim {
+        maybe_auto_prewarm_for_joining_node_async(
+            repo,
+            runtime,
+            node.as_str(),
+            &pool,
+            req.now_unix_ms,
+        )
+        .await;
+    }
     // Never hold a Spot-preempting or draining control server worker in long-poll sleep
     // so `should_fast_wake_autoscaler` and graceful drain fire immediately.
     let wait_ms = if is_preempting || runtime.is_draining() {
@@ -9243,6 +9703,7 @@ async fn poll_repository_async(
         runtime.record_db_poll_completed(node.as_str());
         let exec_signals = runtime.exec_signals.drain_for_node(node.as_str());
         let data_rpcs = runtime.data_rpcs.drain_for_node(node.as_str());
+        let artifact_prewarms = runtime.artifact_prewarms.drain_for_node(node.as_str());
         return Ok(TypedPollOutcome {
             commands,
             execs,
@@ -9251,6 +9712,7 @@ async fn poll_repository_async(
             volume_deletes,
             exec_signals,
             data_rpcs,
+            artifact_prewarms,
         });
     }
     let notify = runtime.node_notifier(node.as_str());
@@ -9269,11 +9731,13 @@ async fn poll_repository_async(
     if skip_pre_sleep_db {
         let exec_signals = runtime.exec_signals.drain_for_node(node.as_str());
         let data_rpcs = runtime.data_rpcs.drain_for_node(node.as_str());
-        if !exec_signals.is_empty() || !data_rpcs.is_empty() {
+        let artifact_prewarms = runtime.artifact_prewarms.drain_for_node(node.as_str());
+        if !exec_signals.is_empty() || !data_rpcs.is_empty() || !artifact_prewarms.is_empty() {
             runtime.metrics.inc_zero_db_poll_wakeup();
             return Ok(TypedPollOutcome {
                 exec_signals,
                 data_rpcs,
+                artifact_prewarms,
                 ..TypedPollOutcome::default()
             });
         }
@@ -9289,6 +9753,7 @@ async fn poll_repository_async(
         runtime.record_db_poll_completed(node.as_str());
         let exec_signals = runtime.exec_signals.drain_for_node(node.as_str());
         let data_rpcs = runtime.data_rpcs.drain_for_node(node.as_str());
+        let artifact_prewarms = runtime.artifact_prewarms.drain_for_node(node.as_str());
         if !commands.is_empty()
             || !execs.is_empty()
             || !template_builds.is_empty()
@@ -9296,6 +9761,7 @@ async fn poll_repository_async(
             || !volume_deletes.is_empty()
             || !exec_signals.is_empty()
             || !data_rpcs.is_empty()
+            || !artifact_prewarms.is_empty()
         {
             return Ok(TypedPollOutcome {
                 commands,
@@ -9305,6 +9771,7 @@ async fn poll_repository_async(
                 volume_deletes,
                 exec_signals,
                 data_rpcs,
+                artifact_prewarms,
             });
         }
     }
@@ -9315,11 +9782,13 @@ async fn poll_repository_async(
     if woken_by_notify && !runtime.has_db_work_dirty(node.as_str()) {
         let exec_signals = runtime.exec_signals.drain_for_node(node.as_str());
         let data_rpcs = runtime.data_rpcs.drain_for_node(node.as_str());
-        if !exec_signals.is_empty() || !data_rpcs.is_empty() {
+        let artifact_prewarms = runtime.artifact_prewarms.drain_for_node(node.as_str());
+        if !exec_signals.is_empty() || !data_rpcs.is_empty() || !artifact_prewarms.is_empty() {
             runtime.metrics.inc_zero_db_poll_wakeup();
             return Ok(TypedPollOutcome {
                 exec_signals,
                 data_rpcs,
+                artifact_prewarms,
                 ..TypedPollOutcome::default()
             });
         }
@@ -9334,6 +9803,7 @@ async fn poll_repository_async(
     runtime.record_db_poll_completed(node.as_str());
     let exec_signals = runtime.exec_signals.drain_for_node(node.as_str());
     let data_rpcs = runtime.data_rpcs.drain_for_node(node.as_str());
+    let artifact_prewarms = runtime.artifact_prewarms.drain_for_node(node.as_str());
     Ok(TypedPollOutcome {
         commands,
         execs,
@@ -9342,6 +9812,7 @@ async fn poll_repository_async(
         volume_deletes,
         exec_signals,
         data_rpcs,
+        artifact_prewarms,
     })
 }
 
@@ -16867,6 +17338,360 @@ mod tests {
             .dispatch_async("POST", "/v1/exec", None, &stale_exec)
             .await;
         assert_eq!(stale_resp.status, 409);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn template_prewarm_api_chbl_heat_replication_and_in_flight_affinity() {
+        use super::unix_now_ms;
+        use crate::TemplatePrewarmResponse;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-prewarm-e2e-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+
+        let server = Arc::new(
+            ControlServer::open_local_sqlite(dir.join("control.db")).expect("control sqlite"),
+        );
+        let now = unix_now_ms();
+
+        // Register 3 healthy nodes in the default pool.
+        for node_id in ["node-a", "node-b", "node-c"] {
+            let reg = server
+                .poll_node_all_typed(super::TypedNodePoll {
+                    node_id: node_id.to_owned(),
+                    capacity_cpu: 16,
+                    capacity_memory_mib: 32_768,
+                    now_unix_ms: now,
+                    restarted: true,
+                    wait_ms: Some(0),
+                    physical_cpu: 16,
+                    physical_memory_mib: 32_768,
+                    pool: "default".to_owned(),
+                    ..Default::default()
+                })
+                .await
+                .expect("register worker");
+            assert_eq!(reg.artifact_prewarms.len(), 0);
+        }
+
+        // Create a pre-built Ready template with rootfs digest + golden snapshot + auto_prewarm=false.
+        let rootfs_digest = "a".repeat(64);
+        let create_tpl = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "template_id": "py-ml",
+            "build": false,
+            "rootfs_digest": rootfs_digest,
+            "golden_snapshot": {
+                "source_sandbox": "tmpl-py-ml-v1",
+                "checkpoint_id": "golden-v1"
+            },
+            "spec": {
+                "base_image": "python:3.12-slim",
+                "vcpu_count": 2,
+                "memory_mib": 1024,
+                "auto_prewarm": false
+            }
+        }))
+        .expect("json");
+        let tpl_resp = server
+            .dispatch_async("POST", "/v1/templates", None, &create_tpl)
+            .await;
+        assert_eq!(
+            tpl_resp.status,
+            200,
+            "create template: {:?}",
+            String::from_utf8_lossy(&tpl_resp.body)
+        );
+
+        // 1. GET /v1/templates/py-ml/prewarm shows 0 warm nodes and deterministic CHBL Home ring.
+        let status_before = server
+            .dispatch_async("GET", "/v1/templates/py-ml/prewarm?tenant=acme", None, b"")
+            .await;
+        assert_eq!(status_before.status, 200);
+        let before: TemplatePrewarmResponse =
+            serde_json::from_slice(&status_before.body).expect("status before");
+        assert_eq!(before.chbl_home_order.len(), 3);
+        assert_eq!(before.warm_nodes.len(), 0);
+        assert!(!before.ready);
+        let home1 = before.chbl_home_order[0].clone();
+        let home2 = before.chbl_home_order[1].clone();
+        let home3 = before.chbl_home_order[2].clone();
+        let golden_key = "cp:tmpl-py-ml-v1/golden-v1".to_owned();
+        assert_eq!(
+            before.primary_affinity_key.as_deref(),
+            Some(golden_key.as_str())
+        );
+
+        // 2. Concurrent POST /v1/templates/py-ml/prewarm?wait_ms=5000 targets ONLY Home #1 (target_nodes=1),
+        //    delivers `artifact_prewarms` via `/v1/node/poll`, and wakes immediately when Home #1 heartbeats it.
+        let srv_bg = Arc::clone(&server);
+        let home1_bg = home1.clone();
+        let golden_key_bg = golden_key.clone();
+        let rootfs_digest_bg = rootfs_digest.clone();
+        let worker_task = tokio::spawn(async move {
+            let poll = srv_bg
+                .poll_node_all_typed(super::TypedNodePoll {
+                    node_id: home1_bg.clone(),
+                    capacity_cpu: 16,
+                    capacity_memory_mib: 32_768,
+                    now_unix_ms: unix_now_ms(),
+                    wait_ms: Some(3_000),
+                    pool: "default".to_owned(),
+                    ..Default::default()
+                })
+                .await
+                .expect("home1 poll");
+            assert_eq!(
+                poll.artifact_prewarms.len(),
+                1,
+                "Home #1 must receive prewarm dispatch"
+            );
+            assert_eq!(poll.artifact_prewarms[0].template_id, "py-ml");
+            assert_eq!(
+                poll.artifact_prewarms[0].rootfs_digest.as_deref(),
+                Some(rootfs_digest_bg.as_str())
+            );
+            // Simulate worker completing prewarm and advertising cached_artifacts on next poll.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = srv_bg
+                .poll_node_all_typed(super::TypedNodePoll {
+                    node_id: home1_bg,
+                    capacity_cpu: 16,
+                    capacity_memory_mib: 32_768,
+                    now_unix_ms: unix_now_ms(),
+                    wait_ms: Some(0),
+                    pool: "default".to_owned(),
+                    cached_artifacts: vec![rootfs_digest_bg, golden_key_bg],
+                    ..Default::default()
+                })
+                .await
+                .expect("home1 heartbeat warm");
+        });
+
+        let prewarm_body = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "target_nodes": 1
+        }))
+        .expect("json");
+        let prewarm_resp = server
+            .dispatch_async(
+                "POST",
+                "/v1/templates/py-ml/prewarm?tenant=acme&wait_ms=5000",
+                None,
+                &prewarm_body,
+            )
+            .await;
+        assert_eq!(
+            prewarm_resp.status,
+            200,
+            "prewarm wait_ms should return 200 ready: {}",
+            String::from_utf8_lossy(&prewarm_resp.body)
+        );
+        let prewarm_json: TemplatePrewarmResponse =
+            serde_json::from_slice(&prewarm_resp.body).expect("prewarm resp");
+        assert!(prewarm_json.ready);
+        assert_eq!(prewarm_json.warm_nodes, vec![home1.clone()]);
+        assert_eq!(prewarm_json.pending_nodes.len(), 0);
+        worker_task.await.expect("worker task");
+
+        // Verify Home #2 did NOT get a spurious prewarm dispatch when target_nodes=1.
+        let home2_idle = server
+            .poll_node_all_typed(super::TypedNodePoll {
+                node_id: home2.clone(),
+                capacity_cpu: 16,
+                capacity_memory_mib: 32_768,
+                now_unix_ms: unix_now_ms(),
+                wait_ms: Some(0),
+                pool: "default".to_owned(),
+                ..Default::default()
+            })
+            .await
+            .expect("home2 idle");
+        assert_eq!(home2_idle.artifact_prewarms.len(), 0);
+
+        // 3. Automatic Hot-Template Replication: 4 template launches bump 15-min heat to >= 4,
+        //    automatically scaling desired replicas 1 -> 2 and dispatching prewarm to Home #2!
+        for i in 0..4 {
+            let create_sb = serde_json::to_vec(&serde_json::json!({
+                "op": "create",
+                "tenant": "acme",
+                "sandbox": format!("sb-hot-{i}"),
+                "spec": {
+                    "image_ref": format!("cas://{rootfs_digest}"),
+                    "vcpu_count": 2,
+                    "memory_mib": 1024,
+                    "hard_ttl_ms": 600_000,
+                    "lease_ttl_ms": 300_000,
+                    "renewal_window_ms": 30_000
+                },
+                "policy": {
+                    "template": "py-ml"
+                },
+                "idempotency_key": format!("hot-create-{i}"),
+                "now_unix_ms": unix_now_ms()
+            }))
+            .expect("json");
+            let r = server
+                .dispatch_async("POST", "/v1/command", None, &create_sb)
+                .await;
+            assert_eq!(r.status, 200);
+        }
+
+        let home2_hot = server
+            .poll_node_all_typed(super::TypedNodePoll {
+                node_id: home2.clone(),
+                capacity_cpu: 16,
+                capacity_memory_mib: 32_768,
+                now_unix_ms: unix_now_ms(),
+                wait_ms: Some(0),
+                pool: "default".to_owned(),
+                ..Default::default()
+            })
+            .await
+            .expect("home2 hot poll");
+        assert_eq!(
+            home2_hot.artifact_prewarms.len(),
+            1,
+            "4 launches must trigger automatic hot-template replication onto Home #2"
+        );
+        assert_eq!(home2_hot.artifact_prewarms[0].template_id, "py-ml");
+
+        let status_hot = server
+            .dispatch_async("GET", "/v1/templates/py-ml/prewarm?tenant=acme", None, b"")
+            .await;
+        assert_eq!(status_hot.status, 200);
+        let hot_view: TemplatePrewarmResponse =
+            serde_json::from_slice(&status_hot.body).expect("hot view");
+        assert_eq!(hot_view.heat_launches_15m, 4);
+        assert_eq!(hot_view.desired_auto_replicas, 2);
+
+        // 4. Scale-out prewarm: create an `auto_prewarm=true` template with `prewarm_replicas=3`;
+        //    when a brand-new node joins (`restarted=true`), it automatically receives prewarm if
+        //    it lands in the template's CHBL Home set!
+        let auto_tpl = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "template_id": "node-js-auto",
+            "build": false,
+            "rootfs_digest": "b".repeat(64),
+            "spec": {
+                "base_image": "node:22-alpine",
+                "vcpu_count": 1,
+                "memory_mib": 512,
+                "auto_prewarm": true,
+                "prewarm_replicas": 4
+            }
+        }))
+        .expect("json");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/templates", None, &auto_tpl)
+                .await
+                .status,
+            200
+        );
+        // Drain existing nodes' initial auto-prewarm dispatches.
+        for n in [&home1, &home2, &home3] {
+            let _ = server
+                .poll_node_all_typed(super::TypedNodePoll {
+                    node_id: n.clone(),
+                    capacity_cpu: 16,
+                    capacity_memory_mib: 32_768,
+                    now_unix_ms: unix_now_ms(),
+                    wait_ms: Some(0),
+                    pool: "default".to_owned(),
+                    ..Default::default()
+                })
+                .await
+                .expect("drain");
+        }
+        // New node-d joins pool -> automatically gets prewarm for `node-js-auto`!
+        let join_poll = server
+            .poll_node_all_typed(super::TypedNodePoll {
+                node_id: "node-d".to_owned(),
+                capacity_cpu: 16,
+                capacity_memory_mib: 32_768,
+                now_unix_ms: unix_now_ms(),
+                restarted: true,
+                wait_ms: Some(0),
+                physical_cpu: 16,
+                physical_memory_mib: 32_768,
+                pool: "default".to_owned(),
+                ..Default::default()
+            })
+            .await
+            .expect("node-d join");
+        assert!(
+            join_poll
+                .artifact_prewarms
+                .iter()
+                .any(|d| d.template_id == "node-js-auto"),
+            "newly joined node-d must automatically receive prewarm for auto_prewarm template, got {:?}",
+            join_poll.artifact_prewarms
+        );
+
+        // 5. Optimistic in-flight affinity: two back-to-back auto-scheduled creates for a brand-new
+        //    cold artifact digest (not yet heartbeated by any node) both land on the SAME CHBL Home node!
+        let cold_digest = "c".repeat(64);
+        let mut chosen_nodes = Vec::new();
+        for i in 0..2 {
+            let create_cold = serde_json::to_vec(&serde_json::json!({
+                "op": "create",
+                "tenant": "acme",
+                "sandbox": format!("sb-cold-stampede-{i}"),
+                "spec": {
+                    "image_ref": format!("cas://{cold_digest}"),
+                    "vcpu_count": 1,
+                    "memory_mib": 256,
+                    "hard_ttl_ms": 600_000,
+                    "lease_ttl_ms": 300_000,
+                    "renewal_window_ms": 30_000
+                },
+                "idempotency_key": format!("cold-create-{i}"),
+                "now_unix_ms": unix_now_ms()
+            }))
+            .expect("json");
+            assert_eq!(
+                server
+                    .dispatch_async("POST", "/v1/command", None, &create_cold)
+                    .await
+                    .status,
+                200
+            );
+            let assign_cold = serde_json::to_vec(&serde_json::json!({
+                "op": "assign",
+                "tenant": "acme",
+                "sandbox": format!("sb-cold-stampede-{i}"),
+                "node_id": "auto",
+                "expected_revision": 1,
+                "idempotency_key": format!("cold-assign-{i}")
+            }))
+            .expect("json");
+            let assign_resp = server
+                .dispatch_async("POST", "/v1/command", None, &assign_cold)
+                .await;
+            assert_eq!(assign_resp.status, 200);
+            let sb_name = format!("sb-cold-stampede-{i}");
+            let st = server.repo.load_state().await.expect("state");
+            let assigned = st
+                .sandboxes
+                .iter()
+                .find(|s| s.tenant == "acme" && s.sandbox == sb_name)
+                .and_then(|s| s.assigned_node.clone())
+                .expect("assigned_node");
+            chosen_nodes.push(assigned);
+        }
+        assert_eq!(
+            chosen_nodes[0], chosen_nodes[1],
+            "concurrent cold launches must converge on the same CHBL Home node via optimistic in-flight affinity"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

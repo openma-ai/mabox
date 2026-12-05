@@ -6010,3 +6010,166 @@ fn adr013_template_golden_snapshot_fastboot_shape_l0_l1_tier_and_tap_fallback_or
     }
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn remote_cas_template_prewarm_and_persistent_protection_oracle() {
+    use mabox_storage::{
+        ArtifactBackend, CompressedObjectStore, FilesystemObjectStore, LayerStore,
+        LayerStoreConfig, ObjectArtifactBackend,
+    };
+    use std::sync::Arc;
+
+    let root = unique_temp_dir("prewarm-oracle");
+    let fake_fc = write_fake_firecracker(&root);
+    let kernel = root.join("vmlinux");
+    fs::write(&kernel, b"vmlinux-oracle").expect("write kernel");
+
+    let remote_dir = root.join("remote-cas");
+    let node1_dir = root.join("node-1-storage");
+    let node2_state = root.join("node-2-state");
+    let node2_storage_root = node2_state.join("storage");
+    let compressed = CompressedObjectStore::with_defaults(FilesystemObjectStore::new(&remote_dir));
+    let backend: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(compressed));
+
+    // Node 1 builds a template rootfs + Golden Snapshot and publishes compact chunked memory to remote CAS.
+    let store1 = LayerStore::with_backend(
+        &node1_dir,
+        LayerStoreConfig::default(),
+        Arc::clone(&backend),
+    )
+    .with_chunked_lazy_memory(true);
+
+    let rootfs_src = root.join("template-rootfs.ext4");
+    let rootfs_bytes = vec![0x5A_u8; 64 * 1024];
+    fs::write(&rootfs_src, &rootfs_bytes).expect("write rootfs");
+    let rootfs_blob = store1.put_file(&rootfs_src).expect("put rootfs");
+    store1.mark_template_protected(std::slice::from_ref(&rootfs_blob.digest));
+    let writable = store1
+        .create_writable_layer("tmpl-builder", &rootfs_blob.digest)
+        .expect("create writable");
+
+    let vmstate_src = root.join("golden.vmstate");
+    fs::write(&vmstate_src, b"golden-vmstate-payload").expect("write vmstate");
+    let mem_src = root.join("golden.mem");
+    let mut mem_bytes = vec![0_u8; 256 * 1024];
+    for (idx, b) in mem_bytes.iter_mut().enumerate().take(16 * 1024) {
+        *b = u8::try_from(idx % 251).expect("u8");
+    }
+    fs::write(&mem_src, &mem_bytes).expect("write mem");
+
+    let manifest = store1
+        .commit_checkpoint(
+            "tmpl-oracle-v1",
+            "golden-v1",
+            &rootfs_blob.digest,
+            &writable.path,
+            &vmstate_src,
+            &mem_src,
+        )
+        .expect("commit golden");
+    assert!(
+        manifest.memory_chunk_index.is_some(),
+        "Node 1 must publish compact chunked memory index to remote CAS"
+    );
+    store1.unpin_owner("tmpl-builder").expect("unpin");
+
+    // Node 2 starts completely cold with a tight 512 KiB hot / 1 MiB warm cache budget.
+    let cfg2 = LayerStoreConfig {
+        hot_cache_capacity_bytes: 512 * 1024,
+        warm_cache_capacity_bytes: 1024 * 1024,
+        ..LayerStoreConfig::default()
+    };
+    let store2 = LayerStore::with_backend(&node2_storage_root, cfg2.clone(), Arc::clone(&backend));
+    assert!(
+        store2.cached_affinity_keys(64).is_empty(),
+        "cold node-2 must start with empty local cache"
+    );
+
+    // Pre-warm template on Node 2 -> fetches rootfs + manifest + vmstate + reconstructs raw golden memory!
+    let report = store2
+        .prewarm_template_artifacts(
+            Some(&rootfs_blob.digest),
+            Some(("tmpl-oracle-v1", "golden-v1")),
+            true,
+        )
+        .expect("prewarm template on cold node-2");
+    assert!(!report.already_warm);
+    assert!(report.memory_warmed);
+    assert!(
+        store2.has_local_blob(&manifest.memory.digest),
+        "materialized raw golden memory must be locally cached for instant file_map_private"
+    );
+
+    // Advertised cached_artifacts must include BOTH cas:<sha256> rootfs digest and cp:<sb>/<cp> affinity key.
+    let advertised = store2.cached_affinity_keys(64);
+    assert!(advertised.contains(&format!("cas:{}", rootfs_blob.digest.as_str())));
+    assert!(advertised.contains(&"cp:tmpl-oracle-v1/golden-v1".to_owned()));
+
+    // Restart Node 2 (cold FrequencySketch!) and flood cache with one-shot sandbox blobs:
+    // persistent template-class protection must preserve template rootfs + golden memory!
+    drop(store2);
+    let store2_restarted =
+        LayerStore::with_backend(&node2_storage_root, cfg2, Arc::clone(&backend));
+    assert!(store2_restarted.is_template_protected(&rootfs_blob.digest));
+    assert!(store2_restarted.is_template_protected(&manifest.memory.digest));
+
+    for i in 0..8_u8 {
+        let junk = root.join(format!("oneshot-{i}.bin"));
+        fs::write(&junk, vec![i.wrapping_add(0x11); 128 * 1024]).expect("write junk");
+        let _ = store2_restarted.put_file(&junk).expect("put junk");
+    }
+    assert!(
+        store2_restarted.has_local_blob(&rootfs_blob.digest),
+        "template rootfs must survive one-shot cache pressure across node restart"
+    );
+    assert!(
+        store2_restarted.has_local_blob(&manifest.memory.digest),
+        "golden snapshot memory must survive one-shot cache pressure across node restart"
+    );
+
+    // Launch a sandbox on Node 2 using the pre-warmed Golden Snapshot -> must fast-clone via
+    // PUT /snapshot/load using local File mem_backend (zero cold download, zero UFFD needed!).
+    let mut fc_cfg = FirecrackerRuntimeConfig::new(&fake_fc, &kernel, &node2_state);
+    fc_cfg.uffd_lazy_memory = false;
+    let mut rt2 = FirecrackerRuntime::new(fc_cfg);
+
+    let sb_id = SandboxId::new("sb-prewarmed").expect("id");
+    let sb_dir = node2_state.join("sandboxes").join("sb-prewarmed");
+    let (srv, rx) = spawn_mock_fc_server(
+        sb_dir.join("firecracker.sock"),
+        sb_dir.join("firecracker.pid"),
+        "PATCH /vm ",
+    );
+    let spec = SandboxSpec {
+        image_ref: format!("cas://{}", rootfs_blob.digest.as_str()),
+        vcpu_count: 1,
+        memory_mib: 256,
+        hard_ttl: Some(Duration::from_secs(3600)),
+        lease_ttl: Some(Duration::from_secs(600)),
+        renewal_window: Duration::from_secs(30),
+    };
+    let policy = SandboxPolicy {
+        template: Some("oracle".to_owned()),
+        template_snapshot: Some(GoldenSnapshotRef {
+            source_sandbox: "tmpl-oracle-v1".to_owned(),
+            checkpoint_id: "golden-v1".to_owned(),
+        }),
+        ..SandboxPolicy::default()
+    };
+    rt2.launch_with_policy(&sb_id, &spec, &policy)
+        .expect("pre-warmed Node 2 must launch via Golden Snapshot fast path");
+    srv.join().expect("server");
+    let reqs = rx.recv().expect("reqs");
+    let load_req = reqs
+        .iter()
+        .find(|(line, _)| line.starts_with("PUT /snapshot/load "))
+        .expect("must invoke PUT /snapshot/load");
+    assert_eq!(
+        load_req.1["mem_backend"]["backend_type"], "File",
+        "pre-warmed Golden Snapshot must map raw local CAS memory directly via File backend"
+    );
+    rt2.destroy(&sb_id).expect("destroy");
+
+    let _ = fs::remove_dir_all(&root);
+}

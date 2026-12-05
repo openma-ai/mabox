@@ -400,6 +400,7 @@ impl ControlTransport for HttpControlTransport {
                     volume_deletes: resp.volume_deletes,
                     exec_signals: resp.exec_signals,
                     data_rpcs: resp.data_rpcs,
+                    artifact_prewarms: resp.artifact_prewarms,
                 })
                 .map_err(|error| error.to_string())
         })
@@ -1488,6 +1489,8 @@ struct NodePollResponse {
     exec_signals: Vec<mabox_control::NodeExecSignalDispatch>,
     #[serde(default)]
     data_rpcs: Vec<mabox_control::NodeDataRpcDispatch>,
+    #[serde(default)]
+    artifact_prewarms: Vec<mabox_control::NodeArtifactPrewarmDispatch>,
 }
 
 #[derive(Debug, Serialize)]
@@ -3240,6 +3243,8 @@ fn build_template_cli() -> Result<(), Box<dyn std::error::Error>> {
         registry_auth_ref,
         bake_snapshot,
         profile: None,
+        auto_prewarm: false,
+        prewarm_replicas: None,
     };
     spec.validate()?;
     let outcome = runtime.build_template("default", &template_id, 1, &spec)?;

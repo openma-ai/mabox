@@ -116,6 +116,7 @@ pub struct WorkerPollResponse {
     pub volume_deletes: Vec<NodeVolumeDeleteDispatch>,
     pub exec_signals: Vec<NodeExecSignalDispatch>,
     pub data_rpcs: Vec<NodeDataRpcDispatch>,
+    pub artifact_prewarms: Vec<mabox_control::NodeArtifactPrewarmDispatch>,
 }
 
 /// Summary produced when [`run_sharded_worker`] drains active sandboxes on shutdown.
@@ -365,6 +366,8 @@ struct WorkerShared<T> {
     shards: Arc<Vec<NodeShard>>,
     lifecycle_sem: Arc<Semaphore>,
     exec_sem: Arc<Semaphore>,
+    prewarm_sem: Arc<Semaphore>,
+    layer_store: Option<mabox_storage::LayerStore>,
     in_flight: Arc<StdMutex<HashSet<String>>>,
     sandbox_tenants: Arc<StdMutex<HashMap<String, String>>>,
     op_done_notify: Arc<Notify>,
@@ -388,6 +391,8 @@ impl<T: Clone> Clone for WorkerShared<T> {
             shards: Arc::clone(&self.shards),
             lifecycle_sem: Arc::clone(&self.lifecycle_sem),
             exec_sem: Arc::clone(&self.exec_sem),
+            prewarm_sem: Arc::clone(&self.prewarm_sem),
+            layer_store: self.layer_store.clone(),
             in_flight: Arc::clone(&self.in_flight),
             sandbox_tenants: Arc::clone(&self.sandbox_tenants),
             op_done_notify: Arc::clone(&self.op_done_notify),
@@ -562,18 +567,20 @@ pub async fn run_sharded_worker<T: ControlTransport>(
     mut shutdown_rx: watch::Receiver<bool>,
     mut ready_tx: Option<oneshot::Sender<()>>,
 ) -> WorkerDrainReport {
-    let (artifact_scanner, upload_manager) = if let Some(first_shard) = shards.first() {
-        let guard = first_shard.lock().await;
-        (
-            CachedArtifactScanner {
-                storage_root: guard.agent().runtime().storage_root(),
-                vz_checkpoints_root: guard.agent().runtime().vz_checkpoints_root(),
-            },
-            guard.agent().runtime().shared_upload_manager(),
-        )
-    } else {
-        (CachedArtifactScanner::default(), None)
-    };
+    let (artifact_scanner, upload_manager, shared_layer_store) =
+        if let Some(first_shard) = shards.first() {
+            let guard = first_shard.lock().await;
+            (
+                CachedArtifactScanner {
+                    storage_root: guard.agent().runtime().storage_root(),
+                    vz_checkpoints_root: guard.agent().runtime().vz_checkpoints_root(),
+                },
+                guard.agent().runtime().shared_upload_manager(),
+                guard.agent().runtime().shared_layer_store(),
+            )
+        } else {
+            (CachedArtifactScanner::default(), None, None)
+        };
 
     let shared = WorkerShared {
         node_id: config.node_id.clone(),
@@ -581,6 +588,8 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         shards: Arc::clone(&shards),
         lifecycle_sem: Arc::new(Semaphore::new(config.lifecycle_concurrency.max(1))),
         exec_sem: Arc::new(Semaphore::new(config.exec_concurrency.max(1))),
+        prewarm_sem: Arc::new(Semaphore::new(2)),
+        layer_store: shared_layer_store,
         in_flight: Arc::new(StdMutex::new(HashSet::new())),
         sandbox_tenants: Arc::new(StdMutex::new(HashMap::new())),
         op_done_notify: Arc::new(Notify::new()),
@@ -1329,6 +1338,7 @@ pub async fn prepare_for_upgrade_all_shards(shards: &[NodeShard]) -> UpgradeDrai
     combined
 }
 
+#[allow(clippy::too_many_lines)]
 fn dispatch_batch<T: ControlTransport>(
     shared: &WorkerShared<T>,
     response: WorkerPollResponse,
@@ -1443,7 +1453,122 @@ fn dispatch_batch<T: ControlTransport>(
         });
     }
 
+    // Dispatch low-priority background template artifact pre-warms (bounded
+    // concurrency = 2, completely lock-free against online VM shards).
+    for prewarm in response.artifact_prewarms {
+        let golden_key = prewarm
+            .golden_snapshot
+            .as_ref()
+            .map_or_else(String::new, |g| {
+                format!("{}/{}", g.source_sandbox, g.checkpoint_id)
+            });
+        let op_id = format!(
+            "artifact-prewarm:{}:{}:{}:{}",
+            prewarm.tenant,
+            prewarm.template_id,
+            prewarm.rootfs_digest.as_deref().unwrap_or(""),
+            golden_key
+        );
+        let inserted = shared
+            .in_flight
+            .lock()
+            .is_ok_and(|mut guard| guard.insert(op_id.clone()));
+        if !inserted {
+            continue;
+        }
+        dispatched_new += 1;
+        let ctx = shared.clone();
+        tokio::spawn(async move {
+            execute_artifact_prewarm_dispatch(ctx, prewarm, op_id).await;
+        });
+    }
+
     dispatched_new
+}
+
+async fn execute_artifact_prewarm_dispatch<T: ControlTransport>(
+    ctx: WorkerShared<T>,
+    prewarm: mabox_control::NodeArtifactPrewarmDispatch,
+    op_id: String,
+) {
+    let Some(storage) = ctx.layer_store.clone() else {
+        if let Ok(mut guard) = ctx.in_flight.lock() {
+            guard.remove(&op_id);
+        }
+        return;
+    };
+    let Ok(_permit) = ctx.prewarm_sem.clone().acquire_owned().await else {
+        if let Ok(mut guard) = ctx.in_flight.lock() {
+            guard.remove(&op_id);
+        }
+        return;
+    };
+    let rootfs_digest = prewarm
+        .rootfs_digest
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .and_then(|raw| mabox_storage::Digest::parse(raw.to_owned()).ok());
+    let golden = prewarm
+        .golden_snapshot
+        .as_ref()
+        .map(|g| (g.source_sandbox.clone(), g.checkpoint_id.clone()));
+    let include_memory = prewarm.include_memory;
+    let template_id = prewarm.template_id.clone();
+    let reason = prewarm.reason.clone();
+    let node_id = ctx.node_id.clone();
+    let log_prefix = ctx.log_prefix;
+
+    let res = tokio::task::spawn_blocking(move || {
+        storage.prewarm_template_artifacts(
+            rootfs_digest.as_ref(),
+            golden
+                .as_ref()
+                .map(|(sb, ckpt)| (sb.as_str(), ckpt.as_str())),
+            include_memory,
+        )
+    })
+    .await;
+
+    match res {
+        Ok(Ok(report)) => {
+            tracing::info!(
+                component = log_prefix,
+                node_id = %node_id,
+                template_id = %template_id,
+                reason = %reason,
+                already_warm = report.already_warm,
+                blobs_fetched = report.blobs_fetched,
+                bytes_fetched = report.bytes_fetched,
+                memory_warmed = report.memory_warmed,
+                "completed background template artifact prewarm"
+            );
+            ctx.cache_scan_dirty.store(true, Ordering::Release);
+            ctx.op_done_notify.notify_one();
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(
+                component = log_prefix,
+                node_id = %node_id,
+                template_id = %template_id,
+                reason = %reason,
+                error = %error,
+                "background template artifact prewarm failed"
+            );
+        }
+        Err(join_error) => {
+            tracing::warn!(
+                component = log_prefix,
+                node_id = %node_id,
+                template_id = %template_id,
+                error = %join_error,
+                "background template artifact prewarm task panicked"
+            );
+        }
+    }
+
+    if let Ok(mut guard) = ctx.in_flight.lock() {
+        guard.remove(&op_id);
+    }
 }
 
 async fn execute_exec_signal_dispatch<T: ControlTransport>(
@@ -3332,6 +3457,8 @@ mod tests {
                     registry_auth_ref: None,
                     bake_snapshot: true,
                     profile: None,
+                    auto_prewarm: false,
+                    prewarm_replicas: None,
                 },
             });
         }

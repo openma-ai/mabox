@@ -494,6 +494,8 @@ mod tests {
             registry_auth_ref: Some("env://SHOULD_NOT_ENTER_VM".to_owned()),
             bake_snapshot: true,
             profile: None,
+            auto_prewarm: false,
+            prewarm_replicas: None,
         };
         let airgapped = build_isolated_build_policy(&spec, Some("/sbin/mabox-init".to_owned()));
         assert_eq!(airgapped.network.default_egress, NetworkAction::Deny);

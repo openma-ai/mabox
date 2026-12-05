@@ -55,6 +55,33 @@ export interface TemplateSpecWire {
   registry_auth_ref?: string;
   bake_snapshot?: boolean;
   profile?: string;
+  auto_prewarm?: boolean;
+  prewarm_replicas?: number;
+}
+
+export interface TemplatePrewarmOptions extends MaboxClientOptions {
+  pool?: string;
+  targetNodes?: number;
+  allNodes?: boolean;
+  includeMemory?: boolean;
+  waitMs?: number;
+}
+
+export interface TemplatePrewarmView {
+  tenant: string;
+  template_id: string;
+  pool: string;
+  primary_affinity_key?: string | null;
+  target_nodes: number;
+  desired_auto_replicas: number;
+  heat_launches_15m: number;
+  total_pool_nodes: number;
+  chbl_home_order: string[];
+  already_warm_nodes: string[];
+  dispatched_nodes: string[];
+  warm_nodes: string[];
+  pending_nodes: string[];
+  ready: boolean;
 }
 
 export interface TemplateRecordView {
@@ -116,6 +143,8 @@ export class Template {
   readonly #registryAuthRef?: string;
   readonly #bakeSnapshot: boolean;
   readonly #profile?: string;
+  readonly #autoPrewarm: boolean;
+  readonly #prewarmReplicas?: number;
 
   private constructor(init: {
     baseImage: string;
@@ -129,6 +158,8 @@ export class Template {
     registryAuthRef?: string;
     bakeSnapshot?: boolean;
     profile?: string;
+    autoPrewarm?: boolean;
+    prewarmReplicas?: number;
   }) {
     this.#baseImage = init.baseImage;
     this.#steps = init.steps ? [...init.steps] : [];
@@ -141,6 +172,8 @@ export class Template {
     this.#registryAuthRef = init.registryAuthRef;
     this.#bakeSnapshot = init.bakeSnapshot ?? true;
     this.#profile = init.profile;
+    this.#autoPrewarm = init.autoPrewarm ?? false;
+    this.#prewarmReplicas = init.prewarmReplicas;
   }
 
   /** Starts a template from any public/private OCI image or `cas://` / local `.ext4` rootfs. */
@@ -162,6 +195,9 @@ export class Template {
         "registryAuthRef" in overrides ? overrides.registryAuthRef : this.#registryAuthRef,
       bakeSnapshot: overrides.bakeSnapshot ?? this.#bakeSnapshot,
       profile: "profile" in overrides ? overrides.profile : this.#profile,
+      autoPrewarm: overrides.autoPrewarm ?? this.#autoPrewarm,
+      prewarmReplicas:
+        "prewarmReplicas" in overrides ? overrides.prewarmReplicas : this.#prewarmReplicas,
     });
   }
 
@@ -271,6 +307,16 @@ export class Template {
     return this.#clone({ bakeSnapshot: false });
   }
 
+  /**
+   * Configures automatic CHBL Home-node artifact pre-warming (zero warm VM RAM).
+   */
+  autoPrewarm(enabled = true, replicas?: number): Template {
+    return this.#clone({
+      autoPrewarm: enabled,
+      ...(replicas !== undefined ? { prewarmReplicas: replicas } : {}),
+    });
+  }
+
   /** Serializes the builder into the control-plane `TemplateSpec` wire format. */
   toSpec(): TemplateSpecWire {
     return {
@@ -287,6 +333,8 @@ export class Template {
       ...(this.#registryAuthRef ? { registry_auth_ref: this.#registryAuthRef } : {}),
       bake_snapshot: this.#bakeSnapshot,
       ...(this.#profile ? { profile: this.#profile } : {}),
+      ...(this.#autoPrewarm ? { auto_prewarm: true } : {}),
+      ...(this.#prewarmReplicas !== undefined ? { prewarm_replicas: this.#prewarmReplicas } : {}),
     };
   }
 
@@ -367,6 +415,42 @@ export class Template {
     return client.request<TemplateRecordView>(
       "DELETE",
       `/v1/templates/${encodeURIComponent(templateId)}?tenant=${encodeURIComponent(client.tenant)}`,
+    );
+  }
+
+  /**
+   * Explicitly pre-warms a template's base rootfs and Golden Snapshot onto the
+   * top CHBL Home nodes in its pool (zero warm VM RAM overhead).
+   */
+  static async prewarm(
+    templateId: string,
+    options: TemplatePrewarmOptions = {},
+  ): Promise<TemplatePrewarmView> {
+    const client = new MaboxClient(options);
+    const waitQuery = options.waitMs ? `&wait_ms=${options.waitMs}` : "";
+    return client.request<TemplatePrewarmView>(
+      "POST",
+      `/v1/templates/${encodeURIComponent(templateId)}/prewarm?tenant=${encodeURIComponent(client.tenant)}${waitQuery}`,
+      {
+        tenant: client.tenant,
+        ...(options.pool ? { pool: options.pool } : {}),
+        ...(options.targetNodes !== undefined ? { target_nodes: options.targetNodes } : {}),
+        ...(options.allNodes ? { all_nodes: true } : {}),
+        ...(options.includeMemory !== undefined ? { include_memory: options.includeMemory } : {}),
+      },
+    );
+  }
+
+  /** Inspects live CHBL Home-ring cache coverage and 15-minute launch heat for a template. */
+  static async prewarmStatus(
+    templateId: string,
+    options: MaboxClientOptions & { pool?: string } = {},
+  ): Promise<TemplatePrewarmView> {
+    const client = new MaboxClient(options);
+    const poolQuery = options.pool ? `&pool=${encodeURIComponent(options.pool)}` : "";
+    return client.request<TemplatePrewarmView>(
+      "GET",
+      `/v1/templates/${encodeURIComponent(templateId)}/prewarm?tenant=${encodeURIComponent(client.tenant)}${poolQuery}`,
     );
   }
 }

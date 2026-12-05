@@ -2525,6 +2525,15 @@ impl FirecrackerRuntime {
                         golden_compat,
                     )
                     .map_err(FirecrackerRuntimeError::Storage)?;
+                let mut protected = vec![
+                    manifest.base_layer.digest.clone(),
+                    manifest.vm_state.digest.clone(),
+                    manifest.memory.digest.clone(),
+                ];
+                if let Some(chunk_idx) = &manifest.memory_chunk_index {
+                    protected.push(chunk_idx.chunked_blob.digest.clone());
+                }
+                self.storage.mark_template_protected(&protected);
                 let pause_commit_ms = pause_started.elapsed().as_secs_f64() * 1000.0;
                 Ok((cold_boot_ready_ms, pause_commit_ms, manifest))
             })();
@@ -2796,10 +2805,19 @@ impl FirecrackerRuntime {
                             Some(baked_tap),
                         );
                         let compat_id = compat.compat_class_id.clone();
-                        let _ = self
+                        let manifest = self
                             .storage
                             .stamp_checkpoint_compat(&bake_sandbox_name, &checkpoint_id, compat)
                             .map_err(FirecrackerRuntimeError::Storage)?;
+                        let mut protected = vec![
+                            manifest.base_layer.digest.clone(),
+                            manifest.vm_state.digest.clone(),
+                            manifest.memory.digest.clone(),
+                        ];
+                        if let Some(chunk_idx) = &manifest.memory_chunk_index {
+                            protected.push(chunk_idx.chunked_blob.digest.clone());
+                        }
+                        self.storage.mark_template_protected(&protected);
                         logs.push(format!(
                         "committed golden snapshot {bake_sandbox_name}/{checkpoint_id} compat={compat_id}"
                     ));
@@ -10450,6 +10468,8 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
             registry_auth_ref: None,
             bake_snapshot: true,
             profile: None,
+            auto_prewarm: false,
+            prewarm_replicas: None,
         };
 
         // Air-gapped build on TAP host selects TAP + Deny egress so golden_tap_enabled=true.

@@ -3529,9 +3529,11 @@ async fn cmd_template(globals: &mut GlobalOpts, args: &[String]) -> Result<(), S
         "build" | "create" => cmd_template_build(globals, rest).await,
         "ls" | "list" => cmd_template_ls(globals, rest).await,
         "inspect" | "get" => cmd_template_inspect(globals, rest).await,
+        "prewarm" => cmd_template_prewarm(globals, rest).await,
+        "prewarm-status" => cmd_template_prewarm_status(globals, rest).await,
         "rm" | "delete" => cmd_template_rm(globals, rest).await,
         other => Err(format!(
-            "unknown `mabox template` subcommand {other:?}; use build, ls, inspect, or rm"
+            "unknown `mabox template` subcommand {other:?}; use build, ls, inspect, prewarm, prewarm-status, or rm"
         )),
     }
 }
@@ -3545,6 +3547,8 @@ USAGE
   mabox template build [ID] --preset <rust|node|electron|python> [OPTIONS]
   mabox template ls [--tenant TENANT]
   mabox template inspect <ID>
+  mabox template prewarm <ID> [--nodes N | --all-nodes] [--pool POOL] [--no-memory] [--wait-ms MS]
+  mabox template prewarm-status <ID> [--pool POOL]
   mabox template rm <ID>
 
 BUILD OPTIONS
@@ -3567,6 +3571,8 @@ BUILD OPTIONS
   --pool POOL               Worker pool (default `default`)
   --profile PROFILE         Optional workload trimming profile name
   --no-snapshot             Build CAS ext4 rootfs only without baking Golden Snapshot
+  --auto-prewarm            Automatically pre-warm CHBL Home nodes after build and on scale-out
+  --prewarm-replicas N      Explicit CHBL Home replica count (1..=64) for automatic pre-warming
   --timeout-ms MS           Max time to wait for template build (default 600000)
   --no-wait                 Return immediately after queueing build (HTTP 202)"
     );
@@ -3676,6 +3682,8 @@ fn parse_template_build_args(
     let mut pool = "default".to_owned();
     let mut profile: Option<String> = None;
     let mut bake_snapshot = true;
+    let mut auto_prewarm = false;
+    let mut prewarm_replicas: Option<u32> = None;
     let mut ready_cmd: Option<String> = None;
     let mut ready_timeout_ms: Option<u64> = None;
     let mut timeout_ms: u64 = 600_000;
@@ -3779,6 +3787,17 @@ fn parse_template_build_args(
                 bake_snapshot = false;
                 i += 1;
             }
+            "--auto-prewarm" => {
+                auto_prewarm = true;
+                i += 1;
+            }
+            "--prewarm-replicas" => {
+                let raw = take_value(args, &mut i, "--prewarm-replicas")?;
+                prewarm_replicas = Some(
+                    raw.parse::<u32>()
+                        .map_err(|e| format!("invalid --prewarm-replicas: {e}"))?,
+                );
+            }
             "--timeout-ms" => {
                 let raw = take_value(args, &mut i, "--timeout-ms")?;
                 timeout_ms = raw
@@ -3871,6 +3890,8 @@ fn parse_template_build_args(
         registry_auth_ref,
         bake_snapshot,
         profile,
+        auto_prewarm,
+        prewarm_replicas,
     };
 
     Ok(ParsedTemplateBuild {
@@ -4027,6 +4048,168 @@ async fn cmd_template_rm(globals: &mut GlobalOpts, args: &[String]) -> Result<()
         );
     } else {
         println!("deleted template {template_id}");
+    }
+    Ok(())
+}
+
+async fn cmd_template_prewarm(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut template_id: Option<String> = None;
+    let mut pool: Option<String> = None;
+    let mut target_nodes: Option<usize> = None;
+    let mut all_nodes = false;
+    let mut include_memory = true;
+    let mut wait_ms: u64 = 0;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut i, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                i += 1;
+            }
+            "--pool" => pool = Some(take_value(args, &mut i, "--pool")?),
+            "--nodes" | "--target-nodes" => {
+                let raw = take_value(args, &mut i, "--nodes")?;
+                target_nodes = Some(
+                    raw.parse::<usize>()
+                        .map_err(|e| format!("invalid --nodes: {e}"))?,
+                );
+            }
+            "--all-nodes" => {
+                all_nodes = true;
+                i += 1;
+            }
+            "--no-memory" => {
+                include_memory = false;
+                i += 1;
+            }
+            "--wait" => {
+                wait_ms = 30_000;
+                i += 1;
+            }
+            "--wait-ms" => {
+                let raw = take_value(args, &mut i, "--wait-ms")?;
+                wait_ms = raw
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --wait-ms: {e}"))?;
+            }
+            other if !other.starts_with('-') && template_id.is_none() => {
+                template_id = Some(other.to_owned());
+                i += 1;
+            }
+            other => {
+                return Err(format!(
+                    "unknown option for `mabox template prewarm`: {other}"
+                ));
+            }
+        }
+    }
+    let template_id = template_id.ok_or_else(|| {
+        "usage: mabox template prewarm <ID> [--nodes N | --all-nodes] [--pool POOL] [--no-memory] [--wait | --wait-ms MS]"
+            .to_owned()
+    })?;
+    let client = globals.client()?;
+    let wait_q = if wait_ms > 0 {
+        format!("&wait_ms={wait_ms}")
+    } else {
+        String::new()
+    };
+    let path = format!(
+        "/v1/templates/{}/prewarm?tenant={}{wait_q}",
+        percent_encode_query_value(&template_id),
+        percent_encode_query_value(&globals.tenant),
+    );
+    let body = mabox_control::TemplatePrewarmRequest {
+        tenant: Some(globals.tenant.clone()),
+        pool,
+        target_nodes,
+        all_nodes,
+        include_memory: Some(include_memory),
+    };
+    let resp: mabox_control::TemplatePrewarmResponse = client
+        .post_json(&path, &body)
+        .await
+        .map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "template={} pool={} ready={} warm={}/{} dispatched={:?} chbl_homes={:?}",
+            resp.template_id,
+            resp.pool,
+            resp.ready,
+            resp.warm_nodes.len(),
+            resp.total_pool_nodes,
+            resp.dispatched_nodes,
+            resp.chbl_home_order
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_template_prewarm_status(
+    globals: &mut GlobalOpts,
+    args: &[String],
+) -> Result<(), String> {
+    let mut template_id: Option<String> = None;
+    let mut pool: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
+            "--tenant" => globals.tenant = take_value(args, &mut i, "--tenant")?,
+            "--json" => {
+                globals.json_output = true;
+                i += 1;
+            }
+            "--pool" => pool = Some(take_value(args, &mut i, "--pool")?),
+            other if !other.starts_with('-') && template_id.is_none() => {
+                template_id = Some(other.to_owned());
+                i += 1;
+            }
+            other => {
+                return Err(format!(
+                    "unknown option for `mabox template prewarm-status`: {other}"
+                ));
+            }
+        }
+    }
+    let template_id = template_id
+        .ok_or_else(|| "usage: mabox template prewarm-status <ID> [--pool POOL]".to_owned())?;
+    let client = globals.client()?;
+    let pool_q = pool
+        .as_deref()
+        .map_or_default(|p| format!("&pool={}", percent_encode_query_value(p)));
+    let path = format!(
+        "/v1/templates/{}/prewarm?tenant={}{pool_q}",
+        percent_encode_query_value(&template_id),
+        percent_encode_query_value(&globals.tenant),
+    );
+    let resp: mabox_control::TemplatePrewarmResponse =
+        client.get_json(&path).await.map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "template={} pool={} ready={} warm={}/{} desired_auto={} heat_15m={} chbl_homes={:?}",
+            resp.template_id,
+            resp.pool,
+            resp.ready,
+            resp.warm_nodes.len(),
+            resp.total_pool_nodes,
+            resp.desired_auto_replicas,
+            resp.heat_launches_15m,
+            resp.chbl_home_order
+        );
     }
     Ok(())
 }

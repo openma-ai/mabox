@@ -371,7 +371,43 @@ def start_mock_server(state: MockState) -> Tuple[ThreadingHTTPServer, str]:
                 return
 
             if path.startswith("/v1/templates/"):
-                tid = path[len("/v1/templates/") :]
+                rest = path[len("/v1/templates/") :]
+                if rest.endswith("/prewarm"):
+                    tid = rest[: -len("/prewarm")]
+                    with state.lock:
+                        rec = state.templates.get(tid) or next(
+                            (t for t in state.templates.values() if t.get("alias") == tid), None
+                        )
+                    if not rec:
+                        self._send_json(404, {"error": "template not found"})
+                        return
+                    target_nodes = (
+                        2
+                        if body_json and body_json.get("all_nodes")
+                        else int((body_json or {}).get("target_nodes", 2))
+                    )
+                    warm_nodes = ["node-1", "node-2"][:target_nodes]
+                    self._send_json(
+                        200,
+                        {
+                            "tenant": rec["tenant"],
+                            "template_id": rec["template_id"],
+                            "pool": (body_json or {}).get("pool", "default"),
+                            "primary_affinity_key": f"golden:tmpl-{rec['template_id']}:v1",
+                            "target_nodes": target_nodes,
+                            "desired_auto_replicas": 2,
+                            "heat_launches_15m": 4,
+                            "total_pool_nodes": 2,
+                            "chbl_home_order": ["node-1", "node-2"],
+                            "already_warm_nodes": warm_nodes if method == "GET" else [],
+                            "dispatched_nodes": warm_nodes if method == "POST" else [],
+                            "warm_nodes": warm_nodes,
+                            "pending_nodes": [],
+                            "ready": True,
+                        },
+                    )
+                    return
+                tid = rest
                 with state.lock:
                     rec = state.templates.get(tid) or next(
                         (t for t in state.templates.values() if t.get("alias") == tid), None
@@ -1034,9 +1070,39 @@ class TestPythonSdk(unittest.TestCase):
                     built = await (
                         Template.from_image("alpine:3.20")
                         .run_cmd("apk add curl")
+                        .auto_prewarm(True, replicas=2)
                         .abuild("alpine-async", endpoint=endpoint, token="test-tok", tenant="acme")
                     )
                     self.assertEqual(built["status"], "ready")
+                    self.assertEqual(built["spec"]["auto_prewarm"], True)
+                    self.assertEqual(built["spec"]["prewarm_replicas"], 2)
+                    pw_sync = Template.prewarm(
+                        "alpine-async",
+                        endpoint=endpoint,
+                        token="test-tok",
+                        tenant="acme",
+                        target_nodes=2,
+                        wait_ms=5000,
+                    )
+                    self.assertTrue(pw_sync["ready"])
+                    self.assertEqual(pw_sync["warm_nodes"], ["node-1", "node-2"])
+                    pw_status = Template.prewarm_status(
+                        "alpine-async", endpoint=endpoint, token="test-tok", tenant="acme"
+                    )
+                    self.assertEqual(pw_status["heat_launches_15m"], 4)
+                    pw_async = await Template.aprewarm(
+                        "alpine-async",
+                        endpoint=endpoint,
+                        token="test-tok",
+                        tenant="acme",
+                        target_nodes=1,
+                        wait_ms=5000,
+                    )
+                    self.assertEqual(pw_async["warm_nodes"], ["node-1"])
+                    pw_async_status = await Template.aprewarm_status(
+                        "alpine-async", endpoint=endpoint, token="test-tok", tenant="acme"
+                    )
+                    self.assertTrue(pw_async_status["ready"])
                     self.assertEqual(
                         len(await Template.alist(endpoint=endpoint, token="test-tok", tenant="acme")),
                         1,

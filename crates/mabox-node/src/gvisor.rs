@@ -1104,6 +1104,7 @@ fn append_dir_to_tar<W: io::Write>(
 
 fn clone_tree_cow(src: &Path, dst: &Path) -> Result<(), GVisorRuntimeError> {
     fs::create_dir_all(dst)?;
+    let src_dir_meta = fs::symlink_metadata(src)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let src_path = entry.path();
@@ -1114,6 +1115,9 @@ fn clone_tree_cow(src: &Path, dst: &Path) -> Result<(), GVisorRuntimeError> {
             clone_tree_cow(&src_path, &dst_path)?;
         } else if ft.is_file() {
             clone_file_cow(&src_path, &dst_path)?;
+            // `clone_file_cow` normalizes single-disk images to `0o600`; restore the
+            // original rootfs file mode so executables (`/bin/busybox`, shared libs) stay runnable.
+            let _ = fs::set_permissions(&dst_path, meta.permissions());
         } else if ft.is_symlink() {
             #[cfg(unix)]
             {
@@ -1122,6 +1126,7 @@ fn clone_tree_cow(src: &Path, dst: &Path) -> Result<(), GVisorRuntimeError> {
             }
         }
     }
+    let _ = fs::set_permissions(dst, src_dir_meta.permissions());
     Ok(())
 }
 

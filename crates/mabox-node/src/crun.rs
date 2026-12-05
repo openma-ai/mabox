@@ -929,17 +929,19 @@ impl RuntimeControl for CrunRuntime {
 
         let bundle_dir = self.config.work_dir.join("bundles").join(&id_str);
         let rootfs_dir = bundle_dir.join("rootfs");
-        let workspace_dir = bundle_dir.join("workspace");
         if bundle_dir.exists() {
             let _ = fs::remove_dir_all(&bundle_dir);
         }
         fs::create_dir_all(&rootfs_dir)?;
-        fs::create_dir_all(&workspace_dir)?;
 
         let source_rootfs = resolve_source_rootfs(&self.config.default_rootfs_dir, &spec.image_ref);
         if source_rootfs.is_dir() {
             clone_tree_cow(&source_rootfs, &rootfs_dir)?;
         }
+        // Keep `/workspace` inside `rootfs_dir` and bind-mount it RW over the RO rootfs
+        // so host-side confined FS RPCs and in-container `/workspace` share the exact directory.
+        let workspace_dir = rootfs_dir.join("workspace");
+        fs::create_dir_all(&workspace_dir)?;
 
         let oci_spec = build_hardened_crun_oci_spec_json(
             &id_str,
@@ -1064,17 +1066,29 @@ fn resolve_source_rootfs(default_rootfs_dir: &Path, image_ref: &str) -> PathBuf 
 
 fn clone_tree_cow(src: &Path, dst: &Path) -> Result<(), CrunRuntimeError> {
     fs::create_dir_all(dst)?;
+    let src_dir_meta = fs::symlink_metadata(src)?;
     for item in fs::read_dir(src)? {
         let item = item?;
         let src_path = item.path();
         let dst_path = dst.join(item.file_name());
         let meta = fs::symlink_metadata(&src_path)?;
-        if meta.is_dir() {
+        let ft = meta.file_type();
+        if ft.is_dir() {
             clone_tree_cow(&src_path, &dst_path)?;
-        } else if meta.is_file() {
+        } else if ft.is_file() {
             clone_file_cow(&src_path, &dst_path)?;
+            // `clone_file_cow` normalizes single-disk images to `0o600`; restore the
+            // original rootfs file mode so executables (`/bin/busybox`, shared libs) stay runnable.
+            let _ = fs::set_permissions(&dst_path, meta.permissions());
+        } else if ft.is_symlink() {
+            #[cfg(unix)]
+            {
+                let target = fs::read_link(&src_path)?;
+                std::os::unix::fs::symlink(target, &dst_path)?;
+            }
         }
     }
+    let _ = fs::set_permissions(dst, src_dir_meta.permissions());
     Ok(())
 }
 

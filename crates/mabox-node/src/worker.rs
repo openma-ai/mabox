@@ -2947,29 +2947,41 @@ async fn execute_command_dispatch<T: ControlTransport>(
                 &cloud_rootfs,
                 &allowed_rootfs_dirs,
             ) {
-                Ok(spec) => match node.apply_request_with_policy(
-                    &dispatch.request,
-                    &spec,
-                    &dispatch.request.spec.policy,
-                ) {
-                    Ok(event) => event,
-                    Err(error) => {
-                        // Preserve actual live runtime state when a transition fails
-                        // recoverably (e.g., Pause snapshot failed & runtime resumed to
-                        // Running, or Resume failed transiently while still Paused) so
-                        // live VMs keep ingress registered and never leak as `Failed`.
-                        let actual_observed =
-                            SandboxId::new(dispatch.request.command.sandbox.clone())
-                                .ok()
-                                .and_then(|id| node.agent().sandbox_state(&id))
-                                .map_or(SandboxStateWire::Failed, SandboxStateWire::from);
-                        failed_event_with_state(
-                            &dispatch.request.command,
-                            actual_observed,
-                            error.to_string(),
-                        )
+                Ok(spec) => {
+                    let mut effective_policy = dispatch.request.spec.policy.clone();
+                    if !dispatch.tenant.trim().is_empty() {
+                        // Authoritatively stamp the control-plane authenticated tenant onto the
+                        // runtime policy so L1 `CrunRuntime` single-tenant scope enforcement and
+                        // L0 `Workerd` per-tenant OS process isolation cannot be spoofed or left
+                        // unset by caller labels.
+                        effective_policy
+                            .labels
+                            .insert("mabox.tenant".to_owned(), dispatch.tenant.clone());
                     }
-                },
+                    match node.apply_request_with_policy(
+                        &dispatch.request,
+                        &spec,
+                        &effective_policy,
+                    ) {
+                        Ok(event) => event,
+                        Err(error) => {
+                            // Preserve actual live runtime state when a transition fails
+                            // recoverably (e.g., Pause snapshot failed & runtime resumed to
+                            // Running, or Resume failed transiently while still Paused) so
+                            // live VMs keep ingress registered and never leak as `Failed`.
+                            let actual_observed =
+                                SandboxId::new(dispatch.request.command.sandbox.clone())
+                                    .ok()
+                                    .and_then(|id| node.agent().sandbox_state(&id))
+                                    .map_or(SandboxStateWire::Failed, SandboxStateWire::from);
+                            failed_event_with_state(
+                                &dispatch.request.command,
+                                actual_observed,
+                                error.to_string(),
+                            )
+                        }
+                    }
+                }
                 Err(error) => failed_event(&dispatch.request.command, error),
             };
             if waking_acquired && let Some(handler) = &dormant_handler {

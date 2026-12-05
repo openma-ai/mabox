@@ -288,10 +288,7 @@ pub fn build_workerd_capnp_config(
     let _ = writeln!(out, "using Workerd = import \"/workerd/workerd.capnp\";");
     let _ = writeln!(out, "const config :Workerd.Config = (");
     let _ = writeln!(out, "  services = [");
-    let _ = writeln!(
-        out,
-        "    (name = \"{safe_name}\", worker = .worker_{safe_name}),"
-    );
+    let _ = writeln!(out, "    (name = \"{safe_name}\", worker = .tenantWorker),");
     let _ = writeln!(out, "  ],");
     let _ = writeln!(out, "  sockets = [");
     let _ = writeln!(
@@ -300,7 +297,7 @@ pub fn build_workerd_capnp_config(
     );
     let _ = writeln!(out, "  ],");
     let _ = writeln!(out, ");");
-    let _ = writeln!(out, "const worker_{safe_name} :Workerd.Worker = (");
+    let _ = writeln!(out, "const tenantWorker :Workerd.Worker = (");
     let _ = writeln!(
         out,
         "  modules = [(name = \"worker.mjs\", esModule = embed \"{safe_file}\")],"
@@ -760,6 +757,7 @@ mod tests {
         let capnp =
             build_workerd_capnp_config("acme", "edge-fn-1", addr, "worker.mjs", &env, "2025-01-01");
         assert!(capnp.contains("const config :Workerd.Config"));
+        assert!(capnp.contains("const tenantWorker :Workerd.Worker"));
         assert!(capnp.contains("address = \"127.0.0.1:18080\""));
         assert!(capnp.contains("(name = \"MABOX_TENANT\", text = \"acme\")"));
         assert!(capnp.contains("(name = \"API_KEY\", text = \"placeholder_1\")"));

@@ -811,6 +811,23 @@ pub trait RuntimeControl {
     ///
     /// Returns the runtime-specific error when destruction fails.
     fn destroy(&mut self, id: &SandboxId) -> Result<(), Self::Error>;
+
+    /// Immediately fences all outbound network egress (`vsock`/TCP proxy and
+    /// L2/L3 TAP) for `id` prior to pause, migration, preemption evacuation, or
+    /// destruction so an outgoing instance cannot emit split-brain external
+    /// side effects.
+    ///
+    /// # Errors
+    ///
+    /// Returns the runtime-specific error if fencing fails.
+    fn fence_egress(&mut self, _id: &SandboxId) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    /// Returns `true` when outbound network egress for `id` is currently fenced.
+    fn is_egress_fenced(&self, _id: &SandboxId) -> bool {
+        false
+    }
 }
 
 /// Public status returned by the node agent.
@@ -1832,6 +1849,7 @@ const REATTACH_MANIFEST_VERSION: u32 = 1;
 /// Durable host-local manifest capturing all socket, PID, storage, TAP, and
 /// policy metadata needed to reattach a live Firecracker microVM after a
 /// rolling `mabox-node-agent` or `mabox-daemon` restart.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReattachManifest {
     pub version: u32,
@@ -1862,6 +1880,8 @@ pub struct ReattachManifest {
     pub attached_writable_volumes: Vec<storage_mounts::AttachedWritableVolume>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tap_attachment: Option<TapAttachment>,
+    #[serde(default)]
+    pub egress_fenced: bool,
     pub state: SandboxStateWire,
 }
 
@@ -1993,6 +2013,7 @@ struct FirecrackerRecord {
     attached_writable_volumes: Vec<storage_mounts::AttachedWritableVolume>,
     tap_attachment: Option<TapAttachment>,
     cpu_pin_lease: Option<CpuPinLease>,
+    egress_fenced: bool,
     state: SandboxStateWire,
 }
 
@@ -2015,6 +2036,7 @@ impl FirecrackerRecord {
             policy: self.policy.clone(),
             attached_writable_volumes: self.attached_writable_volumes.clone(),
             tap_attachment: self.tap_attachment.clone(),
+            egress_fenced: self.egress_fenced,
             state: self.state,
         }
     }
@@ -2398,6 +2420,79 @@ impl FirecrackerRuntime {
         self.sandboxes
             .get(id)
             .and_then(|record| record.tap_attachment.as_ref())
+    }
+
+    /// Returns `true` when outbound network egress (`vsock` proxy and/or TAP) is
+    /// currently fenced for `id`.
+    #[must_use]
+    pub fn is_egress_fenced(&self, id: &SandboxId) -> bool {
+        self.sandboxes.get(id).is_some_and(|record| {
+            record.egress_fenced
+                || record
+                    .egress_proxy
+                    .as_ref()
+                    .is_some_and(ProxyServerHandle::is_fenced)
+        })
+    }
+
+    fn fence_sandbox_egress(&mut self, id: &SandboxId) -> Result<(), FirecrackerRuntimeError> {
+        let sandbox_dir = self.sandbox_dir(id);
+        let tap_to_fence = {
+            let Some(record) = self.sandboxes.get_mut(id) else {
+                return Ok(());
+            };
+            if let Some(proxy) = record.egress_proxy.as_ref() {
+                proxy.fence();
+            }
+            if record.egress_fenced {
+                return Ok(());
+            }
+            record.egress_fenced = true;
+            record.tap_attachment.clone()
+        };
+        if let Some(att) = tap_to_fence.as_ref() {
+            let res = if let Some(pool) = &self.tap_pool {
+                pool.fence_slot(att, &sandbox_dir)
+            } else {
+                tap_network::fence_tap_network(&self.config.tap_network, att, &sandbox_dir)
+            };
+            if let Err(err) = res {
+                return Err(FirecrackerRuntimeError::Policy(err));
+            }
+        }
+        Ok(())
+    }
+
+    fn unfence_sandbox_egress(&mut self, id: &SandboxId) -> Result<(), FirecrackerRuntimeError> {
+        let sandbox_dir = self.sandbox_dir(id);
+        let tap_and_policy = self.sandboxes.get(id).and_then(|record| {
+            record
+                .tap_attachment
+                .clone()
+                .map(|att| (att, record.policy.network.clone()))
+        });
+        if let Some((att, net_policy)) = tap_and_policy {
+            let res = if let Some(pool) = &self.tap_pool {
+                pool.unfence_slot(&att, &net_policy, &sandbox_dir)
+            } else {
+                tap_network::unfence_tap_network(
+                    &self.config.tap_network,
+                    &att,
+                    &net_policy,
+                    &sandbox_dir,
+                )
+            };
+            if let Err(err) = res {
+                return Err(FirecrackerRuntimeError::Policy(err));
+            }
+        }
+        if let Some(record) = self.sandboxes.get_mut(id) {
+            if let Some(proxy) = record.egress_proxy.as_ref() {
+                proxy.unfence();
+            }
+            record.egress_fenced = false;
+        }
+        Ok(())
     }
 
     /// Returns the effective virtualization tier (`"l0"` bare-metal vs `"l1"`
@@ -4104,6 +4199,7 @@ impl FirecrackerRuntime {
             attached_writable_volumes: prepared_mounts.writable_volumes,
             tap_attachment,
             cpu_pin_lease,
+            egress_fenced: false,
             state: SandboxStateWire::Running,
         };
         let _ = self.write_reattach_manifest(id, &record);
@@ -4605,6 +4701,19 @@ impl FirecrackerRuntime {
             }
             let pid_path = sandbox_dir.join("firecracker.pid");
             let state_wire = SandboxStateWire::from(observed_state);
+            let should_be_fenced = manifest.egress_fenced || observed_state == SandboxState::Paused;
+            if should_be_fenced {
+                if let Some(proxy) = egress_proxy.as_ref() {
+                    proxy.fence();
+                }
+                if let Some(att) = manifest.tap_attachment.as_ref() {
+                    let _ = if let Some(pool) = &self.tap_pool {
+                        pool.fence_slot(att, &sandbox_dir)
+                    } else {
+                        tap_network::fence_tap_network(&self.config.tap_network, att, &sandbox_dir)
+                    };
+                }
+            }
             let record = FirecrackerRecord {
                 process: FirecrackerProcess::Reattached { pid: manifest.pid },
                 session,
@@ -4631,6 +4740,7 @@ impl FirecrackerRuntime {
                 attached_writable_volumes: manifest.attached_writable_volumes.clone(),
                 tap_attachment: manifest.tap_attachment.clone(),
                 cpu_pin_lease: None,
+                egress_fenced: should_be_fenced,
                 state: state_wire,
             };
             let _ = self.write_reattach_manifest(&id, &record);
@@ -5532,6 +5642,12 @@ impl RuntimeControl for FirecrackerRuntime {
     }
 
     fn pause(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
+        if !self.sandboxes.contains_key(id) {
+            return Err(FirecrackerRuntimeError::NotFound(id.clone()));
+        }
+        // Fail-closed egress fencing BEFORE pausing the vCPUs so no external
+        // HTTP/TLS or L3 packet can escape while the VM is draining into Paused.
+        self.fence_sandbox_egress(id)?;
         {
             let record = self
                 .sandboxes
@@ -5979,6 +6095,8 @@ impl RuntimeControl for FirecrackerRuntime {
             let _ = record.guest_agent.sync_clock(unix_now_ms());
             record.state = SandboxStateWire::Running;
         }
+        // Restore egress only AFTER the live Firecracker VM has successfully resumed.
+        self.unfence_sandbox_egress(id)?;
         if let Some(record) = self.sandboxes.get(id) {
             let _ = self.write_reattach_manifest(id, record);
         }
@@ -6005,6 +6123,12 @@ impl RuntimeControl for FirecrackerRuntime {
             return Ok(());
         }
         let mut destroy_proxy_egress: Option<u64> = None;
+        if !self.sandboxes.contains_key(id) {
+            return Err(FirecrackerRuntimeError::NotFound(id.clone()));
+        }
+        // Cut off all outbound proxy + TAP egress BEFORE sending SIGTERM/SIGKILL
+        // so the terminating VM cannot emit external side effects during teardown.
+        let _ = self.fence_sandbox_egress(id);
         {
             let record = self
                 .sandboxes
@@ -6083,6 +6207,14 @@ impl RuntimeControl for FirecrackerRuntime {
         self.cleanup_writable_rootfs(&record.writable_rootfs);
         let _ = remove_dir_all_if_exists(&sandbox_dir);
         Ok(())
+    }
+
+    fn fence_egress(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
+        self.fence_sandbox_egress(id)
+    }
+
+    fn is_egress_fenced(&self, id: &SandboxId) -> bool {
+        Self::is_egress_fenced(self, id)
     }
 }
 
@@ -6721,6 +6853,7 @@ impl FirecrackerRuntime {
             attached_writable_volumes: Vec::new(),
             tap_attachment,
             cpu_pin_lease,
+            egress_fenced: false,
             state: SandboxStateWire::Running,
         };
         let _ = self.write_reattach_manifest(id, &record);
@@ -8554,6 +8687,22 @@ where
         self.status_or_not_found(id)
     }
 
+    /// Immediately fences all outbound network egress for `id` (used ahead of
+    /// batch preemption evacuation and graceful migration).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the underlying runtime fails to fence egress.
+    pub fn fence_egress(&mut self, id: &SandboxId) -> Result<(), NodeError<R::Error>> {
+        self.runtime.fence_egress(id).map_err(NodeError::Runtime)
+    }
+
+    /// Returns `true` when outbound network egress for `id` is currently fenced.
+    #[must_use]
+    pub fn is_egress_fenced(&self, id: &SandboxId) -> bool {
+        self.runtime.is_egress_fenced(id)
+    }
+
     /// Stops a sandbox and releases runtime resources.
     ///
     /// # Errors
@@ -10381,6 +10530,7 @@ mod tests {
                 attached_writable_volumes: Vec::new(),
                 tap_attachment: None,
                 cpu_pin_lease: None,
+                egress_fenced: false,
                 state: SandboxStateWire::Running,
             },
         );
@@ -10533,6 +10683,7 @@ mod tests {
                 attached_writable_volumes: Vec::new(),
                 tap_attachment: None,
                 cpu_pin_lease: None,
+                egress_fenced: false,
                 state: SandboxStateWire::Running,
             },
         );
@@ -11292,6 +11443,7 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
                 attached_writable_volumes: Vec::new(),
                 tap_attachment: Some(tap_att.clone()),
                 cpu_pin_lease: None,
+                egress_fenced: false,
                 state: SandboxStateWire::Running,
             },
         );
@@ -11316,6 +11468,7 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
             policy: SandboxPolicy::default(),
             attached_writable_volumes: Vec::new(),
             tap_attachment: None,
+            egress_fenced: false,
             state: SandboxStateWire::Running,
         };
         std::fs::write(

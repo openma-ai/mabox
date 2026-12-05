@@ -6552,3 +6552,202 @@ fn restore_mode_cross_tier_disk_only_resize_and_auto_fallback_oracle() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn egress_fencing_cuts_proxy_and_tap_before_pause_and_restores_on_resume_oracle() {
+    use mabox_control::{NetworkAction, NetworkMode, NetworkPolicy};
+    use mabox_node::tap_network::{EGRESS_FENCED_MARKER_FILENAME, TapBackendKind};
+    use std::io::{Read, Write};
+    use std::net::{IpAddr, Ipv4Addr, TcpListener};
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let root = unique_temp_dir("egress-fencing-oracle");
+    let fake_fc = write_fake_firecracker(&root);
+    let kernel = root.join("vmlinux");
+    let rootfs = root.join("rootfs.ext4");
+    fs::write(&kernel, b"vmlinux-fence").expect("write kernel");
+    fs::write(&rootfs, vec![0x22_u8; 64 * 1024]).expect("write rootfs");
+
+    // Local upstream HTTP server that counts every outbound request that reaches the outside world.
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").expect("bind upstream");
+    let upstream_port = upstream_listener.local_addr().expect("addr").port();
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let stop_upstream = Arc::new(AtomicBool::new(false));
+    let hits_srv = Arc::clone(&upstream_hits);
+    let stop_srv = Arc::clone(&stop_upstream);
+    upstream_listener
+        .set_nonblocking(true)
+        .expect("nonblocking");
+    let upstream_thread = thread::spawn(move || {
+        while !stop_srv.load(Ordering::Acquire) {
+            match upstream_listener.accept() {
+                Ok((mut conn, _)) => {
+                    let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut req_buf = [0_u8; 512];
+                    let _ = conn.read(&mut req_buf);
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let _ = conn.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    );
+                    let _ = conn.flush();
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let send_proxy_http = |socket_path: &Path, path: &str| -> String {
+        let mut s = UnixStream::connect(socket_path).expect("connect vsock proxy UDS");
+        s.set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("timeout");
+        let req = format!(
+            "GET http://fence.test:{upstream_port}{path} HTTP/1.1\r\nHost: fence.test:{upstream_port}\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).expect("write req");
+        s.flush().expect("flush req");
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        resp
+    };
+
+    let state_dir = root.join("state");
+    let mut cfg = FirecrackerRuntimeConfig::new(&fake_fc, &kernel, &state_dir);
+    cfg.tap_network.enabled = true;
+    cfg.tap_network.backend = TapBackendKind::DryRun;
+    cfg.proxy_dns_overrides
+        .insert("fence.test".to_owned(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let mut rt = FirecrackerRuntime::new(cfg);
+
+    let sb_id = SandboxId::new("sb-fence-vm").expect("id");
+    let sb_dir = state_dir.join("sandboxes").join("sb-fence-vm");
+    let sock_path = sb_dir.join("firecracker.sock");
+    let pid_path = sb_dir.join("firecracker.pid");
+
+    let spec = SandboxSpec {
+        image_ref: rootfs.display().to_string(),
+        vcpu_count: 1,
+        memory_mib: 256,
+        hard_ttl: Some(Duration::from_secs(3600)),
+        lease_ttl: Some(Duration::from_secs(600)),
+        renewal_window: Duration::from_secs(30),
+    };
+    let policy = SandboxPolicy {
+        network: NetworkPolicy {
+            mode: NetworkMode::Tap,
+            default_egress: NetworkAction::Deny,
+            allowed_hosts: vec!["fence.test".to_owned()],
+            allow_private_ips: true,
+            ..NetworkPolicy::default()
+        },
+        ..SandboxPolicy::default()
+    };
+
+    // 1) Launch VM with both TAP (DryRun) and built-in vsock egress proxy.
+    let (launch_srv, _launch_rx) =
+        spawn_mock_fc_server(sock_path.clone(), pid_path.clone(), "PUT /actions ");
+    rt.launch_with_policy(&sb_id, &spec, &policy)
+        .expect("launch with proxy + TAP");
+    launch_srv.join().expect("launch srv");
+
+    let proxy_uds = rt
+        .proxy_socket_path(&sb_id)
+        .expect("built-in proxy socket")
+        .to_path_buf();
+    assert!(!rt.is_egress_fenced(&sb_id));
+    let resp1 = send_proxy_http(&proxy_uds, "/before-pause");
+    assert!(resp1.starts_with("HTTP/1.1 200 OK"), "got {resp1}");
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+    // 2) Start a mock Firecracker server for `PATCH /vm {Paused}` that probes the proxy UDS
+    //    and nftables.conf *INSIDE* the PATCH /vm handler BEFORE acknowledging Pause!
+    //    This proves egress is strictly fenced BEFORE Firecracker pauses vCPUs.
+    let _ = fs::remove_file(&sock_path);
+    let pause_listener =
+        std::os::unix::net::UnixListener::bind(&sock_path).expect("bind pause mock fc");
+    let proxy_uds_for_pause = proxy_uds.clone();
+    let fence_marker_for_pause = sb_dir.join(EGRESS_FENCED_MARKER_FILENAME);
+    let pause_probe = thread::spawn(move || {
+        let (mut conn, _) = pause_listener.accept().expect("accept PATCH /vm");
+        let mut req_buf = [0_u8; 1024];
+        let _ = conn.read(&mut req_buf);
+
+        // Probe proxy & TAP right as Firecracker receives PATCH /vm {Paused}:
+        let mut s = UnixStream::connect(&proxy_uds_for_pause).expect("connect proxy during pause");
+        s.set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("timeout");
+        let req = format!(
+            "POST http://fence.test:{upstream_port}/during-pause HTTP/1.1\r\nHost: fence.test:{upstream_port}\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntest"
+        );
+        s.write_all(req.as_bytes()).expect("write");
+        let mut proxy_resp = String::new();
+        let _ = s.read_to_string(&mut proxy_resp);
+        let tap_marker_during_pause = fence_marker_for_pause.exists();
+
+        let _ = conn.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
+        let _ = conn.flush();
+        (proxy_resp, tap_marker_during_pause)
+    });
+
+    rt.pause(&sb_id).expect("pause must succeed");
+    let (resp_during_pause, tap_marker_during_pause) = pause_probe.join().expect("pause probe");
+    assert!(
+        resp_during_pause.starts_with("HTTP/1.1 503 Service Unavailable")
+            && resp_during_pause.contains("egress_fenced"),
+        "proxy MUST already be fenced before Firecracker finishes PATCH /vm Paused; got {resp_during_pause}"
+    );
+    assert!(
+        tap_marker_during_pause,
+        "TAP L2/L3 egress MUST already be fenced before Firecracker finishes PATCH /vm Paused"
+    );
+    assert!(rt.is_egress_fenced(&sb_id));
+    assert_eq!(
+        upstream_hits.load(Ordering::SeqCst),
+        1,
+        "ZERO external requests may escape during or after pause"
+    );
+
+    // Verify reattach.json persisted `egress_fenced = true`.
+    let reattach_raw =
+        fs::read_to_string(sb_dir.join(mabox_node::REATTACH_MANIFEST_FILENAME)).expect("reattach");
+    assert!(reattach_raw.contains("\"egress_fenced\": true"));
+
+    // 3) Live same-node `resume()` restores both TAP rules and proxy egress cleanly.
+    let _ = fs::remove_file(&sock_path);
+    let resume_listener =
+        std::os::unix::net::UnixListener::bind(&sock_path).expect("bind resume mock fc");
+    let resume_srv = thread::spawn(move || {
+        let (mut conn, _) = resume_listener.accept().expect("accept PATCH /vm Resumed");
+        let mut req_buf = [0_u8; 1024];
+        let _ = conn.read(&mut req_buf);
+        let _ = conn.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
+        let _ = conn.flush();
+    });
+    rt.resume(&sb_id).expect("resume must succeed");
+    resume_srv.join().expect("resume srv");
+
+    assert!(!rt.is_egress_fenced(&sb_id));
+    assert!(
+        !sb_dir.join(EGRESS_FENCED_MARKER_FILENAME).exists(),
+        "TAP egress fence marker must be cleared after live resume"
+    );
+    let resp_after_resume = send_proxy_http(&proxy_uds, "/after-resume");
+    assert!(
+        resp_after_resume.starts_with("HTTP/1.1 200 OK"),
+        "egress must recover after live resume; got {resp_after_resume}"
+    );
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 2);
+
+    rt.destroy(&sb_id).expect("destroy");
+    if let Some(pool) = rt.shared_tap_pool() {
+        pool.shutdown();
+    }
+    stop_upstream.store(true, Ordering::Release);
+    let _ = upstream_thread.join();
+    let _ = fs::remove_dir_all(&root);
+}

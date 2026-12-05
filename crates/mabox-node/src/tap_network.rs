@@ -69,6 +69,8 @@ pub const DEFAULT_TAP_MTU: u16 = 1500;
 pub const TAP_METADATA_FILENAME: &str = "tap-network.json";
 /// Rendered `nftables` ruleset snapshot stored in `<sandbox_dir>` for auditability.
 pub const NFTABLES_RULESET_FILENAME: &str = "nftables.conf";
+/// Marker file written in `<sandbox_dir>` while L2/L3 TAP egress is fenced.
+pub const EGRESS_FENCED_MARKER_FILENAME: &str = "egress-fenced";
 /// Single host-wide `nftables` table shared across all pooled network slots (ADR-013 PR D).
 pub const HOST_NFT_TABLE: &str = "mbx_fw_host";
 /// Constant in-guest `eth0` IPv4 address inside every per-slot Linux `netns`.
@@ -1153,7 +1155,150 @@ pub fn teardown_tap_network(
     }
     let _ = fs::remove_file(sandbox_dir.join(TAP_METADATA_FILENAME));
     let _ = fs::remove_file(sandbox_dir.join(NFTABLES_RULESET_FILENAME));
+    let _ = fs::remove_file(sandbox_dir.join(EGRESS_FENCED_MARKER_FILENAME));
     allocator.release(attachment.slot);
+}
+
+/// Renders an atomic pure-drop `nftables` ruleset for a legacy per-sandbox table
+/// (`mbx_fw_<slot>`), immediately dropping ALL egress and ingress traffic
+/// including already-established flows (`ct state established,related` is removed).
+///
+/// # Errors
+///
+/// Returns an error if the TAP interface or table name fails validation.
+pub fn render_fenced_nftables_ruleset(attachment: &TapAttachment) -> Result<String, String> {
+    validate_linux_iface_name(&attachment.tap_name)?;
+    validate_linux_iface_name(&attachment.nft_table)?;
+    let tap = &attachment.tap_name;
+    let table = &attachment.nft_table;
+    Ok(format!(
+        "add table inet {table}\n\
+         flush table inet {table}\n\
+         table inet {table} {{\n\
+           chain egress {{\n\
+             type filter hook forward priority -10; policy accept;\n\
+             iifname \"{tap}\" drop\n\
+           }}\n\
+           chain ingress {{\n\
+             type filter hook forward priority -9; policy accept;\n\
+             oifname \"{tap}\" drop\n\
+           }}\n\
+           chain host_input {{\n\
+             type filter hook input priority -10; policy accept;\n\
+             iifname \"{tap}\" drop\n\
+           }}\n\
+         }}\n"
+    ))
+}
+
+/// Renders an atomic pure-drop update for one pooled slot's chains inside the
+/// shared host table `mbx_fw_host`, dropping ALL egress and ingress traffic
+/// (including established TCP flows) while leaving vmap dispatch intact.
+///
+/// # Errors
+///
+/// Returns an error if the host interface name fails validation.
+pub fn render_host_table_slot_fenced_ruleset(attachment: &TapAttachment) -> Result<String, String> {
+    validate_linux_iface_name(attachment.host_iface_name())?;
+    let slot = attachment.slot;
+    let egress_chain = format!("slot_{slot}_egress");
+    let ingress_chain = format!("slot_{slot}_ingress");
+    Ok(format!(
+        "add chain inet {HOST_NFT_TABLE} {egress_chain}\n\
+         flush chain inet {HOST_NFT_TABLE} {egress_chain}\n\
+         add rule inet {HOST_NFT_TABLE} {egress_chain} drop\n\
+         add chain inet {HOST_NFT_TABLE} {ingress_chain}\n\
+         flush chain inet {HOST_NFT_TABLE} {ingress_chain}\n\
+         add rule inet {HOST_NFT_TABLE} {ingress_chain} drop\n"
+    ))
+}
+
+/// Immediately fences a sandbox's L2/L3 TAP egress channel (prior to pause,
+/// migration, preemption evacuation, or destroy):
+/// - For pooled `netns` slots (`attachment.netns_name.is_some()`): brings the
+///   host-side veth (`mbxveth<slot>`) `DOWN` (instant L2 carrier drop unplugging
+///   the namespace's sole exit without mutating the shared `mbx_fw_host` table)
+///   and flushes slot `conntrack`.
+/// - For legacy per-sandbox TAP (`attachment.netns_name.is_none()`): replaces
+///   `mbx_fw_<slot>` with pure-`drop` rules (no `established,related` bypass),
+///   brings `mbxtap<slot>` `DOWN`, and flushes `conntrack`.
+///
+/// Writes `<sandbox_dir>/egress-fenced` for auditability and `DryRun` testing.
+///
+/// # Errors
+///
+/// Returns an error if ruleset rendering or Linux `nft`/`ip` commands fail.
+pub fn fence_tap_network(
+    config: &TapNetworkConfig,
+    attachment: &TapAttachment,
+    sandbox_dir: &Path,
+) -> Result<(), String> {
+    if attachment.netns_name.is_some() {
+        validate_linux_iface_name(attachment.host_iface_name())?;
+        if sandbox_dir.exists() {
+            let _ = fs::write(
+                sandbox_dir.join(EGRESS_FENCED_MARKER_FILENAME),
+                format!("iface={} state=down\n", attachment.host_iface_name()),
+            );
+        }
+        if config.backend == TapBackendKind::LinuxSystem {
+            let link_res = set_linux_host_iface_state(attachment, false);
+            flush_linux_slot_conntrack(attachment);
+            link_res?;
+        }
+        return Ok(());
+    }
+
+    let ruleset = render_fenced_nftables_ruleset(attachment)?;
+    if sandbox_dir.exists() {
+        let _ = fs::write(sandbox_dir.join(NFTABLES_RULESET_FILENAME), &ruleset);
+        let _ = fs::write(
+            sandbox_dir.join(EGRESS_FENCED_MARKER_FILENAME),
+            format!("iface={} state=down\n", attachment.host_iface_name()),
+        );
+    }
+    if config.backend == TapBackendKind::LinuxSystem {
+        let nft_res = update_linux_pooled_slot_firewall(attachment, &ruleset);
+        let link_res = set_linux_host_iface_state(attachment, false);
+        flush_linux_slot_conntrack(attachment);
+        nft_res?;
+        link_res?;
+    }
+    Ok(())
+}
+
+/// Lifts a previous [`fence_tap_network`] on a live same-node `resume`:
+/// restores the sandbox's `nftables` policy (when legacy per-sandbox table was
+/// replaced) and brings the host-side TAP/veth interface back `UP`.
+///
+/// # Errors
+///
+/// Returns an error if ruleset rendering or Linux `nft`/`ip` commands fail.
+pub fn unfence_tap_network(
+    config: &TapNetworkConfig,
+    attachment: &TapAttachment,
+    policy: &NetworkPolicy,
+    sandbox_dir: &Path,
+) -> Result<(), String> {
+    if attachment.netns_name.is_some() {
+        validate_linux_iface_name(attachment.host_iface_name())?;
+        if config.backend == TapBackendKind::LinuxSystem {
+            set_linux_host_iface_state(attachment, true)?;
+        }
+        let _ = fs::remove_file(sandbox_dir.join(EGRESS_FENCED_MARKER_FILENAME));
+        return Ok(());
+    }
+
+    let ruleset = render_nftables_ruleset(attachment, policy, config)?;
+    if sandbox_dir.exists() {
+        let _ = fs::write(sandbox_dir.join(NFTABLES_RULESET_FILENAME), &ruleset);
+    }
+    if config.backend == TapBackendKind::LinuxSystem {
+        update_linux_pooled_slot_firewall(attachment, &ruleset)?;
+        set_linux_host_iface_state(attachment, true)?;
+    }
+    let _ = fs::remove_file(sandbox_dir.join(EGRESS_FENCED_MARKER_FILENAME));
+    Ok(())
 }
 
 /// Best-effort orphan cleanup called during worker startup recovery when a
@@ -1471,12 +1616,14 @@ pub struct TapSlotPoolStats {
     pub total_destroyed: u64,
     pub conntrack_flushes: u64,
     pub firewall_mutations: u64,
+    pub egress_fences: u64,
 }
 
 #[derive(Clone, Debug)]
 struct PooledSlot {
     attachment: TapAttachment,
     custom_firewall_applied: bool,
+    fenced: bool,
 }
 
 struct TeardownJob {
@@ -1842,9 +1989,59 @@ impl TapSlotPool {
 
     /// Releases an active slot asynchronously into the bounded teardown/cooldown
     /// pool so `destroy` never blocks on kernel netns/conntrack/nftables cleanup.
+    /// Immediately fences an in-use pooled slot (L2 link `DOWN` + `conntrack`
+    /// flush, with zero `mbx_fw_host` table mutation for pooled `netns` slots)
+    /// and marks it so cooldown teardown brings the link back `UP` before recycling.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if fencing the underlying TAP/veth fails.
+    pub fn fence_slot(&self, attachment: &TapAttachment, sandbox_dir: &Path) -> Result<(), String> {
+        fence_tap_network(&self.inner.config, attachment, sandbox_dir)?;
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(slot) = guard.in_use.get_mut(&attachment.slot) {
+            slot.fenced = true;
+            if attachment.netns_name.is_none() {
+                slot.custom_firewall_applied = true;
+            }
+        }
+        guard.stats.egress_fences = guard.stats.egress_fences.saturating_add(1);
+        Ok(())
+    }
+
+    /// Re-enables a previously fenced in-use pooled slot on live same-node `resume`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if restoring the policy firewall or bringing the interface up fails.
+    pub fn unfence_slot(
+        &self,
+        attachment: &TapAttachment,
+        policy: &NetworkPolicy,
+        sandbox_dir: &Path,
+    ) -> Result<(), String> {
+        unfence_tap_network(&self.inner.config, attachment, policy, sandbox_dir)?;
+        let custom = !is_default_pool_policy(policy);
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(slot) = guard.in_use.get_mut(&attachment.slot) {
+            slot.fenced = false;
+            slot.custom_firewall_applied = custom;
+        }
+        Ok(())
+    }
+
     pub fn release(&self, attachment: &TapAttachment, sandbox_dir: &Path) {
         let _ = fs::remove_file(sandbox_dir.join(TAP_METADATA_FILENAME));
         let _ = fs::remove_file(sandbox_dir.join(NFTABLES_RULESET_FILENAME));
+        let _ = fs::remove_file(sandbox_dir.join(EGRESS_FENCED_MARKER_FILENAME));
 
         let slot = {
             let mut guard = self
@@ -1854,8 +2051,9 @@ impl TapSlotPool {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.in_use.remove(&attachment.slot).unwrap_or(PooledSlot {
                 attachment: attachment.clone(),
-                // Unknown origin (e.g. reattached slot): conservatively reset firewall rules.
+                // Unknown origin (e.g. reattached slot): conservatively reset firewall & link state.
                 custom_firewall_applied: true,
+                fenced: true,
             })
         };
         let ready_at =
@@ -1929,6 +2127,7 @@ fn allocate_and_create_slot(inner: &TapSlotPoolInner) -> Result<PooledSlot, Stri
     Ok(PooledSlot {
         attachment,
         custom_firewall_applied: false,
+        fenced: false,
     })
 }
 
@@ -2050,6 +2249,14 @@ fn teardown_worker_loop(inner: &TapSlotPoolInner) {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.stats.firewall_mutations = guard.stats.firewall_mutations.saturating_add(1);
+        }
+        if job.slot.fenced {
+            if inner.config.backend == TapBackendKind::LinuxSystem
+                && set_linux_host_iface_state(&job.slot.attachment, true).is_err()
+            {
+                reset_ok = false;
+            }
+            job.slot.fenced = false;
         }
 
         // 2) Decide whether to cool down & recycle into `reused_slots_pool` or destroy.
@@ -2445,6 +2652,21 @@ fn update_linux_pooled_slot_firewall(
     ruleset: &str,
 ) -> Result<(), String> {
     let _ = (attachment, ruleset);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn set_linux_host_iface_state(attachment: &TapAttachment, up: bool) -> Result<(), String> {
+    let iface = attachment.host_iface_name();
+    validate_linux_iface_name(iface)?;
+    let state = if up { "up" } else { "down" };
+    run_cmd("ip", &["link", "set", "dev", iface, state])
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(clippy::unnecessary_wraps)]
+fn set_linux_host_iface_state(attachment: &TapAttachment, up: bool) -> Result<(), String> {
+    let _ = (attachment, up);
     Ok(())
 }
 
@@ -3196,5 +3418,88 @@ ens4\t0000800A\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n";
         assert_eq!(auto_new_slots_pool_size(8), 32);
         assert_eq!(auto_new_slots_pool_size(96), 48);
         assert_eq!(auto_new_slots_pool_size(192), 64);
+    }
+
+    #[test]
+    fn tap_egress_fencing_renders_pure_drop_rules_and_pool_recycles_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-tap-fence-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let sb_dir = dir.join("sb-fenced");
+        fs::create_dir_all(&sb_dir).expect("mkdir");
+
+        // 1) Legacy per-sandbox fenced ruleset must drop ALL egress & ingress with NO established bypass.
+        let mut alloc = TapSlotAllocator::new("10.201.0.0/16").expect("alloc");
+        let legacy_cfg = TapNetworkConfig {
+            enabled: true,
+            backend: TapBackendKind::DryRun,
+            ..TapNetworkConfig::default()
+        };
+        let legacy_att = alloc.allocate(&legacy_cfg).expect("allocate legacy");
+        let legacy_fenced = render_fenced_nftables_ruleset(&legacy_att).expect("legacy fenced");
+        assert!(legacy_fenced.contains(&format!("iifname \"{}\" drop", legacy_att.tap_name)));
+        assert!(legacy_fenced.contains(&format!("oifname \"{}\" drop", legacy_att.tap_name)));
+        assert!(
+            !legacy_fenced.contains("established"),
+            "fenced TAP ruleset must NOT allow ct state established,related flows"
+        );
+
+        // 2) Pooled netns slot: fence -> pure drop in nftables.conf, unfence -> restores policy,
+        //    re-fence + release -> cooldown resets firewall & recycles slot cleanly.
+        let mut pool_cfg = TapNetworkConfig {
+            enabled: true,
+            backend: TapBackendKind::DryRun,
+            ..TapNetworkConfig::default()
+        };
+        pool_cfg.pool.use_netns = true;
+        pool_cfg.pool.new_slots_target = 1;
+        pool_cfg.pool.reused_slots_capacity = 2;
+        pool_cfg.pool.return_delay_ms = 20;
+        let pool = TapSlotPool::new(pool_cfg).expect("pool");
+        assert!(pool.wait_until_new_pool_ready(1, Duration::from_secs(2)));
+
+        let policy = NetworkPolicy {
+            mode: mabox_control::NetworkMode::Tap,
+            default_egress: NetworkAction::Allow,
+            default_ingress: NetworkAction::Deny,
+            ..NetworkPolicy::default()
+        };
+        let att = pool.acquire(&policy, &sb_dir).expect("acquire");
+        let marker = sb_dir.join(EGRESS_FENCED_MARKER_FILENAME);
+        assert!(!marker.exists());
+
+        // Verify pooled pure-drop ruleset renderer too.
+        let pooled_drop = render_host_table_slot_fenced_ruleset(&att).expect("pooled drop");
+        assert!(pooled_drop.contains(&format!(
+            "add rule inet {HOST_NFT_TABLE} slot_{}_egress drop",
+            att.slot
+        )));
+        assert!(!pooled_drop.contains("established"));
+
+        // Pooled netns fence_slot cuts L2 link (marker + egress_fences) with ZERO mbx_fw_host mutations!
+        pool.fence_slot(&att, &sb_dir).expect("fence slot");
+        assert!(marker.exists());
+        assert_eq!(pool.stats().egress_fences, 1);
+        assert_eq!(pool.stats().firewall_mutations, 0);
+
+        pool.unfence_slot(&att, &policy, &sb_dir)
+            .expect("unfence slot");
+        assert!(!marker.exists());
+
+        pool.fence_slot(&att, &sb_dir)
+            .expect("re-fence before release");
+        assert_eq!(pool.stats().egress_fences, 2);
+        pool.release(&att, &sb_dir);
+        assert!(!marker.exists());
+        assert!(pool.wait_until_cooling_drained(Duration::from_secs(2)));
+        assert_eq!(pool.stats().firewall_mutations, 0);
+        assert_eq!(pool.stats().reused_ready, 1);
+
+        pool.shutdown();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

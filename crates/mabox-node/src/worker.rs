@@ -3451,6 +3451,29 @@ const fn effective_drain_concurrency(requested: usize) -> usize {
     }
 }
 
+async fn fence_all_shards_egress(
+    shards: &Arc<Vec<NodeShard>>,
+    skip_detached_ids: Option<&Arc<HashSet<String>>>,
+) {
+    let mut fence_handles = Vec::with_capacity(shards.len());
+    for shard in shards.iter() {
+        let shard = Arc::clone(shard);
+        let skip = skip_detached_ids.cloned();
+        fence_handles.push(tokio::spawn(async move {
+            let mut owned = shard.lock_owned().await;
+            let ids = owned.agent().active_sandbox_ids();
+            for id in ids {
+                if !skip.as_ref().is_some_and(|s| s.contains(id.as_str())) {
+                    let _ = owned.agent_mut().fence_egress(&id);
+                }
+            }
+        }));
+    }
+    for handle in fence_handles {
+        let _ = handle.await;
+    }
+}
+
 /// Checkpoints running sandboxes, streams committed emergency checkpoints to
 /// `transport` immediately as each sandbox finishes (so already-uploaded
 /// checkpoints survive hard Spot termination cutoffs, ADR-012), and destroys
@@ -3479,6 +3502,11 @@ async fn drain_all_shards_with_reporting<T: ControlTransport>(
             .collect(),
     );
     let detached_ids: Arc<HashSet<String>> = Arc::new(detached_for_reattach.clone());
+    // Phase 0: Immediately fence outbound network egress for ALL non-detached
+    // active sandboxes across every shard in parallel BEFORE snapshotting or
+    // transferring any sandbox, preventing split-brain external side effects
+    // while sandboxes queue for evacuation.
+    fence_all_shards_egress(shards, Some(&detached_ids)).await;
     let concurrency = effective_drain_concurrency(drain_concurrency);
     let semaphore = Arc::new(Semaphore::new(concurrency));
 
@@ -3849,6 +3877,7 @@ pub async fn drain_all_shards_bounded(
     drain_concurrency: usize,
     log_prefix: &'static str,
 ) -> WorkerDrainReport {
+    fence_all_shards_egress(shards, None).await;
     let concurrency = effective_drain_concurrency(drain_concurrency);
     let semaphore = Arc::new(Semaphore::new(concurrency));
     let mut handles = Vec::with_capacity(shards.len());
@@ -3905,6 +3934,15 @@ where
             .is_some_and(|status| status.state == SandboxState::Running);
         (!is_running, id.as_str().to_owned())
     });
+
+    // Phase 0: Immediately fence outbound egress for all non-detached active
+    // sandboxes in this shard BEFORE checkpointing or destroying them one by
+    // one, preventing external side effects while sandboxes wait in the drain queue.
+    for id in &active_ids {
+        if !skip_detached_ids.is_some_and(|detached| detached.contains(id.as_str())) {
+            let _ = node.agent_mut().fence_egress(id);
+        }
+    }
 
     let timestamp = unix_now_ms();
     for (index, id) in active_ids.into_iter().enumerate() {
@@ -6195,6 +6233,59 @@ mod tests {
                 None | Some(mabox_core::SandboxState::Stopped)
             ),
             "non-detached sandbox must be destroyed"
+        );
+    }
+
+    #[tokio::test]
+    async fn fence_all_shards_egress_cuts_non_detached_sandboxes_before_evacuation() {
+        let spec = mabox_core::SandboxSpec {
+            image_ref: "alpine:latest".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(5),
+        };
+        let sb_a = mabox_core::SandboxId::new("sb-evac-a").expect("id");
+        let sb_b = mabox_core::SandboxId::new("sb-evac-b").expect("id");
+        let sb_keep = mabox_core::SandboxId::new("sb-detached-keep").expect("id");
+
+        let mut node0 = LoopbackNode::new(NodeAgent::new(ManagedRuntime::InMemory(Box::new(
+            InMemoryRuntime::new(InMemoryRuntimeConfig::default()),
+        ))));
+        node0.agent_mut().create(&sb_a, &spec).expect("create a");
+        node0
+            .agent_mut()
+            .create(&sb_keep, &spec)
+            .expect("create keep");
+
+        let mut node1 = LoopbackNode::new(NodeAgent::new(ManagedRuntime::InMemory(Box::new(
+            InMemoryRuntime::new(InMemoryRuntimeConfig::default()),
+        ))));
+        node1.agent_mut().create(&sb_b, &spec).expect("create b");
+
+        let shards = Arc::new(vec![
+            Arc::new(tokio::sync::Mutex::new(node0)),
+            Arc::new(tokio::sync::Mutex::new(node1)),
+        ]);
+        let detached: Arc<std::collections::HashSet<String>> =
+            Arc::new([sb_keep.as_str().to_owned()].into_iter().collect());
+
+        super::fence_all_shards_egress(&shards, Some(&detached)).await;
+
+        let guard0 = shards[0].lock().await;
+        let guard1 = shards[1].lock().await;
+        assert!(
+            guard0.agent().is_egress_fenced(&sb_a),
+            "evacuating sandbox on shard 0 must be fenced in Phase 0"
+        );
+        assert!(
+            !guard0.agent().is_egress_fenced(&sb_keep),
+            "detached rolling-upgrade sandbox must NOT be fenced"
+        );
+        assert!(
+            guard1.agent().is_egress_fenced(&sb_b),
+            "evacuating sandbox on shard 1 must be fenced in Phase 0"
         );
     }
 }

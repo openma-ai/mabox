@@ -2428,6 +2428,48 @@ impl RuntimeControl for ManagedRuntime {
             Self::InMemory(runtime) => runtime.destroy(id).map_err(ManagedRuntimeError::InMemory),
         }
     }
+
+    fn fence_egress(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
+        match self {
+            Self::Firecracker(runtime) => runtime
+                .fence_egress(id)
+                .map_err(ManagedRuntimeError::Firecracker),
+            Self::AppleVz(runtime) => runtime
+                .fence_egress(id)
+                .map_err(ManagedRuntimeError::AppleVz),
+            Self::GVisor(runtime) => runtime
+                .fence_egress(id)
+                .map_err(ManagedRuntimeError::GVisor),
+            Self::Crun(runtime) => runtime.fence_egress(id).map_err(ManagedRuntimeError::Crun),
+            Self::Isolate(runtime) => runtime
+                .fence_egress(id)
+                .map_err(ManagedRuntimeError::Isolate),
+            Self::LinuxNamespace(runtime) => runtime
+                .fence_egress(id)
+                .map_err(ManagedRuntimeError::LinuxNamespace),
+            Self::Wsl(runtime) => runtime.fence_egress(id).map_err(ManagedRuntimeError::Wsl),
+            Self::Container(runtime) => runtime
+                .fence_egress(id)
+                .map_err(ManagedRuntimeError::Container),
+            Self::InMemory(runtime) => runtime
+                .fence_egress(id)
+                .map_err(ManagedRuntimeError::InMemory),
+        }
+    }
+
+    fn is_egress_fenced(&self, id: &SandboxId) -> bool {
+        match self {
+            Self::Firecracker(runtime) => runtime.is_egress_fenced(id),
+            Self::AppleVz(runtime) => runtime.is_egress_fenced(id),
+            Self::GVisor(runtime) => runtime.is_egress_fenced(id),
+            Self::Crun(runtime) => runtime.is_egress_fenced(id),
+            Self::Isolate(runtime) => runtime.is_egress_fenced(id),
+            Self::LinuxNamespace(runtime) => runtime.is_egress_fenced(id),
+            Self::Wsl(runtime) => runtime.is_egress_fenced(id),
+            Self::Container(runtime) => runtime.is_egress_fenced(id),
+            Self::InMemory(runtime) => runtime.is_egress_fenced(id),
+        }
+    }
 }
 
 #[cfg(test)]

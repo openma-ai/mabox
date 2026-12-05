@@ -5,7 +5,7 @@
 //! state-machine tests. It must never be used as a production isolation
 //! boundary.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
@@ -731,6 +731,7 @@ pub struct InMemoryRuntime {
     used_vcpus: u32,
     used_memory_mib: u64,
     operation_count: usize,
+    fenced_egress: HashSet<SandboxId>,
 }
 
 impl InMemoryRuntime {
@@ -746,6 +747,7 @@ impl InMemoryRuntime {
             used_vcpus: 0,
             used_memory_mib: 0,
             operation_count: 0,
+            fenced_egress: HashSet::new(),
         }
     }
 
@@ -1027,6 +1029,7 @@ impl RuntimeControl for InMemoryRuntime {
 
     fn pause(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
         self.begin("pause")?;
+        self.fenced_egress.insert(id.clone());
         let record = self
             .sandboxes
             .get_mut(id)
@@ -1146,17 +1149,31 @@ impl RuntimeControl for InMemoryRuntime {
             });
         }
         record.state = InMemoryState::Running;
+        self.fenced_egress.remove(id);
         Ok(())
     }
 
     fn destroy(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
         self.begin("destroy")?;
+        self.fenced_egress.insert(id.clone());
         let record = self
             .sandboxes
             .remove(id)
             .ok_or_else(|| InMemoryRuntimeError::NotFound(id.clone()))?;
+        self.fenced_egress.remove(id);
         self.release(&record);
         Ok(())
+    }
+
+    fn fence_egress(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
+        if self.sandboxes.contains_key(id) {
+            self.fenced_egress.insert(id.clone());
+        }
+        Ok(())
+    }
+
+    fn is_egress_fenced(&self, id: &SandboxId) -> bool {
+        self.fenced_egress.contains(id)
     }
 }
 

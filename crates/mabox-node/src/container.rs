@@ -1366,6 +1366,9 @@ impl RuntimeControl for ContainerRuntime {
             .sandboxes
             .get(id)
             .ok_or_else(|| ContainerRuntimeError::NotFound(id.clone()))?;
+        if let Some(handle) = record.proxy.as_ref() {
+            handle.fence();
+        }
         let mut command = Command::new(&self.config.engine_bin);
         command.arg("pause").arg(&record.container_name);
         run_command("pause", command).map(|_| ())
@@ -1484,7 +1487,11 @@ impl RuntimeControl for ContainerRuntime {
             .ok_or_else(|| ContainerRuntimeError::NotFound(id.clone()))?;
         let mut command = Command::new(&self.config.engine_bin);
         command.arg("unpause").arg(&record.container_name);
-        run_command("resume", command).map(|_| ())
+        run_command("resume", command)?;
+        if let Some(handle) = record.proxy.as_ref() {
+            handle.unfence();
+        }
+        Ok(())
     }
 
     fn destroy(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
@@ -1514,6 +1521,22 @@ impl RuntimeControl for ContainerRuntime {
             },
         );
         rm_result.map(|_| ())
+    }
+
+    fn fence_egress(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
+        if let Some(record) = self.sandboxes.get(id)
+            && let Some(handle) = record.proxy.as_ref()
+        {
+            handle.fence();
+        }
+        Ok(())
+    }
+
+    fn is_egress_fenced(&self, id: &SandboxId) -> bool {
+        self.sandboxes
+            .get(id)
+            .and_then(|record| record.proxy.as_ref())
+            .is_some_and(ProxyServerHandle::is_fenced)
     }
 }
 

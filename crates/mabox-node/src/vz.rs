@@ -3364,6 +3364,9 @@ impl RuntimeControl for AppleVzRuntime {
         if sandbox.paused {
             return Ok(());
         }
+        if let Some(handle) = sandbox.proxy_handle.as_ref() {
+            handle.fence();
+        }
         sandbox.guest_agent.clear_pool();
         if !sandbox.slot_evicted.load(Ordering::Acquire) {
             send_ctl_command(&sandbox.ctl_socket, r#"{"cmd":"pause"}"#)?;
@@ -3593,6 +3596,9 @@ impl RuntimeControl for AppleVzRuntime {
             .get_mut(id)
             .ok_or_else(|| AppleVzRuntimeError::NotFound(id.clone()))?;
         send_ctl_command(&sandbox.ctl_socket, r#"{"cmd":"resume"}"#)?;
+        if let Some(handle) = sandbox.proxy_handle.as_ref() {
+            handle.unfence();
+        }
         sandbox.paused = false;
         Ok(())
     }
@@ -3607,6 +3613,7 @@ impl RuntimeControl for AppleVzRuntime {
             return Ok(());
         };
         if let Some(handle) = &sandbox.proxy_handle {
+            handle.fence();
             let stats = handle.stats();
             self.last_telemetry.insert(
                 id.clone(),
@@ -3620,6 +3627,22 @@ impl RuntimeControl for AppleVzRuntime {
         stop_managed_vm(&mut sandbox);
         remove_dir_async(&self.config.work_dir, &sandbox_dir);
         Ok(())
+    }
+
+    fn fence_egress(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
+        if let Some(sandbox) = self.sandboxes.get(id)
+            && let Some(handle) = sandbox.proxy_handle.as_ref()
+        {
+            handle.fence();
+        }
+        Ok(())
+    }
+
+    fn is_egress_fenced(&self, id: &SandboxId) -> bool {
+        self.sandboxes
+            .get(id)
+            .and_then(|sandbox| sandbox.proxy_handle.as_ref())
+            .is_some_and(ProxyServerHandle::is_fenced)
     }
 }
 

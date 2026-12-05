@@ -13,11 +13,11 @@ use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::BytesMut;
 use openssl::asn1::Asn1Time;
@@ -61,6 +61,8 @@ const MAX_VSOCK_HANDSHAKE_LINE_BYTES: usize = 256;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const FENCE_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+const FENCED_REJECT_READ_TIMEOUT: Duration = Duration::from_millis(500);
 const CERT_BACKDATE_SECS: i64 = 3600;
 const CA_VALIDITY_SECS: i64 = 365 * 24 * 3600;
 const LEAF_VALIDITY_SECS: i64 = 7 * 24 * 3600;
@@ -236,6 +238,9 @@ pub enum ProxyDecision {
     BlockedIp,
     BlockedCrossHostExfil,
     BlockedPlaintextSecret,
+    /// Blocked because the sandbox's egress channel was fenced (e.g. pause,
+    /// migration, Spot preemption evacuation, or destroy).
+    BlockedFenced,
     UpstreamError,
 }
 
@@ -276,6 +281,10 @@ pub struct ProxyStatsSnapshot {
     pub blocked_host: u64,
     pub blocked_ip: u64,
     pub cross_host_exfil_attempts: u64,
+    #[serde(default)]
+    pub blocked_fenced: u64,
+    #[serde(default)]
+    pub active_connections: u64,
     pub bytes_tx: u64,
     pub bytes_rx: u64,
 }
@@ -290,6 +299,8 @@ struct ProxyStats {
     blocked_host: AtomicU64,
     blocked_ip: AtomicU64,
     cross_host_exfil_attempts: AtomicU64,
+    blocked_fenced: AtomicU64,
+    active_connections: AtomicU64,
     bytes_tx: AtomicU64,
     bytes_rx: AtomicU64,
 }
@@ -305,6 +316,8 @@ impl ProxyStats {
             blocked_host: self.blocked_host.load(Ordering::Relaxed),
             blocked_ip: self.blocked_ip.load(Ordering::Relaxed),
             cross_host_exfil_attempts: self.cross_host_exfil_attempts.load(Ordering::Relaxed),
+            blocked_fenced: self.blocked_fenced.load(Ordering::Relaxed),
+            active_connections: self.active_connections.load(Ordering::Relaxed),
             bytes_tx: self.bytes_tx.load(Ordering::Relaxed),
             bytes_rx: self.bytes_rx.load(Ordering::Relaxed),
         }
@@ -764,9 +777,83 @@ struct ProxyState {
     upstream_tls: Arc<ClientConfig>,
     stats: ProxyStats,
     audit: Option<AuditCallback>,
+    fenced: AtomicBool,
+    fence_tx: watch::Sender<u64>,
+    active_drain: (Mutex<u64>, Condvar),
 }
 
 impl ProxyState {
+    fn new(
+        policy: EgressProxyPolicy,
+        ca: EphemeralCa,
+        upstream_tls: Arc<ClientConfig>,
+        audit: Option<AuditCallback>,
+    ) -> Self {
+        let (fence_tx, _fence_rx) = watch::channel(0_u64);
+        Self {
+            policy,
+            ca,
+            upstream_tls,
+            stats: ProxyStats::default(),
+            audit,
+            fenced: AtomicBool::new(false),
+            fence_tx,
+            active_drain: (Mutex::new(0), Condvar::new()),
+        }
+    }
+
+    fn is_fenced(&self) -> bool {
+        self.fenced.load(Ordering::SeqCst)
+    }
+
+    fn fence_receiver(&self) -> watch::Receiver<u64> {
+        self.fence_tx.subscribe()
+    }
+
+    fn enter_active_connection(self: &Arc<Self>) -> ActiveConnectionGuard {
+        let mut count = self
+            .active_drain
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *count = count.saturating_add(1);
+        self.stats
+            .active_connections
+            .store(*count, Ordering::Relaxed);
+        ActiveConnectionGuard {
+            state: Arc::clone(self),
+        }
+    }
+
+    fn fence_and_drain(&self, timeout: Duration) {
+        self.fenced.store(true, Ordering::SeqCst);
+        self.fence_tx.send_modify(|epoch| {
+            *epoch = epoch.wrapping_add(1);
+        });
+        let deadline = Instant::now() + timeout;
+        let mut count = self
+            .active_drain
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *count > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (next, _) = self
+                .active_drain
+                .1
+                .wait_timeout(count, deadline.saturating_duration_since(now))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            count = next;
+        }
+    }
+
+    fn unfence(&self) {
+        self.fenced.store(false, Ordering::SeqCst);
+    }
+
     fn emit_audit(
         &self,
         method: &str,
@@ -786,6 +873,29 @@ impl ProxyState {
                 secret_envs_injected,
                 cross_host_blocked,
             });
+        }
+    }
+}
+
+struct ActiveConnectionGuard {
+    state: Arc<ProxyState>,
+}
+
+impl Drop for ActiveConnectionGuard {
+    fn drop(&mut self) {
+        let mut count = self
+            .state
+            .active_drain
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *count = count.saturating_sub(1);
+        self.state
+            .stats
+            .active_connections
+            .store(*count, Ordering::Relaxed);
+        if *count == 0 {
+            self.state.active_drain.1.notify_all();
         }
     }
 }
@@ -841,8 +951,35 @@ impl ProxyServerHandle {
         self.state.stats.snapshot()
     }
 
-    /// Signals graceful shutdown, waits for the proxy thread to exit, and removes any UDS file.
+    /// Returns `true` when egress is currently fenced (blocking new requests and
+    /// severing all previously active connections).
+    #[must_use]
+    pub fn is_fenced(&self) -> bool {
+        self.state.is_fenced()
+    }
+
+    /// Atomically fences egress for this sandbox: blocks all new outbound
+    /// requests with HTTP 503 (`egress_fenced`), aborts every in-flight
+    /// connection/tunnel, and waits until all active upstream sockets have been
+    /// dropped (bounded by `FENCE_DRAIN_TIMEOUT`).
+    ///
+    /// Idempotent and reversible via [`ProxyServerHandle::unfence`] for
+    /// same-node resume; keeps the UDS/TCP listener alive so resuming a live
+    /// paused sandbox requires zero guest socket rebinding.
+    pub fn fence(&self) {
+        self.state.fence_and_drain(FENCE_DRAIN_TIMEOUT);
+    }
+
+    /// Lifts a previous [`ProxyServerHandle::fence`] (used only after a live
+    /// same-node `resume` succeeds).
+    pub fn unfence(&self) {
+        self.state.unfence();
+    }
+
+    /// Signals graceful shutdown, immediately fences all active egress, waits
+    /// for the proxy thread to exit, and removes any UDS file.
     pub fn shutdown(&mut self) {
+        self.fence();
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(true);
         }
@@ -882,13 +1019,7 @@ impl EgressProxyServer {
         std_listener.set_nonblocking(true)?;
         let local_addr = std_listener.local_addr()?;
 
-        let state = Arc::new(ProxyState {
-            policy,
-            ca,
-            upstream_tls,
-            stats: ProxyStats::default(),
-            audit,
-        });
+        let state = Arc::new(ProxyState::new(policy, ca, upstream_tls, audit));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<(), ProxyError>>(1);
         let thread_state = Arc::clone(&state);
@@ -966,13 +1097,7 @@ impl EgressProxyServer {
         let std_listener = std::os::unix::net::UnixListener::bind(&socket_path)?;
         std_listener.set_nonblocking(true)?;
 
-        let state = Arc::new(ProxyState {
-            policy,
-            ca,
-            upstream_tls,
-            stats: ProxyStats::default(),
-            audit,
-        });
+        let state = Arc::new(ProxyState::new(policy, ca, upstream_tls, audit));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<(), ProxyError>>(1);
         let thread_state = Arc::clone(&state);
@@ -1053,9 +1178,7 @@ async fn run_tcp_accept_loop(
                 let _ = stream.set_nodelay(true);
                 let conn_state = Arc::clone(&state);
                 let conn_shutdown = shutdown_rx.clone();
-                tokio::spawn(async move {
-                    handle_client_connection(stream, conn_state, conn_shutdown).await;
-                });
+                spawn_connection_task(stream, conn_state, conn_shutdown);
             }
         }
     }
@@ -1080,12 +1203,143 @@ async fn run_unix_accept_loop(
                 };
                 let conn_state = Arc::clone(&state);
                 let conn_shutdown = shutdown_rx.clone();
-                tokio::spawn(async move {
-                    handle_client_connection(stream, conn_state, conn_shutdown).await;
-                });
+                spawn_connection_task(stream, conn_state, conn_shutdown);
             }
         }
     }
+}
+
+fn spawn_connection_task<S>(stream: S, state: Arc<ProxyState>, shutdown_rx: watch::Receiver<bool>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    if state.is_fenced() {
+        tokio::spawn(async move {
+            reject_fenced_connection(stream, state).await;
+        });
+        return;
+    }
+    let mut fence_rx = state.fence_receiver();
+    let accepted_epoch = *fence_rx.borrow_and_update();
+    let active_guard = state.enter_active_connection();
+    // Double-check after subscribing & registering the active guard so a concurrent
+    // `fence()` between the first check and guard registration cannot escape.
+    if state.is_fenced() || *fence_rx.borrow() != accepted_epoch {
+        drop(active_guard);
+        tokio::spawn(async move {
+            reject_fenced_connection(stream, state).await;
+        });
+        return;
+    }
+    let mut abort_shutdown = shutdown_rx.clone();
+    tokio::spawn(async move {
+        let _guard = active_guard;
+        tokio::select! {
+            biased;
+            () = wait_for_fence_or_shutdown(&mut fence_rx, &mut abort_shutdown, accepted_epoch) => {
+                // Immediately drop client + upstream streams on fence/shutdown.
+            }
+            () = handle_client_connection(stream, state, shutdown_rx) => {}
+        }
+    });
+}
+
+async fn wait_for_fence_or_shutdown(
+    fence_rx: &mut watch::Receiver<u64>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    accepted_epoch: u64,
+) {
+    loop {
+        if *fence_rx.borrow() != accepted_epoch || *shutdown_rx.borrow() {
+            return;
+        }
+        tokio::select! {
+            changed = fence_rx.changed() => {
+                if changed.is_err() || *fence_rx.borrow() != accepted_epoch {
+                    return;
+                }
+            }
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+async fn reject_fenced_connection<S>(mut client: S, state: Arc<ProxyState>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let mut buf = BytesMut::with_capacity(1024);
+    let (method, host, port) =
+        match read_http_head(&mut client, &mut buf, FENCED_REJECT_READ_TIMEOUT).await {
+            Ok(Some(head)) => {
+                let (h, p) = if head.method.eq_ignore_ascii_case("CONNECT") {
+                    parse_host_port(&head.target, 443)
+                        .unwrap_or_else(|_| (head.target.clone(), 443))
+                } else {
+                    parse_http_proxy_target(&head.target, &head.headers)
+                        .map_or_else(|_| (head.target.clone(), 80), |(h, p, _)| (h, p))
+                };
+                (head.method, h, p)
+            }
+            _ => ("EGRESS".to_owned(), "<fenced>".to_owned(), 0),
+        };
+    state.stats.requests_total.fetch_add(1, Ordering::Relaxed);
+    state.stats.blocked_fenced.fetch_add(1, Ordering::Relaxed);
+    state.emit_audit(
+        &method,
+        &host,
+        port,
+        ProxyDecision::BlockedFenced,
+        Vec::new(),
+        Vec::new(),
+    );
+    let _ = write_json_error(
+        &mut client,
+        503,
+        "Service Unavailable",
+        "egress_fenced",
+        "sandbox egress is fenced for pause, migration, or shutdown",
+    )
+    .await;
+    let _ = client.flush().await;
+    let _ = client.shutdown().await;
+}
+
+async fn reject_if_fenced<W>(
+    client: &mut W,
+    method: &str,
+    host: &str,
+    port: u16,
+    state: &ProxyState,
+) -> bool
+where
+    W: AsyncWrite + Unpin,
+{
+    if !state.is_fenced() {
+        return false;
+    }
+    state.stats.blocked_fenced.fetch_add(1, Ordering::Relaxed);
+    state.emit_audit(
+        method,
+        host,
+        port,
+        ProxyDecision::BlockedFenced,
+        Vec::new(),
+        Vec::new(),
+    );
+    let _ = write_json_error(
+        client,
+        503,
+        "Service Unavailable",
+        "egress_fenced",
+        "sandbox egress is fenced for pause, migration, or shutdown",
+    )
+    .await;
+    true
 }
 
 struct ParsedHttpHead {
@@ -1170,6 +1424,9 @@ async fn authorize_and_resolve<W>(
 where
     W: AsyncWrite + Unpin,
 {
+    if reject_if_fenced(client, method, host, port, state).await {
+        return None;
+    }
     if !state.policy.is_host_allowed(host) {
         state.stats.blocked_host.fetch_add(1, Ordering::Relaxed);
         state.emit_audit(
@@ -1239,6 +1496,9 @@ async fn handle_passthrough_connect<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    if reject_if_fenced(&mut client, "CONNECT", host, port, &state).await {
+        return;
+    }
     let mut upstream = match connect_validated_addrs(addrs, state.policy.connect_timeout).await {
         Ok(stream) => stream,
         Err(err) => {
@@ -1529,6 +1789,9 @@ async fn connect_upstream_tcp<W>(
 where
     W: AsyncWrite + Unpin,
 {
+    if reject_if_fenced(client, method, host, port, state).await {
+        return None;
+    }
     match connect_validated_addrs(addrs, state.policy.connect_timeout).await {
         Ok(stream) => Some(stream),
         Err(err) => {
@@ -1661,6 +1924,10 @@ async fn forward_rewritten_request<C, U>(
         default_port,
         rewritten.had_body_framing,
     );
+
+    if reject_if_fenced(client, method, host, port, state).await {
+        return;
+    }
 
     if timeout(state.policy.io_timeout, upstream.write_all(&wire_request))
         .await
@@ -3671,5 +3938,183 @@ mod tests {
         mux_forwarder.shutdown();
         direct_forwarder.shutdown();
         let _ = std::fs::remove_file(&vsock_path);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn egress_fence_aborts_inflight_tunnel_blocks_new_requests_and_unfence_restores_traffic()
+    {
+        let upstream_hits = Arc::new(AtomicU64::new(0));
+        let upstream_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind upstream");
+        let upstream_port = upstream_listener.local_addr().expect("addr").port();
+        let hits_for_task = Arc::clone(&upstream_hits);
+        let upstream_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = upstream_listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&hits_for_task);
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 512];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("HOLD") {
+                        // Keep the CONNECT passthrough tunnel open until the proxy fences & drops it.
+                        let _ = sock.write_all(b"HELD\n").await;
+                        let _ = sock.flush().await;
+                        let mut drain = [0_u8; 64];
+                        while matches!(sock.read(&mut drain).await, Ok(k) if k > 0) {}
+                        return;
+                    }
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let resp =
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+
+        let decisions: Arc<Mutex<Vec<ProxyDecision>>> = Arc::new(Mutex::new(Vec::new()));
+        let decisions_cb = Arc::clone(&decisions);
+        let audit: AuditCallback = Arc::new(move |ev| {
+            decisions_cb.lock().expect("audit lock").push(ev.decision);
+        });
+
+        let mut dns_overrides = BTreeMap::new();
+        dns_overrides.insert(
+            "side-effect.test".to_owned(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        );
+        let policy = EgressProxyPolicy {
+            default_allow: false,
+            allowed_hosts: vec!["side-effect.test".to_owned()],
+            allow_private_ips: true,
+            dns_overrides,
+            connect_timeout: Duration::from_secs(3),
+            io_timeout: Duration::from_secs(3),
+            ..EgressProxyPolicy::default()
+        };
+        let mut proxy = EgressProxyServer::spawn_tcp(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            policy,
+            Some(audit),
+        )
+        .expect("spawn proxy");
+        let proxy_addr = proxy.local_addr().expect("local addr");
+
+        // 1) Pre-fence HTTP request succeeds cleanly.
+        {
+            let mut client = TcpStream::connect(proxy_addr).await.expect("connect");
+            let req = format!(
+                "GET http://side-effect.test:{upstream_port}/pay HTTP/1.1\r\nHost: side-effect.test:{upstream_port}\r\nConnection: close\r\n\r\n"
+            );
+            client.write_all(req.as_bytes()).await.expect("write");
+            let resp = read_response_to_end(&mut client).await;
+            assert!(resp.starts_with("HTTP/1.1 200 OK"), "got {resp}");
+            assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+        }
+
+        // 2) Open an active CONNECT passthrough tunnel before fencing.
+        let mut tunnel = TcpStream::connect(proxy_addr)
+            .await
+            .expect("connect tunnel");
+        let connect_req = format!(
+            "CONNECT side-effect.test:{upstream_port} HTTP/1.1\r\nHost: side-effect.test:{upstream_port}\r\n\r\n"
+        );
+        tunnel
+            .write_all(connect_req.as_bytes())
+            .await
+            .expect("write connect");
+        let mut connect_resp = vec![0_u8; 64];
+        let n = tunnel.read(&mut connect_resp).await.expect("read connect");
+        assert!(
+            String::from_utf8_lossy(&connect_resp[..n]).starts_with("HTTP/1.1 200"),
+            "CONNECT must establish before fence"
+        );
+        tunnel.write_all(b"HOLD\n").await.expect("write hold");
+        tunnel.flush().await.expect("flush hold");
+        let mut held = [0_u8; 5];
+        tunnel.read_exact(&mut held).await.expect("read held");
+        assert_eq!(&held, b"HELD\n");
+        assert_eq!(proxy.stats().active_connections, 1);
+
+        // 3) Fence egress -> active tunnel is severed immediately and active_connections hits 0!
+        assert!(!proxy.is_fenced());
+        proxy.fence();
+        assert!(proxy.is_fenced());
+        assert_eq!(
+            proxy.stats().active_connections,
+            0,
+            "fence() must drain active upstream sockets before returning"
+        );
+
+        let mut eof_buf = [0_u8; 16];
+        let severed = timeout(Duration::from_secs(2), tunnel.read(&mut eof_buf))
+            .await
+            .expect("severed tunnel must not hang");
+        assert!(
+            matches!(severed, Ok(0) | Err(_)),
+            "in-flight tunnel must be closed immediately on fence; got {severed:?}"
+        );
+
+        // 4) New HTTP POST & CONNECT requests while fenced return 503 egress_fenced with ZERO upstream hits!
+        for raw_req in [
+            format!(
+                "POST http://side-effect.test:{upstream_port}/charge HTTP/1.1\r\nHost: side-effect.test:{upstream_port}\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody"
+            ),
+            format!(
+                "CONNECT side-effect.test:{upstream_port} HTTP/1.1\r\nHost: side-effect.test:{upstream_port}\r\n\r\n"
+            ),
+        ] {
+            let mut client = TcpStream::connect(proxy_addr)
+                .await
+                .expect("connect fenced");
+            client.write_all(raw_req.as_bytes()).await.expect("write");
+            let resp = read_response_to_end(&mut client).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 503 Service Unavailable")
+                    && resp.contains("egress_fenced"),
+                "fenced proxy must return 503 egress_fenced; got {resp}"
+            );
+        }
+        assert_eq!(
+            upstream_hits.load(Ordering::SeqCst),
+            1,
+            "ZERO requests may reach upstream while egress is fenced"
+        );
+        assert!(proxy.stats().blocked_fenced >= 2);
+        assert!(
+            decisions
+                .lock()
+                .expect("lock")
+                .contains(&ProxyDecision::BlockedFenced)
+        );
+
+        // 5) Unfence (simulating live same-node resume) -> outbound traffic resumes cleanly.
+        proxy.unfence();
+        assert!(!proxy.is_fenced());
+        {
+            let mut client = TcpStream::connect(proxy_addr)
+                .await
+                .expect("connect unfenced");
+            let req = format!(
+                "GET http://side-effect.test:{upstream_port}/after-resume HTTP/1.1\r\nHost: side-effect.test:{upstream_port}\r\nConnection: close\r\n\r\n"
+            );
+            client.write_all(req.as_bytes()).await.expect("write");
+            let resp = read_response_to_end(&mut client).await;
+            assert!(resp.starts_with("HTTP/1.1 200 OK"), "got {resp}");
+            assert_eq!(upstream_hits.load(Ordering::SeqCst), 2);
+        }
+
+        proxy.shutdown();
+        upstream_task.abort();
     }
 }

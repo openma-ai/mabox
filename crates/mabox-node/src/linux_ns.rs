@@ -935,6 +935,9 @@ impl RuntimeControl for LinuxNamespaceRuntime {
         if sandbox.paused {
             return Ok(());
         }
+        if let Some(handle) = sandbox.proxy_handle.as_ref() {
+            handle.fence();
+        }
         #[cfg(unix)]
         if let Some(holder) = &sandbox.holder
             && let Ok(pid) = i32::try_from(holder.id())
@@ -1043,6 +1046,9 @@ impl RuntimeControl for LinuxNamespaceRuntime {
             use nix::unistd::Pid;
             let _ = kill(Pid::from_raw(pid), Signal::SIGCONT);
         }
+        if let Some(handle) = sandbox.proxy_handle.as_ref() {
+            handle.unfence();
+        }
         sandbox.paused = false;
         Ok(())
     }
@@ -1052,6 +1058,7 @@ impl RuntimeControl for LinuxNamespaceRuntime {
             return Ok(());
         };
         if let Some(mut handle) = sandbox.proxy_handle.take() {
+            handle.fence();
             handle.shutdown();
         }
         if let Some(mut holder) = sandbox.holder.take() {
@@ -1060,6 +1067,22 @@ impl RuntimeControl for LinuxNamespaceRuntime {
         }
         let _ = fs::remove_dir_all(&sandbox.sandbox_dir);
         Ok(())
+    }
+
+    fn fence_egress(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
+        if let Some(sandbox) = self.sandboxes.get(id)
+            && let Some(handle) = sandbox.proxy_handle.as_ref()
+        {
+            handle.fence();
+        }
+        Ok(())
+    }
+
+    fn is_egress_fenced(&self, id: &SandboxId) -> bool {
+        self.sandboxes
+            .get(id)
+            .and_then(|sandbox| sandbox.proxy_handle.as_ref())
+            .is_some_and(ProxyServerHandle::is_fenced)
     }
 }
 

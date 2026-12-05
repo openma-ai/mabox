@@ -409,6 +409,12 @@ class MaboxClient(_BaseClientConfig):
     def rebalance_nodes(self, **options: Any) -> Dict[str, Any]:
         return self.request("POST", "/v1/nodes/rebalance", options)
 
+    def prewarm_nodes(self, **options: Any) -> Dict[str, Any]:
+        """Asynchronously pre-stages upcoming batch artifacts onto CHBL Home nodes (`POST /v1/nodes/prewarm`)."""
+        payload = dict(options)
+        payload.setdefault("tenant", self.tenant)
+        return self.request("POST", "/v1/nodes/prewarm", payload)
+
     def claim_pending(self) -> Dict[str, Any]:
         return self.request("POST", "/v1/nodes/claim-pending", {})
 
@@ -1102,6 +1108,7 @@ class Sandbox:
         ephemeral: Optional[bool] = None,
         checkpoint_durability: Optional[str] = None,
         disruption: Optional[str] = None,
+        affinity_key: Optional[str] = None,
         hard_ttl_ms: Optional[int] = None,
         lease_ttl_ms: Optional[int] = None,
         renewal_window_ms: int = 30_000,
@@ -1134,6 +1141,7 @@ class Sandbox:
             ephemeral=ephemeral,
             checkpoint_durability=checkpoint_durability,
             disruption=disruption,
+            affinity_key=affinity_key,
             network=network,
             secrets=secrets,
             mounts=mounts,
@@ -1735,6 +1743,12 @@ class AsyncMaboxClient(_BaseClientConfig):
 
     async def rebalance_nodes(self, **options: Any) -> Dict[str, Any]:
         return await self.request("POST", "/v1/nodes/rebalance", options)
+
+    async def prewarm_nodes(self, **options: Any) -> Dict[str, Any]:
+        """Asynchronously pre-stages upcoming batch artifacts onto CHBL Home nodes (`POST /v1/nodes/prewarm`)."""
+        payload = dict(options)
+        payload.setdefault("tenant", self.tenant)
+        return await self.request("POST", "/v1/nodes/prewarm", payload)
 
     async def claim_pending(self) -> Dict[str, Any]:
         return await self.request("POST", "/v1/nodes/claim-pending", {})
@@ -2432,6 +2446,7 @@ class AsyncSandbox:
         ephemeral: Optional[bool] = None,
         checkpoint_durability: Optional[str] = None,
         disruption: Optional[str] = None,
+        affinity_key: Optional[str] = None,
         hard_ttl_ms: Optional[int] = None,
         lease_ttl_ms: Optional[int] = None,
         renewal_window_ms: int = 30_000,
@@ -2464,6 +2479,7 @@ class AsyncSandbox:
             ephemeral=ephemeral,
             checkpoint_durability=checkpoint_durability,
             disruption=disruption,
+            affinity_key=affinity_key,
             network=network,
             secrets=secrets,
             mounts=mounts,

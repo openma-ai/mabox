@@ -1552,16 +1552,80 @@ pub enum DiskCloneMode {
     Reflink,
     /// Full byte copy fallback when the filesystem does not support reflinks.
     Copy,
+    /// Cross-filesystem or non-reflink userspace block-level `CoW` via `mabox-ublk`
+    /// (`pread` on immutable POSIX base + local sparse `NVMe` delta overlay).
+    UblkCow,
 }
 
 impl DiskCloneMode {
-    /// Returns the canonical telemetry label (`"reflink"` or `"copy"`).
+    /// Returns the canonical telemetry label (`"reflink"`, `"copy"`, or `"ublk_cow"`).
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Reflink => "reflink",
             Self::Copy => "copy",
+            Self::UblkCow => "ublk_cow",
         }
+    }
+}
+
+/// Automatic writable clone capability selection result.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WritableCloneStrategy {
+    /// Same-filesystem `FICLONE` / APFS `clonefile` O(1) reflink.
+    Reflink,
+    /// Cross-filesystem (or non-reflink) `mabox-ublk` read-write `CoW` block device.
+    UblkCow,
+    /// Local cached copy into `NVMe` + local `FICLONE` reflink fallback when `ublk` is unavailable.
+    CachedCopyThenReflink,
+}
+
+/// Returns `Some(true)` if `source` and `destination` (or `destination`'s nearest
+/// existing ancestor) reside on the same POSIX filesystem (`st_dev`), `Some(false)`
+/// if they reside on distinct filesystems, or `None` when device identity cannot be
+/// determined (e.g., non-Unix platforms or missing source).
+#[must_use]
+pub fn same_filesystem(source: &Path, destination: &Path) -> Option<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let src_dev = fs::metadata(source).ok()?.dev();
+        let mut dst_probe = destination;
+        loop {
+            if let Ok(meta) = fs::metadata(dst_probe) {
+                return Some(src_dev == meta.dev());
+            }
+            dst_probe = dst_probe.parent()?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (source, destination);
+        None
+    }
+}
+
+/// Selects the optimal writable rootfs clone strategy for `(base_source, destination)`
+/// given whether Linux `/dev/ublk-control` is available:
+/// 1. Same filesystem -> [`WritableCloneStrategy::Reflink`] (`FICLONE` / APFS `clonefile`).
+/// 2. Cross-filesystem + `ublk_available` -> [`WritableCloneStrategy::UblkCow`] (zero full-file copy,
+///    zero writes back to the read-only POSIX mount).
+/// 3. Cross-filesystem without `ublk` -> [`WritableCloneStrategy::CachedCopyThenReflink`].
+#[must_use]
+pub fn select_writable_clone_strategy(
+    base_source: &Path,
+    destination: &Path,
+    ublk_available: bool,
+) -> WritableCloneStrategy {
+    match same_filesystem(base_source, destination) {
+        Some(false) => {
+            if ublk_available {
+                WritableCloneStrategy::UblkCow
+            } else {
+                WritableCloneStrategy::CachedCopyThenReflink
+            }
+        }
+        Some(true) | None => WritableCloneStrategy::Reflink,
     }
 }
 
@@ -1572,21 +1636,37 @@ pub struct DiskCloneOutcome {
     pub bytes: u64,
 }
 
+/// Materialized writable rootfs handle returned by [`WritableCloneBackend::clone_writable_for_sandbox`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WritableLayerHandle {
+    /// Block device path (`/dev/ublkb<id>`) or regular file path attached to the microVM.
+    pub path: PathBuf,
+    pub outcome: DiskCloneOutcome,
+    /// When backed by a `mabox-ublk` `CoW` overlay, the path to the per-sandbox sparse delta file.
+    pub cow_overlay_path: Option<PathBuf>,
+    /// Read-only base path backing a `CoW` overlay (when applicable).
+    pub cow_base_path: Option<PathBuf>,
+}
+
 /// Lock-free telemetry counters for writable rootfs clone operations.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DiskCloneStatsSnapshot {
     pub reflink_hits: u64,
     pub copy_fallbacks: u64,
+    pub ublk_cow_hits: u64,
     pub reflink_bytes: u64,
     pub copy_bytes: u64,
+    pub ublk_cow_bytes: u64,
 }
 
 #[derive(Debug, Default)]
 struct DiskCloneStats {
     reflink_hits: AtomicU64,
     copy_fallbacks: AtomicU64,
+    ublk_cow_hits: AtomicU64,
     reflink_bytes: AtomicU64,
     copy_bytes: AtomicU64,
+    ublk_cow_bytes: AtomicU64,
 }
 
 impl DiskCloneStats {
@@ -1601,6 +1681,11 @@ impl DiskCloneStats {
                 self.copy_fallbacks.fetch_add(1, Ordering::Relaxed);
                 self.copy_bytes.fetch_add(outcome.bytes, Ordering::Relaxed);
             }
+            DiskCloneMode::UblkCow => {
+                self.ublk_cow_hits.fetch_add(1, Ordering::Relaxed);
+                self.ublk_cow_bytes
+                    .fetch_add(outcome.bytes, Ordering::Relaxed);
+            }
         }
     }
 
@@ -1608,14 +1693,17 @@ impl DiskCloneStats {
         DiskCloneStatsSnapshot {
             reflink_hits: self.reflink_hits.load(Ordering::Relaxed),
             copy_fallbacks: self.copy_fallbacks.load(Ordering::Relaxed),
+            ublk_cow_hits: self.ublk_cow_hits.load(Ordering::Relaxed),
             reflink_bytes: self.reflink_bytes.load(Ordering::Relaxed),
             copy_bytes: self.copy_bytes.load(Ordering::Relaxed),
+            ublk_cow_bytes: self.ublk_cow_bytes.load(Ordering::Relaxed),
         }
     }
 }
 
 /// Pluggable block/filesystem copy-on-write backend for materializing private
-/// writable rootfs files from immutable CAS base images.
+/// writable rootfs files from immutable base images (CAS blobs or read-only
+/// cross-FS POSIX `.ext4` files).
 #[allow(clippy::missing_errors_doc)]
 pub trait WritableCloneBackend: Send + Sync + fmt::Debug {
     /// Clones `base_source` into a private writable file at `destination`.
@@ -1628,13 +1716,129 @@ pub trait WritableCloneBackend: Send + Sync + fmt::Debug {
         destination: &Path,
         sync: bool,
     ) -> Result<DiskCloneOutcome, StorageError>;
+
+    /// Materializes a private writable rootfs handle for `sandbox_id` from
+    /// `base_source`, optionally returning a live `mabox-ublk` block device
+    /// path instead of copying across filesystems.
+    fn clone_writable_for_sandbox(
+        &self,
+        sandbox_id: &str,
+        base_source: &Path,
+        destination: &Path,
+        sync: bool,
+    ) -> Result<WritableLayerHandle, StorageError> {
+        let _ = sandbox_id;
+        let outcome = self.clone_writable(base_source, destination, sync)?;
+        Ok(WritableLayerHandle {
+            path: destination.to_path_buf(),
+            outcome,
+            cow_overlay_path: None,
+            cow_base_path: None,
+        })
+    }
+
+    /// Exports coalesced dirty `(offset_bytes, length_bytes)` extents for an
+    /// active `CoW` block device so snapshot/checkpoint creation can pack only
+    /// modified blocks without reading the full base image.
+    fn export_cow_dirty_extents(
+        &self,
+        _writable_path: &Path,
+    ) -> Option<(PathBuf, Vec<(u64, u64)>)> {
+        None
+    }
+
+    /// Releases and cleans up an active `CoW` block device and its sparse
+    /// overlay file for `writable_path`. Returns `true` if a live device was released.
+    fn release_cow_device(&self, _writable_path: &Path) -> bool {
+        false
+    }
+
+    /// Number of currently mounted `CoW` block devices owned by this backend.
+    fn active_cow_device_count(&self) -> usize {
+        0
+    }
+}
+
+/// Caches one read-only cross-FS `.ext4` source into `cache_dir` atomically
+/// (zero writes to `base_source`) so subsequent sandboxes on the same node get
+/// O(1) local `FICLONE` reflinks when `/dev/ublk-control` is unavailable.
+///
+/// # Errors
+///
+/// Returns [`StorageError::Io`] if reading `base_source` or creating the cache
+/// file fails.
+pub fn ensure_cached_local_base_copy(
+    base_source: &Path,
+    cache_dir: &Path,
+) -> Result<PathBuf, StorageError> {
+    let canonical = fs::canonicalize(base_source).unwrap_or_else(|_| base_source.to_path_buf());
+    let meta = fs::metadata(&canonical).map_err(StorageError::Io)?;
+    let size = meta.len();
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
+        .map_or(0_u128, |d| d.as_nanos());
+
+    let mut hasher = Sha256::new();
+    hasher.update(canonical.to_string_lossy().as_bytes());
+    hasher.update(b":");
+    hasher.update(&size.to_le_bytes());
+    hasher.update(b":");
+    hasher.update(&mtime_nanos.to_le_bytes());
+    let key = hex_encode(&hasher.finalize());
+
+    fs::create_dir_all(cache_dir).map_err(StorageError::Io)?;
+    let cached_path = cache_dir.join(format!("{key}.ext4"));
+    if let Ok(existing) = fs::metadata(&cached_path)
+        && existing.is_file()
+        && existing.len() == size
+    {
+        return Ok(cached_path);
+    }
+
+    let tmp_path = temp_sibling(&cached_path);
+    let copy_res = (|| -> io::Result<()> {
+        let mut src = File::open(&canonical)?;
+        let mut dst = File::create(&tmp_path)?;
+        io::copy(&mut src, &mut dst)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = dst.metadata()?.permissions();
+            perms.set_mode(0o444);
+            fs::set_permissions(&tmp_path, perms)?;
+        }
+        fs::rename(&tmp_path, &cached_path)?;
+        Ok(())
+    })();
+    if let Err(err) = copy_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(StorageError::Io(err));
+    }
+    Ok(cached_path)
 }
 
 /// Default [`WritableCloneBackend`] that attempts kernel `FICLONE` / APFS
-/// `clonefile` first and falls back to `fs::copy` only on unsupported or
-/// cross-device filesystems.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ReflinkWritableCloneBackend;
+/// `clonefile` first and falls back to `fs::copy` (or cached local copy + local
+/// `FICLONE` when `cache_dir` is configured) on unsupported or cross-device
+/// filesystems.
+#[derive(Clone, Debug, Default)]
+pub struct ReflinkWritableCloneBackend {
+    cross_fs_cache_dir: Option<PathBuf>,
+}
+
+impl ReflinkWritableCloneBackend {
+    /// Creates a reflink clone backend with an optional local `NVMe` cache directory
+    /// used to stage cross-FS read-only bases once so subsequent sandboxes clone
+    /// in O(1) via local `FICLONE`.
+    #[must_use]
+    pub fn with_cross_fs_cache_dir(cache_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            cross_fs_cache_dir: Some(cache_dir.into()),
+        }
+    }
+}
 
 impl WritableCloneBackend for ReflinkWritableCloneBackend {
     fn clone_writable(
@@ -1651,7 +1855,14 @@ impl WritableCloneBackend for ReflinkWritableCloneBackend {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(StorageError::Io(error)),
         }
-        let (mode, bytes) = match reflink_copy::reflink(base_source, destination) {
+        let effective_source = if same_filesystem(base_source, destination) == Some(false)
+            && let Some(cache_dir) = &self.cross_fs_cache_dir
+        {
+            ensure_cached_local_base_copy(base_source, cache_dir)?
+        } else {
+            base_source.to_path_buf()
+        };
+        let (mode, bytes) = match reflink_copy::reflink(&effective_source, destination) {
             Ok(()) => {
                 let bytes = fs::metadata(destination).map_err(StorageError::Io)?.len();
                 (DiskCloneMode::Reflink, bytes)
@@ -1668,7 +1879,7 @@ impl WritableCloneBackend for ReflinkWritableCloneBackend {
             }
             Err(_) => {
                 let _ = fs::remove_file(destination);
-                let bytes = fs::copy(base_source, destination).map_err(StorageError::Io)?;
+                let bytes = fs::copy(&effective_source, destination).map_err(StorageError::Io)?;
                 (DiskCloneMode::Copy, bytes)
             }
         };
@@ -1703,6 +1914,80 @@ impl WritableCloneBackend for ReflinkWritableCloneBackend {
     }
 }
 
+/// Attempts an instant kernel copy-on-write reflink (`FICLONE` / APFS `clonefile`)
+/// WITHOUT falling back to a full byte copy. Returns `Ok(Some(outcome))` on
+/// success, `Ok(None)` when the underlying filesystem does not support reflinks
+/// or `base_source` and `destination` span different filesystems (`EXDEV`), and
+/// `Err` on permission/missing-source errors.
+///
+/// # Errors
+///
+/// Returns [`StorageError::Io`] on fatal filesystem errors.
+pub fn try_reflink_only(
+    base_source: &Path,
+    destination: &Path,
+    sync: bool,
+) -> Result<Option<DiskCloneOutcome>, StorageError> {
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent).map_err(StorageError::Io)?;
+    }
+    match fs::remove_file(destination) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(StorageError::Io(error)),
+    }
+    match reflink_copy::reflink(base_source, destination) {
+        Ok(()) => {
+            let bytes = fs::metadata(destination).map_err(StorageError::Io)?.len();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = fs::metadata(destination)
+                    .map_err(StorageError::Io)?
+                    .permissions();
+                if perms.mode() & 0o777 != 0o600 {
+                    perms.set_mode(0o600);
+                    fs::set_permissions(destination, perms).map_err(StorageError::Io)?;
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let mut perms = fs::metadata(destination)
+                    .map_err(StorageError::Io)?
+                    .permissions();
+                if perms.readonly() {
+                    perms.set_readonly(false);
+                    fs::set_permissions(destination, perms).map_err(StorageError::Io)?;
+                }
+            }
+            if sync {
+                File::open(destination)
+                    .map_err(StorageError::Io)?
+                    .sync_all()
+                    .map_err(StorageError::Io)?;
+            }
+            Ok(Some(DiskCloneOutcome {
+                mode: DiskCloneMode::Reflink,
+                bytes,
+            }))
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::AlreadyExists
+            ) =>
+        {
+            Err(StorageError::Io(error))
+        }
+        Err(_) => {
+            let _ = fs::remove_file(destination);
+            Ok(None)
+        }
+    }
+}
+
 /// Clones `source` to `destination` using OS copy-on-write (`clonefile` on
 /// APFS, `FICLONE` on XFS/Btrfs, block clone on `ReFS`) and falls back to a
 /// regular copy only when the filesystem does not support reflinks.
@@ -1712,7 +1997,7 @@ impl WritableCloneBackend for ReflinkWritableCloneBackend {
 /// Returns [`StorageError`] when `source` cannot be read or `destination`
 /// cannot be created.
 pub fn clone_file_cow(source: &Path, destination: &Path) -> Result<DiskCloneOutcome, StorageError> {
-    ReflinkWritableCloneBackend.clone_writable(source, destination, false)
+    ReflinkWritableCloneBackend::default().clone_writable(source, destination, false)
 }
 
 /// Attempts a zero-copy `O(1)` directory `CoW` clone (`clonefile(2)` on macOS
@@ -4532,6 +4817,7 @@ impl LayerStore {
         let root = root.into();
         let (verified_cache, source_import_cache) = Self::load_verified_index(&root);
         let template_protected = Self::load_template_protected(&root);
+        let cross_fs_cache = root.join("cross-fs-cache");
         Self {
             root,
             config,
@@ -4544,7 +4830,9 @@ impl LayerStore {
             remote_prefetch_chunks: DEFAULT_REMOTE_PREFETCH_CHUNKS,
             remote_eager_prefetch_mib: 0,
             remote: None,
-            clone_backend: Arc::new(ReflinkWritableCloneBackend),
+            clone_backend: Arc::new(ReflinkWritableCloneBackend::with_cross_fs_cache_dir(
+                cross_fs_cache,
+            )),
             clone_stats: Arc::new(DiskCloneStats::default()),
             layout_ready: Arc::new(AtomicBool::new(false)),
             reflink_support: Arc::new(AtomicU8::new(0)),
@@ -4597,6 +4885,7 @@ impl LayerStore {
         let root = root.into();
         let (verified_cache, source_import_cache) = Self::load_verified_index(&root);
         let template_protected = Self::load_template_protected(&root);
+        let cross_fs_cache = root.join("cross-fs-cache");
         Self {
             root,
             config,
@@ -4609,7 +4898,9 @@ impl LayerStore {
             remote_prefetch_chunks: DEFAULT_REMOTE_PREFETCH_CHUNKS,
             remote_eager_prefetch_mib: 0,
             remote: Some(remote),
-            clone_backend: Arc::new(ReflinkWritableCloneBackend),
+            clone_backend: Arc::new(ReflinkWritableCloneBackend::with_cross_fs_cache_dir(
+                cross_fs_cache,
+            )),
             clone_stats: Arc::new(DiskCloneStats::default()),
             layout_ready: Arc::new(AtomicBool::new(false)),
             reflink_support: Arc::new(AtomicU8::new(0)),
@@ -6551,6 +6842,186 @@ impl LayerStore {
         })
     }
 
+    /// Creates a private writable rootfs handle directly from any read-only
+    /// POSIX `.ext4` path (`base_source`) through the configured
+    /// [`WritableCloneBackend`]:
+    /// - Same-filesystem -> O(1) `FICLONE` / APFS reflink.
+    /// - Cross-filesystem + `mabox-ublk` -> zero-copy `ublk` `CoW` block device
+    ///   backed by `pread` on `base_source` and a local `NVMe` sparse delta overlay.
+    /// - Fallback without `ublk` -> atomic cached local copy + local `FICLONE`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if `sandbox_id` is invalid or materializing the
+    /// writable rootfs fails.
+    pub fn create_writable_layer_from_path(
+        &self,
+        sandbox_id: &str,
+        base_source: &Path,
+        sync: bool,
+    ) -> Result<WritableLayerHandle, StorageError> {
+        validate_component(sandbox_id)?;
+        let destination = self.writable_path(sandbox_id);
+        let handle = self.clone_backend.clone_writable_for_sandbox(
+            sandbox_id,
+            base_source,
+            &destination,
+            sync,
+        )?;
+        self.clone_stats.record(handle.outcome);
+        Ok(handle)
+    }
+
+    /// Ensures a cross-FS read-only `.ext4` file is cached locally under
+    /// `<storage_root>/cross-fs-cache/` (read-only copy; zero writes to `base_source`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Io`] on I/O failure.
+    pub fn ensure_cross_fs_cached_copy(&self, base_source: &Path) -> Result<PathBuf, StorageError> {
+        ensure_cached_local_base_copy(base_source, &self.root.join("cross-fs-cache"))
+    }
+
+    /// Returns `(overlay_path, dirty_extents)` if `writable_path` is backed by
+    /// an active `mabox-ublk` `CoW` block device.
+    #[must_use]
+    pub fn export_cow_dirty_extents(
+        &self,
+        writable_path: &Path,
+    ) -> Option<(PathBuf, Vec<(u64, u64)>)> {
+        self.clone_backend.export_cow_dirty_extents(writable_path)
+    }
+
+    /// Releases and cleans up any active `mabox-ublk` `CoW` block device and
+    /// sparse overlay associated with `writable_path`.
+    #[must_use]
+    pub fn release_writable_layer(&self, writable_path: &Path) -> bool {
+        self.clone_backend.release_cow_device(writable_path)
+    }
+
+    /// Returns the number of currently mounted `CoW` block devices owned by the
+    /// configured [`WritableCloneBackend`].
+    #[must_use]
+    pub fn active_cow_device_count(&self) -> usize {
+        self.clone_backend.active_cow_device_count()
+    }
+
+    /// Commits a checkpoint locally directly from a `mabox-ublk` `CoW` sparse
+    /// overlay's coalesced `dirty_ranges` without reading or copying the base
+    /// `.ext4` image. When `local_only` is `true` (or no writable remote store
+    /// is configured), skips remote upload WAL creation (zero OSS writes).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if identifiers are invalid or packing fails.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn commit_checkpoint_from_cow_extents_with_options(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        base: &BlobRef,
+        overlay_path: &Path,
+        dirty_ranges: &[(u64, u64)],
+        snapshot_path: &Path,
+        memory_path: &Path,
+        runtime_compat: Option<RuntimeCompatFingerprint>,
+        local_only: bool,
+    ) -> Result<CheckpointLocalCommit, StorageError> {
+        validate_component(sandbox_id)?;
+        validate_component(checkpoint_id)?;
+        self.ensure_layout()?;
+
+        let mut temp_cleanup = TempFileCleanup::default();
+        let mut local_pins: Vec<Digest> = Vec::new();
+        let enqueue_remote = !local_only && self.has_remote();
+
+        let commit_res = (|| -> Result<CheckpointLocalCommit, StorageError> {
+            let imported_writable =
+                self.import_cow_overlay_delta_unlocked(base, overlay_path, dirty_ranges)?;
+            temp_cleanup.track(imported_writable.packed_precompressed_source.clone());
+            if enqueue_remote
+                && let Some(packed) = imported_writable
+                    .writable_delta
+                    .as_ref()
+                    .and_then(|d| d.packed_blob.as_ref())
+            {
+                self.pin_upload_digests(std::slice::from_ref(&packed.digest));
+                local_pins.push(packed.digest.clone());
+            }
+
+            let vm_state = self.put_immutable_file_unlocked_with_remote(snapshot_path, false)?;
+            temp_cleanup.track(vm_state.precompressed_source.clone());
+            if enqueue_remote {
+                self.pin_upload_digests(std::slice::from_ref(&vm_state.blob.digest));
+                local_pins.push(vm_state.blob.digest.clone());
+            }
+
+            let memory =
+                self.put_immutable_file_unlocked_with_options(memory_path, false, false)?;
+            temp_cleanup.track(memory.precompressed_source.clone());
+            if enqueue_remote {
+                self.pin_upload_digests(std::slice::from_ref(&memory.blob.digest));
+                local_pins.push(memory.blob.digest.clone());
+            }
+
+            let manifest = CheckpointManifest {
+                schema_version: MANIFEST_SCHEMA_VERSION,
+                sandbox_id: sandbox_id.to_owned(),
+                checkpoint_id: checkpoint_id.to_owned(),
+                base_layer: base.clone(),
+                writable_layer: imported_writable.writable_layer,
+                writable_delta: imported_writable.writable_delta,
+                vm_state: vm_state.blob,
+                memory: memory.blob,
+                memory_chunk_index: None,
+                memory_layers: Vec::new(),
+                runtime_compat: runtime_compat.or_else(|| self.default_runtime_compat.clone()),
+                created_at_unix_ms: unix_now_ms(),
+            };
+            let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
+            write_atomic(&self.manifest_path(sandbox_id, checkpoint_id), &encoded)?;
+
+            let pending_upload = if enqueue_remote {
+                let blobs = manifest_digests(&manifest);
+                self.pin_upload_digests(&blobs);
+                self.unpin_upload_digests(&local_pins);
+                local_pins.clone_from(&blobs);
+                let writable_bytes = manifest
+                    .writable_delta
+                    .as_ref()
+                    .and_then(|d| d.packed_blob.as_ref())
+                    .map_or(0, |b| b.bytes);
+                let estimated_bytes = manifest
+                    .vm_state
+                    .bytes
+                    .saturating_add(manifest.memory.bytes)
+                    .saturating_add(writable_bytes);
+                let pending = PendingRemoteUpload {
+                    sandbox_id: sandbox_id.to_owned(),
+                    checkpoint_id: checkpoint_id.to_owned(),
+                    blobs,
+                    estimated_bytes,
+                    needs_memory_chunk_index: self.chunked_lazy_memory,
+                    enqueued_at_unix_ms: unix_now_ms(),
+                };
+                self.write_pending_remote_upload(&pending)?;
+                Some(pending)
+            } else {
+                None
+            };
+            Ok(CheckpointLocalCommit {
+                manifest,
+                pending_upload,
+            })
+        })();
+
+        drop(temp_cleanup);
+        if commit_res.is_err() && !local_pins.is_empty() && enqueue_remote {
+            self.unpin_upload_digests(&local_pins);
+        }
+        commit_res
+    }
+
     fn writable_remote(&self) -> Option<&Arc<dyn ArtifactBackend>> {
         self.remote
             .as_ref()
@@ -7293,7 +7764,7 @@ impl LayerStore {
     ///
     /// # Errors
     ///
-    /// Returns [`StorageError::NotFound`] if the local manifest was deleted, or
+    /// Returns [`StorageError::ManifestNotFound`] if the local manifest was deleted, or
     /// any I/O / remote publish error.
     #[allow(clippy::too_many_lines)]
     pub fn publish_checkpoint_remote(
@@ -16134,8 +16605,11 @@ mod tests {
             } else {
                 self.sync_false_calls.fetch_add(1, AtomicOrdering::Relaxed);
             }
-            let outcome =
-                ReflinkWritableCloneBackend.clone_writable(base_source, destination, sync)?;
+            let outcome = ReflinkWritableCloneBackend::default().clone_writable(
+                base_source,
+                destination,
+                sync,
+            )?;
             Ok(DiskCloneOutcome {
                 mode: self.mode,
                 bytes: outcome.bytes,

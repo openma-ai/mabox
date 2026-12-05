@@ -443,6 +443,7 @@ struct WorkerShared<T> {
     ingress_registry: Option<Arc<WorkerIngressRegistry>>,
     on_edge_tunnel_addrs: Option<Arc<dyn Fn(Vec<String>) + Send + Sync>>,
     active_fences: Arc<StdMutex<HashMap<String, ActiveSandboxFence>>>,
+    warmed_affinity_keys: Arc<StdMutex<HashSet<String>>>,
     peer_hints: Option<mabox_storage::PeerHintDirectory>,
     metrics: Option<Arc<NodeMetrics>>,
 }
@@ -470,6 +471,7 @@ impl<T: Clone> Clone for WorkerShared<T> {
             ingress_registry: self.ingress_registry.clone(),
             on_edge_tunnel_addrs: self.on_edge_tunnel_addrs.clone(),
             active_fences: Arc::clone(&self.active_fences),
+            warmed_affinity_keys: Arc::clone(&self.warmed_affinity_keys),
             peer_hints: self.peer_hints.clone(),
             metrics: self.metrics.clone(),
         }
@@ -686,6 +688,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             }
             initial
         })),
+        warmed_affinity_keys: Arc::new(StdMutex::new(HashSet::new())),
         peer_hints: config.peer_hints.clone(),
         metrics: config.metrics.clone(),
     };
@@ -925,11 +928,19 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             });
         }
 
-        if artifact_scanner.is_enabled() && shared.cache_scan_dirty.swap(false, Ordering::AcqRel) {
-            let scanner = artifact_scanner.clone();
-            if let Ok(scanned) = tokio::task::spawn_blocking(move || scanner.scan()).await {
-                cached_artifacts = scanned;
+        if shared.cache_scan_dirty.swap(false, Ordering::AcqRel) {
+            let mut merged = if artifact_scanner.is_enabled() {
+                let scanner = artifact_scanner.clone();
+                tokio::task::spawn_blocking(move || scanner.scan())
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            if let Ok(guard) = shared.warmed_affinity_keys.lock() {
+                merged.extend(guard.iter().cloned());
             }
+            cached_artifacts = mabox_control::normalize_cached_artifacts(merged);
         }
 
         // Arm wakeup notifiers BEFORE polling so no wakeup can be missed.
@@ -1546,10 +1557,12 @@ fn dispatch_batch<T: ControlTransport>(
                 format!("{}/{}", g.source_sandbox, g.checkpoint_id)
             });
         let op_id = format!(
-            "artifact-prewarm:{}:{}:{}:{}",
+            "artifact-prewarm:{}:{}:{}:{}:{}:{}",
             prewarm.tenant,
             prewarm.template_id,
             prewarm.rootfs_digest.as_deref().unwrap_or(""),
+            prewarm.rootfs_path.as_deref().unwrap_or(""),
+            prewarm.affinity_key.as_deref().unwrap_or(""),
             golden_key
         );
         let inserted = shared
@@ -1569,17 +1582,12 @@ fn dispatch_batch<T: ControlTransport>(
     dispatched_new
 }
 
+#[allow(clippy::too_many_lines)]
 async fn execute_artifact_prewarm_dispatch<T: ControlTransport>(
     ctx: WorkerShared<T>,
     prewarm: mabox_control::NodeArtifactPrewarmDispatch,
     op_id: String,
 ) {
-    let Some(storage) = ctx.layer_store.clone() else {
-        if let Ok(mut guard) = ctx.in_flight.lock() {
-            guard.remove(&op_id);
-        }
-        return;
-    };
     let Ok(_permit) = ctx.prewarm_sem.clone().acquire_owned().await else {
         if let Ok(mut guard) = ctx.in_flight.lock() {
             guard.remove(&op_id);
@@ -1595,25 +1603,91 @@ async fn execute_artifact_prewarm_dispatch<T: ControlTransport>(
         .golden_snapshot
         .as_ref()
         .map(|g| (g.source_sandbox.clone(), g.checkpoint_id.clone()));
+    if !prewarm.peer_hints.is_empty()
+        && let Some(hints) = &ctx.peer_hints
+    {
+        if let Some(digest) = &rootfs_digest {
+            hints.register_blob_peers(digest, &prewarm.peer_hints);
+        }
+        if let Some((src, ckpt)) = &golden {
+            hints.register_checkpoint_peers(src, ckpt, &prewarm.peer_hints);
+        }
+    }
+
+    let rootfs_path = prewarm
+        .rootfs_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let affinity_key = prewarm
+        .affinity_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
     let include_memory = prewarm.include_memory;
     let template_id = prewarm.template_id.clone();
     let reason = prewarm.reason.clone();
     let node_id = ctx.node_id.clone();
     let log_prefix = ctx.log_prefix;
+    let storage_opt = ctx.layer_store.clone();
+    let cloud_only = ctx.cloud_only;
+    let cloud_artifact_rootfs = ctx.cloud_artifact_rootfs.clone();
+    let allowed_rootfs_dirs = ctx.allowed_rootfs_dirs.clone();
 
-    let res = tokio::task::spawn_blocking(move || {
-        storage.prewarm_template_artifacts(
-            rootfs_digest.as_ref(),
-            golden
-                .as_ref()
-                .map(|(sb, ckpt)| (sb.as_str(), ckpt.as_str())),
-            include_memory,
-        )
-    })
-    .await;
-
-    match res {
-        Ok(Ok(report)) => {
+    let res = tokio::task::spawn_blocking(move || -> Result<Vec<String>, String> {
+        let mut warmed_keys: Vec<String> = Vec::new();
+        if let Some(path_str) = &rootfs_path {
+            let p = std::path::Path::new(path_str);
+            let has_traversal = path_str == "/"
+                || !p.is_absolute()
+                || p.components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir));
+            if has_traversal {
+                return Err(format!("rejected invalid prewarm rootfs_path {path_str:?}"));
+            }
+            let allowed_exact = path_str == &cloud_artifact_rootfs;
+            let allowed_dir =
+                mabox_control::is_path_in_allowed_rootfs_dirs(path_str, &allowed_rootfs_dirs);
+            if (cloud_only || !allowed_rootfs_dirs.is_empty()) && !allowed_exact && !allowed_dir {
+                return Err(format!(
+                    "rejected prewarm rootfs_path {path_str:?} outside MABOX_ALLOWED_ROOTFS_DIRS"
+                ));
+            }
+            // Read-only prefix warm (up to 256 KiB metadata/superblock) into OS page cache;
+            // NEVER opens the shared POSIX base file for writing.
+            let mut file = std::fs::File::open(p)
+                .map_err(|e| format!("open prewarm rootfs_path {path_str:?}: {e}"))?;
+            let mut scratch = vec![0_u8; 256 * 1024];
+            let _ = std::io::Read::read(&mut file, &mut scratch);
+            if let Some(storage) = &storage_opt {
+                let writable_root = storage.root().join("writable");
+                if mabox_storage::select_writable_clone_strategy(
+                    p,
+                    &writable_root,
+                    mabox_ublk::is_ublk_supported(),
+                ) == mabox_storage::WritableCloneStrategy::CachedCopyThenReflink
+                {
+                    let _ = storage.ensure_cross_fs_cached_copy(p);
+                }
+            }
+            if let Some(path_key) = mabox_control::format_rootfs_path_affinity_key(path_str) {
+                warmed_keys.push(path_key);
+            }
+        }
+        if (rootfs_digest.is_some() || golden.is_some())
+            && let Some(storage) = &storage_opt
+        {
+            let report = storage
+                .prewarm_template_artifacts(
+                    rootfs_digest.as_ref(),
+                    golden
+                        .as_ref()
+                        .map(|(sb, ckpt)| (sb.as_str(), ckpt.as_str())),
+                    include_memory,
+                )
+                .map_err(|e| e.to_string())?;
             tracing::info!(
                 component = log_prefix,
                 node_id = %node_id,
@@ -1625,26 +1699,52 @@ async fn execute_artifact_prewarm_dispatch<T: ControlTransport>(
                 memory_warmed = report.memory_warmed,
                 "completed background template artifact prewarm"
             );
+            if let Some(d) = &rootfs_digest {
+                warmed_keys.push(format!("cas:{}", d.as_str()));
+            }
+            if let Some((sb, ckpt)) = &golden {
+                warmed_keys.push(mabox_control::format_checkpoint_affinity_key(sb, ckpt));
+            }
+        }
+        if let Some(key) = affinity_key {
+            warmed_keys.push(key);
+        }
+        Ok(warmed_keys)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(warmed_keys)) => {
+            if !warmed_keys.is_empty()
+                && let Ok(mut guard) = ctx.warmed_affinity_keys.lock()
+            {
+                if guard.len() > mabox_control::MAX_NODE_CACHED_ARTIFACTS {
+                    guard.clear();
+                }
+                for key in warmed_keys {
+                    guard.insert(key);
+                }
+            }
             ctx.cache_scan_dirty.store(true, Ordering::Release);
             ctx.op_done_notify.notify_one();
         }
         Ok(Err(error)) => {
             tracing::warn!(
                 component = log_prefix,
-                node_id = %node_id,
-                template_id = %template_id,
-                reason = %reason,
+                node_id = %ctx.node_id,
+                template_id = %prewarm.template_id,
+                reason = %prewarm.reason,
                 error = %error,
-                "background template artifact prewarm failed"
+                "background artifact prewarm failed"
             );
         }
         Err(join_error) => {
             tracing::warn!(
                 component = log_prefix,
-                node_id = %node_id,
-                template_id = %template_id,
+                node_id = %ctx.node_id,
+                template_id = %prewarm.template_id,
                 error = %join_error,
-                "background template artifact prewarm task panicked"
+                "background artifact prewarm task panicked"
             );
         }
     }

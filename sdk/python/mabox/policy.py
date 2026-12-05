@@ -258,6 +258,7 @@ def build_policy_wire(
     ephemeral: Optional[bool] = None,
     checkpoint_durability: Optional[str] = None,
     disruption: Optional[str] = None,
+    affinity_key: Optional[str] = None,
     network: Optional[Mapping[str, Any]] = None,
     secrets: Optional[Mapping[str, SecretConfig]] = None,
     mounts: Optional[Mapping[str, MountConfig]] = None,
@@ -278,6 +279,8 @@ def build_policy_wire(
         policy["checkpoint_durability"] = checkpoint_durability
     if disruption:
         policy["disruption"] = disruption
+    if affinity_key:
+        policy["affinity_key"] = affinity_key
     if autopause:
         enabled = bool(autopause.get("enabled", True))
         default_idle = 60_000 if enabled else 0

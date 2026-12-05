@@ -383,6 +383,14 @@ backends (PostgreSQL 17, SQLite, Fjall LSM, and File/Memory):
     `migration_transport` (`auto` | `peer` | `remote`, defaulting to
     `MABOX_MIGRATION_TRANSPORT=auto`) for zero-OSS peer live migration with automatic
     fenced rollback on target restore failure.
+  - `POST /v1/nodes/prewarm` asynchronously pre-stages batch items (`template_id`,
+    `image_ref` as `cas://<sha256>` or allowlisted POSIX `.ext4` path, and/or
+    `affinity_key`) onto deterministic CHBL Home nodes before RL rollout batches
+    start, enforcing `MABOX_ALLOWED_ROOTFS_DIRS` against path traversal/escapes.
+  - `SandboxPolicy.affinity_key` (and allowlisted POSIX `.ext4` `image_ref` paths)
+    participate in bounded-load consistent hashing (CHBL) across `POST /v1/schedule`
+    and `assign` (`node_id: "auto"`) so repeated/concurrent rollouts converge onto
+    warm nodes while spilling smoothly when capacity bounds are reached.
   - `POST /v1/node/poll` supports `reattach_mode: "verified_shims"` for Track A
     `mabox-vm-shim` zero-pause agent handover, preserving live sandboxes with exact
     `(generation, fence_token)` while failing closed on any unverified sandbox.

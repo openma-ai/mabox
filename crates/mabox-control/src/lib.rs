@@ -72,9 +72,10 @@ pub use migrations::{
 };
 pub use normalized_postgres::{NormalizedPostgresStore, PersistedEdge};
 pub use prewarm::{
-    ArtifactPrewarmHub, InFlightAffinityHub, TemplateHeatTracker, TemplatePrewarmPlan,
-    TemplatePrewarmRequest, TemplatePrewarmResponse, desired_auto_prewarm_replicas,
-    plan_template_prewarm,
+    ArtifactPrewarmHub, BatchPrewarmItem, BatchPrewarmItemPlan, BatchPrewarmItemReport,
+    BatchPrewarmRequest, BatchPrewarmResponse, InFlightAffinityHub, TemplateHeatTracker,
+    TemplatePrewarmPlan, TemplatePrewarmRequest, TemplatePrewarmResponse,
+    desired_auto_prewarm_replicas, plan_batch_prewarm_item, plan_template_prewarm,
 };
 pub use quotas::{
     DEFAULT_EGRESS_QUOTA_WINDOW_MS, RateLimitExceeded, TenantQuotaLimits, TenantQuotaUsage,
@@ -607,7 +608,7 @@ pub struct SandboxPolicy {
     /// [`Self::pool`] has no healthy headroom (e.g. a fast-boot VM pool
     /// absorbing `0 -> N` bursts or Spot preemption surges while bare-metal
     /// hosts provision). Scheduling always prefers [`Self::pool`] first, and
-    /// [`HybridTierPolicy`] smoothly drains spilled sandboxes back once
+    /// `HybridTierPolicy` smoothly drains spilled sandboxes back once
     /// [`Self::pool`] becomes healthy.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fallback_pools: Vec<String>,
@@ -662,6 +663,12 @@ pub struct SandboxPolicy {
     /// this sandbox onto a worker node (ADR-012).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_compat_class: Option<String>,
+    /// Optional task/batch placement affinity key (e.g., RL `task_id` or
+    /// dataset shard) routed via bounded-load consistent hashing (CHBL) so
+    /// concurrent rollouts for the same task converge onto warm node(s) within
+    /// physical capacity bounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affinity_key: Option<String>,
     /// Optional user-defined metadata labels for filtering via
     /// `GET /v1/sandboxes?label=key=value` (max 32 labels).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -805,6 +812,7 @@ impl Default for SandboxPolicy {
             ephemeral: false,
             checkpoint_durability: CheckpointDurability::Remote,
             required_compat_class: None,
+            affinity_key: None,
             labels: BTreeMap::new(),
         }
     }
@@ -976,6 +984,18 @@ impl SandboxPolicy {
         }
         if let Some(template) = &self.template {
             validate_template_id(template)?;
+        }
+        if let Some(raw_affinity) = &self.affinity_key {
+            let trimmed = raw_affinity.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 200
+                || trimmed.bytes().any(|b| b.is_ascii_control())
+            {
+                return Err(ControlError::InvalidSpec(
+                    "policy.affinity_key must be non-empty, <= 200 bytes, and contain no control characters"
+                        .to_owned(),
+                ));
+            }
         }
         if let Some(golden) = &self.template_snapshot
             && (golden.source_sandbox.trim().is_empty()
@@ -3970,6 +3990,64 @@ pub fn format_cas_affinity_key(image_or_digest: &str) -> Option<String> {
     }
 }
 
+/// Formats a canonical task/batch sticky-placement affinity key (`affinity:<key>`)
+/// for CHBL routing (e.g. RL `task_id` / GRPO rollout groups).
+#[must_use]
+pub fn format_task_affinity_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    let key = if trimmed.starts_with("affinity:")
+        || trimmed.starts_with("cp:")
+        || trimmed.starts_with("cas:")
+        || trimmed.starts_with("path:")
+        || trimmed.starts_with("tmpl:")
+    {
+        trimmed.to_owned()
+    } else {
+        format!("affinity:{trimmed}")
+    };
+    if key.len() <= MAX_AFFINITY_KEY_BYTES {
+        Some(key)
+    } else {
+        // Deterministically fold overly long keys to stay within MAX_AFFINITY_KEY_BYTES.
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in key.as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        Some(format!("affinity:h{h:016x}"))
+    }
+}
+
+/// Formats a canonical cache-affinity key (`path:<normalized_path>`) for a
+/// direct POSIX `.ext4` rootfs path (e.g. `/mnt/shared/swe/task-42.ext4`) so
+/// concurrent rollouts sharing the same base image converge onto the same CHBL
+/// Home nodes. Returns `None` for non-absolute paths or the generic `/rootfs.ext4`.
+#[must_use]
+pub fn format_rootfs_path_affinity_key(image_ref: &str) -> Option<String> {
+    let trimmed = image_ref.trim();
+    if !trimmed.starts_with('/')
+        || trimmed == "/"
+        || trimmed == "/rootfs.ext4"
+        || trimmed.bytes().any(|b| b.is_ascii_control())
+    {
+        return None;
+    }
+    let key = format!("path:{trimmed}");
+    if key.len() <= MAX_AFFINITY_KEY_BYTES {
+        Some(key)
+    } else {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in trimmed.as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        Some(format!("path:h{h:016x}"))
+    }
+}
+
 /// Sanitizes, sorts, deduplicates, and bounds a node's reported cached artifact
 /// affinity keys for deterministic heartbeat equality and bounded storage.
 #[must_use]
@@ -4135,8 +4213,22 @@ pub fn sandbox_preferred_artifacts(
         }
     }
 
+    if let Some(raw_affinity) = sandbox.policy.affinity_key.as_deref()
+        && let Some(task_key) = format_task_affinity_key(raw_affinity)
+    {
+        push_unique(task_key);
+    }
+
     if let Some(cas_key) = format_cas_affinity_key(&sandbox.spec.image_ref) {
         push_unique(cas_key);
+    } else if let Some(path_key) = format_rootfs_path_affinity_key(&sandbox.spec.image_ref) {
+        push_unique(path_key);
+    }
+
+    if let Some(tmpl_name) = sandbox.policy.template.as_deref()
+        && !tmpl_name.trim().is_empty()
+    {
+        push_unique(format!("tmpl:{}", tmpl_name.trim()));
     }
 
     for mount in &sandbox.policy.mounts {
@@ -4959,6 +5051,47 @@ impl ControlState {
         let mut out = Vec::new();
         for (_, _, _, _, addr) in candidates {
             if !out.iter().any(|existing: &String| existing == addr) {
+                out.push(addr.to_owned());
+                if out.len() >= MAX_PEER_HINTS {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns healthy same-pool peer artifact server URLs that advertise
+    /// `artifact_key` in their `cached_artifacts` inventory.
+    #[must_use]
+    pub fn healthy_peer_addrs_for_artifact(
+        &self,
+        artifact_key: &str,
+        pool: &str,
+        exclude_node_id: Option<&str>,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+    ) -> Vec<String> {
+        let target_pool = normalize_pool_id(pool);
+        let mut out = Vec::new();
+        for node in &self.nodes {
+            if exclude_node_id == Some(node.id.as_str())
+                || node.pool_id() != target_pool
+                || matches!(
+                    node.lifecycle_state,
+                    NodeLifecycleState::Drained | NodeLifecycleState::Retired
+                )
+            {
+                continue;
+            }
+            if max_heartbeat_age_ms > 0
+                && now_unix_ms.saturating_sub(node.last_heartbeat_unix_ms) > max_heartbeat_age_ms
+            {
+                continue;
+            }
+            if let Some(addr) = node.peer_advertise_addr.as_deref()
+                && node.cached_artifacts.iter().any(|k| k == artifact_key)
+                && !out.iter().any(|existing: &String| existing == addr)
+            {
                 out.push(addr.to_owned());
                 if out.len() >= MAX_PEER_HINTS {
                     break;

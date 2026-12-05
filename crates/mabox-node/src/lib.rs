@@ -2105,15 +2105,19 @@ impl FirecrackerRuntime {
     /// Creates an empty Firecracker runtime backend.
     #[must_use]
     pub fn new(config: FirecrackerRuntimeConfig) -> Self {
-        let storage = LayerStore::with_config(
-            config.state_dir.join("storage"),
-            config.storage_config.clone(),
-        )
-        .with_max_memory_layers(config.max_memory_layers)
-        .with_chunked_lazy_memory(config.chunked_lazy_memory)
-        .with_chunked_lazy_rootfs(config.chunked_lazy_rootfs)
-        .with_remote_prefetch_chunks(config.remote_prefetch_chunks)
-        .with_remote_eager_prefetch_mib(config.remote_eager_prefetch_mib);
+        let storage_root = config.state_dir.join("storage");
+        let ublk_clone_backend: Arc<dyn mabox_storage::WritableCloneBackend> =
+            Arc::new(mabox_ublk::UblkCowWritableCloneBackend::new(
+                &storage_root,
+                mabox_ublk::DEFAULT_BASE_CACHE_MAX_BYTES,
+            ));
+        let storage = LayerStore::with_config(&storage_root, config.storage_config.clone())
+            .with_writable_clone_backend(ublk_clone_backend)
+            .with_max_memory_layers(config.max_memory_layers)
+            .with_chunked_lazy_memory(config.chunked_lazy_memory)
+            .with_chunked_lazy_rootfs(config.chunked_lazy_rootfs)
+            .with_remote_prefetch_chunks(config.remote_prefetch_chunks)
+            .with_remote_eager_prefetch_mib(config.remote_eager_prefetch_mib);
         storage_mounts::cleanup_stale_volume_staging_files(&storage);
         let tap_allocator = TapSlotAllocator::new(&config.tap_network.subnet_cidr)
             .unwrap_or_else(|_| TapSlotAllocator::default_subnet());
@@ -2147,8 +2151,14 @@ impl FirecrackerRuntime {
         backend: Arc<dyn ArtifactBackend>,
     ) -> Self {
         let storage_root = config.state_dir.join("storage");
+        let ublk_clone_backend: Arc<dyn mabox_storage::WritableCloneBackend> =
+            Arc::new(mabox_ublk::UblkCowWritableCloneBackend::new(
+                &storage_root,
+                mabox_ublk::DEFAULT_BASE_CACHE_MAX_BYTES,
+            ));
         let storage =
-            LayerStore::with_backend(storage_root, config.storage_config.clone(), backend)
+            LayerStore::with_backend(&storage_root, config.storage_config.clone(), backend)
+                .with_writable_clone_backend(ublk_clone_backend)
                 .with_max_memory_layers(config.max_memory_layers)
                 .with_chunked_lazy_memory(config.chunked_lazy_memory)
                 .with_chunked_lazy_rootfs(config.chunked_lazy_rootfs)
@@ -4140,6 +4150,7 @@ impl FirecrackerRuntime {
     }
 
     fn cleanup_writable_rootfs(&self, writable_rootfs: &Path) {
+        let _ = self.storage.release_writable_layer(writable_rootfs);
         if writable_rootfs.as_os_str().is_empty() || writable_rootfs.starts_with("/dev/") {
             return;
         }
@@ -4835,17 +4846,50 @@ impl RuntimeControl for FirecrackerRuntime {
             if !rootfs.is_file() {
                 return Err(FirecrackerRuntimeError::MissingRootfs(rootfs.to_owned()));
             }
-            let blob = self.resolve_or_import_base_rootfs(rootfs)?;
-            let writable = self
-                .storage
-                .create_writable_layer(id.as_str(), &blob.digest)
-                .map_err(FirecrackerRuntimeError::Storage)?;
+            let writable_root = self.storage.root().join("writable");
+            let cross_fs_ublk = policy.disk_size_mib.is_none()
+                && mabox_storage::select_writable_clone_strategy(
+                    rootfs,
+                    &writable_root,
+                    mabox_ublk::is_ublk_supported(),
+                ) == mabox_storage::WritableCloneStrategy::UblkCow;
+            let (blob, writable_path) = if cross_fs_ublk {
+                // Zero-copy cross-FS POSIX CoW via mabox-ublk: serves reads via
+                // read-only pread + bounded local cache and writes deltas to a
+                // per-sandbox sparse overlay on NVMe with ZERO full-file copy and
+                // ZERO writes back to the read-only POSIX mount.
+                let handle = self
+                    .storage
+                    .create_writable_layer_from_path(id.as_str(), rootfs, false)
+                    .map_err(FirecrackerRuntimeError::Storage)?;
+                let synth_digest = compute_posix_base_identity_digest(rootfs, handle.outcome.bytes);
+                let blob = BlobRef {
+                    digest: synth_digest,
+                    bytes: handle.outcome.bytes,
+                };
+                (blob, handle.path)
+            } else {
+                let effective_base =
+                    if mabox_storage::same_filesystem(rootfs, &writable_root) == Some(false) {
+                        self.storage
+                            .ensure_cross_fs_cached_copy(rootfs)
+                            .map_err(FirecrackerRuntimeError::Storage)?
+                    } else {
+                        rootfs.to_path_buf()
+                    };
+                let blob = self.resolve_or_import_base_rootfs(&effective_base)?;
+                let writable = self
+                    .storage
+                    .create_writable_layer(id.as_str(), &blob.digest)
+                    .map_err(FirecrackerRuntimeError::Storage)?;
+                (blob, writable.path)
+            };
             if let Err(error) = fs::create_dir_all(&sandbox_dir) {
                 let _ = self.storage.unpin_owner(id.as_str());
-                self.cleanup_writable_rootfs(&writable.path);
+                self.cleanup_writable_rootfs(&writable_path);
                 return Err(FirecrackerRuntimeError::Io(error));
             }
-            (blob, writable.path)
+            (blob, writable_path)
         };
         let mut needs_online_grow = false;
         if let Some(target_disk_mib) = policy.disk_size_mib {
@@ -5246,11 +5290,24 @@ impl RuntimeControl for FirecrackerRuntime {
             self.host_runtime_compat()
                 .with_vm_shape(spec_vcpu, spec_memory_mib, Some(tap_enabled));
         let commit_started_at = Instant::now();
-        let commit_result = if let Some((base_ref, overlay_path, dirty_extents)) = ublk_cow_snapshot
-        {
-            let local_commit = self
-                .storage
-                .commit_checkpoint_from_cow_extents_local_with_compat(
+        let cow_snapshot = ublk_cow_snapshot.or_else(|| {
+            self.storage.export_cow_dirty_extents(&writable_rootfs).map(
+                |(overlay_path, dirty_extents)| {
+                    let base_bytes = fs::metadata(&overlay_path).map_or(0, |m| m.len());
+                    (
+                        BlobRef {
+                            digest: base_layer.clone(),
+                            bytes: base_bytes,
+                        },
+                        overlay_path,
+                        dirty_extents,
+                    )
+                },
+            )
+        });
+        let commit_result = if let Some((base_ref, overlay_path, dirty_extents)) = cow_snapshot {
+            self.storage
+                .commit_checkpoint_from_cow_extents_with_options(
                     id.as_str(),
                     checkpoint.id.as_str(),
                     &base_ref,
@@ -5259,27 +5316,37 @@ impl RuntimeControl for FirecrackerRuntime {
                     &snapshot_path,
                     &mem_file_path,
                     Some(snapshot_compat),
-                );
-            local_commit.and_then(|commit| {
-                if local_only_checkpoint {
-                    Ok((commit.manifest, false))
-                } else if let Some(uploader) = self.upload_manager.as_ref() {
-                    let pending = if let Some(upload) = commit.pending_upload {
-                        uploader.enqueue(upload);
-                        true
+                    local_only_checkpoint,
+                )
+                .and_then(|commit| {
+                    if checkpoint.local_only {
+                        let digests = mabox_storage::manifest_digests(&commit.manifest);
+                        let _ = self.storage.pin_migration_checkpoint(
+                            id.as_str(),
+                            checkpoint.id.as_str(),
+                            &digests,
+                            Duration::from_secs(600),
+                        );
+                    }
+                    if local_only_checkpoint {
+                        Ok((commit.manifest, false))
+                    } else if let Some(uploader) = self.upload_manager.as_ref() {
+                        let pending = if let Some(upload) = commit.pending_upload {
+                            uploader.enqueue(upload);
+                            true
+                        } else {
+                            false
+                        };
+                        Ok((commit.manifest, pending))
+                    } else if self.storage.has_remote() {
+                        let published = self
+                            .storage
+                            .publish_checkpoint_remote(id.as_str(), checkpoint.id.as_str())?;
+                        Ok((published, false))
                     } else {
-                        false
-                    };
-                    Ok((commit.manifest, pending))
-                } else if self.storage.has_remote() {
-                    let published = self
-                        .storage
-                        .publish_checkpoint_remote(id.as_str(), checkpoint.id.as_str())?;
-                    Ok((published, false))
-                } else {
-                    Ok((commit.manifest, false))
-                }
-            })
+                        Ok((commit.manifest, false))
+                    }
+                })
         } else if local_only_checkpoint {
             let local_res = if incremental {
                 let Some(parent) = parent_checkpoint else {
@@ -8500,6 +8567,20 @@ pub fn should_use_shared_local_memory_file(
     base_memory_is_local: bool,
 ) -> bool {
     prefer_shared_local_memory && manifest.memory_layers.is_empty() && base_memory_is_local
+}
+
+fn compute_posix_base_identity_digest(base_path: &Path, logical_bytes: u64) -> Digest {
+    let canonical = fs::canonicalize(base_path).unwrap_or_else(|_| base_path.to_path_buf());
+    let mtime_nanos = fs::metadata(&canonical)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
+        .map_or(0_u128, |d| d.as_nanos());
+    let payload = format!(
+        "posix-base:{}:{logical_bytes}:{mtime_nanos}",
+        canonical.display()
+    );
+    Digest::from_bytes(payload.as_bytes())
 }
 
 #[cfg(test)]

@@ -1156,6 +1156,7 @@ class TestPythonSdk(unittest.TestCase):
             ephemeral=True,
             checkpoint_durability="local_only",
             disruption="destroy_on_shutdown",
+            affinity_key="swe-django-1234",
         )
         self.assertEqual(
             rl_policy,
@@ -1164,6 +1165,7 @@ class TestPythonSdk(unittest.TestCase):
                 "ephemeral": True,
                 "checkpoint_durability": "local_only",
                 "disruption": "destroy_on_shutdown",
+                "affinity_key": "swe-django-1234",
             },
         )
         self.assertEqual(build_policy_wire(checkpoint_durability="remote"), {})

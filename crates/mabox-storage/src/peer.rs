@@ -869,6 +869,26 @@ impl ArtifactBackend for PeerFallbackBackend {
         remote.remove_manifest(sandbox_id, checkpoint_id)
     }
 
+    fn publish_rootfs_chunk_index(
+        &self,
+        index: &crate::RootfsChunkIndex,
+    ) -> Result<(), StorageError> {
+        let Some(remote) = &self.remote else {
+            return Ok(());
+        };
+        remote.publish_rootfs_chunk_index(index)
+    }
+
+    fn fetch_rootfs_chunk_index(
+        &self,
+        rootfs_digest: &Digest,
+    ) -> Result<Option<crate::RootfsChunkIndex>, StorageError> {
+        let Some(remote) = &self.remote else {
+            return Ok(None);
+        };
+        remote.fetch_rootfs_chunk_index(rootfs_digest)
+    }
+
     fn remove_blob(&self, digest: &Digest) -> Result<(), StorageError> {
         let Some(remote) = &self.remote else {
             return Ok(());

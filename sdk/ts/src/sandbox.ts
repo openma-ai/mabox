@@ -453,6 +453,8 @@ export interface SandboxCreateOptions extends MaboxClientOptions {
   checkpointDurability?: CheckpointDurability;
   /** Planned release-drain disruption policy. */
   disruption?: DisruptionPolicy;
+  /** Optional CHBL sticky placement affinity key (e.g. RL task_id / rollout group). */
+  affinityKey?: string;
   hardTtlMs?: number;
   leaseTtlMs?: number;
   renewalWindowMs?: number;
@@ -1062,6 +1064,42 @@ export class MaboxClient {
       payload.allow_busy_on_preempting = options.allowBusyOnPreempting;
     }
     return this.request<RebalanceExecutionReport>("POST", "/v1/nodes/rebalance", payload);
+  }
+
+  async prewarmNodes(options: {
+    items: Array<{
+      templateId?: string;
+      imageRef?: string;
+      affinityKey?: string;
+      targetNodes?: number;
+      allNodes?: boolean;
+      includeMemory?: boolean;
+    }>;
+    pool?: string;
+    targetNodes?: number;
+    allNodes?: boolean;
+  }): Promise<Record<string, unknown>> {
+    const payload: Record<string, unknown> = {
+      tenant: this.tenant,
+      items: options.items.map((item) => ({
+        ...(item.templateId !== undefined ? { template_id: item.templateId } : {}),
+        ...(item.imageRef !== undefined ? { image_ref: item.imageRef } : {}),
+        ...(item.affinityKey !== undefined ? { affinity_key: item.affinityKey } : {}),
+        ...(item.targetNodes !== undefined ? { target_nodes: item.targetNodes } : {}),
+        ...(item.allNodes !== undefined ? { all_nodes: item.allNodes } : {}),
+        ...(item.includeMemory !== undefined ? { include_memory: item.includeMemory } : {}),
+      })),
+    };
+    if (options.pool !== undefined) {
+      payload.pool = options.pool;
+    }
+    if (options.targetNodes !== undefined) {
+      payload.target_nodes = options.targetNodes;
+    }
+    if (options.allNodes !== undefined) {
+      payload.all_nodes = options.allNodes;
+    }
+    return this.request<Record<string, unknown>>("POST", "/v1/nodes/prewarm", payload);
   }
 
   async claimPending(): Promise<{ assigned: Array<Record<string, unknown>> }> {
@@ -1904,6 +1942,7 @@ export class Sandbox {
       ephemeral: options.ephemeral,
       checkpointDurability: options.checkpointDurability,
       disruption: options.disruption,
+      affinityKey: options.affinityKey,
       network: options.network,
       secrets: options.secrets,
       mounts: options.mounts,

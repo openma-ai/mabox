@@ -798,6 +798,10 @@ struct ScheduleRequest {
     #[serde(default)]
     preferred_artifacts: Vec<String>,
     #[serde(default)]
+    affinity_key: Option<String>,
+    #[serde(default)]
+    image_ref: Option<String>,
+    #[serde(default)]
     max_heartbeat_age_ms: Option<u64>,
     #[serde(default)]
     now_unix_ms: Option<u64>,
@@ -5944,7 +5948,10 @@ impl ControlServer {
                 tenant: tmpl.tenant.clone(),
                 template_id: tmpl.template_id.clone(),
                 rootfs_digest: tmpl.rootfs_digest.clone(),
+                rootfs_path: None,
+                affinity_key: initial_plan.primary_affinity_key.clone(),
                 golden_snapshot: tmpl.golden_snapshot.clone(),
+                peer_hints: Vec::new(),
                 include_memory,
                 reason: "explicit_api".to_owned(),
             };
@@ -7252,6 +7259,22 @@ fn handle_schedule_on_state(
     runtime
         .in_flight_affinity
         .merge_into_state(&mut effective_state, now);
+    let mut preferred = req.preferred_artifacts;
+    if let Some(raw) = req.affinity_key.as_deref()
+        && let Some(key) = crate::format_task_affinity_key(raw)
+        && !preferred.contains(&key)
+    {
+        preferred.insert(0, key);
+    }
+    if let Some(img) = req.image_ref.as_deref() {
+        let derived = crate::format_cas_affinity_key(img)
+            .or_else(|| crate::format_rootfs_path_affinity_key(img));
+        if let Some(key) = derived
+            && !preferred.contains(&key)
+        {
+            preferred.push(key);
+        }
+    }
     let node = effective_state.select_node_for_spec_with_affinity_in_pool_and_compat(
         req.vcpu_count,
         req.memory_mib,
@@ -7259,10 +7282,240 @@ fn handle_schedule_on_state(
         max_age,
         strategy,
         req.pool.as_deref(),
-        &req.preferred_artifacts,
+        &preferred,
         req.required_compat_class.as_deref(),
     );
     HttpResponse::json(200, ScheduleResponse { strategy, node })
+}
+
+const MAX_BATCH_PREWARM_ITEMS: usize = 256;
+
+#[allow(clippy::too_many_lines)]
+async fn handle_nodes_batch_prewarm(
+    repo: &dyn ControlRepository,
+    runtime: &ServerRuntime,
+    config: &ServerConfig,
+    principal: &AuthPrincipal,
+    body: &[u8],
+) -> HttpResponse {
+    let req = match serde_json::from_slice::<crate::BatchPrewarmRequest>(body) {
+        Ok(req) => req,
+        Err(error) => {
+            return HttpResponse::error(400, format!("invalid batch prewarm request: {error}"));
+        }
+    };
+    if req.items.is_empty() {
+        return HttpResponse::error(400, "items must be non-empty");
+    }
+    if req.items.len() > MAX_BATCH_PREWARM_ITEMS {
+        return HttpResponse::error(
+            400,
+            format!("items exceeds maximum batch size of {MAX_BATCH_PREWARM_ITEMS}"),
+        );
+    }
+    let tenant = match resolve_request_tenant(principal, req.tenant.as_deref()) {
+        Ok(t) => t,
+        Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+    };
+    let pool =
+        crate::normalize_pool_id(req.pool.as_deref().unwrap_or(crate::DEFAULT_POOL_ID)).to_owned();
+    let state = match repo.load_state().await {
+        Ok(s) => s,
+        Err(error) => return error_response(ControlError::Store(error)),
+    };
+    let now_ms = unix_now_ms();
+    let mut effective_state = state.clone();
+    runtime
+        .in_flight_affinity
+        .merge_into_state(&mut effective_state, now_ms);
+    let nodes = effective_state.node_capacities();
+    let max_heartbeat_age_ms = if nodes
+        .iter()
+        .any(|n| n.last_heartbeat_unix_ms >= 1_000_000_000_000)
+    {
+        60_000
+    } else {
+        0
+    };
+
+    let mut reports = Vec::with_capacity(req.items.len());
+    let mut total_dispatched = 0_usize;
+
+    for item in &req.items {
+        let mut rootfs_digest: Option<String> = None;
+        let mut rootfs_path: Option<String> = None;
+        let mut golden_snapshot: Option<crate::GoldenSnapshotRef> = None;
+        let mut resolved_template_id = String::new();
+        let mut affinity_keys: Vec<String> = Vec::new();
+        let mut peer_hints: Vec<String> = Vec::new();
+
+        if let Some(raw_affinity) = item.affinity_key.as_deref() {
+            let Some(formatted) = crate::format_task_affinity_key(raw_affinity) else {
+                return HttpResponse::error(400, "invalid affinity_key in batch prewarm item");
+            };
+            affinity_keys.push(formatted);
+        }
+
+        if let Some(tmpl_id) = item
+            .template_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match repo.get_template(&tenant, tmpl_id).await {
+                Ok(Some(tmpl)) => {
+                    resolved_template_id.clone_from(&tmpl.template_id);
+                    rootfs_digest.clone_from(&tmpl.rootfs_digest);
+                    golden_snapshot.clone_from(&tmpl.golden_snapshot);
+                    for k in tmpl.affinity_keys(None) {
+                        if !affinity_keys.contains(&k) {
+                            affinity_keys.push(k);
+                        }
+                    }
+                }
+                Ok(None) => {
+                    return HttpResponse::error(404, format!("template {tmpl_id:?} not found"));
+                }
+                Err(error) => return error_response(error),
+            }
+        }
+
+        if let Some(raw_image) = item
+            .image_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(cas_key) = crate::format_cas_affinity_key(raw_image) {
+                let hex = cas_key.trim_start_matches("cas:").to_owned();
+                rootfs_digest = Some(hex);
+                if !affinity_keys.contains(&cas_key) {
+                    affinity_keys.push(cas_key.clone());
+                }
+                peer_hints = state.healthy_peer_addrs_for_artifact(
+                    &cas_key,
+                    &pool,
+                    None,
+                    now_ms,
+                    max_heartbeat_age_ms,
+                );
+            } else if raw_image.starts_with('/') {
+                let path = Path::new(raw_image);
+                let has_traversal = raw_image == "/"
+                    || raw_image.bytes().any(|b| b.is_ascii_control())
+                    || path
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir));
+                if has_traversal {
+                    return HttpResponse::error(
+                        400,
+                        format!("invalid rootfs image_ref path {raw_image:?}"),
+                    );
+                }
+                let allowed_exact = path == config.artifact_rootfs.as_path();
+                let allowed_dir =
+                    crate::is_path_in_allowed_rootfs_dirs(raw_image, &config.allowed_rootfs_dirs);
+                if (config.cloud_only || !config.allowed_rootfs_dirs.is_empty())
+                    && !allowed_exact
+                    && !allowed_dir
+                {
+                    return HttpResponse::error(
+                        400,
+                        format!("image_ref {raw_image:?} is not within MABOX_ALLOWED_ROOTFS_DIRS"),
+                    );
+                }
+                rootfs_path = Some(raw_image.to_owned());
+                if let Some(path_key) = crate::format_rootfs_path_affinity_key(raw_image)
+                    && !affinity_keys.contains(&path_key)
+                {
+                    affinity_keys.push(path_key);
+                }
+            } else {
+                return HttpResponse::error(
+                    400,
+                    format!(
+                        "unsupported prewarm image_ref {raw_image:?}; expected cas://<sha256> or absolute POSIX path"
+                    ),
+                );
+            }
+        }
+
+        let Some(primary_key) = affinity_keys.first().cloned() else {
+            return HttpResponse::error(
+                400,
+                "each batch prewarm item must specify template_id, image_ref, or affinity_key",
+            );
+        };
+
+        let warm_all = item.all_nodes || req.all_nodes;
+        let target_override = item.target_nodes.or(req.target_nodes);
+        let plan = crate::plan_batch_prewarm_item(
+            &primary_key,
+            &pool,
+            &nodes,
+            now_ms,
+            max_heartbeat_age_ms,
+            target_override,
+            warm_all,
+        );
+        let include_memory = item.include_memory.unwrap_or(true);
+        let mut dispatched_nodes = Vec::new();
+        for node_id in &plan.cold_target_nodes {
+            let dispatch = crate::NodeArtifactPrewarmDispatch {
+                tenant: tenant.clone(),
+                template_id: resolved_template_id.clone(),
+                rootfs_digest: rootfs_digest.clone(),
+                rootfs_path: rootfs_path.clone(),
+                affinity_key: Some(primary_key.clone()),
+                golden_snapshot: golden_snapshot.clone(),
+                peer_hints: peer_hints.clone(),
+                include_memory,
+                reason: "batch_prewarm".to_owned(),
+            };
+            if runtime
+                .artifact_prewarms
+                .enqueue(node_id, dispatch, now_ms, true)
+            {
+                runtime
+                    .in_flight_affinity
+                    .record(node_id, &affinity_keys, now_ms);
+                runtime.notify_node(node_id);
+                total_dispatched += 1;
+            }
+            dispatched_nodes.push(node_id.clone());
+        }
+        let ready = plan.cold_target_nodes.is_empty();
+        reports.push(crate::BatchPrewarmItemReport {
+            template_id: item.template_id.clone(),
+            image_ref: item.image_ref.clone(),
+            primary_affinity_key: primary_key,
+            target_nodes: plan.target_nodes,
+            chbl_home_order: plan.chbl_home_order,
+            already_warm_nodes: plan.already_warm_nodes,
+            dispatched_nodes,
+            ready,
+        });
+    }
+
+    let total_pool_nodes = nodes
+        .iter()
+        .filter(|n| {
+            n.schedulable
+                && n.pool == pool
+                && (max_heartbeat_age_ms == 0
+                    || now_ms.saturating_sub(n.last_heartbeat_unix_ms) <= max_heartbeat_age_ms)
+        })
+        .count();
+    HttpResponse::json(
+        200,
+        crate::BatchPrewarmResponse {
+            tenant,
+            pool,
+            total_pool_nodes,
+            items: reports,
+            total_dispatched,
+        },
+    )
 }
 
 fn handle_metering_on_state(
@@ -8472,6 +8725,9 @@ async fn dispatch_repository_async(
                 }
                 Err(error) => HttpResponse::error(400, error),
             }
+        }
+        ("POST", "/v1/nodes/prewarm") => {
+            handle_nodes_batch_prewarm(repo, runtime, config, principal, body).await
         }
         ("POST", path) if path.starts_with("/v1/nodes/") && path.ends_with("/cordon") => {
             let node_str = path
@@ -10197,7 +10453,10 @@ async fn maybe_auto_prewarm_template_async(
             tenant: template.tenant.clone(),
             template_id: template.template_id.clone(),
             rootfs_digest: template.rootfs_digest.clone(),
+            rootfs_path: None,
+            affinity_key: plan.primary_affinity_key.clone(),
             golden_snapshot: template.golden_snapshot.clone(),
+            peer_hints: Vec::new(),
             include_memory: true,
             reason: reason.to_owned(),
         };
@@ -10265,7 +10524,10 @@ async fn maybe_auto_prewarm_for_joining_node_async(
                 tenant: tmpl.tenant.clone(),
                 template_id: tmpl.template_id.clone(),
                 rootfs_digest: tmpl.rootfs_digest.clone(),
+                rootfs_path: None,
+                affinity_key: plan.primary_affinity_key.clone(),
                 golden_snapshot: tmpl.golden_snapshot.clone(),
+                peer_hints: Vec::new(),
                 include_memory: true,
                 reason: "node_scale_out".to_owned(),
             };
@@ -11298,6 +11560,13 @@ impl ControlServer {
     #[must_use]
     pub fn with_node_registration_token(mut self, token: Option<String>) -> Self {
         self.config.node_registration_token = token;
+        self
+    }
+
+    /// Overrides the allowed POSIX rootfs directories checked on create and batch prewarm.
+    #[must_use]
+    pub fn with_allowed_rootfs_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.config.allowed_rootfs_dirs = dirs;
         self
     }
 }

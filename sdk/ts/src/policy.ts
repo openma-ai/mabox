@@ -82,6 +82,7 @@ export interface SandboxPolicyWire {
   ephemeral?: boolean;
   checkpoint_durability?: CheckpointDurability;
   required_compat_class?: string;
+  affinity_key?: string;
   labels?: Record<string, string>;
 }
 
@@ -294,6 +295,7 @@ export function buildPolicyWire(input: {
   ephemeral?: boolean;
   checkpointDurability?: CheckpointDurability;
   disruption?: DisruptionPolicy;
+  affinityKey?: string;
   network?: NetworkPolicyWire;
   secrets?: Record<string, SecretConfig>;
   mounts?: Record<string, MountConfig>;
@@ -318,6 +320,9 @@ export function buildPolicyWire(input: {
   }
   if (input.disruption) {
     policy.disruption = input.disruption;
+  }
+  if (input.affinityKey) {
+    policy.affinity_key = input.affinityKey;
   }
   if (input.autopause) {
     policy.autopause = {

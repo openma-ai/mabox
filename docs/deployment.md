@@ -80,6 +80,16 @@ The cloud profile supports three artifact storage modes depending on your cluste
 
 In addition to `artifacts.rootfsMountPath` (`/rootfs.ext4`), profile `rootfs_ref`, and `cas://<sha256>` templates, you can set `artifacts.allowedRootfsDirs` (rendered as `MABOX_ALLOWED_ROOTFS_DIRS=/mnt/shared/images,/artifacts/rootfs` on both control and node pods) to allow launching pre-built `.ext4` rootfs images directly from controlled local or shared POSIX directories without OCI rebuilds. Both the control plane and node agent reject relative paths, `..` traversal components, root `/`, and symlink escapes outside the canonical allowlisted directory tree.
 
+### Generic Cross-FS CoW Block Backend (`mabox-ublk`) & RL Task-Sticky Batch Prewarm
+
+When immutable `.ext4` rootfs images reside on a separate POSIX filesystem (e.g. Lustre, CPFS, 3FS, JuiceFS, NFS, or a secondary cold disk), `LayerStore` automatically selects the optimal writable clone backend via `WritableCloneBackend`:
+
+1. **Same filesystem (`XFS`/`btrfs`/`APFS`)**: O(1) kernel `FICLONE` / `clonefile` reflink.
+2. **Cross-filesystem + Linux `/dev/ublk-control`**: Zero-copy `mabox-ublk` read-write `CoW` block device (`UblkCowWritableCloneBackend`) serving clean reads via strictly read-only POSIX `pread` + bounded node-local `PosixBaseReadCache` and storing only modified 4 KiB blocks in a per-sandbox sparse NVMe `cow.overlay` (zero full-file copy, zero bytes written back to the shared POSIX mount, compact dirty-extent delta export on snapshot, clean device/overlay teardown on `destroy`).
+3. **Fallback without `/dev/ublk-control`**: Atomically stages one read-only local copy under `<storage_root>/cross-fs-cache/` and O(1) reflinks per-sandbox disks locally.
+
+For RL rollout orchestrators (GRPO / Best-of-N), set `policy.affinity_key` (or use allowlisted POSIX rootfs paths) to pack concurrent rollouts for the same `task_id` onto the same bounded-load CHBL Home node(s), and call `POST /v1/nodes/prewarm` before each training step to asynchronously pre-stage upcoming `template_id`, `cas://<sha256>`, or allowlisted POSIX `.ext4` batch items onto their CHBL Home nodes.
+
 ### Intra-Cluster Peer Artifact Transfer (`Local NVMe -> Peer -> Remote`)
 
 Enable `node.peerTransfer.enabled=true` in Helm (or configure `MABOX_PEER_LISTEN_ADDR` / `MABOX_PEER_ADVERTISE_ADDR` directly on `mabox-node-agent`) to expose an authenticated read-only Peer CAS HTTP/HTTPS endpoint on each worker (`GET /v1/peer/blobs/{digest}` with full HTTP `Range` support, and `GET /v1/peer/manifests/{sandbox_id}/{checkpoint_id}`):

@@ -249,7 +249,7 @@ pub fn build_readonly_ublk_params(logical_bytes: u64, max_io_bytes: u32) -> Ublk
 }
 
 /// Builds read-write 512 B logical / 4 KiB physical / 256 KiB optimal-I/O
-/// [`UblkParams`] for a lazy chunked `CoW` rootfs block device.
+/// [`UblkParams`] for a lazy chunked or cross-FS `CoW` rootfs block device.
 #[must_use]
 pub fn build_rw_ublk_params(logical_bytes: u64, max_io_bytes: u32) -> UblkParams {
     let dev_sectors = logical_bytes.div_ceil(512).max(8);
@@ -1219,13 +1219,13 @@ pub mod linux_impl {
 
         /// Returns the kernel-assigned ublk device ID.
         #[must_use]
-        pub fn device_id(&self) -> i32 {
+        pub const fn device_id(&self) -> i32 {
             self.dev_id
         }
 
         /// Returns the logical capacity in bytes.
         #[must_use]
-        pub fn logical_bytes(&self) -> u64 {
+        pub const fn logical_bytes(&self) -> u64 {
             self.logical_bytes
         }
 
@@ -1394,7 +1394,10 @@ pub mod linux_impl {
                         Err(_) => -libc::EIO,
                     },
                     super::UBLK_IO_OP_DISCARD | super::UBLK_IO_OP_WRITE_ZEROES => {
-                        match device.discard(desc.byte_offset(), desc.byte_len() as u64) {
+                        match device.discard(
+                            desc.byte_offset(),
+                            u64::try_from(desc.byte_len()).unwrap_or(u64::MAX),
+                        ) {
                             Ok(()) => 0,
                             Err(_) => -libc::EIO,
                         }

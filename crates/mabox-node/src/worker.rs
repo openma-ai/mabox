@@ -2450,8 +2450,20 @@ async fn execute_command_dispatch<T: ControlTransport>(
     }
     let is_start = matches!(command.kind, NodeCommandKind::Start);
     let required_compat_class = dispatch.request.spec.policy.required_compat_class.clone();
-    let sandbox_checkpoint_on_shutdown = dispatch.request.spec.policy.disruption
-        != mabox_control::DisruptionPolicy::DestroyOnShutdown;
+    let profile_ephemeral = dispatch
+        .request
+        .spec
+        .policy
+        .profile
+        .as_deref()
+        .and_then(|name| ctx.profiles.get(name))
+        .is_some_and(|profile| profile.default_ephemeral);
+    let policy_local_only =
+        dispatch.request.spec.policy.is_local_only_checkpoints() || profile_ephemeral;
+    let sandbox_checkpoint_on_shutdown = !dispatch.request.spec.policy.ephemeral
+        && !profile_ephemeral
+        && dispatch.request.spec.policy.disruption
+            != mabox_control::DisruptionPolicy::DestroyOnShutdown;
     let shape = (
         dispatch.request.spec.vcpu_count,
         dispatch.request.spec.memory_mib,
@@ -2466,7 +2478,7 @@ async fn execute_command_dispatch<T: ControlTransport>(
     let allowed_rootfs_dirs = ctx.allowed_rootfs_dirs.clone();
     let ingress_registry = ctx.ingress_registry.clone();
 
-    let (event, telemetry, volume_syncs, checkpoint_upload_pending) =
+    let (event, telemetry, volume_syncs, checkpoint_upload_pending, checkpoint_local_only) =
         tokio::task::spawn_blocking(move || {
             let mut node = owned_guard;
             let event = match validate_apply_spec(
@@ -2529,7 +2541,18 @@ async fn execute_command_dispatch<T: ControlTransport>(
                     .runtime_mut()
                     .take_last_checkpoint_upload_pending(id)
             });
-            (event, telemetry, volume_syncs, checkpoint_upload_pending)
+            let checkpoint_local_only = sandbox_id.as_ref().is_some_and(|id| {
+                node.agent_mut()
+                    .runtime_mut()
+                    .take_last_checkpoint_local_only(id)
+            });
+            (
+                event,
+                telemetry,
+                volume_syncs,
+                checkpoint_upload_pending,
+                checkpoint_local_only,
+            )
         })
         .await
         .unwrap_or_else(|err| {
@@ -2537,6 +2560,7 @@ async fn execute_command_dispatch<T: ControlTransport>(
                 failed_event(&command, format!("worker task failed: {err}")),
                 SandboxTelemetrySnapshot::default(),
                 Vec::new(),
+                false,
                 false,
             )
         });
@@ -2597,12 +2621,24 @@ async fn execute_command_dispatch<T: ControlTransport>(
         }
     }
 
-    let checkpoint_remote_state = (checkpoint_upload_pending
-        && event.observed == SandboxStateWire::Paused
-        && event.error.is_none())
-    .then(|| CheckpointRemoteState::Uploading {
-        owner_node_id: ctx.node_id.clone(),
-    });
+    let checkpoint_remote_state = if event.observed == SandboxStateWire::Paused
+        && event.error.is_none()
+        && event.checkpoint.is_some()
+    {
+        if checkpoint_local_only || policy_local_only {
+            Some(CheckpointRemoteState::LocalOnly {
+                owner_node_id: ctx.node_id.clone(),
+            })
+        } else if checkpoint_upload_pending {
+            Some(CheckpointRemoteState::Uploading {
+                owner_node_id: ctx.node_id.clone(),
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     if let Err(error) = ctx
         .transport
         .post_event_with_durability(
@@ -3108,12 +3144,14 @@ mod tests {
     };
 
     type RecordedExecChunk = (String, mabox_control::OutputStream, Vec<u8>);
+    type RecordedRemoteState = (String, Option<mabox_control::CheckpointRemoteState>);
 
     #[derive(Clone, Default)]
     struct MockTransport {
         pending: Arc<StdMutex<WorkerPollResponse>>,
         polls: Arc<StdMutex<Vec<WorkerPollRequest>>>,
         events: Arc<StdMutex<Vec<NodeEvent>>>,
+        event_remote_states: Arc<StdMutex<Vec<RecordedRemoteState>>>,
         exec_results: Arc<StdMutex<Vec<NodeExecResult>>>,
         template_events: Arc<StdMutex<Vec<TemplateBuildEvent>>>,
         checkpoint_delete_events: Arc<StdMutex<Vec<CheckpointDeleteEvent>>>,
@@ -3146,6 +3184,23 @@ mod tests {
             event: NodeEvent,
             _telemetry: SandboxTelemetrySnapshot,
         ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+            self.events.lock().expect("lock events").push(event);
+            self.done_notify.notify_waiters();
+            std::future::ready(Ok(()))
+        }
+
+        fn post_event_with_durability(
+            &self,
+            _tenant: String,
+            sandbox: String,
+            event: NodeEvent,
+            _telemetry: SandboxTelemetrySnapshot,
+            checkpoint_remote_state: Option<mabox_control::CheckpointRemoteState>,
+        ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+            self.event_remote_states
+                .lock()
+                .expect("lock remote states")
+                .push((sandbox, checkpoint_remote_state));
             self.events.lock().expect("lock events").push(event);
             self.done_notify.notify_waiters();
             std::future::ready(Ok(()))
@@ -4689,5 +4744,204 @@ mod tests {
             assert_eq!(reports.len(), 1);
             assert_eq!(reports[0].sandbox, "sb-durable");
         }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn ephemeral_rl_worker_reports_local_only_checkpoint_and_skips_shutdown_checkpoint() {
+        let transport = MockTransport::default();
+        let rl_policy = mabox_control::SandboxPolicy {
+            profile: Some("rl".to_owned()),
+            ..mabox_control::SandboxPolicy::default()
+        };
+        {
+            let mut pending = transport.pending.lock().expect("pending");
+            pending.commands.push(NodeDispatch {
+                tenant: "rl".to_owned(),
+                request: NodeApplyRequest {
+                    command: NodeCommand {
+                        operation_id: "op-rl-start".to_owned(),
+                        sandbox: "sb-rl-1".to_owned(),
+                        generation: 1,
+                        fence_token: 1,
+                        kind: NodeCommandKind::Start,
+                    },
+                    spec: NodeSpec {
+                        image_ref: "/rootfs.ext4".to_owned(),
+                        vcpu_count: 1,
+                        memory_mib: 256,
+                        disk_size_mib: None,
+                        hard_ttl_ms: None,
+                        lease_ttl_ms: None,
+                        renewal_window_ms: 5_000,
+                        policy: rl_policy.clone(),
+                    },
+                },
+            });
+            pending.commands.push(NodeDispatch {
+                tenant: "rl".to_owned(),
+                request: NodeApplyRequest {
+                    command: NodeCommand {
+                        operation_id: "op-rl-running-start".to_owned(),
+                        sandbox: "sb-rl-running".to_owned(),
+                        generation: 1,
+                        fence_token: 1,
+                        kind: NodeCommandKind::Start,
+                    },
+                    spec: NodeSpec {
+                        image_ref: "/rootfs.ext4".to_owned(),
+                        vcpu_count: 1,
+                        memory_mib: 256,
+                        disk_size_mib: None,
+                        hard_ttl_ms: None,
+                        lease_ttl_ms: None,
+                        renewal_window_ms: 5_000,
+                        policy: rl_policy.clone(),
+                    },
+                },
+            });
+        }
+        let shards: Arc<Vec<NodeShard>> = Arc::new(
+            (0..2)
+                .map(|_| {
+                    Arc::new(AsyncMutex::new(LoopbackNode::new(NodeAgent::new(
+                        ManagedRuntime::InMemory(Box::new(InMemoryRuntime::new(
+                            InMemoryRuntimeConfig::default(),
+                        ))),
+                    ))))
+                })
+                .collect(),
+        );
+        let config = ShardedWorkerConfig {
+            node_id: "node-rl-1".to_owned(),
+            pool: DEFAULT_POOL_ID.to_owned(),
+            physical_cpu: 8,
+            overcommit: OvercommitConfig::default(),
+            explicit_cpu: Some(8),
+            explicit_memory_mib: Some(4096),
+            fallback_memory_mib: None,
+            scale_explicit_with_overcommit: false,
+            lifecycle_concurrency: 4,
+            exec_concurrency: 8,
+            drain_concurrency: 4,
+            long_poll_ms: None,
+            active_long_poll_ms: None,
+            active_long_poll_grace: Duration::from_secs(1),
+            idle_poll_initial: Duration::from_millis(10),
+            idle_poll_max: Duration::from_millis(50),
+            local_gc_interval: None,
+            cloud_only: false,
+            cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+            allowed_rootfs_dirs: Vec::new(),
+            profiles: ProfileCatalog::builtin(),
+            log_prefix: "test-rl-local-only",
+            on_sandbox_started: None,
+            preemption_checker: None,
+            ingress_registry: None,
+            on_edge_tunnel_addrs: None,
+            release_id: "rel-1".to_owned(),
+            agent_version: "0.1.0".to_owned(),
+            supported_compat_classes: Vec::new(),
+            reattach_capable: false,
+            initial_reattached_sandboxes: Vec::new(),
+            preserved_sandboxes: Vec::new(),
+            handover_flag: None,
+            preserve_on_shutdown: false,
+            checkpoint_on_shutdown: true,
+            metrics: None,
+        };
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let handle = tokio::spawn(run_sharded_worker(
+            transport.clone(),
+            Arc::clone(&shards),
+            config,
+            shutdown_rx,
+            Some(ready_tx),
+        ));
+        ready_rx.await.expect("worker ready");
+        transport.notify.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if transport.events.lock().expect("events").len() >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("both rl sandboxes started");
+
+        // Snapshot `sb-rl-1` and verify worker reports `CheckpointRemoteState::LocalOnly`.
+        transport
+            .pending
+            .lock()
+            .expect("pending")
+            .commands
+            .push(NodeDispatch {
+                tenant: "rl".to_owned(),
+                request: NodeApplyRequest {
+                    command: NodeCommand {
+                        operation_id: "op-rl-snap".to_owned(),
+                        sandbox: "sb-rl-1".to_owned(),
+                        generation: 2,
+                        fence_token: 2,
+                        kind: NodeCommandKind::Snapshot {
+                            checkpoint_id: "cp-rl-1".to_owned(),
+                        },
+                    },
+                    spec: NodeSpec {
+                        image_ref: "/rootfs.ext4".to_owned(),
+                        vcpu_count: 1,
+                        memory_mib: 256,
+                        disk_size_mib: None,
+                        hard_ttl_ms: None,
+                        lease_ttl_ms: None,
+                        renewal_window_ms: 5_000,
+                        policy: rl_policy,
+                    },
+                },
+            });
+        transport.notify.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if transport.events.lock().expect("events").len() >= 3 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("rl snapshot completed");
+
+        let states = transport
+            .event_remote_states
+            .lock()
+            .expect("states")
+            .clone();
+        assert!(
+            states.iter().any(|(sb, st)| {
+                sb == "sb-rl-1"
+                    && matches!(
+                        st,
+                        Some(mabox_control::CheckpointRemoteState::LocalOnly { owner_node_id })
+                            if owner_node_id == "node-rl-1"
+                    )
+            }),
+            "rl profile snapshot must report CheckpointRemoteState::LocalOnly; got: {states:?}"
+        );
+
+        // Shut down worker with `checkpoint_on_shutdown = true`: running `sb-rl-running` MUST NOT be emergency-checkpointed.
+        let _ = shutdown_tx.send(true);
+        let drain = handle.await.expect("drain completed");
+        assert_eq!(drain.checkpointed, 0);
+        assert!(
+            transport
+                .emergency_checkpoints
+                .lock()
+                .expect("emergency")
+                .is_empty(),
+            "rl/ephemeral sandbox must skip emergency shutdown checkpointing"
+        );
     }
 }

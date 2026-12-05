@@ -922,6 +922,19 @@ impl ManagedRuntime {
         }
     }
 
+    /// Takes and clears whether the most recent snapshot for `id` committed
+    /// strictly locally (`CheckpointRemoteState::LocalOnly`).
+    pub fn take_last_checkpoint_local_only(&mut self, id: &SandboxId) -> bool {
+        match self {
+            Self::Firecracker(runtime) => runtime.take_last_checkpoint_local_only(id),
+            Self::AppleVz(_)
+            | Self::LinuxNamespace(_)
+            | Self::Wsl(_)
+            | Self::Container(_)
+            | Self::InMemory(_) => false,
+        }
+    }
+
     /// Returns a cloned handle to the shared node-wide background checkpoint
     /// upload manager when enabled.
     #[must_use]

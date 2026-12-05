@@ -3459,6 +3459,7 @@ impl NormalizedPostgresStore {
             && matches!(
                 event.remote_state,
                 crate::CheckpointRemoteState::Uploading { .. }
+                    | crate::CheckpointRemoteState::LocalOnly { .. }
             )
         {
             return Ok(Some(rec));
@@ -3472,7 +3473,8 @@ impl NormalizedPostgresStore {
             crate::CheckpointRemoteState::Failed { reason } => {
                 rec.error = Some(reason.clone());
             }
-            crate::CheckpointRemoteState::Uploading { owner_node_id } => {
+            crate::CheckpointRemoteState::Uploading { owner_node_id }
+            | crate::CheckpointRemoteState::LocalOnly { owner_node_id } => {
                 if rec.node_id.is_none() {
                     rec.node_id = Some(owner_node_id.clone());
                 }
@@ -3483,10 +3485,11 @@ impl NormalizedPostgresStore {
             event.remote_state,
             crate::CheckpointRemoteState::Uploading { .. }
         ) {
-            let action = if event.remote_state.is_durable() {
-                "checkpoint.durable"
-            } else {
-                "checkpoint.upload_failed"
+            let action = match &event.remote_state {
+                crate::CheckpointRemoteState::Durable => "checkpoint.durable",
+                crate::CheckpointRemoteState::LocalOnly { .. } => "checkpoint.local_only",
+                crate::CheckpointRemoteState::Failed { .. } => "checkpoint.upload_failed",
+                crate::CheckpointRemoteState::Uploading { .. } => unreachable!(),
             };
             let details = json!({
                 "checkpoint_id": event.checkpoint_id,

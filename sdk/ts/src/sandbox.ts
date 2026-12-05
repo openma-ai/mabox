@@ -20,6 +20,8 @@ import {
 import {
   Mount,
   buildPolicyWire,
+  type CheckpointDurability,
+  type DisruptionPolicy,
   type MountConfig,
   type NetworkPolicyWire,
   type SandboxPolicyWire,
@@ -52,6 +54,7 @@ export interface RuntimeProfileView {
   max_disk_size_mib?: number;
   default_hard_ttl_ms?: number;
   default_autopause_idle_ttl_ms?: number;
+  default_ephemeral?: boolean;
   track_dirty_pages: boolean;
   evict_on_pause: boolean;
   prefer_uffd: boolean;
@@ -444,6 +447,12 @@ export interface SandboxCreateOptions extends MaboxClientOptions {
   memoryMib?: number;
   /** Requested per-sandbox writable rootfs size in MiB (`64..=1_048_576`). */
   diskSizeMib?: number;
+  /** Marks this sandbox as ephemeral/local-only (zero remote checkpoint PUTs, autoscaler rebalance/defrag opt-out). */
+  ephemeral?: boolean;
+  /** Checkpoint durability policy (`"remote"` default or `"local_only"`). */
+  checkpointDurability?: CheckpointDurability;
+  /** Planned release-drain disruption policy. */
+  disruption?: DisruptionPolicy;
   hardTtlMs?: number;
   leaseTtlMs?: number;
   renewalWindowMs?: number;
@@ -478,6 +487,9 @@ export interface ForkOptions {
   policyOverride?: {
     profile?: string;
     pool?: string;
+    ephemeral?: boolean;
+    checkpointDurability?: CheckpointDurability;
+    disruption?: DisruptionPolicy;
     network?: NetworkPolicyWire;
     secrets?: Record<string, SecretConfig>;
     mounts?: Record<string, MountConfig>;
@@ -1889,6 +1901,9 @@ export class Sandbox {
       profile: options.profile,
       pool: options.pool,
       diskSizeMib: options.diskSizeMib,
+      ephemeral: options.ephemeral,
+      checkpointDurability: options.checkpointDurability,
+      disruption: options.disruption,
       network: options.network,
       secrets: options.secrets,
       mounts: options.mounts,

@@ -53,9 +53,10 @@ pub use auth::{
     verify_jwt_hs256,
 };
 pub use checkpoints::{
-    CheckpointDeleteEvent, CheckpointDurabilityEvent, CheckpointRecord, CheckpointRemoteState,
-    CheckpointStatus, NodeCheckpointDeleteDispatch, check_checkpoint_delete_safety,
-    resolve_checkpoint_remote_state, resolve_sandbox_checkpoint_in_state, validate_checkpoint_id,
+    CheckpointDeleteEvent, CheckpointDurability, CheckpointDurabilityEvent, CheckpointRecord,
+    CheckpointRemoteState, CheckpointStatus, NodeCheckpointDeleteDispatch,
+    check_checkpoint_delete_safety, resolve_checkpoint_remote_state,
+    resolve_sandbox_checkpoint_in_state, validate_checkpoint_id,
 };
 pub use live_relay::{
     CachedSandboxRoute, DataRpcResultPayload, DirectExecHub, DirectExecSnapshot, ExecSignalEvent,
@@ -647,6 +648,14 @@ pub struct SandboxPolicy {
     /// handle this sandbox (ADR-012).
     #[serde(default)]
     pub disruption: DisruptionPolicy,
+    /// Marks this sandbox as disposable/ephemeral (e.g. RL rollouts, batch evals):
+    /// forces local-only checkpoints (zero remote PUTs), skips autoscaler
+    /// rebalance/defrag migrations, and defaults disruption to `DestroyOnShutdown`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ephemeral: bool,
+    /// Desired checkpoint durability (`remote` default vs `local_only` `NVMe` CAS).
+    #[serde(default, skip_serializing_if = "CheckpointDurability::is_remote")]
+    pub checkpoint_durability: CheckpointDurability,
     /// Optional runtime compatibility class required when scheduling/restoring
     /// this sandbox onto a worker node (ADR-012).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -785,6 +794,8 @@ impl Default for SandboxPolicy {
             template_init_path: None,
             disk_size_mib: None,
             disruption: DisruptionPolicy::default(),
+            ephemeral: false,
+            checkpoint_durability: CheckpointDurability::Remote,
             required_compat_class: None,
             labels: BTreeMap::new(),
         }
@@ -913,6 +924,14 @@ fn deterministic_secret_placeholder(env_name: &str, secret_ref: &str) -> String 
 }
 
 impl SandboxPolicy {
+    /// Returns `true` when checkpoints created by this sandbox must stay
+    /// strictly local to the worker's `NVMe` CAS (skipping remote object-store
+    /// uploads and upload queues).
+    #[must_use]
+    pub const fn is_local_only_checkpoints(&self) -> bool {
+        self.ephemeral || matches!(self.checkpoint_durability, CheckpointDurability::LocalOnly)
+    }
+
     /// Returns `true` if a node belonging to `node_pool` is permitted to host
     /// this sandbox — matching either its primary [`Self::pool`] or any
     /// configured [`Self::fallback_pools`] spillover pool.
@@ -1427,6 +1446,11 @@ pub struct RuntimeProfile {
     pub default_hard_ttl_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_autopause_idle_ttl_ms: Option<u64>,
+    /// Defaults sandboxes using this profile to ephemeral/local-only mode
+    /// (zero remote checkpoint PUTs, autoscaler rebalance/defrag opt-out,
+    /// fast `DestroyOnShutdown`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub default_ephemeral: bool,
     /// Enables KVM dirty-page logging for incremental Diff snapshots.
     #[serde(default = "default_profile_true")]
     pub track_dirty_pages: bool,
@@ -1645,9 +1669,9 @@ impl Default for ProfileCatalog {
 }
 
 impl ProfileCatalog {
-    /// Returns the 6 built-in workload trimming presets (`default`,
+    /// Returns the 7 built-in workload trimming presets (`default`,
     /// `micro-tool`, `coding-agent`, `browser-agent`, `data-sandbox`,
-    /// `ci-runner`).
+    /// `ci-runner`, `rl`).
     #[must_use]
     #[allow(clippy::too_many_lines)]
     pub fn builtin() -> Self {
@@ -1667,6 +1691,7 @@ impl ProfileCatalog {
                 max_disk_size_mib: None,
                 default_hard_ttl_ms: None,
                 default_autopause_idle_ttl_ms: None,
+                default_ephemeral: false,
                 track_dirty_pages: true,
                 evict_on_pause: true,
                 prefer_uffd: true,
@@ -1703,6 +1728,7 @@ impl ProfileCatalog {
                 max_disk_size_mib: Some(2048),
                 default_hard_ttl_ms: Some(300_000),
                 default_autopause_idle_ttl_ms: None,
+                default_ephemeral: false,
                 track_dirty_pages: false,
                 evict_on_pause: true,
                 prefer_uffd: true,
@@ -1738,6 +1764,7 @@ impl ProfileCatalog {
                 max_disk_size_mib: Some(65_536),
                 default_hard_ttl_ms: None,
                 default_autopause_idle_ttl_ms: None,
+                default_ephemeral: false,
                 track_dirty_pages: true,
                 evict_on_pause: true,
                 prefer_uffd: true,
@@ -1777,6 +1804,7 @@ impl ProfileCatalog {
                 max_disk_size_mib: Some(32_768),
                 default_hard_ttl_ms: None,
                 default_autopause_idle_ttl_ms: None,
+                default_ephemeral: false,
                 track_dirty_pages: true,
                 evict_on_pause: true,
                 prefer_uffd: true,
@@ -1815,6 +1843,7 @@ impl ProfileCatalog {
                 max_disk_size_mib: Some(131_072),
                 default_hard_ttl_ms: None,
                 default_autopause_idle_ttl_ms: None,
+                default_ephemeral: false,
                 track_dirty_pages: false,
                 evict_on_pause: true,
                 prefer_uffd: true,
@@ -1852,6 +1881,7 @@ impl ProfileCatalog {
                 max_disk_size_mib: Some(262_144),
                 default_hard_ttl_ms: Some(21_600_000),
                 default_autopause_idle_ttl_ms: None,
+                default_ephemeral: false,
                 track_dirty_pages: false,
                 evict_on_pause: true,
                 prefer_uffd: true,
@@ -1875,6 +1905,44 @@ impl ProfileCatalog {
                     "inotify".to_owned(),
                     "loopback_tcp".to_owned(),
                     "shm".to_owned(),
+                ],
+            },
+            RuntimeProfile {
+                name: "rl".to_owned(),
+                description: "Short-lived RL rollout and MCTS/GRPO branching profile: ephemeral local-only checkpoints (zero remote PUTs), autopause disabled, dirty-page tracking enabled for fast incremental branching, fast destroy on shutdown, async io_uring with unsafe rootfs cache.".to_owned(),
+                rootfs_ref: None,
+                kernel_ref: None,
+                golden_snapshot: None,
+                boot_args: None,
+                default_vcpu_count: 2,
+                default_memory_mib: 1024,
+                max_vcpu_count: Some(16),
+                max_memory_mib: Some(32_768),
+                default_disk_size_mib: None,
+                max_disk_size_mib: Some(65_536),
+                default_hard_ttl_ms: Some(1_800_000),
+                default_autopause_idle_ttl_ms: None,
+                default_ephemeral: true,
+                track_dirty_pages: true,
+                evict_on_pause: true,
+                prefer_uffd: true,
+                balloon_mib: None,
+                free_page_reporting: false,
+                default_network_egress: None,
+                smt: None,
+                drive_io_engine: Some(ProfileDriveIoEngine::Async),
+                rootfs_cache_type: Some(ProfileDriveCacheType::Unsafe),
+                huge_pages: None,
+                disk_bandwidth_mib_s: None,
+                disk_iops_limit: None,
+                async_volume_sync: None,
+                pin_physical_cores: None,
+                required_capabilities: vec![
+                    "vsock".to_owned(),
+                    "urandom".to_owned(),
+                    "fsync".to_owned(),
+                    "posix_signals".to_owned(),
+                    "mmap".to_owned(),
                 ],
             },
         ];
@@ -4725,7 +4793,7 @@ impl ControlState {
 
     /// Selects a schedulable fresh node able to fit `(vcpu_count, memory_mib)` using
     /// the requested [`SchedulerStrategy`], optionally restricted to `pool`.
-    /// Marks any checkpoints still in `CheckpointRemoteState::Uploading` owned
+    /// Marks any single-node-only checkpoints (`Uploading` or `LocalOnly`) owned
     /// by permanently lost `node_id` as `CheckpointRemoteState::Failed`.
     /// Returns the number of affected checkpoints.
     pub fn fail_uploading_checkpoints_for_lost_node(
@@ -4735,7 +4803,7 @@ impl ControlState {
     ) -> usize {
         let mut updated = 0_usize;
         for cp in &mut self.checkpoints {
-            if cp.remote_state.uploading_owner() == Some(node_id) {
+            if cp.remote_state.pinned_owner() == Some(node_id) {
                 cp.remote_state = CheckpointRemoteState::Failed {
                     reason: reason.to_owned(),
                 };
@@ -4747,11 +4815,15 @@ impl ControlState {
     }
 
     /// Selects a node for restoring/forking `sandbox` while honoring
-    /// [`CheckpointRemoteState::Uploading`] hard affinity to `owner_node_id`:
+    /// [`CheckpointRemoteState::Uploading`] and [`CheckpointRemoteState::LocalOnly`]
+    /// hard affinity to `owner_node_id`:
     /// - If the target checkpoint is `Uploading { owner_node_id }`, ONLY
     ///   `owner_node_id` is eligible until remote upload completes (avoiding a
     ///   guaranteed cross-node 404). Returns `Err(reason)` if `owner_node_id`
     ///   currently lacks capacity or is unschedulable.
+    /// - If the target checkpoint is `LocalOnly { owner_node_id }`, ONLY
+    ///   `owner_node_id` is eligible (hard node affinity; fails fast rather
+    ///   than spilling onto a cold node without the artifact).
     /// - If the target checkpoint is `Failed { reason }`, fails closed.
     /// - If `Durable` (or no checkpoint record), falls back to standard
     ///   soft-affinity placement across primary and fallback pools.
@@ -4759,7 +4831,8 @@ impl ControlState {
     /// # Errors
     ///
     /// Returns a descriptive reason string when placement must wait for remote
-    /// durability or when the checkpoint upload failed permanently.
+    /// durability, when a local-only owner node is unavailable/full, or when
+    /// the checkpoint failed permanently.
     #[allow(clippy::too_many_arguments)]
     pub fn select_node_for_sandbox_with_checkpoint_durability(
         &self,
@@ -4799,6 +4872,25 @@ impl ControlState {
                         Some(node) => Ok(Some(node)),
                         None => Err(format!(
                             "checkpoint {}/{} is still uploading from owner node {owner_node_id}; awaiting_checkpoint_durability",
+                            cp_ref.source_sandbox, cp_ref.checkpoint_id
+                        )),
+                    };
+                }
+                CheckpointRemoteState::LocalOnly { owner_node_id } => {
+                    let owner = self.node_capacities().into_iter().find(|node| {
+                        node.id == owner_node_id
+                            && node.schedulable
+                            && node.supports_compat(required_compat)
+                            && (max_heartbeat_age_ms == 0
+                                || now_unix_ms.saturating_sub(node.last_heartbeat_unix_ms)
+                                    <= max_heartbeat_age_ms)
+                            && node.available_cpu >= vcpu_count
+                            && node.available_memory_mib >= memory_mib
+                    });
+                    return match owner {
+                        Some(node) => Ok(Some(node)),
+                        None => Err(format!(
+                            "checkpoint {}/{} is local_only on owner node {owner_node_id} and cannot be scheduled on another node (owner unavailable or lacks capacity)",
                             cp_ref.source_sandbox, cp_ref.checkpoint_id
                         )),
                     };
@@ -4991,6 +5083,7 @@ impl ControlState {
                     sandbox.assigned_node.as_deref() == Some(source.id.as_str())
                         && sandbox.observed == SandboxStateWire::Running
                         && sandbox.desired == DesiredState::Running
+                        && !sandbox.policy.ephemeral
                         && (!config.protect_busy_sandboxes
                             || !busy_sandboxes
                                 .contains(&(sandbox.tenant.as_str(), sandbox.sandbox.as_str())))
@@ -5187,6 +5280,7 @@ impl ControlState {
                     sandbox.assigned_node.as_deref() == Some(source_id.as_str())
                         && sandbox.observed == SandboxStateWire::Running
                         && sandbox.desired == DesiredState::Running
+                        && !sandbox.policy.ephemeral
                 })
                 .filter_map(|sandbox| {
                     let is_busy = busy_sandboxes
@@ -8943,7 +9037,11 @@ impl<S: ControlStore> ControlPlane<S> {
             let updated = if let Some(idx) = pos {
                 let cp = &mut state.checkpoints[idx];
                 if cp.durable_unix_ms.is_some()
-                    && matches!(event.remote_state, CheckpointRemoteState::Uploading { .. })
+                    && matches!(
+                        event.remote_state,
+                        CheckpointRemoteState::Uploading { .. }
+                            | CheckpointRemoteState::LocalOnly { .. }
+                    )
                 {
                     return Ok(Some(cp.clone()));
                 }
@@ -8956,7 +9054,8 @@ impl<S: ControlStore> ControlPlane<S> {
                     CheckpointRemoteState::Failed { reason } => {
                         cp.error = Some(reason.clone());
                     }
-                    CheckpointRemoteState::Uploading { owner_node_id } => {
+                    CheckpointRemoteState::Uploading { owner_node_id }
+                    | CheckpointRemoteState::LocalOnly { owner_node_id } => {
                         if cp.node_id.is_none() {
                             cp.node_id = Some(owner_node_id.clone());
                         }
@@ -8999,10 +9098,11 @@ impl<S: ControlStore> ControlPlane<S> {
 
             if !matches!(event.remote_state, CheckpointRemoteState::Uploading { .. }) {
                 state.next_sequence = state.next_sequence.saturating_add(1);
-                let action = if event.remote_state.is_durable() {
-                    "checkpoint.durable"
-                } else {
-                    "checkpoint.upload_failed"
+                let action = match &event.remote_state {
+                    CheckpointRemoteState::Durable => "checkpoint.durable",
+                    CheckpointRemoteState::LocalOnly { .. } => "checkpoint.local_only",
+                    CheckpointRemoteState::Failed { .. } => "checkpoint.upload_failed",
+                    CheckpointRemoteState::Uploading { .. } => unreachable!(),
                 };
                 state.audit_events.push(AuditEvent {
                     event_id: format!("audit-{}", state.next_sequence),
@@ -11684,7 +11784,13 @@ mod tests {
     #[test]
     fn runtime_profile_catalog_builtins_overlay_and_validation() {
         let catalog = ProfileCatalog::builtin();
-        assert_eq!(catalog.list().len(), 6);
+        assert_eq!(catalog.list().len(), 7);
+        let rl = catalog.get("rl").expect("rl preset");
+        assert!(rl.default_ephemeral);
+        assert_eq!(rl.default_autopause_idle_ttl_ms, None);
+        assert!(rl.track_dirty_pages);
+        assert_eq!(rl.drive_io_engine, Some(ProfileDriveIoEngine::Async));
+        assert_eq!(rl.rootfs_cache_type, Some(ProfileDriveCacheType::Unsafe));
         let micro = catalog.get("micro-tool").expect("micro-tool preset");
         assert!(!micro.track_dirty_pages);
         assert_eq!(micro.default_network_egress, Some(NetworkAction::Deny));
@@ -14413,5 +14519,303 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn local_only_checkpoint_enforces_hard_node_affinity_and_lost_node_failure() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        plane
+            .heartbeat(NodeId::new("node-owner").unwrap(), 4, 4096, 1_000)
+            .expect("hb owner");
+        plane
+            .heartbeat(NodeId::new("node-cold").unwrap(), 32, 32_768, 1_000)
+            .expect("hb cold");
+
+        let policy = SandboxPolicy {
+            ephemeral: true,
+            checkpoint_durability: CheckpointDurability::LocalOnly,
+            disruption: DisruptionPolicy::DestroyOnShutdown,
+            ..SandboxPolicy::default()
+        };
+        let parent_key = SandboxKey::new("rl", SandboxId::new("rl-parent").unwrap()).unwrap();
+        let created = plane
+            .create_with_policy(
+                CreateRequest {
+                    key: parent_key.clone(),
+                    spec: SandboxSpec {
+                        image_ref: "/rootfs.ext4".to_owned(),
+                        vcpu_count: 2,
+                        memory_mib: 1024,
+                        hard_ttl: None,
+                        lease_ttl: None,
+                        renewal_window: Duration::from_secs(5),
+                    },
+                    idempotency_key: IdempotencyKey::new("rl-c1").unwrap(),
+                    now_unix_ms: 1_000,
+                },
+                policy,
+            )
+            .expect("create rl parent");
+        let start = plane
+            .assign_node(
+                &parent_key,
+                &NodeId::new("node-owner").unwrap(),
+                created.sandbox.revision,
+                IdempotencyKey::new("rl-a1").unwrap(),
+            )
+            .expect("assign");
+        let running = plane
+            .apply_node_event_at(
+                &parent_key,
+                NodeEvent {
+                    operation_id: start.operation_id,
+                    sandbox: "rl-parent".to_owned(),
+                    generation: start.generation,
+                    fence_token: start.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                },
+                1_100,
+            )
+            .expect("running");
+        let snap = plane
+            .pause(
+                &parent_key,
+                running.revision,
+                IdempotencyKey::new("rl-s1").unwrap(),
+                "cp-local-1",
+            )
+            .expect("snapshot");
+        plane
+            .apply_node_event_at(
+                &parent_key,
+                NodeEvent {
+                    operation_id: snap.operation_id,
+                    sandbox: "rl-parent".to_owned(),
+                    generation: snap.operation.generation,
+                    fence_token: snap.operation.fence_token,
+                    observed: SandboxStateWire::Paused,
+                    checkpoint: Some(CheckpointRef {
+                        source_sandbox: "rl-parent".to_owned(),
+                        checkpoint_id: "cp-local-1".to_owned(),
+                    }),
+                    error: None,
+                },
+                1_200,
+            )
+            .expect("paused");
+        plane
+            .apply_checkpoint_durability_event(&CheckpointDurabilityEvent {
+                tenant: "rl".to_owned(),
+                source_sandbox: "rl-parent".to_owned(),
+                checkpoint_id: "cp-local-1".to_owned(),
+                node_id: "node-owner".to_owned(),
+                remote_state: CheckpointRemoteState::LocalOnly {
+                    owner_node_id: "node-owner".to_owned(),
+                },
+                at_unix_ms: 1_205,
+            })
+            .expect("durability local_only");
+
+        let child_key = SandboxKey::new("rl", SandboxId::new("rl-child").unwrap()).unwrap();
+        plane
+            .fork_from_checkpoint(
+                &parent_key,
+                child_key.clone(),
+                IdempotencyKey::new("rl-f1").unwrap(),
+                1_250,
+                None,
+                Some("cp-local-1"),
+            )
+            .expect("fork child");
+
+        let state = plane.state().expect("state");
+        let child = state
+            .sandboxes
+            .iter()
+            .find(|s| s.sandbox == "rl-child")
+            .expect("child")
+            .clone();
+        // Even though `node-cold` has 8x more free capacity, hard affinity pins to `node-owner`.
+        let selected = state
+            .select_node_for_sandbox_with_checkpoint_durability(
+                &child,
+                None,
+                1_300,
+                60_000,
+                SchedulerStrategy::LeastLoaded,
+                &[],
+            )
+            .expect("owner eligible")
+            .expect("owner node");
+        assert_eq!(selected.id, "node-owner");
+
+        // When `node-owner` is full/cordoned, scheduler MUST fail fast rather than spilling to `node-cold`.
+        let mut full_state = state.clone();
+        full_state
+            .nodes
+            .iter_mut()
+            .find(|n| n.id == "node-owner")
+            .expect("owner")
+            .capacity_cpu = 0;
+        let err = full_state
+            .select_node_for_sandbox_with_checkpoint_durability(
+                &child,
+                None,
+                1_300,
+                60_000,
+                SchedulerStrategy::LeastLoaded,
+                &[],
+            )
+            .expect_err("must fail fast when local_only owner has no capacity");
+        assert!(err.contains("local_only"), "got: {err}");
+
+        // Losing `node-owner` transitions its LocalOnly checkpoints to Failed.
+        let mut lost_state = state;
+        assert_eq!(
+            lost_state.fail_uploading_checkpoints_for_lost_node("node-owner", "node lost"),
+            1
+        );
+        let failed_err = lost_state
+            .select_node_for_sandbox_with_checkpoint_durability(
+                &child,
+                None,
+                1_300,
+                60_000,
+                SchedulerStrategy::LeastLoaded,
+                &[],
+            )
+            .expect_err("lost local_only checkpoint must fail closed");
+        assert!(failed_err.contains("node lost"), "got: {failed_err}");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn plan_rebalance_and_plan_defrag_skip_ephemeral_sandboxes_but_migrate_durable_ones() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        // Node A: physical 4 vCPU / 4096 MiB, running 1 ephemeral + 1 durable sandbox (2 vCPU / 2048 MiB each).
+        // Node B: physical 16 vCPU / 16384 MiB, running 1 durable anchor sandbox so defrag considers it a denser target.
+        plane
+            .heartbeat_with_metrics(
+                NodeId::new("node-a").unwrap(),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 8192,
+                    physical_cpu: 4,
+                    physical_memory_mib: 4096,
+                    host_memory_used_pct: 88,
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .expect("hb a");
+        plane
+            .heartbeat_with_metrics(
+                NodeId::new("node-b").unwrap(),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 16,
+                    capacity_memory_mib: 16_384,
+                    physical_cpu: 16,
+                    physical_memory_mib: 16_384,
+                    host_memory_used_pct: 20,
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .expect("hb b");
+
+        let spawn_running = |plane: &mut ControlPlane<MemoryStore>,
+                             sb: &str,
+                             node: &str,
+                             vcpu: u8,
+                             mem: u32,
+                             ephemeral: bool,
+                             ts: u64| {
+            let key = SandboxKey::new("t1", SandboxId::new(sb).unwrap()).unwrap();
+            let policy = SandboxPolicy {
+                ephemeral,
+                checkpoint_durability: if ephemeral {
+                    CheckpointDurability::LocalOnly
+                } else {
+                    CheckpointDurability::Remote
+                },
+                disruption: if ephemeral {
+                    DisruptionPolicy::DestroyOnShutdown
+                } else {
+                    DisruptionPolicy::MigrateWhenIdle
+                },
+                ..SandboxPolicy::default()
+            };
+            let created = plane
+                .create_with_policy(
+                    CreateRequest {
+                        key: key.clone(),
+                        spec: SandboxSpec {
+                            image_ref: "/rootfs.ext4".to_owned(),
+                            vcpu_count: vcpu,
+                            memory_mib: mem,
+                            hard_ttl: None,
+                            lease_ttl: None,
+                            renewal_window: Duration::from_secs(5),
+                        },
+                        idempotency_key: IdempotencyKey::new(format!("c-{sb}")).unwrap(),
+                        now_unix_ms: ts,
+                    },
+                    policy,
+                )
+                .expect("create");
+            let cmd = plane
+                .assign_node(
+                    &key,
+                    &NodeId::new(node).unwrap(),
+                    created.sandbox.revision,
+                    IdempotencyKey::new(format!("a-{sb}")).unwrap(),
+                )
+                .expect("assign");
+            plane
+                .apply_node_event_at(
+                    &key,
+                    NodeEvent {
+                        operation_id: cmd.operation_id,
+                        sandbox: sb.to_owned(),
+                        generation: cmd.generation,
+                        fence_token: cmd.fence_token,
+                        observed: SandboxStateWire::Running,
+                        checkpoint: None,
+                        error: None,
+                    },
+                    ts + 10,
+                )
+                .expect("running");
+        };
+
+        // Give ephemeral sandbox the OLDEST activity timestamp so if it weren't filtered, it would be picked first!
+        spawn_running(&mut plane, "sb-ephemeral", "node-a", 1, 1024, true, 1_000);
+        spawn_running(&mut plane, "sb-durable", "node-a", 1, 1024, false, 1_100);
+        spawn_running(&mut plane, "sb-anchor", "node-b", 4, 4096, false, 1_200);
+
+        let state = plane.state().expect("state");
+
+        // 1. Rebalance (host memory pressure on node-a) must migrate ONLY `sb-durable`.
+        let rebalance_plans = state.plan_rebalance(&RebalanceConfig {
+            max_host_memory_used_pct: 80,
+            max_heartbeat_age_ms: 0,
+            now_unix_ms: 2_000,
+            ..RebalanceConfig::default()
+        });
+        assert_eq!(rebalance_plans.len(), 1);
+        assert_eq!(rebalance_plans[0].migration.sandbox, "sb-durable");
+
+        // 2. Defrag (node-a at 25% of 8 vCPU capacity <= 35%) must migrate ONLY `sb-durable`.
+        let defrag_plans = state.plan_defrag(&DefragConfig {
+            max_source_utilization_pct: 50,
+            max_heartbeat_age_ms: 0,
+            now_unix_ms: 2_000,
+            ..DefragConfig::default()
+        });
+        assert_eq!(defrag_plans.len(), 1);
+        assert_eq!(defrag_plans[0].sandbox, "sb-durable");
     }
 }

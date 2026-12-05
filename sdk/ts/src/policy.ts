@@ -56,6 +56,14 @@ export interface VaultRefWire {
   read_only: boolean;
 }
 
+export type CheckpointDurability = "remote" | "local_only";
+
+export type DisruptionPolicy =
+  | "migrate_when_idle"
+  | "wait_until_expiry"
+  | "immediate_checkpoint"
+  | "destroy_on_shutdown";
+
 export interface SandboxPolicyWire {
   profile?: string;
   pool?: string;
@@ -70,7 +78,9 @@ export interface SandboxPolicyWire {
   secrets?: SecretBindingWire[];
   vaults?: VaultRefWire[];
   mounts?: MountSpecWire[];
-  disruption?: "migrate_when_idle" | "wait_until_expiry" | "immediate_checkpoint";
+  disruption?: DisruptionPolicy;
+  ephemeral?: boolean;
+  checkpoint_durability?: CheckpointDurability;
   required_compat_class?: string;
   labels?: Record<string, string>;
 }
@@ -281,6 +291,9 @@ export function buildPolicyWire(input: {
   profile?: string;
   pool?: string;
   diskSizeMib?: number;
+  ephemeral?: boolean;
+  checkpointDurability?: CheckpointDurability;
+  disruption?: DisruptionPolicy;
   network?: NetworkPolicyWire;
   secrets?: Record<string, SecretConfig>;
   mounts?: Record<string, MountConfig>;
@@ -296,6 +309,15 @@ export function buildPolicyWire(input: {
   }
   if (input.diskSizeMib !== undefined) {
     policy.disk_size_mib = input.diskSizeMib;
+  }
+  if (input.ephemeral) {
+    policy.ephemeral = true;
+  }
+  if (input.checkpointDurability && input.checkpointDurability !== "remote") {
+    policy.checkpoint_durability = input.checkpointDurability;
+  }
+  if (input.disruption) {
+    policy.disruption = input.disruption;
   }
   if (input.autopause) {
     policy.autopause = {

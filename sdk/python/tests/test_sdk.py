@@ -1148,6 +1148,26 @@ class TestPythonSdk(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_ephemeral_and_local_only_policy_wire(self) -> None:
+        from mabox.policy import build_policy_wire
+
+        rl_policy = build_policy_wire(
+            profile="rl",
+            ephemeral=True,
+            checkpoint_durability="local_only",
+            disruption="destroy_on_shutdown",
+        )
+        self.assertEqual(
+            rl_policy,
+            {
+                "profile": "rl",
+                "ephemeral": True,
+                "checkpoint_durability": "local_only",
+                "disruption": "destroy_on_shutdown",
+            },
+        )
+        self.assertEqual(build_policy_wire(checkpoint_durability="remote"), {})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2031,6 +2031,7 @@ pub struct FirecrackerRuntime {
     evicted_paused: HashMap<SandboxId, EvictedPausedRecord>,
     last_telemetry: HashMap<SandboxId, SandboxTelemetrySnapshot>,
     last_checkpoint_upload_pending: HashMap<SandboxId, bool>,
+    last_checkpoint_local_only: HashMap<SandboxId, bool>,
     last_volume_syncs: HashMap<SandboxId, Vec<(String, String)>>,
     completed_async_volume_syncs: Arc<Mutex<Vec<(String, String, String)>>>,
     pending_volume_sync_threads: Vec<thread::JoinHandle<()>>,
@@ -2092,6 +2093,7 @@ impl FirecrackerRuntime {
             evicted_paused: HashMap::new(),
             last_telemetry: HashMap::new(),
             last_checkpoint_upload_pending: HashMap::new(),
+            last_checkpoint_local_only: HashMap::new(),
             last_volume_syncs: HashMap::new(),
             completed_async_volume_syncs: Arc::new(Mutex::new(Vec::new())),
             pending_volume_sync_threads: Vec::new(),
@@ -2132,6 +2134,7 @@ impl FirecrackerRuntime {
             evicted_paused: HashMap::new(),
             last_telemetry: HashMap::new(),
             last_checkpoint_upload_pending: HashMap::new(),
+            last_checkpoint_local_only: HashMap::new(),
             last_volume_syncs: HashMap::new(),
             completed_async_volume_syncs: Arc::new(Mutex::new(Vec::new())),
             pending_volume_sync_threads: Vec::new(),
@@ -2198,6 +2201,7 @@ impl FirecrackerRuntime {
             evicted_paused: HashMap::new(),
             last_telemetry: HashMap::new(),
             last_checkpoint_upload_pending: HashMap::new(),
+            last_checkpoint_local_only: HashMap::new(),
             last_volume_syncs: HashMap::new(),
             completed_async_volume_syncs: Arc::new(Mutex::new(Vec::new())),
             pending_volume_sync_threads: Vec::new(),
@@ -2384,6 +2388,13 @@ impl FirecrackerRuntime {
         self.last_checkpoint_upload_pending
             .remove(id)
             .unwrap_or(false)
+    }
+
+    /// Takes and clears whether the most recent `snapshot` for `id` committed
+    /// strictly locally (`true` => control plane should record
+    /// `CheckpointRemoteState::LocalOnly`).
+    pub fn take_last_checkpoint_local_only(&mut self, id: &SandboxId) -> bool {
+        self.last_checkpoint_local_only.remove(id).unwrap_or(false)
     }
 
     /// Startup crash-recovery scan: replays all durable pending-upload WAL
@@ -2617,6 +2628,7 @@ impl FirecrackerRuntime {
                 max_disk_size_mib: None,
                 default_hard_ttl_ms: None,
                 default_autopause_idle_ttl_ms: None,
+                default_ephemeral: false,
                 track_dirty_pages: true,
                 evict_on_pause: true,
                 prefer_uffd: true,
@@ -5066,7 +5078,7 @@ impl RuntimeControl for FirecrackerRuntime {
     #[allow(clippy::too_many_lines)]
     fn snapshot(&mut self, id: &SandboxId, checkpoint: &CheckpointRef) -> Result<(), Self::Error> {
         validate_path_component(checkpoint.id.as_str())?;
-        let (settings, estimated_upload_bytes) = {
+        let (settings, estimated_upload_bytes, local_only_checkpoint) = {
             let record = self
                 .sandboxes
                 .get(id)
@@ -5075,12 +5087,19 @@ impl RuntimeControl for FirecrackerRuntime {
                 .spec
                 .as_ref()
                 .map_or(256_u64, |spec| u64::from(spec.memory_mib));
+            let profile_ephemeral = record
+                .policy
+                .profile
+                .as_deref()
+                .and_then(|name| self.config.profiles.get(name))
+                .is_some_and(|profile| profile.default_ephemeral);
             (
                 self.resolve_vm_settings(&record.policy),
                 mem_mib.saturating_mul(1024 * 1024),
+                record.policy.is_local_only_checkpoints() || profile_ephemeral,
             )
         };
-        if let Some(uploader) = self.upload_manager.as_ref() {
+        if !local_only_checkpoint && let Some(uploader) = self.upload_manager.as_ref() {
             uploader
                 .admit_or_wait(estimated_upload_bytes, Duration::from_secs(60))
                 .map_err(FirecrackerRuntimeError::Storage)?;
@@ -5186,7 +5205,9 @@ impl RuntimeControl for FirecrackerRuntime {
                     Some(snapshot_compat),
                 );
             local_commit.and_then(|commit| {
-                if let Some(uploader) = self.upload_manager.as_ref() {
+                if local_only_checkpoint {
+                    Ok((commit.manifest, false))
+                } else if let Some(uploader) = self.upload_manager.as_ref() {
                     let pending = if let Some(upload) = commit.pending_upload {
                         uploader.enqueue(upload);
                         true
@@ -5203,6 +5224,38 @@ impl RuntimeControl for FirecrackerRuntime {
                     Ok((commit.manifest, false))
                 }
             })
+        } else if local_only_checkpoint {
+            let local_res = if incremental {
+                let Some(parent) = parent_checkpoint else {
+                    return Err(FirecrackerRuntimeError::Storage(StorageError::Backend(
+                        "incremental snapshot has no parent checkpoint".into(),
+                    )));
+                };
+                let parent_sandbox = parent.source_sandbox.as_deref().unwrap_or(id.as_str());
+                self.storage
+                    .commit_incremental_checkpoint_local_only_with_compat(
+                        id.as_str(),
+                        checkpoint.id.as_str(),
+                        parent_sandbox,
+                        parent.id.as_str(),
+                        &base_layer,
+                        &writable_rootfs,
+                        &snapshot_path,
+                        &mem_file_path,
+                        Some(snapshot_compat),
+                    )
+            } else {
+                self.storage.commit_checkpoint_local_only_with_compat(
+                    id.as_str(),
+                    checkpoint.id.as_str(),
+                    &base_layer,
+                    &writable_rootfs,
+                    &snapshot_path,
+                    &mem_file_path,
+                    Some(snapshot_compat),
+                )
+            };
+            local_res.map(|local_commit| (local_commit.manifest, false))
         } else if let Some(uploader) = self.upload_manager.as_ref() {
             let local_res = if incremental {
                 let Some(parent) = parent_checkpoint else {
@@ -5303,6 +5356,8 @@ impl RuntimeControl for FirecrackerRuntime {
                 );
                 self.last_checkpoint_upload_pending
                     .insert(id.clone(), upload_pending);
+                self.last_checkpoint_local_only
+                    .insert(id.clone(), local_only_checkpoint);
                 if let Some(record) = self.sandboxes.get_mut(id) {
                     record.last_checkpoint = Some(checkpoint.clone());
                 }

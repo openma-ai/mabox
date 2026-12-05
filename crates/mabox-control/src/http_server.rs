@@ -41,28 +41,28 @@ use crate::observability::{
 };
 use crate::{
     API_KEY_TOKEN_PREFIX, ApiKeyPublicView, ApiKeyRecord, AuditEvent, AuditStore, AuditStoreMode,
-    AuthError, AuthPrincipal, CheckpointDeleteEvent, CheckpointDurabilityEvent, CheckpointRecord,
-    CheckpointRemoteState, CheckpointStatus, ControlError, ControlRepoAuditAdapter,
-    ControlRepoTenantAdapter, ControlRepository, ControlStoreRepository, CreateRequest,
-    CreatedApiKey, DEFAULT_EGRESS_QUOTA_WINDOW_MS, DefragConfig, DefragExecutionReport,
-    DesiredState, DirEntry, DisabledAuditStore, DisabledTenantStore, ExecRequest, ExecSignal,
-    FileStore, GoldenSnapshotRef, IdempotencyKey, JwtConfig, LsmStore, METERING_TELEMETRY_ACTION,
-    MountKind, MountWriteMode, NetworkPolicy, NodeCheckpointDeleteDispatch, NodeCommandKind,
-    NodeEvent, NodeExecResult, NodeHeartbeatMetrics, NodeId, NodeSpec, NodeTemplateBuildDispatch,
-    NodeVolumeDeleteDispatch, NormalizedPostgresStore, OperationKind, OperationListFilter,
-    OperationLookup, OperationPhase, OutputStream, PeerTlsIdentity, PersistedEdge,
-    PostgresAuditStore, PostgresStore, PostgresTenantStore, ProfileCatalog, RebalanceConfig,
-    RebalanceExecutionReport, Role, RuntimeProfile, SandboxKey, SandboxListFilter, SandboxPolicy,
-    SandboxStateWire, SchedulerStrategy, SqliteAuditStore, SqliteStore, SqliteTenantStore,
-    TemplateBuildEvent, TemplateOciMetadata, TemplateRecord, TemplateSpec, TemplateStatus,
-    TenantQuotaLimits, TenantQuotaView, TenantRateLimiter, TenantStore, TenantStoreMode,
-    TlsServerOptions, VolumeAttachment, VolumeRecord, VolumeStatus, VolumeSyncEvent,
-    authorize_route, build_rustls_server_config, compute_tenant_quota_usage, constant_time_eq,
-    extract_peer_identity, generate_api_key, generate_sandbox_id, is_default_pool_id,
-    normalize_pool_id, parse_bootstrap_api_keys, parse_operation_kind, parse_operation_phase,
-    parse_sandbox_state_wire, resolve_checkpoint_remote_state, tenant_allocated_disk_mib,
-    validate_checkpoint_id, validate_disk_size_mib, validate_template_id, validate_volume_id,
-    verify_api_key_against_records, verify_jwt_hs256,
+    AuthError, AuthPrincipal, CheckpointDeleteEvent, CheckpointDurability,
+    CheckpointDurabilityEvent, CheckpointRecord, CheckpointRemoteState, CheckpointStatus,
+    ControlError, ControlRepoAuditAdapter, ControlRepoTenantAdapter, ControlRepository,
+    ControlStoreRepository, CreateRequest, CreatedApiKey, DEFAULT_EGRESS_QUOTA_WINDOW_MS,
+    DefragConfig, DefragExecutionReport, DesiredState, DirEntry, DisabledAuditStore,
+    DisabledTenantStore, ExecRequest, ExecSignal, FileStore, GoldenSnapshotRef, IdempotencyKey,
+    JwtConfig, LsmStore, METERING_TELEMETRY_ACTION, MountKind, MountWriteMode, NetworkPolicy,
+    NodeCheckpointDeleteDispatch, NodeCommandKind, NodeEvent, NodeExecResult, NodeHeartbeatMetrics,
+    NodeId, NodeSpec, NodeTemplateBuildDispatch, NodeVolumeDeleteDispatch, NormalizedPostgresStore,
+    OperationKind, OperationListFilter, OperationLookup, OperationPhase, OutputStream,
+    PeerTlsIdentity, PersistedEdge, PostgresAuditStore, PostgresStore, PostgresTenantStore,
+    ProfileCatalog, RebalanceConfig, RebalanceExecutionReport, Role, RuntimeProfile, SandboxKey,
+    SandboxListFilter, SandboxPolicy, SandboxStateWire, SchedulerStrategy, SqliteAuditStore,
+    SqliteStore, SqliteTenantStore, TemplateBuildEvent, TemplateOciMetadata, TemplateRecord,
+    TemplateSpec, TemplateStatus, TenantQuotaLimits, TenantQuotaView, TenantRateLimiter,
+    TenantStore, TenantStoreMode, TlsServerOptions, VolumeAttachment, VolumeRecord, VolumeStatus,
+    VolumeSyncEvent, authorize_route, build_rustls_server_config, compute_tenant_quota_usage,
+    constant_time_eq, extract_peer_identity, generate_api_key, generate_sandbox_id,
+    is_default_pool_id, normalize_pool_id, parse_bootstrap_api_keys, parse_operation_kind,
+    parse_operation_phase, parse_sandbox_state_wire, resolve_checkpoint_remote_state,
+    tenant_allocated_disk_mib, validate_checkpoint_id, validate_disk_size_mib,
+    validate_template_id, validate_volume_id, verify_api_key_against_records, verify_jwt_hs256,
 };
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
@@ -2127,6 +2127,9 @@ impl ServerConfig {
             {
                 spec.hard_ttl_ms = Some(default_hard_ttl_ms);
             }
+            if !policy.ephemeral && profile.default_ephemeral {
+                policy.ephemeral = true;
+            }
             if !policy.autopause.enabled
                 && !autopause_explicitly_disabled
                 && let Some(default_idle_ms) = profile.default_autopause_idle_ttl_ms
@@ -2138,6 +2141,12 @@ impl ServerConfig {
                 && let Some(default_egress) = profile.default_network_egress
             {
                 policy.network.default_egress = default_egress;
+            }
+        }
+        if policy.ephemeral {
+            policy.checkpoint_durability = CheckpointDurability::LocalOnly;
+            if policy.disruption == crate::DisruptionPolicy::default() {
+                policy.disruption = crate::DisruptionPolicy::DestroyOnShutdown;
             }
         }
         if self.cloud_only {
@@ -2167,6 +2176,7 @@ impl ServerConfig {
         }
         if !policy.autopause.enabled
             && !autopause_explicitly_disabled
+            && !policy.ephemeral
             && let Some(default_idle_ms) = self.default_autopause_idle_ttl_ms
         {
             policy.autopause.enabled = true;
@@ -7466,13 +7476,21 @@ async fn apply_node_event_inner(
         }
         if let Some(remote_state) = checkpoint_remote_state
             && !(cp_rec.durable_unix_ms.is_some()
-                && matches!(remote_state, CheckpointRemoteState::Uploading { .. }))
+                && matches!(
+                    remote_state,
+                    CheckpointRemoteState::Uploading { .. }
+                        | CheckpointRemoteState::LocalOnly { .. }
+                ))
         {
             if remote_state.is_durable() {
                 cp_rec.durable_unix_ms = Some(unix_now_ms());
                 cp_rec.error = None;
             } else if let CheckpointRemoteState::Failed { reason } = &remote_state {
                 cp_rec.error = Some(reason.clone());
+            } else if let Some(owner) = remote_state.pinned_owner()
+                && cp_rec.node_id.is_none()
+            {
+                cp_rec.node_id = Some(owner.to_owned());
             }
             cp_rec.remote_state = remote_state;
         }
@@ -9033,6 +9051,35 @@ async fn command_repository_async(
                             target_cap.lifecycle_state.as_str()
                         )));
                     }
+                    if let Some((cp_ref, remote_state)) =
+                        resolve_checkpoint_remote_state(&state, sb, None)
+                    {
+                        match remote_state {
+                            CheckpointRemoteState::Failed { reason } => {
+                                return Err(ControlError::InvalidNodeState(format!(
+                                    "checkpoint {}/{} remote upload failed: {reason}",
+                                    cp_ref.source_sandbox, cp_ref.checkpoint_id
+                                )));
+                            }
+                            CheckpointRemoteState::Uploading { owner_node_id }
+                                if owner_node_id != explicit_node.as_str() =>
+                            {
+                                return Err(ControlError::InvalidNodeState(format!(
+                                    "checkpoint {}/{} is still uploading from owner node {owner_node_id}; awaiting_checkpoint_durability before assigning on {}",
+                                    cp_ref.source_sandbox, cp_ref.checkpoint_id, explicit_node
+                                )));
+                            }
+                            CheckpointRemoteState::LocalOnly { owner_node_id }
+                                if owner_node_id != explicit_node.as_str() =>
+                            {
+                                return Err(ControlError::InvalidNodeState(format!(
+                                    "checkpoint {}/{} is local_only on owner node {owner_node_id} and cannot be assigned on {}",
+                                    cp_ref.source_sandbox, cp_ref.checkpoint_id, explicit_node
+                                )));
+                            }
+                            _ => {}
+                        }
+                    }
                     if let Some(req_compat) = sb.policy.required_compat_class.as_deref()
                         && !target_cap.supports_compat(Some(req_compat))
                     {
@@ -9158,6 +9205,14 @@ async fn command_repository_async(
                             {
                                 return Err(ControlError::InvalidNodeState(format!(
                                     "checkpoint {}/{} is still uploading from owner node {owner_node_id}; awaiting_checkpoint_durability before restoring on {}",
+                                    cp_ref.source_sandbox, cp_ref.checkpoint_id, explicit_node
+                                )));
+                            }
+                            CheckpointRemoteState::LocalOnly { owner_node_id }
+                                if owner_node_id != explicit_node.as_str() =>
+                            {
+                                return Err(ControlError::InvalidNodeState(format!(
+                                    "checkpoint {}/{} is local_only on owner node {owner_node_id} and cannot be restored on {}",
                                     cp_ref.source_sandbox, cp_ref.checkpoint_id, explicit_node
                                 )));
                             }
@@ -18054,5 +18109,283 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn rl_profile_ephemeral_local_only_hard_affinity_and_fork_end_to_end() {
+        use crate::{ControlRepository, ControlStoreRepository};
+        use serde_json::Value;
+
+        let repo: Arc<dyn ControlRepository> = Arc::new(
+            ControlStoreRepository::spawn("memory", crate::MemoryStore::default()).expect("repo"),
+        );
+        let mut server = ControlServer::from_repository(repo).expect("server");
+        // Verify server-default autopause does NOT silently turn on for ephemeral/rl sandboxes.
+        server.config.default_autopause_idle_ttl_ms = Some(60_000);
+
+        // 1. GET /v1/profiles exposes the built-in `rl` profile.
+        let profiles_resp = server
+            .dispatch_async("GET", "/v1/profiles", None, &[])
+            .await;
+        assert_eq!(profiles_resp.status, 200);
+        let profiles_json: Value =
+            serde_json::from_slice(&profiles_resp.body).expect("profiles json");
+        let rl_profile = profiles_json["profiles"]
+            .as_array()
+            .expect("profiles array")
+            .iter()
+            .find(|p| p["name"] == "rl")
+            .expect("built-in rl profile must be listed on GET /v1/profiles");
+        assert_eq!(rl_profile["default_ephemeral"], true);
+        assert!(rl_profile.get("default_autopause_idle_ttl_ms").is_none());
+
+        let now = crate::unix_now_ms();
+        // 2. Register two nodes: `node-a` (owner, small) and `node-b` (cold, huge free capacity).
+        for (node_id, cpu, mem) in [("node-a", 8, 8192), ("node-b", 64, 65_536)] {
+            let hb = serde_json::to_vec(&serde_json::json!({
+                "op": "heartbeat",
+                "node_id": node_id,
+                "capacity_cpu": cpu,
+                "capacity_memory_mib": mem,
+                "now_unix_ms": now,
+            }))
+            .expect("hb json");
+            assert_eq!(
+                server
+                    .dispatch_async("POST", "/v1/command", None, &hb)
+                    .await
+                    .status,
+                200
+            );
+        }
+
+        // 3. Create sandbox with `profile: "rl"`; verify ephemeral/local_only/destroy_on_shutdown/autopause off.
+        let create_req = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "rl",
+            "sandbox": "rl-parent",
+            "profile": "rl",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 2,
+                "memory_mib": 1024,
+                "renewal_window_ms": 5_000,
+            },
+            "idempotency_key": "rl-create-1",
+            "now_unix_ms": now,
+        }))
+        .expect("create json");
+        let create_resp = server
+            .dispatch_async("POST", "/v1/command", None, &create_req)
+            .await;
+        assert_eq!(create_resp.status, 200);
+        let create_json: Value = serde_json::from_slice(&create_resp.body).expect("create body");
+        assert_eq!(create_json["sandbox"]["policy"]["ephemeral"], true);
+        assert_eq!(
+            create_json["sandbox"]["policy"]["checkpoint_durability"],
+            "local_only"
+        );
+        assert_eq!(
+            create_json["sandbox"]["policy"]["disruption"],
+            "destroy_on_shutdown"
+        );
+        assert_eq!(
+            create_json["sandbox"]["policy"]["autopause"]["enabled"],
+            false
+        );
+
+        // 4. Assign to `node-a`, transition to Running, snapshot, and report LocalOnly durability.
+        let assign_req = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "rl",
+            "sandbox": "rl-parent",
+            "node_id": "node-a",
+            "expected_revision": create_json["sandbox"]["revision"],
+            "idempotency_key": "rl-assign-1",
+        }))
+        .expect("assign json");
+        let assign_resp = server
+            .dispatch_async("POST", "/v1/command", None, &assign_req)
+            .await;
+        assert_eq!(assign_resp.status, 200);
+        let assign_cmd: Value = serde_json::from_slice(&assign_resp.body).expect("assign cmd");
+        let run_ev = serde_json::to_vec(&serde_json::json!({
+            "tenant": "rl",
+            "sandbox": "rl-parent",
+            "event": {
+                "operation_id": assign_cmd["operation_id"],
+                "sandbox": "rl-parent",
+                "generation": assign_cmd["generation"],
+                "fence_token": assign_cmd["fence_token"],
+                "observed": "Running",
+                "checkpoint": null,
+                "error": null,
+            }
+        }))
+        .expect("run ev");
+        let run_resp = server
+            .dispatch_async("POST", "/v1/event", None, &run_ev)
+            .await;
+        assert_eq!(run_resp.status, 200);
+        let run_rec: Value = serde_json::from_slice(&run_resp.body).expect("run rec");
+
+        let snap_req = serde_json::to_vec(&serde_json::json!({
+            "op": "snapshot",
+            "tenant": "rl",
+            "sandbox": "rl-parent",
+            "checkpoint_id": "cp-rl-1",
+            "expected_revision": run_rec["revision"],
+            "idempotency_key": "rl-snap-1",
+        }))
+        .expect("snap req");
+        let snap_resp = server
+            .dispatch_async("POST", "/v1/command", None, &snap_req)
+            .await;
+        assert_eq!(snap_resp.status, 200);
+        let snap_cmd: Value = serde_json::from_slice(&snap_resp.body).expect("snap cmd");
+
+        let paused_ev = serde_json::to_vec(&serde_json::json!({
+            "tenant": "rl",
+            "sandbox": "rl-parent",
+            "event": {
+                "operation_id": snap_cmd["operation_id"],
+                "sandbox": "rl-parent",
+                "generation": snap_cmd["command"]["generation"],
+                "fence_token": snap_cmd["command"]["fence_token"],
+                "observed": "Paused",
+                "checkpoint": { "source_sandbox": "rl-parent", "checkpoint_id": "cp-rl-1" },
+                "error": null,
+            },
+            "checkpoint_remote_state": {
+                "state": "local_only",
+                "owner_node_id": "node-a",
+            },
+        }))
+        .expect("paused ev");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/event", None, &paused_ev)
+                .await
+                .status,
+            200
+        );
+
+        // 5. Fork child and auto-assign: MUST land on `node-a` (hard affinity), NOT larger `node-b`.
+        let fork1 = serde_json::to_vec(&serde_json::json!({
+            "op": "fork",
+            "source_tenant": "rl",
+            "source_sandbox": "rl-parent",
+            "child_sandbox": "rl-child-auto",
+            "checkpoint_id": "cp-rl-1",
+            "idempotency_key": "rl-fork-1",
+            "now_unix_ms": 1_500,
+        }))
+        .expect("fork1");
+        let fork1_resp = server
+            .dispatch_async("POST", "/v1/command", None, &fork1)
+            .await;
+        assert_eq!(fork1_resp.status, 200);
+        let fork1_json: Value = serde_json::from_slice(&fork1_resp.body).expect("fork1 json");
+
+        let auto_assign = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "rl",
+            "sandbox": "rl-child-auto",
+            "node_id": "auto",
+            "expected_revision": fork1_json["sandbox"]["revision"],
+            "idempotency_key": "rl-child-auto-assign",
+        }))
+        .expect("auto assign");
+        let auto_resp = server
+            .dispatch_async("POST", "/v1/command", None, &auto_assign)
+            .await;
+        assert_eq!(auto_resp.status, 200);
+        let get_child = serde_json::to_vec(&serde_json::json!({
+            "op": "get",
+            "tenant": "rl",
+            "sandbox": "rl-child-auto",
+        }))
+        .expect("get child");
+        let child_rec: Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/command", None, &get_child)
+                .await
+                .body,
+        )
+        .expect("child rec");
+        assert_eq!(child_rec["assigned_node"], "node-a");
+
+        // 6. Explicit assign of a second fork onto cold `node-b` MUST be rejected.
+        let fork2 = serde_json::to_vec(&serde_json::json!({
+            "op": "fork",
+            "source_tenant": "rl",
+            "source_sandbox": "rl-parent",
+            "child_sandbox": "rl-child-cold",
+            "checkpoint_id": "cp-rl-1",
+            "idempotency_key": "rl-fork-2",
+            "now_unix_ms": 1_600,
+        }))
+        .expect("fork2");
+        let fork2_json: Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/command", None, &fork2)
+                .await
+                .body,
+        )
+        .expect("fork2 json");
+        let bad_assign = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "rl",
+            "sandbox": "rl-child-cold",
+            "node_id": "node-b",
+            "expected_revision": fork2_json["sandbox"]["revision"],
+            "idempotency_key": "rl-child-cold-assign",
+        }))
+        .expect("bad assign");
+        let bad_resp = server
+            .dispatch_async("POST", "/v1/command", None, &bad_assign)
+            .await;
+        assert_eq!(bad_resp.status, 400);
+        assert!(
+            String::from_utf8_lossy(&bad_resp.body).contains("local_only"),
+            "got: {}",
+            String::from_utf8_lossy(&bad_resp.body)
+        );
+
+        // 7. When `node-a` becomes unavailable (0 capacity), auto-assign fails fast with 409 (never spills to `node-b`).
+        let hb_full = serde_json::to_vec(&serde_json::json!({
+            "op": "heartbeat",
+            "node_id": "node-a",
+            "capacity_cpu": 0,
+            "capacity_memory_mib": 0,
+            "now_unix_ms": now + 10,
+        }))
+        .expect("hb full");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", None, &hb_full)
+                .await
+                .status,
+            200
+        );
+        let spill_assign = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "rl",
+            "sandbox": "rl-child-cold",
+            "node_id": "auto",
+            "expected_revision": fork2_json["sandbox"]["revision"],
+            "idempotency_key": "rl-child-spill-assign",
+        }))
+        .expect("spill assign");
+        let spill_resp = server
+            .dispatch_async("POST", "/v1/command", None, &spill_assign)
+            .await;
+        assert_eq!(spill_resp.status, 409);
+        assert!(
+            String::from_utf8_lossy(&spill_resp.body).contains("local_only"),
+            "got: {}",
+            String::from_utf8_lossy(&spill_resp.body)
+        );
     }
 }

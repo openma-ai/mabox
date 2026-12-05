@@ -255,6 +255,9 @@ def build_policy_wire(
     profile: Optional[str] = None,
     pool: Optional[str] = None,
     disk_size_mib: Optional[int] = None,
+    ephemeral: Optional[bool] = None,
+    checkpoint_durability: Optional[str] = None,
+    disruption: Optional[str] = None,
     network: Optional[Mapping[str, Any]] = None,
     secrets: Optional[Mapping[str, SecretConfig]] = None,
     mounts: Optional[Mapping[str, MountConfig]] = None,
@@ -269,6 +272,12 @@ def build_policy_wire(
         policy["pool"] = pool
     if disk_size_mib is not None:
         policy["disk_size_mib"] = disk_size_mib
+    if ephemeral:
+        policy["ephemeral"] = True
+    if checkpoint_durability and checkpoint_durability != "remote":
+        policy["checkpoint_durability"] = checkpoint_durability
+    if disruption:
+        policy["disruption"] = disruption
     if autopause:
         enabled = bool(autopause.get("enabled", True))
         default_idle = 60_000 if enabled else 0

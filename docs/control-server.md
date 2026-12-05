@@ -50,7 +50,7 @@ The initial HTTP surface has the following routes.
 - `GET /readyz` for durable metadata backend readiness
 - `GET /v1/profiles` to list active workload trimming profiles (`default`,
   `micro-tool`, `coding-agent`, `browser-agent`, `data-sandbox`, `ci-runner`,
-  plus any custom overlay from `MABOX_PROFILES_JSON`)
+  `rl`, plus any custom overlay from `MABOX_PROFILES_JSON`)
 - `GET /v1/state`
 - `GET /v1/nodes` for oversubscription-aware node capacity views (`capacity_cpu`,
   `capacity_memory_mib`, `allocated_*`, `available_*`, `active_sandboxes`, and
@@ -126,12 +126,18 @@ so both phases are independently observable through `/v1/operation/{operation_id
 In the cloud profile, `create` accepts only the configured artifact rootfs
 path and rejects arbitrary host absolute paths.
 
-`create` accepts a `policy` object with `profile`, `autopause`, `network`
+`create` accepts a `policy` object with `profile`, `ephemeral`,
+`checkpoint_durability` (`remote` default vs `local_only`), `disruption`
+(`migrate_when_idle`, `wait_until_expiry`, `immediate_checkpoint`,
+`destroy_on_shutdown`), `autopause`, `network`
 (including L7 `allowed_hosts`, `blocked_hosts`, `allow_private_ips`, and raw
 CIDR `rules`), `secrets` (placeholder bindings with host-side `secret_ref` and
 per-secret `allowed_hosts`), `vaults`, and `mounts` (with `kind` / `write_mode`
-/ `hide_paths`), or a top-level `profile` field as shorthand. Named profiles from `ProfileCatalog` (`MABOX_PROFILES_JSON` overlay over the 6
-built-in presets, including `ci-runner` for ephemeral CI workloads) apply
+/ `hide_paths`), or a top-level `profile` field as shorthand. Named profiles from `ProfileCatalog` (`MABOX_PROFILES_JSON` overlay over the 7
+built-in presets, including `ci-runner` for ephemeral CI workloads and `rl` for
+ephemeral RL rollouts / MCTS / GRPO branching with `default_ephemeral = true`,
+`checkpoint_durability = local_only`, autopause disabled, dirty-page tracking
+enabled, and zero remote checkpoint PUTs) apply
 per-workload CPU/memory/disk ceilings and defaults, default TTL/autopause/egress
 rules, allowlisted `rootfs_ref` overrides, and node-side VMM trimming
 (`kernel_ref`, `boot_args`, `track_dirty_pages`, `evict_on_pause`,

@@ -22,8 +22,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mabox_control::{
-    MountKind, MountSpec, MountWriteMode, NetworkAction, NetworkDirection, NetworkMode,
-    NetworkPolicy, NetworkRule, SandboxPolicy, SecretBinding, TemplateBuildStep, TemplateSpec,
+    CheckpointDurability, MountKind, MountSpec, MountWriteMode, NetworkAction, NetworkDirection,
+    NetworkMode, NetworkPolicy, NetworkRule, SandboxPolicy, SecretBinding, TemplateBuildStep,
+    TemplateSpec,
 };
 use mabox_core::SandboxId;
 use mabox_node::{
@@ -106,6 +107,8 @@ pub(crate) struct CreateFlags {
     pub(crate) mounts: Vec<MountSpec>,
     pub(crate) shadow_hides: Vec<String>,
     pub(crate) labels: BTreeMap<String, String>,
+    pub(crate) ephemeral: bool,
+    pub(crate) checkpoint_durability: CheckpointDurability,
 }
 
 impl Default for CreateFlags {
@@ -133,6 +136,8 @@ impl Default for CreateFlags {
             mounts: Vec::new(),
             shadow_hides: Vec::new(),
             labels: BTreeMap::new(),
+            ephemeral: false,
+            checkpoint_durability: CheckpointDurability::Remote,
         }
     }
 }
@@ -184,6 +189,12 @@ impl CreateFlags {
             vaults: Vec::new(),
             mounts,
             secrets: self.secrets.clone(),
+            ephemeral: self.ephemeral,
+            checkpoint_durability: if self.ephemeral {
+                CheckpointDurability::LocalOnly
+            } else {
+                self.checkpoint_durability
+            },
             labels: self.labels.clone(),
             ..SandboxPolicy::default()
         };
@@ -4623,6 +4634,16 @@ fn parse_create_flags(
             "--template" | "-t" => flags.template = Some(take_value(args, &mut i, "--template")?),
             "--image" => flags.image_ref = take_value(args, &mut i, "--image")?,
             "--profile" => flags.profile = Some(take_value(args, &mut i, "--profile")?),
+            "--ephemeral" => {
+                flags.ephemeral = true;
+                flags.checkpoint_durability = CheckpointDurability::LocalOnly;
+                i += 1;
+            }
+            "--checkpoint-durability" => {
+                let raw = take_value(args, &mut i, "--checkpoint-durability")?;
+                flags.checkpoint_durability =
+                    CheckpointDurability::parse(&raw).map_err(|e| e.to_string())?;
+            }
             "--vcpu" => {
                 let raw = take_value(args, &mut i, "--vcpu")?;
                 flags.vcpu_count = raw
@@ -6458,6 +6479,53 @@ mod tests {
                     "echo".to_owned(),
                     "hi".to_owned(),
                 ],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parse_create_flags_supports_ephemeral_and_checkpoint_durability() {
+        let mut globals = GlobalOpts::from_env();
+        let (ephemeral_flags, _) = parse_create_flags(
+            &mut globals,
+            &[
+                "--profile".to_owned(),
+                "rl".to_owned(),
+                "--ephemeral".to_owned(),
+            ],
+            false,
+        )
+        .expect("parse ephemeral flags");
+        let policy = ephemeral_flags.build_policy();
+        assert_eq!(policy.profile.as_deref(), Some("rl"));
+        assert!(policy.ephemeral);
+        assert_eq!(
+            policy.checkpoint_durability,
+            CheckpointDurability::LocalOnly
+        );
+
+        let (local_only_flags, _) = parse_create_flags(
+            &mut globals,
+            &[
+                "--checkpoint-durability".to_owned(),
+                "local_only".to_owned(),
+            ],
+            false,
+        )
+        .expect("parse local_only flags");
+        let local_policy = local_only_flags.build_policy();
+        assert!(!local_policy.ephemeral);
+        assert_eq!(
+            local_policy.checkpoint_durability,
+            CheckpointDurability::LocalOnly
+        );
+
+        assert!(
+            parse_create_flags(
+                &mut globals,
+                &["--checkpoint-durability".to_owned(), "invalid".to_owned()],
+                false,
             )
             .is_err()
         );

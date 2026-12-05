@@ -6323,7 +6323,11 @@ impl LsmStore {
             Some(existing) => {
                 let mut next = existing.as_ref().clone();
                 if next.durable_unix_ms.is_some()
-                    && matches!(event.remote_state, CheckpointRemoteState::Uploading { .. })
+                    && matches!(
+                        event.remote_state,
+                        CheckpointRemoteState::Uploading { .. }
+                            | CheckpointRemoteState::LocalOnly { .. }
+                    )
                 {
                     regressed = true;
                     next
@@ -6337,7 +6341,8 @@ impl LsmStore {
                         CheckpointRemoteState::Failed { reason } => {
                             next.error = Some(reason.clone());
                         }
-                        CheckpointRemoteState::Uploading { owner_node_id } => {
+                        CheckpointRemoteState::Uploading { owner_node_id }
+                        | CheckpointRemoteState::LocalOnly { owner_node_id } => {
                             if next.node_id.is_none() {
                                 next.node_id = Some(owner_node_id.clone());
                             }
@@ -6375,10 +6380,11 @@ impl LsmStore {
         } else {
             let audit_seq = self.inner.alloc_seq();
             let order = self.inner.alloc_order();
-            let action = if event.remote_state.is_durable() {
-                "checkpoint.durable"
-            } else {
-                "checkpoint.upload_failed"
+            let action = match &event.remote_state {
+                CheckpointRemoteState::Durable => "checkpoint.durable",
+                CheckpointRemoteState::LocalOnly { .. } => "checkpoint.local_only",
+                CheckpointRemoteState::Failed { .. } => "checkpoint.upload_failed",
+                CheckpointRemoteState::Uploading { .. } => unreachable!(),
             };
             let audit = AuditEvent {
                 event_id: format!("audit-{audit_seq}"),

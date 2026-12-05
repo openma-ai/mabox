@@ -10,7 +10,7 @@
 //!
 //! Contains zero locks (`Mutex`/`RwLock`/`Condvar`).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -183,9 +183,43 @@ pub struct AutoscalerPolicy {
     /// restricts demand, capacity, rebalance, and scale-down strictly to that pool).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool: Option<String>,
+    /// Optional per-pool opt-out set disabling rebalance migrations on matching
+    /// worker pools (e.g. dedicated RL rollout pools).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub disable_rebalance_pools: BTreeSet<String>,
+    /// Optional per-pool opt-out set disabling low-utilization defragmentation
+    /// on matching worker pools.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub disable_defrag_pools: BTreeSet<String>,
 }
 
 impl AutoscalerPolicy {
+    /// Returns whether rebalance planning is enabled for `pool`.
+    #[must_use]
+    pub fn rebalance_enabled_for_pool(&self, pool: &str) -> bool {
+        if !self.enable_rebalance {
+            return false;
+        }
+        let normalized = crate::normalize_pool_id(pool);
+        !self
+            .disable_rebalance_pools
+            .iter()
+            .any(|p| crate::normalize_pool_id(p) == normalized)
+    }
+
+    /// Returns whether low-utilization defragmentation is enabled for `pool`.
+    #[must_use]
+    pub fn defrag_enabled_for_pool(&self, pool: &str) -> bool {
+        if !self.enable_defrag {
+            return false;
+        }
+        let normalized = crate::normalize_pool_id(pool);
+        !self
+            .disable_defrag_pools
+            .iter()
+            .any(|p| crate::normalize_pool_id(p) == normalized)
+    }
+
     /// Returns `true` when this policy operates in steady-state high-density oversubscription
     /// mode (scaling and rebalancing on effective capacity + live physical RAM pressure rather
     /// than snapping back to 1:1 physical).
@@ -236,6 +270,8 @@ impl Default for AutoscalerPolicy {
             max_host_memory_used_pct: DEFAULT_MAX_HOST_MEMORY_USED_PCT,
             max_host_cpu_used_pct: DEFAULT_MAX_HOST_CPU_USED_PCT,
             pool: None,
+            disable_rebalance_pools: BTreeSet::new(),
+            disable_defrag_pools: BTreeSet::new(),
         }
     }
 }
@@ -753,12 +789,29 @@ impl AutoscalerState {
             evacuate_overcommitted: policy.should_evacuate_overcommitted(),
             ..RebalanceConfig::default()
         };
-        let has_pending_migration_restores = live_state
-            .pending_defrag_restores_filtered(now_unix_ms, 0, target_pool)
-            .is_ok_and(|restores| !restores.is_empty());
-        let trigger_rebalance = policy.enable_rebalance
-            && (!live_state.plan_rebalance(&rebalance_cfg).is_empty()
-                || has_pending_migration_restores);
+        let rebalance_enabled = target_pool.map_or(policy.enable_rebalance, |p| {
+            policy.rebalance_enabled_for_pool(p)
+        });
+        let trigger_rebalance = if rebalance_enabled {
+            let mut rebalance_state = live_state.clone();
+            rebalance_state
+                .nodes
+                .retain(|node| policy.rebalance_enabled_for_pool(node.pool_id()));
+            let has_pending_migration_restores = rebalance_state
+                .pending_defrag_restores_filtered(now_unix_ms, 0, target_pool)
+                .is_ok_and(|restores| {
+                    restores.iter().any(|r| {
+                        rebalance_state
+                            .nodes
+                            .iter()
+                            .any(|n| n.id == r.target_node.as_str())
+                    })
+                });
+            !rebalance_state.plan_rebalance(&rebalance_cfg).is_empty()
+                || has_pending_migration_restores
+        } else {
+            false
+        };
 
         let blocks_consolidation = (!high_density && overcommitted_count > 0) || pressure_count > 0;
 
@@ -840,19 +893,25 @@ impl AutoscalerState {
         }
 
         // Check whether defragmentation can consolidate sparse nodes when steady.
+        let defrag_enabled =
+            target_pool.map_or(policy.enable_defrag, |p| policy.defrag_enabled_for_pool(p));
         let trigger_defrag = if scale_up_count == 0
             && !trigger_rebalance
             && !blocks_consolidation
             && preempting_count == 0
-            && policy.enable_defrag
+            && defrag_enabled
             && current_count > policy.min_nodes
         {
+            let mut defrag_state = live_state.clone();
+            defrag_state
+                .nodes
+                .retain(|node| policy.defrag_enabled_for_pool(node.pool_id()));
             let defrag_cfg = DefragConfig {
                 max_heartbeat_age_ms: 0,
                 now_unix_ms,
                 ..DefragConfig::default()
             };
-            !live_state.plan_defrag(&defrag_cfg).is_empty()
+            !defrag_state.plan_defrag(&defrag_cfg).is_empty()
         } else {
             false
         };
@@ -1287,8 +1346,20 @@ impl AutoscalerPolicy {
                 .and_then(|v| v.trim().parse::<u8>().ok())
                 .unwrap_or(defaults.max_host_cpu_used_pct),
             pool: env_non_empty(&["MABOX_AUTOSCALER_POOL"]),
+            disable_rebalance_pools: parse_pool_set_env("MABOX_AUTOSCALER_DISABLE_REBALANCE_POOLS"),
+            disable_defrag_pools: parse_pool_set_env("MABOX_AUTOSCALER_DISABLE_DEFRAG_POOLS"),
         }
     }
+}
+
+fn parse_pool_set_env(name: &str) -> BTreeSet<String> {
+    std::env::var(name).ok().map_or_default(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| crate::normalize_pool_id(s).to_owned())
+            .collect()
+    })
 }
 
 impl GceWorkerConfig {
@@ -3227,6 +3298,41 @@ impl MultiPoolAutoscaler {
         );
     }
 
+    /// Toggles rebalance planning for a registered pool. Returns `false` if the
+    /// pool is not registered.
+    pub fn set_pool_rebalance_enabled(&mut self, pool: &str, enabled: bool) -> bool {
+        let pool_id = crate::normalize_pool_id(pool);
+        let Some(entry) = self.pools.get_mut(pool_id) else {
+            return false;
+        };
+        entry.policy.enable_rebalance = enabled;
+        if enabled {
+            entry.policy.disable_rebalance_pools.remove(pool_id);
+        } else {
+            entry
+                .policy
+                .disable_rebalance_pools
+                .insert(pool_id.to_owned());
+        }
+        true
+    }
+
+    /// Toggles low-utilization defragmentation for a registered pool. Returns
+    /// `false` if the pool is not registered.
+    pub fn set_pool_defrag_enabled(&mut self, pool: &str, enabled: bool) -> bool {
+        let pool_id = crate::normalize_pool_id(pool);
+        let Some(entry) = self.pools.get_mut(pool_id) else {
+            return false;
+        };
+        entry.policy.enable_defrag = enabled;
+        if enabled {
+            entry.policy.disable_defrag_pools.remove(pool_id);
+        } else {
+            entry.policy.disable_defrag_pools.insert(pool_id.to_owned());
+        }
+        true
+    }
+
     /// Registers a cloud-agnostic hybrid fast-boot spillover binding between a
     /// primary (e.g., bare-metal) pool and a fast-boot VM spillover pool.
     pub fn register_hybrid_tier(&mut self, mut tier: HybridTierPolicy) {
@@ -4918,5 +5024,184 @@ mod tests {
             d4["fastboot-au"].scale_up_count >= 1,
             "fast-boot pool must spin up emergency capacity when primary bare-metal node preempts"
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn per_pool_rebalance_and_defrag_toggles_isolate_rl_pools() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        let register_pool_pair = |plane: &mut ControlPlane<MemoryStore>, pool: &str| {
+            let n1 = format!("{pool}-n1");
+            let n2 = format!("{pool}-n2");
+            plane
+                .heartbeat_with_metrics(
+                    NodeId::new(n1.clone()).unwrap(),
+                    NodeHeartbeatMetrics {
+                        capacity_cpu: 8,
+                        capacity_memory_mib: 8192,
+                        physical_cpu: 4,
+                        physical_memory_mib: 4096,
+                        host_memory_used_pct: 90,
+                        pool: pool.to_owned(),
+                        ..NodeHeartbeatMetrics::default()
+                    },
+                    1_000,
+                )
+                .expect("hb n1");
+            plane
+                .heartbeat_with_metrics(
+                    NodeId::new(n2.clone()).unwrap(),
+                    NodeHeartbeatMetrics {
+                        capacity_cpu: 16,
+                        capacity_memory_mib: 16_384,
+                        physical_cpu: 16,
+                        physical_memory_mib: 16_384,
+                        host_memory_used_pct: 20,
+                        pool: pool.to_owned(),
+                        ..NodeHeartbeatMetrics::default()
+                    },
+                    1_000,
+                )
+                .expect("hb n2");
+            for (sb, node, vcpu, mem) in [
+                (format!("{pool}-sb-1"), n1, 1_u8, 1024_u32),
+                (format!("{pool}-sb-anchor"), n2, 4_u8, 4096_u32),
+            ] {
+                let key = test_key("t1", &sb);
+                let created = plane
+                    .create_with_policy(
+                        CreateRequest {
+                            key: key.clone(),
+                            spec: test_spec(vcpu, mem),
+                            idempotency_key: IdempotencyKey::new(format!("c-{sb}")).unwrap(),
+                            now_unix_ms: 1_000,
+                        },
+                        crate::SandboxPolicy {
+                            pool: pool.to_owned(),
+                            ..crate::SandboxPolicy::default()
+                        },
+                    )
+                    .expect("create");
+                let cmd = plane
+                    .assign_node(
+                        &key,
+                        &NodeId::new(node).unwrap(),
+                        created.sandbox.revision,
+                        IdempotencyKey::new(format!("a-{sb}")).unwrap(),
+                    )
+                    .expect("assign");
+                plane
+                    .apply_node_event_at(
+                        &key,
+                        crate::NodeEvent {
+                            operation_id: cmd.operation_id,
+                            sandbox: sb,
+                            generation: cmd.generation,
+                            fence_token: cmd.fence_token,
+                            observed: SandboxStateWire::Running,
+                            checkpoint: None,
+                            error: None,
+                        },
+                        1_010,
+                    )
+                    .expect("running");
+            }
+        };
+
+        register_pool_pair(&mut plane, "default");
+        register_pool_pair(&mut plane, "rl-pool");
+        let state = plane.state().expect("state");
+
+        // 1. Single policy with `disable_rebalance_pools` + `disable_defrag_pools` suppresses `rl-pool` only.
+        let mut rl_policy = AutoscalerPolicy {
+            min_nodes: 0,
+            max_nodes: 4,
+            enable_rebalance: true,
+            enable_defrag: true,
+            pool: Some("rl-pool".to_owned()),
+            ..AutoscalerPolicy::default()
+        };
+        rl_policy
+            .disable_rebalance_pools
+            .insert("rl-pool".to_owned());
+        rl_policy.disable_defrag_pools.insert("rl-pool".to_owned());
+        assert!(!rl_policy.rebalance_enabled_for_pool("rl-pool"));
+        assert!(!rl_policy.defrag_enabled_for_pool("rl-pool"));
+        assert!(rl_policy.rebalance_enabled_for_pool("default"));
+        assert!(rl_policy.defrag_enabled_for_pool("default"));
+
+        let rl_instances = vec![
+            CloudWorkerInstance {
+                name: "rl-pool-n1".to_owned(),
+                zone: "z1".to_owned(),
+                machine_type: "m".to_owned(),
+                spot: false,
+                created_unix_ms: 1_000,
+            },
+            CloudWorkerInstance {
+                name: "rl-pool-n2".to_owned(),
+                zone: "z1".to_owned(),
+                machine_type: "m".to_owned(),
+                spot: false,
+                created_unix_ms: 1_000,
+            },
+        ];
+        let mut rl_scaler = AutoscalerState::new();
+        let rl_decision = rl_scaler.reconcile(&rl_policy, &state, &rl_instances, 2_000);
+        assert!(
+            !rl_decision.trigger_rebalance,
+            "rl-pool must not trigger rebalance when listed in disable_rebalance_pools"
+        );
+        assert!(
+            !rl_decision.trigger_defrag,
+            "rl-pool must not trigger defrag when listed in disable_defrag_pools"
+        );
+
+        // 2. MultiPoolAutoscaler per-pool toggles suppress `rl-pool` while keeping `default` active.
+        let mut multi = MultiPoolAutoscaler::new();
+        multi.register_pool(
+            "default",
+            AutoscalerPolicy {
+                min_nodes: 0,
+                max_nodes: 4,
+                enable_rebalance: true,
+                enable_defrag: true,
+                ..AutoscalerPolicy::default()
+            },
+            Box::new(StaticPoolDriver::new(
+                vec!["default-n1".to_owned(), "default-n2".to_owned()],
+                "z1",
+                "m",
+            )),
+        );
+        multi.register_pool(
+            "rl-pool",
+            AutoscalerPolicy {
+                min_nodes: 0,
+                max_nodes: 4,
+                enable_rebalance: true,
+                enable_defrag: true,
+                ..AutoscalerPolicy::default()
+            },
+            Box::new(StaticPoolDriver::new(
+                vec!["rl-pool-n1".to_owned(), "rl-pool-n2".to_owned()],
+                "z1",
+                "m",
+            )),
+        );
+        assert!(multi.set_pool_rebalance_enabled("rl-pool", false));
+        assert!(multi.set_pool_defrag_enabled("rl-pool", false));
+        assert!(!multi.set_pool_rebalance_enabled("nonexistent-pool", false));
+
+        let decisions = multi.reconcile_all(&state, 2_000).expect("reconcile all");
+        assert!(
+            decisions["default"].trigger_rebalance,
+            "default pool must still trigger rebalance"
+        );
+        assert!(
+            !decisions["rl-pool"].trigger_rebalance,
+            "rl-pool must NOT trigger rebalance after per-pool disable"
+        );
+        assert!(!decisions["rl-pool"].trigger_defrag);
     }
 }

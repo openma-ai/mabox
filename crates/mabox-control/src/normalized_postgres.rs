@@ -139,7 +139,6 @@ ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS preempting BOOLEAN NOT NULL DEF
 ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS pool TEXT NOT NULL DEFAULT 'default';\
 ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS active_ingress_sandboxes JSONB NOT NULL DEFAULT '[]'::jsonb;\
 ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS cached_artifacts JSONB NOT NULL DEFAULT '[]'::jsonb;\
-ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS peer_advertise_addr TEXT NOT NULL DEFAULT '';\
 CREATE TABLE IF NOT EXISTS mabox_exec_requests (\
     operation_id TEXT PRIMARY KEY,\
     tenant_id TEXT NOT NULL,\

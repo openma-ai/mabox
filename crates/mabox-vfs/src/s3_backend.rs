@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::env;
 use std::sync::Arc;
 
-use mabox_control::{ObjectStoreAddressingStyle, ObjectStoreMountConfig, ObjectStoreProvider};
+use mabox_control::{ObjectStoreAddressingStyle, ObjectStoreMountConfig};
 use tokio::runtime::Runtime;
 
 use crate::VfsError;
@@ -166,11 +166,15 @@ impl S3ObjectStore {
         credentials: &ResolvedObjectCredentials,
     ) -> Result<Self, VfsError> {
         let validated = validate_outbound_endpoint(&config.endpoint, endpoint_policy)?;
-        let region_name = if config.region.trim().is_empty() {
-            "us-east-1".to_owned()
-        } else {
-            config.region.trim().to_owned()
-        };
+        let region_name = config
+            .region
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map_or_else(
+                || infer_region_from_host(&validated.host),
+                ToOwned::to_owned,
+            );
         let region = s3::Region::Custom {
             region: region_name,
             endpoint: validated.normalized_url.clone(),
@@ -197,8 +201,7 @@ impl S3ObjectStore {
             }
         };
 
-        let use_path_style =
-            resolve_use_path_style(config.provider, config.addressing_style, &validated.host);
+        let use_path_style = resolve_use_path_style(config.addressing_style, &validated.host);
         let bucket = s3::Bucket::new(&config.bucket, region, s3_creds)
             .map_err(|err| VfsError::BackendIo(err.to_string()))?;
         let bucket = if use_path_style {
@@ -239,24 +242,57 @@ impl S3ObjectStore {
     }
 }
 
-/// Computes whether path-style bucket addressing should be used.
+/// Determines whether path-style bucket addressing should be used.
+///
+/// Under [`ObjectStoreAddressingStyle::Auto`], cloud providers that require or
+/// prefer virtual-host addressing (Alibaba Cloud OSS, AWS S3 / S3 Express,
+/// Cloudflare R2, Google Cloud Storage) automatically use virtual-host style,
+/// while custom S3 gateways (`MinIO`, `RustFS`, Ceph RGW, IP literals) default
+/// to path-style. Explicit `VirtualHost` / `Path` overrides remain available
+/// for custom-domain proxies whose routing cannot be inferred from hostname.
 #[must_use]
-pub fn resolve_use_path_style(
-    provider: ObjectStoreProvider,
-    style: ObjectStoreAddressingStyle,
-    host: &str,
-) -> bool {
+pub fn resolve_use_path_style(style: ObjectStoreAddressingStyle, host: &str) -> bool {
     match style {
         ObjectStoreAddressingStyle::VirtualHost => false,
         ObjectStoreAddressingStyle::Path => true,
         ObjectStoreAddressingStyle::Auto => {
             let lower = host.to_ascii_lowercase();
-            // Alibaba Cloud OSS public/VPC endpoints and S3 Express require virtual-host style.
-            !(provider == ObjectStoreProvider::AliyunOss
-                || lower.contains("aliyuncs.com")
-                || lower.contains("s3express-"))
+            !(lower.ends_with(".aliyuncs.com")
+                || lower.contains("s3express-")
+                || lower.ends_with(".amazonaws.com")
+                || lower.ends_with(".r2.cloudflarestorage.com")
+                || lower == "storage.googleapis.com")
         }
     }
+}
+
+/// Automatically infers a `SigV4` region name from standard cloud object-store
+/// hostnames (e.g. `oss-cn-hangzhou.aliyuncs.com` -> `cn-hangzhou`,
+/// `s3.us-west-2.amazonaws.com` -> `us-west-2`, `*.r2.cloudflarestorage.com` ->
+/// `auto`), falling back to `"us-east-1"`.
+#[must_use]
+pub fn infer_region_from_host(host: &str) -> String {
+    let lower = host.to_ascii_lowercase();
+    if lower.ends_with(".r2.cloudflarestorage.com") {
+        return "auto".to_owned();
+    }
+    if let Some(prefix) = lower.strip_suffix(".aliyuncs.com")
+        && let Some(rest) = prefix.strip_prefix("oss-")
+    {
+        let region = rest.strip_suffix("-internal").unwrap_or(rest);
+        if !region.is_empty() {
+            return region.to_owned();
+        }
+    }
+    if let Some(prefix) = lower.strip_suffix(".amazonaws.com")
+        && let Some(region) = prefix
+            .strip_prefix("s3.")
+            .or_else(|| prefix.strip_prefix("s3-"))
+            .filter(|r| !r.is_empty() && !r.contains('.'))
+    {
+        return region.to_owned();
+    }
+    "us-east-1".to_owned()
 }
 
 impl VfsObjectStore for S3ObjectStore {
@@ -604,27 +640,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn addressing_style_auto_handles_aliyun_oss_and_minio() {
+    fn addressing_style_and_region_auto_detect_with_explicit_overrides() {
         assert!(!resolve_use_path_style(
-            ObjectStoreProvider::AliyunOss,
             ObjectStoreAddressingStyle::Auto,
             "oss-cn-hangzhou.aliyuncs.com"
         ));
         assert!(!resolve_use_path_style(
-            ObjectStoreProvider::S3,
-            ObjectStoreAddressingStyle::VirtualHost,
-            "s3.us-east-1.amazonaws.com"
+            ObjectStoreAddressingStyle::Auto,
+            "s3.us-west-2.amazonaws.com"
+        ));
+        assert!(!resolve_use_path_style(
+            ObjectStoreAddressingStyle::Auto,
+            "acct123.r2.cloudflarestorage.com"
+        ));
+        assert!(!resolve_use_path_style(
+            ObjectStoreAddressingStyle::Auto,
+            "storage.googleapis.com"
         ));
         assert!(resolve_use_path_style(
-            ObjectStoreProvider::S3,
-            ObjectStoreAddressingStyle::Path,
-            "oss-cn-hangzhou.aliyuncs.com"
-        ));
-        assert!(resolve_use_path_style(
-            ObjectStoreProvider::S3,
             ObjectStoreAddressingStyle::Auto,
             "minio.example.com"
         ));
+        assert!(!resolve_use_path_style(
+            ObjectStoreAddressingStyle::VirtualHost,
+            "oss.corp.internal"
+        ));
+        assert!(resolve_use_path_style(
+            ObjectStoreAddressingStyle::Path,
+            "oss-cn-hangzhou.aliyuncs.com"
+        ));
+
+        assert_eq!(
+            infer_region_from_host("oss-cn-hangzhou.aliyuncs.com"),
+            "cn-hangzhou"
+        );
+        assert_eq!(
+            infer_region_from_host("oss-cn-shanghai-internal.aliyuncs.com"),
+            "cn-shanghai"
+        );
+        assert_eq!(
+            infer_region_from_host("s3.us-west-2.amazonaws.com"),
+            "us-west-2"
+        );
+        assert_eq!(
+            infer_region_from_host("acct123.r2.cloudflarestorage.com"),
+            "auto"
+        );
+        assert_eq!(infer_region_from_host("minio.example.com"), "us-east-1");
     }
 
     #[test]

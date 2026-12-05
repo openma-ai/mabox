@@ -710,12 +710,14 @@ impl MaboxVfsEngine {
 
         self.ensure_authorized()?;
 
-        // 2) Check metadata / negative dentry cache.
-        if let Some(cached) = self.cache.get_metadata(
+        // 2) Check metadata / negative dentry cache honoring per-mount `cache_ttl_ms`
+        // (`0` always revalidates with remote OSS while retaining ETag-verified NVMe chunk hits).
+        if let Some(cached) = self.cache.get_metadata_with_ttl(
             &self.options.tenant_id,
             &self.endpoint_hash,
             self.backend.bucket_name(),
             &full_key,
+            Duration::from_millis(self.options.config.cache_ttl_ms),
         ) {
             return match cached {
                 CachedMetadata::Negative => Err(VfsError::NotFound(rel_path)),
@@ -2991,6 +2993,27 @@ mod tests {
         let err_sock = engine.mknod("app.sock", 0o140_755).unwrap_err();
         assert!(matches!(err_sock, VfsError::NotSupported(_)));
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn zero_cache_ttl_always_revalidates_external_mutations() {
+        let cfg = ObjectStoreMountConfig {
+            endpoint: "https://oss.example.com".into(),
+            bucket: "bucket-a".into(),
+            cache_ttl_ms: 0,
+            ..ObjectStoreMountConfig::default()
+        };
+        let (store, engine, root) = build_engine("ttl-zero", cfg, 64 * 1024);
+        store.seed_object("live.txt", b"v1".to_vec());
+        assert_eq!(engine.direct_read_file("live.txt", None).unwrap().0, b"v1");
+
+        // External pipeline updates the object in OSS without calling `/invalidate`.
+        store.seed_object("live.txt", b"v2-fresh".to_vec());
+        assert_eq!(
+            engine.direct_read_file("live.txt", None).unwrap().0,
+            b"v2-fresh"
+        );
         let _ = fs::remove_dir_all(root);
     }
 }

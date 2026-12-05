@@ -131,11 +131,10 @@ pub use vfs::{
     DEFAULT_VFS_MAX_DIRTY_FILES, DEFAULT_VFS_MAX_INODES, DEFAULT_VFS_MAX_PENDING_UPLOADS,
     DEFAULT_VFS_MAX_STAGING_BYTES, FORBIDDEN_VFS_MOUNT_PATHS, MAX_OBJECT_KEY_BYTES,
     ObjectStoreAddressingStyle, ObjectStoreMountConfig, ObjectStorePermissions,
-    ObjectStoreProvider, OciImageMountConfig, VfsCommitGuard, VfsDiffEntry, VfsDiffKind,
-    VfsDiffReport, VfsFlushReport, VfsInvalidateReport, VfsMountQuotas, VfsRollbackReport,
-    VfsSyncMode, VirtualFsMountConfig, normalize_posix_mount_path,
-    validate_object_store_mount_config, validate_oci_image_mount_config, validate_vfs_mount_path,
-    validate_virtual_fs_mount_config,
+    OciImageMountConfig, VfsCommitGuard, VfsDiffEntry, VfsDiffKind, VfsDiffReport, VfsFlushReport,
+    VfsInvalidateReport, VfsMountQuotas, VfsRollbackReport, VfsSyncMode, VirtualFsMountConfig,
+    normalize_posix_mount_path, validate_object_store_mount_config,
+    validate_oci_image_mount_config, validate_vfs_mount_path, validate_virtual_fs_mount_config,
 };
 pub use volumes::{
     MAX_DISK_SIZE_MIB, MIN_DISK_SIZE_MIB, NodeVolumeDeleteDispatch, VolumeAttachment, VolumeRecord,

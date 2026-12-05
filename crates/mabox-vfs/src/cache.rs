@@ -187,7 +187,8 @@ impl TenantReadCache {
         ))
     }
 
-    /// Reads a cached metadata or negative-dentry entry if unexpired.
+    /// Reads a cached metadata or negative-dentry entry if unexpired under the
+    /// cache's default TTL.
     #[must_use]
     pub fn get_metadata(
         &self,
@@ -196,6 +197,30 @@ impl TenantReadCache {
         bucket: &str,
         object_key: &str,
     ) -> Option<CachedMetadata> {
+        self.get_metadata_with_ttl(
+            tenant_id,
+            endpoint_hash,
+            bucket,
+            object_key,
+            self.config.metadata_ttl,
+        )
+    }
+
+    /// Reads a cached metadata or negative-dentry entry if unexpired under an
+    /// explicit per-mount `ttl` (`Duration::ZERO` always bypasses cached metadata
+    /// so external bucket mutations are observed immediately).
+    #[must_use]
+    pub fn get_metadata_with_ttl(
+        &self,
+        tenant_id: &str,
+        endpoint_hash: &str,
+        bucket: &str,
+        object_key: &str,
+        ttl: Duration,
+    ) -> Option<CachedMetadata> {
+        if ttl.is_zero() {
+            return None;
+        }
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let key = (
             tenant_id.to_owned(),
@@ -204,7 +229,7 @@ impl TenantReadCache {
             object_key.to_owned(),
         );
         if let Some(entry) = guard.metadata.get(&key) {
-            if entry.inserted_at.elapsed() <= self.config.metadata_ttl {
+            if entry.inserted_at.elapsed() <= ttl {
                 return Some(entry.value.clone());
             }
             guard.metadata.remove(&key);

@@ -106,7 +106,7 @@ pub struct ObjectStorePermissions {
 | **`WriteThrough` (default)** | Streams directly to OSS; `close()` / `fsync()` awaits remote ACK and surfaces network errors as **`-EIO`** and stale fence errors as **`-EACCES`** | Output buckets, standard cloud mount semantics |
 | **`BarrierSync`** | Isolates writes in host staging without mutating remote OSS until `POST .../flush(fence_token)`; supports `GET .../diff`, `POST .../rollback`, and **Commit Guard** (`max_deletes_per_flush`, `max_overwrites_per_flush` — tripping rejects the entire batch); automatically flushes on sandbox `Pause`/`Destroy` | OpenMA Memory Stores, reviewed/reversible agent writable mounts |
 
-All writes optionally enforce **`If-Match: <base_etag>`** optimistic concurrency and optional **`soft_delete_prefix`** server-side trash copy prior to deletion.
+All writes enforce **`If-Match: <base_etag>`** optimistic concurrency by default (opt-out available only for legacy S3-compatible gateways lacking conditional writes) and support optional **`soft_delete_prefix`** server-side trash copy prior to deletion for non-versioned buckets.
 
 ### 3.3 Hard Quotas (Mapped to POSIX `statfs` / `df`)
 
@@ -122,14 +122,15 @@ All writes optionally enforce **`If-Match: <base_etag>`** optimistic concurrency
 ## 4. Arbitrary BYOC Object Storage & OCI Mount Security
 
 ### 4.1 `ObjectStoreBackend`
-- Supports `s3`, `aliyun_oss`, `cloudflare_r2`, `gcs`, and `mabox_cas` with configurable `endpoint`, `region`, `bucket`, `prefix`, `addressing_style` (`auto | virtual_host | path`), and `credential_ref` (Vault / BYOC STS / anonymous public read).
+- Zero-config by default across AWS S3, Aliyun OSS, Cloudflare R2, GCS, and `MinIO` / `RustFS` / Ceph RGW: only `endpoint` and `bucket` are required (no redundant `provider` enum); `region` and `addressing_style` (`auto | virtual_host | path`) auto-detect from `endpoint` while remaining overridable for custom-domain proxies and VPC `SigV4` gateways.
+- Deployment-dependent boundaries (`cache_ttl_ms` with `0` = always revalidate, `quotas`, `commit_guard`, `soft_delete_prefix`, `use_if_match`) default to safe zero-config values and remain overridable without forcing arbitrary presets.
 - **Fail-Closed SSRF Guard**: Enforces HTTPS by default, forbids embedded userinfo and private redirects, and resolves DNS to reject Loopback, RFC1918, CGNAT, Link-Local (`169.254.0.0/16`), IPv6 ULA (`fc00::/7`), and IPv4-mapped IPv6 equivalents. Private MinIO or VPC OSS endpoints require explicit operator opt-in via `MABOX_VFS_ALLOWED_PRIVATE_ENDPOINTS`.
 - **Tenant-Isolated Read Cache**: NVMe 256 KiB chunk cache keys strictly hash `(tenant_id, endpoint_hash, bucket, key, etag, chunk_idx)` and require backend auth verification before serving private cached chunks, paired with metadata + negative dentry caching and `READDIRPLUS`.
 - **Wild-Bucket Compatibility**: Synthesizes virtual directories from `CommonPrefixes`, paginates large `ListObjectsV2` responses, rejects >1023-byte keys early with `-ENAMETOOLONG`, and resolves file/directory key collisions deterministically ("directory wins" + warning log).
 
 ### 4.2 `OciVfsBackend`
 - Reuses [crates/mabox-oci](../../crates/mabox-oci/src/lib.rs) for layer unpacking and Peer CAS cluster sharing, with lazy TOC support for eStargz/`zstd:chunked`/SOCI images.
-- Enforces mandatory tenant `HEAD` manifest authorization before serving cached private layers, digest pinning (`@sha256:...`), SUID/SGID stripping, device-node rejection, `max_unpacked_bytes` zip-bomb limits, and the shared SSRF guard.
+- Only `image_ref` is required: digest pinning uses standard OCI `@sha256:...` syntax inside `image_ref` (no redundant `pinned_digest` field), while `sub_path`, `ephemeral_cow`, `registry_auth_ref`, and `max_unpacked_bytes` (default `4 GiB`, overridable for large ML/CUDA images) remain optional overrides alongside mandatory tenant `HEAD` manifest authorization, SUID/SGID stripping, device-node rejection, and SSRF protection.
 
 ---
 

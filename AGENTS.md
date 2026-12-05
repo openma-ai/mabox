@@ -8,18 +8,20 @@ Every runtime tier, storage primitive, sync mode, and transport in `mabox` must 
   - Heavy random-write POSIX (`sqlite`, `git`, `cargo`, `npm`) belongs on sandbox local rootfs or `MountKind::Volume` (block storage), **never** emulated with read-modify-write loops inside `MountKind::ObjectStore`.
   - Block-level snapshots and clones belong to `MountKind::Volume` / `Snapshot`, **never** bolted onto `ObjectStore` as a "snapshot mount mode".
   - `MountKind::ObjectStore` exists solely for live, remote, TB-scale object storage with explicit streaming-write / barrier-sync semantics.
-- **Auto-promote strictly superior implementations.** When a transport or kernel fast path strictly dominates an older path without regressing safety or portability (for example, Linux 6.9+ `FUSE_PASSTHROUGH` for cached reads, automatic S3/OSS addressing-style detection, or direct `lisafs` UDS for `gVisor`), **auto-negotiate it by probing runtime capabilities** rather than keeping both paths behind manual switches.
+- **Only create discrete presets/modes where a strong frontier exists.** A named enum or preset (`Dormant | L1 | L2 | L3`, `WriteThrough | BarrierSync`, `Volume | ObjectStore | OciImage`) is justified **only** when there is a sharp structural discontinuity across isolation, semantics, or data model. Do **not** wrap smooth, workload- or machine-dependent numbers (such as cache TTLs, staging limits, or unpacked size ceilings) in vague marketing presets (`Fast / Balanced / Safe`) whose optimal values shift across real user hardware, networks, and gateways.
+- **Auto-promote strictly superior implementations.** When a transport or kernel fast path strictly dominates an older path without regressing safety or compatibility (for example, Linux 6.9+ `FUSE_PASSTHROUGH` for cached reads, automatic S3/OSS region & addressing-style detection, or direct `lisafs` UDS for `gVisor`), **auto-negotiate it by probing runtime capabilities** rather than forcing manual setup.
 - **Every tier must earn its keep.** L0 (`Dormant`), L1 (`crun` / `LinuxNamespace`), L2 (`gVisor`), and L3 (`Firecracker` / `Apple VZ`) exist because each represents an irreducible point on the `(isolation, cold-start, density)` frontier. Never blur their security guarantees or downgrade a tier silently.
 
-## 2. Minimize Configuration
+## 2. Minimize Configuration Without Breaking Real Deployments
 
-Treat every configuration field, flag, and environment variable as permanent complexity debt:
+Treat every configuration field, flag, and environment variable as permanent complexity debt — while respecting real-world hardware, network, and gateway diversity:
 
-- **Zero-config by default.** Derive endpoints, buffer sizes, chunk sizes, addressing styles, protocol versions, and kernel fast paths automatically. Do not expose internal tuning knobs unless real workloads require user intent to disambiguate a genuine trade-off on the Pareto frontier.
-- **Expose intent, not plumbing.** Prefer minimal, explicit intent fields (such as default-deny write permissions `allow_create` / `allow_overwrite` / `allow_delete`, or `WriteThrough` vs `BarrierSync`) over sprawling tuning tables, duplicate aliases, or backend-specific toggles.
+- **Zero-config by default.** The common path must require only minimal intent (for example, `endpoint` + `bucket`, or `image_ref`). Derive regions, addressing styles, buffer sizes, protocol versions, and kernel fast paths automatically so 95% of users never touch optional settings.
+- **Prune duplicates and pure plumbing — never hardcode away real deployment constraints.**
+  - **Delete** strictly redundant fields (e.g., a `provider` enum duplicated by `endpoint` + `addressing_style`, or a separate `pinned_digest` field duplicated by standard OCI `image_ref@sha256:...`) and pure internal plumbing.
+  - **Keep omitted-by-default overrides** (`#[serde(default)]` / `Option<T>`) for deployment- and environment-dependent boundaries whose optimal or compatible value genuinely varies on user machines (e.g., `addressing_style` for custom-domain S3/OSS proxies, `region` for custom VPC `SigV4` gateways, `use_if_match` for legacy S3 gateways lacking conditional `PutObject`, `cache_ttl_ms`, tenant `quotas` / `commit_guard`, `soft_delete_prefix` for non-versioned buckets, or `max_unpacked_bytes` for >4 GiB ML OCI images).
 - **Fail closed with safe defaults.** Security-critical boundaries (outbound SSRF validation, tenant cache isolation, read-only object-store mounts, `RuntimeCapability` gating) must default to the safest posture without requiring users to opt into safety.
 - **No silent heuristics.** Never hide surprising behavior behind magic filename lists or implicit ignore rules (e.g., silently dropping `node_modules/` or `target/`). If an operation is unsupported on a mount, return an explicit POSIX error (`-EOPNOTSUPP`, `-EROFS`, `-ENOSPC`, `-EDQUOT`) so agents and callers can react deterministically.
-- **Prune before adding.** Before adding a new field to `mabox-control` APIs or runtime configs, check whether an existing field, runtime capability probe, or Pareto-optimal default eliminates the need for it.
 
 ## 3. Repository Guardrails
 

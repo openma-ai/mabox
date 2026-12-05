@@ -1,5 +1,5 @@
-//! Host-managed VFS mount configuration, permission switches, hard quotas,
-//! and lifecycle RPC report types (ADR-015).
+//! Host-managed VFS mount configuration, permission switches, zero-config
+//! deployment overrides, and lifecycle RPC report types (ADR-015).
 
 use std::collections::BTreeMap;
 
@@ -31,48 +31,21 @@ pub const FORBIDDEN_VFS_MOUNT_PATHS: &[&str] = &[
     "/lib64", "/boot",
 ];
 
-/// Supported cloud object storage providers for `MountKind::ObjectStore`.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ObjectStoreProvider {
-    /// AWS S3 or any S3-compatible endpoint (`MinIO`, Ceph RGW, `RustFS`, Tigris).
-    #[default]
-    S3,
-    /// Alibaba Cloud OSS (defaults to virtual-host addressing style).
-    AliyunOss,
-    /// Cloudflare R2 (S3-compatible API).
-    CloudflareR2,
-    /// Google Cloud Storage (S3 XML/HMAC interop or native GCS endpoint).
-    Gcs,
-    /// Internal Mabox content-addressed object store.
-    MaboxCas,
-}
-
-impl ObjectStoreProvider {
-    /// Canonical lowercase `snake_case` wire identifier.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::S3 => "s3",
-            Self::AliyunOss => "aliyun_oss",
-            Self::CloudflareR2 => "cloudflare_r2",
-            Self::Gcs => "gcs",
-            Self::MaboxCas => "mabox_cas",
-        }
-    }
-}
-
-/// Bucket URL addressing style for S3/OSS-compatible providers.
+/// Bucket URL addressing style for S3/OSS-compatible endpoints.
+///
+/// Defaults to [`Self::Auto`], which auto-detects virtual-host vs path-style
+/// from `endpoint`; explicit overrides support custom-domain gateways and
+/// reverse proxies whose routing cannot be inferred from hostname alone.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ObjectStoreAddressingStyle {
-    /// Automatically selects virtual-host for Aliyun OSS and path-style or
-    /// host-style based on endpoint conventions for other providers.
+    /// Automatically selects virtual-host for cloud endpoints (Aliyun OSS,
+    /// AWS S3, Cloudflare R2, GCS) and path-style for `MinIO`/IP/custom gateways.
     #[default]
     Auto,
-    /// `<bucket>.<endpoint>/<key>` (required by Aliyun OSS public endpoints).
+    /// `<bucket>.<endpoint>/<key>` (required by Aliyun OSS and virtual-host proxies).
     VirtualHost,
-    /// `<endpoint>/<bucket>/<key>` (common for `MinIO` and local S3 gateways).
+    /// `<endpoint>/<bucket>/<key>` (common for `MinIO` and path-style gateways).
     Path,
 }
 
@@ -212,44 +185,53 @@ const fn default_cache_ttl_ms() -> u64 {
 }
 
 /// Configuration for `MountKind::ObjectStore` (ADR-015 §4.1).
+///
+/// Only `endpoint` and `bucket` are required; region and addressing style are
+/// auto-inferred from `endpoint` across AWS S3, Aliyun OSS, Cloudflare R2,
+/// GCS, and `MinIO` / `RustFS` / Ceph RGW. Optional deployment overrides stay
+/// available with safe defaults for custom gateways, legacy S3 endpoints, and
+/// per-deployment quota/freshness tuning.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ObjectStoreMountConfig {
-    #[serde(default)]
-    pub provider: ObjectStoreProvider,
-    /// Custom or regional HTTPS endpoint URL (e.g. `https://oss-cn-hangzhou.aliyuncs.com`).
+    /// S3/OSS-compatible HTTPS endpoint URL (e.g. `https://oss-cn-hangzhou.aliyuncs.com`).
     pub endpoint: String,
-    #[serde(default)]
-    pub region: String,
     /// Target bucket name.
     pub bucket: String,
     /// Optional object key prefix scoping this mount inside the bucket.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub prefix: String,
+    /// Optional explicit `SigV4` region override (auto-inferred from `endpoint` when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// Bucket addressing style override (default `auto` from `endpoint`).
     #[serde(default)]
     pub addressing_style: ObjectStoreAddressingStyle,
     /// Optional Vault / secret reference supplying tenant object-store credentials.
-    /// When `None`, connects anonymously (public read-only buckets) or uses
-    /// operator-allowlisted credentials where configured.
+    /// When `None`, connects anonymously (public read-only buckets).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_ref: Option<String>,
-    /// Explicit default-deny write switches (default: strict read-only).
+    /// Explicit default-deny write switches (default: strict read-only `-EROFS`).
     #[serde(default)]
     pub permissions: ObjectStorePermissions,
+    /// Durability & staging mode (`write_through` vs `barrier_sync`).
     #[serde(default)]
     pub sync_mode: VfsSyncMode,
+    /// Hard per-mount host resource quotas (overridable per tenant/workload).
     #[serde(default)]
     pub quotas: VfsMountQuotas,
+    /// `BarrierSync` Commit Guard batch thresholds.
     #[serde(default)]
     pub commit_guard: VfsCommitGuard,
     /// Optional trash prefix where deleted objects are copied server-side before
-    /// `DeleteObject` executes.
+    /// `DeleteObject` executes (useful on buckets without versioning enabled).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub soft_delete_prefix: Option<String>,
-    /// Enforce `If-Match: <base_etag>` on overwrites/deletes to prevent silent
-    /// cross-node lost updates (default `true`).
+    /// Enforce `If-Match: <base_etag>` on overwrites/deletes (default `true`;
+    /// set `false` only for legacy S3-compatible gateways lacking conditional writes).
     #[serde(default = "default_true")]
     pub use_if_match: bool,
-    /// Metadata and negative-dentry cache TTL in milliseconds.
+    /// Metadata and negative-dentry cache TTL in milliseconds (`0` = always
+    /// revalidate metadata with remote OSS while keeping ETag-keyed chunk hits).
     #[serde(default = "default_cache_ttl_ms")]
     pub cache_ttl_ms: u64,
 }
@@ -257,11 +239,10 @@ pub struct ObjectStoreMountConfig {
 impl Default for ObjectStoreMountConfig {
     fn default() -> Self {
         Self {
-            provider: ObjectStoreProvider::S3,
             endpoint: String::new(),
-            region: "us-east-1".to_owned(),
             bucket: String::new(),
             prefix: String::new(),
+            region: None,
             addressing_style: ObjectStoreAddressingStyle::Auto,
             credential_ref: None,
             permissions: ObjectStorePermissions::default(),
@@ -280,13 +261,13 @@ const fn default_oci_max_unpacked_bytes() -> u64 {
 }
 
 /// Configuration for `MountKind::OciImage` (ADR-015 §4.2).
+///
+/// Only `image_ref` is required; immutable digest pinning uses standard OCI
+/// `@sha256:...` syntax inside `image_ref`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct OciImageMountConfig {
-    /// OCI image or artifact reference (e.g. `ghcr.io/org/skills:v1` or pinned `@sha256:...`).
+    /// OCI image or artifact reference (`ghcr.io/org/skills:v1` or `...@sha256:...`).
     pub image_ref: String,
-    /// Control-plane resolved immutable manifest digest (`sha256:...`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pinned_digest: Option<String>,
     /// Optional subdirectory inside the OCI filesystem tree to expose at `mount_path`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sub_path: Option<String>,
@@ -296,7 +277,8 @@ pub struct OciImageMountConfig {
     /// Optional registry credential reference used for mandatory tenant `HEAD` manifest authorization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry_auth_ref: Option<String>,
-    /// Hard upper bound on unpacked image bytes to mitigate gzip/zstd bombs.
+    /// Hard upper bound on unpacked image bytes (default `4 GiB`; raise for
+    /// large ML/CUDA/weights images or lower for constrained tiers).
     #[serde(default = "default_oci_max_unpacked_bytes")]
     pub max_unpacked_bytes: u64,
 }
@@ -305,7 +287,6 @@ impl Default for OciImageMountConfig {
     fn default() -> Self {
         Self {
             image_ref: String::new(),
-            pinned_digest: None,
             sub_path: None,
             ephemeral_cow: false,
             registry_auth_ref: None,
@@ -636,30 +617,33 @@ mod tests {
     }
 
     #[test]
-    fn object_store_config_validation_enforces_hygiene() {
-        let valid = ObjectStoreMountConfig {
-            provider: ObjectStoreProvider::AliyunOss,
-            endpoint: "https://oss-cn-hangzhou.aliyuncs.com".to_owned(),
-            region: "cn-hangzhou".to_owned(),
-            bucket: "agent-data".to_owned(),
-            prefix: "tenants/acme".to_owned(),
-            ..ObjectStoreMountConfig::default()
-        };
-        assert!(validate_object_store_mount_config(&valid).is_ok());
+    fn object_store_config_validation_enforces_hygiene_with_minimal_json() {
+        // Minimal two-field JSON deserializes cleanly with safe defaults.
+        let minimal: ObjectStoreMountConfig = serde_json::from_str(
+            r#"{"endpoint":"https://oss-cn-hangzhou.aliyuncs.com","bucket":"agent-data"}"#,
+        )
+        .expect("minimal JSON should deserialize");
+        assert!(minimal.permissions.is_read_only());
+        assert_eq!(minimal.sync_mode, VfsSyncMode::WriteThrough);
+        assert_eq!(minimal.region, None);
+        assert_eq!(minimal.addressing_style, ObjectStoreAddressingStyle::Auto);
+        assert!(minimal.use_if_match);
+        assert_eq!(minimal.cache_ttl_ms, DEFAULT_VFS_CACHE_TTL_MS);
+        assert!(validate_object_store_mount_config(&minimal).is_ok());
 
-        let mut bad_userinfo = valid.clone();
+        let mut bad_userinfo = minimal.clone();
         bad_userinfo.endpoint = "https://ak:sk@oss-cn-hangzhou.aliyuncs.com".to_owned();
         assert!(validate_object_store_mount_config(&bad_userinfo).is_err());
 
-        let mut bad_bucket = valid.clone();
+        let mut bad_bucket = minimal.clone();
         bad_bucket.bucket = "bucket/nested".to_owned();
         assert!(validate_object_store_mount_config(&bad_bucket).is_err());
 
-        let mut bad_prefix = valid.clone();
+        let mut bad_prefix = minimal.clone();
         bad_prefix.prefix = "ok/../escape".to_owned();
         assert!(validate_object_store_mount_config(&bad_prefix).is_err());
 
-        let mut zero_inodes = valid;
+        let mut zero_inodes = minimal;
         zero_inodes.quotas.max_inodes = 0;
         assert!(validate_object_store_mount_config(&zero_inodes).is_err());
     }

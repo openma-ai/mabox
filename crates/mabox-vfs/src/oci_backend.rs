@@ -23,8 +23,8 @@ use mabox_control::{
     ObjectStoreMountConfig, ObjectStorePermissions, OciImageMountConfig, VfsSyncMode,
 };
 use mabox_oci::{
-    OciError, OciImageRef, OciPlatform, OciRegistryClient, OciSource, RegistryAuth,
-    unpack_oci_layers,
+    OciError, OciImageRef, OciPlatform, OciReferenceKind, OciRegistryClient, OciSource,
+    RegistryAuth, unpack_oci_layers,
 };
 use serde::{Deserialize, Serialize};
 
@@ -476,11 +476,13 @@ impl OciVfsBackend {
     ) -> Result<Self, VfsError> {
         let source = OciSource::parse(&cfg.image_ref).map_err(map_oci_error)?;
         let sub_path = normalize_oci_sub_path(cfg.sub_path.as_deref())?;
-        let pinned = cfg
-            .pinned_digest
-            .as_deref()
-            .map(validate_pinned_digest)
-            .transpose()?;
+        let pinned = match &source {
+            OciSource::Registry(img_ref) => match &img_ref.reference {
+                OciReferenceKind::Digest(digest) => Some(validate_pinned_digest(digest)?),
+                OciReferenceKind::Tag(_) => None,
+            },
+            OciSource::LocalLayout { .. } => None,
+        };
 
         let oci_cache_dir = cache_root.join("oci-blobs");
         fs::create_dir_all(&oci_cache_dir)?;
@@ -631,7 +633,7 @@ impl OciVfsBackend {
         validate_oci_registry_ssrf(endpoint_policy, &image_ref)?;
         let auth = resolve_oci_registry_auth(cfg.registry_auth_ref.as_deref(), secret_overrides)?;
         let authorized_digest = validate_pinned_digest(&authorizer.authorize(&image_ref, &auth)?)?;
-        if let Some(pinned) = cfg.pinned_digest.as_deref() {
+        if let OciReferenceKind::Digest(pinned) = &image_ref.reference {
             let expected = validate_pinned_digest(pinned)?;
             if expected != authorized_digest {
                 return Err(VfsError::PreconditionFailed(format!(
@@ -1307,8 +1309,7 @@ mod tests {
             calls: AtomicU64::new(0),
         };
         let cfg = OciImageMountConfig {
-            image_ref: "ghcr.io/openma-ai/skills:v1".to_owned(),
-            pinned_digest: Some(digest_a()),
+            image_ref: format!("ghcr.io/openma-ai/skills@{}", digest_a()),
             sub_path: Some("skills".to_owned()),
             ephemeral_cow: false,
             registry_auth_ref: Some("vault://oci-token".to_owned()),

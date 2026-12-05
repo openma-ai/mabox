@@ -68,7 +68,9 @@ pub use oci_backend::{
     parse_estargz_footer, resolve_oci_registry_auth, scan_and_harden_unpacked_dir, strip_suid_sgid,
     validate_oci_registry_ssrf, validate_pinned_digest,
 };
-pub use s3_backend::{ResolvedObjectCredentials, S3ObjectStore, resolve_use_path_style};
+pub use s3_backend::{
+    ResolvedObjectCredentials, S3ObjectStore, infer_region_from_host, resolve_use_path_style,
+};
 pub use ssrf::{
     OutboundEndpointPolicy, ValidatedEndpoint, is_forbidden_ip, validate_outbound_endpoint,
     validate_outbound_endpoint_with_resolver,

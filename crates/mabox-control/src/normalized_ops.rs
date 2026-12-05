@@ -136,9 +136,9 @@ fn build_replay_op_ref(
 fn allowed_observed_states(command: &NodeCommandKind) -> &'static [&'static str] {
     match command {
         NodeCommandKind::Pause | NodeCommandKind::Snapshot { .. } => &["Running"],
-        NodeCommandKind::Resume => &["Paused"],
-        NodeCommandKind::Destroy => &["Running", "Paused"],
-        NodeCommandKind::Start | NodeCommandKind::Restore { .. } => &["Creating"],
+        NodeCommandKind::Resume => &["Paused", "Dormant"],
+        NodeCommandKind::Destroy => &["Running", "Paused", "Dormant"],
+        NodeCommandKind::Start | NodeCommandKind::Restore { .. } => &["Creating", "Dormant"],
     }
 }
 

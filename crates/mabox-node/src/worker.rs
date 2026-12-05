@@ -12,7 +12,7 @@
 //!   for remote cloud workers vs. zero-JSON typed in-process calls for
 //!   embedded `mabox dev`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::future::Future;
@@ -451,6 +451,36 @@ impl fmt::Debug for ShardedWorkerConfig {
     }
 }
 
+const MAX_COMPLETED_COMMAND_OPS: usize = 4_096;
+
+/// Bounded FIFO set of recently completed lifecycle `operation_id`s whose
+/// terminal event was accepted by the control plane. Prevents a stale
+/// in-flight `poll()` response from re-executing an operation immediately
+/// after it leaves `in_flight` (e.g., redelivering a `lazy_compute` `Start`
+/// right after the sandbox entered `Dormant`).
+#[derive(Default)]
+struct CompletedOpCache {
+    set: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl CompletedOpCache {
+    fn contains(&self, op_id: &str) -> bool {
+        self.set.contains(op_id)
+    }
+
+    fn insert(&mut self, op_id: String) {
+        if self.set.insert(op_id.clone()) {
+            self.order.push_back(op_id);
+            while self.order.len() > MAX_COMPLETED_COMMAND_OPS {
+                if let Some(evicted) = self.order.pop_front() {
+                    self.set.remove(&evicted);
+                }
+            }
+        }
+    }
+}
+
 struct WorkerShared<T> {
     node_id: String,
     transport: T,
@@ -460,6 +490,8 @@ struct WorkerShared<T> {
     prewarm_sem: Arc<Semaphore>,
     layer_store: Option<mabox_storage::LayerStore>,
     in_flight: Arc<StdMutex<HashSet<String>>>,
+    completed_ops: Arc<StdMutex<CompletedOpCache>>,
+    dormant_start_ops: Arc<StdMutex<HashMap<String, String>>>,
     sandbox_tenants: Arc<StdMutex<HashMap<String, String>>>,
     op_done_notify: Arc<Notify>,
     cache_scan_dirty: Arc<AtomicBool>,
@@ -489,6 +521,8 @@ impl<T: Clone> Clone for WorkerShared<T> {
             prewarm_sem: Arc::clone(&self.prewarm_sem),
             layer_store: self.layer_store.clone(),
             in_flight: Arc::clone(&self.in_flight),
+            completed_ops: Arc::clone(&self.completed_ops),
+            dormant_start_ops: Arc::clone(&self.dormant_start_ops),
             sandbox_tenants: Arc::clone(&self.sandbox_tenants),
             op_done_notify: Arc::clone(&self.op_done_notify),
             cache_scan_dirty: Arc::clone(&self.cache_scan_dirty),
@@ -690,6 +724,8 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         prewarm_sem: Arc::new(Semaphore::new(2)),
         layer_store: shared_layer_store,
         in_flight: Arc::new(StdMutex::new(HashSet::new())),
+        completed_ops: Arc::new(StdMutex::new(CompletedOpCache::default())),
+        dormant_start_ops: Arc::new(StdMutex::new(HashMap::new())),
         sandbox_tenants: Arc::new(StdMutex::new(HashMap::new())),
         op_done_notify: Arc::new(Notify::new()),
         cache_scan_dirty: Arc::new(AtomicBool::new(true)),
@@ -1528,6 +1564,13 @@ fn dispatch_batch<T: ControlTransport>(
 
     for dispatch in response.commands {
         let op_id = dispatch.request.command.operation_id.clone();
+        if shared
+            .completed_ops
+            .lock()
+            .is_ok_and(|cache| cache.contains(&op_id))
+        {
+            continue;
+        }
         let inserted = shared
             .in_flight
             .lock()
@@ -2830,6 +2873,7 @@ async fn execute_command_dispatch<T: ControlTransport>(
     let allowed_rootfs_dirs = ctx.allowed_rootfs_dirs.clone();
     let ingress_registry = ctx.ingress_registry.clone();
     let dormant_handler = ctx.dormant_handler.clone();
+    let dormant_start_ops = Arc::clone(&ctx.dormant_start_ops);
     let tenant_for_dormant = tenant.clone();
 
     let (event, telemetry, volume_syncs, checkpoint_upload_pending, checkpoint_local_only) =
@@ -2845,6 +2889,65 @@ async fn execute_command_dispatch<T: ControlTransport>(
                 .as_ref()
                 .and_then(|h| h.status(&sandbox_key).ok())
                 .is_some_and(|snap| snap.state == DormantLocalState::Dormant);
+            let is_replayed_dormant_start = currently_dormant
+                && matches!(dispatch.request.command.kind, NodeCommandKind::Start)
+                && dormant_start_ops.lock().is_ok_and(|map| {
+                    map.get(&sandbox_key)
+                        .is_some_and(|id| id == &dispatch.request.command.operation_id)
+                });
+            if is_replayed_dormant_start {
+                return (
+                    NodeEvent {
+                        operation_id: dispatch.request.command.operation_id.clone(),
+                        sandbox: sandbox_key,
+                        observed: SandboxStateWire::Dormant,
+                        generation: dispatch.request.command.generation,
+                        fence_token,
+                        checkpoint: None,
+                        error: None,
+                    },
+                    SandboxTelemetrySnapshot::default(),
+                    Vec::new(),
+                    false,
+                    false,
+                );
+            }
+            if currently_dormant
+                && matches!(dispatch.request.command.kind, NodeCommandKind::Destroy)
+            {
+                if let Some(handler) = &dormant_handler {
+                    handler.unregister(&sandbox_key);
+                }
+                if let Ok(mut map) = dormant_start_ops.lock() {
+                    map.remove(&sandbox_key);
+                }
+                if let Some(registry) = &ingress_registry {
+                    registry.unregister(&sandbox_key);
+                }
+                let dormant_dir = node
+                    .agent()
+                    .runtime()
+                    .storage_root()
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join("dormant")
+                    .join(&sandbox_key);
+                let _ = fs::remove_dir_all(&dormant_dir);
+                return (
+                    NodeEvent {
+                        operation_id: dispatch.request.command.operation_id.clone(),
+                        sandbox: sandbox_key,
+                        observed: SandboxStateWire::Stopped,
+                        generation: dispatch.request.command.generation,
+                        fence_token,
+                        checkpoint: None,
+                        error: None,
+                    },
+                    SandboxTelemetrySnapshot::default(),
+                    Vec::new(),
+                    false,
+                    false,
+                );
+            }
             if matches!(dispatch.request.command.kind, NodeCommandKind::Start)
                 && dispatch.request.spec.policy.lazy_compute
                 && !currently_dormant
@@ -2891,6 +2994,12 @@ async fn execute_command_dispatch<T: ControlTransport>(
                                 })
                         }) {
                             Ok(()) => {
+                                if let Ok(mut map) = dormant_start_ops.lock() {
+                                    map.insert(
+                                        sandbox_key.clone(),
+                                        dispatch.request.command.operation_id.clone(),
+                                    );
+                                }
                                 if let Some(registry) = &ingress_registry {
                                     registry.register(
                                         sandbox_key.clone(),
@@ -2996,6 +3105,9 @@ async fn execute_command_dispatch<T: ControlTransport>(
             if waking_acquired && let Some(handler) = &dormant_handler {
                 if event.observed == SandboxStateWire::Running {
                     let _ = handler.finish_wake(&sandbox_key, fence_token);
+                    if let Ok(mut map) = dormant_start_ops.lock() {
+                        map.remove(&sandbox_key);
+                    }
                 } else {
                     let _ = handler.abort_wake(&sandbox_key);
                 }
@@ -3004,6 +3116,9 @@ async fn execute_command_dispatch<T: ControlTransport>(
                 && let Some(handler) = &dormant_handler
             {
                 handler.unregister(&sandbox_key);
+                if let Ok(mut map) = dormant_start_ops.lock() {
+                    map.remove(&sandbox_key);
+                }
             }
             if let Some(registry) = &ingress_registry
                 && let Ok(sandbox_id) = SandboxId::new(dispatch.request.command.sandbox.clone())
@@ -3128,7 +3243,7 @@ async fn execute_command_dispatch<T: ControlTransport>(
     } else {
         None
     };
-    if let Err(error) = ctx
+    let posted_ok = match ctx
         .transport
         .post_event_with_durability(
             tenant,
@@ -3139,13 +3254,20 @@ async fn execute_command_dispatch<T: ControlTransport>(
         )
         .await
     {
-        tracing::warn!(
-            component = ctx.log_prefix,
-            error = %error,
-            "worker event delivery failed"
-        );
-    }
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(
+                component = ctx.log_prefix,
+                error = %error,
+                "worker event delivery failed"
+            );
+            false
+        }
+    };
 
+    if posted_ok && let Ok(mut cache) = ctx.completed_ops.lock() {
+        cache.insert(op_id.clone());
+    }
     if let Ok(mut guard) = ctx.in_flight.lock() {
         guard.remove(&op_id);
     }

@@ -115,6 +115,8 @@ pub use volumes::{
 pub const METERING_STATE_TRANSITION_ACTION: &str = "metering.state_transition";
 pub const METERING_TELEMETRY_ACTION: &str = "metering.telemetry";
 pub const DEFRAG_MIGRATION_PLANNED_ACTION: &str = "defrag.migration.planned";
+pub const MIGRATION_COMPLETED_ACTION: &str = "migration.completed";
+pub const MIGRATION_ROLLED_BACK_ACTION: &str = "migration.rolled_back";
 pub const PREEMPTION_PARKED_ACTION: &str = "preemption.sandbox.parked";
 
 const STATE_VERSION: u32 = 1;
@@ -750,6 +752,12 @@ pub struct EmergencyCheckpointReport {
     pub checkpoint: CheckpointRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compat_class_id: Option<String>,
+    /// When `true`, this checkpoint was committed locally (`LocalOnly`) during
+    /// a `drain_strategy=peer` graceful drain so the control plane immediately
+    /// dispatches an eager peer handoff restore to a healthy same-pool peer
+    /// while the draining source node keeps its Peer CAS server online.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_only_peer_handoff: bool,
     pub at_unix_ms: u64,
 }
 
@@ -2024,6 +2032,16 @@ pub struct NodeApplyRequest {
     /// restore, or fork (`Local NVMe -> Peer -> Remote`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peer_hints: Vec<String>,
+    /// When `true` on a `Snapshot` / `Pause` command (e.g., peer migration),
+    /// the worker commits a `LocalOnly` checkpoint onto local `NVMe` with zero
+    /// remote object-store writes and holds a bounded-TTL local migration pin.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_only_checkpoint: bool,
+    /// When `true` on a `Restore` command (e.g., draining/preempting source
+    /// node), the target worker eagerly materializes all checkpoint blobs
+    /// locally before reporting `Running` so the departing source can safely exit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub eager_peer_handoff: bool,
 }
 
 /// Transport-neutral node wire message.
@@ -5091,6 +5109,218 @@ impl ControlState {
         out
     }
 
+    /// Resolves the concrete migration transport (`Peer` or `Remote`) between
+    /// `source` and `target` under `requested`. Returns `None` when explicit
+    /// `MigrationTransport::Peer` is requested but peer transfer is impossible
+    /// (different pools or source lacks a `peer_advertise_addr`).
+    #[must_use]
+    pub fn resolve_migration_transport(
+        source: &NodeCapacityView,
+        target: &NodeCapacityView,
+        requested: MigrationTransport,
+    ) -> Option<MigrationTransport> {
+        match requested {
+            MigrationTransport::Remote => Some(MigrationTransport::Remote),
+            MigrationTransport::Peer => {
+                if source.pool == target.pool && source.peer_advertise_addr.is_some() {
+                    Some(MigrationTransport::Peer)
+                } else {
+                    None
+                }
+            }
+            MigrationTransport::Auto => {
+                if source.pool == target.pool
+                    && source.peer_advertise_addr.is_some()
+                    && target.peer_advertise_addr.is_some()
+                {
+                    Some(MigrationTransport::Peer)
+                } else {
+                    Some(MigrationTransport::Remote)
+                }
+            }
+        }
+    }
+
+    /// Looks up the latest unclosed peer-migration plan for `(tenant, sandbox)`.
+    #[must_use]
+    pub fn find_active_peer_migration_for_sandbox(
+        &self,
+        tenant: &str,
+        sandbox: &str,
+    ) -> Option<ActivePeerMigration> {
+        for event in self.audit_events.iter().rev() {
+            if event.tenant != tenant || event.sandbox != sandbox {
+                continue;
+            }
+            if event.action == MIGRATION_COMPLETED_ACTION
+                || event.action == MIGRATION_ROLLED_BACK_ACTION
+            {
+                return None;
+            }
+            if event.action == DEFRAG_MIGRATION_PLANNED_ACTION {
+                let transport = event
+                    .details
+                    .get("transport")
+                    .and_then(serde_json::Value::as_str);
+                if transport != Some("peer") {
+                    return None;
+                }
+                let source_node = event
+                    .details
+                    .get("source_node")
+                    .and_then(serde_json::Value::as_str)?
+                    .to_owned();
+                let target_node = event
+                    .details
+                    .get("target_node")
+                    .and_then(serde_json::Value::as_str)?
+                    .to_owned();
+                let checkpoint_id = event
+                    .details
+                    .get("checkpoint_id")
+                    .and_then(serde_json::Value::as_str)?
+                    .to_owned();
+                let source_generation = event
+                    .details
+                    .get("source_generation")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                let fence_token = event
+                    .details
+                    .get("fence_token")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                let eager_handoff = event
+                    .details
+                    .get("eager_handoff")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                return Some(ActivePeerMigration {
+                    source_node,
+                    target_node,
+                    checkpoint_id,
+                    source_generation,
+                    fence_token,
+                    eager_handoff,
+                    planned_op_id: event.operation_id.clone(),
+                });
+            }
+        }
+        None
+    }
+
+    /// Selects a healthy same-pool peer target node (`id != source_node_id`)
+    /// able to receive a `drain_strategy=peer` evacuation handoff for `sandbox`.
+    #[must_use]
+    pub fn select_peer_drain_target(
+        &self,
+        sandbox: &PersistedSandbox,
+        source_node_id: &str,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+    ) -> Option<NodeCapacityView> {
+        let source_pool = self
+            .nodes
+            .iter()
+            .find(|node| node.id == source_node_id)
+            .map_or_else(|| sandbox.pool_id(), PersistedNode::pool_id);
+        let need_cpu = u32::from(sandbox.spec.vcpu_count);
+        let need_mem = u64::from(sandbox.spec.memory_mib);
+        let req_compat = sandbox.policy.required_compat_class.as_deref();
+
+        self.node_capacities()
+            .into_iter()
+            .filter(|candidate| {
+                candidate.id != source_node_id
+                    && candidate.pool == source_pool
+                    && candidate.schedulable
+                    && !candidate.preempting
+                    && candidate.supports_compat(req_compat)
+                    && (max_heartbeat_age_ms == 0
+                        || now_unix_ms.saturating_sub(candidate.last_heartbeat_unix_ms)
+                            <= max_heartbeat_age_ms)
+                    && candidate.available_cpu >= need_cpu
+                    && candidate.available_memory_mib >= need_mem
+            })
+            .max_by(|left, right| {
+                right
+                    .host_memory_used_pct
+                    .cmp(&left.host_memory_used_pct)
+                    .then_with(|| left.available_memory_mib.cmp(&right.available_memory_mib))
+                    .then_with(|| left.available_cpu.cmp(&right.available_cpu))
+                    .then_with(|| right.id.cmp(&left.id))
+            })
+    }
+
+    /// Enriches a dispatched node command with `peer_hints`, `local_only_checkpoint`,
+    /// and `eager_peer_handoff` flags for intra-cluster peer transfer and zero-OSS
+    /// peer live migration.
+    pub fn enrich_dispatch_for_peer_migration(
+        &self,
+        target_node_id: &str,
+        dispatch: &mut NodeDispatch,
+        profiles: Option<&ProfileCatalog>,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+    ) {
+        let active_peer = self.find_active_peer_migration_for_sandbox(
+            &dispatch.tenant,
+            &dispatch.request.command.sandbox,
+        );
+        match &dispatch.request.command.kind {
+            NodeCommandKind::Snapshot { checkpoint_id } => {
+                if let Some(plan) = &active_peer
+                    && plan.source_node == target_node_id
+                    && plan.checkpoint_id == *checkpoint_id
+                {
+                    dispatch.request.local_only_checkpoint = true;
+                }
+            }
+            NodeCommandKind::Start => {
+                dispatch.request.peer_hints = self.resolve_peer_hints_for_dispatch(
+                    target_node_id,
+                    dispatch,
+                    profiles,
+                    now_unix_ms,
+                    max_heartbeat_age_ms,
+                );
+            }
+            NodeCommandKind::Restore { checkpoint } => {
+                let mut hints = self.resolve_peer_hints_for_dispatch(
+                    target_node_id,
+                    dispatch,
+                    profiles,
+                    now_unix_ms,
+                    max_heartbeat_age_ms,
+                );
+                if let Some(plan) = &active_peer
+                    && plan.target_node == target_node_id
+                    && plan.checkpoint_id == checkpoint.checkpoint_id
+                {
+                    if let Some(src_node) = self.nodes.iter().find(|n| n.id == plan.source_node) {
+                        if let Some(src_addr) = &src_node.peer_advertise_addr {
+                            hints.retain(|h| h != src_addr);
+                            hints.insert(0, src_addr.clone());
+                            hints.truncate(MAX_PEER_HINTS);
+                        }
+                        if plan.eager_handoff
+                            || src_node.preempting
+                            || src_node.lifecycle_state == NodeLifecycleState::Draining
+                        {
+                            dispatch.request.eager_peer_handoff = true;
+                        }
+                    } else if plan.eager_handoff {
+                        dispatch.request.eager_peer_handoff = true;
+                    }
+                } else if checkpoint.checkpoint_id.starts_with("peer-drain-") {
+                    dispatch.request.eager_peer_handoff = true;
+                }
+                dispatch.request.peer_hints = hints;
+            }
+            NodeCommandKind::Pause | NodeCommandKind::Resume | NodeCommandKind::Destroy => {}
+        }
+    }
+
     /// Selects a node for restoring/forking `sandbox` while honoring
     /// [`CheckpointRemoteState::Uploading`] and [`CheckpointRemoteState::LocalOnly`]
     /// affinity:
@@ -5436,6 +5666,12 @@ impl ControlState {
                                 <= candidate.physical_cpu
                             && candidate.allocated_memory_mib.saturating_add(need_mem)
                                 <= candidate.physical_memory_mib
+                            && Self::resolve_migration_transport(
+                                source,
+                                candidate,
+                                config.migration_transport,
+                            )
+                            .is_some()
                     })
                     .max_by(|left, right| {
                         let left_util = node_utilization_pct(
@@ -5460,6 +5696,16 @@ impl ControlState {
                     .map(|node| node.id.clone());
 
                 if let Some(target_id) = best_target_id {
+                    let transport = sim_nodes
+                        .get(&target_id)
+                        .and_then(|dst| {
+                            Self::resolve_migration_transport(
+                                source,
+                                dst,
+                                config.migration_transport,
+                            )
+                        })
+                        .unwrap_or(MigrationTransport::Remote);
                     if let Some(target_sim) = sim_nodes.get_mut(&target_id) {
                         target_sim.allocated_cpu =
                             target_sim.allocated_cpu.saturating_add(need_cpu);
@@ -5483,6 +5729,7 @@ impl ControlState {
                         current_revision: sandbox.revision,
                         current_generation: sandbox.runtime_generation,
                         current_fence_token: sandbox.fence_token,
+                        transport,
                     });
                 }
             }
@@ -5700,10 +5947,12 @@ impl ControlState {
                 let need_mem = u64::from(sandbox.spec.memory_mib);
                 let req_compat = sandbox.policy.required_compat_class.as_deref();
 
+                let allow_remote_park = config.migration_transport != MigrationTransport::Peer;
                 // Park idle sandboxes directly in remote object storage during
                 // preemption when `park_idle_on_preempting` is enabled.
                 if reason == RebalanceReason::Preempting
                     && config.park_idle_on_preempting
+                    && allow_remote_park
                     && !is_busy
                 {
                     if let Some(src) = sim_nodes.get_mut(&source_id) {
@@ -5728,6 +5977,7 @@ impl ControlState {
                             current_revision: sandbox.revision,
                             current_generation: sandbox.runtime_generation,
                             current_fence_token: sandbox.fence_token,
+                            transport: MigrationTransport::Remote,
                         },
                         reason,
                         action: RebalanceAction::ParkInObjectStore,
@@ -5737,6 +5987,7 @@ impl ControlState {
 
                 let allow_sponge_rescue =
                     reason == RebalanceReason::Preempting && config.park_idle_on_preempting;
+                let source_snapshot = source_sim.clone();
                 let best_target_id = sim_nodes
                     .values()
                     .filter(|candidate| {
@@ -5762,6 +6013,12 @@ impl ControlState {
                             && candidate.available_cpu >= need_cpu
                             && candidate.available_memory_mib >= need_mem
                             && fits_policy_bound
+                            && Self::resolve_migration_transport(
+                                &source_snapshot,
+                                candidate,
+                                config.migration_transport,
+                            )
+                            .is_some()
                     })
                     .max_by(|left, right| {
                         let (
@@ -5798,6 +6055,16 @@ impl ControlState {
                     .map(|node| node.id.clone());
 
                 if let Some(target_id) = best_target_id {
+                    let transport = sim_nodes
+                        .get(&target_id)
+                        .and_then(|dst| {
+                            Self::resolve_migration_transport(
+                                &source_snapshot,
+                                dst,
+                                config.migration_transport,
+                            )
+                        })
+                        .unwrap_or(MigrationTransport::Remote);
                     if let Some(src) = sim_nodes.get_mut(&source_id) {
                         src.allocated_cpu = src.allocated_cpu.saturating_sub(need_cpu);
                         src.allocated_memory_mib =
@@ -5830,11 +6097,15 @@ impl ControlState {
                             current_revision: sandbox.revision,
                             current_generation: sandbox.runtime_generation,
                             current_fence_token: sandbox.fence_token,
+                            transport,
                         },
                         reason,
                         action: RebalanceAction::Migrate,
                     });
-                } else if reason == RebalanceReason::Preempting && config.park_idle_on_preempting {
+                } else if reason == RebalanceReason::Preempting
+                    && config.park_idle_on_preempting
+                    && allow_remote_park
+                {
                     // No healthy peer has headroom yet (e.g., single-node Spot host or
                     // saturated pool while replacement nodes boot): park cleanly in
                     // remote object storage so live state is never lost.
@@ -5860,6 +6131,7 @@ impl ControlState {
                             current_revision: sandbox.revision,
                             current_generation: sandbox.runtime_generation,
                             current_fence_token: sandbox.fence_token,
+                            transport: MigrationTransport::Remote,
                         },
                         reason,
                         action: RebalanceAction::ParkInObjectStore,
@@ -6002,6 +6274,7 @@ impl ControlState {
                         current_revision: sandbox.revision,
                         current_generation: sandbox.runtime_generation,
                         current_fence_token: sandbox.fence_token,
+                        transport: MigrationTransport::Remote,
                     },
                     reason: RebalanceReason::Draining,
                     action: RebalanceAction::Migrate,
@@ -6039,6 +6312,7 @@ impl ControlState {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn pending_defrag_restores_filtered(
         &self,
         now_unix_ms: u64,
@@ -6050,6 +6324,10 @@ impl ControlState {
         for event in &self.audit_events {
             if event.action == DEFRAG_MIGRATION_PLANNED_ACTION {
                 latest_planned.insert((event.tenant.as_str(), event.sandbox.as_str()), event);
+            } else if event.action == MIGRATION_COMPLETED_ACTION
+                || event.action == MIGRATION_ROLLED_BACK_ACTION
+            {
+                latest_planned.remove(&(event.tenant.as_str(), event.sandbox.as_str()));
             }
         }
         let schedulable_nodes: HashSet<&str> = self
@@ -6125,6 +6403,22 @@ impl ControlState {
                 continue;
             }
             if !schedulable_nodes.contains(target_node) {
+                continue;
+            }
+            if let Some((cp_ref, CheckpointRemoteState::LocalOnly { owner_node_id })) =
+                resolve_checkpoint_remote_state(self, sandbox, None)
+                && owner_node_id != target_node
+                && self
+                    .healthy_peer_addrs_for_checkpoint(
+                        &cp_ref.source_sandbox,
+                        &cp_ref.checkpoint_id,
+                        sandbox.pool_id(),
+                        Some(target_node),
+                        now_unix_ms,
+                        max_heartbeat_age_ms,
+                    )
+                    .is_empty()
+            {
                 continue;
             }
             let key = SandboxKey::new(
@@ -6492,6 +6786,123 @@ const fn default_true() -> bool {
     true
 }
 
+/// Transport mode used for live sandbox migrations during `rebalance`,
+/// `defrag`, and planned node drains.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MigrationTransport {
+    /// Prefer intra-cluster peer transfer when both source and target nodes
+    /// advertise `peer_advertise_addr` in the same pool; fall back to remote
+    /// object storage otherwise.
+    #[default]
+    Auto,
+    /// Strictly transfer migration checkpoints directly between same-pool peers
+    /// (`LocalOnly` pause on source, zero remote object-store PUTs).
+    Peer,
+    /// Transfer migration checkpoints via remote object storage.
+    Remote,
+}
+
+impl MigrationTransport {
+    /// Parses a case-insensitive migration transport string (`auto`, `peer`, `remote`).
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "peer" => Some(Self::Peer),
+            "remote" => Some(Self::Remote),
+            _ => None,
+        }
+    }
+
+    /// Reads `MABOX_MIGRATION_TRANSPORT` from the environment, defaulting to [`Self::Auto`].
+    #[must_use]
+    pub fn from_env() -> Self {
+        std::env::var("MABOX_MIGRATION_TRANSPORT")
+            .ok()
+            .and_then(|v| Self::parse_str(&v))
+            .unwrap_or(Self::Auto)
+    }
+
+    /// Canonical `snake_case` string label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Peer => "peer",
+            Self::Remote => "remote",
+        }
+    }
+}
+
+/// Strategy used by a worker node when draining active durable sandboxes on
+/// `SIGTERM` or Spot preemption warning windows.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DrainStrategy {
+    /// Evacuate active durable sandboxes to a healthy same-pool peer node via
+    /// eager peer transfer before exit (falling back to remote checkpoint if
+    /// configured and no peer accepts within the grace window).
+    Peer,
+    /// Checkpoint active durable sandboxes to remote object storage before exit.
+    #[default]
+    Remote,
+    /// Skip checkpointing and destroy active sandboxes immediately on shutdown.
+    Destroy,
+}
+
+impl DrainStrategy {
+    /// Parses a case-insensitive drain strategy string (`peer`, `remote`, `destroy`).
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "peer" => Some(Self::Peer),
+            "remote" => Some(Self::Remote),
+            "destroy" => Some(Self::Destroy),
+            _ => None,
+        }
+    }
+
+    /// Resolves `MABOX_DRAIN_STRATEGY` with backward-compatible fallback to
+    /// `checkpoint_on_shutdown` (`true` -> `Remote`, `false` -> `Destroy`).
+    #[must_use]
+    pub fn from_env_or_checkpoint_flag(
+        raw_strategy: Option<&str>,
+        checkpoint_on_shutdown: bool,
+    ) -> Self {
+        if let Some(parsed) = raw_strategy.and_then(Self::parse_str) {
+            return parsed;
+        }
+        if checkpoint_on_shutdown {
+            Self::Remote
+        } else {
+            Self::Destroy
+        }
+    }
+
+    /// Canonical `snake_case` string label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Peer => "peer",
+            Self::Remote => "remote",
+            Self::Destroy => "destroy",
+        }
+    }
+}
+
+/// Active peer-migration metadata reconstructed from control-plane audit events.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ActivePeerMigration {
+    pub source_node: String,
+    pub target_node: String,
+    pub checkpoint_id: String,
+    pub source_generation: u64,
+    pub fence_token: u64,
+    pub eager_handoff: bool,
+    pub planned_op_id: Option<String>,
+}
+
 /// Configuration for low-utilization worker node defragmentation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DefragConfig {
@@ -6506,6 +6917,9 @@ pub struct DefragConfig {
     /// Skip sandboxes with active in-flight `Exec` operations (default `true`).
     #[serde(default = "default_true")]
     pub protect_busy_sandboxes: bool,
+    /// Migration transport preference (`auto` | `peer` | `remote`).
+    #[serde(default)]
+    pub migration_transport: MigrationTransport,
 }
 
 impl Default for DefragConfig {
@@ -6516,6 +6930,7 @@ impl Default for DefragConfig {
             max_heartbeat_age_ms: 60_000,
             now_unix_ms: 0,
             protect_busy_sandboxes: true,
+            migration_transport: MigrationTransport::Auto,
         }
     }
 }
@@ -6584,6 +6999,9 @@ pub struct RebalanceConfig {
     ///   `mabox-edge-proxy` transparently auto-resumes them on next request).
     #[serde(default)]
     pub park_idle_on_preempting: bool,
+    /// Migration transport preference (`auto` | `peer` | `remote`).
+    #[serde(default)]
+    pub migration_transport: MigrationTransport,
 }
 
 impl Default for RebalanceConfig {
@@ -6598,6 +7016,7 @@ impl Default for RebalanceConfig {
             allow_busy_on_preempting: true,
             evacuate_overcommitted: true,
             park_idle_on_preempting: false,
+            migration_transport: MigrationTransport::Auto,
         }
     }
 }
@@ -6627,6 +7046,9 @@ pub struct DefragMigrationPlan {
     pub current_revision: u64,
     pub current_generation: u64,
     pub current_fence_token: u64,
+    /// Resolved concrete transport (`peer` or `remote`) for this migration.
+    #[serde(default)]
+    pub transport: MigrationTransport,
 }
 
 /// One planned rebalance migration tagged with the evacuation trigger reason.
@@ -7356,6 +7778,8 @@ impl<S: ControlStore> ControlPlane<S> {
                             sandbox.policy,
                         ),
                         peer_hints: Vec::new(),
+                        local_only_checkpoint: false,
+                        eager_peer_handoff: false,
                     },
                 })
             })
@@ -9291,6 +9715,8 @@ impl<S: ControlStore> ControlPlane<S> {
                 source_sandbox: cp.sandbox,
                 checkpoint_id: cp.checkpoint_id,
                 pool: cp.pool,
+                target_node_id: None,
+                local_only: false,
             })
             .collect())
     }
@@ -10067,6 +10493,8 @@ impl<S: ControlStore> ControlPlane<S> {
                                     "source_generation": plan.current_generation,
                                     "fence_token": plan.current_fence_token,
                                     "checkpoint_id": checkpoint_id,
+                                    "transport": plan.transport.as_str(),
+                                    "eager_handoff": false,
                                 }),
                             )?;
                         }
@@ -10195,6 +10623,11 @@ impl<S: ControlStore> ControlPlane<S> {
                                     "checkpoint_id": checkpoint_id,
                                     "reason": entry.reason.as_str(),
                                     "action": entry.action,
+                                    "transport": plan.transport.as_str(),
+                                    "eager_handoff": matches!(
+                                        entry.reason,
+                                        RebalanceReason::Draining | RebalanceReason::Preempting
+                                    ),
                                 }),
                             )?;
                         }
@@ -10379,6 +10812,13 @@ impl<S: ControlStore> ControlPlane<S> {
                 .clone()
                 .or_else(|| sb.policy.required_compat_class.clone());
             let public = sb.to_public()?;
+            let remote_state = if report.local_only_peer_handoff {
+                CheckpointRemoteState::LocalOnly {
+                    owner_node_id: report.node_id.clone(),
+                }
+            } else {
+                CheckpointRemoteState::Durable
+            };
             if let Some(existing) = state.checkpoints.iter_mut().find(|c| {
                 c.tenant == key.tenant
                     && c.sandbox == report.checkpoint.source_sandbox
@@ -10388,6 +10828,8 @@ impl<S: ControlStore> ControlPlane<S> {
                 existing.compat_class_id = compat_id;
                 existing.deleted_unix_ms = None;
                 existing.error = None;
+                existing.remote_state = remote_state;
+                existing.node_id = Some(report.node_id.clone());
             } else {
                 state.checkpoints.push(CheckpointRecord {
                     tenant: key.tenant.clone(),
@@ -10401,7 +10843,7 @@ impl<S: ControlStore> ControlPlane<S> {
                     created_unix_ms: report.at_unix_ms,
                     deleted_unix_ms: None,
                     error: None,
-                    remote_state: CheckpointRemoteState::Durable,
+                    remote_state,
                     durable_unix_ms: None,
                 });
             }
@@ -12023,6 +12465,8 @@ mod tests {
             },
             spec: NodeSpec::from_spec(&spec()),
             peer_hints: Vec::new(),
+            local_only_checkpoint: false,
+            eager_peer_handoff: false,
         };
         let message = NodeWireMessage::Apply(request);
         let mut bytes = Vec::new();

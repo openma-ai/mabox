@@ -1541,6 +1541,8 @@ impl NormalizedPostgresStore {
                                     "source_generation": plan.current_generation,
                                     "fence_token": plan.current_fence_token,
                                     "checkpoint_id": checkpoint_id,
+                                    "transport": plan.transport.as_str(),
+                                    "eager_handoff": false,
                                 }),
                             )
                             .await?;
@@ -1684,6 +1686,12 @@ impl NormalizedPostgresStore {
                                     "checkpoint_id": checkpoint_id,
                                     "reason": entry.reason.as_str(),
                                     "action": entry.action,
+                                    "transport": plan.transport.as_str(),
+                                    "eager_handoff": matches!(
+                                        entry.reason,
+                                        crate::RebalanceReason::Draining
+                                            | crate::RebalanceReason::Preempting
+                                    ),
                                 }),
                             )
                             .await?;
@@ -1906,7 +1914,13 @@ impl NormalizedPostgresStore {
             created_unix_ms: report.at_unix_ms,
             deleted_unix_ms: None,
             error: None,
-            remote_state: crate::CheckpointRemoteState::Durable,
+            remote_state: if report.local_only_peer_handoff {
+                crate::CheckpointRemoteState::LocalOnly {
+                    owner_node_id: report.node_id.clone(),
+                }
+            } else {
+                crate::CheckpointRemoteState::Durable
+            },
             durable_unix_ms: None,
         };
         let cp_payload = Json(&cp_rec);
@@ -3336,6 +3350,8 @@ impl NormalizedPostgresStore {
                 source_sandbox: row.try_get(1).map_err(backend_err)?,
                 checkpoint_id: row.try_get(2).map_err(backend_err)?,
                 pool: row.try_get(3).map_err(backend_err)?,
+                target_node_id: None,
+                local_only: false,
             });
         }
         Ok(out)
@@ -4439,6 +4455,8 @@ impl NormalizedPostgresStore {
                             sandbox.policy,
                         ),
                         peer_hints: Vec::new(),
+                        local_only_checkpoint: false,
+                        eager_peer_handoff: false,
                     },
                 })
             })

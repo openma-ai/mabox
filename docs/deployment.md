@@ -89,6 +89,18 @@ Enable `node.peerTransfer.enabled=true` in Helm (or configure `MABOX_PEER_LISTEN
 - **3-tier fallback & integrity**: `PeerFallbackBackend` resolves blobs, manifests, and UFFD byte ranges in order: **Local NVMe CAS -> Intra-cluster Peer -> Optional Remote**. Every full blob and lazy memory chunk is SHA-256 verified before entering local CAS, single-flight coalescing deduplicates concurrent cold fetches on a host, and dead/corrupted/`429`-throttled peers fail over automatically to the next peer or remote store.
 - **Host protection**: `MABOX_PEER_MAX_CONCURRENCY` (default `16`, returning `429 Too Many Requests` when saturated) and optional `MABOX_PEER_MAX_BANDWIDTH_MIB_S` protect live Firecracker sandboxes on the serving worker.
 
+### Peer-Based Zero-OSS Live Migration & Graceful Drain
+
+When `node.peerTransfer.enabled=true` is active across same-pool workers, `rebalance`, `defrag`, and planned/Spot node drains can migrate live sandboxes directly node-to-node with zero remote object-store PUTs:
+
+- **Migration transport (`MABOX_MIGRATION_TRANSPORT` / `control.migrationTransport`)**: Supports `auto` (default: uses `peer` whenever both source and destination workers advertise `peer_advertise_addr` in the same pool, otherwise `remote`), `peer` (zero-OSS peer-only, skipping object-store parking), and `remote` (always routes via object storage). Can also be overridden per request via `migration_transport` in `POST /v1/nodes/rebalance` and `POST /v1/nodes/defrag`.
+- **Two-phase fenced peer handshake**:
+  1. Source node A pauses with `local_only_checkpoint=true` onto local NVMe, holding a bounded-TTL `MigrationPinLease` (zero OSS PUTs).
+  2. Control plane dispatches a fenced `Restore` with monotonic `(generation, fence_token)` and `peer_hints=[A]` to target node B.
+  3. Once B confirms `Running`, control plane records `migration.completed`, transfers `LocalOnly` checkpoint ownership to B, and sends a targeted `local_only` cleanup to release A's temporary migration pin.
+  4. If B fails to restore, control plane automatically records `migration.rolled_back` and rolls back onto healthy source node A (or a durable remote fallback if configured) with bumped `(generation, fence_token)` so stale events from B are rejected with `StaleFence` (`409`).
+- **Graceful peer drain (`MABOX_DRAIN_STRATEGY` / `node.drainStrategy`)**: Supports `peer` | `remote` | `destroy` (defaults to `remote` when `MABOX_SHUTDOWN_CHECKPOINT=true`, else `destroy`). With `MABOX_DRAIN_STRATEGY=peer`, a draining worker pauses durable sandboxes `LocalOnly`, reports `local_only_peer_handoff: true` to `POST /v1/node/emergency-checkpoint`, keeps its Peer CAS server alive while polling `POST /v1/node/handoff-status` until the target peer confirms eager full materialization and `Running` (within `MABOX_DRAIN_HANDOFF_TIMEOUT_SECS`, default `30`), and falls back to promoting the checkpoint to remote storage if configured and no healthy peer accepts within the grace window.
+
 ## Transport boundary
 
 The cloud profile runs `serve-control`. The node-agent sends a heartbeat and

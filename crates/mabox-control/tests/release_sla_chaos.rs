@@ -785,6 +785,7 @@ async fn chaos_track_b_surge_and_drain_mixed_disruption_preemption_and_parity() 
             checkpoint_id: "preempt-stale".to_owned(),
         },
         compat_class_id: Some(compat_v1.to_owned()),
+        local_only_peer_handoff: false,
         at_unix_ms: base_ts + 7_000,
     };
     assert_eq!(
@@ -811,6 +812,7 @@ async fn chaos_track_b_surge_and_drain_mixed_disruption_preemption_and_parity() 
             checkpoint_id: "preempt-live-1".to_owned(),
         },
         compat_class_id: Some(compat_v1.to_owned()),
+        local_only_peer_handoff: false,
         at_unix_ms: base_ts + 7_100,
     };
     let ec_resp = http_request(

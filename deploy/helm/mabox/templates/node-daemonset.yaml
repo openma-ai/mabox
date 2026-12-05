@@ -224,6 +224,14 @@ spec:
               value: {{ .Values.node.peerTransfer.maxBandwidthMibPerSec | quote }}
             {{- end }}
             {{- end }}
+            {{- if .Values.node.drainStrategy }}
+            - name: MABOX_DRAIN_STRATEGY
+              value: {{ .Values.node.drainStrategy | quote }}
+            {{- end }}
+            {{- if .Values.node.drainHandoffTimeoutSecs }}
+            - name: MABOX_DRAIN_HANDOFF_TIMEOUT_SECS
+              value: {{ .Values.node.drainHandoffTimeoutSecs | quote }}
+            {{- end }}
             {{- if and .Values.storage.objectStore.credentialsSecret (ne .Values.storage.objectStore.provider "gcs") }}
             - name: MABOX_OBJECT_STORE_ACCESS_KEY_ID
               valueFrom:

@@ -1936,6 +1936,8 @@ impl LsmStore {
                             sandbox.policy,
                         ),
                         peer_hints: Vec::new(),
+                        local_only_checkpoint: false,
+                        eager_peer_handoff: false,
                     },
                 })
             })
@@ -2326,7 +2328,13 @@ impl LsmStore {
             created_unix_ms: report.at_unix_ms,
             deleted_unix_ms: None,
             error: None,
-            remote_state: CheckpointRemoteState::Durable,
+            remote_state: if report.local_only_peer_handoff {
+                CheckpointRemoteState::LocalOnly {
+                    owner_node_id: report.node_id.clone(),
+                }
+            } else {
+                CheckpointRemoteState::Durable
+            },
             durable_unix_ms: None,
         });
         let audit_seq = self.inner.alloc_seq();
@@ -4599,6 +4607,8 @@ impl LsmStore {
                                     "source_generation": plan.current_generation,
                                     "fence_token": plan.current_fence_token,
                                     "checkpoint_id": checkpoint_id,
+                                    "transport": plan.transport.as_str(),
+                                    "eager_handoff": false,
                                 }),
                             )?;
                         }
@@ -4735,6 +4745,12 @@ impl LsmStore {
                                     "checkpoint_id": checkpoint_id,
                                     "reason": entry.reason.as_str(),
                                     "action": entry.action,
+                                    "transport": plan.transport.as_str(),
+                                    "eager_handoff": matches!(
+                                        entry.reason,
+                                        crate::RebalanceReason::Draining
+                                            | crate::RebalanceReason::Preempting
+                                    ),
                                 }),
                             )?;
                         }
@@ -6213,6 +6229,8 @@ impl LsmStore {
                 source_sandbox: cp.sandbox.clone(),
                 checkpoint_id: cp.checkpoint_id.clone(),
                 pool: cp.pool.clone(),
+                target_node_id: None,
+                local_only: false,
             })
             .collect()
     }

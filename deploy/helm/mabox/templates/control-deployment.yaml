@@ -138,6 +138,10 @@ spec:
               value: {{ .Values.control.autoMigrate | default true | quote }}
             - name: MABOX_CONTROL_DRAIN_PRE_STOP_MS
               value: {{ .Values.control.drainPreStopMs | default 5000 | quote }}
+            {{- if .Values.control.migrationTransport }}
+            - name: MABOX_MIGRATION_TRANSPORT
+              value: {{ .Values.control.migrationTransport | quote }}
+            {{- end }}
             - name: MABOX_CONTROL_DRAIN_TIMEOUT_MS
               value: {{ .Values.control.drainTimeoutMs | default 25000 | quote }}
             {{- if .Values.storage.databaseCaSecret }}

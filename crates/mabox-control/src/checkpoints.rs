@@ -206,6 +206,15 @@ pub struct NodeCheckpointDeleteDispatch {
         skip_serializing_if = "is_default_pool_id"
     )]
     pub pool: String,
+    /// When set, ONLY this specific worker node executes the delete (e.g., to
+    /// release a source node's temporary peer-migration checkpoint after the
+    /// destination node confirms `Running`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_node_id: Option<String>,
+    /// When `true`, removes only the local manifest/pin on the worker without
+    /// modifying any remote object store.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_only: bool,
 }
 
 /// Worker callback event posted to `POST /v1/checkpoints/event` after removing

@@ -853,6 +853,14 @@ struct EmergencyCheckpointHttpRequest {
     registration_token: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct NodeHandoffStatusHttpRequest {
+    tenant: String,
+    sandbox: String,
+    #[serde(default)]
+    registration_token: Option<String>,
+}
+
 #[derive(Serialize)]
 struct ScheduleResponse {
     strategy: SchedulerStrategy,
@@ -873,6 +881,8 @@ struct DefragRequest {
     now_unix_ms: Option<u64>,
     #[serde(default)]
     protect_busy_sandboxes: Option<bool>,
+    #[serde(default)]
+    migration_transport: Option<crate::MigrationTransport>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -897,6 +907,8 @@ struct RebalanceRequest {
     evacuate_overcommitted: Option<bool>,
     #[serde(default)]
     park_idle_on_preempting: Option<bool>,
+    #[serde(default)]
+    migration_transport: Option<crate::MigrationTransport>,
 }
 
 #[derive(Serialize)]
@@ -1270,6 +1282,41 @@ impl DatabaseSchema {
 
 type OperationLookupResult = Result<OperationLookup, ControlError>;
 
+#[derive(Default)]
+struct LocalCheckpointCleanupHub {
+    queues: LockFreeMap<String, Arc<std::sync::Mutex<Vec<crate::NodeCheckpointDeleteDispatch>>>>,
+}
+
+impl LocalCheckpointCleanupHub {
+    fn enqueue(&self, node_id: &str, dispatch: crate::NodeCheckpointDeleteDispatch) {
+        let guard = self.queues.pin();
+        let queue = guard
+            .get_or_insert_with(node_id.to_owned(), || {
+                Arc::new(std::sync::Mutex::new(Vec::new()))
+            })
+            .clone();
+        if let Ok(mut items) = queue.lock()
+            && !items.iter().any(|existing| {
+                existing.tenant == dispatch.tenant
+                    && existing.source_sandbox == dispatch.source_sandbox
+                    && existing.checkpoint_id == dispatch.checkpoint_id
+            })
+        {
+            items.push(dispatch);
+        }
+    }
+
+    fn drain_for_node(&self, node_id: &str) -> Vec<crate::NodeCheckpointDeleteDispatch> {
+        let guard = self.queues.pin();
+        let Some(queue) = guard.get(node_id) else {
+            return Vec::new();
+        };
+        queue
+            .lock()
+            .map_or_else(|_| Vec::new(), |mut items| std::mem::take(&mut *items))
+    }
+}
+
 struct ServerRuntime {
     heartbeat_cache: LockFreeMap<String, (u64, NodeHeartbeatMetrics)>,
     node_notifiers: LockFreeMap<String, Arc<Notify>>,
@@ -1289,6 +1336,7 @@ struct ServerRuntime {
     in_flight_affinity: crate::InFlightAffinityHub,
     template_heat: crate::TemplateHeatTracker,
     artifact_prewarms: crate::ArtifactPrewarmHub,
+    local_checkpoint_cleanups: LocalCheckpointCleanupHub,
     prewarm_notify: Arc<Notify>,
     route_cache: SandboxRouteCache,
     direct_execs: DirectExecHub,
@@ -1323,6 +1371,7 @@ impl Default for ServerRuntime {
             in_flight_affinity: crate::InFlightAffinityHub::default(),
             template_heat: crate::TemplateHeatTracker::default(),
             artifact_prewarms: crate::ArtifactPrewarmHub::default(),
+            local_checkpoint_cleanups: LocalCheckpointCleanupHub::default(),
             prewarm_notify: Arc::new(Notify::new()),
             route_cache: SandboxRouteCache::new(Duration::from_millis(DEFAULT_ROUTE_CACHE_TTL_MS)),
             direct_execs: DirectExecHub::default(),
@@ -1858,6 +1907,7 @@ struct ServerConfig {
     retention_audit_ms: Option<u64>,
     retention_ops_ms: Option<u64>,
     scheduler_strategy: SchedulerStrategy,
+    migration_transport: crate::MigrationTransport,
     profiles: ProfileCatalog,
     autoscaler: Option<EmbeddedAutoscalerConfig>,
     preview_domain: String,
@@ -1954,6 +2004,7 @@ impl ServerConfig {
             retention_audit_ms: None,
             retention_ops_ms: None,
             scheduler_strategy: SchedulerStrategy::LeastLoaded,
+            migration_transport: crate::MigrationTransport::from_env(),
             profiles: ProfileCatalog::builtin(),
             autoscaler: None,
             preview_domain: env::var("MABOX_PREVIEW_DOMAIN")
@@ -2073,6 +2124,7 @@ impl ServerConfig {
         let strategy_raw = env::var("MABOX_SCHEDULER_STRATEGY").ok();
         self.scheduler_strategy =
             SchedulerStrategy::parse(strategy_raw.as_deref()).map_err(ControlError::InvalidSpec)?;
+        self.migration_transport = crate::MigrationTransport::from_env();
         self.profiles = ProfileCatalog::from_env()?;
         let autoscaler_enabled = env::var("MABOX_AUTOSCALER_ENABLED").is_ok_and(|v| {
             matches!(
@@ -2756,12 +2808,28 @@ impl ControlServer {
         &self,
         report: &crate::EmergencyCheckpointReport,
     ) -> Result<crate::SandboxRecord, ControlError> {
-        let record = self.repo.apply_emergency_checkpoint(report).await?;
-        self.runtime
-            .route_cache
-            .invalidate(record.key.sandbox.as_str());
-        self.runtime.notify_all_operations();
-        Ok(record)
+        apply_emergency_checkpoint_with_peer_handoff(
+            self.repo.as_ref(),
+            self.audit_store.as_ref(),
+            &self.runtime,
+            report,
+        )
+        .await
+    }
+
+    /// Reads one sandbox record directly in-process (used by embedded workers
+    /// waiting for a `drain_strategy=peer` target handoff to confirm `Running`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on invalid key or store failure.
+    pub async fn get_sandbox_typed(
+        &self,
+        tenant: &str,
+        sandbox: &str,
+    ) -> Result<crate::SandboxRecord, ControlError> {
+        let key = make_key(tenant, sandbox)?;
+        self.repo.get_public_sandbox(&key).await
     }
 
     /// Commits a worker [`VolumeSyncEvent`] directly in-process and wakes
@@ -6845,6 +6913,7 @@ impl ControlServer {
                 max_host_cpu_used_pct: cfg.policy.max_host_cpu_used_pct,
                 now_unix_ms: now_ms,
                 evacuate_overcommitted: cfg.policy.should_evacuate_overcommitted(),
+                migration_transport: self.config.migration_transport,
                 ..RebalanceConfig::default()
             };
             if let Ok(rebal) = self
@@ -6859,6 +6928,7 @@ impl ControlServer {
         if decision.trigger_defrag {
             let defrag_cfg = DefragConfig {
                 now_unix_ms: now_ms,
+                migration_transport: self.config.migration_transport,
                 ..DefragConfig::default()
             };
             if let Ok(defrag) = self.execute_defrag_backend(&defrag_cfg, dry_run).await {
@@ -7089,7 +7159,10 @@ fn parse_metering_query(query: Option<&str>) -> Result<(Option<String>, u64, u64
     Ok((tenant, from_unix_ms, to_unix_ms.unwrap_or_else(unix_now_ms)))
 }
 
-fn parse_defrag_request(body: &[u8]) -> Result<(DefragConfig, bool), String> {
+fn parse_defrag_request(
+    body: &[u8],
+    default_transport: crate::MigrationTransport,
+) -> Result<(DefragConfig, bool), String> {
     let req = if body.iter().all(u8::is_ascii_whitespace) {
         DefragRequest::default()
     } else {
@@ -7109,11 +7182,15 @@ fn parse_defrag_request(body: &[u8]) -> Result<(DefragConfig, bool), String> {
         protect_busy_sandboxes: req
             .protect_busy_sandboxes
             .unwrap_or(defaults.protect_busy_sandboxes),
+        migration_transport: req.migration_transport.unwrap_or(default_transport),
     };
     Ok((cfg, req.dry_run))
 }
 
-fn parse_rebalance_request(body: &[u8]) -> Result<(RebalanceConfig, bool), String> {
+fn parse_rebalance_request(
+    body: &[u8],
+    default_transport: crate::MigrationTransport,
+) -> Result<(RebalanceConfig, bool), String> {
     let req = if body.iter().all(u8::is_ascii_whitespace) {
         RebalanceRequest::default()
     } else {
@@ -7145,6 +7222,7 @@ fn parse_rebalance_request(body: &[u8]) -> Result<(RebalanceConfig, bool), Strin
         park_idle_on_preempting: req
             .park_idle_on_preempting
             .unwrap_or(defaults.park_idle_on_preempting),
+        migration_transport: req.migration_transport.unwrap_or(default_transport),
     };
     Ok((cfg, req.dry_run))
 }
@@ -7224,6 +7302,7 @@ fn is_worker_route(method: &str, route_path: &str) -> bool {
             route_path,
             "/v1/node/poll"
                 | "/v1/node/emergency-checkpoint"
+                | "/v1/node/handoff-status"
                 | "/v1/event"
                 | "/v1/exec/event"
                 | "/v1/exec/chunk"
@@ -7459,6 +7538,7 @@ fn build_telemetry_details_fields(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
 async fn apply_node_event_inner(
     repo: &dyn ControlRepository,
     audit_store: &dyn AuditStore,
@@ -7525,10 +7605,425 @@ async fn apply_node_event_inner(
         && let Some(node) = &record.assigned_node
     {
         runtime.route_cache.put(sandbox, &record, node.as_str());
+        if event.error.is_none()
+            && let Some(cp) = &record.checkpoint
+            && let Ok(state) = repo.load_state().await
+        {
+            finalize_peer_migration_on_running(
+                repo,
+                audit_store,
+                runtime,
+                &state,
+                tenant,
+                sandbox,
+                node.as_str(),
+                cp,
+                &event.operation_id,
+            )
+            .await;
+        }
     } else {
         runtime.route_cache.invalidate(sandbox);
+        if event.error.is_none()
+            && record.observed == SandboxState::Paused
+            && record.desired == crate::DesiredState::Paused
+            && record.checkpoint.is_some()
+            && let Ok(state) = repo.load_state().await
+        {
+            advance_peer_migration_on_paused(repo, runtime, &state, tenant, sandbox).await;
+        }
+        if event.error.is_some()
+            && record.observed == SandboxState::Failed
+            && let Some(cp) = &record.checkpoint
+            && let Ok(state) = repo.load_state().await
+        {
+            recover_failed_peer_migration(
+                repo,
+                audit_store,
+                runtime,
+                &state,
+                &record,
+                cp,
+                event.error.as_deref().unwrap_or("restore failed"),
+            )
+            .await;
+        }
     }
     runtime.notify_operation(&event.operation_id);
+    Ok(record)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_migration_audit(
+    repo: &dyn ControlRepository,
+    audit_store: &dyn AuditStore,
+    tenant: &str,
+    sandbox: &str,
+    action: &str,
+    actor: &str,
+    at_unix_ms: u64,
+    operation_id: Option<&str>,
+    details: &serde_json::Value,
+) {
+    let _ = repo
+        .record_audit(
+            tenant,
+            sandbox,
+            action,
+            actor,
+            at_unix_ms,
+            operation_id,
+            details,
+        )
+        .await;
+    if audit_store.is_external() && audit_store.is_enabled() {
+        let _ = audit_store
+            .record_audit(
+                tenant,
+                sandbox,
+                action,
+                actor,
+                at_unix_ms,
+                operation_id,
+                details,
+            )
+            .await;
+    }
+}
+
+async fn advance_peer_migration_on_paused(
+    repo: &dyn ControlRepository,
+    runtime: &ServerRuntime,
+    state: &crate::ControlState,
+    tenant: &str,
+    sandbox: &str,
+) {
+    let Some(plan) = state.find_active_peer_migration_for_sandbox(tenant, sandbox) else {
+        return;
+    };
+    let Ok(pending_list) = state.pending_defrag_restores_filtered(0, 0, None) else {
+        return;
+    };
+    let Some(pending) = pending_list.into_iter().find(|p| {
+        p.key.tenant == tenant
+            && p.key.sandbox.as_str() == sandbox
+            && p.target_node.as_str() == plan.target_node
+    }) else {
+        return;
+    };
+    if repo
+        .restore_checkpoint(
+            &pending.key,
+            &pending.target_node,
+            pending.expected_revision,
+            &pending.idempotency_key,
+            None,
+        )
+        .await
+        .is_ok()
+    {
+        runtime.notify_node(pending.target_node.as_str());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_peer_migration_on_running(
+    repo: &dyn ControlRepository,
+    audit_store: &dyn AuditStore,
+    runtime: &ServerRuntime,
+    state: &crate::ControlState,
+    tenant: &str,
+    sandbox: &str,
+    target_node: &str,
+    checkpoint: &crate::CheckpointRef,
+    operation_id: &str,
+) {
+    let active_plan = state.find_active_peer_migration_for_sandbox(tenant, sandbox);
+    let cp_record = repo
+        .get_checkpoint(
+            tenant,
+            &checkpoint.source_sandbox,
+            &checkpoint.checkpoint_id,
+        )
+        .await
+        .ok()
+        .flatten();
+    let source_node = if let Some(plan) = &active_plan
+        && plan.target_node == target_node
+        && plan.source_node != target_node
+    {
+        Some(plan.source_node.clone())
+    } else if let Some(cp_rec) = &cp_record
+        && let CheckpointRemoteState::LocalOnly { owner_node_id } = &cp_rec.remote_state
+        && owner_node_id != target_node
+        && (checkpoint.checkpoint_id.starts_with("defrag-")
+            || checkpoint.checkpoint_id.starts_with("rebalance-")
+            || checkpoint.checkpoint_id.starts_with("peer-drain-"))
+    {
+        Some(owner_node_id.clone())
+    } else {
+        None
+    };
+
+    let Some(source_node) = source_node else {
+        return;
+    };
+
+    let pool = cp_record
+        .as_ref()
+        .map_or_else(|| crate::DEFAULT_POOL_ID.to_owned(), |c| c.pool.clone());
+    // Release the temporary local migration pin on the source node ONLY.
+    runtime.local_checkpoint_cleanups.enqueue(
+        &source_node,
+        crate::NodeCheckpointDeleteDispatch {
+            tenant: tenant.to_owned(),
+            source_sandbox: checkpoint.source_sandbox.clone(),
+            checkpoint_id: checkpoint.checkpoint_id.clone(),
+            pool,
+            target_node_id: Some(source_node.clone()),
+            local_only: true,
+        },
+    );
+    runtime.notify_node(&source_node);
+
+    // Transfer LocalOnly ownership metadata to the destination node that now holds
+    // the materialized state locally.
+    if let Some(mut cp_rec) = cp_record
+        && matches!(cp_rec.remote_state, CheckpointRemoteState::LocalOnly { .. })
+    {
+        cp_rec.node_id = Some(target_node.to_owned());
+        cp_rec.remote_state = CheckpointRemoteState::LocalOnly {
+            owner_node_id: target_node.to_owned(),
+        };
+        let _ = repo.upsert_checkpoint(&cp_rec).await;
+    }
+
+    record_migration_audit(
+        repo,
+        audit_store,
+        tenant,
+        sandbox,
+        crate::MIGRATION_COMPLETED_ACTION,
+        "control-plane",
+        unix_now_ms(),
+        Some(operation_id),
+        &serde_json::json!({
+            "source_node": source_node,
+            "target_node": target_node,
+            "checkpoint_id": checkpoint.checkpoint_id,
+            "transport": "peer",
+        }),
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn recover_failed_peer_migration(
+    repo: &dyn ControlRepository,
+    audit_store: &dyn AuditStore,
+    runtime: &ServerRuntime,
+    state: &crate::ControlState,
+    record: &crate::SandboxRecord,
+    checkpoint: &crate::CheckpointRef,
+    reason: &str,
+) {
+    let failed_node = record.assigned_node.as_ref().map_or_default(NodeId::as_str);
+    let active_plan = state
+        .find_active_peer_migration_for_sandbox(&record.key.tenant, record.key.sandbox.as_str());
+    let cp_record = repo
+        .get_checkpoint(
+            &record.key.tenant,
+            &checkpoint.source_sandbox,
+            &checkpoint.checkpoint_id,
+        )
+        .await
+        .ok()
+        .flatten();
+    let source_node = if let Some(plan) = &active_plan
+        && plan.target_node == failed_node
+        && plan.source_node != failed_node
+    {
+        Some(plan.source_node.clone())
+    } else if let Some(cp_rec) = &cp_record
+        && let CheckpointRemoteState::LocalOnly { owner_node_id } = &cp_rec.remote_state
+        && owner_node_id != failed_node
+    {
+        Some(owner_node_id.clone())
+    } else {
+        None
+    };
+
+    let Some(source_node) = source_node else {
+        return;
+    };
+
+    let now_ms = unix_now_ms();
+    let apply_freshness = state
+        .nodes
+        .iter()
+        .any(|n| n.last_heartbeat_unix_ms >= 1_000_000_000_000);
+    let source_healthy = state.nodes.iter().any(|node| {
+        node.id == source_node
+            && !node.preempting
+            && !matches!(
+                node.lifecycle_state,
+                crate::NodeLifecycleState::Drained | crate::NodeLifecycleState::Retired
+            )
+            && (!apply_freshness || now_ms.saturating_sub(node.last_heartbeat_unix_ms) <= 60_000)
+    });
+
+    let recovery_node = if source_healthy {
+        Some(source_node.clone())
+    } else if cp_record
+        .as_ref()
+        .is_some_and(|c| c.remote_state.is_durable())
+        && let Some(sb) = state
+            .sandboxes
+            .iter()
+            .find(|s| s.tenant == record.key.tenant && s.sandbox == record.key.sandbox.as_str())
+    {
+        state
+            .select_peer_drain_target(
+                sb,
+                failed_node,
+                if apply_freshness { now_ms } else { 0 },
+                if apply_freshness { 60_000 } else { 0 },
+            )
+            .map(|n| n.id)
+    } else {
+        None
+    };
+
+    record_migration_audit(
+        repo,
+        audit_store,
+        &record.key.tenant,
+        record.key.sandbox.as_str(),
+        crate::MIGRATION_ROLLED_BACK_ACTION,
+        "control-plane",
+        now_ms,
+        None,
+        &serde_json::json!({
+            "source_node": source_node,
+            "failed_target_node": failed_node,
+            "recovery_node": recovery_node,
+            "checkpoint_id": checkpoint.checkpoint_id,
+            "reason": reason,
+        }),
+    )
+    .await;
+
+    if let Some(target_id) = recovery_node
+        && let Ok(node_id) = NodeId::new(target_id.clone())
+        && let Ok(idem) = IdempotencyKey::new(format!(
+            "migration-rollback-{}-g{}-r{}",
+            record.key.sandbox.as_str(),
+            record.runtime_generation,
+            record.revision
+        ))
+        && repo
+            .restore_checkpoint(
+                &record.key,
+                &node_id,
+                record.revision,
+                &idem,
+                Some(&checkpoint.checkpoint_id),
+            )
+            .await
+            .is_ok()
+    {
+        runtime.notify_node(&target_id);
+    }
+}
+
+async fn apply_emergency_checkpoint_with_peer_handoff(
+    repo: &dyn ControlRepository,
+    audit_store: &dyn AuditStore,
+    runtime: &ServerRuntime,
+    report: &crate::EmergencyCheckpointReport,
+) -> Result<crate::SandboxRecord, ControlError> {
+    let mut record = repo.apply_emergency_checkpoint(report).await?;
+    runtime.route_cache.invalidate(record.key.sandbox.as_str());
+
+    if report.local_only_peer_handoff
+        && let Ok(state) = repo.load_state().await
+        && let Some(sb) = state
+            .sandboxes
+            .iter()
+            .find(|s| s.tenant == record.key.tenant && s.sandbox == record.key.sandbox.as_str())
+    {
+        let now_ms = if report.at_unix_ms > 0 {
+            report.at_unix_ms
+        } else {
+            unix_now_ms()
+        };
+        let max_age_ms = if state
+            .nodes
+            .iter()
+            .any(|n| n.last_heartbeat_unix_ms >= 1_000_000_000_000)
+        {
+            60_000
+        } else {
+            0
+        };
+        if let Some(target) = state.select_peer_drain_target(
+            sb,
+            &report.node_id,
+            if max_age_ms > 0 {
+                unix_now_ms()
+            } else {
+                now_ms
+            },
+            max_age_ms,
+        ) && let Ok(target_node_id) = NodeId::new(target.id.clone())
+            && let Ok(idem) = IdempotencyKey::new(format!(
+                "peer-drain-restore-{}-g{}-r{}",
+                record.key.sandbox.as_str(),
+                record.runtime_generation,
+                record.revision
+            ))
+        {
+            record_migration_audit(
+                repo,
+                audit_store,
+                &record.key.tenant,
+                record.key.sandbox.as_str(),
+                crate::DEFRAG_MIGRATION_PLANNED_ACTION,
+                "control-plane",
+                now_ms,
+                None,
+                &serde_json::json!({
+                    "source_node": report.node_id,
+                    "target_node": target.id,
+                    "source_generation": record.runtime_generation,
+                    "fence_token": record.fence_token,
+                    "checkpoint_id": report.checkpoint.checkpoint_id,
+                    "reason": "peer_drain",
+                    "transport": "peer",
+                    "eager_handoff": true,
+                }),
+            )
+            .await;
+            if repo
+                .restore_checkpoint(
+                    &record.key,
+                    &target_node_id,
+                    record.revision,
+                    &idem,
+                    Some(&report.checkpoint.checkpoint_id),
+                )
+                .await
+                .is_ok()
+            {
+                runtime.notify_node(target_node_id.as_str());
+                if let Ok(updated) = repo.get_public_sandbox(&record.key).await {
+                    record = updated;
+                }
+            }
+        }
+    }
+
+    runtime.notify_all_operations();
     Ok(record)
 }
 
@@ -7937,43 +8432,47 @@ async fn dispatch_repository_async(
             Ok(state) => handle_schedule_on_state(&state, runtime, config, body),
             Err(error) => error_response(ControlError::Store(error)),
         },
-        ("POST", "/v1/nodes/defrag") => match parse_defrag_request(body) {
-            Ok((defrag_cfg, dry_run)) => {
-                match repo.execute_defrag_step(&defrag_cfg, dry_run).await {
-                    Ok(report) => {
-                        if !dry_run
-                            && (!report.paused_operations.is_empty()
-                                || !report.restored_operations.is_empty())
-                            && let Ok(state) = repo.load_state().await
-                        {
-                            notify_defrag_nodes(runtime, &report, &state);
+        ("POST", "/v1/nodes/defrag") => {
+            match parse_defrag_request(body, config.migration_transport) {
+                Ok((defrag_cfg, dry_run)) => {
+                    match repo.execute_defrag_step(&defrag_cfg, dry_run).await {
+                        Ok(report) => {
+                            if !dry_run
+                                && (!report.paused_operations.is_empty()
+                                    || !report.restored_operations.is_empty())
+                                && let Ok(state) = repo.load_state().await
+                            {
+                                notify_defrag_nodes(runtime, &report, &state);
+                            }
+                            HttpResponse::json(200, report)
                         }
-                        HttpResponse::json(200, report)
+                        Err(error) => error_response(error),
                     }
-                    Err(error) => error_response(error),
                 }
+                Err(error) => HttpResponse::error(400, error),
             }
-            Err(error) => HttpResponse::error(400, error),
-        },
-        ("POST", "/v1/nodes/rebalance") => match parse_rebalance_request(body) {
-            Ok((rebalance_cfg, dry_run)) => {
-                match repo.execute_rebalance_step(&rebalance_cfg, dry_run).await {
-                    Ok(report) => {
-                        if !dry_run
-                            && (!report.paused_operations.is_empty()
-                                || !report.restored_operations.is_empty()
-                                || !report.parked_operations.is_empty())
-                            && let Ok(state) = repo.load_state().await
-                        {
-                            notify_rebalance_nodes(runtime, &report, &state);
+        }
+        ("POST", "/v1/nodes/rebalance") => {
+            match parse_rebalance_request(body, config.migration_transport) {
+                Ok((rebalance_cfg, dry_run)) => {
+                    match repo.execute_rebalance_step(&rebalance_cfg, dry_run).await {
+                        Ok(report) => {
+                            if !dry_run
+                                && (!report.paused_operations.is_empty()
+                                    || !report.restored_operations.is_empty()
+                                    || !report.parked_operations.is_empty())
+                                && let Ok(state) = repo.load_state().await
+                            {
+                                notify_rebalance_nodes(runtime, &report, &state);
+                            }
+                            HttpResponse::json(200, report)
                         }
-                        HttpResponse::json(200, report)
+                        Err(error) => error_response(error),
                     }
-                    Err(error) => error_response(error),
                 }
+                Err(error) => HttpResponse::error(400, error),
             }
-            Err(error) => HttpResponse::error(400, error),
-        },
+        }
         ("POST", path) if path.starts_with("/v1/nodes/") && path.ends_with("/cordon") => {
             let node_str = path
                 .trim_start_matches("/v1/nodes/")
@@ -8100,6 +8599,7 @@ async fn dispatch_repository_async(
             let rebalance_cfg = RebalanceConfig {
                 max_migrations: req.max_migrations.unwrap_or(16),
                 now_unix_ms: now_ms,
+                migration_transport: config.migration_transport,
                 ..RebalanceConfig::default()
             };
             let drain_report = match repo
@@ -8196,6 +8696,7 @@ async fn dispatch_repository_async(
                             .execute_rebalance_step(
                                 &RebalanceConfig {
                                     now_unix_ms: now_ms,
+                                    migration_transport: config.migration_transport,
                                     ..RebalanceConfig::default()
                                 },
                                 false,
@@ -8292,18 +8793,51 @@ async fn dispatch_repository_async(
                     if !config.node_token_valid(req.registration_token.as_deref()) {
                         return HttpResponse::error(401, "invalid node registration token");
                     }
-                    match repo.apply_emergency_checkpoint(&req.report).await {
-                        Ok(record) => {
-                            runtime.route_cache.invalidate(record.key.sandbox.as_str());
-                            runtime.notify_all_operations();
-                            HttpResponse::json(200, RecordView::from_record(&record))
-                        }
+                    match apply_emergency_checkpoint_with_peer_handoff(
+                        repo,
+                        audit_store,
+                        runtime,
+                        &req.report,
+                    )
+                    .await
+                    {
+                        Ok(record) => HttpResponse::json(200, RecordView::from_record(&record)),
                         Err(error) => error_response(error),
                     }
                 }
                 Err(error) => HttpResponse::error(
                     400,
                     format!("invalid emergency checkpoint request: {error}"),
+                ),
+            }
+        }
+        ("POST", "/v1/node/handoff-status") => {
+            match serde_json::from_slice::<NodeHandoffStatusHttpRequest>(body) {
+                Ok(req) => {
+                    if !config.node_token_valid(req.registration_token.as_deref()) {
+                        return HttpResponse::error(401, "invalid node registration token");
+                    }
+                    let sandbox_id = match SandboxId::new(req.sandbox) {
+                        Ok(id) => id,
+                        Err(error) => {
+                            return HttpResponse::error(
+                                400,
+                                format!("invalid sandbox id: {error}"),
+                            );
+                        }
+                    };
+                    let key = match SandboxKey::new(req.tenant, sandbox_id) {
+                        Ok(key) => key,
+                        Err(error) => return error_response(error),
+                    };
+                    match repo.get_public_sandbox(&key).await {
+                        Ok(record) => HttpResponse::json(200, RecordView::from_record(&record)),
+                        Err(error) => error_response(error),
+                    }
+                }
+                Err(error) => HttpResponse::error(
+                    400,
+                    format!("invalid node handoff status request: {error}"),
                 ),
             }
         }
@@ -9756,13 +10290,15 @@ async fn attach_peer_hints_to_commands(
     commands: &mut [crate::NodeDispatch],
     now_unix_ms: u64,
 ) {
-    let needs_hints = commands.iter().any(|dispatch| {
+    let needs_enrichment = commands.iter().any(|dispatch| {
         matches!(
             dispatch.request.command.kind,
-            NodeCommandKind::Start | NodeCommandKind::Restore { .. }
+            NodeCommandKind::Start
+                | NodeCommandKind::Restore { .. }
+                | NodeCommandKind::Snapshot { .. }
         )
     });
-    if !needs_hints {
+    if !needs_enrichment {
         return;
     }
     let Ok(state) = repo.load_state().await else {
@@ -9775,7 +10311,7 @@ async fn attach_peer_hints_to_commands(
     };
     let max_age_ms = if effective_now > 0 { 60_000 } else { 0 };
     for dispatch in commands.iter_mut() {
-        dispatch.request.peer_hints = state.resolve_peer_hints_for_dispatch(
+        state.enrich_dispatch_for_peer_migration(
             target_node_id,
             dispatch,
             Some(&config.profiles),
@@ -9913,7 +10449,12 @@ async fn poll_repository_async(
         let template_builds = repo
             .claim_pending_template_builds(node.as_str(), &pool, 1, req.now_unix_ms)
             .await?;
-        let checkpoint_deletes = repo.pending_checkpoint_deletes(&pool, 8).await?;
+        let mut checkpoint_deletes = repo.pending_checkpoint_deletes(&pool, 8).await?;
+        checkpoint_deletes.extend(
+            runtime
+                .local_checkpoint_cleanups
+                .drain_for_node(node.as_str()),
+        );
         let volume_deletes = repo.pending_volume_deletes(&pool, 8).await?;
         runtime.record_db_poll_completed(node.as_str());
         let exec_signals = runtime.exec_signals.drain_for_node(node.as_str());
@@ -9947,9 +10488,17 @@ async fn poll_repository_async(
         let exec_signals = runtime.exec_signals.drain_for_node(node.as_str());
         let data_rpcs = runtime.data_rpcs.drain_for_node(node.as_str());
         let artifact_prewarms = runtime.artifact_prewarms.drain_for_node(node.as_str());
-        if !exec_signals.is_empty() || !data_rpcs.is_empty() || !artifact_prewarms.is_empty() {
+        let checkpoint_deletes = runtime
+            .local_checkpoint_cleanups
+            .drain_for_node(node.as_str());
+        if !exec_signals.is_empty()
+            || !data_rpcs.is_empty()
+            || !artifact_prewarms.is_empty()
+            || !checkpoint_deletes.is_empty()
+        {
             runtime.metrics.inc_zero_db_poll_wakeup();
             return Ok(TypedPollOutcome {
+                checkpoint_deletes,
                 exec_signals,
                 data_rpcs,
                 artifact_prewarms,
@@ -9965,7 +10514,12 @@ async fn poll_repository_async(
         let template_builds = repo
             .claim_pending_template_builds(node.as_str(), &pool, 1, req.now_unix_ms)
             .await?;
-        let checkpoint_deletes = repo.pending_checkpoint_deletes(&pool, 8).await?;
+        let mut checkpoint_deletes = repo.pending_checkpoint_deletes(&pool, 8).await?;
+        checkpoint_deletes.extend(
+            runtime
+                .local_checkpoint_cleanups
+                .drain_for_node(node.as_str()),
+        );
         let volume_deletes = repo.pending_volume_deletes(&pool, 8).await?;
         runtime.record_db_poll_completed(node.as_str());
         let exec_signals = runtime.exec_signals.drain_for_node(node.as_str());
@@ -10000,9 +10554,17 @@ async fn poll_repository_async(
         let exec_signals = runtime.exec_signals.drain_for_node(node.as_str());
         let data_rpcs = runtime.data_rpcs.drain_for_node(node.as_str());
         let artifact_prewarms = runtime.artifact_prewarms.drain_for_node(node.as_str());
-        if !exec_signals.is_empty() || !data_rpcs.is_empty() || !artifact_prewarms.is_empty() {
+        let checkpoint_deletes = runtime
+            .local_checkpoint_cleanups
+            .drain_for_node(node.as_str());
+        if !exec_signals.is_empty()
+            || !data_rpcs.is_empty()
+            || !artifact_prewarms.is_empty()
+            || !checkpoint_deletes.is_empty()
+        {
             runtime.metrics.inc_zero_db_poll_wakeup();
             return Ok(TypedPollOutcome {
+                checkpoint_deletes,
                 exec_signals,
                 data_rpcs,
                 artifact_prewarms,
@@ -10731,6 +11293,12 @@ impl ControlServer {
                 .commit_autoscaler_state(&autoscaler.lease_holder, &empty, true)
                 .await;
         }
+    }
+    /// Overrides the expected node registration token checked by `/v1/node/*` routes.
+    #[must_use]
+    pub fn with_node_registration_token(mut self, token: Option<String>) -> Self {
+        self.config.node_registration_token = token;
+        self
     }
 }
 

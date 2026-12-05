@@ -138,8 +138,9 @@ pub use vz::{
     discover_local_rootfs_image, load_macos_image_bundle, probe_apple_vz_capabilities,
 };
 pub use worker::{
-    ControlTransport, DEFAULT_DRAIN_CONCURRENCY, DEFAULT_WORKER_SHARDS, MAX_DRAIN_CONCURRENCY,
-    NodeShard, ShardedWorkerConfig, WorkerDrainReport, WorkerPollRequest, WorkerPollResponse,
+    ControlTransport, DEFAULT_DRAIN_CONCURRENCY, DEFAULT_DRAIN_HANDOFF_TIMEOUT,
+    DEFAULT_WORKER_SHARDS, MAX_DRAIN_CONCURRENCY, NodeShard, PeerHandoffStatus,
+    ShardedWorkerConfig, WorkerDrainReport, WorkerPollRequest, WorkerPollResponse,
     auto_worker_concurrency, auto_worker_shards, compute_worker_advertised_capacity,
     compute_worker_physical_capacity, drain_all_shards, drain_all_shards_bounded,
     prepare_for_upgrade_all_shards, reattach_sharded_sandboxes, reclaim_across_shards,
@@ -591,6 +592,14 @@ pub struct CheckpointRef {
     /// checkpoint belongs to the sandbox currently being restored.
     pub source_sandbox: Option<String>,
     pub id: String,
+    /// When `true` on pause/snapshot, commits strictly to local `NVMe` (`LocalOnly`)
+    /// with a bounded-TTL migration pin and zero remote object-store writes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_only: bool,
+    /// When `true` on restore, eagerly materializes all checkpoint blobs locally
+    /// before reporting `Running` (e.g. when migrating off a draining/preempting peer).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub eager_handoff: bool,
 }
 
 impl CheckpointRef {
@@ -600,6 +609,8 @@ impl CheckpointRef {
         Self {
             source_sandbox: None,
             id: id.into(),
+            local_only: false,
+            eager_handoff: false,
         }
     }
 
@@ -609,7 +620,23 @@ impl CheckpointRef {
         Self {
             source_sandbox: Some(source_sandbox.into()),
             id: id.into(),
+            local_only: false,
+            eager_handoff: false,
         }
+    }
+
+    /// Marks this checkpoint pause as `LocalOnly` (zero remote object-store writes).
+    #[must_use]
+    pub const fn with_local_only(mut self, local_only: bool) -> Self {
+        self.local_only = local_only;
+        self
+    }
+
+    /// Marks this restore for eager full local materialization before `Running`.
+    #[must_use]
+    pub const fn with_eager_handoff(mut self, eager_handoff: bool) -> Self {
+        self.eager_handoff = eager_handoff;
+        self
     }
 }
 
@@ -2991,6 +3018,27 @@ impl FirecrackerRuntime {
         &self.storage
     }
 
+    /// Removes only the local checkpoint manifest and temporary migration pin
+    /// without touching any remote object store, and runs best-effort local GC.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError::Storage`] on fatal I/O or GC error.
+    pub fn remove_checkpoint_local_only(
+        &self,
+        source_sandbox: &str,
+        checkpoint_id: &str,
+    ) -> Result<Option<mabox_storage::GcReport>, FirecrackerRuntimeError> {
+        self.storage
+            .remove_checkpoint_local_only(source_sandbox, checkpoint_id)
+            .map_err(FirecrackerRuntimeError::Storage)?;
+        match self.storage.gc(SystemTime::now()) {
+            Ok(report) => Ok(Some(report)),
+            Err(StorageError::GcInProgress) => Ok(None),
+            Err(error) => Err(FirecrackerRuntimeError::Storage(error)),
+        }
+    }
+
     /// Removes one durable checkpoint manifest (remote and local) and runs an
     /// immediate best-effort GC pass to reclaim unreferenced CAS blobs.
     ///
@@ -5102,7 +5150,9 @@ impl RuntimeControl for FirecrackerRuntime {
             (
                 self.resolve_vm_settings(&record.policy),
                 mem_mib.saturating_mul(1024 * 1024),
-                record.policy.is_local_only_checkpoints() || profile_ephemeral,
+                checkpoint.local_only
+                    || record.policy.is_local_only_checkpoints()
+                    || profile_ephemeral,
             )
         };
         if !local_only_checkpoint && let Some(uploader) = self.upload_manager.as_ref() {
@@ -5261,7 +5311,20 @@ impl RuntimeControl for FirecrackerRuntime {
                     Some(snapshot_compat),
                 )
             };
-            local_res.map(|local_commit| (local_commit.manifest, false))
+            local_res.map(|local_commit| {
+                if checkpoint.local_only {
+                    let digests: Vec<_> = mabox_storage::manifest_digests(&local_commit.manifest)
+                        .into_iter()
+                        .collect();
+                    let _ = self.storage.pin_migration_checkpoint(
+                        id.as_str(),
+                        checkpoint.id.as_str(),
+                        &digests,
+                        Duration::from_secs(600),
+                    );
+                }
+                (local_commit.manifest, false)
+            })
         } else if let Some(uploader) = self.upload_manager.as_ref() {
             let local_res = if incremental {
                 let Some(parent) = parent_checkpoint else {
@@ -5420,8 +5483,11 @@ impl RuntimeControl for FirecrackerRuntime {
             .as_deref()
             .unwrap_or_else(|| id.as_str());
         let restore_storage_started_at = Instant::now();
-        let allow_lazy_memory = settings.prefer_uffd && mabox_uffd::is_supported();
-        let allow_lazy_rootfs = self.config.ublk_lazy_rootfs && mabox_ublk::is_ublk_supported();
+        let allow_lazy_memory =
+            !checkpoint.eager_handoff && settings.prefer_uffd && mabox_uffd::is_supported();
+        let allow_lazy_rootfs = !checkpoint.eager_handoff
+            && self.config.ublk_lazy_rootfs
+            && mabox_ublk::is_ublk_supported();
         let prepare_res = self.storage.prepare_checkpoint_for_lazy_restore(
             id.as_str(),
             source_sandbox,
@@ -5932,6 +5998,9 @@ impl RuntimeControl for FirecrackerRuntime {
         };
 
         self.evicted_paused.remove(id);
+        let _ = self
+            .storage
+            .release_migration_pin(source_sandbox, checkpoint.id.as_str());
         let guest_agent = GuestAgentClient::new(&vsock_path, GUEST_AGENT_PORT);
         // Best-effort wall-clock resync after snapshot load so TLS/JWT/SigV4
         // inside restored microVMs do not fail with stale snapshot timestamps.
@@ -8136,11 +8205,48 @@ where
     ///
     /// Returns an error when fencing, validation, policy enforcement, or the
     /// runtime lifecycle operation fails.
+    /// Applies a full [`mabox_control::NodeApplyRequest`] honoring peer
+    /// migration flags (`local_only_checkpoint` and `eager_peer_handoff`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoopbackError`] on stale fencing or runtime transition failure.
+    pub fn apply_request_with_policy(
+        &mut self,
+        request: &mabox_control::NodeApplyRequest,
+        spec: &SandboxSpec,
+        policy: &SandboxPolicy,
+    ) -> Result<NodeEvent, LoopbackError<R::Error>> {
+        self.apply_with_policy_and_flags(
+            &request.command,
+            spec,
+            policy,
+            request.local_only_checkpoint,
+            request.eager_peer_handoff,
+        )
+    }
+
+    /// Applies one fenced control command with sandbox policy and default migration flags.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoopbackError`] on stale fencing or runtime transition failure.
     pub fn apply_with_policy(
         &mut self,
         command: &NodeCommand,
         spec: &SandboxSpec,
         policy: &SandboxPolicy,
+    ) -> Result<NodeEvent, LoopbackError<R::Error>> {
+        self.apply_with_policy_and_flags(command, spec, policy, false, false)
+    }
+
+    fn apply_with_policy_and_flags(
+        &mut self,
+        command: &NodeCommand,
+        spec: &SandboxSpec,
+        policy: &SandboxPolicy,
+        local_only_checkpoint: bool,
+        eager_peer_handoff: bool,
     ) -> Result<NodeEvent, LoopbackError<R::Error>> {
         if let Some(event) = self.completed.get(&command.operation_id) {
             return Ok(event.clone());
@@ -8165,12 +8271,14 @@ where
             }
             NodeCommandKind::Pause => self.agent.pause(
                 &id,
-                CheckpointRef::new(format!("pause-{}", command.operation_id)),
+                CheckpointRef::new(format!("pause-{}", command.operation_id))
+                    .with_local_only(local_only_checkpoint),
             ),
             NodeCommandKind::Resume => self.agent.resume(&id),
-            NodeCommandKind::Snapshot { checkpoint_id } => self
-                .agent
-                .pause(&id, CheckpointRef::new(checkpoint_id.clone())),
+            NodeCommandKind::Snapshot { checkpoint_id } => self.agent.pause(
+                &id,
+                CheckpointRef::new(checkpoint_id.clone()).with_local_only(local_only_checkpoint),
+            ),
             NodeCommandKind::Restore { checkpoint } => {
                 let source_sandbox = checkpoint.source_sandbox.as_str();
                 self.agent.clear_existing_for_restore(&id).and_then(|()| {
@@ -8181,7 +8289,8 @@ where
                         CheckpointRef::from_source(
                             source_sandbox.to_owned(),
                             checkpoint.checkpoint_id.clone(),
-                        ),
+                        )
+                        .with_eager_handoff(eager_peer_handoff),
                         policy,
                         unix_now_ms(),
                     )

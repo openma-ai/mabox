@@ -1499,6 +1499,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
                 checkpoint_id: "emergency-stale".to_owned(),
             },
             compat_class_id: Some(compat_v1.clone()),
+            local_only_peer_handoff: false,
             at_unix_ms: 11_500,
         })
         .await;
@@ -1519,6 +1520,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
                 checkpoint_id: "emergency-11600".to_owned(),
             },
             compat_class_id: Some(compat_v1.clone()),
+            local_only_peer_handoff: false,
             at_unix_ms: 11_600,
         })
         .await
@@ -1560,6 +1562,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
                 checkpoint_id: "emergency-11700".to_owned(),
             },
             compat_class_id: Some(compat_v1),
+            local_only_peer_handoff: false,
             at_unix_ms: 11_700,
         })
         .await

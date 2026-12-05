@@ -120,10 +120,24 @@ pub struct WorkerPollResponse {
     pub artifact_prewarms: Vec<mabox_control::NodeArtifactPrewarmDispatch>,
 }
 
+/// Default timeout waiting for a target peer node to eagerly materialize and
+/// confirm `Running` during a `drain_strategy=peer` graceful drain.
+pub const DEFAULT_DRAIN_HANDOFF_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Observed sandbox placement state polled by a draining source worker during a
+/// `drain_strategy=peer` handoff.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PeerHandoffStatus {
+    pub observed: SandboxState,
+    pub assigned_node: Option<String>,
+    pub runtime_generation: u64,
+}
+
 /// Summary produced when [`run_sharded_worker`] drains active sandboxes on shutdown.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct WorkerDrainReport {
     pub checkpointed: usize,
+    pub peer_handed_off: usize,
     pub destroyed: usize,
     pub failed: usize,
 }
@@ -210,6 +224,29 @@ pub trait ControlTransport: Clone + Send + Sync + 'static {
         _report: EmergencyCheckpointReport,
     ) -> impl Future<Output = Result<(), String>> + Send {
         std::future::ready(Ok(()))
+    }
+
+    /// Reports a fenced emergency checkpoint and returns the updated sandbox
+    /// placement status (used by `drain_strategy=peer` to discover the assigned
+    /// target peer node and generation to await before source shutdown).
+    fn post_emergency_checkpoint_returning(
+        &self,
+        report: EmergencyCheckpointReport,
+    ) -> impl Future<Output = Result<Option<PeerHandoffStatus>, String>> + Send {
+        async move {
+            self.post_emergency_checkpoint(report).await?;
+            Ok(None)
+        }
+    }
+
+    /// Polls one sandbox's observed state and assigned node (used by a draining
+    /// source node waiting for a peer-migration target to confirm `Running`).
+    fn get_sandbox_handoff_status(
+        &self,
+        _tenant: String,
+        _sandbox: String,
+    ) -> impl Future<Output = Result<Option<PeerHandoffStatus>, String>> + Send {
+        std::future::ready(Ok(None))
     }
 
     /// Streams one live stdout/stderr chunk for an active guest `exec` operation.
@@ -337,6 +374,15 @@ pub struct ShardedWorkerConfig {
     /// pools), shutdown skips emergency checkpointing and destroys sandboxes
     /// immediately without uploading to remote storage.
     pub checkpoint_on_shutdown: bool,
+    /// Optional explicit shutdown/preemption drain strategy (`peer` | `remote` |
+    /// `destroy`). When `None`, falls back to [`Self::checkpoint_on_shutdown`]
+    /// (`true` => `Remote`, `false` => `Destroy`).
+    pub drain_strategy: Option<mabox_control::DrainStrategy>,
+    /// Maximum duration to wait for each target peer node to eagerly materialize
+    /// and confirm `Running` during `drain_strategy=peer` before falling back to
+    /// remote checkpoint (if configured) or exiting. `None` defaults to
+    /// [`DEFAULT_DRAIN_HANDOFF_TIMEOUT`].
+    pub drain_handoff_timeout: Option<Duration>,
     /// Reachable intra-cluster HTTP/HTTPS base URL (`http(s)://host:port`) of this
     /// worker's read-only Peer CAS server, advertised on heartbeats.
     pub peer_advertise_addr: Option<String>,
@@ -1187,13 +1233,25 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         }
     }
 
+    let effective_drain_strategy =
+        config
+            .drain_strategy
+            .unwrap_or(if config.checkpoint_on_shutdown {
+                mabox_control::DrainStrategy::Remote
+            } else {
+                mabox_control::DrainStrategy::Destroy
+            });
     let drain_report = drain_all_shards_with_reporting(
         &shared.shards,
         &shared.transport,
         &shared.node_id,
         &shared.active_fences,
         upload_manager.as_ref(),
-        config.checkpoint_on_shutdown,
+        shared.layer_store.as_ref(),
+        effective_drain_strategy,
+        config
+            .drain_handoff_timeout
+            .unwrap_or(DEFAULT_DRAIN_HANDOFF_TIMEOUT),
         effective_drain_concurrency(config.drain_concurrency),
         config.log_prefix,
     )
@@ -2230,19 +2288,47 @@ async fn execute_checkpoint_delete_dispatch<T: ControlTransport>(
     delete: NodeCheckpointDeleteDispatch,
     op_id: String,
 ) {
+    if delete
+        .target_node_id
+        .as_deref()
+        .is_some_and(|target| target != ctx.node_id)
+    {
+        if let Ok(mut guard) = ctx.in_flight.lock() {
+            guard.remove(&op_id);
+        }
+        ctx.op_done_notify.notify_one();
+        return;
+    }
     let shard_idx = worker_shard_index(&delete.source_sandbox, ctx.shards.len());
     let shard = Arc::clone(&ctx.shards[shard_idx]);
     let source_sandbox = delete.source_sandbox.clone();
     let checkpoint_id = delete.checkpoint_id.clone();
+    let local_only = delete.local_only;
     let node_id = ctx.node_id.clone();
 
     let delete_res = match ctx.lifecycle_sem.clone().acquire_owned().await {
         Ok(_permit) => tokio::task::spawn_blocking(move || {
             let mut guard = shard.blocking_lock();
-            guard
-                .agent
-                .runtime_mut()
-                .remove_checkpoint(&source_sandbox, &checkpoint_id)
+            if local_only {
+                let res = guard
+                    .agent
+                    .runtime_mut()
+                    .remove_checkpoint_local_only(&source_sandbox, &checkpoint_id);
+                if let Ok(sb_id) = SandboxId::new(source_sandbox)
+                    && guard
+                        .agent()
+                        .status(&sb_id)
+                        .is_some_and(|st| st.state == SandboxState::Paused)
+                {
+                    let _ = guard.agent_mut().destroy(&sb_id);
+                }
+                res
+            } else {
+                guard
+                    .agent
+                    .runtime_mut()
+                    .remove_checkpoint(&source_sandbox, &checkpoint_id)
+            }
         })
         .await
         .map_err(|e| format!("checkpoint delete task panicked: {e}"))
@@ -2250,37 +2336,46 @@ async fn execute_checkpoint_delete_dispatch<T: ControlTransport>(
         Err(_) => Err("worker shutdown while awaiting checkpoint delete permit".to_owned()),
     };
 
-    let at_unix_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-    let event = match delete_res {
-        Ok(report) => CheckpointDeleteEvent {
-            tenant: delete.tenant,
-            source_sandbox: delete.source_sandbox,
-            checkpoint_id: delete.checkpoint_id,
-            node_id,
-            deleted: true,
-            gc_deleted_blobs: report.map(|r| r.deleted_blobs),
-            error: None,
-            at_unix_ms,
-        },
-        Err(error) => CheckpointDeleteEvent {
-            tenant: delete.tenant,
-            source_sandbox: delete.source_sandbox,
-            checkpoint_id: delete.checkpoint_id,
-            node_id,
-            deleted: false,
-            gc_deleted_blobs: None,
-            error: Some(error),
-            at_unix_ms,
-        },
-    };
-    if let Err(err) = ctx.transport.post_checkpoint_delete_event(event).await {
+    if !local_only {
+        let at_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let event = match delete_res {
+            Ok(report) => CheckpointDeleteEvent {
+                tenant: delete.tenant,
+                source_sandbox: delete.source_sandbox,
+                checkpoint_id: delete.checkpoint_id,
+                node_id,
+                deleted: true,
+                gc_deleted_blobs: report.map(|r| r.deleted_blobs),
+                error: None,
+                at_unix_ms,
+            },
+            Err(error) => CheckpointDeleteEvent {
+                tenant: delete.tenant,
+                source_sandbox: delete.source_sandbox,
+                checkpoint_id: delete.checkpoint_id,
+                node_id,
+                deleted: false,
+                gc_deleted_blobs: None,
+                error: Some(error),
+                at_unix_ms,
+            },
+        };
+        if let Err(err) = ctx.transport.post_checkpoint_delete_event(event).await {
+            tracing::warn!(
+                component = ctx.log_prefix,
+                op_id = %op_id,
+                error = %err,
+                "failed to report checkpoint delete event"
+            );
+        }
+    } else if let Err(err) = delete_res {
         tracing::warn!(
             component = ctx.log_prefix,
             op_id = %op_id,
             error = %err,
-            "failed to report checkpoint delete event"
+            "local-only peer migration pin cleanup failed"
         );
     }
     if let Ok(mut guard) = ctx.in_flight.lock() {
@@ -2530,8 +2625,9 @@ async fn execute_command_dispatch<T: ControlTransport>(
         .as_deref()
         .and_then(|name| ctx.profiles.get(name))
         .is_some_and(|profile| profile.default_ephemeral);
-    let policy_local_only =
-        dispatch.request.spec.policy.is_local_only_checkpoints() || profile_ephemeral;
+    let policy_local_only = dispatch.request.local_only_checkpoint
+        || dispatch.request.spec.policy.is_local_only_checkpoints()
+        || profile_ephemeral;
     let sandbox_checkpoint_on_shutdown = !dispatch.request.spec.policy.ephemeral
         && !profile_ephemeral
         && dispatch.request.spec.policy.disruption
@@ -2560,8 +2656,8 @@ async fn execute_command_dispatch<T: ControlTransport>(
                 &cloud_rootfs,
                 &allowed_rootfs_dirs,
             ) {
-                Ok(spec) => match node.apply_with_policy(
-                    &dispatch.request.command,
+                Ok(spec) => match node.apply_request_with_policy(
+                    &dispatch.request,
                     &spec,
                     &dispatch.request.spec.policy,
                 ) {
@@ -2902,7 +2998,9 @@ async fn drain_all_shards_with_reporting<T: ControlTransport>(
     node_id: &str,
     active_fences: &Arc<StdMutex<HashMap<String, ActiveSandboxFence>>>,
     upload_manager: Option<&CheckpointUploadManager>,
-    checkpoint_on_shutdown: bool,
+    layer_store: Option<&mabox_storage::LayerStore>,
+    drain_strategy: mabox_control::DrainStrategy,
+    drain_handoff_timeout: Duration,
     drain_concurrency: usize,
     log_prefix: &'static str,
 ) -> WorkerDrainReport {
@@ -2917,6 +3015,23 @@ async fn drain_all_shards_with_reporting<T: ControlTransport>(
     );
     let concurrency = effective_drain_concurrency(drain_concurrency);
     let semaphore = Arc::new(Semaphore::new(concurrency));
+
+    if drain_strategy == mabox_control::DrainStrategy::Peer {
+        return drain_all_shards_peer_handoff(
+            shards,
+            transport,
+            node_id,
+            &fence_snapshot,
+            &skip_checkpoint_ids,
+            layer_store,
+            drain_handoff_timeout,
+            &semaphore,
+            log_prefix,
+        )
+        .await;
+    }
+
+    let checkpoint_on_shutdown = drain_strategy == mabox_control::DrainStrategy::Remote;
     let (checkpoint_tx, mut checkpoint_rx) = mpsc::unbounded_channel::<(String, String, u64)>();
 
     let drain_fut = async move {
@@ -2956,6 +3071,7 @@ async fn drain_all_shards_with_reporting<T: ControlTransport>(
         for handle in handles {
             if let Ok(part) = handle.await {
                 total.checkpointed += part.checkpointed;
+                total.peer_handed_off += part.peer_handed_off;
                 total.destroyed += part.destroyed;
                 total.failed += part.failed;
             }
@@ -3006,6 +3122,7 @@ async fn drain_all_shards_with_reporting<T: ControlTransport>(
                             checkpoint_id,
                         },
                         compat_class_id: fence.compat_class_id,
+                        local_only_peer_handoff: false,
                         at_unix_ms,
                     };
                     if let Err(error) = transport.post_emergency_checkpoint(report).await {
@@ -3022,6 +3139,228 @@ async fn drain_all_shards_with_reporting<T: ControlTransport>(
     };
 
     let (total, ()) = tokio::join!(drain_fut, report_fut);
+    total
+}
+
+/// Evacuates active durable sandboxes on graceful shutdown / Spot preemption
+/// directly to healthy same-pool peers (`drain_strategy=peer`), keeping local
+/// checkpoints pinned and the Peer CAS server live until each target peer
+/// confirms `Running` (falling back to remote checkpoint if configured and no
+/// peer accepts within `drain_handoff_timeout`).
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn drain_all_shards_peer_handoff<T: ControlTransport>(
+    shards: &Arc<Vec<NodeShard>>,
+    transport: &T,
+    node_id: &str,
+    fence_snapshot: &HashMap<String, ActiveSandboxFence>,
+    skip_checkpoint_ids: &Arc<HashSet<String>>,
+    layer_store: Option<&mabox_storage::LayerStore>,
+    drain_handoff_timeout: Duration,
+    semaphore: &Arc<Semaphore>,
+    log_prefix: &'static str,
+) -> WorkerDrainReport {
+    let mut total = WorkerDrainReport::default();
+    let mut paused_for_handoff: Vec<(usize, String, String, u64)> = Vec::new();
+
+    // Phase 1: Pause each durable running sandbox with a `LocalOnly` checkpoint
+    // (zero OSS PUTs) while keeping local blobs pinned for the Peer CAS server.
+    let mut pause_handles = Vec::with_capacity(shards.len());
+    for (shard_idx, shard) in shards.iter().enumerate() {
+        let shard = Arc::clone(shard);
+        let sem = Arc::clone(semaphore);
+        let skip_ids = Arc::clone(skip_checkpoint_ids);
+        pause_handles.push(tokio::spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return (WorkerDrainReport::default(), Vec::new());
+            };
+            let owned = shard.lock_owned().await;
+            if owned.agent().active_sandbox_ids().is_empty() {
+                return (WorkerDrainReport::default(), Vec::new());
+            }
+            tokio::task::spawn_blocking(move || {
+                let mut node = owned;
+                let mut part = WorkerDrainReport::default();
+                let mut paused = Vec::new();
+                let timestamp = unix_now_ms();
+                for (index, id) in node.agent().active_sandbox_ids().into_iter().enumerate() {
+                    let Some(status) = node.agent().status(&id) else {
+                        continue;
+                    };
+                    if status.state == SandboxState::Running && !skip_ids.contains(id.as_str()) {
+                        let cp_id = format!("peer-drain-{timestamp}-{shard_idx}-{index}");
+                        let cp = CheckpointRef::new(cp_id.clone()).with_local_only(true);
+                        match node.agent_mut().pause(&id, cp) {
+                            Ok(_) => {
+                                part.checkpointed += 1;
+                                paused.push((shard_idx, id.as_str().to_owned(), cp_id, timestamp));
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    component = log_prefix,
+                                    sandbox_id = %id.as_str(),
+                                    error = %error,
+                                    "peer drain local-only pause failed"
+                                );
+                                part.failed += 1;
+                            }
+                        }
+                    } else if node.agent_mut().destroy(&id).is_ok() {
+                        part.destroyed += 1;
+                    }
+                }
+                (part, paused)
+            })
+            .await
+            .unwrap_or_default()
+        }));
+    }
+    for handle in pause_handles {
+        if let Ok((part, paused)) = handle.await {
+            total.checkpointed += part.checkpointed;
+            total.destroyed += part.destroyed;
+            total.failed += part.failed;
+            paused_for_handoff.extend(paused);
+        }
+    }
+
+    // Phase 2: Report each `LocalOnly` emergency checkpoint to control plane and
+    // wait for the assigned target peer node to materialize & confirm `Running`
+    // BEFORE tearing down this node's local checkpoints or Peer CAS server!
+    let mut handoff_handles = Vec::with_capacity(paused_for_handoff.len());
+    for (shard_idx, sandbox_id, checkpoint_id, at_unix_ms) in paused_for_handoff {
+        let Some(fence) = fence_snapshot.get(&sandbox_id).cloned() else {
+            continue;
+        };
+        let transport = transport.clone();
+        let source_node = node_id.to_owned();
+        let store = layer_store.cloned();
+        let shard = Arc::clone(&shards[shard_idx]);
+        handoff_handles.push(tokio::spawn(async move {
+            let report = EmergencyCheckpointReport {
+                tenant: fence.tenant.clone(),
+                sandbox: sandbox_id.clone(),
+                node_id: source_node.clone(),
+                generation: fence.generation,
+                fence_token: fence.fence_token,
+                checkpoint: ControlCheckpointRef {
+                    source_sandbox: sandbox_id.clone(),
+                    checkpoint_id: checkpoint_id.clone(),
+                },
+                compat_class_id: fence.compat_class_id.clone(),
+                local_only_peer_handoff: true,
+                at_unix_ms,
+            };
+            let initial_status = transport
+                .post_emergency_checkpoint_returning(report)
+                .await
+                .ok()
+                .flatten();
+
+            let mut handed_off = false;
+            if let Some(status) = initial_status
+                && status
+                    .assigned_node
+                    .as_deref()
+                    .is_some_and(|n| n != source_node.as_str())
+            {
+                let min_gen = status.runtime_generation;
+                if status.observed == SandboxState::Running {
+                    handed_off = true;
+                } else {
+                    let deadline = Instant::now() + drain_handoff_timeout;
+                    while Instant::now() < deadline {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        if let Ok(Some(cur)) = transport
+                            .get_sandbox_handoff_status(fence.tenant.clone(), sandbox_id.clone())
+                            .await
+                        {
+                            if cur.observed == SandboxState::Running
+                                && cur.runtime_generation >= min_gen
+                                && cur
+                                    .assigned_node
+                                    .as_deref()
+                                    .is_some_and(|n| n != source_node.as_str())
+                            {
+                                handed_off = true;
+                                break;
+                            }
+                            if cur.observed == SandboxState::Failed {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Fallback to remote object storage if configured and peer handoff did not complete.
+            let mut remote_fallback_ok = false;
+            if !handed_off
+                && let Some(ls) = store
+                && ls.has_remote()
+            {
+                let sb_clone = sandbox_id.clone();
+                let cp_clone = checkpoint_id.clone();
+                if let Ok(Ok(true)) = tokio::task::spawn_blocking(move || {
+                    ls.publish_local_checkpoint_to_remote(&sb_clone, &cp_clone)
+                })
+                .await
+                {
+                    let durable_report = EmergencyCheckpointReport {
+                        tenant: fence.tenant,
+                        sandbox: sandbox_id.clone(),
+                        node_id: source_node,
+                        generation: fence.generation,
+                        fence_token: fence.fence_token,
+                        checkpoint: ControlCheckpointRef {
+                            source_sandbox: sandbox_id.clone(),
+                            checkpoint_id: checkpoint_id.clone(),
+                        },
+                        compat_class_id: fence.compat_class_id,
+                        local_only_peer_handoff: false,
+                        at_unix_ms: unix_now_ms(),
+                    };
+                    remote_fallback_ok = transport
+                        .post_emergency_checkpoint(durable_report)
+                        .await
+                        .is_ok();
+                }
+            }
+
+            // Clean up local migration checkpoint & paused runtime on the departing source node.
+            let sb_cleanup = sandbox_id.clone();
+            let cp_cleanup = checkpoint_id.clone();
+            let destroyed = tokio::task::spawn_blocking(move || {
+                let mut guard = shard.blocking_lock();
+                let _ = guard
+                    .agent
+                    .runtime_mut()
+                    .remove_checkpoint_local_only(&sb_cleanup, &cp_cleanup);
+                if let Ok(id) = SandboxId::new(sb_cleanup)
+                    && guard.agent().status(&id).is_some()
+                {
+                    return guard.agent_mut().destroy(&id).is_ok();
+                }
+                true
+            })
+            .await
+            .unwrap_or(false);
+
+            (handed_off, remote_fallback_ok, destroyed)
+        }));
+    }
+
+    for handle in handoff_handles {
+        if let Ok((handed_off, remote_fallback_ok, destroyed)) = handle.await {
+            if handed_off {
+                total.peer_handed_off += 1;
+            } else if !remote_fallback_ok {
+                total.failed += 1;
+            }
+            if destroyed {
+                total.destroyed += 1;
+            }
+        }
+    }
     total
 }
 
@@ -3427,6 +3766,8 @@ mod tests {
             handover_flag: None,
             preserve_on_shutdown: false,
             checkpoint_on_shutdown: true,
+            drain_strategy: None,
+            drain_handoff_timeout: None,
             peer_advertise_addr: None,
             peer_hints: None,
             metrics: None,
@@ -3467,6 +3808,8 @@ mod tests {
                         policy: SandboxPolicy::default(),
                     },
                     peer_hints: Vec::new(),
+                    local_only_checkpoint: false,
+                    eager_peer_handoff: false,
                 },
             });
         }
@@ -3602,6 +3945,8 @@ mod tests {
             handover_flag: None,
             preserve_on_shutdown: false,
             checkpoint_on_shutdown: true,
+            drain_strategy: None,
+            drain_handoff_timeout: None,
             peer_advertise_addr: None,
             peer_hints: None,
             metrics: None,
@@ -3679,6 +4024,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn unified_sharded_worker_executes_checkpoint_delete_and_reports_completion() {
         let transport = MockTransport::default();
         let shards: Arc<Vec<NodeShard>> = Arc::new(
@@ -3728,6 +4074,8 @@ mod tests {
             handover_flag: None,
             preserve_on_shutdown: false,
             checkpoint_on_shutdown: true,
+            drain_strategy: None,
+            drain_handoff_timeout: None,
             peer_advertise_addr: None,
             peer_hints: None,
             metrics: None,
@@ -3753,6 +4101,8 @@ mod tests {
                     source_sandbox: "sb-del-1".to_owned(),
                     checkpoint_id: "cp-old".to_owned(),
                     pool: DEFAULT_POOL_ID.to_owned(),
+                    target_node_id: None,
+                    local_only: false,
                 });
         }
         transport.notify.notify_waiters();
@@ -3837,6 +4187,8 @@ mod tests {
             handover_flag: None,
             preserve_on_shutdown: false,
             checkpoint_on_shutdown: true,
+            drain_strategy: None,
+            drain_handoff_timeout: None,
             peer_advertise_addr: None,
             peer_hints: None,
             metrics: None,
@@ -3973,6 +4325,8 @@ mod tests {
             handover_flag: Some(Arc::clone(&handover_flag)),
             preserve_on_shutdown: false,
             checkpoint_on_shutdown: true,
+            drain_strategy: None,
+            drain_handoff_timeout: None,
             peer_advertise_addr: None,
             peer_hints: None,
             metrics: None,
@@ -4013,6 +4367,8 @@ mod tests {
                         policy: SandboxPolicy::default(),
                     },
                     peer_hints: Vec::new(),
+                    local_only_checkpoint: false,
+                    eager_peer_handoff: false,
                 },
             });
         }
@@ -4213,6 +4569,8 @@ mod tests {
             handover_flag: None,
             preserve_on_shutdown: false,
             checkpoint_on_shutdown: true,
+            drain_strategy: None,
+            drain_handoff_timeout: None,
             peer_advertise_addr: None,
             peer_hints: None,
             metrics: None,
@@ -4260,6 +4618,8 @@ mod tests {
                         policy: SandboxPolicy::default(),
                     },
                     peer_hints: Vec::new(),
+                    local_only_checkpoint: false,
+                    eager_peer_handoff: false,
                 },
             });
         }
@@ -4422,6 +4782,8 @@ mod tests {
             handover_flag: None,
             preserve_on_shutdown: true,
             checkpoint_on_shutdown: true,
+            drain_strategy: None,
+            drain_handoff_timeout: None,
             peer_advertise_addr: None,
             peer_hints: None,
             metrics: None,
@@ -4464,6 +4826,8 @@ mod tests {
                             policy: SandboxPolicy::default(),
                         },
                         peer_hints: Vec::new(),
+                        local_only_checkpoint: false,
+                        eager_peer_handoff: false,
                     },
                 });
             }
@@ -4629,6 +4993,8 @@ mod tests {
                             },
                         },
                         peer_hints: Vec::new(),
+                        local_only_checkpoint: false,
+                        eager_peer_handoff: false,
                     },
                 }
             };
@@ -4694,6 +5060,8 @@ mod tests {
                 handover_flag: None,
                 preserve_on_shutdown: false,
                 checkpoint_on_shutdown: false,
+                drain_strategy: None,
+                drain_handoff_timeout: None,
                 peer_advertise_addr: None,
                 peer_hints: None,
                 metrics: None,
@@ -4800,6 +5168,8 @@ mod tests {
                 handover_flag: None,
                 preserve_on_shutdown: false,
                 checkpoint_on_shutdown: true,
+                drain_strategy: None,
+                drain_handoff_timeout: None,
                 peer_advertise_addr: None,
                 peer_hints: None,
                 metrics: None,
@@ -4872,6 +5242,8 @@ mod tests {
                         policy: rl_policy.clone(),
                     },
                     peer_hints: Vec::new(),
+                    local_only_checkpoint: false,
+                    eager_peer_handoff: false,
                 },
             });
             pending.commands.push(NodeDispatch {
@@ -4895,6 +5267,8 @@ mod tests {
                         policy: rl_policy.clone(),
                     },
                     peer_hints: Vec::new(),
+                    local_only_checkpoint: false,
+                    eager_peer_handoff: false,
                 },
             });
         }
@@ -4945,6 +5319,8 @@ mod tests {
             handover_flag: None,
             preserve_on_shutdown: false,
             checkpoint_on_shutdown: true,
+            drain_strategy: None,
+            drain_handoff_timeout: None,
             peer_advertise_addr: None,
             peer_hints: None,
             metrics: None,
@@ -5000,6 +5376,8 @@ mod tests {
                         policy: rl_policy,
                     },
                     peer_hints: Vec::new(),
+                    local_only_checkpoint: false,
+                    eager_peer_handoff: false,
                 },
             });
         transport.notify.notify_waiters();
@@ -5074,6 +5452,8 @@ mod tests {
                         policy: SandboxPolicy::default(),
                     },
                     peer_hints: vec!["http://10.0.0.9:9201".to_owned()],
+                    local_only_checkpoint: false,
+                    eager_peer_handoff: false,
                 },
             });
         }
@@ -5118,6 +5498,8 @@ mod tests {
             handover_flag: None,
             preserve_on_shutdown: false,
             checkpoint_on_shutdown: false,
+            drain_strategy: None,
+            drain_handoff_timeout: None,
             peer_advertise_addr: Some("http://10.0.0.5:9201".to_owned()),
             peer_hints: Some(peer_hints.clone()),
             metrics: None,

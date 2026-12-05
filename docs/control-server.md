@@ -373,7 +373,16 @@ backends (PostgreSQL 17, SQLite, Fjall LSM, and File/Memory):
     `immediate_checkpoint`) and protecting active `Exec` / ingress streams until
     drain deadline.
   - `POST /v1/node/emergency-checkpoint` commits fenced Spot-preemption
-    checkpoints (`(generation, fence_token)` verified) durably during node shutdown.
+    checkpoints (`(generation, fence_token)` verified) durably during node shutdown,
+    or triggers eager zero-OSS peer handoff (`local_only_peer_handoff: true`) onto a
+    healthy same-pool peer when `MABOX_DRAIN_STRATEGY=peer`.
+  - `POST /v1/node/handoff-status` (authenticated with the worker registration token)
+    lets a draining source worker verify that a target peer has materialized all blobs
+    and reached `Running` before tearing down its Peer CAS server and local pins.
+  - `POST /v1/nodes/rebalance` and `POST /v1/nodes/defrag` accept optional
+    `migration_transport` (`auto` | `peer` | `remote`, defaulting to
+    `MABOX_MIGRATION_TRANSPORT=auto`) for zero-OSS peer live migration with automatic
+    fenced rollback on target restore failure.
   - `POST /v1/node/poll` supports `reattach_mode: "verified_shims"` for Track A
     `mabox-vm-shim` zero-pause agent handover, preserving live sandboxes with exact
     `(generation, fence_token)` while failing closed on any unverified sandbox.

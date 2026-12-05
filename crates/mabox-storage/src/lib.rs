@@ -4398,6 +4398,14 @@ struct RefIndex {
     blobs: BTreeMap<Digest, u64>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct MigrationPinLease {
+    sandbox_id: String,
+    checkpoint_id: String,
+    expires_unix_ms: u64,
+    digests: Vec<Digest>,
+}
+
 /// Content-addressed immutable blobs with hot and warm local cache tiers.
 #[derive(Clone, Debug)]
 pub struct LayerStore {
@@ -9407,6 +9415,210 @@ impl LayerStore {
         }
     }
 
+    /// Removes a local checkpoint manifest and releases any associated local
+    /// migration/upload pins WITHOUT modifying any remote object store.
+    ///
+    /// Used when releasing a source worker's temporary peer-migration checkpoint
+    /// after the destination node confirms `Running` and materializes its own copy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when identifiers are invalid or the local manifest file
+    /// cannot be removed.
+    pub fn remove_checkpoint_local_only(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<(), StorageError> {
+        validate_component(sandbox_id)?;
+        validate_component(checkpoint_id)?;
+        self.release_migration_pin(sandbox_id, checkpoint_id)?;
+        let wal_path = self.pending_upload_path(sandbox_id, checkpoint_id);
+        if let Ok(raw) = fs::read(&wal_path)
+            && let Ok(pending) = serde_json::from_slice::<PendingRemoteUpload>(&raw)
+        {
+            self.unpin_upload_digests(&pending.blobs);
+        }
+        let _ = self.remove_pending_remote_upload(sandbox_id, checkpoint_id);
+        match fs::remove_file(self.manifest_path(sandbox_id, checkpoint_id)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(StorageError::Io(error)),
+        }
+    }
+
+    /// Promotes an existing locally committed checkpoint (e.g., a peer-drain
+    /// `LocalOnly` checkpoint whose peer handoff timed out) to the configured
+    /// writable remote backend. Returns `Ok(false)` when no writable remote
+    /// backend is configured.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the local manifest or blobs are missing or remote
+    /// publication fails.
+    pub fn publish_local_checkpoint_to_remote(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<bool, StorageError> {
+        validate_component(sandbox_id)?;
+        validate_component(checkpoint_id)?;
+        let Some(remote) = self.writable_remote() else {
+            return Ok(false);
+        };
+        let manifest_path = self.manifest_path(sandbox_id, checkpoint_id);
+        let raw = fs::read(&manifest_path).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                StorageError::ManifestNotFound {
+                    sandbox_id: sandbox_id.to_owned(),
+                    checkpoint_id: checkpoint_id.to_owned(),
+                }
+            } else {
+                StorageError::Io(error)
+            }
+        })?;
+        let manifest: CheckpointManifest =
+            serde_json::from_slice(&raw).map_err(StorageError::Json)?;
+        let mut uploads = Vec::new();
+        for digest in manifest_digests(&manifest) {
+            let source = self.object_path(&digest);
+            if !source.is_file() {
+                return Err(StorageError::BlobNotFound(digest));
+            }
+            let bytes = fs::metadata(&source).map_err(StorageError::Io)?.len();
+            uploads.push(BlobUpload {
+                digest,
+                source,
+                bytes,
+                precompressed_source: None,
+                precompression_attempted: false,
+                raw_transport: false,
+            });
+        }
+        remote.publish_checkpoint(&manifest, &uploads)?;
+        Ok(true)
+    }
+
+    fn migration_pins_dir(&self) -> PathBuf {
+        self.root.join("migration_pins")
+    }
+
+    fn migration_pin_path(&self, sandbox_id: &str, checkpoint_id: &str) -> PathBuf {
+        self.migration_pins_dir()
+            .join(format!("{sandbox_id}__{checkpoint_id}.json"))
+    }
+
+    /// Creates or refreshes a bounded-TTL local migration pin protecting all
+    /// digests referenced by `(sandbox_id, checkpoint_id)` from local GC while
+    /// a peer node pulls the checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if identifiers are invalid or the lease file cannot be persisted.
+    pub fn pin_migration_checkpoint(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        digests: &[Digest],
+        ttl: Duration,
+    ) -> Result<(), StorageError> {
+        validate_component(sandbox_id)?;
+        validate_component(checkpoint_id)?;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+        let lease = MigrationPinLease {
+            sandbox_id: sandbox_id.to_owned(),
+            checkpoint_id: checkpoint_id.to_owned(),
+            expires_unix_ms: now_ms.saturating_add(ttl_ms),
+            digests: digests.to_vec(),
+        };
+        fs::create_dir_all(self.migration_pins_dir()).map_err(StorageError::Io)?;
+        let encoded = serde_json::to_vec(&lease).map_err(StorageError::Json)?;
+        write_atomic_ephemeral(
+            &self.migration_pin_path(sandbox_id, checkpoint_id),
+            &encoded,
+        )
+    }
+
+    /// Releases a previously acquired temporary migration pin.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if identifiers are invalid or removing the lease file fails.
+    pub fn release_migration_pin(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<(), StorageError> {
+        validate_component(sandbox_id)?;
+        validate_component(checkpoint_id)?;
+        match fs::remove_file(self.migration_pin_path(sandbox_id, checkpoint_id)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(StorageError::Io(error)),
+        }
+    }
+
+    /// Returns the number of active (non-expired) local migration pin leases.
+    #[must_use]
+    pub fn active_migration_pin_count(&self, now: SystemTime) -> usize {
+        let now_ms = now
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let Ok(entries) = fs::read_dir(self.migration_pins_dir()) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .filter_map(|entry| fs::read(entry.path()).ok())
+            .filter_map(|raw| serde_json::from_slice::<MigrationPinLease>(&raw).ok())
+            .filter(|lease| lease.expires_unix_ms > now_ms)
+            .count()
+    }
+
+    /// Sweeps expired temporary migration pin leases (and removes their expired
+    /// local-only migration manifests) so interrupted or abandoned peer migrations
+    /// never leak `NVMe` pins.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on unexpected filesystem failures.
+    pub fn sweep_expired_migration_pins(&self, now: SystemTime) -> Result<usize, StorageError> {
+        let dir = self.migration_pins_dir();
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(StorageError::Io(error)),
+        };
+        let now_ms = now
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let mut swept = 0_usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(raw) = fs::read(&path) else {
+                continue;
+            };
+            let Ok(lease) = serde_json::from_slice::<MigrationPinLease>(&raw) else {
+                let _ = fs::remove_file(&path);
+                swept += 1;
+                continue;
+            };
+            if lease.expires_unix_ms <= now_ms {
+                let _ = fs::remove_file(&path);
+                let _ =
+                    fs::remove_file(self.manifest_path(&lease.sandbox_id, &lease.checkpoint_id));
+                swept += 1;
+            }
+        }
+        Ok(swept)
+    }
+
     /// Removes a manifest while retaining blobs referenced elsewhere.
     ///
     /// # Errors
@@ -9564,6 +9776,7 @@ impl LayerStore {
     pub fn gc(&self, now: SystemTime) -> Result<GcReport, StorageError> {
         self.ensure_layout()?;
         let _guard = GcGuard::try_acquire(&self.gc_active, &self.root, self.config.gc_grace)?;
+        let _ = self.sweep_expired_migration_pins(now)?;
         self.rebuild_refs_unlocked()?;
         let refs: RefIndex =
             serde_json::from_slice(&fs::read(self.refs_path()).map_err(StorageError::Io)?)
@@ -9834,6 +10047,23 @@ impl LayerStore {
         if let Ok(pending_uploads) = self.list_pending_remote_uploads() {
             for pending in pending_uploads {
                 pinned.extend(pending.blobs);
+            }
+        }
+        if let Ok(entries) = fs::read_dir(self.migration_pins_dir()) {
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                if let Ok(raw) = fs::read(&path)
+                    && let Ok(lease) = serde_json::from_slice::<MigrationPinLease>(&raw)
+                    && lease.expires_unix_ms > now_ms
+                {
+                    pinned.extend(lease.digests);
+                }
             }
         }
         Ok(pinned)
@@ -11239,7 +11469,8 @@ fn validate_memory_chunk_index(
     Ok(())
 }
 
-fn manifest_digests(manifest: &CheckpointManifest) -> Vec<Digest> {
+#[must_use]
+pub fn manifest_digests(manifest: &CheckpointManifest) -> Vec<Digest> {
     let mut digests = vec![
         manifest.base_layer.digest.clone(),
         manifest.writable_layer.digest.clone(),
@@ -18440,5 +18671,112 @@ mod tests {
         view.read_at(256 * 1024, &mut pg2).expect("read pg2");
         assert_eq!(&pg0, b"memory-page-zero");
         assert_eq!(&pg2, b"memory-diff-pg-2");
+    }
+
+    #[test]
+    fn migration_pin_lease_local_remove_and_remote_promotion() {
+        let dir = TestDirectory::new("migration-pin-lease");
+        let remote_root = dir.path.join("remote");
+        let remote = Arc::new(ObjectArtifactBackend::new(FilesystemObjectStore::new(
+            &remote_root,
+        )));
+        let store = LayerStore::with_backend(
+            dir.path.join("node-a"),
+            LayerStoreConfig {
+                gc_grace: Duration::from_secs(0),
+                ..LayerStoreConfig::default()
+            },
+            remote.clone() as Arc<dyn ArtifactBackend>,
+        );
+
+        let base = dir.path.join("base.ext4");
+        fs::write(&base, b"base-disk-content").expect("base");
+        let base_ref = store.put_file_local_only(&base).expect("put base");
+
+        let rootfs = dir.path.join("rw.ext4");
+        fs::write(&rootfs, b"rw-disk-content").expect("rw");
+        let vmstate = dir.path.join("vmstate");
+        fs::write(&vmstate, b"vmstate-v1").expect("vmstate");
+        let mem = dir.path.join("mem");
+        fs::write(&mem, vec![0x33_u8; 64 * 1024]).expect("mem");
+
+        let commit = store
+            .commit_checkpoint_local_only_with_compat(
+                "sb-mig",
+                "cp-mig-1",
+                &base_ref.digest,
+                &rootfs,
+                &vmstate,
+                &mem,
+                None,
+            )
+            .expect("local-only commit");
+        let digests: Vec<Digest> = manifest_digests(&commit.manifest).into_iter().collect();
+
+        // Pin with active TTL: GC retains all blobs.
+        store
+            .pin_migration_checkpoint("sb-mig", "cp-mig-1", &digests, Duration::from_secs(300))
+            .expect("pin");
+        assert_eq!(store.active_migration_pin_count(SystemTime::now()), 1);
+        let gc_active = store
+            .gc(SystemTime::now() + Duration::from_secs(10))
+            .expect("gc active");
+        assert_eq!(gc_active.deleted_blobs, 0);
+
+        // Promote to remote (fallback path when drain_strategy=peer times out on OSS cluster).
+        assert!(
+            store
+                .publish_local_checkpoint_to_remote("sb-mig", "cp-mig-1")
+                .expect("promote")
+        );
+        assert!(remote.fetch_manifest("sb-mig", "cp-mig-1").is_ok());
+
+        // Local-only removal releases migration pin & local manifest WITHOUT deleting remote manifest!
+        store
+            .remove_checkpoint_local_only("sb-mig", "cp-mig-1")
+            .expect("local remove");
+        assert_eq!(store.active_migration_pin_count(SystemTime::now()), 0);
+        assert!(
+            store
+                .load_local_manifest_bytes("sb-mig", "cp-mig-1")
+                .expect("check local")
+                .is_none()
+        );
+        assert!(
+            remote.fetch_manifest("sb-mig", "cp-mig-1").is_ok(),
+            "remove_checkpoint_local_only must never delete remote manifests"
+        );
+
+        // Expired migration pin is swept automatically during GC (no orphaned pins).
+        let commit2 = store
+            .commit_checkpoint_local_only_with_compat(
+                "sb-mig",
+                "cp-mig-expired",
+                &base_ref.digest,
+                &rootfs,
+                &vmstate,
+                &mem,
+                None,
+            )
+            .expect("commit2");
+        let digests2: Vec<Digest> = manifest_digests(&commit2.manifest).into_iter().collect();
+        store
+            .pin_migration_checkpoint(
+                "sb-mig",
+                "cp-mig-expired",
+                &digests2,
+                Duration::from_secs(5),
+            )
+            .expect("pin2");
+        let future = SystemTime::now() + Duration::from_secs(60);
+        let gc_after_expiry = store.gc(future).expect("gc expired");
+        assert_eq!(store.active_migration_pin_count(future), 0);
+        assert!(
+            store
+                .load_local_manifest_bytes("sb-mig", "cp-mig-expired")
+                .expect("manifest swept")
+                .is_none()
+        );
+        assert!(gc_after_expiry.deleted_blobs >= 1);
     }
 }

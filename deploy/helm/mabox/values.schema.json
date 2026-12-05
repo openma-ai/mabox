@@ -21,6 +21,7 @@
         "terminationGracePeriodSeconds": {"type": "integer", "minimum": 0},
         "drainPreStopMs": {"type": "integer", "minimum": 0},
         "drainTimeoutMs": {"type": "integer", "minimum": 0},
+        "migrationTransport": {"type": "string", "enum": ["auto", "peer", "remote"]},
         "autoMigrate": {"type": "boolean"},
         "autoscaling": {
           "type": "object",
@@ -133,7 +134,9 @@
             "maxConcurrency": {"type": "integer", "minimum": 1},
             "maxBandwidthMibPerSec": {"type": "integer", "minimum": 0}
           }
-        }
+        },
+        "drainStrategy": {"type": "string", "enum": ["", "peer", "remote", "destroy"]},
+        "drainHandoffTimeoutSecs": {"type": "integer", "minimum": 1}
       }
     },
     "artifacts": {

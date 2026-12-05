@@ -358,6 +358,38 @@ impl ControlTransport for DirectControlTransport {
             .map_err(|error| error.to_string())
     }
 
+    async fn post_emergency_checkpoint_returning(
+        &self,
+        report: mabox_control::EmergencyCheckpointReport,
+    ) -> Result<Option<mabox_node::PeerHandoffStatus>, String> {
+        let rec = self
+            .server
+            .apply_emergency_checkpoint_typed(&report)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(Some(mabox_node::PeerHandoffStatus {
+            observed: rec.observed,
+            assigned_node: rec.assigned_node.map(|n| n.as_str().to_owned()),
+            runtime_generation: rec.runtime_generation,
+        }))
+    }
+
+    async fn get_sandbox_handoff_status(
+        &self,
+        tenant: String,
+        sandbox: String,
+    ) -> Result<Option<mabox_node::PeerHandoffStatus>, String> {
+        match self.server.get_sandbox_typed(&tenant, &sandbox).await {
+            Ok(rec) => Ok(Some(mabox_node::PeerHandoffStatus {
+                observed: rec.observed,
+                assigned_node: rec.assigned_node.map(|n| n.as_str().to_owned()),
+                runtime_generation: rec.runtime_generation,
+            })),
+            Err(mabox_control::ControlError::NotFound(_)) => Ok(None),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
     fn post_exec_chunk(
         &self,
         operation_id: String,
@@ -597,6 +629,8 @@ pub async fn start_dev_server(
         handover_flag: None,
         preserve_on_shutdown: false,
         checkpoint_on_shutdown: true,
+        drain_strategy: None,
+        drain_handoff_timeout: None,
         peer_advertise_addr: None,
         peer_hints: None,
         metrics: None,

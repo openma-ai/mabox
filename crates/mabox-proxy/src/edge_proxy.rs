@@ -32,6 +32,7 @@ use tokio_rustls::TlsConnector;
 use crate::ProxyError;
 use crate::ingress_tunnel::{EdgeTunnelRegistry, MuxStream};
 use crate::preview_token::{DEFAULT_POOL_ID, PreviewTokenError, verify_preview_token};
+use crate::service_router::{ServiceRouteInfo, ServiceRouter, select_revision_by_weight};
 
 const MAX_INGRESS_HEADER_BYTES: usize = 64 * 1024;
 const MAX_INGRESS_HEADERS: usize = 128;
@@ -156,6 +157,29 @@ pub trait EdgeRouteResolver: Send + Sync {
         _registration_token: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async { Ok(()) })
+    }
+
+    /// Looks up a Serverless Service route snapshot by public `Host` header
+    /// (`GET /v1/ingress/service-route?host=<host>`, ADR-014 §3.2).
+    fn lookup_service_route<'a>(
+        &'a self,
+        _host: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<ServiceRouteInfo>, String>> + Send + 'a>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Reports this Edge's target-state demand (`inflight`, `queued`) for one
+    /// Service revision (`POST /v1/services/{service_id}/scale-demand`, ADR-014 §3.3).
+    fn report_service_scale_demand<'a>(
+        &'a self,
+        _tenant: &'a str,
+        _service_id: &'a str,
+        _edge_id: &'a str,
+        _revision_id: &'a str,
+        _inflight: u32,
+        _queued: u32,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<u32>, String>> + Send + 'a>> {
+        Box::pin(async { Ok(None) })
     }
 }
 
@@ -626,6 +650,70 @@ impl EdgeRouteResolver for HttpControlRouteResolver {
             ))
         })
     }
+
+    fn lookup_service_route<'a>(
+        &'a self,
+        host: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<ServiceRouteInfo>, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let clean_host = host
+                .trim()
+                .split_once(':')
+                .map_or(host.trim(), |(h, _)| h)
+                .to_ascii_lowercase();
+            let path = format!("/v1/ingress/service-route?host={clean_host}");
+            let (status, body) = self.http_request("GET", &path, None).await?;
+            if status == 404 {
+                return Ok(None);
+            }
+            if status != 200 {
+                return Err(format!(
+                    "GET {path} returned HTTP {status}: {}",
+                    String::from_utf8_lossy(&body).trim()
+                ));
+            }
+            let route: ServiceRouteInfo = serde_json::from_slice(&body)
+                .map_err(|err| format!("decode service route JSON: {err}"))?;
+            Ok(Some(route))
+        })
+    }
+
+    fn report_service_scale_demand<'a>(
+        &'a self,
+        tenant: &'a str,
+        service_id: &'a str,
+        edge_id: &'a str,
+        revision_id: &'a str,
+        inflight: u32,
+        queued: u32,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<u32>, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let path = format!("/v1/services/{service_id}/scale-demand");
+            let payload = serde_json::json!({
+                "tenant": tenant,
+                "edge_id": edge_id,
+                "revision_id": revision_id,
+                "inflight": inflight,
+                "queued": queued,
+                "observed_unix_ms": unix_now_ms(),
+            });
+            let body = serde_json::to_vec(&payload).map_err(|err| err.to_string())?;
+            let (status, resp) = self.http_request("POST", &path, Some(&body)).await?;
+            if status != 200 {
+                return Err(format!(
+                    "POST {path} returned HTTP {status}: {}",
+                    String::from_utf8_lossy(&resp).trim()
+                ));
+            }
+            let parsed: serde_json::Value = serde_json::from_slice(&resp)
+                .map_err(|err| format!("decode scale-demand JSON: {err}"))?;
+            let desired = parsed
+                .get("stabilized_desired_replicas")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
+            Ok(desired)
+        })
+    }
 }
 
 /// Configuration for [`EdgeProxyHandle`].
@@ -886,6 +974,8 @@ pub(crate) struct EdgeProxyState {
     pub(crate) tunnels: Arc<EdgeTunnelRegistry>,
     resolver: Arc<dyn EdgeRouteResolver>,
     route_cache: ShardedAdmissionCache<String, CachedRoute>,
+    service_router: Arc<ServiceRouter>,
+    service_roll_cursor: AtomicU64,
     resuming: ConcurrentHashMap<String, Arc<ResumingEntry>>,
     pub(crate) stats: EdgeProxyStats,
     release_id: String,
@@ -1044,6 +1134,7 @@ impl EdgeProxyHandle {
             .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
 
         let route_cache_capacity = config.route_cache_capacity.max(1);
+        let route_cache_ttl = config.route_cache_ttl;
         let state = Arc::new(EdgeProxyState {
             config,
             tunnels: Arc::new(EdgeTunnelRegistry::new()),
@@ -1052,6 +1143,8 @@ impl EdgeProxyHandle {
                 route_cache_capacity,
                 DEFAULT_ROUTE_CACHE_SHARDS,
             ),
+            service_router: Arc::new(ServiceRouter::new(route_cache_ttl, route_cache_capacity)),
+            service_roll_cursor: AtomicU64::new(0),
             resuming: ConcurrentHashMap::new(),
             stats: EdgeProxyStats::default(),
             release_id,
@@ -1061,6 +1154,23 @@ impl EdgeProxyHandle {
         });
         let (public_stop_tx, mut public_shutdown) = watch::channel(false);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        // Instant worker-to-Edge FRAME_REPLICA_DRAINING invalidation loop (ADR-014 §3.3).
+        let drain_state = Arc::clone(&state);
+        let mut drain_shutdown = shutdown_rx.clone();
+        let mut replica_drains = state.tunnels.subscribe_replica_drains();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = drain_shutdown.changed() => break,
+                    event = replica_drains.recv() => {
+                        if let Ok(sandbox_id) = event {
+                            let _ = drain_state.service_router.mark_replica_draining(&sandbox_id);
+                        }
+                    }
+                }
+            }
+        });
 
         let tunnel_state = Arc::clone(&state);
         let mut tunnel_shutdown = shutdown_rx.clone();
@@ -1194,6 +1304,12 @@ impl EdgeProxyHandle {
     #[must_use]
     pub fn tunnel_registry(&self) -> Arc<EdgeTunnelRegistry> {
         Arc::clone(&self.state.tunnels)
+    }
+
+    /// Returns the Serverless Service router, cache, and tenant Keep-Alive pool.
+    #[must_use]
+    pub fn service_router(&self) -> Arc<ServiceRouter> {
+        Arc::clone(&self.state.service_router)
     }
 
     /// Returns a lock-free snapshot of proxy metrics.
@@ -1483,11 +1599,36 @@ async fn handle_public_connection(
         (None, path.to_owned(), None)
     };
     let Some(target) = target else {
+        if !is_connect && let Some(raw_host) = host_header.as_deref() {
+            let handled = handle_service_http_request(
+                &mut client,
+                &state,
+                ServiceHttpRequestContext {
+                    method,
+                    path,
+                    host: raw_host,
+                    headers: req.headers,
+                    leftover: &leftover,
+                    auth_bearer: auth_bearer.as_deref(),
+                    token_header: token_header.as_deref(),
+                    cookie_header: cookie_header.as_deref(),
+                    forwarded_proto: forwarded_proto.as_deref(),
+                    peer_addr,
+                    content_length,
+                    is_chunked,
+                    is_websocket_upgrade,
+                },
+            )
+            .await;
+            if handled {
+                return;
+            }
+        }
         let _ = send_simple_response(
             &mut client,
             404,
             "Not Found",
-            "missing or unrecognized sandbox ingress host (<port>-<sandbox>.<pool>.<domain>) or /_mabox/proxy/<sandbox>/<port>/...",
+            "missing or unrecognized sandbox ingress host (<port>-<sandbox>.<pool>.<domain>), service domain, or /_mabox/proxy/<sandbox>/<port>/...",
         )
         .await;
         return;
@@ -1652,6 +1793,238 @@ async fn handle_public_connection(
     } else {
         proxy_single_http_exchange(&mut client, &mut mux_stream, content_length, is_chunked).await;
     }
+}
+
+struct ServiceHttpRequestContext<'a> {
+    method: &'a str,
+    path: &'a str,
+    host: &'a str,
+    headers: &'a [httparse::Header<'a>],
+    leftover: &'a [u8],
+    auth_bearer: Option<&'a str>,
+    token_header: Option<&'a str>,
+    cookie_header: Option<&'a str>,
+    forwarded_proto: Option<&'a str>,
+    peer_addr: SocketAddr,
+    content_length: Option<usize>,
+    is_chunked: bool,
+    is_websocket_upgrade: bool,
+}
+
+#[allow(clippy::too_many_lines)]
+async fn handle_service_http_request(
+    client: &mut TcpStream,
+    state: &Arc<EdgeProxyState>,
+    ctx: ServiceHttpRequestContext<'_>,
+) -> bool {
+    let route = if let Some(cached) = state.service_router.get_cached_route(ctx.host) {
+        cached
+    } else {
+        match state.resolver.lookup_service_route(ctx.host).await {
+            Ok(Some(fetched)) => {
+                state.service_router.put_route(fetched.clone());
+                Arc::new(fetched)
+            }
+            Ok(None) => return false,
+            Err(err) => {
+                let _ = send_simple_response(
+                    client,
+                    502,
+                    "Bad Gateway",
+                    &format!("service route lookup failed: {err}"),
+                )
+                .await;
+                return true;
+            }
+        }
+    };
+
+    if route.pool != state.config.pool {
+        let _ = send_simple_response(
+            client,
+            421,
+            "Misdirected Request",
+            "service pool does not match this edge proxy pool",
+        )
+        .await;
+        return true;
+    }
+
+    if route.auth_mode.eq_ignore_ascii_case("bearer_token") && ctx.auth_bearer.is_none() {
+        state.stats.auth_rejections.fetch_add(1, Ordering::Relaxed);
+        let _ = send_simple_response(
+            client,
+            401,
+            "Unauthorized",
+            "missing bearer token for protected service",
+        )
+        .await;
+        return true;
+    }
+    if route.auth_mode.eq_ignore_ascii_case("hmac_preview")
+        && let Some(secret) = state.config.preview_signing_secret.as_deref()
+        && !secret.is_empty()
+    {
+        let cookie_token = ctx
+            .cookie_header
+            .and_then(|raw| extract_cookie(raw, PREVIEW_COOKIE_NAME));
+        let candidate = ctx
+            .token_header
+            .or(ctx.auth_bearer)
+            .or(cookie_token.as_deref());
+        if candidate.is_none() {
+            state.stats.auth_rejections.fetch_add(1, Ordering::Relaxed);
+            let _ = send_simple_response(
+                client,
+                401,
+                "Unauthorized",
+                "missing preview token for protected service",
+            )
+            .await;
+            return true;
+        }
+    }
+
+    let roll =
+        u8::try_from(state.service_roll_cursor.fetch_add(1, Ordering::Relaxed) % 100).unwrap_or(0);
+    let Some(revision_id) = select_revision_by_weight(&route.traffic, roll) else {
+        let _ = send_simple_response(
+            client,
+            503,
+            "Service Unavailable",
+            "service has no active traffic targets",
+        )
+        .await;
+        return true;
+    };
+    let Some(mut revision) = route.revision(revision_id).cloned() else {
+        let _ = send_simple_response(
+            client,
+            503,
+            "Service Unavailable",
+            "selected service revision metadata is unavailable",
+        )
+        .await;
+        return true;
+    };
+
+    let edge_id = state
+        .config
+        .registration
+        .as_ref()
+        .map_or("edge-local", |r| r.edge_id.as_str());
+    let cold_start_budget =
+        Duration::from_millis(revision.cold_start_timeout_ms.clamp(250, 15_000));
+    let deadline = Instant::now() + cold_start_budget;
+
+    let (mut mux_stream, _chosen_replica, _lease) = loop {
+        let max_attempts = revision.replicas.len().max(1);
+        match state
+            .service_router
+            .open_service_stream_with_retry(
+                &state.tunnels,
+                &route.tenant,
+                &revision,
+                1,
+                max_attempts,
+            )
+            .await
+        {
+            Ok(opened) => break opened,
+            Err(err) => {
+                if Instant::now() >= deadline {
+                    let _ = send_simple_response(
+                        client,
+                        503,
+                        "Service Unavailable",
+                        &format!("service replica unavailable: {err}"),
+                    )
+                    .await;
+                    return true;
+                }
+                state
+                    .stats
+                    .auto_resume_triggers
+                    .fetch_add(1, Ordering::Relaxed);
+                let _ = state
+                    .resolver
+                    .report_service_scale_demand(
+                        &route.tenant,
+                        &route.service_id,
+                        edge_id,
+                        &revision.revision_id,
+                        0,
+                        1,
+                    )
+                    .await;
+                tokio::time::sleep(AUTO_RESUME_POLL_INTERVAL).await;
+                state.service_router.invalidate_host(ctx.host);
+                if let Ok(Some(refreshed)) = state.resolver.lookup_service_route(ctx.host).await {
+                    state.service_router.put_route(refreshed.clone());
+                    if let Some(updated_rev) = refreshed.revision(revision_id) {
+                        revision = updated_rev.clone();
+                    }
+                }
+            }
+        }
+    };
+
+    let mut head = Vec::with_capacity(512);
+    let _ = write!(head, "{} {} HTTP/1.1\r\n", ctx.method, ctx.path);
+    let mut has_host = false;
+    for hdr in ctx.headers {
+        if hdr.name.eq_ignore_ascii_case("connection") && !ctx.is_websocket_upgrade {
+            continue;
+        }
+        if hdr.name.eq_ignore_ascii_case("host") {
+            has_host = true;
+        }
+        head.extend_from_slice(hdr.name.as_bytes());
+        head.extend_from_slice(b": ");
+        head.extend_from_slice(hdr.value);
+        head.extend_from_slice(b"\r\n");
+    }
+    if !has_host {
+        let _ = write!(head, "Host: {}\r\n", ctx.host);
+    }
+    if !ctx.is_websocket_upgrade {
+        head.extend_from_slice(b"Connection: close\r\n");
+    }
+    let _ = write!(head, "X-Forwarded-For: {}\r\n", ctx.peer_addr.ip());
+    if let Some(proto) = ctx.forwarded_proto {
+        let _ = write!(head, "X-Forwarded-Proto: {proto}\r\n");
+    }
+    let _ = write!(head, "X-Mabox-Service: {}\r\n", route.service_id);
+    let _ = write!(head, "X-Mabox-Revision: {}\r\n", revision.revision_id);
+    head.extend_from_slice(b"\r\n");
+
+    if mux_stream.write_all(&head).await.is_err() {
+        let _ =
+            send_simple_response(client, 502, "Bad Gateway", "service upstream write failed").await;
+        return true;
+    }
+    if !ctx.leftover.is_empty() && mux_stream.write_all(ctx.leftover).await.is_err() {
+        let _ = send_simple_response(
+            client,
+            502,
+            "Bad Gateway",
+            "service upstream body write failed",
+        )
+        .await;
+        return true;
+    }
+    let _ = mux_stream.flush().await;
+    if ctx.is_websocket_upgrade {
+        state
+            .stats
+            .websocket_upgrades
+            .fetch_add(1, Ordering::Relaxed);
+        let _ = tokio::io::copy_bidirectional(client, &mut mux_stream).await;
+    } else {
+        proxy_single_http_exchange(client, &mut mux_stream, ctx.content_length, ctx.is_chunked)
+            .await;
+    }
+    true
 }
 
 /// Proxies a single non-WebSocket HTTP/1.1 exchange while forcing `Connection: close`
@@ -2549,6 +2922,8 @@ mod tests {
             tunnels: Arc::new(EdgeTunnelRegistry::new()),
             resolver: resolver.clone(),
             route_cache: ShardedAdmissionCache::new(64, 4),
+            service_router: Arc::new(ServiceRouter::default()),
+            service_roll_cursor: AtomicU64::new(0),
             resuming: ConcurrentHashMap::new(),
             stats: EdgeProxyStats::default(),
             release_id: String::new(),
@@ -2921,6 +3296,8 @@ mod tests {
             tunnels: Arc::new(EdgeTunnelRegistry::new()),
             resolver: resolver.clone(),
             route_cache: ShardedAdmissionCache::new(64, 4),
+            service_router: Arc::new(ServiceRouter::default()),
+            service_roll_cursor: AtomicU64::new(0),
             resuming: ConcurrentHashMap::new(),
             stats: EdgeProxyStats::default(),
             release_id: String::new(),
@@ -2974,5 +3351,220 @@ mod tests {
             assert_eq!(route.sandbox, id);
         }
         assert_eq!(resolver.lookups.load(Ordering::Acquire), before);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines, clippy::items_after_statements)]
+    async fn edge_proxy_routes_service_domain_with_scale_from_zero_and_busy_failover() {
+        use crate::ingress_tunnel::{
+            SandboxIngressTarget, WorkerIngressRegistry, serve_worker_tunnel_connection,
+        };
+        use crate::service_router::{
+            ServiceReplicaTarget, ServiceRevisionTarget, ServiceTrafficTarget,
+        };
+
+        // Start a real HTTP/1.1 backend for Replica 2 and an occupied backend for Replica 1.
+        let rep1_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind r1");
+        let rep1_addr = rep1_listener.local_addr().expect("r1 addr");
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = rep1_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 64];
+                    let _ = sock.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                });
+            }
+        });
+
+        let rep2_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind r2");
+        let rep2_addr = rep2_listener.local_addr().expect("r2 addr");
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = rep2_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let body = "hello-from-service-replica-2";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        struct ScaleFromZeroServiceResolver {
+            scaled: AtomicBool,
+            demand_calls: AtomicU64,
+        }
+        impl EdgeRouteResolver for ScaleFromZeroServiceResolver {
+            fn lookup_route<'a>(
+                &'a self,
+                _sandbox_id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<Option<SandboxRouteInfo>, String>> + Send + 'a>>
+            {
+                Box::pin(async { Ok(None) })
+            }
+            fn trigger_resume<'a>(
+                &'a self,
+                _route: &'a SandboxRouteInfo,
+            ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn lookup_service_route<'a>(
+                &'a self,
+                host: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<Option<ServiceRouteInfo>, String>> + Send + 'a>>
+            {
+                let scaled = self.scaled.load(Ordering::Acquire);
+                let matches = host.eq_ignore_ascii_case("api.acme.apps.mabox.dev");
+                Box::pin(async move {
+                    if !matches {
+                        return Ok(None);
+                    }
+                    let replicas = if scaled {
+                        vec![
+                            ServiceReplicaTarget {
+                                sandbox_id: "sb-svc-1".to_owned(),
+                                node_id: Some("worker-svc-1".to_owned()),
+                                isolation_class: "user_kernel".to_owned(),
+                                health_state: "ready".to_owned(),
+                                last_active_unix_ms: 1_000,
+                            },
+                            ServiceReplicaTarget {
+                                sandbox_id: "sb-svc-2".to_owned(),
+                                node_id: Some("worker-svc-1".to_owned()),
+                                isolation_class: "user_kernel".to_owned(),
+                                health_state: "ready".to_owned(),
+                                last_active_unix_ms: 1_000,
+                            },
+                        ]
+                    } else {
+                        Vec::new()
+                    };
+                    Ok(Some(ServiceRouteInfo {
+                        tenant: "acme".to_owned(),
+                        service_id: "api".to_owned(),
+                        pool: DEFAULT_POOL_ID.to_owned(),
+                        host: "api.acme.apps.mabox.dev".to_owned(),
+                        route_version: if scaled { 2 } else { 1 },
+                        auth_mode: "public".to_owned(),
+                        traffic: vec![ServiceTrafficTarget {
+                            revision_id: "rev-1".to_owned(),
+                            weight: 100,
+                        }],
+                        revisions: vec![ServiceRevisionTarget {
+                            revision_id: "rev-1".to_owned(),
+                            port: 8080,
+                            target_concurrency: 1,
+                            hard_concurrency: 1,
+                            min_replicas: 0,
+                            max_replicas: 4,
+                            cold_start_timeout_ms: 3_000,
+                            request_timeout_ms: 5_000,
+                            replicas,
+                        }],
+                    }))
+                })
+            }
+            fn report_service_scale_demand<'a>(
+                &'a self,
+                _tenant: &'a str,
+                _service_id: &'a str,
+                _edge_id: &'a str,
+                _revision_id: &'a str,
+                _inflight: u32,
+                _queued: u32,
+            ) -> Pin<Box<dyn Future<Output = Result<Option<u32>, String>> + Send + 'a>>
+            {
+                self.demand_calls.fetch_add(1, Ordering::AcqRel);
+                self.scaled.store(true, Ordering::Release);
+                Box::pin(async { Ok(Some(2)) })
+            }
+        }
+
+        let resolver = Arc::new(ScaleFromZeroServiceResolver {
+            scaled: AtomicBool::new(false),
+            demand_calls: AtomicU64::new(0),
+        });
+        let config = EdgeProxyConfig {
+            preview_domain: "preview.mabox.dev".to_owned(),
+            ..EdgeProxyConfig::default()
+        };
+        let handle = EdgeProxyHandle::bind(
+            "127.0.0.1:0".parse().expect("pub"),
+            "127.0.0.1:0".parse().expect("tun"),
+            config,
+            Arc::clone(&resolver) as Arc<dyn EdgeRouteResolver>,
+        )
+        .await
+        .expect("bind edge");
+
+        let worker_reg = Arc::new(WorkerIngressRegistry::new());
+        worker_reg.register(
+            "sb-svc-1".to_owned(),
+            SandboxIngressTarget::FixedTcp { addr: rep1_addr },
+        );
+        worker_reg.register(
+            "sb-svc-2".to_owned(),
+            SandboxIngressTarget::FixedTcp { addr: rep2_addr },
+        );
+        let tunnel_sock = TcpStream::connect(handle.tunnel_addr())
+            .await
+            .expect("connect tunnel");
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let worker_task = tokio::spawn(async move {
+            let _ = serve_worker_tunnel_connection(
+                tunnel_sock,
+                "worker-svc-1",
+                DEFAULT_POOL_ID,
+                "",
+                worker_reg,
+                stop_rx,
+            )
+            .await;
+        });
+        for _ in 0..40 {
+            if handle.tunnel_registry().get("worker-svc-1").is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Pre-occupy Replica 1's single concurrency slot (hard_concurrency = 1).
+        let _occupied = handle
+            .tunnel_registry()
+            .open_sandbox_stream_with_limit("worker-svc-1", "sb-svc-1", 8080, Some(1))
+            .await
+            .expect("occupy r1");
+
+        // Send a real HTTP/1.1 request to api.acme.apps.mabox.dev while at 0 replicas:
+        // Edge triggers 0->2 scale-demand, wakes, skips BUSY Replica 1, and serves Replica 2!
+        let mut client = TcpStream::connect(handle.public_addr())
+            .await
+            .expect("connect public");
+        client
+            .write_all(
+                b"GET /hello HTTP/1.1\r\nHost: api.acme.apps.mabox.dev\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .expect("write req");
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.expect("read resp");
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_str.contains("200 OK"),
+            "unexpected response: {resp_str}"
+        );
+        assert!(
+            resp_str.contains("hello-from-service-replica-2"),
+            "expected failover to replica 2: {resp_str}"
+        );
+        assert!(resolver.demand_calls.load(Ordering::Acquire) >= 1);
+
+        let _ = stop_tx.send(true);
+        worker_task.abort();
+        handle.shutdown();
     }
 }

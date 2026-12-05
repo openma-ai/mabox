@@ -309,6 +309,10 @@ async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
             cmd_template(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
         }
+        "service" | "services" | "svc" => {
+            cmd_service(&mut globals, args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
         "worktree" | "wt" => worktree::cmd_worktree(&mut globals, args).await,
         "inspect" => {
             cmd_inspect(&mut globals, args).await?;
@@ -5655,6 +5659,443 @@ fn parse_net_rule_flag(raw: &str) -> Result<NetworkRule, String> {
     Ok(rule)
 }
 
+#[derive(Debug, Eq, PartialEq)]
+struct ServiceDeployArgs {
+    service_id: String,
+    tenant: String,
+    pool: String,
+    template_id: String,
+    revision_id: String,
+    port: u16,
+    domains: Vec<String>,
+    auth_mode: String,
+    isolation_min_class: String,
+    vcpu_count: u8,
+    memory_mib: u32,
+    gpu_count: u8,
+    min_replicas: u32,
+    max_replicas: u32,
+    target_concurrency: u32,
+    hard_concurrency: u32,
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_service_deploy_args(
+    globals: &mut GlobalOpts,
+    args: &[String],
+) -> Result<ServiceDeployArgs, String> {
+    let mut service_id: Option<String> = None;
+    let mut tenant: Option<String> = None;
+    let mut pool = "default".to_owned();
+    let mut template_id: Option<String> = None;
+    let mut revision_id: Option<String> = None;
+    let mut port = 8080_u16;
+    let mut domains: Vec<String> = Vec::new();
+    let mut auth_mode = "public".to_owned();
+    let mut isolation_min_class = "micro_vm".to_owned();
+    let mut vcpu_count = 1_u8;
+    let mut memory_mib = 512_u32;
+    let mut gpu_count = 0_u8;
+    let mut min_replicas = 0_u32;
+    let mut max_replicas = 10_u32;
+    let mut target_concurrency = 50_u32;
+    let mut hard_concurrency = 100_u32;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
+            "--json" => {
+                globals.json_output = true;
+                i += 1;
+            }
+            "--tenant" => tenant = Some(take_value(args, &mut i, "--tenant")?),
+            "--pool" => pool = take_value(args, &mut i, "--pool")?,
+            "--template" | "-t" => template_id = Some(take_value(args, &mut i, "--template")?),
+            "--revision" | "-r" => revision_id = Some(take_value(args, &mut i, "--revision")?),
+            "--port" | "-p" => {
+                port = take_value(args, &mut i, "--port")?
+                    .parse::<u16>()
+                    .map_err(|e| format!("invalid --port: {e}"))?;
+            }
+            "--domain" | "-d" => domains.push(take_value(args, &mut i, "--domain")?),
+            "--auth" => auth_mode = take_value(args, &mut i, "--auth")?,
+            "--isolation" => isolation_min_class = take_value(args, &mut i, "--isolation")?,
+            "--vcpu" => {
+                vcpu_count = take_value(args, &mut i, "--vcpu")?
+                    .parse::<u8>()
+                    .map_err(|e| format!("invalid --vcpu: {e}"))?;
+            }
+            "--memory" => {
+                memory_mib = take_value(args, &mut i, "--memory")?
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid --memory: {e}"))?;
+            }
+            "--gpu" => {
+                gpu_count = take_value(args, &mut i, "--gpu")?
+                    .parse::<u8>()
+                    .map_err(|e| format!("invalid --gpu: {e}"))?;
+            }
+            "--min-replicas" => {
+                min_replicas = take_value(args, &mut i, "--min-replicas")?
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid --min-replicas: {e}"))?;
+            }
+            "--max-replicas" => {
+                max_replicas = take_value(args, &mut i, "--max-replicas")?
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid --max-replicas: {e}"))?;
+            }
+            "--target-concurrency" => {
+                target_concurrency = take_value(args, &mut i, "--target-concurrency")?
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid --target-concurrency: {e}"))?;
+            }
+            "--hard-concurrency" => {
+                hard_concurrency = take_value(args, &mut i, "--hard-concurrency")?
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid --hard-concurrency: {e}"))?;
+            }
+            other if !other.starts_with('-') && service_id.is_none() => {
+                service_id = Some(other.to_owned());
+                i += 1;
+            }
+            other => {
+                return Err(format!(
+                    "unknown argument for `mabox service deploy`: {other}"
+                ));
+            }
+        }
+    }
+
+    let service_id = service_id.ok_or_else(|| {
+        "usage: mabox service deploy <SERVICE_ID> --template <TEMPLATE_ID> [--revision REV]"
+            .to_owned()
+    })?;
+    let template_id =
+        template_id.ok_or_else(|| "missing required flag --template <TEMPLATE_ID>".to_owned())?;
+    let revision_id = revision_id.unwrap_or_else(|| "rev-1".to_owned());
+    let hard_concurrency = hard_concurrency.max(target_concurrency);
+
+    Ok(ServiceDeployArgs {
+        service_id,
+        tenant: tenant.unwrap_or_else(|| globals.tenant.clone()),
+        pool,
+        template_id,
+        revision_id,
+        port,
+        domains,
+        auth_mode,
+        isolation_min_class,
+        vcpu_count,
+        memory_mib,
+        gpu_count,
+        min_replicas,
+        max_replicas,
+        target_concurrency,
+        hard_concurrency,
+    })
+}
+
+fn parse_traffic_splits(raw_specs: &[String]) -> Result<Vec<(String, u8)>, String> {
+    if raw_specs.is_empty() {
+        return Err("provide one or more <revision>=<weight> targets summing to 100".to_owned());
+    }
+    let mut out = Vec::with_capacity(raw_specs.len());
+    let mut total = 0_u16;
+    for raw in raw_specs {
+        let Some((rev, weight_str)) = raw.split_once('=') else {
+            return Err(format!(
+                "invalid traffic target {raw:?}; expected <revision>=<weight>"
+            ));
+        };
+        let weight = weight_str
+            .parse::<u8>()
+            .map_err(|e| format!("invalid weight in {raw:?}: {e}"))?;
+        total = total.saturating_add(u16::from(weight));
+        out.push((rev.to_owned(), weight));
+    }
+    if total != 100 {
+        return Err(format!("traffic weights must sum to 100, got {total}"));
+    }
+    Ok(out)
+}
+
+fn print_service_help() {
+    println!(
+        "mabox service — manage arbitrary-language Serverless Services (ADR-014)
+
+USAGE
+  mabox service deploy <SERVICE_ID> --template <TPL> [--revision REV] [--port 8080] [--domain HOST]...
+                       [--isolation micro_vm|user_kernel|container|isolate] [--auth public|bearer_token|hmac_preview]
+                       [--min-replicas 0] [--max-replicas 10] [--target-concurrency 50] [--hard-concurrency 100]
+  mabox service ls [--tenant TENANT]
+  mabox service get <SERVICE_ID> [--tenant TENANT]
+  mabox service traffic <SERVICE_ID> <REV>=<WEIGHT>...
+  mabox service replicas <SERVICE_ID> [--tenant TENANT]
+  mabox service rm <SERVICE_ID> [--tenant TENANT]"
+    );
+}
+
+#[allow(clippy::too_many_lines)]
+async fn cmd_service(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    let Some((subcmd, sub_args)) = args.split_first() else {
+        print_service_help();
+        return Ok(());
+    };
+    match subcmd.as_str() {
+        "deploy" | "create" | "up" => {
+            let parsed = parse_service_deploy_args(globals, sub_args)?;
+            let payload = json!({
+                "tenant": parsed.tenant,
+                "service_id": parsed.service_id,
+                "pool": parsed.pool,
+                "domains": parsed.domains,
+                "auth_mode": parsed.auth_mode,
+                "default_isolation": {
+                    "min_class": parsed.isolation_min_class,
+                },
+                "revision": {
+                    "revision_id": parsed.revision_id,
+                    "template_id": parsed.template_id,
+                    "port": parsed.port,
+                    "vcpu_count": parsed.vcpu_count,
+                    "memory_mib": parsed.memory_mib,
+                    "policy": {
+                        "gpu_count": parsed.gpu_count,
+                        "isolation": {
+                            "min_class": parsed.isolation_min_class,
+                        },
+                    },
+                    "scaling": {
+                        "min_replicas": parsed.min_replicas,
+                        "max_replicas": parsed.max_replicas,
+                        "target_concurrency": parsed.target_concurrency,
+                        "hard_concurrency": parsed.hard_concurrency,
+                    },
+                },
+            });
+            let client = globals.client()?;
+            let resp: Value = client
+                .post_json("/v1/services", &payload)
+                .await
+                .map_err(|e| e.to_string())?;
+            if globals.json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+                );
+            } else {
+                let domains = resp["service"]["domains"].as_array().map_or_default(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                });
+                println!(
+                    "deployed service {} (revision={}, domains=[{}])",
+                    resp["service"]["service_id"].as_str().unwrap_or("-"),
+                    parsed.revision_id,
+                    domains,
+                );
+            }
+            Ok(())
+        }
+        "ls" | "list" => {
+            let mut tenant_filter: Option<String> = None;
+            let mut i = 0;
+            while i < sub_args.len() {
+                match sub_args[i].as_str() {
+                    "--endpoint" => globals.endpoint = take_value(sub_args, &mut i, "--endpoint")?,
+                    "--token" => globals.token = Some(take_value(sub_args, &mut i, "--token")?),
+                    "--tenant" => tenant_filter = Some(take_value(sub_args, &mut i, "--tenant")?),
+                    "--json" => {
+                        globals.json_output = true;
+                        i += 1;
+                    }
+                    other => {
+                        return Err(format!("unknown argument for `mabox service ls`: {other}"));
+                    }
+                }
+            }
+            let path = match tenant_filter {
+                Some(t) => format!("/v1/services?tenant={t}"),
+                None => "/v1/services".to_owned(),
+            };
+            let client = globals.client()?;
+            let resp: Value = client.get_json(&path).await.map_err(|e| e.to_string())?;
+            if globals.json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+                );
+            } else if let Some(list) = resp["services"].as_array() {
+                for svc in list {
+                    println!(
+                        "{}\tpool={}\troute_v={}",
+                        svc["service_id"].as_str().unwrap_or("-"),
+                        svc["pool"].as_str().unwrap_or("default"),
+                        svc["route_version"].as_u64().unwrap_or(1),
+                    );
+                }
+            }
+            Ok(())
+        }
+        "get" | "inspect" => {
+            let Some((service_id, tail)) = sub_args.split_first() else {
+                return Err("usage: mabox service get <SERVICE_ID> [--tenant TENANT]".to_owned());
+            };
+            let mut tenant = globals.tenant.clone();
+            let mut i = 0;
+            while i < tail.len() {
+                match tail[i].as_str() {
+                    "--endpoint" => globals.endpoint = take_value(tail, &mut i, "--endpoint")?,
+                    "--token" => globals.token = Some(take_value(tail, &mut i, "--token")?),
+                    "--tenant" => tenant = take_value(tail, &mut i, "--tenant")?,
+                    "--json" => {
+                        globals.json_output = true;
+                        i += 1;
+                    }
+                    other => {
+                        return Err(format!("unknown argument for `mabox service get`: {other}"));
+                    }
+                }
+            }
+            let client = globals.client()?;
+            let resp: Value = client
+                .get_json(&format!("/v1/services/{service_id}?tenant={tenant}"))
+                .await
+                .map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        "traffic" => {
+            let Some((service_id, tail)) = sub_args.split_first() else {
+                return Err(
+                    "usage: mabox service traffic <SERVICE_ID> <REV>=<WEIGHT>...".to_owned(),
+                );
+            };
+            let mut tenant = globals.tenant.clone();
+            let mut raw_specs = Vec::new();
+            let mut i = 0;
+            while i < tail.len() {
+                match tail[i].as_str() {
+                    "--endpoint" => globals.endpoint = take_value(tail, &mut i, "--endpoint")?,
+                    "--token" => globals.token = Some(take_value(tail, &mut i, "--token")?),
+                    "--tenant" => tenant = take_value(tail, &mut i, "--tenant")?,
+                    "--json" => {
+                        globals.json_output = true;
+                        i += 1;
+                    }
+                    other => {
+                        raw_specs.push(other.to_owned());
+                        i += 1;
+                    }
+                }
+            }
+            let splits = parse_traffic_splits(&raw_specs)?;
+            let traffic: Vec<Value> = splits
+                .into_iter()
+                .map(
+                    |(revision_id, weight)| json!({ "revision_id": revision_id, "weight": weight }),
+                )
+                .collect();
+            let client = globals.client()?;
+            let resp: Value = client
+                .post_json(
+                    &format!("/v1/services/{service_id}/traffic"),
+                    &json!({ "tenant": tenant, "traffic": traffic }),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        "replicas" => {
+            let Some((service_id, tail)) = sub_args.split_first() else {
+                return Err(
+                    "usage: mabox service replicas <SERVICE_ID> [--tenant TENANT]".to_owned(),
+                );
+            };
+            let mut tenant = globals.tenant.clone();
+            let mut i = 0;
+            while i < tail.len() {
+                match tail[i].as_str() {
+                    "--endpoint" => globals.endpoint = take_value(tail, &mut i, "--endpoint")?,
+                    "--token" => globals.token = Some(take_value(tail, &mut i, "--token")?),
+                    "--tenant" => tenant = take_value(tail, &mut i, "--tenant")?,
+                    "--json" => {
+                        globals.json_output = true;
+                        i += 1;
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown argument for `mabox service replicas`: {other}"
+                        ));
+                    }
+                }
+            }
+            let client = globals.client()?;
+            let resp: Value = client
+                .get_json(&format!(
+                    "/v1/services/{service_id}/replicas?tenant={tenant}"
+                ))
+                .await
+                .map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        "rm" | "delete" => {
+            let Some((service_id, tail)) = sub_args.split_first() else {
+                return Err("usage: mabox service rm <SERVICE_ID> [--tenant TENANT]".to_owned());
+            };
+            let mut tenant = globals.tenant.clone();
+            let mut i = 0;
+            while i < tail.len() {
+                match tail[i].as_str() {
+                    "--endpoint" => globals.endpoint = take_value(tail, &mut i, "--endpoint")?,
+                    "--token" => globals.token = Some(take_value(tail, &mut i, "--token")?),
+                    "--tenant" => tenant = take_value(tail, &mut i, "--tenant")?,
+                    "--json" => {
+                        globals.json_output = true;
+                        i += 1;
+                    }
+                    other => {
+                        return Err(format!("unknown argument for `mabox service rm`: {other}"));
+                    }
+                }
+            }
+            let client = globals.client()?;
+            let resp: Value = client
+                .delete_json(&format!("/v1/services/{service_id}?tenant={tenant}"))
+                .await
+                .map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        "-h" | "--help" | "help" => {
+            print_service_help();
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown service subcommand {other:?}; use `deploy`, `ls`, `get`, `traffic`, `replicas`, or `rm`"
+        )),
+    }
+}
+
 fn parse_key_create_args(
     globals: &mut GlobalOpts,
     args: &[String],
@@ -6469,5 +6910,54 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn parses_service_deploy_and_traffic_flags() {
+        let mut globals = GlobalOpts::from_env();
+        let parsed = parse_service_deploy_args(
+            &mut globals,
+            &[
+                "payments".to_owned(),
+                "--template".to_owned(),
+                "tpl-pay".to_owned(),
+                "--revision".to_owned(),
+                "rev-2".to_owned(),
+                "--port".to_owned(),
+                "9000".to_owned(),
+                "--domain".to_owned(),
+                "pay.example.com".to_owned(),
+                "--isolation".to_owned(),
+                "user_kernel".to_owned(),
+                "--min-replicas".to_owned(),
+                "1".to_owned(),
+                "--max-replicas".to_owned(),
+                "8".to_owned(),
+                "--target-concurrency".to_owned(),
+                "25".to_owned(),
+                "--hard-concurrency".to_owned(),
+                "50".to_owned(),
+                "--gpu".to_owned(),
+                "1".to_owned(),
+            ],
+        )
+        .expect("parse service deploy");
+        assert_eq!(parsed.service_id, "payments");
+        assert_eq!(parsed.template_id, "tpl-pay");
+        assert_eq!(parsed.revision_id, "rev-2");
+        assert_eq!(parsed.port, 9000);
+        assert_eq!(parsed.domains, vec!["pay.example.com"]);
+        assert_eq!(parsed.isolation_min_class, "user_kernel");
+        assert_eq!(parsed.gpu_count, 1);
+        assert_eq!(parsed.target_concurrency, 25);
+        assert_eq!(parsed.hard_concurrency, 50);
+
+        let splits = parse_traffic_splits(&["rev-1=75".to_owned(), "rev-2=25".to_owned()])
+            .expect("valid split");
+        assert_eq!(
+            splits,
+            vec![("rev-1".to_owned(), 75), ("rev-2".to_owned(), 25)]
+        );
+        assert!(parse_traffic_splits(&["rev-1=60".to_owned(), "rev-2=20".to_owned()]).is_err());
     }
 }

@@ -79,6 +79,12 @@ export interface VaultRefWire {
 }
 
 export type CheckpointDurability = "remote" | "local_only";
+export type RestoreMode = "memory" | "disk" | "auto";
+
+export interface RestoreOutcomeWire {
+  mode: RestoreMode;
+  fallback_reason?: string;
+}
 
 export type DisruptionPolicy =
   | "migrate_when_idle"
@@ -103,6 +109,7 @@ export interface SandboxPolicyWire {
   disruption?: DisruptionPolicy;
   ephemeral?: boolean;
   checkpoint_durability?: CheckpointDurability;
+  restore_mode?: RestoreMode;
   required_compat_class?: string;
   affinity_key?: string;
   labels?: Record<string, string>;
@@ -321,6 +328,7 @@ export function buildPolicyWire(input: {
   diskSizeMib?: number;
   ephemeral?: boolean;
   checkpointDurability?: CheckpointDurability;
+  restoreMode?: RestoreMode;
   disruption?: DisruptionPolicy;
   affinityKey?: string;
   network?: NetworkPolicyWire;
@@ -349,6 +357,9 @@ export function buildPolicyWire(input: {
   }
   if (input.checkpointDurability && input.checkpointDurability !== "remote") {
     policy.checkpoint_durability = input.checkpointDurability;
+  }
+  if (input.restoreMode && input.restoreMode !== "memory") {
+    policy.restore_mode = input.restoreMode;
   }
   if (input.disruption) {
     policy.disruption = input.disruption;

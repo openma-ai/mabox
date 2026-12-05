@@ -440,6 +440,26 @@ impl ControlTransport for HttpControlTransport {
         telemetry: SandboxTelemetrySnapshot,
         checkpoint_remote_state: Option<mabox_control::CheckpointRemoteState>,
     ) -> Result<(), String> {
+        self.post_event_with_metadata(
+            tenant,
+            sandbox,
+            event,
+            telemetry,
+            checkpoint_remote_state,
+            None,
+        )
+        .await
+    }
+
+    async fn post_event_with_metadata(
+        &self,
+        tenant: String,
+        sandbox: String,
+        event: NodeEvent,
+        telemetry: SandboxTelemetrySnapshot,
+        checkpoint_remote_state: Option<mabox_control::CheckpointRemoteState>,
+        restore_outcome: Option<mabox_control::RestoreOutcome>,
+    ) -> Result<(), String> {
         let body = NodeEventRequest {
             tenant,
             sandbox,
@@ -448,6 +468,7 @@ impl ControlTransport for HttpControlTransport {
             proxy_egress_bytes: telemetry.proxy_egress_bytes,
             paused_storage_bytes: telemetry.paused_storage_bytes,
             checkpoint_remote_state,
+            restore_outcome,
         };
         self.post_event_json("/v1/event".to_owned(), body).await
     }
@@ -2071,6 +2092,8 @@ struct NodeEventRequest {
     paused_storage_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     checkpoint_remote_state: Option<mabox_control::CheckpointRemoteState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restore_outcome: Option<mabox_control::RestoreOutcome>,
 }
 
 #[derive(Debug, Serialize)]

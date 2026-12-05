@@ -2059,6 +2059,32 @@ pub struct PreparedCheckpoint {
     target_owner: String,
 }
 
+/// Prepared disk-only checkpoint restore where `vm_state` and guest memory are
+/// intentionally skipped (never fetched from remote object storage).
+///
+/// Used by `RestoreMode::Disk` and cross-tier / VM-shape-resize fallback under
+/// `RestoreMode::Auto` so a sandbox can cold-boot a fresh Linux kernel on top
+/// of the persisted filesystem state (`base_layer` + `writable_delta`, or
+/// `writable_layer`) across L0/L1 virtualization tiers, CPU generations/vendors,
+/// and vCPU/RAM resizes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreparedDiskRestore {
+    pub manifest: CheckpointManifest,
+    /// Rootfs base blob reference mounted under this sandbox (`base_layer` when
+    /// `writable_delta` is present, otherwise `writable_layer`).
+    pub rootfs_base: BlobRef,
+    /// Materialized writable rootfs path when not deferred to `ublk` `CoW`.
+    pub writable_rootfs: PathBuf,
+    /// Present when cold-node lazy rootfs (`ublk`) deferred downloading the
+    /// multi-GiB base rootfs image.
+    pub lazy_rootfs: Option<LazyChunkedRootfs>,
+    /// Present when the base rootfs is local on a non-reflink filesystem (e.g.
+    /// `ext4`) and `>= LOCAL_UBLK_COW_MIN_BYTES`, enabling instant O(1) local
+    /// `ublk` `CoW`.
+    pub local_cow_base: Option<(BlobRef, PathBuf)>,
+    target_owner: String,
+}
+
 /// One immutable blob that is part of a checkpoint publication.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BlobUpload {
@@ -9271,6 +9297,144 @@ impl LayerStore {
     pub fn abort_prepared_checkpoint(
         &self,
         prepared: &PreparedCheckpoint,
+    ) -> Result<(), StorageError> {
+        self.unpin_owner_unlocked(&prepared.target_owner)
+    }
+
+    /// Prepares ONLY the rootfs disk state of a checkpoint under `target_owner`
+    /// (skipping `vm_state`, guest `memory`, and incremental `memory_layers`).
+    ///
+    /// When `allow_lazy_rootfs` is `true`, cold nodes backed by a seekable
+    /// [`RootfsChunkIndex`] defer downloading the multi-GiB base rootfs and
+    /// return [`PreparedDiskRestore::lazy_rootfs`] for instant `ublk` `CoW`
+    /// mounting; non-reflink local filesystems (e.g. `ext4`) similarly return
+    /// [`PreparedDiskRestore::local_cow_base`] for O(1) local `ublk` `CoW`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the manifest, rootfs blob, or disk delta is
+    /// missing or fails integrity verification.
+    pub fn prepare_checkpoint_disk_only(
+        &self,
+        target_owner: &str,
+        source_sandbox_id: &str,
+        checkpoint_id: &str,
+        allow_lazy_rootfs: bool,
+    ) -> Result<PreparedDiskRestore, StorageError> {
+        validate_component(target_owner)?;
+        let manifest = self.load_checkpoint(source_sandbox_id, checkpoint_id)?;
+        if let Some(delta) = &manifest.writable_delta {
+            validate_disk_delta(delta, manifest.base_layer.bytes)?;
+        }
+        let rootfs_blob_ref = if manifest.writable_delta.is_some() {
+            manifest.base_layer.clone()
+        } else {
+            manifest.writable_layer.clone()
+        };
+        let rootfs_is_local = self.object_path(&rootfs_blob_ref.digest).is_file();
+        let lazy_rootfs = if allow_lazy_rootfs && !rootfs_is_local {
+            self.open_lazy_rootfs(&rootfs_blob_ref.digest)?
+                .filter(|lazy| lazy.logical_bytes() == rootfs_blob_ref.bytes)
+        } else {
+            None
+        };
+        let local_cow_base = if allow_lazy_rootfs
+            && lazy_rootfs.is_none()
+            && rootfs_is_local
+            && rootfs_blob_ref.bytes >= LOCAL_UBLK_COW_MIN_BYTES
+            && !self.writable_dir_supports_reflink()
+        {
+            Some((
+                rootfs_blob_ref.clone(),
+                self.object_path(&rootfs_blob_ref.digest),
+            ))
+        } else {
+            None
+        };
+        let defer_rootfs = lazy_rootfs.is_some();
+        let defer_writable_materialize = defer_rootfs || local_cow_base.is_some();
+
+        let mut required = Vec::new();
+        if !defer_rootfs {
+            required.push(rootfs_blob_ref.digest.clone());
+        }
+        if let Some(delta) = &manifest.writable_delta
+            && let Some(packed) = &delta.packed_blob
+        {
+            required.push(packed.digest.clone());
+        }
+        self.prefetch_missing_remote_blobs(&required)?;
+        let mut verified_sizes = BTreeMap::new();
+        for digest in &required {
+            if !verified_sizes.contains_key(digest) {
+                let verified = self.verify_or_fetch_unlocked(digest)?;
+                verified_sizes.insert(digest.clone(), verified.bytes);
+            }
+        }
+        if !defer_rootfs
+            && verified_sizes.get(&rootfs_blob_ref.digest) != Some(&rootfs_blob_ref.bytes)
+        {
+            return Err(StorageError::Backend(format!(
+                "verified rootfs size {:?} does not match manifest size {}",
+                verified_sizes.get(&rootfs_blob_ref.digest),
+                rootfs_blob_ref.bytes
+            )));
+        }
+        if let Some(delta) = &manifest.writable_delta
+            && let Some(packed) = &delta.packed_blob
+            && verified_sizes.get(&packed.digest) != Some(&packed.bytes)
+        {
+            return Err(StorageError::Backend(format!(
+                "verified disk delta packed blob size {:?} does not match manifest size {}",
+                verified_sizes.get(&packed.digest),
+                packed.bytes
+            )));
+        }
+
+        let writable_rootfs = if defer_writable_materialize {
+            PathBuf::new()
+        } else {
+            let writable_rootfs = self.writable_path(target_owner);
+            if let Some(delta) = &manifest.writable_delta {
+                self.materialize_writable_delta_unlocked(
+                    &manifest.base_layer.digest,
+                    delta,
+                    &writable_rootfs,
+                )?;
+            } else {
+                self.materialize_writable_verified_ephemeral_unlocked(
+                    &manifest.writable_layer.digest,
+                    &writable_rootfs,
+                )?;
+            }
+            writable_rootfs
+        };
+
+        let mut pinned = required;
+        pinned.push(rootfs_blob_ref.digest.clone());
+        if let Some(lazy) = &lazy_rootfs {
+            pinned.push(lazy.chunked_blob_digest().clone());
+        }
+        self.pin_verified_unlocked(target_owner, &pinned)?;
+        Ok(PreparedDiskRestore {
+            manifest,
+            rootfs_base: rootfs_blob_ref,
+            writable_rootfs,
+            lazy_rootfs,
+            local_cow_base,
+            target_owner: target_owner.to_owned(),
+        })
+    }
+
+    /// Aborts a prepared disk-only checkpoint restore and releases its durable
+    /// pin.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the pin index cannot be updated.
+    pub fn abort_prepared_disk_restore(
+        &self,
+        prepared: &PreparedDiskRestore,
     ) -> Result<(), StorageError> {
         self.unpin_owner_unlocked(&prepared.target_owner)
     }
@@ -19260,5 +19424,206 @@ mod tests {
                 .is_none()
         );
         assert!(gc_after_expiry.deleted_blobs >= 1);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn disk_only_checkpoint_prepare_skips_vm_state_and_memory_fetches() {
+        use std::sync::Mutex as StdMutex;
+
+        #[derive(Debug)]
+        struct RecordingBackend {
+            inner: Arc<dyn ArtifactBackend>,
+            fetched_blobs: Arc<StdMutex<Vec<Digest>>>,
+        }
+
+        impl ArtifactBackend for RecordingBackend {
+            fn publish_blob(
+                &self,
+                digest: &Digest,
+                source: &Path,
+            ) -> Result<BlobRef, StorageError> {
+                self.inner.publish_blob(digest, source)
+            }
+            fn publish_manifest(&self, manifest: &CheckpointManifest) -> Result<(), StorageError> {
+                self.inner.publish_manifest(manifest)
+            }
+            fn publish_checkpoint(
+                &self,
+                manifest: &CheckpointManifest,
+                blobs: &[BlobUpload],
+            ) -> Result<(), StorageError> {
+                self.inner.publish_checkpoint(manifest, blobs)
+            }
+            fn fetch_blob(
+                &self,
+                digest: &Digest,
+                destination: &Path,
+            ) -> Result<BlobRef, StorageError> {
+                self.fetched_blobs.lock().unwrap().push(digest.clone());
+                self.inner.fetch_blob(digest, destination)
+            }
+            fn fetch_manifest(
+                &self,
+                sandbox_id: &str,
+                checkpoint_id: &str,
+            ) -> Result<CheckpointManifest, StorageError> {
+                self.inner.fetch_manifest(sandbox_id, checkpoint_id)
+            }
+            fn list_manifests(&self) -> Result<Vec<CheckpointManifest>, StorageError> {
+                self.inner.list_manifests()
+            }
+            fn list_blobs(&self) -> Result<Vec<BlobRef>, StorageError> {
+                self.inner.list_blobs()
+            }
+            fn remove_manifest(
+                &self,
+                sandbox_id: &str,
+                checkpoint_id: &str,
+            ) -> Result<(), StorageError> {
+                self.inner.remove_manifest(sandbox_id, checkpoint_id)
+            }
+            fn remove_blob(&self, digest: &Digest) -> Result<(), StorageError> {
+                self.inner.remove_blob(digest)
+            }
+            fn supports_range_fetch(&self) -> bool {
+                self.inner.supports_range_fetch()
+            }
+            fn fetch_blob_range(
+                &self,
+                digest: &Digest,
+                offset: u64,
+                length: u64,
+            ) -> Result<Vec<u8>, StorageError> {
+                self.inner.fetch_blob_range(digest, offset, length)
+            }
+            fn publish_raw_blob(
+                &self,
+                digest: &Digest,
+                source: &Path,
+                expected_bytes: u64,
+            ) -> Result<BlobRef, StorageError> {
+                self.inner.publish_raw_blob(digest, source, expected_bytes)
+            }
+            fn publish_rootfs_chunk_index(
+                &self,
+                index: &RootfsChunkIndex,
+            ) -> Result<(), StorageError> {
+                self.inner.publish_rootfs_chunk_index(index)
+            }
+            fn fetch_rootfs_chunk_index(
+                &self,
+                rootfs_digest: &Digest,
+            ) -> Result<Option<RootfsChunkIndex>, StorageError> {
+                self.inner.fetch_rootfs_chunk_index(rootfs_digest)
+            }
+            fn list_rootfs_chunk_indices(&self) -> Result<Vec<RootfsChunkIndex>, StorageError> {
+                self.inner.list_rootfs_chunk_indices()
+            }
+        }
+
+        let dir = TestDirectory::new("disk-only-restore");
+        let remote_root = dir.path.join("remote");
+        let node1_root = dir.path.join("node1");
+        let node2_root = dir.path.join("node2");
+        let raw_obj = FilesystemObjectStore::new(&remote_root);
+        let inner_remote: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(raw_obj));
+        let fetched = Arc::new(StdMutex::new(Vec::new()));
+        let remote: Arc<dyn ArtifactBackend> = Arc::new(RecordingBackend {
+            inner: inner_remote,
+            fetched_blobs: Arc::clone(&fetched),
+        });
+
+        let store1 = LayerStore::with_backend(
+            &node1_root,
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        )
+        .with_chunked_lazy_rootfs(true)
+        .with_rootfs_chunk_min_bytes(4096);
+
+        let base_file = dir.path.join("base.ext4");
+        let base_bytes = vec![0x33_u8; 512 * 1024];
+        fs::write(&base_file, &base_bytes).expect("write base");
+        let base_ref = store1.put_file(&base_file).expect("put base");
+
+        let mut writable_bytes = base_bytes.clone();
+        writable_bytes[8192..8208].copy_from_slice(b"DISK-ONLY-DELTA!");
+        let writable_file = dir.path.join("writable.ext4");
+        fs::write(&writable_file, &writable_bytes).expect("write writable");
+        let vmstate_file = dir.path.join("vmstate.bin");
+        fs::write(&vmstate_file, vec![0xAA_u8; 32 * 1024]).expect("write vmstate");
+        let mem_file = dir.path.join("mem.bin");
+        fs::write(&mem_file, vec![0xBB_u8; 256 * 1024]).expect("write mem");
+
+        let manifest = store1
+            .commit_checkpoint(
+                "sb-src",
+                "cp-disk-1",
+                &base_ref.digest,
+                &writable_file,
+                &vmstate_file,
+                &mem_file,
+            )
+            .expect("commit");
+        assert!(manifest.writable_delta.is_some());
+
+        // Cold node 2: disk-only restore with `allow_lazy_rootfs = false` (materialized)
+        // must fetch ONLY rootfs + delta, NEVER vm_state or memory!
+        fetched.lock().unwrap().clear();
+        let store2 = LayerStore::with_backend(
+            &node2_root,
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        )
+        .with_chunked_lazy_rootfs(true)
+        .with_rootfs_chunk_min_bytes(4096);
+
+        let prepared = store2
+            .prepare_checkpoint_disk_only("sb-dst", "sb-src", "cp-disk-1", false)
+            .expect("prepare disk only");
+        let fetched_digests = fetched.lock().unwrap().clone();
+        assert!(
+            !fetched_digests.contains(&manifest.vm_state.digest),
+            "disk-only restore must NEVER fetch vm_state"
+        );
+        assert!(
+            !fetched_digests.contains(&manifest.memory.digest),
+            "disk-only restore must NEVER fetch memory"
+        );
+        if let Some(chunk_idx) = &manifest.memory_chunk_index {
+            assert!(
+                !fetched_digests.contains(&chunk_idx.chunked_blob.digest),
+                "disk-only restore must NEVER fetch chunked memory"
+            );
+        }
+        let restored_bytes = fs::read(&prepared.writable_rootfs).expect("read restored");
+        assert_eq!(restored_bytes, writable_bytes);
+        store2
+            .abort_prepared_disk_restore(&prepared)
+            .expect("abort");
+
+        // Cold node 3 with `allow_lazy_rootfs = true`: defers downloading the
+        // entire base rootfs too (opens LazyChunkedRootfs + fetches only delta).
+        let node3_root = dir.path.join("node3");
+        fetched.lock().unwrap().clear();
+        let store3 = LayerStore::with_backend(
+            &node3_root,
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        )
+        .with_chunked_lazy_rootfs(true)
+        .with_rootfs_chunk_min_bytes(4096);
+        let prepared_lazy = store3
+            .prepare_checkpoint_disk_only("sb-dst-lazy", "sb-src", "cp-disk-1", true)
+            .expect("prepare lazy disk only");
+        assert!(prepared_lazy.lazy_rootfs.is_some());
+        let fetched_lazy = fetched.lock().unwrap().clone();
+        assert!(!fetched_lazy.contains(&manifest.base_layer.digest));
+        assert!(!fetched_lazy.contains(&manifest.vm_state.digest));
+        assert!(!fetched_lazy.contains(&manifest.memory.digest));
+        store3
+            .abort_prepared_disk_restore(&prepared_lazy)
+            .expect("abort lazy");
     }
 }

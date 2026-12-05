@@ -1667,10 +1667,15 @@ async fn cmd_resume(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Str
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn cmd_restore(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
     let mut sandbox_id: Option<String> = None;
     let mut checkpoint_id: Option<String> = None;
     let mut node_id: Option<String> = None;
+    let mut restore_mode: Option<String> = None;
+    let mut vcpu_count: Option<u8> = None;
+    let mut memory_mib: Option<u32> = None;
+    let mut disk_size_mib: Option<u32> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1683,6 +1688,34 @@ async fn cmd_restore(globals: &mut GlobalOpts, args: &[String]) -> Result<(), St
             }
             "--checkpoint" => checkpoint_id = Some(take_value(args, &mut i, "--checkpoint")?),
             "--node" => node_id = Some(take_value(args, &mut i, "--node")?),
+            "--mode" | "--restore-mode" => {
+                let raw = take_value(args, &mut i, "--mode")?;
+                let parsed = mabox_control::RestoreMode::parse(&raw).ok_or_else(|| {
+                    format!("invalid --mode `{raw}` (expected memory, disk, or auto)")
+                })?;
+                restore_mode = Some(parsed.as_str().to_owned());
+            }
+            "--vcpu" => {
+                let raw = take_value(args, &mut i, "--vcpu")?;
+                vcpu_count = Some(
+                    raw.parse::<u8>()
+                        .map_err(|_| format!("invalid --vcpu `{raw}`"))?,
+                );
+            }
+            "--memory-mib" => {
+                let raw = take_value(args, &mut i, "--memory-mib")?;
+                memory_mib = Some(
+                    raw.parse::<u32>()
+                        .map_err(|_| format!("invalid --memory-mib `{raw}`"))?,
+                );
+            }
+            "--disk-size-mib" => {
+                let raw = take_value(args, &mut i, "--disk-size-mib")?;
+                disk_size_mib = Some(
+                    raw.parse::<u32>()
+                        .map_err(|_| format!("invalid --disk-size-mib `{raw}`"))?,
+                );
+            }
             other if !other.starts_with('-') && sandbox_id.is_none() => {
                 sandbox_id = Some(other.to_owned());
                 i += 1;
@@ -1691,16 +1724,25 @@ async fn cmd_restore(globals: &mut GlobalOpts, args: &[String]) -> Result<(), St
         }
     }
     let sandbox_id = sandbox_id.ok_or_else(|| {
-        "usage: mabox restore <sandbox> [--checkpoint ID] [--node NODE]".to_owned()
+        "usage: mabox restore <sandbox> [--checkpoint ID] [--node NODE|auto] [--mode memory|disk|auto] [--vcpu N] [--memory-mib N] [--disk-size-mib N]".to_owned()
     })?;
     let client = globals.client()?;
     let latest = get_sandbox(&client, &globals.tenant, &sandbox_id).await?;
     let rev = latest["revision"].as_u64().unwrap_or(0);
-    let target_node =
-        match node_id.or_else(|| latest["assigned_node"].as_str().map(ToOwned::to_owned)) {
+    let resizing = vcpu_count.is_some() || memory_mib.is_some() || disk_size_mib.is_some();
+    let target_node = match node_id {
+        Some(node) => node,
+        None if restore_mode.as_deref() == Some("disk")
+            || restore_mode.as_deref() == Some("auto")
+            || resizing =>
+        {
+            "auto".to_owned()
+        }
+        None => match latest["assigned_node"].as_str().map(ToOwned::to_owned) {
             Some(node) => node,
             None => select_healthy_node(&client, 1, 256).await?,
-        };
+        },
+    };
     let mut body = json!({
         "op": "restore",
         "tenant": globals.tenant,
@@ -1711,6 +1753,18 @@ async fn cmd_restore(globals: &mut GlobalOpts, args: &[String]) -> Result<(), St
     });
     if let Some(cp_id) = &checkpoint_id {
         body["checkpoint_id"] = json!(cp_id);
+    }
+    if let Some(mode) = &restore_mode {
+        body["restore_mode"] = json!(mode);
+    }
+    if let Some(vcpu) = vcpu_count {
+        body["vcpu_count"] = json!(vcpu);
+    }
+    if let Some(mem) = memory_mib {
+        body["memory_mib"] = json!(mem);
+    }
+    if let Some(disk) = disk_size_mib {
+        body["disk_size_mib"] = json!(disk);
     }
     let resp: Value = client
         .post_json("/v1/command", &body)
@@ -1726,19 +1780,40 @@ async fn cmd_restore(globals: &mut GlobalOpts, args: &[String]) -> Result<(), St
             "{}",
             serde_json::to_string_pretty(&updated).map_err(|e| e.to_string())?
         );
-    } else if let Some(cp_id) = checkpoint_id {
-        println!("restored {sandbox_id} to checkpoint {cp_id} on {target_node}");
     } else {
-        println!("restored {sandbox_id} on {target_node}");
+        let actual_node = updated["assigned_node"].as_str().unwrap_or(&target_node);
+        let outcome_suffix = updated["restore_outcome"]
+            .as_object()
+            .and_then(|obj| {
+                let mode = obj.get("mode")?.as_str()?;
+                let reason = obj
+                    .get("fallback_reason")
+                    .and_then(Value::as_str)
+                    .map_or_default(|r| format!(", reason={r}"));
+                Some(format!(" (mode={mode}{reason})"))
+            })
+            .unwrap_or_default();
+        if let Some(cp_id) = checkpoint_id {
+            println!(
+                "restored {sandbox_id} to checkpoint {cp_id} on {actual_node}{outcome_suffix}"
+            );
+        } else {
+            println!("restored {sandbox_id} on {actual_node}{outcome_suffix}");
+        }
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn cmd_fork(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
     let mut source: Option<String> = None;
     let mut child_id: Option<String> = None;
     let mut node_id: Option<String> = None;
     let mut checkpoint_id: Option<String> = None;
+    let mut restore_mode: Option<String> = None;
+    let mut vcpu_count: Option<u8> = None;
+    let mut memory_mib: Option<u32> = None;
+    let mut disk_size_mib: Option<u32> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1752,6 +1827,34 @@ async fn cmd_fork(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Strin
             "--id" => child_id = Some(take_value(args, &mut i, "--id")?),
             "--node" => node_id = Some(take_value(args, &mut i, "--node")?),
             "--checkpoint" => checkpoint_id = Some(take_value(args, &mut i, "--checkpoint")?),
+            "--mode" | "--restore-mode" => {
+                let raw = take_value(args, &mut i, "--mode")?;
+                let parsed = mabox_control::RestoreMode::parse(&raw).ok_or_else(|| {
+                    format!("invalid --mode `{raw}` (expected memory, disk, or auto)")
+                })?;
+                restore_mode = Some(parsed.as_str().to_owned());
+            }
+            "--vcpu" => {
+                let raw = take_value(args, &mut i, "--vcpu")?;
+                vcpu_count = Some(
+                    raw.parse::<u8>()
+                        .map_err(|_| format!("invalid --vcpu `{raw}`"))?,
+                );
+            }
+            "--memory-mib" => {
+                let raw = take_value(args, &mut i, "--memory-mib")?;
+                memory_mib = Some(
+                    raw.parse::<u32>()
+                        .map_err(|_| format!("invalid --memory-mib `{raw}`"))?,
+                );
+            }
+            "--disk-size-mib" => {
+                let raw = take_value(args, &mut i, "--disk-size-mib")?;
+                disk_size_mib = Some(
+                    raw.parse::<u32>()
+                        .map_err(|_| format!("invalid --disk-size-mib `{raw}`"))?,
+                );
+            }
             other if !other.starts_with('-') && source.is_none() => {
                 source = Some(other.to_owned());
                 i += 1;
@@ -1760,16 +1863,25 @@ async fn cmd_fork(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Strin
         }
     }
     let source = source.ok_or_else(|| {
-        "usage: mabox fork <source-sandbox> [--checkpoint ID] [--id CHILD] [--node NODE]".to_owned()
+        "usage: mabox fork <source-sandbox> [--checkpoint ID] [--id CHILD] [--node NODE|auto] [--mode memory|disk|auto] [--vcpu N] [--memory-mib N] [--disk-size-mib N]".to_owned()
     })?;
     let child = child_id.unwrap_or_else(|| next_id("fork"));
     let client = globals.client()?;
     let parent = get_sandbox(&client, &globals.tenant, &source).await?;
-    let target_node =
-        match node_id.or_else(|| parent["assigned_node"].as_str().map(ToOwned::to_owned)) {
+    let resizing = vcpu_count.is_some() || memory_mib.is_some() || disk_size_mib.is_some();
+    let target_node = match node_id {
+        Some(node) => node,
+        None if restore_mode.as_deref() == Some("disk")
+            || restore_mode.as_deref() == Some("auto")
+            || resizing =>
+        {
+            "auto".to_owned()
+        }
+        None => match parent["assigned_node"].as_str().map(ToOwned::to_owned) {
             Some(node) => node,
             None => select_healthy_node(&client, 1, 256).await?,
-        };
+        },
+    };
     let mut fork_body = json!({
         "op": "fork",
         "source_tenant": globals.tenant,
@@ -1781,6 +1893,18 @@ async fn cmd_fork(globals: &mut GlobalOpts, args: &[String]) -> Result<(), Strin
     });
     if let Some(cp_id) = checkpoint_id {
         fork_body["checkpoint_id"] = json!(cp_id);
+    }
+    if let Some(mode) = &restore_mode {
+        fork_body["restore_mode"] = json!(mode);
+    }
+    if let Some(vcpu) = vcpu_count {
+        fork_body["vcpu_count"] = json!(vcpu);
+    }
+    if let Some(mem) = memory_mib {
+        fork_body["memory_mib"] = json!(mem);
+    }
+    if let Some(disk) = disk_size_mib {
+        fork_body["disk_size_mib"] = json!(disk);
     }
     let forked: Value = client
         .post_json("/v1/command", &fork_body)
@@ -5603,8 +5727,8 @@ SANDBOX LIFECYCLE (IDENTICAL ON LOCAL & CLOUD)
   archive           Stream tar archives into/out of a sandbox (`archive upload|download`)
   pause             Pause a sandbox and commit a durable checkpoint
   resume            Resume a paused sandbox
-  restore           Restore or roll back a sandbox to a specific checkpoint (`--checkpoint ID`)
-  fork              Fork a new sandbox from an existing checkpoint (`--checkpoint ID`)
+  restore           Restore or roll back a sandbox (`--checkpoint ID`, `--mode memory|disk|auto`, `--vcpu`, `--memory-mib`, `--disk-size-mib`)
+  fork              Fork a new sandbox from a checkpoint (`--checkpoint ID`, `--mode memory|disk|auto`, `--vcpu`, `--memory-mib`, `--disk-size-mib`)
   snapshot          List, inspect, and delete checkpoints with GC reclaim (`snapshot ls|inspect|rm`)
   volume            Create, list, inspect, and remove persistent volumes (`volume create|ls|inspect|rm`)
   key               Create, list, and revoke scoped multi-tenant API keys (`key create|ls|rm`)

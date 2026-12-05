@@ -486,6 +486,8 @@ struct RecordView<'a> {
     last_activity_unix_ms: u64,
     lease: &'a crate::LeaseRecord,
     policy: &'a crate::SandboxPolicy,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restore_outcome: Option<crate::RestoreOutcome>,
 }
 
 impl<'a> RecordView<'a> {
@@ -504,7 +506,15 @@ impl<'a> RecordView<'a> {
             last_activity_unix_ms: record.last_activity_unix_ms,
             lease: &record.lease,
             policy: &record.policy,
+            restore_outcome: None,
         }
+    }
+
+    fn from_record_with_runtime(record: &'a crate::SandboxRecord, runtime: &ServerRuntime) -> Self {
+        let mut view = Self::from_record(record);
+        view.restore_outcome =
+            runtime.restore_outcome_for(&record.key.tenant, record.key.sandbox.as_str());
+        view
     }
 }
 
@@ -689,6 +699,14 @@ enum CommandRequest {
         idempotency_key: String,
         #[serde(default)]
         checkpoint_id: Option<String>,
+        #[serde(default)]
+        restore_mode: Option<crate::RestoreMode>,
+        #[serde(default)]
+        vcpu_count: Option<u8>,
+        #[serde(default)]
+        memory_mib: Option<u32>,
+        #[serde(default)]
+        disk_size_mib: Option<u32>,
     },
     Resume {
         #[serde(default)]
@@ -726,6 +744,14 @@ enum CommandRequest {
         policy_override: Option<Box<SandboxPolicy>>,
         #[serde(default)]
         checkpoint_id: Option<String>,
+        #[serde(default)]
+        restore_mode: Option<crate::RestoreMode>,
+        #[serde(default)]
+        vcpu_count: Option<u8>,
+        #[serde(default)]
+        memory_mib: Option<u32>,
+        #[serde(default)]
+        disk_size_mib: Option<u32>,
     },
     Get {
         #[serde(default)]
@@ -786,6 +812,8 @@ struct EventRequest {
     paused_storage_bytes: Option<u64>,
     #[serde(default)]
     checkpoint_remote_state: Option<CheckpointRemoteState>,
+    #[serde(default)]
+    restore_outcome: Option<crate::RestoreOutcome>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1390,6 +1418,7 @@ struct ServerRuntime {
     last_db_poll_at: LockFreeMap<String, Instant>,
     direct_activity: LockFreeMap<String, Arc<std::sync::Mutex<HashSet<String>>>>,
     services: crate::ServiceRegistryHub,
+    restore_outcomes: LockFreeMap<(String, String), crate::RestoreOutcome>,
     metrics: Arc<ControlMetrics>,
 }
 
@@ -1426,6 +1455,7 @@ impl Default for ServerRuntime {
             last_db_poll_at: LockFreeMap::new(),
             direct_activity: LockFreeMap::new(),
             services: crate::ServiceRegistryHub::new(),
+            restore_outcomes: LockFreeMap::new(),
             metrics: Arc::new(ControlMetrics::new()),
         }
     }
@@ -1468,6 +1498,25 @@ impl ServerRuntime {
             ..Self::default()
         }
     }
+    fn record_restore_outcome(&self, tenant: &str, sandbox: &str, outcome: crate::RestoreOutcome) {
+        self.restore_outcomes
+            .pin()
+            .insert((tenant.to_owned(), sandbox.to_owned()), outcome);
+    }
+
+    fn clear_restore_outcome(&self, tenant: &str, sandbox: &str) {
+        self.restore_outcomes
+            .pin()
+            .remove(&(tenant.to_owned(), sandbox.to_owned()));
+    }
+
+    fn restore_outcome_for(&self, tenant: &str, sandbox: &str) -> Option<crate::RestoreOutcome> {
+        self.restore_outcomes
+            .pin()
+            .get(&(tenant.to_owned(), sandbox.to_owned()))
+            .cloned()
+    }
+
     fn upsert_edge(&self, edge: PersistedEdge) -> bool {
         let guard = self.edges.pin();
         let topology_changed = guard
@@ -3008,6 +3057,35 @@ impl ControlServer {
         paused_storage_bytes: Option<u64>,
         checkpoint_remote_state: Option<CheckpointRemoteState>,
     ) -> Result<crate::SandboxRecord, ControlError> {
+        self.apply_node_event_typed_with_outcome(
+            tenant,
+            sandbox,
+            event,
+            proxy_egress_bytes,
+            paused_storage_bytes,
+            checkpoint_remote_state,
+            None,
+        )
+        .await
+    }
+
+    /// Commits a node lifecycle event directly in-process with optional
+    /// checkpoint remote durability metadata and [`crate::RestoreOutcome`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if the key is invalid or the event is rejected.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn apply_node_event_typed_with_outcome(
+        &self,
+        tenant: &str,
+        sandbox: &str,
+        event: &NodeEvent,
+        proxy_egress_bytes: Option<u64>,
+        paused_storage_bytes: Option<u64>,
+        checkpoint_remote_state: Option<CheckpointRemoteState>,
+        restore_outcome: Option<crate::RestoreOutcome>,
+    ) -> Result<crate::SandboxRecord, ControlError> {
         apply_node_event_inner(
             self.repo.as_ref(),
             self.audit_store.as_ref(),
@@ -3018,6 +3096,7 @@ impl ControlServer {
             proxy_egress_bytes,
             paused_storage_bytes,
             checkpoint_remote_state,
+            restore_outcome,
         )
         .await
     }
@@ -6064,7 +6143,14 @@ impl ControlServer {
             limit,
         };
         match self.repo.list_sandboxes_page(&filter).await {
-            Ok(page) => HttpResponse::json(200, page),
+            Ok(mut page) => {
+                for sb in &mut page.sandboxes {
+                    sb.restore_outcome = self
+                        .runtime
+                        .restore_outcome_for(&sb.tenant, sb.sandbox.as_str());
+                }
+                HttpResponse::json(200, page)
+            }
             Err(error) => error_response(error),
         }
     }
@@ -8761,18 +8847,54 @@ fn resolve_auto_node(
     profiles: &ProfileCatalog,
     cloud_policy: Option<&crate::CloudIsolationPolicy>,
 ) -> Result<Option<NodeId>, HttpResponse> {
+    resolve_auto_node_with_options(
+        state,
+        runtime,
+        key,
+        idempotency_key,
+        strategy,
+        queue_if_unavailable,
+        override_checkpoint_id,
+        None,
+        profiles,
+        cloud_policy,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_auto_node_with_options(
+    state: &crate::ControlState,
+    runtime: &ServerRuntime,
+    key: &SandboxKey,
+    idempotency_key: &str,
+    strategy: SchedulerStrategy,
+    queue_if_unavailable: bool,
+    override_checkpoint_id: Option<&str>,
+    restore_options: Option<&crate::RestoreOptions>,
+    profiles: &ProfileCatalog,
+    cloud_policy: Option<&crate::CloudIsolationPolicy>,
+) -> Result<Option<NodeId>, HttpResponse> {
     let mut effective_state = state.clone();
     let now_ms = unix_now_ms();
     runtime
         .in_flight_affinity
         .merge_into_state(&mut effective_state, now_ms);
-    let Some(sandbox) = effective_state
+    let Some(base_sandbox) = effective_state
         .sandboxes
         .iter()
         .find(|sb| sb.tenant == key.tenant && sb.sandbox == key.sandbox.as_str())
     else {
         return Err(error_response(ControlError::NotFound(key.clone())));
     };
+    let mut effective_sandbox = base_sandbox.clone();
+    if let Some(opts) = restore_options
+        && !opts.is_empty()
+        && let Err(err) =
+            opts.validate_and_apply(&mut effective_sandbox.spec, &mut effective_sandbox.policy)
+    {
+        return Err(error_response(err));
+    }
+    let sandbox = &effective_sandbox;
     let preferred_artifacts =
         crate::sandbox_preferred_artifacts(sandbox, override_checkpoint_id, Some(profiles));
     match effective_state.select_node_for_sandbox_with_policy(
@@ -8850,9 +8972,18 @@ async fn apply_node_event_inner(
     proxy_egress_bytes: Option<u64>,
     paused_storage_bytes: Option<u64>,
     checkpoint_remote_state: Option<CheckpointRemoteState>,
+    restore_outcome: Option<crate::RestoreOutcome>,
 ) -> Result<crate::SandboxRecord, ControlError> {
     let key = make_key(tenant, sandbox)?;
     let record = repo.apply_node_event(&key, event).await?;
+    if event.observed == SandboxStateWire::Stopped {
+        runtime.clear_restore_outcome(tenant, sandbox);
+    } else if event.observed == SandboxStateWire::Running
+        && event.error.is_none()
+        && let Some(outcome) = restore_outcome
+    {
+        runtime.record_restore_outcome(tenant, sandbox, outcome);
+    }
     if event.observed == SandboxStateWire::Paused
         && event.error.is_none()
         && let Some(cp) = &event.checkpoint
@@ -9717,7 +9848,13 @@ async fn dispatch_repository_async(
             }
         }
         ("GET", "/v1/state") => match repo.load_state().await {
-            Ok(state) => HttpResponse::json(200, &state),
+            Ok(mut state) => {
+                for sb in &mut state.sandboxes {
+                    sb.restore_outcome =
+                        runtime.restore_outcome_for(&sb.tenant, sb.sandbox.as_str());
+                }
+                HttpResponse::json(200, &state)
+            }
             Err(error) => error_response(ControlError::Store(error)),
         },
         ("GET", "/v1/nodes") => match repo.load_state().await {
@@ -10371,10 +10508,14 @@ async fn dispatch_repository_async(
                     req.proxy_egress_bytes,
                     req.paused_storage_bytes,
                     req.checkpoint_remote_state,
+                    req.restore_outcome,
                 )
                 .await
                 {
-                    Ok(record) => HttpResponse::json(200, RecordView::from_record(&record)),
+                    Ok(record) => HttpResponse::json(
+                        200,
+                        RecordView::from_record_with_runtime(&record, runtime),
+                    ),
                     Err(error) => error_response(error),
                 }
             }
@@ -11038,15 +11179,25 @@ async fn command_repository_async(
             expected_revision,
             idempotency_key,
             checkpoint_id,
+            restore_mode,
+            vcpu_count,
+            memory_mib,
+            disk_size_mib,
         } => {
             let tenant = match resolve_request_tenant(principal, tenant.as_deref()) {
                 Ok(t) => t,
                 Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
             };
             let key = make_key(&tenant, &sandbox)?;
+            let restore_options = crate::RestoreOptions {
+                restore_mode,
+                vcpu_count,
+                memory_mib,
+                disk_size_mib,
+            };
             let node = if node_id == "auto" {
                 let state = repo.load_state().await?;
-                match resolve_auto_node(
+                match resolve_auto_node_with_options(
                     &state,
                     runtime,
                     &key,
@@ -11054,6 +11205,7 @@ async fn command_repository_async(
                     config.scheduler_strategy,
                     false,
                     checkpoint_id.as_deref(),
+                    (!restore_options.is_empty()).then_some(&restore_options),
                     &config.profiles,
                     config.cloud_isolation_policy.as_ref(),
                 ) {
@@ -11073,6 +11225,12 @@ async fn command_repository_async(
                         .into_iter()
                         .find(|n| n.id == explicit_node.as_str())
                 {
+                    let effective_restore_mode = restore_options.effective_restore_mode(&sb.policy);
+                    if !restore_options.is_empty() {
+                        let mut probe_spec = sb.spec.clone();
+                        let mut probe_policy = sb.policy.clone();
+                        restore_options.validate_and_apply(&mut probe_spec, &mut probe_policy)?;
+                    }
                     if matches!(
                         target_cap.lifecycle_state,
                         crate::NodeLifecycleState::Drained | crate::NodeLifecycleState::Retired
@@ -11140,7 +11298,8 @@ async fn command_repository_async(
                             _ => {}
                         }
                     }
-                    if let Some(req_compat) = sb.policy.required_compat_class.as_deref()
+                    if effective_restore_mode == crate::RestoreMode::Memory
+                        && let Some(req_compat) = sb.policy.required_compat_class.as_deref()
                         && !target_cap.supports_compat(Some(req_compat))
                     {
                         return Err(ControlError::IncompatibleRuntimeClass {
@@ -11166,14 +11325,16 @@ async fn command_repository_async(
                 explicit_node
             };
             let cmd = repo
-                .restore_checkpoint(
+                .restore_checkpoint_with_options(
                     &key,
                     &node,
                     expected_revision,
                     &IdempotencyKey::new(idempotency_key)?,
                     checkpoint_id.as_deref(),
+                    &restore_options,
                 )
                 .await?;
+            runtime.clear_restore_outcome(&tenant, &sandbox);
             runtime.route_cache.invalidate(&sandbox);
             runtime.notify_node(node.as_str());
             Ok(HttpResponse::json(200, &cmd))
@@ -11302,6 +11463,10 @@ async fn command_repository_async(
             now_unix_ms,
             policy_override,
             checkpoint_id,
+            restore_mode,
+            vcpu_count,
+            memory_mib,
+            disk_size_mib,
         } => {
             let source_tenant = match resolve_request_tenant(principal, source_tenant.as_deref()) {
                 Ok(t) => t,
@@ -11330,13 +11495,20 @@ async fn command_repository_async(
                 let active = repo.active_sandbox_count(&child_tenant).await?;
                 config.check_tenant_quota(&child_tenant, active)?;
             }
-            repo.fork_from_checkpoint(
+            let restore_options = crate::RestoreOptions {
+                restore_mode,
+                vcpu_count,
+                memory_mib,
+                disk_size_mib,
+            };
+            repo.fork_from_checkpoint_with_options(
                 &make_key(&source_tenant, &source_sandbox)?,
                 &make_key(&child_tenant, &child_sandbox)?,
                 &IdempotencyKey::new(idempotency_key)?,
                 now_unix_ms,
                 policy_override.as_deref(),
                 checkpoint_id.as_deref(),
+                &restore_options,
             )
             .await
             .map(|op| HttpResponse::json(200, OperationView::from_operation(&op)))
@@ -11348,7 +11520,9 @@ async fn command_repository_async(
             };
             repo.get_public_sandbox(&make_key(&tenant, &sandbox)?)
                 .await
-                .map(|record| HttpResponse::json(200, RecordView::from_record(&record)))
+                .map(|record| {
+                    HttpResponse::json(200, RecordView::from_record_with_runtime(&record, runtime))
+                })
         }
         CommandRequest::Exec {
             tenant,
@@ -21524,5 +21698,499 @@ mod tests {
         assert_eq!(detach_resp.status, 200);
 
         worker_task.abort();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn restore_mode_auto_cross_tier_scheduling_resize_and_outcome_visibility() {
+        use crate::{ControlRepository, ControlStoreRepository};
+        use serde_json::Value;
+
+        let repo: Arc<dyn ControlRepository> = Arc::new(
+            ControlStoreRepository::spawn("memory", crate::MemoryStore::default()).expect("repo"),
+        );
+        let server = ControlServer::from_repository(repo).expect("server");
+        let now = crate::unix_now_ms();
+
+        // 1. Register an L0 bare-metal node and an L1 nested KVM node in the same default pool.
+        for (node_id, compat) in [("node-l0", "x86_64:l0:t2"), ("node-l1", "x86_64:l1:t2")] {
+            let poll_body = serde_json::to_vec(&serde_json::json!({
+                "node_id": node_id,
+                "pool": "default",
+                "capacity_cpu": 8,
+                "capacity_memory_mib": 16384,
+                "now_unix_ms": now,
+                "supported_compat_classes": [compat],
+            }))
+            .expect("poll json");
+            let resp = server
+                .dispatch_async("POST", "/v1/node/poll", None, &poll_body)
+                .await;
+            assert_eq!(resp.status, 200);
+        }
+
+        // 2. Create an L0-pinned sandbox, assign to node-l0, run, and snapshot `cp-l0-1`.
+        let create_body = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "t-restore",
+            "sandbox": "sb-origin",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 2,
+                "memory_mib": 512,
+                "hard_ttl_ms": 600_000,
+                "lease_ttl_ms": 300_000,
+                "renewal_window_ms": 30_000
+            },
+            "policy": {
+                "required_compat_class": "x86_64:l0:t2"
+            },
+            "idempotency_key": "rm-create",
+            "now_unix_ms": now + 1
+        }))
+        .expect("create");
+        let created: Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/command", None, &create_body)
+                .await
+                .body,
+        )
+        .expect("created");
+        let assign_body = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "t-restore",
+            "sandbox": "sb-origin",
+            "node_id": "node-l0",
+            "expected_revision": created["sandbox"]["revision"],
+            "idempotency_key": "rm-assign",
+        }))
+        .expect("assign");
+        let assigned: Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/command", None, &assign_body)
+                .await
+                .body,
+        )
+        .expect("assigned");
+        let ev_run = serde_json::to_vec(&serde_json::json!({
+            "tenant": "t-restore",
+            "sandbox": "sb-origin",
+            "event": {
+                "operation_id": assigned["operation_id"],
+                "sandbox": "sb-origin",
+                "generation": assigned["generation"],
+                "fence_token": assigned["fence_token"],
+                "observed": "Running",
+                "checkpoint": null,
+                "error": null
+            }
+        }))
+        .expect("ev run");
+        let run_json: Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/event", None, &ev_run)
+                .await
+                .body,
+        )
+        .expect("run json");
+        let snap_body = serde_json::to_vec(&serde_json::json!({
+            "op": "snapshot",
+            "tenant": "t-restore",
+            "sandbox": "sb-origin",
+            "checkpoint_id": "cp-l0-1",
+            "expected_revision": run_json["revision"],
+            "idempotency_key": "rm-snap-1",
+        }))
+        .expect("snap");
+        let snap_json: Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/command", None, &snap_body)
+                .await
+                .body,
+        )
+        .expect("snap json");
+        let ev_snap = serde_json::to_vec(&serde_json::json!({
+            "tenant": "t-restore",
+            "sandbox": "sb-origin",
+            "event": {
+                "operation_id": snap_json["operation_id"],
+                "sandbox": "sb-origin",
+                "generation": snap_json["command"]["generation"],
+                "fence_token": snap_json["command"]["fence_token"],
+                "observed": "Paused",
+                "checkpoint": {
+                    "source_sandbox": "sb-origin",
+                    "checkpoint_id": "cp-l0-1"
+                },
+                "error": null
+            }
+        }))
+        .expect("ev snap");
+        let paused_json: Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/event", None, &ev_snap)
+                .await
+                .body,
+        )
+        .expect("paused json");
+        let paused_rev = paused_json["revision"].as_u64().expect("rev");
+
+        // 3. Default `memory` mode fails closed on cross-tier node-l1 AND on VM resize.
+        let bad_compat = serde_json::to_vec(&serde_json::json!({
+            "op": "restore",
+            "tenant": "t-restore",
+            "sandbox": "sb-origin",
+            "node_id": "node-l1",
+            "expected_revision": paused_rev,
+            "idempotency_key": "rm-bad-compat",
+        }))
+        .expect("bad compat");
+        let bad_compat_resp = server
+            .dispatch_async("POST", "/v1/command", None, &bad_compat)
+            .await;
+        assert!(
+            (400..500).contains(&bad_compat_resp.status),
+            "memory restore onto mismatched compat node must fail closed; got {}: {}",
+            bad_compat_resp.status,
+            String::from_utf8_lossy(&bad_compat_resp.body)
+        );
+
+        let bad_resize_restore = serde_json::to_vec(&serde_json::json!({
+            "op": "restore",
+            "tenant": "t-restore",
+            "sandbox": "sb-origin",
+            "node_id": "node-l0",
+            "vcpu_count": 4,
+            "expected_revision": paused_rev,
+            "idempotency_key": "rm-bad-resize",
+        }))
+        .expect("bad resize");
+        let bad_resize_resp = server
+            .dispatch_async("POST", "/v1/command", None, &bad_resize_restore)
+            .await;
+        assert_eq!(bad_resize_resp.status, 400);
+
+        let bad_resize_fork = serde_json::to_vec(&serde_json::json!({
+            "op": "fork",
+            "source_tenant": "t-restore",
+            "source_sandbox": "sb-origin",
+            "child_sandbox": "sb-bad-resize-fork",
+            "checkpoint_id": "cp-l0-1",
+            "vcpu_count": 4,
+            "idempotency_key": "rm-bad-resize-fork",
+            "now_unix_ms": now + 2
+        }))
+        .expect("bad resize fork");
+        let bad_fork_resp = server
+            .dispatch_async("POST", "/v1/command", None, &bad_resize_fork)
+            .await;
+        assert_eq!(bad_fork_resp.status, 400);
+
+        // 4. `auto` mode Pass 1 picks compatible `node-l0` while L0 has capacity.
+        let auto_pass1 = serde_json::to_vec(&serde_json::json!({
+            "op": "restore",
+            "tenant": "t-restore",
+            "sandbox": "sb-origin",
+            "node_id": "auto",
+            "restore_mode": "auto",
+            "expected_revision": paused_rev,
+            "idempotency_key": "rm-auto-p1",
+        }))
+        .expect("auto p1");
+        let auto_p1_resp = server
+            .dispatch_async("POST", "/v1/command", None, &auto_pass1)
+            .await;
+        assert_eq!(
+            auto_p1_resp.status,
+            200,
+            "auto Pass 1 failed: {}",
+            String::from_utf8_lossy(&auto_p1_resp.body)
+        );
+        let auto_p1_json: Value = serde_json::from_slice(&auto_p1_resp.body).expect("p1 json");
+        let p1_get_req = serde_json::to_vec(&serde_json::json!({
+            "op": "get",
+            "tenant": "t-restore",
+            "sandbox": "sb-origin",
+        }))
+        .expect("p1 get");
+        let p1_get_json: Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/command", None, &p1_get_req)
+                .await
+                .body,
+        )
+        .expect("p1 get json");
+        assert_eq!(p1_get_json["assigned_node"], "node-l0");
+
+        let ev_p1_run = serde_json::to_vec(&serde_json::json!({
+            "tenant": "t-restore",
+            "sandbox": "sb-origin",
+            "event": {
+                "operation_id": auto_p1_json["operation_id"],
+                "sandbox": "sb-origin",
+                "generation": auto_p1_json["generation"],
+                "fence_token": auto_p1_json["fence_token"],
+                "observed": "Running",
+                "checkpoint": {
+                    "source_sandbox": "sb-origin",
+                    "checkpoint_id": "cp-l0-1"
+                },
+                "error": null
+            },
+            "restore_outcome": { "mode": "memory" }
+        }))
+        .expect("ev p1 run");
+        let ev_p1_json: Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/event", None, &ev_p1_run)
+                .await
+                .body,
+        )
+        .expect("ev p1 json");
+        assert_eq!(ev_p1_json["restore_outcome"]["mode"], "memory");
+
+        // 5. Pause again (`cp-l0-2`), exhaust `node-l0`, then `auto` Pass 2 falls back to `node-l1`!
+        let snap2 = serde_json::to_vec(&serde_json::json!({
+            "op": "snapshot",
+            "tenant": "t-restore",
+            "sandbox": "sb-origin",
+            "checkpoint_id": "cp-l0-2",
+            "expected_revision": ev_p1_json["revision"],
+            "idempotency_key": "rm-snap-2",
+        }))
+        .expect("snap2");
+        let second_snap_json: Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/command", None, &snap2)
+                .await
+                .body,
+        )
+        .expect("second snap json");
+        let ev_snap2 = serde_json::to_vec(&serde_json::json!({
+            "tenant": "t-restore",
+            "sandbox": "sb-origin",
+            "event": {
+                "operation_id": second_snap_json["operation_id"],
+                "sandbox": "sb-origin",
+                "generation": second_snap_json["command"]["generation"],
+                "fence_token": second_snap_json["command"]["fence_token"],
+                "observed": "Paused",
+                "checkpoint": {
+                    "source_sandbox": "sb-origin",
+                    "checkpoint_id": "cp-l0-2"
+                },
+                "error": null
+            }
+        }))
+        .expect("ev snap2");
+        let second_paused_json: Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/event", None, &ev_snap2)
+                .await
+                .body,
+        )
+        .expect("second paused");
+
+        // Drain capacity on node-l0 so Pass 1 cannot place on L0.
+        let hb_l0_full = serde_json::to_vec(&serde_json::json!({
+            "op": "heartbeat",
+            "node_id": "node-l0",
+            "pool": "default",
+            "capacity_cpu": 0,
+            "capacity_memory_mib": 0,
+            "now_unix_ms": now + 10,
+            "supported_compat_classes": ["x86_64:l0:t2"],
+        }))
+        .expect("hb l0 full");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", None, &hb_l0_full)
+                .await
+                .status,
+            200
+        );
+
+        let auto_pass2 = serde_json::to_vec(&serde_json::json!({
+            "op": "restore",
+            "tenant": "t-restore",
+            "sandbox": "sb-origin",
+            "node_id": "auto",
+            "restore_mode": "auto",
+            "expected_revision": second_paused_json["revision"],
+            "idempotency_key": "rm-auto-p2",
+        }))
+        .expect("auto p2");
+        let auto_p2_resp = server
+            .dispatch_async("POST", "/v1/command", None, &auto_pass2)
+            .await;
+        assert_eq!(
+            auto_p2_resp.status,
+            200,
+            "auto Pass 2 cross-tier fallback failed: {}",
+            String::from_utf8_lossy(&auto_p2_resp.body)
+        );
+        let auto_p2_json: Value = serde_json::from_slice(&auto_p2_resp.body).expect("p2 json");
+        let p2_get_json: Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/command", None, &p1_get_req)
+                .await
+                .body,
+        )
+        .expect("p2 get json");
+        assert_eq!(p2_get_json["assigned_node"], "node-l1");
+
+        // Worker reports disk fallback outcome; verify it surfaces across event, get, sandboxes, and state.
+        let ev_p2_run = serde_json::to_vec(&serde_json::json!({
+            "tenant": "t-restore",
+            "sandbox": "sb-origin",
+            "event": {
+                "operation_id": auto_p2_json["operation_id"],
+                "sandbox": "sb-origin",
+                "generation": auto_p2_json["generation"],
+                "fence_token": auto_p2_json["fence_token"],
+                "observed": "Running",
+                "checkpoint": {
+                    "source_sandbox": "sb-origin",
+                    "checkpoint_id": "cp-l0-2"
+                },
+                "error": null
+            },
+            "restore_outcome": {
+                "mode": "disk",
+                "fallback_reason": "virtualization_tier_mismatch"
+            }
+        }))
+        .expect("ev p2 run");
+        let ev_p2_resp = server
+            .dispatch_async("POST", "/v1/event", None, &ev_p2_run)
+            .await;
+        assert_eq!(ev_p2_resp.status, 200);
+        let ev_p2_json: Value = serde_json::from_slice(&ev_p2_resp.body).expect("ev p2 json");
+        assert_eq!(ev_p2_json["restore_outcome"]["mode"], "disk");
+        assert_eq!(
+            ev_p2_json["restore_outcome"]["fallback_reason"],
+            "virtualization_tier_mismatch"
+        );
+
+        let get_req = serde_json::to_vec(&serde_json::json!({
+            "op": "get",
+            "tenant": "t-restore",
+            "sandbox": "sb-origin",
+        }))
+        .expect("get");
+        let get_json: Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/command", None, &get_req)
+                .await
+                .body,
+        )
+        .expect("get json");
+        assert_eq!(get_json["restore_outcome"]["mode"], "disk");
+        assert_eq!(
+            get_json["restore_outcome"]["fallback_reason"],
+            "virtualization_tier_mismatch"
+        );
+
+        let list_json: Value = serde_json::from_slice(
+            &server
+                .dispatch_async("GET", "/v1/sandboxes?tenant=t-restore", None, &[])
+                .await
+                .body,
+        )
+        .expect("list json");
+        assert_eq!(
+            list_json["sandboxes"][0]["restore_outcome"]["fallback_reason"],
+            "virtualization_tier_mismatch"
+        );
+
+        let state_json: Value = serde_json::from_slice(
+            &server
+                .dispatch_async("GET", "/v1/state", None, &[])
+                .await
+                .body,
+        )
+        .expect("state json");
+        let origin_in_state = state_json["sandboxes"]
+            .as_array()
+            .expect("sandboxes")
+            .iter()
+            .find(|s| s["sandbox"] == "sb-origin")
+            .expect("sb-origin in state");
+        assert_eq!(origin_in_state["restore_outcome"]["mode"], "disk");
+
+        // 6. `disk` mode fork with resized VM shape (6 vCPU / 4096 MiB / 2048 MiB disk) clears
+        //    `required_compat_class` and schedules cleanly onto `node-l1`.
+        let fork_disk = serde_json::to_vec(&serde_json::json!({
+            "op": "fork",
+            "source_tenant": "t-restore",
+            "source_sandbox": "sb-origin",
+            "child_sandbox": "sb-resized-disk",
+            "checkpoint_id": "cp-l0-1",
+            "restore_mode": "disk",
+            "vcpu_count": 6,
+            "memory_mib": 4096,
+            "disk_size_mib": 2048,
+            "idempotency_key": "rm-fork-disk-resize",
+            "now_unix_ms": now + 20
+        }))
+        .expect("fork disk");
+        let fork_disk_resp = server
+            .dispatch_async("POST", "/v1/command", None, &fork_disk)
+            .await;
+        assert_eq!(
+            fork_disk_resp.status,
+            200,
+            "disk fork with resize failed: {}",
+            String::from_utf8_lossy(&fork_disk_resp.body)
+        );
+        let fork_disk_json: Value =
+            serde_json::from_slice(&fork_disk_resp.body).expect("fork json");
+        assert_eq!(fork_disk_json["sandbox"]["policy"]["disk_size_mib"], 2048);
+        assert_eq!(fork_disk_json["sandbox"]["policy"]["restore_mode"], "disk");
+        assert!(fork_disk_json["sandbox"]["policy"]["required_compat_class"].is_null());
+
+        let state_after_fork: Value = serde_json::from_slice(
+            &server
+                .dispatch_async("GET", "/v1/state", None, &[])
+                .await
+                .body,
+        )
+        .expect("state after fork");
+        let resized_in_state = state_after_fork["sandboxes"]
+            .as_array()
+            .expect("sandboxes")
+            .iter()
+            .find(|s| s["sandbox"] == "sb-resized-disk")
+            .expect("sb-resized-disk in state");
+        assert_eq!(resized_in_state["spec"]["vcpu_count"], 6);
+        assert_eq!(resized_in_state["spec"]["memory_mib"], 4096);
+
+        let assign_resized = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "t-restore",
+            "sandbox": "sb-resized-disk",
+            "node_id": "auto",
+            "expected_revision": fork_disk_json["sandbox"]["revision"],
+            "idempotency_key": "rm-assign-resized",
+        }))
+        .expect("assign resized");
+        let assign_resized_resp = server
+            .dispatch_async("POST", "/v1/command", None, &assign_resized)
+            .await;
+        assert_eq!(assign_resized_resp.status, 200);
+        let resized_get_req = serde_json::to_vec(&serde_json::json!({
+            "op": "get",
+            "tenant": "t-restore",
+            "sandbox": "sb-resized-disk",
+        }))
+        .expect("resized get");
+        let resized_get_json: Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/command", None, &resized_get_req)
+                .await
+                .body,
+        )
+        .expect("resized get json");
+        assert_eq!(resized_get_json["assigned_node"], "node-l1");
     }
 }

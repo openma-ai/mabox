@@ -2420,3 +2420,64 @@ test("buildPolicyWire encodes ephemeral, checkpointDurability, destroy_on_shutdo
   });
   assert.deepEqual(remoteDefault, {});
 });
+
+test("RestoreMode (memory|disk|auto), VM shape resize, and restore_outcome wire encoding", async () => {
+  assert.deepEqual(buildPolicyWire({ restoreMode: "disk" }), { restore_mode: "disk" });
+  assert.deepEqual(buildPolicyWire({ restoreMode: "auto" }), { restore_mode: "auto" });
+  assert.deepEqual(buildPolicyWire({ restoreMode: "memory" }), {});
+
+  const mock = await startMockControlServer();
+  try {
+    await using sb = await Sandbox.create({
+      endpoint: mock.endpoint,
+      token: "test-token",
+      tenant: "acme",
+      sandboxId: "sb-restore-mode",
+      restoreMode: "auto",
+    });
+    assert.equal(sb.policy.restore_mode, "auto");
+
+    const cp = await sb.checkpoint("cp-rm-1");
+    await sb.restore("cp-rm-1", {
+      restoreMode: "disk",
+      vcpuCount: 8,
+      memoryMib: 16384,
+      diskSizeMib: 8192,
+    });
+    const restoreReq = mock.recordedRequests.find(
+      (r) => r.url === "/v1/command" && r.body.op === "restore",
+    );
+    assert.ok(restoreReq);
+    assert.equal(restoreReq.body.node_id, "auto");
+    assert.equal(restoreReq.body.restore_mode, "disk");
+    assert.equal(restoreReq.body.vcpu_count, 8);
+    assert.equal(restoreReq.body.memory_mib, 16384);
+    assert.equal(restoreReq.body.disk_size_mib, 8192);
+
+    await using child = await cp.fork({
+      sandboxId: "sb-fork-disk-resize",
+      restoreMode: "disk",
+      vcpuCount: 4,
+      memoryMib: 4096,
+      diskSizeMib: 4096,
+    });
+    const forkReq = mock.recordedRequests.find(
+      (r) => r.url === "/v1/command" && r.body.op === "fork",
+    );
+    assert.ok(forkReq);
+    assert.equal(forkReq.body.restore_mode, "disk");
+    assert.equal(forkReq.body.vcpu_count, 4);
+    assert.equal(forkReq.body.memory_mib, 4096);
+    assert.equal(forkReq.body.disk_size_mib, 4096);
+    const assignForkReq = mock.recordedRequests.find(
+      (r) =>
+        r.url === "/v1/command" &&
+        r.body.op === "assign" &&
+        r.body.sandbox === "sb-fork-disk-resize",
+    );
+    assert.equal(assignForkReq?.body.node_id, "auto");
+    assert.equal(child.id, "sb-fork-disk-resize");
+  } finally {
+    await mock.close();
+  }
+});

@@ -2643,7 +2643,7 @@ impl LsmStore {
         expected_revision: u64,
         idempotency_key: &IdempotencyKey,
     ) -> Result<NodeCommand, ControlError> {
-        self.assign_node_inner(key, node, expected_revision, idempotency_key, None)
+        self.assign_node_inner(key, node, expected_revision, idempotency_key, None, None)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -2654,6 +2654,7 @@ impl LsmStore {
         expected_revision: u64,
         idempotency_key: &IdempotencyKey,
         override_checkpoint: Option<&CheckpointRef>,
+        restore_options: Option<&crate::RestoreOptions>,
     ) -> Result<NodeCommand, ControlError> {
         let idem_key = (key.tenant.clone(), idempotency_key.0.clone());
         loop {
@@ -2742,6 +2743,13 @@ impl LsmStore {
                     updated.observed = SandboxStateWire::Creating;
                     if let Some(cp) = override_checkpoint {
                         updated.checkpoint = Some(cp.clone());
+                    }
+                    if let Some(opts) = restore_options
+                        && !opts.is_empty()
+                        && let Err(error) =
+                            opts.validate_and_apply(&mut updated.spec, &mut updated.policy)
+                    {
+                        return Operation::Abort(error);
                     }
                     updated.fence_token = updated.fence_token.saturating_add(1);
                     updated.revision = updated.revision.saturating_add(1);
@@ -2868,13 +2876,46 @@ impl LsmStore {
         idempotency_key: &IdempotencyKey,
         checkpoint_id: Option<&str>,
     ) -> Result<NodeCommand, ControlError> {
+        self.restore_checkpoint_with_options(
+            key,
+            node,
+            expected_revision,
+            idempotency_key,
+            checkpoint_id,
+            &crate::RestoreOptions::default(),
+        )
+    }
+
+    /// Lock-free `restore_checkpoint` with optional [`crate::RestoreOptions`]
+    /// (`restore_mode` and VM shape resize).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when the checkpoint is missing/deleting, resize
+    /// violates strict memory restore, or assignment fails.
+    pub fn restore_checkpoint_with_options(
+        &self,
+        key: &SandboxKey,
+        node: &NodeId,
+        expected_revision: u64,
+        idempotency_key: &IdempotencyKey,
+        checkpoint_id: Option<&str>,
+        options: &crate::RestoreOptions,
+    ) -> Result<NodeCommand, ControlError> {
         if let Some(cp_id) = checkpoint_id {
             validate_checkpoint_id(cp_id)?;
         }
         // Allow idempotent replay even if checkpoint state changed later.
         let idem_key = (key.tenant.clone(), idempotency_key.0.clone());
         if self.inner.idempotency.pin().get(&idem_key).is_some() {
-            return self.assign_node_inner(key, node, expected_revision, idempotency_key, None);
+            return self.assign_node_inner(
+                key,
+                node,
+                expected_revision,
+                idempotency_key,
+                None,
+                None,
+            );
         }
         let sandbox = self
             .get_sandbox_ref(key)
@@ -2887,6 +2928,7 @@ impl LsmStore {
             expected_revision,
             idempotency_key,
             checkpoint_id.map(|_| &resolved),
+            (!options.is_empty()).then_some(options),
         )
     }
 
@@ -3827,7 +3869,6 @@ impl LsmStore {
     ///
     /// Returns [`ControlError`] when source/checkpoint is missing or deleting,
     /// child exists, policy override is invalid, or commit fails.
-    #[allow(clippy::too_many_lines)]
     pub fn fork_from_checkpoint(
         &self,
         source: &SandboxKey,
@@ -3836,6 +3877,34 @@ impl LsmStore {
         now_unix_ms: u64,
         policy_override: Option<&SandboxPolicy>,
         checkpoint_id: Option<&str>,
+    ) -> Result<OperationRef, ControlError> {
+        self.fork_from_checkpoint_with_options(
+            source,
+            child,
+            idempotency_key,
+            now_unix_ms,
+            policy_override,
+            checkpoint_id,
+            &crate::RestoreOptions::default(),
+        )
+    }
+
+    /// Lock-free `fork_from_checkpoint` with optional [`crate::RestoreOptions`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing source/checkpoint, invalid options,
+    /// or idempotency conflicts.
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    pub fn fork_from_checkpoint_with_options(
+        &self,
+        source: &SandboxKey,
+        child: &SandboxKey,
+        idempotency_key: &IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<&SandboxPolicy>,
+        checkpoint_id: Option<&str>,
+        options: &crate::RestoreOptions,
     ) -> Result<OperationRef, ControlError> {
         if let Some(cp_id) = checkpoint_id {
             validate_checkpoint_id(cp_id)?;
@@ -3934,6 +4003,14 @@ impl LsmStore {
                     override_policy.pool.clone_from(&child_record.policy.pool);
                 }
                 child_record.policy = override_policy;
+            }
+            if !options.is_empty()
+                && let Err(error) =
+                    options.validate_and_apply(&mut child_record.spec, &mut child_record.policy)
+            {
+                self.inner.sandbox_ids.pin().remove(&child_name);
+                self.abort_idem(&idem_key, &slot);
+                return Err(error);
             }
             let spec = match child_record.spec.to_spec() {
                 Ok(spec) => spec,

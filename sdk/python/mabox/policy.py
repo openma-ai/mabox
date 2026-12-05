@@ -284,6 +284,7 @@ def build_policy_wire(
     disk_size_mib: Optional[int] = None,
     ephemeral: Optional[bool] = None,
     checkpoint_durability: Optional[str] = None,
+    restore_mode: Optional[str] = None,
     disruption: Optional[str] = None,
     affinity_key: Optional[str] = None,
     network: Optional[Mapping[str, Any]] = None,
@@ -309,6 +310,8 @@ def build_policy_wire(
         policy["ephemeral"] = True
     if checkpoint_durability and checkpoint_durability != "remote":
         policy["checkpoint_durability"] = checkpoint_durability
+    if restore_mode and restore_mode != "memory":
+        policy["restore_mode"] = restore_mode
     if disruption:
         policy["disruption"] = disruption
     if affinity_key:

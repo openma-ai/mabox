@@ -356,6 +356,36 @@ pub struct ActiveExecProcess {
     pub started_unix_ms: u64,
 }
 
+/// Lifecycle state of the guest-supervised Serverless main service process
+/// (ADR-014 §3.4).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceProcessState {
+    #[default]
+    Idle,
+    Running,
+    Exited,
+}
+
+/// Health, exit, and bounded ring-log status reported for the guest-supervised
+/// Serverless main service process (ADR-014 §3.4).
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ServiceProcessStatus {
+    pub state: ServiceProcessState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub oom_killed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exited_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_logs: Vec<u8>,
+}
+
 /// Guest-agent messages exchanged over vsock.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -522,6 +552,87 @@ pub enum Payload {
     DrainWarning {
         reason: String,
         grace_ms: u64,
+    },
+    /// Launches or supervises the primary Serverless service process inside the
+    /// guest (ADR-014 §3.4). When `program` is empty, resolves `entrypoint` +
+    /// `cmd` from `/etc/mabox/image-config.json`.
+    StartServiceProcess {
+        #[serde(default)]
+        program: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        port: Option<u16>,
+    },
+    /// Confirms the managed Serverless service process started with `pid`.
+    ServiceProcessStarted {
+        pid: u32,
+    },
+    /// Queries status and optional recent ring-buffer stdout/stderr bytes of
+    /// the supervised service process.
+    GetServiceProcessStatus {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tail_log_bytes: Option<usize>,
+    },
+    /// Response to [`Payload::GetServiceProcessStatus`].
+    ServiceProcessStatusReport(ServiceProcessStatus),
+    /// Gracefully stops the supervised service process (`signal` + `grace_ms`
+    /// before `SIGKILL`).
+    StopServiceProcess {
+        #[serde(default)]
+        signal: ExecSignal,
+        #[serde(default)]
+        grace_ms: u64,
+    },
+    /// Reports exit status of the supervised service process.
+    ServiceProcessExited {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        #[serde(default)]
+        oom_killed: bool,
+    },
+    /// Post-restore isolation handshake sent after cloning a replica from a
+    /// shared Golden Snapshot (ADR-014 §3.4): injects instance identity env,
+    /// syncs wall clock, mixes fresh host entropy, and optionally runs a
+    /// `post_restore_cmd` hook before admitting traffic.
+    PostRestoreHandshake {
+        replica_id: String,
+        revision_id: String,
+        instance_epoch: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clock_unix_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entropy_seed_hex: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        post_restore_cmd: Option<Vec<String>>,
+    },
+    /// Confirms completion of [`Payload::PostRestoreHandshake`].
+    PostRestoreAck {
+        clock_synced: bool,
+        entropy_mixed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hook_exit_code: Option<i32>,
+        replica_id: String,
+    },
+    /// Flushes a `dormant_upper/` OCI-whiteout `tar` delta into `target_root`
+    /// (default `"/"`) inside the live guest kernel upon waking from `Dormant`
+    /// (ADR-014 §4.2).
+    ApplyDormantUpperTar {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_root: Option<String>,
+        tar_bytes: Vec<u8>,
+    },
+    /// Confirms completion of [`Payload::ApplyDormantUpperTar`].
+    DormantUpperApplied {
+        files_written: u64,
+        dirs_created: u64,
+        entries_deleted: u64,
     },
 }
 
@@ -987,5 +1098,81 @@ mod tests {
         assert!(ExecSignal::parse_name("SIGNOPE").is_err());
         assert_eq!(ExecSignal::Kill.signal_number(), 9);
         assert_eq!(ExecSignal::Terminate.posix_name(), "SIGTERM");
+    }
+
+    #[test]
+    fn round_trips_adr014_service_supervisor_post_restore_and_dormant_flush_frames() {
+        use super::{ServiceProcessState, ServiceProcessStatus};
+
+        let frames = vec![
+            Frame::new(
+                101,
+                Payload::StartServiceProcess {
+                    program: "/usr/bin/node".to_owned(),
+                    args: vec!["server.js".to_owned()],
+                    cwd: Some("/app".to_owned()),
+                    env: BTreeMap::from([("PORT".to_owned(), "8080".to_owned())]),
+                    port: Some(8080),
+                },
+            ),
+            Frame::new(102, Payload::ServiceProcessStarted { pid: 42 }),
+            Frame::new(
+                103,
+                Payload::ServiceProcessStatusReport(ServiceProcessStatus {
+                    state: ServiceProcessState::Running,
+                    pid: Some(42),
+                    exit_code: None,
+                    oom_killed: false,
+                    started_unix_ms: Some(1_700_000_000_000),
+                    exited_unix_ms: None,
+                    recent_logs: b"listening on :8080\n".to_vec(),
+                }),
+            ),
+            Frame::new(
+                104,
+                Payload::PostRestoreHandshake {
+                    replica_id: "rep-01".to_owned(),
+                    revision_id: "rev-02".to_owned(),
+                    instance_epoch: 7,
+                    clock_unix_ms: Some(1_700_000_000_500),
+                    entropy_seed_hex: Some("deadbeef".to_owned()),
+                    env: BTreeMap::from([("REGION".to_owned(), "us-east-1".to_owned())]),
+                    post_restore_cmd: Some(vec!["/bin/true".to_owned()]),
+                },
+            ),
+            Frame::new(
+                105,
+                Payload::PostRestoreAck {
+                    clock_synced: true,
+                    entropy_mixed: true,
+                    hook_exit_code: Some(0),
+                    replica_id: "rep-01".to_owned(),
+                },
+            ),
+            Frame::new(
+                106,
+                Payload::ApplyDormantUpperTar {
+                    target_root: Some("/".to_owned()),
+                    tar_bytes: vec![1, 2, 3, 4],
+                },
+            ),
+            Frame::new(
+                107,
+                Payload::DormantUpperApplied {
+                    files_written: 3,
+                    dirs_created: 1,
+                    entries_deleted: 2,
+                },
+            ),
+        ];
+
+        let mut wire = Vec::new();
+        for frame in &frames {
+            write_frame(&mut wire, frame).expect("encode");
+        }
+        let mut cursor = wire.as_slice();
+        for expected in &frames {
+            assert_eq!(&read_frame(&mut cursor).expect("decode"), expected);
+        }
     }
 }

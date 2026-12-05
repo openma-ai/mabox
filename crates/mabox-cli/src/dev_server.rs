@@ -36,9 +36,10 @@ use mabox_control::{
 };
 use mabox_node::{
     AppleVzRuntime, AppleVzRuntimeConfig, ContainerRuntime, ContainerRuntimeConfig,
-    ControlTransport, DEFAULT_DRAIN_CONCURRENCY, DEFAULT_WORKER_SHARDS, FirecrackerRuntime,
-    FirecrackerRuntimeConfig, GVisorNetworkMode, GVisorPlatform, GVisorRuntime,
-    GVisorRuntimeConfig, InMemoryRuntime, InMemoryRuntimeConfig, LinuxNamespaceConfig,
+    ControlTransport, CrunRuntime, CrunRuntimeConfig, DEFAULT_DRAIN_CONCURRENCY,
+    DEFAULT_WORKER_SHARDS, FirecrackerRuntime, FirecrackerRuntimeConfig, GVisorNetworkMode,
+    GVisorPlatform, GVisorRuntime, GVisorRuntimeConfig, InMemoryRuntime, InMemoryRuntimeConfig,
+    IsolateEngineKind, IsolateRuntime, IsolateRuntimeConfig, LinuxNamespaceConfig,
     LinuxNamespaceRuntime, LoopbackNode, ManagedRuntime, NodeAgent, NodeShard, OvercommitConfig,
     RuntimeBackendKind, RuntimeSelection, SandboxTelemetrySnapshot, ShardedWorkerConfig,
     WorkerPollRequest, WorkerPollResponse, WslRuntime, WslRuntimeConfig,
@@ -582,7 +583,9 @@ pub async fn start_dev_server(
         RuntimeBackendKind::Firecracker
         | RuntimeBackendKind::AppleVz
         | RuntimeBackendKind::Wsl
-        | RuntimeBackendKind::GVisor => vec![backend_kind.isolation_class()],
+        | RuntimeBackendKind::GVisor
+        | RuntimeBackendKind::Crun
+        | RuntimeBackendKind::Isolate => vec![backend_kind.isolation_class()],
     };
     let local_capabilities = match backend_kind {
         RuntimeBackendKind::InMemory
@@ -595,7 +598,9 @@ pub async fn start_dev_server(
         RuntimeBackendKind::Firecracker
         | RuntimeBackendKind::AppleVz
         | RuntimeBackendKind::Wsl
-        | RuntimeBackendKind::GVisor => backend_kind.default_capabilities(false),
+        | RuntimeBackendKind::GVisor
+        | RuntimeBackendKind::Crun
+        | RuntimeBackendKind::Isolate => backend_kind.default_capabilities(false),
     };
     let mut worker_config = ShardedWorkerConfig {
         node_id: options.node_id.clone(),
@@ -932,6 +937,46 @@ fn build_managed_runtime(
                 ManagedRuntime::GVisor(Box::new(GVisorRuntime::new(cfg))),
                 None,
             ))
+        }
+        RuntimeBackendKind::Crun => {
+            let default_rootfs = env::var_os("MABOX_ROOTFS_DIR")
+                .map(PathBuf::from)
+                .or_else(|| host_report.linux_ns.rootfs_dir.clone())
+                .unwrap_or_else(|| options.state_dir.join("rootfs"));
+            let mut cfg = CrunRuntimeConfig::new(options.state_dir.join("crun"), default_rootfs);
+            if let Some(bin) = env::var_os("MABOX_CRUN_BIN") {
+                cfg = cfg.with_crun_bin(PathBuf::from(bin));
+            }
+            cfg.local_dev = true;
+            let runtime = CrunRuntime::new(cfg)
+                .map_err(|err| io::Error::other(format!("failed to initialize crun: {err}")))?;
+            Ok((ManagedRuntime::Crun(Box::new(runtime)), None))
+        }
+        RuntimeBackendKind::Isolate => {
+            let engine = if let Some(preferred) = options.runtime.preferred_isolate_engine() {
+                preferred
+            } else if let Ok(raw) = env::var("MABOX_ISOLATE_ENGINE")
+                && !raw.trim().is_empty()
+            {
+                IsolateEngineKind::parse(Some(&raw))
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?
+            } else if host_report.isolate.wasmtime_available {
+                IsolateEngineKind::Wasmtime
+            } else if host_report.isolate.workerd_available {
+                IsolateEngineKind::Workerd
+            } else {
+                IsolateEngineKind::Wasmtime
+            };
+            let mut cfg = IsolateRuntimeConfig::new(options.state_dir.join("isolate"), engine);
+            if let Some(bin) = env::var_os("MABOX_WASMTIME_BIN") {
+                cfg = cfg.with_wasmtime_bin(PathBuf::from(bin));
+            }
+            if let Some(bin) = env::var_os("MABOX_WORKERD_BIN") {
+                cfg = cfg.with_workerd_bin(PathBuf::from(bin));
+            }
+            let runtime = IsolateRuntime::new(cfg)
+                .map_err(|err| io::Error::other(format!("failed to initialize isolate: {err}")))?;
+            Ok((ManagedRuntime::Isolate(Box::new(runtime)), None))
         }
         RuntimeBackendKind::LinuxNamespace => {
             let rootfs = host_report.linux_ns.rootfs_dir.clone().ok_or_else(|| {

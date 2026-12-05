@@ -30,23 +30,26 @@ use mabox_core::{
     IsolationClass, RuntimeCapability, SandboxId, SandboxSpec, normalize_isolation_classes,
     normalize_runtime_capabilities, parse_allowed_cloud_isolation_classes,
 };
+use mabox_proxy::ingress_tunnel::SandboxIngressTarget;
 use mabox_storage::GcReport;
 use mabox_uffd::is_supported as uffd_is_supported;
 use serde::{Deserialize, Serialize};
 
 use super::{
     ActiveExecProcess, AppleVzCapabilities, AppleVzRuntime, AppleVzRuntimeError, CheckpointRef,
-    ContainerCapabilities, ContainerRuntime, ContainerRuntimeError, CrunCapabilities, ExecRequest,
-    ExecSignal, FirecrackerExecHandle, FirecrackerRuntime, FirecrackerRuntimeError,
-    GVisorExecHandle, GVisorRuntime, GVisorRuntimeError, GuestArchiveStats, GuestDirEntry,
-    GuestExecResult, GuestExecSignalResult, GuestFileData, GuestOutputStream, GuestPathStat,
-    HostCapabilities, HostMemoryInfo, InMemoryExecHandle, InMemoryRuntime, InMemoryRuntimeError,
-    IsolateCapabilities, LazyMemoryCapabilities, LinuxNamespaceCapabilities, LinuxNamespaceError,
-    LinuxNamespaceRuntime, ReattachReport, RuntimeControl, SandboxTelemetrySnapshot,
-    TemplateBuildOutcome, UpgradeDrainReport, VzExecHandle, WslCapabilities, WslRuntime,
-    WslRuntimeError, probe_apple_vz_capabilities, probe_container_capabilities,
-    probe_crun_capabilities, probe_host_capabilities, probe_isolate_capabilities,
-    probe_lazy_memory_capabilities, probe_linux_namespace_capabilities, probe_wsl_capabilities,
+    ContainerCapabilities, ContainerRuntime, ContainerRuntimeError, CrunCapabilities,
+    CrunExecHandle, CrunRuntime, CrunRuntimeError, ExecRequest, ExecSignal, FirecrackerExecHandle,
+    FirecrackerRuntime, FirecrackerRuntimeError, GVisorExecHandle, GVisorRuntime,
+    GVisorRuntimeError, GuestArchiveStats, GuestDirEntry, GuestExecResult, GuestExecSignalResult,
+    GuestFileData, GuestOutputStream, GuestPathStat, HostCapabilities, HostMemoryInfo,
+    InMemoryExecHandle, InMemoryRuntime, InMemoryRuntimeError, IsolateCapabilities,
+    IsolateEngineKind, IsolateRuntime, IsolateRuntimeError, LazyMemoryCapabilities,
+    LinuxNamespaceCapabilities, LinuxNamespaceError, LinuxNamespaceRuntime, ReattachReport,
+    RuntimeControl, SandboxTelemetrySnapshot, TemplateBuildOutcome, UpgradeDrainReport,
+    VzExecHandle, WslCapabilities, WslRuntime, WslRuntimeError, probe_apple_vz_capabilities,
+    probe_container_capabilities, probe_crun_capabilities, probe_host_capabilities,
+    probe_isolate_capabilities, probe_lazy_memory_capabilities, probe_linux_namespace_capabilities,
+    probe_wsl_capabilities,
 };
 
 static NEXT_HANDLE_RPC_ID: AtomicU64 = AtomicU64::new(1_000_000);
@@ -63,6 +66,8 @@ pub enum RuntimeBackendKind {
     AppleVz,
     #[serde(rename = "gvisor")]
     GVisor,
+    Crun,
+    Isolate,
     LinuxNamespace,
     Wsl,
     Container,
@@ -76,7 +81,10 @@ impl RuntimeBackendKind {
         match self {
             Self::Firecracker | Self::AppleVz | Self::Wsl => IsolationClass::MicroVm,
             Self::GVisor => IsolationClass::UserKernel,
-            Self::LinuxNamespace | Self::Container | Self::InMemory => IsolationClass::Container,
+            Self::Crun | Self::LinuxNamespace | Self::Container | Self::InMemory => {
+                IsolationClass::Container
+            }
+            Self::Isolate => IsolationClass::Isolate,
         }
     }
 
@@ -108,13 +116,14 @@ impl RuntimeBackendKind {
                 RuntimeCapability::SubCoreCpu,
                 RuntimeCapability::TapNetworking,
             ],
-            Self::LinuxNamespace | Self::Container => vec![
+            Self::Crun | Self::LinuxNamespace | Self::Container => vec![
                 RuntimeCapability::InvokeHttp,
                 RuntimeCapability::PosixExec,
                 RuntimeCapability::FilesystemRpc,
                 RuntimeCapability::Pty,
                 RuntimeCapability::SubCoreCpu,
             ],
+            Self::Isolate => vec![RuntimeCapability::InvokeHttp, RuntimeCapability::SubCoreCpu],
             Self::InMemory => vec![
                 RuntimeCapability::InvokeHttp,
                 RuntimeCapability::PosixExec,
@@ -122,7 +131,12 @@ impl RuntimeBackendKind {
                 RuntimeCapability::SubCoreCpu,
             ],
         };
-        if has_gpu && matches!(self, Self::GVisor | Self::LinuxNamespace | Self::Container) {
+        if has_gpu
+            && matches!(
+                self,
+                Self::GVisor | Self::Crun | Self::LinuxNamespace | Self::Container
+            )
+        {
             caps.push(RuntimeCapability::GpuNvidia);
         }
         normalize_runtime_capabilities(caps)
@@ -135,6 +149,8 @@ impl fmt::Display for RuntimeBackendKind {
             Self::Firecracker => formatter.write_str("firecracker"),
             Self::AppleVz => formatter.write_str("apple-vz"),
             Self::GVisor => formatter.write_str("gvisor"),
+            Self::Crun => formatter.write_str("crun"),
+            Self::Isolate => formatter.write_str("isolate"),
             Self::LinuxNamespace => formatter.write_str("linux-ns"),
             Self::Wsl => formatter.write_str("wsl"),
             Self::Container => formatter.write_str("container"),
@@ -227,6 +243,10 @@ pub enum RuntimeSelection {
     Firecracker,
     AppleVz,
     GVisor,
+    Crun,
+    Isolate,
+    Wasmtime,
+    Workerd,
     LinuxNamespace,
     Wsl,
     Container,
@@ -235,7 +255,8 @@ pub enum RuntimeSelection {
 
 impl RuntimeSelection {
     /// Parses a `MABOX_RUNTIME` or `--runtime` string (`auto`, `firecracker`,
-    /// `apple-vz`, `gvisor`, `linux-ns`, `wsl`, `container`, `in-memory`).
+    /// `apple-vz`, `gvisor`, `crun`, `isolate`, `wasmtime`, `workerd`,
+    /// `linux-ns`, `wsl`, `container`, `in-memory`).
     ///
     /// # Errors
     ///
@@ -249,13 +270,28 @@ impl RuntimeSelection {
             "firecracker" | "kvm" => Ok(Self::Firecracker),
             "apple-vz" | "apple_vz" | "vz" | "virtualization" => Ok(Self::AppleVz),
             "gvisor" | "runsc" => Ok(Self::GVisor),
+            "crun" => Ok(Self::Crun),
+            "isolate" => Ok(Self::Isolate),
+            "wasmtime" | "wasm" | "wasi" => Ok(Self::Wasmtime),
+            "workerd" | "workers" => Ok(Self::Workerd),
             "linux-ns" | "linux_ns" | "namespace" | "ns" => Ok(Self::LinuxNamespace),
             "wsl" | "wsl2" | "hyperv" | "hyper-v" => Ok(Self::Wsl),
             "container" | "docker" | "podman" => Ok(Self::Container),
             "in-memory" | "in_memory" | "memory" => Ok(Self::InMemory),
             other => Err(format!(
-                "unsupported runtime {other:?}; use auto, firecracker, apple-vz, gvisor, linux-ns, wsl, container, or in-memory"
+                "unsupported runtime {other:?}; use auto, firecracker, apple-vz, gvisor, crun, isolate, wasmtime, workerd, linux-ns, wsl, container, or in-memory"
             )),
+        }
+    }
+
+    /// Returns the explicit L0 isolate engine if the user selected `wasmtime`
+    /// or `workerd` directly.
+    #[must_use]
+    pub const fn preferred_isolate_engine(self) -> Option<IsolateEngineKind> {
+        match self {
+            Self::Wasmtime => Some(IsolateEngineKind::Wasmtime),
+            Self::Workerd => Some(IsolateEngineKind::Workerd),
+            _ => None,
         }
     }
 
@@ -325,6 +361,7 @@ impl RuntimeSelection {
             let allows_micro_vm = allowed.contains(&IsolationClass::MicroVm);
             let allows_user_kernel = allowed.contains(&IsolationClass::UserKernel);
             let allows_container = allowed.contains(&IsolationClass::Container);
+            let allows_isolate = allowed.contains(&IsolationClass::Isolate);
             let container_gate = policy.container_gate_satisfied();
 
             return match self {
@@ -339,8 +376,12 @@ impl RuntimeSelection {
                         Ok(RuntimeBackendKind::AppleVz)
                     } else if allows_user_kernel && report.gvisor.available {
                         Ok(RuntimeBackendKind::GVisor)
+                    } else if allows_container && container_gate && report.crun.supported {
+                        Ok(RuntimeBackendKind::Crun)
                     } else if allows_container && container_gate && report.linux_ns.available {
                         Ok(RuntimeBackendKind::LinuxNamespace)
+                    } else if allows_isolate && report.isolate.any_available() {
+                        Ok(RuntimeBackendKind::Isolate)
                     } else {
                         Err(
                             "cloud mode requires an allowed isolated runtime (default: Linux KVM /dev/kvm + Firecracker); weaker or unauthorized fallbacks are forbidden"
@@ -395,6 +436,52 @@ impl RuntimeSelection {
                         ))
                     }
                 }
+                Self::Crun => {
+                    if !allows_container {
+                        return Err(
+                            "cloud mode forbids crun (container) unless MABOX_ALLOWED_CLOUD_ISOLATION_CLASSES includes container"
+                                .to_owned(),
+                        );
+                    }
+                    if !container_gate {
+                        return Err(
+                            "cloud mode forbids crun (container) without MABOX_TRUSTED_INTERNAL_CLUSTER=true or MABOX_TRUSTED_TENANT_SCOPE=<tenant>"
+                                .to_owned(),
+                        );
+                    }
+                    if report.crun.supported {
+                        Ok(RuntimeBackendKind::Crun)
+                    } else {
+                        let detail = report
+                            .crun
+                            .detail
+                            .as_deref()
+                            .unwrap_or("daemonless crun binary is unavailable");
+                        Err(format!(
+                            "cloud crun runtime requested but unavailable ({detail})"
+                        ))
+                    }
+                }
+                Self::Isolate | Self::Wasmtime | Self::Workerd => {
+                    if !allows_isolate {
+                        return Err(
+                            "cloud mode forbids isolate (wasmtime/workerd) unless MABOX_ALLOWED_CLOUD_ISOLATION_CLASSES includes isolate"
+                                .to_owned(),
+                        );
+                    }
+                    let ready = match self {
+                        Self::Wasmtime => report.isolate.wasmtime_available,
+                        Self::Workerd => report.isolate.workerd_available,
+                        _ => report.isolate.any_available(),
+                    };
+                    if ready {
+                        Ok(RuntimeBackendKind::Isolate)
+                    } else {
+                        Err(format!(
+                            "cloud isolate runtime ({self:?}) requested but neither wasmtime nor workerd is available"
+                        ))
+                    }
+                }
                 Self::LinuxNamespace => {
                     if !allows_container {
                         return Err(
@@ -422,7 +509,7 @@ impl RuntimeSelection {
                     }
                 }
                 Self::Container => Err(
-                    "cloud mode unconditionally forbids Docker/Podman container daemon runtime; use Firecracker, gVisor, or trusted daemonless linux-ns"
+                    "cloud mode unconditionally forbids Docker/Podman container daemon runtime; use Firecracker, gVisor, trusted daemonless crun/linux-ns, or isolate"
                         .to_owned(),
                 ),
                 Self::AppleVz | Self::Wsl | Self::InMemory => Err(format!(
@@ -472,6 +559,32 @@ impl RuntimeSelection {
                         .unwrap_or("gVisor runsc binary is unavailable");
                     Err(format!(
                         "gvisor runtime requested but unavailable ({detail})"
+                    ))
+                }
+            }
+            Self::Crun => {
+                if report.crun.supported {
+                    Ok(RuntimeBackendKind::Crun)
+                } else {
+                    let detail = report
+                        .crun
+                        .detail
+                        .as_deref()
+                        .unwrap_or("daemonless crun binary is unavailable");
+                    Err(format!("crun runtime requested but unavailable ({detail})"))
+                }
+            }
+            Self::Isolate | Self::Wasmtime | Self::Workerd => {
+                let ready = match self {
+                    Self::Wasmtime => report.isolate.wasmtime_available,
+                    Self::Workerd => report.isolate.workerd_available,
+                    _ => report.isolate.any_available(),
+                };
+                if ready {
+                    Ok(RuntimeBackendKind::Isolate)
+                } else {
+                    Err(format!(
+                        "isolate runtime ({self:?}) requested but matching binary (`wasmtime`/`workerd`) was not found in PATH"
                     ))
                 }
             }
@@ -881,6 +994,8 @@ pub enum ManagedRuntimeError {
     Firecracker(FirecrackerRuntimeError),
     AppleVz(AppleVzRuntimeError),
     GVisor(GVisorRuntimeError),
+    Crun(CrunRuntimeError),
+    Isolate(IsolateRuntimeError),
     LinuxNamespace(LinuxNamespaceError),
     Wsl(WslRuntimeError),
     Container(ContainerRuntimeError),
@@ -893,6 +1008,8 @@ impl fmt::Display for ManagedRuntimeError {
             Self::Firecracker(error) => error.fmt(formatter),
             Self::AppleVz(error) => error.fmt(formatter),
             Self::GVisor(error) => error.fmt(formatter),
+            Self::Crun(error) => error.fmt(formatter),
+            Self::Isolate(error) => error.fmt(formatter),
             Self::LinuxNamespace(error) => error.fmt(formatter),
             Self::Wsl(error) => error.fmt(formatter),
             Self::Container(error) => error.fmt(formatter),
@@ -903,14 +1020,17 @@ impl fmt::Display for ManagedRuntimeError {
 
 impl std::error::Error for ManagedRuntimeError {}
 
-/// Runtime dispatcher unifying cloud Firecracker, gVisor (`runsc`), OS-native
-/// local runtimes (`AppleVz`, `LinuxNamespace`, `Wsl`), optional `Container`,
-/// and `InMemory` behind the exact same [`RuntimeControl`] contract.
+/// Runtime dispatcher unifying cloud Firecracker, gVisor (`runsc`), daemonless
+/// `crun`, L0 `Isolate` (`wasmtime`/`workerd`), OS-native local runtimes
+/// (`AppleVz`, `LinuxNamespace`, `Wsl`), optional `Container`, and `InMemory`
+/// behind the exact same [`RuntimeControl`] contract.
 #[derive(Debug)]
 pub enum ManagedRuntime {
     Firecracker(Box<FirecrackerRuntime>),
     AppleVz(Box<AppleVzRuntime>),
     GVisor(Box<GVisorRuntime>),
+    Crun(Box<CrunRuntime>),
+    Isolate(Box<IsolateRuntime>),
     LinuxNamespace(Box<LinuxNamespaceRuntime>),
     Wsl(Box<WslRuntime>),
     Container(Box<ContainerRuntime>),
@@ -925,6 +1045,7 @@ pub enum ConcurrentExecHandle {
     Firecracker(FirecrackerExecHandle),
     AppleVz(VzExecHandle),
     GVisor(GVisorExecHandle),
+    Crun(CrunExecHandle),
     InMemory(InMemoryExecHandle),
 }
 
@@ -961,6 +1082,9 @@ impl ConcurrentExecHandle {
             Self::GVisor(handle) => handle
                 .exec_streaming(request, exec_id, on_chunk)
                 .map_err(ManagedRuntimeError::GVisor),
+            Self::Crun(handle) => handle
+                .exec_streaming(request, exec_id, on_chunk)
+                .map_err(ManagedRuntimeError::Crun),
             Self::InMemory(handle) => handle
                 .exec_streaming(request, exec_id, on_chunk)
                 .map_err(ManagedRuntimeError::InMemory),
@@ -989,6 +1113,9 @@ impl ConcurrentExecHandle {
             Self::GVisor(handle) => handle
                 .signal_exec(target_request_id, exec_id, signal)
                 .map_err(ManagedRuntimeError::GVisor),
+            Self::Crun(handle) => handle
+                .signal_exec(target_request_id, exec_id, signal)
+                .map_err(ManagedRuntimeError::Crun),
             Self::InMemory(handle) => handle
                 .signal_exec(target_request_id, exec_id, signal)
                 .map_err(ManagedRuntimeError::InMemory),
@@ -1010,6 +1137,7 @@ impl ConcurrentExecHandle {
                 .list_processes(rpc_id)
                 .map_err(ManagedRuntimeError::AppleVz),
             Self::GVisor(handle) => handle.list_processes().map_err(ManagedRuntimeError::GVisor),
+            Self::Crun(handle) => handle.list_processes().map_err(ManagedRuntimeError::Crun),
             Self::InMemory(handle) => handle
                 .list_processes()
                 .map_err(ManagedRuntimeError::InMemory),
@@ -1037,6 +1165,9 @@ impl ConcurrentExecHandle {
             Self::GVisor(handle) => handle
                 .read_file(path, max_bytes)
                 .map_err(ManagedRuntimeError::GVisor),
+            Self::Crun(handle) => handle
+                .read_file(path, max_bytes)
+                .map_err(ManagedRuntimeError::Crun),
             Self::InMemory(handle) => handle
                 .read_file(path, max_bytes)
                 .map_err(ManagedRuntimeError::InMemory),
@@ -1066,6 +1197,9 @@ impl ConcurrentExecHandle {
             Self::GVisor(handle) => handle
                 .write_file(path, data, mode, create_parents)
                 .map_err(ManagedRuntimeError::GVisor),
+            Self::Crun(handle) => handle
+                .write_file_with_mode(path, &data, mode, create_parents)
+                .map_err(ManagedRuntimeError::Crun),
             Self::InMemory(handle) => handle
                 .write_file(path, data, mode, create_parents)
                 .map_err(ManagedRuntimeError::InMemory),
@@ -1087,6 +1221,7 @@ impl ConcurrentExecHandle {
                 .stat_path(rpc_id, path)
                 .map_err(ManagedRuntimeError::AppleVz),
             Self::GVisor(handle) => handle.stat_path(path).map_err(ManagedRuntimeError::GVisor),
+            Self::Crun(handle) => handle.stat_path(path).map_err(ManagedRuntimeError::Crun),
             Self::InMemory(handle) => handle
                 .stat_path(path)
                 .map_err(ManagedRuntimeError::InMemory),
@@ -1108,6 +1243,7 @@ impl ConcurrentExecHandle {
                 .list_dir(rpc_id, path)
                 .map_err(ManagedRuntimeError::AppleVz),
             Self::GVisor(handle) => handle.list_dir(path).map_err(ManagedRuntimeError::GVisor),
+            Self::Crun(handle) => handle.list_dir(path).map_err(ManagedRuntimeError::Crun),
             Self::InMemory(handle) => handle.list_dir(path).map_err(ManagedRuntimeError::InMemory),
         }
     }
@@ -1134,6 +1270,9 @@ impl ConcurrentExecHandle {
             Self::GVisor(handle) => handle
                 .archive_download(path, max_bytes, on_chunk)
                 .map_err(ManagedRuntimeError::GVisor),
+            Self::Crun(handle) => handle
+                .archive_download(path, max_bytes, on_chunk)
+                .map_err(ManagedRuntimeError::Crun),
             Self::InMemory(handle) => handle
                 .archive_download(path, max_bytes, on_chunk)
                 .map_err(ManagedRuntimeError::InMemory),
@@ -1163,6 +1302,9 @@ impl ConcurrentExecHandle {
             Self::GVisor(handle) => handle
                 .archive_upload(dest_dir, create_parents, max_bytes, reader)
                 .map_err(ManagedRuntimeError::GVisor),
+            Self::Crun(handle) => handle
+                .archive_upload(dest_dir, create_parents, max_bytes, reader)
+                .map_err(ManagedRuntimeError::Crun),
             Self::InMemory(handle) => handle
                 .archive_upload(dest_dir, create_parents, max_bytes, reader)
                 .map_err(ManagedRuntimeError::InMemory),
@@ -1178,6 +1320,8 @@ impl ManagedRuntime {
             Self::Firecracker(_) => RuntimeBackendKind::Firecracker,
             Self::AppleVz(_) => RuntimeBackendKind::AppleVz,
             Self::GVisor(_) => RuntimeBackendKind::GVisor,
+            Self::Crun(_) => RuntimeBackendKind::Crun,
+            Self::Isolate(_) => RuntimeBackendKind::Isolate,
             Self::LinuxNamespace(_) => RuntimeBackendKind::LinuxNamespace,
             Self::Wsl(_) => RuntimeBackendKind::Wsl,
             Self::Container(_) => RuntimeBackendKind::Container,
@@ -1217,6 +1361,12 @@ impl ManagedRuntime {
             Self::GVisor(runtime) => runtime
                 .cleanup_orphaned_sandboxes()
                 .map_err(ManagedRuntimeError::GVisor),
+            Self::Crun(runtime) => runtime
+                .cleanup_orphaned_sandboxes()
+                .map_err(ManagedRuntimeError::Crun),
+            Self::Isolate(runtime) => runtime
+                .cleanup_orphaned_isolates()
+                .map_err(ManagedRuntimeError::Isolate),
             Self::LinuxNamespace(runtime) => runtime
                 .cleanup_orphaned_processes()
                 .map_err(ManagedRuntimeError::LinuxNamespace),
@@ -1258,6 +1408,8 @@ impl ManagedRuntime {
                 .map_err(ManagedRuntimeError::Firecracker),
             Self::AppleVz(_)
             | Self::GVisor(_)
+            | Self::Crun(_)
+            | Self::Isolate(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::Container(_)
@@ -1272,6 +1424,8 @@ impl ManagedRuntime {
             Self::Firecracker(runtime) => runtime.prepare_for_upgrade(),
             Self::AppleVz(_)
             | Self::GVisor(_)
+            | Self::Crun(_)
+            | Self::Isolate(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::Container(_)
@@ -1285,10 +1439,10 @@ impl ManagedRuntime {
             Self::Firecracker(runtime) => runtime.take_last_telemetry(id),
             Self::AppleVz(runtime) => runtime.take_last_telemetry(id),
             Self::GVisor(runtime) => runtime.take_last_telemetry(id),
+            Self::Crun(_) | Self::Isolate(_) | Self::InMemory(_) => None,
             Self::LinuxNamespace(runtime) => runtime.take_last_telemetry(id),
             Self::Wsl(runtime) => runtime.take_last_telemetry(id),
             Self::Container(runtime) => runtime.take_last_telemetry(id),
-            Self::InMemory(_) => None,
         }
     }
 
@@ -1299,6 +1453,8 @@ impl ManagedRuntime {
             Self::Firecracker(runtime) => runtime.take_last_checkpoint_upload_pending(id),
             Self::AppleVz(_)
             | Self::GVisor(_)
+            | Self::Crun(_)
+            | Self::Isolate(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::Container(_)
@@ -1314,6 +1470,8 @@ impl ManagedRuntime {
             Self::Firecracker(runtime) => runtime.shared_upload_manager(),
             Self::AppleVz(_)
             | Self::GVisor(_)
+            | Self::Crun(_)
+            | Self::Isolate(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::Container(_)
@@ -1328,6 +1486,8 @@ impl ManagedRuntime {
         match self {
             Self::Firecracker(runtime) => Some(runtime.storage().clone()),
             Self::GVisor(runtime) => Some(runtime.storage().clone()),
+            Self::Crun(runtime) => Some(runtime.storage().clone()),
+            Self::Isolate(runtime) => Some(runtime.storage().clone()),
             Self::AppleVz(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
@@ -1352,6 +1512,8 @@ impl ManagedRuntime {
                 .map_err(ManagedRuntimeError::Firecracker),
             Self::AppleVz(_)
             | Self::GVisor(_)
+            | Self::Crun(_)
+            | Self::Isolate(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::Container(_)
@@ -1365,6 +1527,8 @@ impl ManagedRuntime {
             Self::Firecracker(runtime) => runtime.reclaim_memory_under_pressure(),
             Self::AppleVz(runtime) => runtime.reclaim_memory_under_pressure(),
             Self::GVisor(_)
+            | Self::Crun(_)
+            | Self::Isolate(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::Container(_)
@@ -1387,6 +1551,8 @@ impl ManagedRuntime {
                 .map_err(ManagedRuntimeError::AppleVz),
             Self::Firecracker(_)
             | Self::GVisor(_)
+            | Self::Crun(_)
+            | Self::Isolate(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::Container(_)
@@ -1418,11 +1584,17 @@ impl ManagedRuntime {
                 .exec_handle(id)
                 .map(|handle| Some(ConcurrentExecHandle::GVisor(handle)))
                 .map_err(ManagedRuntimeError::GVisor),
+            Self::Crun(runtime) => runtime
+                .exec_handle(id)
+                .map(|handle| Some(ConcurrentExecHandle::Crun(handle)))
+                .map_err(ManagedRuntimeError::Crun),
             Self::InMemory(runtime) => runtime
                 .exec_handle(id)
                 .map(|handle| Some(ConcurrentExecHandle::InMemory(handle)))
                 .map_err(ManagedRuntimeError::InMemory),
-            Self::LinuxNamespace(_) | Self::Wsl(_) | Self::Container(_) => Ok(None),
+            Self::Isolate(_) | Self::LinuxNamespace(_) | Self::Wsl(_) | Self::Container(_) => {
+                Ok(None)
+            }
         }
     }
 
@@ -1443,6 +1615,8 @@ impl ManagedRuntime {
                 .map_err(ManagedRuntimeError::AppleVz),
             Self::Firecracker(_)
             | Self::GVisor(_)
+            | Self::Crun(_)
+            | Self::Isolate(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::Container(_)
@@ -1459,6 +1633,8 @@ impl ManagedRuntime {
             Self::Firecracker(runtime) => Some(runtime.host_runtime_compat().compat_class_id),
             Self::AppleVz(_)
             | Self::GVisor(_)
+            | Self::Crun(_)
+            | Self::Isolate(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::Container(_)
@@ -1475,6 +1651,8 @@ impl ManagedRuntime {
             Self::Firecracker(runtime) => Some(runtime.storage().clone()),
             Self::AppleVz(runtime) => Some(runtime.storage().clone()),
             Self::GVisor(runtime) => Some(runtime.storage().clone()),
+            Self::Crun(runtime) => Some(runtime.storage().clone()),
+            Self::Isolate(runtime) => Some(runtime.storage().clone()),
             Self::LinuxNamespace(runtime) => Some(runtime.storage().clone()),
             Self::Wsl(runtime) => Some(runtime.storage().clone()),
             Self::Container(_) | Self::InMemory(_) => None,
@@ -1489,6 +1667,8 @@ impl ManagedRuntime {
             Self::Firecracker(runtime) => runtime.shared_tap_pool(),
             Self::AppleVz(_)
             | Self::GVisor(_)
+            | Self::Crun(_)
+            | Self::Isolate(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::Container(_)
@@ -1504,6 +1684,8 @@ impl ManagedRuntime {
             Self::Firecracker(runtime) => Some(runtime.storage().root().to_path_buf()),
             Self::AppleVz(runtime) => Some(runtime.storage().root().to_path_buf()),
             Self::GVisor(runtime) => Some(runtime.storage().root().to_path_buf()),
+            Self::Crun(runtime) => Some(runtime.storage().root().to_path_buf()),
+            Self::Isolate(runtime) => Some(runtime.storage().root().to_path_buf()),
             Self::LinuxNamespace(runtime) => Some(runtime.storage().root().to_path_buf()),
             Self::Wsl(runtime) => Some(runtime.storage().root().to_path_buf()),
             Self::Container(_) | Self::InMemory(_) => None,
@@ -1521,6 +1703,8 @@ impl ManagedRuntime {
                 .map(|work_dir| work_dir.join("checkpoints")),
             Self::Firecracker(_)
             | Self::GVisor(_)
+            | Self::Crun(_)
+            | Self::Isolate(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::Container(_)
@@ -1548,6 +1732,16 @@ impl ManagedRuntime {
                     ManagedRuntimeError::GVisor(GVisorRuntimeError::Storage(error))
                 })
             }
+            Self::Crun(runtime) => runtime
+                .storage()
+                .gc(now)
+                .map(Some)
+                .map_err(|error| ManagedRuntimeError::Crun(CrunRuntimeError::Storage(error))),
+            Self::Isolate(runtime) => runtime.storage().gc(now).map(Some).map_err(|error| {
+                ManagedRuntimeError::Isolate(IsolateRuntimeError::Io(io::Error::other(
+                    error.to_string(),
+                )))
+            }),
             Self::LinuxNamespace(runtime) => runtime.storage().gc(now).map(Some).map_err(|error| {
                 ManagedRuntimeError::LinuxNamespace(LinuxNamespaceError::Storage(error))
             }),
@@ -1578,6 +1772,7 @@ impl ManagedRuntime {
                 .remove_checkpoint(source_sandbox, checkpoint_id)
                 .map(|()| None)
                 .map_err(ManagedRuntimeError::GVisor),
+            Self::Crun(_) | Self::Isolate(_) => Ok(None),
             Self::LinuxNamespace(runtime) => runtime
                 .remove_checkpoint(source_sandbox, checkpoint_id)
                 .map_err(ManagedRuntimeError::LinuxNamespace),
@@ -1613,7 +1808,7 @@ impl ManagedRuntime {
             Self::AppleVz(runtime) => runtime
                 .remove_volume(volume_id)
                 .map_err(ManagedRuntimeError::AppleVz),
-            Self::GVisor(_) => Ok(None),
+            Self::GVisor(_) | Self::Crun(_) | Self::Isolate(_) => Ok(None),
             Self::LinuxNamespace(runtime) => runtime
                 .remove_volume(volume_id)
                 .map_err(ManagedRuntimeError::LinuxNamespace),
@@ -1639,6 +1834,8 @@ impl ManagedRuntime {
             Self::Firecracker(runtime) => runtime.take_last_volume_syncs(id),
             Self::AppleVz(_)
             | Self::GVisor(_)
+            | Self::Crun(_)
+            | Self::Isolate(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::Container(_)
@@ -1654,6 +1851,8 @@ impl ManagedRuntime {
             Self::Firecracker(runtime) => runtime.drain_completed_async_volume_syncs(),
             Self::AppleVz(_)
             | Self::GVisor(_)
+            | Self::Crun(_)
+            | Self::Isolate(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::Container(_)
@@ -1677,6 +1876,8 @@ impl ManagedRuntime {
             Self::Firecracker(_)
             | Self::AppleVz(_)
             | Self::GVisor(_)
+            | Self::Crun(_)
+            | Self::Isolate(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::InMemory(_) => None,
@@ -1742,6 +1943,14 @@ impl ManagedRuntime {
             Self::GVisor(_) => Err(ManagedRuntimeError::GVisor(
                 GVisorRuntimeError::Unsupported("build_template"),
             )),
+            Self::Crun(_) => Err(ManagedRuntimeError::Crun(
+                CrunRuntimeError::UnsupportedOperation("build_template".to_owned()),
+            )),
+            Self::Isolate(_) => Err(ManagedRuntimeError::Isolate(
+                IsolateRuntimeError::UnsupportedCapability(
+                    "isolate runtime does not support build_template".to_owned(),
+                ),
+            )),
             Self::Wsl(_) => Err(ManagedRuntimeError::Wsl(WslRuntimeError::CommandFailed(
                 "template builds on Windows require WSL2 Firecracker or --runtime container"
                     .to_owned(),
@@ -1757,6 +1966,29 @@ impl ManagedRuntime {
             Self::Firecracker(runtime) => runtime.sandbox_vsock_path(id),
             Self::AppleVz(_)
             | Self::GVisor(_)
+            | Self::Crun(_)
+            | Self::Isolate(_)
+            | Self::LinuxNamespace(_)
+            | Self::Wsl(_)
+            | Self::Container(_)
+            | Self::InMemory(_) => None,
+        }
+    }
+
+    /// Returns the live [`SandboxIngressTarget`] (`FirecrackerVsock` or L0
+    /// `Isolate` `FixedTcp`) for registering `id` in `WorkerIngressRegistry`.
+    #[must_use]
+    pub fn sandbox_ingress_target(&self, id: &SandboxId) -> Option<SandboxIngressTarget> {
+        match self {
+            Self::Firecracker(runtime) => runtime
+                .sandbox_vsock_path(id)
+                .map(SandboxIngressTarget::firecracker_vsock),
+            Self::Isolate(runtime) => runtime
+                .ingress_endpoint(id)
+                .map(|endpoint| endpoint.ingress_target),
+            Self::AppleVz(_)
+            | Self::GVisor(_)
+            | Self::Crun(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::Container(_)
@@ -1779,6 +2011,10 @@ impl RuntimeControl for ManagedRuntime {
             Self::GVisor(runtime) => runtime
                 .launch(id, spec)
                 .map_err(ManagedRuntimeError::GVisor),
+            Self::Crun(runtime) => runtime.launch(id, spec).map_err(ManagedRuntimeError::Crun),
+            Self::Isolate(runtime) => runtime
+                .launch(id, spec)
+                .map_err(ManagedRuntimeError::Isolate),
             Self::LinuxNamespace(runtime) => runtime
                 .launch(id, spec)
                 .map_err(ManagedRuntimeError::LinuxNamespace),
@@ -1808,6 +2044,12 @@ impl RuntimeControl for ManagedRuntime {
             Self::GVisor(runtime) => runtime
                 .launch_with_policy(id, spec, policy)
                 .map_err(ManagedRuntimeError::GVisor),
+            Self::Crun(runtime) => runtime
+                .launch_with_policy(id, spec, policy)
+                .map_err(ManagedRuntimeError::Crun),
+            Self::Isolate(runtime) => runtime
+                .launch_with_policy(id, spec, policy)
+                .map_err(ManagedRuntimeError::Isolate),
             Self::LinuxNamespace(runtime) => runtime
                 .launch_with_policy(id, spec, policy)
                 .map_err(ManagedRuntimeError::LinuxNamespace),
@@ -1838,6 +2080,10 @@ impl RuntimeControl for ManagedRuntime {
             Self::GVisor(runtime) => runtime
                 .exec(id, request)
                 .map_err(ManagedRuntimeError::GVisor),
+            Self::Crun(runtime) => runtime.exec(id, request).map_err(ManagedRuntimeError::Crun),
+            Self::Isolate(runtime) => runtime
+                .exec(id, request)
+                .map_err(ManagedRuntimeError::Isolate),
             Self::LinuxNamespace(runtime) => runtime
                 .exec(id, request)
                 .map_err(ManagedRuntimeError::LinuxNamespace),
@@ -1858,6 +2104,8 @@ impl RuntimeControl for ManagedRuntime {
             }
             Self::AppleVz(runtime) => runtime.pause(id).map_err(ManagedRuntimeError::AppleVz),
             Self::GVisor(runtime) => runtime.pause(id).map_err(ManagedRuntimeError::GVisor),
+            Self::Crun(runtime) => runtime.pause(id).map_err(ManagedRuntimeError::Crun),
+            Self::Isolate(runtime) => runtime.pause(id).map_err(ManagedRuntimeError::Isolate),
             Self::LinuxNamespace(runtime) => runtime
                 .pause(id)
                 .map_err(ManagedRuntimeError::LinuxNamespace),
@@ -1878,6 +2126,12 @@ impl RuntimeControl for ManagedRuntime {
             Self::GVisor(runtime) => runtime
                 .snapshot(id, checkpoint)
                 .map_err(ManagedRuntimeError::GVisor),
+            Self::Crun(runtime) => runtime
+                .snapshot(id, checkpoint)
+                .map_err(ManagedRuntimeError::Crun),
+            Self::Isolate(runtime) => runtime
+                .snapshot(id, checkpoint)
+                .map_err(ManagedRuntimeError::Isolate),
             Self::LinuxNamespace(runtime) => runtime
                 .snapshot(id, checkpoint)
                 .map_err(ManagedRuntimeError::LinuxNamespace),
@@ -1904,6 +2158,12 @@ impl RuntimeControl for ManagedRuntime {
             Self::GVisor(runtime) => runtime
                 .restore(id, checkpoint)
                 .map_err(ManagedRuntimeError::GVisor),
+            Self::Crun(runtime) => runtime
+                .restore(id, checkpoint)
+                .map_err(ManagedRuntimeError::Crun),
+            Self::Isolate(runtime) => runtime
+                .restore(id, checkpoint)
+                .map_err(ManagedRuntimeError::Isolate),
             Self::LinuxNamespace(runtime) => runtime
                 .restore(id, checkpoint)
                 .map_err(ManagedRuntimeError::LinuxNamespace),
@@ -1935,6 +2195,12 @@ impl RuntimeControl for ManagedRuntime {
             Self::GVisor(runtime) => runtime
                 .restore_with_policy(id, checkpoint, policy)
                 .map_err(ManagedRuntimeError::GVisor),
+            Self::Crun(runtime) => runtime
+                .restore_with_policy(id, checkpoint, policy)
+                .map_err(ManagedRuntimeError::Crun),
+            Self::Isolate(runtime) => runtime
+                .restore_with_policy(id, checkpoint, policy)
+                .map_err(ManagedRuntimeError::Isolate),
             Self::LinuxNamespace(runtime) => runtime
                 .restore_with_policy(id, checkpoint, policy)
                 .map_err(ManagedRuntimeError::LinuxNamespace),
@@ -1966,6 +2232,12 @@ impl RuntimeControl for ManagedRuntime {
             Self::GVisor(runtime) => runtime
                 .restore_from(id, source_sandbox, checkpoint)
                 .map_err(ManagedRuntimeError::GVisor),
+            Self::Crun(runtime) => runtime
+                .restore_from(id, source_sandbox, checkpoint)
+                .map_err(ManagedRuntimeError::Crun),
+            Self::Isolate(runtime) => runtime
+                .restore_from(id, source_sandbox, checkpoint)
+                .map_err(ManagedRuntimeError::Isolate),
             Self::LinuxNamespace(runtime) => runtime
                 .restore_from(id, source_sandbox, checkpoint)
                 .map_err(ManagedRuntimeError::LinuxNamespace),
@@ -1998,6 +2270,12 @@ impl RuntimeControl for ManagedRuntime {
             Self::GVisor(runtime) => runtime
                 .restore_from_with_policy(id, source_sandbox, checkpoint, policy)
                 .map_err(ManagedRuntimeError::GVisor),
+            Self::Crun(runtime) => runtime
+                .restore_from_with_policy(id, source_sandbox, checkpoint, policy)
+                .map_err(ManagedRuntimeError::Crun),
+            Self::Isolate(runtime) => runtime
+                .restore_from_with_policy(id, source_sandbox, checkpoint, policy)
+                .map_err(ManagedRuntimeError::Isolate),
             Self::LinuxNamespace(runtime) => runtime
                 .restore_from_with_policy(id, source_sandbox, checkpoint, policy)
                 .map_err(ManagedRuntimeError::LinuxNamespace),
@@ -2031,6 +2309,12 @@ impl RuntimeControl for ManagedRuntime {
             Self::GVisor(runtime) => runtime
                 .restore_from_with_spec_and_policy(id, spec, source_sandbox, checkpoint, policy)
                 .map_err(ManagedRuntimeError::GVisor),
+            Self::Crun(runtime) => runtime
+                .restore_from_with_spec_and_policy(id, spec, source_sandbox, checkpoint, policy)
+                .map_err(ManagedRuntimeError::Crun),
+            Self::Isolate(runtime) => runtime
+                .restore_from_with_spec_and_policy(id, spec, source_sandbox, checkpoint, policy)
+                .map_err(ManagedRuntimeError::Isolate),
             Self::LinuxNamespace(runtime) => runtime
                 .restore_from_with_spec_and_policy(id, spec, source_sandbox, checkpoint, policy)
                 .map_err(ManagedRuntimeError::LinuxNamespace),
@@ -2053,6 +2337,8 @@ impl RuntimeControl for ManagedRuntime {
             }
             Self::AppleVz(runtime) => runtime.resume(id).map_err(ManagedRuntimeError::AppleVz),
             Self::GVisor(runtime) => runtime.resume(id).map_err(ManagedRuntimeError::GVisor),
+            Self::Crun(runtime) => runtime.resume(id).map_err(ManagedRuntimeError::Crun),
+            Self::Isolate(runtime) => runtime.resume(id).map_err(ManagedRuntimeError::Isolate),
             Self::LinuxNamespace(runtime) => runtime
                 .resume(id)
                 .map_err(ManagedRuntimeError::LinuxNamespace),
@@ -2069,6 +2355,8 @@ impl RuntimeControl for ManagedRuntime {
                 .map_err(ManagedRuntimeError::Firecracker),
             Self::AppleVz(runtime) => runtime.destroy(id).map_err(ManagedRuntimeError::AppleVz),
             Self::GVisor(runtime) => runtime.destroy(id).map_err(ManagedRuntimeError::GVisor),
+            Self::Crun(runtime) => runtime.destroy(id).map_err(ManagedRuntimeError::Crun),
+            Self::Isolate(runtime) => runtime.destroy(id).map_err(ManagedRuntimeError::Isolate),
             Self::LinuxNamespace(runtime) => runtime
                 .destroy(id)
                 .map_err(ManagedRuntimeError::LinuxNamespace),
@@ -2477,6 +2765,81 @@ Pages purgeable:                                9368.
                 .resolve_for_node_with_policy(&report, true, &gated_container)
                 .is_err(),
             "InMemory must remain forbidden in cloud mode"
+        );
+
+        // 4) Crun and Isolate (wasmtime/workerd) selection and cloud policy gates.
+        assert_eq!(
+            RuntimeSelection::parse(Some("crun")).expect("parse crun"),
+            RuntimeSelection::Crun
+        );
+        assert_eq!(
+            RuntimeSelection::parse(Some("isolate")).expect("parse isolate"),
+            RuntimeSelection::Isolate
+        );
+        assert_eq!(
+            RuntimeSelection::parse(Some("wasmtime")).expect("parse wasmtime"),
+            RuntimeSelection::Wasmtime
+        );
+        assert_eq!(
+            RuntimeSelection::parse(Some("workerd")).expect("parse workerd"),
+            RuntimeSelection::Workerd
+        );
+        assert_eq!(
+            RuntimeSelection::Workerd.preferred_isolate_engine(),
+            Some(IsolateEngineKind::Workerd)
+        );
+        report.crun = CrunCapabilities {
+            supported: true,
+            cgroup_v2: true,
+            crun_version: Some("crun 1.19".to_owned()),
+            detail: None,
+        };
+        assert!(
+            RuntimeSelection::Crun
+                .resolve_for_node_with_policy(&report, true, &ungated_container)
+                .is_err()
+        );
+        assert_eq!(
+            RuntimeSelection::Crun
+                .resolve_for_node_with_policy(&report, true, &gated_container)
+                .expect("scoped tenant allows daemonless crun"),
+            RuntimeBackendKind::Crun
+        );
+        assert_eq!(
+            RuntimeSelection::Auto
+                .resolve_for_node_with_policy(&report, true, &gated_container)
+                .expect("auto prefers crun over linux-ns when available"),
+            RuntimeBackendKind::Crun
+        );
+
+        report.isolate = IsolateCapabilities {
+            wasmtime_available: true,
+            wasmtime_version: Some("wasmtime 30.0".to_owned()),
+            workerd_available: true,
+            workerd_version: Some("workerd 1.2025".to_owned()),
+        };
+        assert!(
+            RuntimeSelection::Workerd
+                .resolve_for_node_with_policy(&report, true, &gated_container)
+                .is_err()
+        );
+        let isolate_policy = CloudRuntimePolicy {
+            allowed_classes: vec![IsolationClass::Isolate],
+            trusted_internal_cluster: false,
+            trusted_tenant_scope: None,
+            allow_cloud_apple_vz: false,
+        };
+        assert_eq!(
+            RuntimeSelection::Workerd
+                .resolve_for_node_with_policy(&report, true, &isolate_policy)
+                .expect("isolate policy allows workerd"),
+            RuntimeBackendKind::Isolate
+        );
+        assert_eq!(
+            RuntimeSelection::Auto
+                .resolve_for_node_with_policy(&report, true, &isolate_policy)
+                .expect("auto selects isolate when allowed"),
+            RuntimeBackendKind::Isolate
         );
     }
 }

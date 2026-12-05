@@ -2520,12 +2520,9 @@ async fn execute_command_dispatch<T: ControlTransport>(
                 && let Ok(sandbox_id) = SandboxId::new(dispatch.request.command.sandbox.clone())
             {
                 if event.observed == SandboxStateWire::Running {
-                    if let Some(vsock_path) = node.agent().runtime().sandbox_vsock_path(&sandbox_id)
+                    if let Some(target) = node.agent().runtime().sandbox_ingress_target(&sandbox_id)
                     {
-                        registry.register(
-                            dispatch.request.command.sandbox.clone(),
-                            SandboxIngressTarget::firecracker_vsock(vsock_path),
-                        );
+                        registry.register(dispatch.request.command.sandbox.clone(), target);
                     }
                 } else {
                     registry.unregister(&dispatch.request.command.sandbox);

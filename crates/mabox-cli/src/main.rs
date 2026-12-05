@@ -4529,6 +4529,27 @@ async fn cmd_shell(globals: &mut GlobalOpts, args: &[String]) -> Result<ExitCode
             let code = u8::try_from(status.code().unwrap_or(1).clamp(0, 255)).unwrap_or(1);
             Ok(ExitCode::from(code))
         }
+        RuntimeBackendKind::Crun => {
+            let crun = env::var("MABOX_CRUN_BIN").unwrap_or_else(|_| "crun".to_owned());
+            let mut cmd = Command::new(&crun);
+            cmd.arg("--root")
+                .arg(state_dir.join("crun/crun-state"))
+                .arg("exec")
+                .arg("-t");
+            if let Some(dir) = &cwd {
+                cmd.arg("--cwd").arg(dir);
+            }
+            cmd.arg(&sandbox_id).arg(&shell_bin).args(&shell_args);
+            let status = cmd
+                .status()
+                .map_err(|e| format!("failed to attach crun shell via {crun}: {e}"))?;
+            let code = u8::try_from(status.code().unwrap_or(1).clamp(0, 255)).unwrap_or(1);
+            Ok(ExitCode::from(code))
+        }
+        RuntimeBackendKind::Isolate => Err(
+            "interactive PTY shell is not supported on L0 `isolate` (wasmtime/workerd) functions; upgrade workload to container, gVisor, or micro_vm"
+                .to_owned(),
+        ),
         RuntimeBackendKind::InMemory => {
             Err("interactive PTY shell is not available on the `in-memory` test runtime".to_owned())
         }

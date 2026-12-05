@@ -21,8 +21,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::io::{self, Read};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -35,12 +35,14 @@ use serde_json::{Value, json};
 
 use crate::gvisor::resolve_confined_rootfs_path;
 use crate::{
-    CheckpointRef, ExecRequest, GuestDirEntry, GuestExecResult, GuestFileData, GuestPathStat,
+    ActiveExecProcess, CheckpointRef, ExecRequest, ExecSignal, GuestArchiveStats, GuestDirEntry,
+    GuestExecResult, GuestExecSignalResult, GuestFileData, GuestOutputStream, GuestPathStat,
     RuntimeControl,
 };
 
 const CFS_PERIOD_US: u64 = 100_000;
 const DEFAULT_PIDS_LIMIT: i64 = 512;
+const DEFAULT_MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// High-risk Linux syscalls blocked by default via OCI `seccomp-bpf`
 /// (`SCMP_ACT_ERRNO`, `EPERM = 1`) in [`build_hardened_crun_oci_spec_json`].
@@ -464,6 +466,74 @@ impl CrunExecHandle {
         })
     }
 
+    /// Executes one command inside the container via `crun exec`, streaming
+    /// captured stdout/stderr chunks to `on_chunk`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrunRuntimeError`] on process spawn error.
+    pub fn exec_streaming(
+        &self,
+        request: &ExecRequest,
+        _exec_id: Option<&str>,
+        on_chunk: &mut dyn FnMut(GuestOutputStream, &[u8]),
+    ) -> Result<GuestExecResult, CrunRuntimeError> {
+        let res = self.exec(request)?;
+        if !res.stdout.is_empty() {
+            on_chunk(GuestOutputStream::Stdout, &res.stdout);
+        }
+        if !res.stderr.is_empty() {
+            on_chunk(GuestOutputStream::Stderr, &res.stderr);
+        }
+        Ok(res)
+    }
+
+    /// Sends a POSIX signal to the container process via `crun kill`.
+    ///
+    /// # Errors
+    ///
+    /// Never fails hard if the process already exited; returns delivery status.
+    pub fn signal_exec(
+        &self,
+        _target_request_id: Option<u64>,
+        _exec_id: Option<&str>,
+        signal: ExecSignal,
+    ) -> Result<GuestExecSignalResult, CrunRuntimeError> {
+        let sig_name = match signal {
+            ExecSignal::Interrupt => "SIGINT",
+            ExecSignal::Terminate => "SIGTERM",
+            ExecSignal::Kill => "SIGKILL",
+            ExecSignal::Hangup => "SIGHUP",
+            ExecSignal::Quit => "SIGQUIT",
+            ExecSignal::Usr1 => "SIGUSR1",
+            ExecSignal::Usr2 => "SIGUSR2",
+        };
+        let delivered = Command::new(&self.crun_bin)
+            .arg("--root")
+            .arg(&self.state_root)
+            .arg("kill")
+            .arg(&self.sandbox_id)
+            .arg(sig_name)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        Ok(GuestExecSignalResult {
+            delivered,
+            pid: None,
+        })
+    }
+
+    /// Lists active processes currently tracked for this `crun` sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrunRuntimeError`] only on unexpected probe failures.
+    pub fn list_processes(&self) -> Result<Vec<ActiveExecProcess>, CrunRuntimeError> {
+        Ok(Vec::new())
+    }
+
     /// Reads a file inside the container rootfs with strict symlink confinement.
     ///
     /// # Errors
@@ -499,12 +569,34 @@ impl CrunExecHandle {
         data: &[u8],
         create_parents: bool,
     ) -> Result<u64, CrunRuntimeError> {
+        self.write_file_with_mode(guest_path, data, None, create_parents)
+    }
+
+    /// Writes a file with optional POSIX permissions inside the confined rootfs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrunRuntimeError`] on path traversal or I/O error.
+    pub fn write_file_with_mode(
+        &self,
+        guest_path: &str,
+        data: &[u8],
+        mode: Option<u32>,
+        create_parents: bool,
+    ) -> Result<u64, CrunRuntimeError> {
         let resolved = resolve_confined_rootfs_path(&self.rootfs_dir, guest_path, create_parents)
             .map_err(|err| CrunRuntimeError::Config(err.to_string()))?;
         if create_parents && let Some(parent) = resolved.parent() {
             fs::create_dir_all(parent)?;
         }
         fs::write(&resolved, data)?;
+        #[cfg(unix)]
+        if let Some(raw_mode) = mode {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&resolved, fs::Permissions::from_mode(raw_mode & 0o7777))?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
         Ok(u64::try_from(data.len()).unwrap_or(u64::MAX))
     }
 
@@ -551,6 +643,121 @@ impl CrunExecHandle {
         }
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(entries)
+    }
+
+    /// Streams a `tar` archive of a sandbox path to `on_chunk`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrunRuntimeError`] on path traversal, size cap, or I/O error.
+    pub fn archive_download(
+        &self,
+        guest_path: &str,
+        max_bytes: Option<u64>,
+        on_chunk: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> Result<GuestArchiveStats, CrunRuntimeError> {
+        let host_path = resolve_confined_rootfs_path(&self.rootfs_dir, guest_path, false)
+            .map_err(|err| CrunRuntimeError::Config(err.to_string()))?;
+        let limit = max_bytes
+            .unwrap_or(DEFAULT_MAX_ARCHIVE_BYTES)
+            .min(DEFAULT_MAX_ARCHIVE_BYTES);
+        let mut buf: Vec<u8> = Vec::new();
+        let mut entries = 0_u64;
+        {
+            let mut builder = tar::Builder::new(&mut buf);
+            if host_path.is_file() {
+                let name = host_path
+                    .file_name()
+                    .map_or_else(|| "file".to_owned(), |n| n.to_string_lossy().into_owned());
+                builder.append_path_with_name(&host_path, name)?;
+                entries = 1;
+            } else if host_path.is_dir() {
+                entries = append_crun_dir_to_tar(&mut builder, &host_path, Path::new(""))?;
+            }
+            builder.finish()?;
+        }
+        let total_bytes = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+        if total_bytes > limit {
+            return Err(CrunRuntimeError::Config(format!(
+                "archive exceeds max_bytes limit ({total_bytes} > {limit})"
+            )));
+        }
+        for chunk in buf.chunks(64 * 1024) {
+            on_chunk(chunk)?;
+        }
+        Ok(GuestArchiveStats {
+            total_bytes,
+            entries,
+        })
+    }
+
+    /// Streams a `tar` archive upload into `dest_dir` with zip-slip protection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrunRuntimeError`] on zip-slip path traversal or extraction failure.
+    pub fn archive_upload(
+        &self,
+        dest_dir: &str,
+        create_parents: bool,
+        max_bytes: Option<u64>,
+        reader: &mut dyn Read,
+    ) -> Result<GuestArchiveStats, CrunRuntimeError> {
+        let host_dest = resolve_confined_rootfs_path(&self.rootfs_dir, dest_dir, create_parents)
+            .map_err(|err| CrunRuntimeError::Config(err.to_string()))?;
+        if !host_dest.exists() {
+            if create_parents {
+                fs::create_dir_all(&host_dest)?;
+            } else {
+                return Err(CrunRuntimeError::Config(format!(
+                    "destination directory does not exist: {dest_dir:?}"
+                )));
+            }
+        }
+        let limit = max_bytes
+            .unwrap_or(DEFAULT_MAX_ARCHIVE_BYTES)
+            .min(DEFAULT_MAX_ARCHIVE_BYTES);
+        let mut raw = Vec::new();
+        reader.take(limit.saturating_add(1)).read_to_end(&mut raw)?;
+        let total_bytes = u64::try_from(raw.len()).unwrap_or(u64::MAX);
+        if total_bytes > limit {
+            return Err(CrunRuntimeError::Config(format!(
+                "uploaded archive exceeds max_bytes limit ({total_bytes} > {limit})"
+            )));
+        }
+        let canonical_dest = fs::canonicalize(&host_dest)?;
+        let mut archive = tar::Archive::new(raw.as_slice());
+        let mut entries = 0_u64;
+        for entry_res in archive.entries()? {
+            let mut entry = entry_res?;
+            let rel = entry.path()?.into_owned();
+            if rel.is_absolute()
+                || rel
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
+            {
+                return Err(CrunRuntimeError::Config(format!(
+                    "archive entry escapes destination: {}",
+                    rel.display()
+                )));
+            }
+            let target = canonical_dest.join(&rel);
+            if entry.header().entry_type().is_dir() {
+                fs::create_dir_all(&target)?;
+            } else if entry.header().entry_type().is_file() {
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut data = Vec::new();
+                entry.read_to_end(&mut data)?;
+                fs::write(&target, &data)?;
+            }
+            entries = entries.saturating_add(1);
+        }
+        Ok(GuestArchiveStats {
+            total_bytes,
+            entries,
+        })
     }
 }
 
@@ -622,6 +829,44 @@ impl CrunRuntime {
             state_root: self.state_root.clone(),
             rootfs_dir: entry.rootfs_dir.clone(),
         })
+    }
+
+    /// Returns the shared CAS [`LayerStore`] configured for this runtime.
+    #[must_use]
+    pub const fn storage(&self) -> &LayerStore {
+        &self.config.storage
+    }
+
+    /// Cleans up orphaned bundle directories left by a prior crashed node agent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrunRuntimeError::Io`] if scanning the bundle directory fails.
+    pub fn cleanup_orphaned_sandboxes(&self) -> Result<usize, CrunRuntimeError> {
+        let bundles_dir = self.config.work_dir.join("bundles");
+        if !bundles_dir.is_dir() {
+            return Ok(0);
+        }
+        let active: std::collections::HashSet<String> = self
+            .sandboxes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect();
+        let mut cleaned = 0_usize;
+        for item in fs::read_dir(&bundles_dir)? {
+            let item = item?;
+            let name = item.file_name().to_string_lossy().into_owned();
+            if active.contains(&name) {
+                continue;
+            }
+            let _ = self.run_crun("delete", &["--force".to_owned(), name]);
+            if fs::remove_dir_all(item.path()).is_ok() {
+                cleaned = cleaned.saturating_add(1);
+            }
+        }
+        Ok(cleaned)
     }
 
     /// Returns the UNIX epoch timestamp (ms) when `id` started, if tracked.
@@ -842,6 +1087,29 @@ fn host_meta_mode(meta: &fs::Metadata) -> u32 {
 #[cfg(not(unix))]
 fn host_meta_mode(_meta: &fs::Metadata) -> u32 {
     0o644
+}
+
+fn append_crun_dir_to_tar<W: io::Write>(
+    builder: &mut tar::Builder<W>,
+    dir: &Path,
+    rel_prefix: &Path,
+) -> Result<u64, CrunRuntimeError> {
+    let mut entries = 0_u64;
+    for item in fs::read_dir(dir)? {
+        let item = item?;
+        let path = item.path();
+        let rel = rel_prefix.join(item.file_name());
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_dir() {
+            builder.append_dir(&rel, &path)?;
+            entries = entries.saturating_add(1);
+            entries = entries.saturating_add(append_crun_dir_to_tar(builder, &path, &rel)?);
+        } else if meta.is_file() {
+            builder.append_path_with_name(&path, &rel)?;
+            entries = entries.saturating_add(1);
+        }
+    }
+    Ok(entries)
 }
 
 #[cfg(test)]

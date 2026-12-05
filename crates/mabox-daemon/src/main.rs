@@ -27,12 +27,13 @@ use mabox_control::{
 };
 use mabox_core::{SandboxId, SandboxSpec};
 use mabox_node::{
-    AppleVzRuntime, AppleVzRuntimeConfig, ContainerRuntime, ContainerRuntimeConfig, ExecRequest,
-    FirecrackerRuntime, FirecrackerRuntimeConfig, GVisorNetworkMode, GVisorPlatform, GVisorRuntime,
-    GVisorRuntimeConfig, InMemoryRuntime, InMemoryRuntimeConfig, LinuxNamespaceConfig,
-    LinuxNamespaceRuntime, LoopbackNode, ManagedRuntime, NodeAgent, RuntimeBackendKind,
-    RuntimeSelection, TapNetworkConfig, WslRuntime, WslRuntimeConfig, probe_host_runtime_report,
-    require_firecracker_host,
+    AppleVzRuntime, AppleVzRuntimeConfig, ContainerRuntime, ContainerRuntimeConfig, CrunRuntime,
+    CrunRuntimeConfig, ExecRequest, FirecrackerRuntime, FirecrackerRuntimeConfig,
+    GVisorNetworkMode, GVisorPlatform, GVisorRuntime, GVisorRuntimeConfig, InMemoryRuntime,
+    InMemoryRuntimeConfig, IsolateEngineKind, IsolateRuntime, IsolateRuntimeConfig,
+    LinuxNamespaceConfig, LinuxNamespaceRuntime, LoopbackNode, ManagedRuntime, NodeAgent,
+    RuntimeBackendKind, RuntimeSelection, TapNetworkConfig, WslRuntime, WslRuntimeConfig,
+    probe_host_runtime_report, require_firecracker_host,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -510,6 +511,56 @@ impl Daemon {
                     "mabox-daemon ready"
                 );
                 ManagedRuntime::GVisor(Box::new(GVisorRuntime::new(cfg)))
+            }
+            RuntimeBackendKind::Crun => {
+                let default_rootfs = env::var_os("MABOX_ROOTFS_DIR")
+                    .map(PathBuf::from)
+                    .or_else(|| host_report.linux_ns.rootfs_dir.clone())
+                    .unwrap_or_else(|| state_dir.join("rootfs"));
+                let mut cfg = CrunRuntimeConfig::new(state_dir.join("crun"), default_rootfs);
+                if let Some(bin) = env::var_os("MABOX_CRUN_BIN") {
+                    cfg = cfg.with_crun_bin(PathBuf::from(bin));
+                }
+                if let Ok(scope) = env::var("MABOX_TRUSTED_TENANT_SCOPE")
+                    && !scope.trim().is_empty()
+                {
+                    cfg = cfg.with_trusted_tenant_scope(scope.trim().to_owned());
+                }
+                cfg.local_dev = true;
+                tracing::info!(runtime = "crun", "mabox-daemon ready");
+                ManagedRuntime::Crun(Box::new(CrunRuntime::new(cfg)?))
+            }
+            RuntimeBackendKind::Isolate => {
+                let runtime_sel =
+                    RuntimeSelection::parse(env::var("MABOX_RUNTIME").ok().as_deref())
+                        .unwrap_or(RuntimeSelection::Isolate);
+                let engine = if let Some(preferred) = runtime_sel.preferred_isolate_engine() {
+                    preferred
+                } else if let Ok(raw) = env::var("MABOX_ISOLATE_ENGINE")
+                    && !raw.trim().is_empty()
+                {
+                    IsolateEngineKind::parse(Some(&raw))
+                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?
+                } else if host_report.isolate.wasmtime_available {
+                    IsolateEngineKind::Wasmtime
+                } else if host_report.isolate.workerd_available {
+                    IsolateEngineKind::Workerd
+                } else {
+                    IsolateEngineKind::Wasmtime
+                };
+                let mut cfg = IsolateRuntimeConfig::new(state_dir.join("isolate"), engine);
+                if let Some(bin) = env::var_os("MABOX_WASMTIME_BIN") {
+                    cfg = cfg.with_wasmtime_bin(PathBuf::from(bin));
+                }
+                if let Some(bin) = env::var_os("MABOX_WORKERD_BIN") {
+                    cfg = cfg.with_workerd_bin(PathBuf::from(bin));
+                }
+                tracing::info!(
+                    runtime = "isolate",
+                    engine = engine.as_str(),
+                    "mabox-daemon ready"
+                );
+                ManagedRuntime::Isolate(Box::new(IsolateRuntime::new(cfg)?))
             }
             RuntimeBackendKind::LinuxNamespace => {
                 let rootfs = host_report.linux_ns.rootfs_dir.clone().ok_or_else(|| {

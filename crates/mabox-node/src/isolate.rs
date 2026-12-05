@@ -61,6 +61,24 @@ impl IsolateEngineKind {
             Self::Workerd => "workerd",
         }
     }
+
+    /// Parses `MABOX_ISOLATE_ENGINE` (`wasmtime` or `workerd`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the string names an unsupported isolate engine.
+    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+        let Some(value) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+            return Ok(Self::Wasmtime);
+        };
+        match value.to_ascii_lowercase().as_str() {
+            "wasmtime" | "wasm" | "wasi" => Ok(Self::Wasmtime),
+            "workerd" | "workers" => Ok(Self::Workerd),
+            other => Err(format!(
+                "unsupported isolate engine {other:?}; use wasmtime or workerd"
+            )),
+        }
+    }
 }
 
 /// Observational host probe for L0 isolate binaries (`wasmtime` and `workerd`).
@@ -70,6 +88,15 @@ pub struct IsolateCapabilities {
     pub wasmtime_version: Option<String>,
     pub workerd_available: bool,
     pub workerd_version: Option<String>,
+}
+
+impl IsolateCapabilities {
+    /// Returns `true` if at least one L0 isolate engine (`wasmtime` or `workerd`)
+    /// is installed on this host.
+    #[must_use]
+    pub const fn any_available(&self) -> bool {
+        self.wasmtime_available || self.workerd_available
+    }
 }
 
 /// Probes host availability of `wasmtime` and `workerd` executables.
@@ -388,6 +415,49 @@ impl IsolateRuntime {
     #[must_use]
     pub const fn isolation_class() -> IsolationClass {
         IsolationClass::Isolate
+    }
+
+    /// Returns the active L0 isolate engine (`Wasmtime` or `Workerd`).
+    #[must_use]
+    pub const fn engine(&self) -> IsolateEngineKind {
+        self.config.engine
+    }
+
+    /// Returns the shared CAS [`LayerStore`] configured for this runtime.
+    #[must_use]
+    pub const fn storage(&self) -> &LayerStore {
+        &self.config.storage
+    }
+
+    /// Removes orphaned isolate sandbox directories left by a previous crash.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IsolateRuntimeError::Io`] on directory scan errors.
+    pub fn cleanup_orphaned_isolates(&self) -> Result<usize, IsolateRuntimeError> {
+        let dir = self.config.work_dir.join("isolates");
+        if !dir.is_dir() {
+            return Ok(0);
+        }
+        let active: std::collections::HashSet<String> = self
+            .sandboxes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect();
+        let mut cleaned = 0_usize;
+        for item in fs::read_dir(&dir)? {
+            let item = item?;
+            let name = item.file_name().to_string_lossy().into_owned();
+            if active.contains(&name) {
+                continue;
+            }
+            if fs::remove_dir_all(item.path()).is_ok() {
+                cleaned = cleaned.saturating_add(1);
+            }
+        }
+        Ok(cleaned)
     }
 
     /// Returns the orthogonal capabilities supported by L0 `Isolate` (strictly

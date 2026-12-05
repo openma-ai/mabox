@@ -23,10 +23,11 @@ use mabox_core::SandboxState;
 use mabox_core::{IsolationClass, RuntimeCapability, SandboxSpec};
 use mabox_node::{
     APPLE_MAX_CONCURRENT_MACOS_VMS, AppleVzRuntime, AppleVzRuntimeConfig, BalloonConfig,
-    CloudRuntimePolicy, ContainerRuntime, ContainerRuntimeConfig, ControlTransport,
-    DEFAULT_DRAIN_CONCURRENCY, FirecrackerRuntime, FirecrackerRuntimeConfig, GVisorNetworkMode,
-    GVisorPlatform, GVisorRuntime, GVisorRuntimeConfig, GoldenBakeRequest, HostMemoryInfo,
-    HostPreset, HugePagesConfig, InMemoryRuntime, InMemoryRuntimeConfig, LinuxNamespaceConfig,
+    CloudRuntimePolicy, ContainerRuntime, ContainerRuntimeConfig, ControlTransport, CrunRuntime,
+    CrunRuntimeConfig, DEFAULT_DRAIN_CONCURRENCY, FirecrackerRuntime, FirecrackerRuntimeConfig,
+    GVisorNetworkMode, GVisorPlatform, GVisorRuntime, GVisorRuntimeConfig, GoldenBakeRequest,
+    HostMemoryInfo, HostPreset, HugePagesConfig, InMemoryRuntime, InMemoryRuntimeConfig,
+    IsolateEngineKind, IsolateRuntime, IsolateRuntimeConfig, LinuxNamespaceConfig,
     LinuxNamespaceRuntime, LoopbackNode, MAX_DRAIN_CONCURRENCY, MacosVmSlotCoordinator,
     ManagedRuntime, NodeShard, OvercommitConfig, PreemptionProbeChain, PreemptionSeverity,
     RuntimeBackendKind, RuntimeSelection, SandboxTelemetrySnapshot, ShardedWorkerConfig,
@@ -797,6 +798,99 @@ fn build_control_backend_runtime(
             }
             Ok((
                 ManagedRuntime::GVisor(Box::new(GVisorRuntime::new(cfg))),
+                profiles,
+                OvercommitConfig::default(),
+                Some(detected_mem),
+            ))
+        }
+        RuntimeBackendKind::Crun => {
+            let profiles = ProfileCatalog::from_env()?;
+            let detected_mem = explicit_capacity_memory_mib
+                .or_else(detect_local_host_memory_mib)
+                .unwrap_or(4096);
+            let default_rootfs = env::var_os("MABOX_ROOTFS_DIR")
+                .map(PathBuf::from)
+                .or_else(|| host_report.linux_ns.rootfs_dir.clone())
+                .unwrap_or_else(|| state_dir.join("rootfs"));
+            let mut cfg = CrunRuntimeConfig::new(state_dir.join("crun"), default_rootfs);
+            if let Some(bin) = env::var_os("MABOX_CRUN_BIN") {
+                cfg = cfg.with_crun_bin(PathBuf::from(bin));
+            }
+            if let Ok(scope) = env::var("MABOX_TRUSTED_TENANT_SCOPE")
+                && !scope.trim().is_empty()
+            {
+                cfg = cfg.with_trusted_tenant_scope(scope.trim().to_owned());
+            }
+            if env::var("MABOX_TRUSTED_INTERNAL_CLUSTER").is_ok_and(|raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                )
+            }) {
+                cfg = cfg.with_trusted_internal_cluster(true);
+            }
+            let cloud_only = env::var("MABOX_CLOUD_ONLY")
+                .is_ok_and(|value| value.eq_ignore_ascii_case("true"))
+                || env::var("MABOX_PROFILE").is_ok_and(|value| value.eq_ignore_ascii_case("cloud"));
+            cfg.local_dev = !cloud_only;
+            if let Some(storage) = shared_storage {
+                cfg.storage = storage;
+            }
+            if emit_banner {
+                eprintln!(
+                    "mabox-node-agent control transport ready runtime=crun seccomp={} ro_rootfs={} trusted_tenant_scope={:?} node_id={node_id} pool={node_pool} endpoint={control_endpoint} capacity_memory_mib={detected_mem}",
+                    cfg.enable_seccomp, cfg.read_only_rootfs, cfg.trusted_tenant_scope,
+                );
+            }
+            let runtime = CrunRuntime::new(cfg)?;
+            Ok((
+                ManagedRuntime::Crun(Box::new(runtime)),
+                profiles,
+                OvercommitConfig::default(),
+                Some(detected_mem),
+            ))
+        }
+        RuntimeBackendKind::Isolate => {
+            let profiles = ProfileCatalog::from_env()?;
+            let detected_mem = explicit_capacity_memory_mib
+                .or_else(detect_local_host_memory_mib)
+                .unwrap_or(4096);
+            let runtime_sel = RuntimeSelection::parse(env::var("MABOX_RUNTIME").ok().as_deref())
+                .unwrap_or(RuntimeSelection::Isolate);
+            let engine = if let Some(preferred) = runtime_sel.preferred_isolate_engine() {
+                preferred
+            } else if let Ok(raw) = env::var("MABOX_ISOLATE_ENGINE")
+                && !raw.trim().is_empty()
+            {
+                IsolateEngineKind::parse(Some(&raw))
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?
+            } else if host_report.isolate.wasmtime_available {
+                IsolateEngineKind::Wasmtime
+            } else if host_report.isolate.workerd_available {
+                IsolateEngineKind::Workerd
+            } else {
+                IsolateEngineKind::Wasmtime
+            };
+            let mut cfg = IsolateRuntimeConfig::new(state_dir.join("isolate"), engine);
+            if let Some(bin) = env::var_os("MABOX_WASMTIME_BIN") {
+                cfg = cfg.with_wasmtime_bin(PathBuf::from(bin));
+            }
+            if let Some(bin) = env::var_os("MABOX_WORKERD_BIN") {
+                cfg = cfg.with_workerd_bin(PathBuf::from(bin));
+            }
+            if let Some(storage) = shared_storage {
+                cfg.storage = storage;
+            }
+            if emit_banner {
+                eprintln!(
+                    "mabox-node-agent control transport ready runtime=isolate engine={} per_tenant_process={} node_id={node_id} pool={node_pool} endpoint={control_endpoint} capacity_memory_mib={detected_mem}",
+                    engine.as_str(),
+                    cfg.require_per_tenant_process_isolation,
+                );
+            }
+            let runtime = IsolateRuntime::new(cfg)?;
+            Ok((
+                ManagedRuntime::Isolate(Box::new(runtime)),
                 profiles,
                 OvercommitConfig::default(),
                 Some(detected_mem),

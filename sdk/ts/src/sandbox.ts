@@ -20,11 +20,13 @@ import {
 import {
   Mount,
   buildPolicyWire,
+  type IsolationRequirementWire,
   type MountConfig,
   type NetworkPolicyWire,
   type SandboxPolicyWire,
   type SecretConfig,
 } from "./policy.ts";
+import { ServicesClient } from "./services.ts";
 import type {
   ControlVersionView,
   NodeCapacityView,
@@ -455,6 +457,16 @@ export interface SandboxCreateOptions extends MaboxClientOptions {
   mounts?: Record<string, MountConfig>;
   /** Key-value metadata labels attached to the sandbox policy (max 32 entries). */
   labels?: Record<string, string>;
+  /** Declarative ADR-014 isolation contract (`isolate` / `container` / `user_kernel` / `micro_vm`). */
+  isolation?: IsolationRequirementWire;
+  /** Optional sub-core CPU quota in millicores (e.g. `250` = 0.25 vCPU). */
+  cpuMillicores?: number;
+  /** Optional exclusive NVIDIA GPU count (`gVisor --nvproxy` or trusted container). */
+  gpuCount?: number;
+  /** Materialize zero-compute `Dormant` rootfs storage without booting a VM until first exec/port access. */
+  lazyCompute?: boolean;
+  /** Idle timeout in milliseconds before demoting to `Dormant` (when no background processes exist). */
+  dormantIdleMs?: number;
   /** Maximum time to wait for VM boot / golden clone to become `Running` (default 30_000 ms). */
   readyTimeoutMs?: number;
   /**
@@ -516,6 +528,7 @@ export class MaboxClient {
   readonly edgeToken?: string;
   readonly tenant: string;
   readonly defaultWaitMs: number;
+  readonly services: ServicesClient;
 
   constructor(options: MaboxClientOptions = {}) {
     const rawEndpoint =
@@ -526,6 +539,7 @@ export class MaboxClient {
     this.edgeToken = options.edgeToken ?? this.token;
     this.tenant = options.tenant ?? process.env.MABOX_TENANT ?? "default";
     this.defaultWaitMs = options.defaultWaitMs ?? 15_000;
+    this.services = new ServicesClient(this);
   }
 
   #edgeHeaders(extra?: Record<string, string>): Record<string, string> {
@@ -1894,6 +1908,11 @@ export class Sandbox {
       mounts: options.mounts,
       autopause: options.autopause,
       labels: options.labels,
+      isolation: options.isolation,
+      cpuMillicores: options.cpuMillicores,
+      gpuCount: options.gpuCount,
+      lazyCompute: options.lazyCompute,
+      dormantIdleMs: options.dormantIdleMs,
     });
 
     const created = await client.command<OperationResponseView>({
@@ -1937,10 +1956,11 @@ export class Sandbox {
         throw new Error(opResult.error ?? `assign failed for ${sandboxId}`);
       }
     }
+    const targetObserved = options.lazyCompute ? "Dormant" : "Running";
     const running = await client.waitForObservedState(
       client.tenant,
       sandboxId,
-      "Running",
+      targetObserved,
       timeoutMs,
     );
     return new Sandbox(client, running);

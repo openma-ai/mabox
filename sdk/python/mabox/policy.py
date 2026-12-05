@@ -8,6 +8,33 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Union
 
 
 @dataclass(frozen=True)
+class IsolationRequirement:
+    """Declarative ADR-014 isolation tier & capability contract.
+
+    Tiers (weakest -> strongest): `"isolate"`, `"container"`, `"user_kernel"`, `"micro_vm"`.
+    """
+
+    min_class: str = "micro_vm"
+    max_class: Optional[str] = None
+    upgrade_policy: str = "auto_upgrade"  # "auto_upgrade" | "pin_exact"
+    required_capabilities: Sequence[str] = field(default_factory=tuple)
+    allow_shared_kernel: bool = False
+
+    def to_wire(self) -> Dict[str, Any]:
+        wire: Dict[str, Any] = {
+            "min_class": self.min_class,
+            "upgrade_policy": self.upgrade_policy,
+        }
+        if self.max_class is not None:
+            wire["max_class"] = self.max_class
+        if self.required_capabilities:
+            wire["required_capabilities"] = list(self.required_capabilities)
+        if self.allow_shared_kernel:
+            wire["allow_shared_kernel"] = True
+        return wire
+
+
+@dataclass(frozen=True)
 class NetworkRule:
     """One validated L3 CIDR firewall rule for built-in `virtio-net`/TAP networking."""
 
@@ -260,6 +287,11 @@ def build_policy_wire(
     mounts: Optional[Mapping[str, MountConfig]] = None,
     autopause: Optional[Mapping[str, Any]] = None,
     labels: Optional[Mapping[str, str]] = None,
+    isolation: Optional[Union[IsolationRequirement, Mapping[str, Any]]] = None,
+    cpu_millicores: Optional[int] = None,
+    gpu_count: Optional[int] = None,
+    lazy_compute: Optional[bool] = None,
+    dormant_idle_ms: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Serializes Python policy options into the `SandboxPolicy` control-plane wire JSON."""
     policy: Dict[str, Any] = {}
@@ -310,4 +342,18 @@ def build_policy_wire(
             policy["mounts"] = mount_list
     if labels:
         policy["labels"] = dict(labels)
+    if isolation is not None:
+        policy["isolation"] = (
+            isolation.to_wire()
+            if isinstance(isolation, IsolationRequirement)
+            else dict(isolation)
+        )
+    if cpu_millicores is not None:
+        policy["cpu_millicores"] = int(cpu_millicores)
+    if gpu_count is not None:
+        policy["gpu_count"] = int(gpu_count)
+    if lazy_compute is not None:
+        policy["lazy_compute"] = bool(lazy_compute)
+    if dormant_idle_ms is not None:
+        policy["dormant_idle_ms"] = int(dormant_idle_ms)
     return policy

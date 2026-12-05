@@ -49,7 +49,8 @@ from .http_transport import (
     sync_request_json,
     sync_stream_ndjson,
 )
-from .policy import Mount, MountConfig, SecretConfig, build_policy_wire
+from .policy import IsolationRequirement, Mount, MountConfig, SecretConfig, build_policy_wire
+from .services import AsyncServicesClient, ServicesClient
 from .tools import AgentTool, build_async_tools, build_sync_tools
 
 
@@ -142,6 +143,10 @@ class _BaseClientConfig:
 
 class MaboxClient(_BaseClientConfig):
     """Synchronous HTTP client for `mabox-control-server` and `mabox-edge-proxy`."""
+
+    @property
+    def services(self) -> ServicesClient:
+        return ServicesClient(self)
 
     def request(
         self,
@@ -1107,6 +1112,11 @@ class Sandbox:
         secrets: Optional[Mapping[str, SecretConfig]] = None,
         mounts: Optional[Mapping[str, MountConfig]] = None,
         labels: Optional[Mapping[str, str]] = None,
+        isolation: Optional[Union[IsolationRequirement, Mapping[str, Any]]] = None,
+        cpu_millicores: Optional[int] = None,
+        gpu_count: Optional[int] = None,
+        lazy_compute: Optional[bool] = None,
+        dormant_idle_ms: Optional[int] = None,
         ready_timeout_ms: int = 30_000,
         queue_if_unavailable: bool = False,
     ) -> Sandbox:
@@ -1133,6 +1143,11 @@ class Sandbox:
             mounts=mounts,
             autopause=autopause,
             labels=labels,
+            isolation=isolation,
+            cpu_millicores=cpu_millicores,
+            gpu_count=gpu_count,
+            lazy_compute=lazy_compute,
+            dormant_idle_ms=dormant_idle_ms,
         )
         spec: Dict[str, Any] = {
             "image_ref": image_ref,
@@ -1181,7 +1196,10 @@ class Sandbox:
             op_res = client.wait_for_operation(assigned["operation_id"], ready_timeout_ms)
             if op_res.get("phase") == "Failed":
                 raise MaboxError(str(op_res.get("error") or f"assign failed for {sb_id}"))
-        running = client.wait_for_observed_state(client.tenant, sb_id, "Running", ready_timeout_ms)
+        target_observed = "Dormant" if lazy_compute else "Running"
+        running = client.wait_for_observed_state(
+            client.tenant, sb_id, target_observed, ready_timeout_ms
+        )
         return cls(client, running)
 
     def refresh(self) -> Dict[str, Any]:
@@ -1454,6 +1472,10 @@ class Sandbox:
 
 class AsyncMaboxClient(_BaseClientConfig):
     """Native `asyncio` HTTP client for `mabox-control-server` and `mabox-edge-proxy`."""
+
+    @property
+    def services(self) -> AsyncServicesClient:
+        return AsyncServicesClient(self)
 
     async def request(
         self,
@@ -2431,6 +2453,11 @@ class AsyncSandbox:
         secrets: Optional[Mapping[str, SecretConfig]] = None,
         mounts: Optional[Mapping[str, MountConfig]] = None,
         labels: Optional[Mapping[str, str]] = None,
+        isolation: Optional[Union[IsolationRequirement, Mapping[str, Any]]] = None,
+        cpu_millicores: Optional[int] = None,
+        gpu_count: Optional[int] = None,
+        lazy_compute: Optional[bool] = None,
+        dormant_idle_ms: Optional[int] = None,
         ready_timeout_ms: int = 30_000,
         queue_if_unavailable: bool = False,
     ) -> AsyncSandbox:
@@ -2457,6 +2484,11 @@ class AsyncSandbox:
             mounts=mounts,
             autopause=autopause,
             labels=labels,
+            isolation=isolation,
+            cpu_millicores=cpu_millicores,
+            gpu_count=gpu_count,
+            lazy_compute=lazy_compute,
+            dormant_idle_ms=dormant_idle_ms,
         )
         spec: Dict[str, Any] = {
             "image_ref": image_ref,
@@ -2505,8 +2537,9 @@ class AsyncSandbox:
             op_res = await client.wait_for_operation(assigned["operation_id"], ready_timeout_ms)
             if op_res.get("phase") == "Failed":
                 raise MaboxError(str(op_res.get("error") or f"assign failed for {sb_id}"))
+        target_observed = "Dormant" if lazy_compute else "Running"
         running = await client.wait_for_observed_state(
-            client.tenant, sb_id, "Running", ready_timeout_ms
+            client.tenant, sb_id, target_observed, ready_timeout_ms
         )
         return cls(client, running)
 

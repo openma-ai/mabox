@@ -1,0 +1,941 @@
+//! Pure-Rust Linux FUSE kernel protocol ABI 7.38+ binary codec and request
+//! dispatcher (`FuseSession`, zero `libfuse` C dependency, zero `unsafe`).
+//!
+//! Used both by the Linux host `/dev/fuse` transport ([`crate::HostFuseMount`])
+//! and (in Phase 2) by the Firecracker `FUSE-over-vsock` bridge (`port 1028`).
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use crate::engine::{MaboxVfsEngine, OpenFlags, VfsAttr, VfsDirEntry, VfsStatFs};
+use crate::error::posix_errno;
+
+/// Linux FUSE ABI major version.
+pub const FUSE_KERNEL_VERSION: u32 = 7;
+/// Target FUSE ABI minor version (`7.40` supports Linux 6.9+ `FUSE_PASSTHROUGH`).
+pub const FUSE_KERNEL_MINOR_VERSION: u32 = 40;
+/// Minimum acceptable FUSE kernel minor version (`7.31` / `7.38+` preferred).
+pub const FUSE_MIN_MINOR_VERSION: u32 = 31;
+/// Default negotiated `max_write` payload (`1 MiB`).
+pub const FUSE_MAX_WRITE_BYTES: u32 = 1024 * 1024;
+/// Default negotiated `max_readahead` (`1 MiB`).
+pub const FUSE_MAX_READAHEAD_BYTES: u32 = 1024 * 1024;
+/// Maximum `fuse_in_header` size (40 bytes).
+pub const FUSE_IN_HEADER_LEN: usize = 40;
+/// Maximum `fuse_out_header` size (16 bytes).
+pub const FUSE_OUT_HEADER_LEN: usize = 16;
+
+/// Linux FUSE opcodes (`linux/fuse.h`).
+pub mod opcode {
+    pub const FUSE_LOOKUP: u32 = 1;
+    pub const FUSE_FORGET: u32 = 2;
+    pub const FUSE_GETATTR: u32 = 3;
+    pub const FUSE_SETATTR: u32 = 4;
+    pub const FUSE_MKNOD: u32 = 8;
+    pub const FUSE_MKDIR: u32 = 9;
+    pub const FUSE_UNLINK: u32 = 10;
+    pub const FUSE_RMDIR: u32 = 11;
+    pub const FUSE_RENAME: u32 = 12;
+    pub const FUSE_OPEN: u32 = 14;
+    pub const FUSE_READ: u32 = 15;
+    pub const FUSE_WRITE: u32 = 16;
+    pub const FUSE_STATFS: u32 = 17;
+    pub const FUSE_RELEASE: u32 = 18;
+    pub const FUSE_FSYNC: u32 = 20;
+    pub const FUSE_FLUSH: u32 = 25;
+    pub const FUSE_INIT: u32 = 26;
+    pub const FUSE_OPENDIR: u32 = 27;
+    pub const FUSE_READDIR: u32 = 28;
+    pub const FUSE_RELEASEDIR: u32 = 29;
+    pub const FUSE_ACCESS: u32 = 34;
+    pub const FUSE_CREATE: u32 = 35;
+    pub const FUSE_DESTROY: u32 = 38;
+    pub const FUSE_IOCTL: u32 = 39;
+    pub const FUSE_BATCH_FORGET: u32 = 42;
+    pub const FUSE_READDIRPLUS: u32 = 44;
+    pub const FUSE_RENAME2: u32 = 45;
+    pub const FUSE_LSEEK: u32 = 46;
+}
+
+/// FUSE `INIT` feature flags (`linux/fuse.h`).
+pub mod init_flags {
+    pub const FUSE_ASYNC_READ: u64 = 1 << 0;
+    pub const FUSE_BIG_WRITES: u64 = 1 << 5;
+    pub const FUSE_DO_READDIRPLUS: u64 = 1 << 13;
+    pub const FUSE_READDIRPLUS_AUTO: u64 = 1 << 14;
+    pub const FUSE_MAX_PAGES: u64 = 1 << 22;
+    pub const FUSE_INIT_EXT: u64 = 1 << 30;
+    /// Linux 6.9+ `FUSE_PASSTHROUGH` (bit 37 in `flags | (flags2 << 32)`).
+    pub const FUSE_PASSTHROUGH: u64 = 1 << 37;
+}
+
+/// FUSE `OPEN` response flags (`fuse_open_out.open_flags`).
+pub mod open_flags {
+    pub const FOPEN_KEEP_CACHE: u32 = 1 << 1;
+    pub const FOPEN_PASSTHROUGH: u32 = 1 << 6;
+}
+
+/// Optional platform hook that binds a cached host file path to a Linux 6.9+
+/// `FUSE_PASSTHROUGH` `backing_id` via `FUSE_DEV_IOC_BACKING_OPEN` / `CLOSE`.
+pub trait PassthroughBinder: Send + Sync {
+    /// Registers `path` as a read-only kernel passthrough backing fd and returns its `backing_id`.
+    fn open_backing(&self, path: &Path) -> Option<i32>;
+    /// Releases a previously registered `backing_id`.
+    fn close_backing(&self, backing_id: i32);
+}
+
+/// Decoded `fuse_in_header`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FuseInHeader {
+    pub len: u32,
+    pub opcode: u32,
+    pub unique: u64,
+    pub nodeid: u64,
+    pub uid: u32,
+    pub gid: u32,
+    pub pid: u32,
+    pub total_extlen: u16,
+}
+
+impl FuseInHeader {
+    /// Parses a 40-byte `fuse_in_header` from native-endian bytes.
+    #[must_use]
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() < FUSE_IN_HEADER_LEN {
+            return None;
+        }
+        Some(Self {
+            len: read_u32(buf, 0)?,
+            opcode: read_u32(buf, 4)?,
+            unique: read_u64(buf, 8)?,
+            nodeid: read_u64(buf, 16)?,
+            uid: read_u32(buf, 24)?,
+            gid: read_u32(buf, 28)?,
+            pid: read_u32(buf, 32)?,
+            total_extlen: read_u16(buf, 36)?,
+        })
+    }
+}
+
+/// Negotiated session parameters captured after `FUSE_INIT`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FuseNegotiatedCaps {
+    pub major: u32,
+    pub minor: u32,
+    pub readdirplus_enabled: bool,
+    pub passthrough_enabled: bool,
+    pub max_write: u32,
+}
+
+/// Pure-Rust FUSE ABI 7.38+ request dispatcher backed by [`MaboxVfsEngine`].
+pub struct FuseSession {
+    engine: Arc<MaboxVfsEngine>,
+    passthrough_binder: Option<Arc<dyn PassthroughBinder>>,
+    caps: Mutex<FuseNegotiatedCaps>,
+    /// Tracks open `FUSE_PASSTHROUGH` backing IDs keyed by `fh` so `RELEASE` closes them.
+    passthrough_backings: Mutex<HashMap<u64, i32>>,
+    /// Snapshots of open directory listings (`dh -> Vec<VfsDirEntry>`).
+    open_dirs: Mutex<HashMap<u64, Vec<VfsDirEntry>>>,
+    next_dh: Mutex<u64>,
+}
+
+impl FuseSession {
+    /// Creates a new [`FuseSession`] dispatching requests into `engine`.
+    #[must_use]
+    pub fn new(
+        engine: Arc<MaboxVfsEngine>,
+        passthrough_binder: Option<Arc<dyn PassthroughBinder>>,
+    ) -> Self {
+        Self {
+            engine,
+            passthrough_binder,
+            caps: Mutex::new(FuseNegotiatedCaps::default()),
+            passthrough_backings: Mutex::new(HashMap::new()),
+            open_dirs: Mutex::new(HashMap::new()),
+            next_dh: Mutex::new(1),
+        }
+    }
+
+    /// Returns the most recently negotiated FUSE session capabilities.
+    #[must_use]
+    pub fn negotiated_caps(&self) -> FuseNegotiatedCaps {
+        *self.caps.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Processes a single raw FUSE kernel request frame and returns the raw
+    /// response frame (`None` for fire-and-forget opcodes like `FUSE_FORGET`).
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn handle_frame(&self, frame: &[u8]) -> Option<Vec<u8>> {
+        let Some(hdr) = FuseInHeader::decode(frame) else {
+            return Some(encode_error_reply(0, posix_errno::EINVAL));
+        };
+        let payload_end = usize::try_from(hdr.len)
+            .unwrap_or(frame.len())
+            .min(frame.len());
+        let body = if payload_end > FUSE_IN_HEADER_LEN {
+            &frame[FUSE_IN_HEADER_LEN..payload_end]
+        } else {
+            &[]
+        };
+
+        match hdr.opcode {
+            opcode::FUSE_FORGET | opcode::FUSE_BATCH_FORGET => None,
+            opcode::FUSE_INIT => Some(self.handle_init(hdr.unique, body)),
+            opcode::FUSE_DESTROY | opcode::FUSE_ACCESS => Some(encode_ok_reply(hdr.unique, &[])),
+            opcode::FUSE_LOOKUP => Some(self.handle_lookup(hdr.unique, hdr.nodeid, body)),
+            opcode::FUSE_GETATTR => Some(self.handle_getattr(hdr.unique, hdr.nodeid)),
+            opcode::FUSE_SETATTR => Some(self.handle_setattr(hdr.unique, hdr.nodeid, body)),
+            opcode::FUSE_MKDIR => Some(self.handle_mkdir(hdr.unique, hdr.nodeid, body)),
+            opcode::FUSE_MKNOD => Some(self.handle_mknod(hdr.unique, hdr.nodeid, body)),
+            opcode::FUSE_UNLINK => Some(self.handle_unlink(hdr.unique, hdr.nodeid, body)),
+            opcode::FUSE_RMDIR => Some(self.handle_rmdir(hdr.unique, hdr.nodeid, body)),
+            opcode::FUSE_RENAME | opcode::FUSE_RENAME2 => {
+                Some(self.handle_rename(hdr.unique, hdr.opcode, hdr.nodeid, body))
+            }
+            opcode::FUSE_OPEN => Some(self.handle_open(hdr.unique, hdr.nodeid, body)),
+            opcode::FUSE_CREATE => Some(self.handle_create(hdr.unique, hdr.nodeid, body)),
+            opcode::FUSE_READ => Some(self.handle_read(hdr.unique, body)),
+            opcode::FUSE_WRITE => Some(self.handle_write(hdr.unique, body)),
+            opcode::FUSE_FLUSH | opcode::FUSE_FSYNC => Some(self.handle_flush(hdr.unique, body)),
+            opcode::FUSE_RELEASE => Some(self.handle_release(hdr.unique, body)),
+            opcode::FUSE_OPENDIR => Some(self.handle_opendir(hdr.unique, hdr.nodeid)),
+            opcode::FUSE_READDIR => Some(self.handle_readdir(hdr.unique, body, false)),
+            opcode::FUSE_READDIRPLUS => Some(self.handle_readdir(hdr.unique, body, true)),
+            opcode::FUSE_RELEASEDIR => Some(self.handle_releasedir(hdr.unique, body)),
+            opcode::FUSE_STATFS => Some(self.handle_statfs(hdr.unique)),
+            // Explicitly block high-risk / unsupported opcodes (`IOCTL`, `LSEEK`, etc.).
+            opcode::FUSE_IOCTL | opcode::FUSE_LSEEK => {
+                Some(encode_error_reply(hdr.unique, posix_errno::EOPNOTSUPP))
+            }
+            _ => Some(encode_error_reply(hdr.unique, posix_errno::EOPNOTSUPP)),
+        }
+    }
+
+    fn handle_init(&self, unique: u64, body: &[u8]) -> Vec<u8> {
+        let Some(major) = read_u32(body, 0) else {
+            return encode_error_reply(unique, posix_errno::EINVAL);
+        };
+        let Some(minor) = read_u32(body, 4) else {
+            return encode_error_reply(unique, posix_errno::EINVAL);
+        };
+        let max_readahead = read_u32(body, 8).unwrap_or(FUSE_MAX_READAHEAD_BYTES);
+        let flags_lo = u64::from(read_u32(body, 12).unwrap_or(0));
+        let flags_hi = if (flags_lo & init_flags::FUSE_INIT_EXT) != 0 && body.len() >= 20 {
+            u64::from(read_u32(body, 16).unwrap_or(0))
+        } else {
+            0
+        };
+        let kernel_flags = flags_lo | (flags_hi << 32);
+
+        if major != FUSE_KERNEL_VERSION {
+            return encode_error_reply(unique, posix_errno::EOPNOTSUPP);
+        }
+
+        let mut want = init_flags::FUSE_ASYNC_READ
+            | init_flags::FUSE_BIG_WRITES
+            | init_flags::FUSE_DO_READDIRPLUS
+            | init_flags::FUSE_READDIRPLUS_AUTO
+            | init_flags::FUSE_MAX_PAGES
+            | init_flags::FUSE_INIT_EXT;
+        if self.passthrough_binder.is_some() {
+            want |= init_flags::FUSE_PASSTHROUGH;
+        }
+        let negotiated = kernel_flags & want;
+        let negotiated_minor = minor.min(FUSE_KERNEL_MINOR_VERSION);
+        let passthrough_enabled = (negotiated & init_flags::FUSE_PASSTHROUGH) != 0;
+
+        *self.caps.lock().unwrap_or_else(PoisonError::into_inner) = FuseNegotiatedCaps {
+            major,
+            minor: negotiated_minor,
+            readdirplus_enabled: (negotiated & init_flags::FUSE_DO_READDIRPLUS) != 0,
+            passthrough_enabled,
+            max_write: FUSE_MAX_WRITE_BYTES,
+        };
+
+        // `struct fuse_init_out` (64 bytes for ABI 7.36+).
+        let mut out = Vec::with_capacity(64);
+        push_u32(&mut out, FUSE_KERNEL_VERSION);
+        push_u32(&mut out, negotiated_minor);
+        push_u32(&mut out, max_readahead.min(FUSE_MAX_READAHEAD_BYTES));
+        #[allow(clippy::cast_possible_truncation)]
+        push_u32(&mut out, (negotiated & 0xffff_ffff) as u32);
+        push_u16(&mut out, 64); // max_background
+        push_u16(&mut out, 48); // congestion_threshold
+        push_u32(&mut out, FUSE_MAX_WRITE_BYTES);
+        push_u32(&mut out, 1); // time_gran
+        push_u16(&mut out, 256); // max_pages (1 MiB / 4 KiB)
+        push_u16(&mut out, 0); // map_alignment
+        #[allow(clippy::cast_possible_truncation)]
+        push_u32(&mut out, (negotiated >> 32) as u32); // flags2
+        push_u32(&mut out, if passthrough_enabled { 2 } else { 0 }); // max_stack_depth
+        push_u16(&mut out, 0); // request_timeout
+        push_u16(&mut out, 0); // unused
+        for _ in 0..5 {
+            push_u32(&mut out, 0); // unused[5] (pads to 64 bytes total)
+        }
+        encode_ok_reply(unique, &out)
+    }
+
+    fn handle_lookup(&self, unique: u64, parent_ino: u64, body: &[u8]) -> Vec<u8> {
+        let Some(name) = parse_cstr(body) else {
+            return encode_error_reply(unique, posix_errno::EINVAL);
+        };
+        match self.engine.lookup(parent_ino, name) {
+            Ok(attr) => encode_ok_reply(unique, &encode_entry_out(&attr)),
+            Err(err) => encode_error_reply(unique, err.errno()),
+        }
+    }
+
+    fn handle_getattr(&self, unique: u64, ino: u64) -> Vec<u8> {
+        match self.engine.getattr(ino) {
+            Ok(attr) => encode_ok_reply(unique, &encode_attr_out(&attr)),
+            Err(err) => encode_error_reply(unique, err.errno()),
+        }
+    }
+
+    fn handle_setattr(&self, unique: u64, ino: u64, body: &[u8]) -> Vec<u8> {
+        const FATTR_SIZE: u32 = 1 << 3;
+        let Some(valid) = read_u32(body, 0) else {
+            return encode_error_reply(unique, posix_errno::EINVAL);
+        };
+        if (valid & FATTR_SIZE) != 0 {
+            let new_size = read_u64(body, 16).unwrap_or(0);
+            if new_size != 0 {
+                // Non-zero truncate on existing OSS object is an in-place random write -> EOPNOTSUPP.
+                return encode_error_reply(unique, posix_errno::EOPNOTSUPP);
+            }
+            let Ok(rel_path) = self.engine.path_for_inode(ino) else {
+                return encode_error_reply(unique, posix_errno::ENOENT);
+            };
+            match self.engine.open_file(
+                &rel_path,
+                OpenFlags {
+                    read: false,
+                    write: true,
+                    create: false,
+                    truncate: true,
+                    append: false,
+                    exclusive: false,
+                },
+            ) {
+                Ok(opened) => {
+                    if let Err(err) = self.engine.finalize_handle(opened.fh, true) {
+                        return encode_error_reply(unique, err.errno());
+                    }
+                    return encode_ok_reply(unique, &encode_attr_out(&opened.attr));
+                }
+                Err(err) => return encode_error_reply(unique, err.errno()),
+            }
+        }
+        self.handle_getattr(unique, ino)
+    }
+
+    fn handle_mkdir(&self, unique: u64, parent_ino: u64, body: &[u8]) -> Vec<u8> {
+        // fuse_mkdir_in: mode(4) + umask(4) followed by NUL-terminated name.
+        if body.len() <= 8 {
+            return encode_error_reply(unique, posix_errno::EINVAL);
+        }
+        let Some(name) = parse_cstr(&body[8..]) else {
+            return encode_error_reply(unique, posix_errno::EINVAL);
+        };
+        let Ok(parent_rel) = self.engine.path_for_inode(parent_ino) else {
+            return encode_error_reply(unique, posix_errno::ENOENT);
+        };
+        let target = if parent_rel.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{parent_rel}/{name}")
+        };
+        match self.engine.mkdir(&target) {
+            Ok(attr) => encode_ok_reply(unique, &encode_entry_out(&attr)),
+            Err(err) => encode_error_reply(unique, err.errno()),
+        }
+    }
+
+    fn handle_mknod(&self, unique: u64, parent_ino: u64, body: &[u8]) -> Vec<u8> {
+        // fuse_mknod_in: mode(4) + rdev(4) + umask(4) + padding(4) + name.
+        if body.len() <= 16 {
+            return encode_error_reply(unique, posix_errno::EINVAL);
+        }
+        let Some(mode) = read_u32(body, 0) else {
+            return encode_error_reply(unique, posix_errno::EINVAL);
+        };
+        let Some(name) = parse_cstr(&body[16..]) else {
+            return encode_error_reply(unique, posix_errno::EINVAL);
+        };
+        let Ok(parent_rel) = self.engine.path_for_inode(parent_ino) else {
+            return encode_error_reply(unique, posix_errno::ENOENT);
+        };
+        let target = if parent_rel.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{parent_rel}/{name}")
+        };
+        match self.engine.mknod(&target, mode) {
+            Ok(attr) => encode_ok_reply(unique, &encode_entry_out(&attr)),
+            Err(err) => encode_error_reply(unique, err.errno()),
+        }
+    }
+
+    fn handle_unlink(&self, unique: u64, parent_ino: u64, body: &[u8]) -> Vec<u8> {
+        let Some(name) = parse_cstr(body) else {
+            return encode_error_reply(unique, posix_errno::EINVAL);
+        };
+        let Ok(parent_rel) = self.engine.path_for_inode(parent_ino) else {
+            return encode_error_reply(unique, posix_errno::ENOENT);
+        };
+        let target = if parent_rel.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{parent_rel}/{name}")
+        };
+        match self.engine.unlink(&target) {
+            Ok(()) => encode_ok_reply(unique, &[]),
+            Err(err) => encode_error_reply(unique, err.errno()),
+        }
+    }
+
+    fn handle_rmdir(&self, unique: u64, parent_ino: u64, body: &[u8]) -> Vec<u8> {
+        let Some(name) = parse_cstr(body) else {
+            return encode_error_reply(unique, posix_errno::EINVAL);
+        };
+        let Ok(parent_rel) = self.engine.path_for_inode(parent_ino) else {
+            return encode_error_reply(unique, posix_errno::ENOENT);
+        };
+        let target = if parent_rel.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{parent_rel}/{name}")
+        };
+        match self.engine.rmdir(&target) {
+            Ok(()) => encode_ok_reply(unique, &[]),
+            Err(err) => encode_error_reply(unique, err.errno()),
+        }
+    }
+
+    fn handle_rename(&self, unique: u64, op: u32, old_parent_ino: u64, body: &[u8]) -> Vec<u8> {
+        let header_size = if op == opcode::FUSE_RENAME2 { 16 } else { 8 };
+        if body.len() <= header_size {
+            return encode_error_reply(unique, posix_errno::EINVAL);
+        }
+        let Some(new_parent_ino) = read_u64(body, 0) else {
+            return encode_error_reply(unique, posix_errno::EINVAL);
+        };
+        let names = &body[header_size..];
+        let Some(nul_pos) = names.iter().position(|&b| b == 0) else {
+            return encode_error_reply(unique, posix_errno::EINVAL);
+        };
+        let Ok(old_name) = std::str::from_utf8(&names[..nul_pos]) else {
+            return encode_error_reply(unique, posix_errno::EINVAL);
+        };
+        let Some(new_name) = parse_cstr(&names[nul_pos + 1..]) else {
+            return encode_error_reply(unique, posix_errno::EINVAL);
+        };
+        let (Ok(old_parent), Ok(new_parent)) = (
+            self.engine.path_for_inode(old_parent_ino),
+            self.engine.path_for_inode(new_parent_ino),
+        ) else {
+            return encode_error_reply(unique, posix_errno::ENOENT);
+        };
+        let src = if old_parent.is_empty() {
+            old_name.to_owned()
+        } else {
+            format!("{old_parent}/{old_name}")
+        };
+        let dst = if new_parent.is_empty() {
+            new_name.to_owned()
+        } else {
+            format!("{new_parent}/{new_name}")
+        };
+        match self.engine.rename(&src, &dst) {
+            Ok(()) => encode_ok_reply(unique, &[]),
+            Err(err) => encode_error_reply(unique, err.errno()),
+        }
+    }
+
+    fn handle_open(&self, unique: u64, ino: u64, body: &[u8]) -> Vec<u8> {
+        let raw_flags = read_u32(body, 0).unwrap_or(0);
+        let Ok(rel_path) = self.engine.path_for_inode(ino) else {
+            return encode_error_reply(unique, posix_errno::ENOENT);
+        };
+        let flags = OpenFlags::from_posix(raw_flags);
+        match self.engine.open_file(&rel_path, flags) {
+            Ok(opened) => {
+                let (mut resp_flags, backing_id) = (open_flags::FOPEN_KEEP_CACHE, 0_i32);
+                let negotiated_pt = self
+                    .caps
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .passthrough_enabled;
+                let mut final_backing_id = backing_id;
+                if negotiated_pt
+                    && !flags.write
+                    && let Some(ref backing_path) = opened.passthrough_backing_path
+                    && let Some(ref binder) = self.passthrough_binder
+                    && let Some(id) = binder.open_backing(backing_path)
+                {
+                    resp_flags |= open_flags::FOPEN_PASSTHROUGH;
+                    final_backing_id = id;
+                    self.passthrough_backings
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(opened.fh, id);
+                }
+                encode_ok_reply(
+                    unique,
+                    &encode_open_out(opened.fh, resp_flags, final_backing_id),
+                )
+            }
+            Err(err) => encode_error_reply(unique, err.errno()),
+        }
+    }
+
+    fn handle_create(&self, unique: u64, parent_ino: u64, body: &[u8]) -> Vec<u8> {
+        // fuse_create_in: flags(4) + mode(4) + umask(4) + open_flags(4) + name.
+        if body.len() <= 16 {
+            return encode_error_reply(unique, posix_errno::EINVAL);
+        }
+        let raw_flags = read_u32(body, 0).unwrap_or(0);
+        let Some(name) = parse_cstr(&body[16..]) else {
+            return encode_error_reply(unique, posix_errno::EINVAL);
+        };
+        let Ok(parent_rel) = self.engine.path_for_inode(parent_ino) else {
+            return encode_error_reply(unique, posix_errno::ENOENT);
+        };
+        let target = if parent_rel.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{parent_rel}/{name}")
+        };
+        let mut flags = OpenFlags::from_posix(raw_flags);
+        flags.create = true;
+        flags.write = true;
+        match self.engine.open_file(&target, flags) {
+            Ok(opened) => {
+                let mut payload = encode_entry_out(&opened.attr);
+                payload.extend_from_slice(&encode_open_out(opened.fh, 0, 0));
+                encode_ok_reply(unique, &payload)
+            }
+            Err(err) => encode_error_reply(unique, err.errno()),
+        }
+    }
+
+    fn handle_read(&self, unique: u64, body: &[u8]) -> Vec<u8> {
+        // fuse_read_in: fh(8) + offset(8) + size(4) ...
+        let (Some(fh), Some(offset), Some(size)) =
+            (read_u64(body, 0), read_u64(body, 8), read_u32(body, 16))
+        else {
+            return encode_error_reply(unique, posix_errno::EINVAL);
+        };
+        match self.engine.read(fh, offset, size as usize) {
+            Ok(bytes) => encode_ok_reply(unique, &bytes),
+            Err(err) => encode_error_reply(unique, err.errno()),
+        }
+    }
+
+    fn handle_write(&self, unique: u64, body: &[u8]) -> Vec<u8> {
+        // fuse_write_in (40 bytes): fh(8) + offset(8) + size(4) + write_flags(4) + lock_owner(8) + flags(4) + padding(4)
+        const WRITE_IN_LEN: usize = 40;
+        if body.len() < WRITE_IN_LEN {
+            return encode_error_reply(unique, posix_errno::EINVAL);
+        }
+        let (Some(fh), Some(offset), Some(size)) =
+            (read_u64(body, 0), read_u64(body, 8), read_u32(body, 16))
+        else {
+            return encode_error_reply(unique, posix_errno::EINVAL);
+        };
+        let end = WRITE_IN_LEN.saturating_add(size as usize).min(body.len());
+        let data = &body[WRITE_IN_LEN..end];
+        match self.engine.write(fh, offset, data) {
+            Ok(written) => {
+                let mut out = Vec::with_capacity(8);
+                push_u32(&mut out, u32::try_from(written).unwrap_or(u32::MAX));
+                push_u32(&mut out, 0);
+                encode_ok_reply(unique, &out)
+            }
+            Err(err) => encode_error_reply(unique, err.errno()),
+        }
+    }
+
+    fn handle_flush(&self, unique: u64, body: &[u8]) -> Vec<u8> {
+        let Some(fh) = read_u64(body, 0) else {
+            return encode_error_reply(unique, posix_errno::EINVAL);
+        };
+        match self.engine.finalize_handle(fh, false) {
+            Ok(()) => encode_ok_reply(unique, &[]),
+            Err(err) => encode_error_reply(unique, err.errno()),
+        }
+    }
+
+    fn handle_release(&self, unique: u64, body: &[u8]) -> Vec<u8> {
+        let Some(fh) = read_u64(body, 0) else {
+            return encode_error_reply(unique, posix_errno::EINVAL);
+        };
+        if let Some(backing_id) = self
+            .passthrough_backings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&fh)
+            && let Some(ref binder) = self.passthrough_binder
+        {
+            binder.close_backing(backing_id);
+        }
+        match self.engine.finalize_handle(fh, true) {
+            Ok(()) => encode_ok_reply(unique, &[]),
+            Err(err) => encode_error_reply(unique, err.errno()),
+        }
+    }
+
+    fn handle_opendir(&self, unique: u64, ino: u64) -> Vec<u8> {
+        match self.engine.readdir(ino) {
+            Ok(entries) => {
+                let dh = {
+                    let mut next = self.next_dh.lock().unwrap_or_else(PoisonError::into_inner);
+                    let id = *next;
+                    *next = next.saturating_add(1);
+                    id
+                };
+                self.open_dirs
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(dh, entries);
+                encode_ok_reply(unique, &encode_open_out(dh, 0, 0))
+            }
+            Err(err) => encode_error_reply(unique, err.errno()),
+        }
+    }
+
+    fn handle_readdir(&self, unique: u64, body: &[u8], plus: bool) -> Vec<u8> {
+        let (Some(dh), Some(offset), Some(max_size)) =
+            (read_u64(body, 0), read_u64(body, 8), read_u32(body, 16))
+        else {
+            return encode_error_reply(unique, posix_errno::EINVAL);
+        };
+        let entries = {
+            let guard = self
+                .open_dirs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.get(&dh).cloned().unwrap_or_default()
+        };
+        let start = usize::try_from(offset).unwrap_or(entries.len());
+        let cap = max_size as usize;
+        let mut out = Vec::new();
+        for (idx, entry) in entries.iter().enumerate().skip(start) {
+            let next_off = u64::try_from(idx + 1).unwrap_or(u64::MAX);
+            let encoded = if plus {
+                encode_direntplus(entry, next_off)
+            } else {
+                encode_dirent(entry, next_off)
+            };
+            if out.len().saturating_add(encoded.len()) > cap {
+                break;
+            }
+            out.extend_from_slice(&encoded);
+        }
+        encode_ok_reply(unique, &out)
+    }
+
+    fn handle_releasedir(&self, unique: u64, body: &[u8]) -> Vec<u8> {
+        if let Some(dh) = read_u64(body, 0) {
+            self.open_dirs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&dh);
+        }
+        encode_ok_reply(unique, &[])
+    }
+
+    fn handle_statfs(&self, unique: u64) -> Vec<u8> {
+        let sf = self.engine.statfs();
+        encode_ok_reply(unique, &encode_statfs_out(sf))
+    }
+}
+
+/// Encodes a successful `fuse_out_header` + payload.
+#[must_use]
+pub fn encode_ok_reply(unique: u64, payload: &[u8]) -> Vec<u8> {
+    let total_len = u32::try_from(FUSE_OUT_HEADER_LEN + payload.len()).unwrap_or(u32::MAX);
+    let mut out = Vec::with_capacity(FUSE_OUT_HEADER_LEN + payload.len());
+    push_u32(&mut out, total_len);
+    push_i32(&mut out, 0);
+    push_u64(&mut out, unique);
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Encodes a negative-errno `fuse_out_header`.
+#[must_use]
+pub fn encode_error_reply(unique: u64, positive_errno: i32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(FUSE_OUT_HEADER_LEN);
+    push_u32(&mut out, u32::try_from(FUSE_OUT_HEADER_LEN).unwrap_or(16));
+    push_i32(&mut out, -positive_errno.abs());
+    push_u64(&mut out, unique);
+    out
+}
+
+fn encode_fuse_attr(attr: &VfsAttr) -> Vec<u8> {
+    // `struct fuse_attr` (88 bytes).
+    let mut out = Vec::with_capacity(88);
+    push_u64(&mut out, attr.ino);
+    push_u64(&mut out, attr.size);
+    push_u64(&mut out, attr.size.div_ceil(512)); // blocks
+    push_u64(&mut out, attr.mtime_secs); // atime
+    push_u64(&mut out, attr.mtime_secs); // mtime
+    push_u64(&mut out, attr.mtime_secs); // ctime
+    push_u32(&mut out, 0); // atimensec
+    push_u32(&mut out, 0); // mtimensec
+    push_u32(&mut out, 0); // ctimensec
+    push_u32(&mut out, attr.mode);
+    push_u32(&mut out, attr.nlink);
+    push_u32(&mut out, 0); // uid
+    push_u32(&mut out, 0); // gid
+    push_u32(&mut out, 0); // rdev
+    push_u32(&mut out, 4096); // blksize
+    push_u32(&mut out, 0); // flags
+    out
+}
+
+fn encode_entry_out(attr: &VfsAttr) -> Vec<u8> {
+    // `struct fuse_entry_out`: 40-byte header + 88-byte fuse_attr = 128 bytes.
+    let mut out = Vec::with_capacity(128);
+    push_u64(&mut out, attr.ino);
+    push_u64(&mut out, 1); // generation
+    push_u64(&mut out, 5); // entry_valid (secs)
+    push_u64(&mut out, 5); // attr_valid (secs)
+    push_u32(&mut out, 0); // entry_valid_nsec
+    push_u32(&mut out, 0); // attr_valid_nsec
+    out.extend_from_slice(&encode_fuse_attr(attr));
+    out
+}
+
+fn encode_attr_out(attr: &VfsAttr) -> Vec<u8> {
+    // `struct fuse_attr_out`: 16-byte header + 88-byte fuse_attr = 104 bytes.
+    let mut out = Vec::with_capacity(104);
+    push_u64(&mut out, 5); // attr_valid (secs)
+    push_u32(&mut out, 0); // attr_valid_nsec
+    push_u32(&mut out, 0); // dummy
+    out.extend_from_slice(&encode_fuse_attr(attr));
+    out
+}
+
+fn encode_open_out(fh: u64, flags: u32, backing_id: i32) -> Vec<u8> {
+    // `struct fuse_open_out` (16 bytes): fh(8) + open_flags(4) + backing_id(4).
+    let mut out = Vec::with_capacity(16);
+    push_u64(&mut out, fh);
+    push_u32(&mut out, flags);
+    push_i32(&mut out, backing_id);
+    out
+}
+
+fn encode_dirent(entry: &VfsDirEntry, next_off: u64) -> Vec<u8> {
+    // `struct fuse_dirent` (24-byte header + name + 8-byte alignment padding).
+    let name_bytes = entry.name.as_bytes();
+    let raw_len = 24 + name_bytes.len();
+    let padded_len = (raw_len + 7) & !7;
+    let mut out = Vec::with_capacity(padded_len);
+    push_u64(&mut out, entry.ino);
+    push_u64(&mut out, next_off);
+    push_u32(
+        &mut out,
+        u32::try_from(name_bytes.len()).unwrap_or(u32::MAX),
+    );
+    // DT_DIR = 4, DT_REG = 8
+    push_u32(&mut out, if entry.is_dir { 4 } else { 8 });
+    out.extend_from_slice(name_bytes);
+    out.resize(padded_len, 0);
+    out
+}
+
+fn encode_direntplus(entry: &VfsDirEntry, next_off: u64) -> Vec<u8> {
+    // `struct fuse_direntplus`: fuse_entry_out (128) + fuse_dirent.
+    let attr = VfsAttr {
+        ino: entry.ino,
+        size: entry.size_bytes,
+        is_dir: entry.is_dir,
+        mode: entry.mode,
+        nlink: if entry.is_dir { 2 } else { 1 },
+        mtime_secs: 0,
+        etag: None,
+    };
+    let mut out = encode_entry_out(&attr);
+    out.extend_from_slice(&encode_dirent(entry, next_off));
+    out
+}
+
+fn encode_statfs_out(sf: VfsStatFs) -> Vec<u8> {
+    // `struct fuse_statfs_out` = `struct fuse_kstatfs` (80 bytes).
+    let mut out = Vec::with_capacity(80);
+    push_u64(&mut out, sf.blocks);
+    push_u64(&mut out, sf.bfree);
+    push_u64(&mut out, sf.bavail);
+    push_u64(&mut out, sf.files);
+    push_u64(&mut out, sf.ffree);
+    push_u32(&mut out, sf.bsize);
+    push_u32(&mut out, sf.namelen);
+    push_u32(&mut out, sf.bsize); // frsize
+    push_u32(&mut out, 0); // padding
+    for _ in 0..6 {
+        push_u32(&mut out, 0); // spare[6]
+    }
+    out
+}
+
+fn parse_cstr(bytes: &[u8]) -> Option<&str> {
+    let nul = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    std::str::from_utf8(&bytes[..nul]).ok()
+}
+
+fn read_u16(buf: &[u8], off: usize) -> Option<u16> {
+    let slice: [u8; 2] = buf.get(off..off + 2)?.try_into().ok()?;
+    Some(u16::from_ne_bytes(slice))
+}
+
+fn read_u32(buf: &[u8], off: usize) -> Option<u32> {
+    let slice: [u8; 4] = buf.get(off..off + 4)?.try_into().ok()?;
+    Some(u32::from_ne_bytes(slice))
+}
+
+fn read_u64(buf: &[u8], off: usize) -> Option<u64> {
+    let slice: [u8; 8] = buf.get(off..off + 8)?.try_into().ok()?;
+    Some(u64::from_ne_bytes(slice))
+}
+
+fn push_u16(buf: &mut Vec<u8>, v: u16) {
+    buf.extend_from_slice(&v.to_ne_bytes());
+}
+
+fn push_u32(buf: &mut Vec<u8>, v: u32) {
+    buf.extend_from_slice(&v.to_ne_bytes());
+}
+
+fn push_i32(buf: &mut Vec<u8>, v: i32) {
+    buf.extend_from_slice(&v.to_ne_bytes());
+}
+
+fn push_u64(buf: &mut Vec<u8>, v: u64) {
+    buf.extend_from_slice(&v.to_ne_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::InMemoryObjectStore;
+    use crate::cache::{TenantReadCache, VfsCacheConfig};
+    use crate::engine::{ROOT_INO, VfsEngineOptions};
+    use mabox_control::{ObjectStoreMountConfig, ObjectStorePermissions};
+    use std::fs;
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    fn make_req(op: u32, unique: u64, nodeid: u64, payload: &[u8]) -> Vec<u8> {
+        let len = u32::try_from(FUSE_IN_HEADER_LEN + payload.len()).unwrap();
+        let mut buf = Vec::with_capacity(len as usize);
+        push_u32(&mut buf, len);
+        push_u32(&mut buf, op);
+        push_u64(&mut buf, unique);
+        push_u64(&mut buf, nodeid);
+        push_u32(&mut buf, 0);
+        push_u32(&mut buf, 0);
+        push_u32(&mut buf, 1);
+        push_u16(&mut buf, 0);
+        push_u16(&mut buf, 0);
+        buf.extend_from_slice(payload);
+        buf
+    }
+
+    struct MockPassthroughBinder(AtomicI32);
+    impl PassthroughBinder for MockPassthroughBinder {
+        fn open_backing(&self, _path: &Path) -> Option<i32> {
+            Some(self.0.fetch_add(1, Ordering::SeqCst))
+        }
+        fn close_backing(&self, _backing_id: i32) {}
+    }
+
+    #[test]
+    fn fuse_abi_7_40_init_lookup_read_readdirplus_passthrough_and_ioctl_block() {
+        let root = std::env::temp_dir().join(format!("mabox-vfs-fuse-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let store = Arc::new(InMemoryObjectStore::new("https://oss.example.com", "b1"));
+        store.seed_object("hello.txt", b"world!".to_vec());
+        let cache =
+            Arc::new(TenantReadCache::new(VfsCacheConfig::new(root.join("cache"))).unwrap());
+        let cfg = ObjectStoreMountConfig {
+            endpoint: "https://oss.example.com".into(),
+            bucket: "b1".into(),
+            permissions: ObjectStorePermissions {
+                allow_create: true,
+                ..ObjectStorePermissions::default()
+            },
+            ..ObjectStoreMountConfig::default()
+        };
+        let opts = VfsEngineOptions::new("m1", "t1", "/mnt/oss", root.join("stage"), 1, cfg);
+        let engine = Arc::new(MaboxVfsEngine::new(opts, store, cache).unwrap());
+        let binder = Arc::new(MockPassthroughBinder(AtomicI32::new(77)));
+        let session = FuseSession::new(engine.clone(), Some(binder));
+
+        // 1) FUSE_INIT negotiates 7.40 + READDIRPLUS + PASSTHROUGH.
+        let mut init_body = Vec::new();
+        push_u32(&mut init_body, 7);
+        push_u32(&mut init_body, 40);
+        push_u32(&mut init_body, 1024 * 1024);
+        let flags = init_flags::FUSE_ASYNC_READ
+            | init_flags::FUSE_DO_READDIRPLUS
+            | init_flags::FUSE_INIT_EXT
+            | init_flags::FUSE_PASSTHROUGH;
+        #[allow(clippy::cast_possible_truncation)]
+        push_u32(&mut init_body, (flags & 0xffff_ffff) as u32);
+        #[allow(clippy::cast_possible_truncation)]
+        push_u32(&mut init_body, (flags >> 32) as u32);
+        let reply = session
+            .handle_frame(&make_req(opcode::FUSE_INIT, 1, 0, &init_body))
+            .unwrap();
+        assert_eq!(read_u32(&reply, 4), Some(0)); // error == 0
+        let caps = session.negotiated_caps();
+        assert_eq!(caps.minor, 40);
+        assert!(caps.readdirplus_enabled);
+        assert!(caps.passthrough_enabled);
+
+        // 2) FUSE_LOOKUP hello.txt
+        let lookup_reply = session
+            .handle_frame(&make_req(opcode::FUSE_LOOKUP, 2, ROOT_INO, b"hello.txt\0"))
+            .unwrap();
+        assert_eq!(read_u32(&lookup_reply, 4), Some(0));
+        let ino = read_u64(&lookup_reply, FUSE_OUT_HEADER_LEN).unwrap();
+        assert!(ino > ROOT_INO);
+
+        // 3) First open + read populates chunk cache.
+        let open1 = session
+            .handle_frame(&make_req(opcode::FUSE_OPEN, 3, ino, &[0_u8; 8]))
+            .unwrap();
+        let fh1 = read_u64(&open1, FUSE_OUT_HEADER_LEN).unwrap();
+        let mut read_body = Vec::new();
+        push_u64(&mut read_body, fh1);
+        push_u64(&mut read_body, 0);
+        push_u32(&mut read_body, 64);
+        let read_reply = session
+            .handle_frame(&make_req(opcode::FUSE_READ, 4, ino, &read_body))
+            .unwrap();
+        assert_eq!(&read_reply[FUSE_OUT_HEADER_LEN..], b"world!");
+        let _ = session.handle_frame(&make_req(opcode::FUSE_RELEASE, 5, ino, &fh1.to_ne_bytes()));
+
+        // 4) Second open hits NVMe chunk cache and binds FUSE_PASSTHROUGH backing_id=77!
+        let open2 = session
+            .handle_frame(&make_req(opcode::FUSE_OPEN, 6, ino, &[0_u8; 8]))
+            .unwrap();
+        let resp_flags = read_u32(&open2, FUSE_OUT_HEADER_LEN + 8).unwrap();
+        let backing_id = read_u32(&open2, FUSE_OUT_HEADER_LEN + 12).unwrap();
+        assert_ne!(resp_flags & open_flags::FOPEN_PASSTHROUGH, 0);
+        assert_eq!(backing_id, 77);
+
+        // 5) FUSE_IOCTL is blocked with -EOPNOTSUPP.
+        let ioctl_reply = session
+            .handle_frame(&make_req(opcode::FUSE_IOCTL, 7, ino, &[0_u8; 32]))
+            .unwrap();
+        let err_code = i32::from_ne_bytes(ioctl_reply[4..8].try_into().unwrap());
+        assert_eq!(err_code, -posix_errno::EOPNOTSUPP);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

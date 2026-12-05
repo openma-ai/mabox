@@ -1909,6 +1909,7 @@ dependencies = [
  "mabox-storage",
  "mabox-ublk",
  "mabox-uffd",
+ "mabox-vfs",
  "mabox-vm-shim",
  "nix 0.31.4",
  "openssl",
@@ -2009,6 +2010,22 @@ dependencies = [
  "nix 0.31.4",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "mabox-vfs"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "mabox-control",
+ "mabox-oci",
+ "mabox-protocol",
+ "ring",
+ "rust-s3",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

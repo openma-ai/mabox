@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use mabox_control::{
     CheckpointDeleteEvent, CheckpointDurabilityEvent, CheckpointRef as ControlCheckpointRef,
     CheckpointRemoteState, DataRpcResultPayload, EmergencyCheckpointReport, ExecSignalEvent,
-    NodeApplyRequest, NodeCheckpointDeleteDispatch, NodeCommand, NodeCommandKind,
+    MountKind, NodeApplyRequest, NodeCheckpointDeleteDispatch, NodeCommand, NodeCommandKind,
     NodeDataRpcDispatch, NodeDispatch, NodeEvent, NodeExecDispatch, NodeExecRequest,
     NodeExecResult, NodeExecSignalDispatch, NodeTemplateBuildDispatch, NodeVolumeDeleteDispatch,
     OutputStream, ProfileCatalog, ReattachedSandbox, SandboxDataRpcKind, SandboxStateWire,
@@ -36,6 +36,7 @@ use mabox_proxy::ingress_tunnel::{SandboxIngressTarget, WorkerIngressRegistry};
 use mabox_storage::{
     CheckpointUploadManager, CheckpointUploadOutcome, DormantRootfsBacking, DormantRootfsStore,
 };
+use mabox_vfs::{OutboundEndpointPolicy, SandboxVfsManager};
 use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, oneshot, watch};
 
 use super::{
@@ -523,6 +524,7 @@ struct WorkerShared<T> {
     peer_hints: Option<mabox_storage::PeerHintDirectory>,
     metrics: Option<Arc<NodeMetrics>>,
     dormant_handler: Option<Arc<DormantFsHandler>>,
+    vfs_manager: Option<Arc<SandboxVfsManager>>,
 }
 
 impl<T: Clone> Clone for WorkerShared<T> {
@@ -554,6 +556,7 @@ impl<T: Clone> Clone for WorkerShared<T> {
             peer_hints: self.peer_hints.clone(),
             metrics: self.metrics.clone(),
             dormant_handler: self.dormant_handler.clone(),
+            vfs_manager: self.vfs_manager.clone(),
         }
     }
 }
@@ -730,6 +733,18 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             (CachedArtifactScanner::default(), None, None)
         };
 
+    let vfs_root = artifact_scanner
+        .storage_root
+        .clone()
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("mabox-vfs-{}", config.node_id)))
+        .join("vfs");
+    let vfs_manager = SandboxVfsManager::new(vfs_root, OutboundEndpointPolicy::from_env())
+        .map(Arc::new)
+        .ok();
+    if let (Some(handler), Some(vfs)) = (&config.dormant_handler, &vfs_manager) {
+        handler.set_vfs_manager(Arc::clone(vfs));
+    }
+
     let shared = WorkerShared {
         node_id: config.node_id.clone(),
         transport: transport.clone(),
@@ -774,6 +789,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         peer_hints: config.peer_hints.clone(),
         metrics: config.metrics.clone(),
         dormant_handler: config.dormant_handler.clone(),
+        vfs_manager,
     };
 
     let node_pool = normalize_pool_id(&config.pool).to_owned();
@@ -2249,6 +2265,171 @@ async fn execute_data_rpc_dispatch<T: ControlTransport>(
         execute_direct_exec_rpc(ctx, rpc_id, dispatch.sandbox, operation_id, guest_request).await;
         return;
     }
+
+    // ADR-015: Host-managed VFS mount lifecycle RPCs run directly against the
+    // node-wide `SandboxVfsManager` for both `Running` and `Dormant` sandboxes.
+    match dispatch.kind {
+        SandboxDataRpcKind::MountFlush {
+            mount_name,
+            fence_token,
+        } => {
+            let result = match ctx.vfs_manager.clone() {
+                Some(mgr) => {
+                    let sb = dispatch.sandbox.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        mgr.flush_mount(&sb, &mount_name, fence_token)
+                    })
+                    .await
+                    {
+                        Ok(Ok(report)) => DataRpcResultPayload::MountFlush(report),
+                        Ok(Err(err)) => DataRpcResultPayload::Error {
+                            status: err.http_status(),
+                            message: err.to_string(),
+                        },
+                        Err(err) => DataRpcResultPayload::Error {
+                            status: 500,
+                            message: format!("mount flush task panicked: {err}"),
+                        },
+                    }
+                }
+                None => DataRpcResultPayload::Error {
+                    status: 501,
+                    message: "host VFS manager is not initialized on this node".to_owned(),
+                },
+            };
+            let _ = ctx.transport.complete_data_rpc(rpc_id, result).await;
+            return;
+        }
+        SandboxDataRpcKind::MountDiff { mount_name } => {
+            let result = match ctx.vfs_manager.as_ref() {
+                Some(mgr) => match mgr.diff_mount(&dispatch.sandbox, &mount_name) {
+                    Ok(report) => DataRpcResultPayload::MountDiff(report),
+                    Err(err) => DataRpcResultPayload::Error {
+                        status: err.http_status(),
+                        message: err.to_string(),
+                    },
+                },
+                None => DataRpcResultPayload::Error {
+                    status: 501,
+                    message: "host VFS manager is not initialized on this node".to_owned(),
+                },
+            };
+            let _ = ctx.transport.complete_data_rpc(rpc_id, result).await;
+            return;
+        }
+        SandboxDataRpcKind::MountRollback { mount_name } => {
+            let result = match ctx.vfs_manager.as_ref() {
+                Some(mgr) => match mgr.rollback_mount(&dispatch.sandbox, &mount_name) {
+                    Ok(report) => DataRpcResultPayload::MountRollback(report),
+                    Err(err) => DataRpcResultPayload::Error {
+                        status: err.http_status(),
+                        message: err.to_string(),
+                    },
+                },
+                None => DataRpcResultPayload::Error {
+                    status: 501,
+                    message: "host VFS manager is not initialized on this node".to_owned(),
+                },
+            };
+            let _ = ctx.transport.complete_data_rpc(rpc_id, result).await;
+            return;
+        }
+        SandboxDataRpcKind::MountInvalidate { mount_name, prefix } => {
+            let result = match ctx.vfs_manager.as_ref() {
+                Some(mgr) => {
+                    match mgr.invalidate_mount(&dispatch.sandbox, &mount_name, prefix.as_deref()) {
+                        Ok(report) => DataRpcResultPayload::MountInvalidate(report),
+                        Err(err) => DataRpcResultPayload::Error {
+                            status: err.http_status(),
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                None => DataRpcResultPayload::Error {
+                    status: 501,
+                    message: "host VFS manager is not initialized on this node".to_owned(),
+                },
+            };
+            let _ = ctx.transport.complete_data_rpc(rpc_id, result).await;
+            return;
+        }
+        SandboxDataRpcKind::MountAttach { mount, fence_token } => {
+            let result = match ctx.vfs_manager.clone() {
+                Some(mgr) => {
+                    let sb = dispatch.sandbox.clone();
+                    let tenant = dispatch.tenant.clone();
+                    let mount_name = mount.name.clone();
+                    let mount_path = mount.mount_path.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        mgr.attach_mount_spec(
+                            &sb,
+                            &tenant,
+                            fence_token,
+                            &mount,
+                            &HashMap::new(),
+                            false,
+                        )
+                    })
+                    .await
+                    {
+                        Ok(Ok(_)) => DataRpcResultPayload::MountAttach {
+                            mount_name,
+                            mount_path,
+                        },
+                        Ok(Err(err)) => DataRpcResultPayload::Error {
+                            status: err.http_status(),
+                            message: err.to_string(),
+                        },
+                        Err(err) => DataRpcResultPayload::Error {
+                            status: 500,
+                            message: format!("mount attach task panicked: {err}"),
+                        },
+                    }
+                }
+                None => DataRpcResultPayload::Error {
+                    status: 501,
+                    message: "host VFS manager is not initialized on this node".to_owned(),
+                },
+            };
+            let _ = ctx.transport.complete_data_rpc(rpc_id, result).await;
+            return;
+        }
+        SandboxDataRpcKind::MountDetach {
+            mount_name,
+            fence_token,
+        } => {
+            let result = match ctx.vfs_manager.clone() {
+                Some(mgr) => {
+                    let sb = dispatch.sandbox.clone();
+                    let name_out = mount_name.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        mgr.detach_mount(&sb, &mount_name, fence_token)
+                    })
+                    .await
+                    {
+                        Ok(Ok(())) => DataRpcResultPayload::MountDetach {
+                            mount_name: name_out,
+                        },
+                        Ok(Err(err)) => DataRpcResultPayload::Error {
+                            status: err.http_status(),
+                            message: err.to_string(),
+                        },
+                        Err(err) => DataRpcResultPayload::Error {
+                            status: 500,
+                            message: format!("mount detach task panicked: {err}"),
+                        },
+                    }
+                }
+                None => DataRpcResultPayload::Error {
+                    status: 501,
+                    message: "host VFS manager is not initialized on this node".to_owned(),
+                },
+            };
+            let _ = ctx.transport.complete_data_rpc(rpc_id, result).await;
+            return;
+        }
+        _ => {}
+    }
     let shard = Arc::clone(&ctx.shards[worker_shard_index(&dispatch.sandbox, ctx.shards.len())]);
     let handle_res = {
         let mut guard = shard.lock().await;
@@ -2455,7 +2636,13 @@ async fn execute_data_rpc_dispatch<T: ControlTransport>(
                 message: format!("failed to fetch archive upload body: {error}"),
             },
         },
-        SandboxDataRpcKind::Exec { .. } => unreachable!("handled above"),
+        SandboxDataRpcKind::Exec { .. }
+        | SandboxDataRpcKind::MountFlush { .. }
+        | SandboxDataRpcKind::MountDiff { .. }
+        | SandboxDataRpcKind::MountRollback { .. }
+        | SandboxDataRpcKind::MountInvalidate { .. }
+        | SandboxDataRpcKind::MountAttach { .. }
+        | SandboxDataRpcKind::MountDetach { .. } => unreachable!("handled above"),
     };
 
     if let Err(error) = ctx.transport.complete_data_rpc(rpc_id, result).await {
@@ -2888,6 +3075,7 @@ async fn execute_command_dispatch<T: ControlTransport>(
     let allowed_rootfs_dirs = ctx.allowed_rootfs_dirs.clone();
     let ingress_registry = ctx.ingress_registry.clone();
     let dormant_handler = ctx.dormant_handler.clone();
+    let vfs_manager = ctx.vfs_manager.clone();
     let dormant_start_ops = Arc::clone(&ctx.dormant_start_ops);
     let tenant_for_dormant = tenant.clone();
 
@@ -2937,6 +3125,9 @@ async fn execute_command_dispatch<T: ControlTransport>(
         if currently_dormant && matches!(dispatch.request.command.kind, NodeCommandKind::Destroy) {
             if let Some(handler) = &dormant_handler {
                 handler.unregister(&sandbox_key);
+            }
+            if let Some(vfs) = &vfs_manager {
+                vfs.teardown_sandbox(&sandbox_key, Some(fence_token));
             }
             if let Ok(mut map) = dormant_start_ops.lock() {
                 map.remove(&sandbox_key);
@@ -3013,6 +3204,41 @@ async fn execute_command_dispatch<T: ControlTransport>(
                             })
                     }) {
                         Ok(()) => {
+                            if let Some(vfs) = &vfs_manager {
+                                let empty_secrets = HashMap::new();
+                                for mount in &dispatch.request.spec.policy.mounts {
+                                    if matches!(
+                                        mount.kind,
+                                        MountKind::ObjectStore
+                                            | MountKind::OciImage
+                                            | MountKind::VirtualFs
+                                    ) && let Err(err) = vfs.attach_mount_spec(
+                                        &sandbox_key,
+                                        &tenant_for_dormant,
+                                        fence_token,
+                                        mount,
+                                        &empty_secrets,
+                                        false,
+                                    ) {
+                                        vfs.teardown_sandbox(&sandbox_key, None);
+                                        handler.unregister(&sandbox_key);
+                                        return (
+                                            failed_event(
+                                                &dispatch.request.command,
+                                                format!(
+                                                    "dormant VFS mount {:?} failed: {err}",
+                                                    mount.name
+                                                ),
+                                            ),
+                                            SandboxTelemetrySnapshot::default(),
+                                            Vec::new(),
+                                            false,
+                                            false,
+                                            None,
+                                        );
+                                    }
+                                }
+                            }
                             if let Ok(mut map) = dormant_start_ops.lock() {
                                 map.insert(
                                     sandbox_key.clone(),
@@ -3096,6 +3322,23 @@ async fn execute_command_dispatch<T: ControlTransport>(
                 {
                     effective_request.command.kind = NodeCommandKind::Start;
                 }
+                if matches!(dispatch.request.command.kind, NodeCommandKind::Pause)
+                    && let Some(vfs) = &vfs_manager
+                    && let Err(err) = vfs.flush_all_barrier_mounts(&sandbox_key, fence_token)
+                {
+                    tracing::warn!(
+                        sandbox = %sandbox_key,
+                        error = %err,
+                        "auto-flush of BarrierSync VFS mounts failed before Pause"
+                    );
+                }
+                if matches!(
+                    dispatch.request.command.kind,
+                    NodeCommandKind::Start | NodeCommandKind::Resume
+                ) && let Some(vfs) = &vfs_manager
+                {
+                    vfs.update_sandbox_fence(&sandbox_key, fence_token);
+                }
                 match node.apply_request_with_policy(&effective_request, &spec, &effective_policy) {
                     Ok(event) => event,
                     Err(error) => {
@@ -3128,12 +3371,15 @@ async fn execute_command_dispatch<T: ControlTransport>(
                 let _ = handler.abort_wake(&sandbox_key);
             }
         }
-        if matches!(dispatch.request.command.kind, NodeCommandKind::Destroy)
-            && let Some(handler) = &dormant_handler
-        {
-            handler.unregister(&sandbox_key);
-            if let Ok(mut map) = dormant_start_ops.lock() {
-                map.remove(&sandbox_key);
+        if matches!(dispatch.request.command.kind, NodeCommandKind::Destroy) {
+            if let Some(handler) = &dormant_handler {
+                handler.unregister(&sandbox_key);
+                if let Ok(mut map) = dormant_start_ops.lock() {
+                    map.remove(&sandbox_key);
+                }
+            }
+            if let Some(vfs) = &vfs_manager {
+                vfs.teardown_sandbox(&sandbox_key, Some(fence_token));
             }
         }
         if let Some(registry) = &ingress_registry

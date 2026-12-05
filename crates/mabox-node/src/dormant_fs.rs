@@ -40,6 +40,7 @@ use mabox_storage::{
     Digest, DormantFlushStats, DormantFsError, DormantRootfsBacking, DormantRootfsStore,
     LayerStore, StorageError,
 };
+use mabox_vfs::{MaboxVfsEngine, SandboxVfsManager, VfsError};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
@@ -203,6 +204,7 @@ struct DormantEntry {
 #[derive(Debug, Default)]
 pub struct DormantFsHandler {
     entries: Mutex<HashMap<String, DormantEntry>>,
+    vfs_manager: Mutex<Option<Arc<SandboxVfsManager>>>,
 }
 
 impl DormantFsHandler {
@@ -210,6 +212,37 @@ impl DormantFsHandler {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Attaches a node-wide [`SandboxVfsManager`] so paths under host-managed
+    /// VFS mounts (`ObjectStore`, `OciImage`, `VirtualFs`) dispatch in-process
+    /// with zero compute (ADR-015 §5.1).
+    #[must_use]
+    pub fn with_vfs_manager(self, manager: Arc<SandboxVfsManager>) -> Self {
+        self.set_vfs_manager(manager);
+        self
+    }
+
+    /// Installs or replaces the node-wide [`SandboxVfsManager`].
+    pub fn set_vfs_manager(&self, manager: Arc<SandboxVfsManager>) {
+        let mut guard = self
+            .vfs_manager
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(manager);
+    }
+
+    fn resolve_vfs_mount(
+        &self,
+        sandbox_id: &str,
+        guest_path: &str,
+    ) -> Option<(Arc<MaboxVfsEngine>, String)> {
+        let manager = self
+            .vfs_manager
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()?;
+        manager.resolve_mount_for_path(sandbox_id, guest_path)
     }
 
     /// Registers a sandbox in `Dormant` state with its backing store and active
@@ -289,6 +322,16 @@ impl DormantFsHandler {
         path: &str,
         max_bytes: Option<u64>,
     ) -> Result<GuestFileData, DormantHandlerError> {
+        {
+            let guard = self.lock_entries();
+            let _ = require_dormant_and_fenced(&guard, sandbox_id, fence_token)?;
+        }
+        if let Some((engine, rel_path)) = self.resolve_vfs_mount(sandbox_id, path) {
+            let (data, truncated) = engine
+                .direct_read_file(&rel_path, max_bytes)
+                .map_err(map_vfs_error)?;
+            return Ok(GuestFileData { data, truncated });
+        }
         let guard = self.lock_entries();
         let entry = require_dormant_and_fenced(&guard, sandbox_id, fence_token)?;
         let file = entry
@@ -302,7 +345,7 @@ impl DormantFsHandler {
     }
 
     /// Writes a file into `dormant_upper/` (`0` vCPU / `0` RAM, never mutating
-    /// lower `.ext4` blocks).
+    /// lower `.ext4` blocks), or directly into a matched host-managed VFS mount.
     ///
     /// # Errors
     ///
@@ -318,6 +361,15 @@ impl DormantFsHandler {
         mode: Option<u32>,
         create_parents: bool,
     ) -> Result<u64, DormantHandlerError> {
+        {
+            let guard = self.lock_entries();
+            let _ = require_dormant_and_fenced(&guard, sandbox_id, fence_token)?;
+        }
+        if let Some((engine, rel_path)) = self.resolve_vfs_mount(sandbox_id, path) {
+            return engine
+                .direct_write_file(&rel_path, data, create_parents)
+                .map_err(map_vfs_error);
+        }
         let guard = self.lock_entries();
         let entry = require_dormant_and_fenced(&guard, sandbox_id, fence_token)?;
         entry
@@ -326,7 +378,7 @@ impl DormantFsHandler {
             .map_err(|err| map_fs_error(sandbox_id, err))
     }
 
-    /// Stats a path in the merged dormant rootfs.
+    /// Stats a path in the merged dormant rootfs or matched host-managed VFS mount.
     ///
     /// # Errors
     ///
@@ -338,6 +390,23 @@ impl DormantFsHandler {
         fence_token: u64,
         path: &str,
     ) -> Result<GuestPathStat, DormantHandlerError> {
+        {
+            let guard = self.lock_entries();
+            let _ = require_dormant_and_fenced(&guard, sandbox_id, fence_token)?;
+        }
+        if let Some((engine, rel_path)) = self.resolve_vfs_mount(sandbox_id, path) {
+            return match engine.getattr_by_path(&rel_path) {
+                Ok(attr) => Ok(GuestPathStat {
+                    exists: true,
+                    is_dir: attr.is_dir,
+                    is_file: !attr.is_dir,
+                    size_bytes: attr.size,
+                    mode: attr.mode,
+                }),
+                Err(VfsError::NotFound(_)) => Ok(GuestPathStat::default()),
+                Err(err) => Err(map_vfs_error(err)),
+            };
+        }
         let guard = self.lock_entries();
         let entry = require_dormant_and_fenced(&guard, sandbox_id, fence_token)?;
         let st = entry
@@ -353,7 +422,7 @@ impl DormantFsHandler {
         })
     }
 
-    /// Lists merged directory entries in the dormant rootfs.
+    /// Lists merged directory entries in the dormant rootfs or matched VFS mount.
     ///
     /// # Errors
     ///
@@ -365,6 +434,23 @@ impl DormantFsHandler {
         fence_token: u64,
         path: &str,
     ) -> Result<Vec<GuestDirEntry>, DormantHandlerError> {
+        {
+            let guard = self.lock_entries();
+            let _ = require_dormant_and_fenced(&guard, sandbox_id, fence_token)?;
+        }
+        if let Some((engine, rel_path)) = self.resolve_vfs_mount(sandbox_id, path) {
+            let entries = engine.readdir_by_path(&rel_path).map_err(map_vfs_error)?;
+            return Ok(entries
+                .into_iter()
+                .map(|item| GuestDirEntry {
+                    name: item.name,
+                    is_dir: item.is_dir,
+                    is_file: !item.is_dir,
+                    size_bytes: item.size_bytes,
+                    mode: item.mode,
+                })
+                .collect());
+        }
         let guard = self.lock_entries();
         let entry = require_dormant_and_fenced(&guard, sandbox_id, fence_token)?;
         let entries = entry
@@ -383,7 +469,7 @@ impl DormantFsHandler {
             .collect())
     }
 
-    /// Creates a directory inside `dormant_upper/`.
+    /// Creates a directory inside `dormant_upper/` or matched host-managed VFS mount.
     ///
     /// # Errors
     ///
@@ -396,6 +482,27 @@ impl DormantFsHandler {
         path: &str,
         create_parents: bool,
     ) -> Result<(), DormantHandlerError> {
+        {
+            let guard = self.lock_entries();
+            let _ = require_dormant_and_fenced(&guard, sandbox_id, fence_token)?;
+        }
+        if let Some((engine, rel_path)) = self.resolve_vfs_mount(sandbox_id, path) {
+            if create_parents {
+                let mut acc = String::new();
+                for seg in rel_path.split('/').filter(|s| !s.is_empty()) {
+                    if !acc.is_empty() {
+                        acc.push('/');
+                    }
+                    acc.push_str(seg);
+                    match engine.mkdir(&acc) {
+                        Ok(_) | Err(VfsError::AlreadyExists(_)) => {}
+                        Err(err) => return Err(map_vfs_error(err)),
+                    }
+                }
+                return Ok(());
+            }
+            return engine.mkdir(&rel_path).map(|_| ()).map_err(map_vfs_error);
+        }
         let guard = self.lock_entries();
         let entry = require_dormant_and_fenced(&guard, sandbox_id, fence_token)?;
         entry
@@ -404,8 +511,7 @@ impl DormantFsHandler {
             .map_err(|err| map_fs_error(sandbox_id, err))
     }
 
-    /// Deletes a file or directory from the merged dormant view (emitting OCI
-    /// whiteouts for lower-layer entries).
+    /// Deletes a file or directory from the merged dormant view or matched VFS mount.
     ///
     /// # Errors
     ///
@@ -418,6 +524,23 @@ impl DormantFsHandler {
         path: &str,
         recursive: bool,
     ) -> Result<bool, DormantHandlerError> {
+        {
+            let guard = self.lock_entries();
+            let _ = require_dormant_and_fenced(&guard, sandbox_id, fence_token)?;
+        }
+        if let Some((engine, rel_path)) = self.resolve_vfs_mount(sandbox_id, path) {
+            let attr = match engine.getattr_by_path(&rel_path) {
+                Ok(a) => a,
+                Err(VfsError::NotFound(_)) => return Ok(false),
+                Err(err) => return Err(map_vfs_error(err)),
+            };
+            if attr.is_dir {
+                engine.rmdir(&rel_path).map_err(map_vfs_error)?;
+            } else {
+                engine.unlink(&rel_path).map_err(map_vfs_error)?;
+            }
+            return Ok(true);
+        }
         let guard = self.lock_entries();
         let entry = require_dormant_and_fenced(&guard, sandbox_id, fence_token)?;
         entry
@@ -1015,6 +1138,17 @@ fn map_fs_error(sandbox_id: &str, err: DormantFsError) -> DormantHandlerError {
     }
 }
 
+fn map_vfs_error(err: VfsError) -> DormantHandlerError {
+    match err {
+        VfsError::StaleFence { expected, actual } => DormantHandlerError::StaleFence {
+            sandbox_id: String::new(),
+            expected,
+            actual,
+        },
+        other => DormantHandlerError::Fs(DormantFsError::Io(io::Error::other(other.to_string()))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1463,6 +1597,116 @@ mod tests {
         drop(mux);
         drop(pool);
         accept_task.abort();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dormant_vfs_prefix_routing_enforces_permissions_and_barrier_flush() {
+        use mabox_control::{
+            MountKind, MountSpec, ObjectStoreMountConfig, ObjectStorePermissions, VfsSyncMode,
+        };
+        use mabox_vfs::{InMemoryObjectStore, OutboundEndpointPolicy, SandboxVfsManager};
+
+        let tmp =
+            std::env::temp_dir().join(format!("mabox-dormant-vfs-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let lower = tmp.join("lower");
+        let upper = tmp.join("upper");
+        fs::create_dir_all(&lower).unwrap();
+        fs::write(lower.join("rootfs.txt"), b"from-rootfs").unwrap();
+
+        let vfs_mgr = Arc::new(
+            SandboxVfsManager::new(tmp.join("vfs"), OutboundEndpointPolicy::default()).unwrap(),
+        );
+        let ro_store = Arc::new(InMemoryObjectStore::new("https://oss.example.com", "ro-b"));
+        ro_store.seed_object("doc.txt", b"zero-compute-oss-read".to_vec());
+        let ro_mount = MountSpec {
+            name: "inputs".into(),
+            mount_path: "/mnt/inputs".into(),
+            kind: MountKind::ObjectStore,
+            object_store: Some(ObjectStoreMountConfig {
+                endpoint: "https://oss.example.com".into(),
+                bucket: "ro-b".into(),
+                ..ObjectStoreMountConfig::default()
+            }),
+            ..MountSpec::default()
+        };
+        vfs_mgr
+            .attach_object_store_with_backend("sb-dorm-vfs", "t1", 9, &ro_mount, ro_store, false)
+            .unwrap();
+
+        let memory_store = Arc::new(InMemoryObjectStore::new("https://oss.example.com", "rw-b"));
+        let memory_mount = MountSpec {
+            name: "memory".into(),
+            mount_path: "/mnt/memory".into(),
+            kind: MountKind::ObjectStore,
+            object_store: Some(ObjectStoreMountConfig {
+                endpoint: "https://oss.example.com".into(),
+                bucket: "rw-b".into(),
+                permissions: ObjectStorePermissions {
+                    allow_create: true,
+                    allow_overwrite: true,
+                    allow_delete: false,
+                    max_append_bytes: 0,
+                },
+                sync_mode: VfsSyncMode::BarrierSync,
+                ..ObjectStoreMountConfig::default()
+            }),
+            ..MountSpec::default()
+        };
+        vfs_mgr
+            .attach_object_store_with_backend(
+                "sb-dorm-vfs",
+                "t1",
+                9,
+                &memory_mount,
+                memory_store.clone(),
+                false,
+            )
+            .unwrap();
+
+        let handler = DormantFsHandler::new().with_vfs_manager(Arc::clone(&vfs_mgr));
+        let store =
+            DormantRootfsStore::open(DormantRootfsBacking::Directory(lower), upper).unwrap();
+        handler
+            .register_dormant("sb-dorm-vfs", "t1", 9, store)
+            .unwrap();
+
+        // Rootfs path still serves DormantRootfsStore.
+        let rf = handler
+            .read_file("sb-dorm-vfs", 9, "/rootfs.txt", None)
+            .unwrap();
+        assert_eq!(rf.data, b"from-rootfs");
+
+        // Mounted read-only OSS path serves zero-compute in-process VFS read & rejects writes!
+        let oss_data = handler
+            .read_file("sb-dorm-vfs", 9, "/mnt/inputs/doc.txt", None)
+            .unwrap();
+        assert_eq!(oss_data.data, b"zero-compute-oss-read");
+        assert!(
+            handler
+                .write_file("sb-dorm-vfs", 9, "/mnt/inputs/hack.txt", b"x", None, false)
+                .is_err()
+        );
+
+        // Mounted BarrierSync OSS path stages writes in-process without touching OSS until flush(9).
+        handler
+            .write_file(
+                "sb-dorm-vfs",
+                9,
+                "/mnt/memory/note.md",
+                b"remembered",
+                None,
+                false,
+            )
+            .unwrap();
+        assert!(memory_store.get_raw("note.md").is_none());
+        let diff = vfs_mgr.diff_mount("sb-dorm-vfs", "memory").unwrap();
+        assert_eq!(diff.creates, 1);
+        let flushed = vfs_mgr.flush_mount("sb-dorm-vfs", "memory", 9).unwrap();
+        assert_eq!(flushed.uploaded_files, 1);
+        assert_eq!(memory_store.get_raw("note.md").unwrap(), b"remembered");
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

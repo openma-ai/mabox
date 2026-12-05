@@ -17,6 +17,7 @@ mabox-proxy = { path = "../mabox-proxy", version = "0.1.0" }
 mabox-storage = { path = "../mabox-storage", version = "0.1.0" }
 mabox-ublk = { path = "../mabox-ublk", version = "0.1.0" }
 mabox-uffd = { path = "../mabox-uffd", version = "0.1.0" }
+mabox-vfs = { path = "../mabox-vfs", version = "0.1.0" }
 mabox-vm-shim = { path = "../mabox-vm-shim", version = "0.1.0" }
 papaya = "0.2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }

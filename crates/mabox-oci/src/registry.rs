@@ -519,6 +519,58 @@ impl OciRegistryClient {
         Ok((final_path, total_bytes, false))
     }
 
+    /// Performs a lightweight authenticated `HEAD /v2/{repo}/manifests/{ref}`
+    /// check against a remote OCI registry to authorize the caller BEFORE
+    /// serving any shared cached layers (ADR-015 §4.2).
+    ///
+    /// Returns the registry's `Docker-Content-Digest` when present (or the
+    /// pinned digest reference if the registry omits the header on a digest ref).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OciError::Registry`] on HTTP 401/403/404 or network failure.
+    pub async fn head_manifest_digest(
+        &self,
+        image_ref: &OciImageRef,
+        auth: &RegistryAuth,
+    ) -> Result<String, OciError> {
+        let url = format!(
+            "{}://{}/v2/{}/manifests/{}",
+            image_ref.scheme(),
+            image_ref.registry,
+            image_ref.repository,
+            image_ref.reference.as_str()
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_static(ACCEPT_MANIFEST_HEADERS));
+        let mut bearer_token = None;
+        let resp = self
+            .send_authed_request(
+                reqwest::Method::HEAD,
+                &url,
+                headers,
+                auth,
+                &mut bearer_token,
+            )
+            .await?;
+        if let Some(digest) = resp
+            .headers()
+            .get("docker-content-digest")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(digest.to_ascii_lowercase());
+        }
+        if let crate::OciReferenceKind::Digest(digest) = &image_ref.reference {
+            return Ok(digest.clone());
+        }
+        Err(OciError::Registry {
+            status: Some(resp.status().as_u16()),
+            message: format!("HEAD {url} succeeded without Docker-Content-Digest header"),
+        })
+    }
+
     async fn send_authed_get(
         &self,
         url: &str,
@@ -526,7 +578,22 @@ impl OciRegistryClient {
         auth: &RegistryAuth,
         bearer_token: &mut Option<String>,
     ) -> Result<Response, OciError> {
-        let mut req = self.client.get(url).headers(extra_headers.clone());
+        self.send_authed_request(reqwest::Method::GET, url, extra_headers, auth, bearer_token)
+            .await
+    }
+
+    async fn send_authed_request(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        extra_headers: HeaderMap,
+        auth: &RegistryAuth,
+        bearer_token: &mut Option<String>,
+    ) -> Result<Response, OciError> {
+        let mut req = self
+            .client
+            .request(method.clone(), url)
+            .headers(extra_headers.clone());
         if let Some(tok) = bearer_token.as_deref() {
             req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
         } else if let Some(auth_hdr) = auth.authorization_header() {
@@ -534,7 +601,7 @@ impl OciRegistryClient {
         }
         let resp = req.send().await.map_err(|err| OciError::Registry {
             status: None,
-            message: format!("GET {url} failed: {err}"),
+            message: format!("{method} {url} failed: {err}"),
         })?;
 
         if resp.status() == StatusCode::UNAUTHORIZED {
@@ -549,14 +616,14 @@ impl OciRegistryClient {
                 *bearer_token = Some(token.clone());
                 let retry = self
                     .client
-                    .get(url)
+                    .request(method.clone(), url)
                     .headers(extra_headers)
                     .header(AUTHORIZATION, format!("Bearer {token}"))
                     .send()
                     .await
                     .map_err(|err| OciError::Registry {
                         status: None,
-                        message: format!("GET {url} retry failed: {err}"),
+                        message: format!("{method} {url} retry failed: {err}"),
                     })?;
                 return check_response_status(url, retry).await;
             }

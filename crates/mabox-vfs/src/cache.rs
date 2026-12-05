@@ -1,0 +1,533 @@
+//! Tenant-isolated `NVMe` chunk read cache, metadata cache, and negative dentry
+//! cache (ADR-015 §4.1).
+//!
+//! Private bucket cache keys strictly hash
+//! `(tenant_id, endpoint_hash, bucket, key, etag, chunk_idx)` via SHA-256 and
+//! require prior backend authorization verification before any cached chunk can
+//! be served to a tenant.
+
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use ring::digest::{Context as Sha256Context, SHA256};
+
+use crate::VfsError;
+
+/// Default read cache chunk size (`256 KiB`, aligned with `mabox-storage`).
+pub const DEFAULT_CACHE_CHUNK_BYTES: usize = 256 * 1024;
+/// Default `NVMe` chunk cache byte ceiling (`1 GiB`).
+pub const DEFAULT_CACHE_MAX_DISK_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Configuration for [`TenantReadCache`].
+#[derive(Clone, Debug)]
+pub struct VfsCacheConfig {
+    pub cache_dir: PathBuf,
+    pub chunk_size_bytes: usize,
+    pub max_disk_bytes: u64,
+    pub metadata_ttl: Duration,
+}
+
+impl VfsCacheConfig {
+    /// Creates a cache configuration rooted at `cache_dir`.
+    #[must_use]
+    pub fn new(cache_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            cache_dir: cache_dir.into(),
+            chunk_size_bytes: DEFAULT_CACHE_CHUNK_BYTES,
+            max_disk_bytes: DEFAULT_CACHE_MAX_DISK_BYTES,
+            metadata_ttl: Duration::from_secs(5),
+        }
+    }
+}
+
+/// Deterministic tenant-isolated cache key tuple for one object chunk.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct TenantChunkKey {
+    pub tenant_id: String,
+    pub endpoint_hash: String,
+    pub bucket: String,
+    pub object_key: String,
+    pub etag: String,
+    pub chunk_idx: u64,
+}
+
+impl TenantChunkKey {
+    /// Computes the cryptographic SHA-256 hex digest of the full tenant-scoped tuple.
+    #[must_use]
+    pub fn digest_hex(&self) -> String {
+        let mut ctx = Sha256Context::new(&SHA256);
+        for field in [
+            self.tenant_id.as_bytes(),
+            self.endpoint_hash.as_bytes(),
+            self.bucket.as_bytes(),
+            self.object_key.as_bytes(),
+            self.etag.as_bytes(),
+        ] {
+            ctx.update(&(field.len() as u64).to_le_bytes());
+            ctx.update(field);
+        }
+        ctx.update(&self.chunk_idx.to_le_bytes());
+        hex_encode(ctx.finish().as_ref())
+    }
+}
+
+/// Computes a stable short hex digest of an endpoint URL for cache namespacing.
+#[must_use]
+pub fn hash_endpoint(endpoint: &str) -> String {
+    let mut ctx = Sha256Context::new(&SHA256);
+    ctx.update(endpoint.trim().to_ascii_lowercase().as_bytes());
+    hex_encode(ctx.finish().as_ref())
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Cached metadata entry (either positive object/directory metadata or a
+/// bounded negative dentry cache hit eliminating repeated 404 `HEAD` storms).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CachedMetadata {
+    Object {
+        size_bytes: u64,
+        etag: String,
+        mtime_secs: u64,
+    },
+    Directory,
+    Negative,
+}
+
+#[derive(Clone, Debug)]
+struct TimedMetadata {
+    value: CachedMetadata,
+    inserted_at: Instant,
+}
+
+#[derive(Debug)]
+struct ChunkIndexEntry {
+    digest: String,
+    tenant_id: String,
+    endpoint_hash: String,
+    bucket: String,
+    object_key: String,
+    size_bytes: u64,
+    disk_path: PathBuf,
+}
+
+#[derive(Debug, Default)]
+struct CacheState {
+    /// `(tenant_id, endpoint_hash, bucket)` -> verified timestamp.
+    authorized_scopes: HashMap<(String, String, String), Instant>,
+    /// `(tenant_id, endpoint_hash, bucket, object_key)` -> timed metadata / negative dentry.
+    metadata: HashMap<(String, String, String, String), TimedMetadata>,
+    /// `digest_hex` -> chunk disk record.
+    chunks: HashMap<String, ChunkIndexEntry>,
+    /// FIFO/LRU eviction queue of `digest_hex`.
+    lru: VecDeque<String>,
+    total_disk_bytes: u64,
+}
+
+/// Shared host-side `NVMe` chunk + metadata + negative-dentry cache with strict
+/// per-tenant isolation and mandatory authorization gating.
+#[derive(Debug)]
+pub struct TenantReadCache {
+    config: VfsCacheConfig,
+    state: Mutex<CacheState>,
+}
+
+impl TenantReadCache {
+    /// Initializes a [`TenantReadCache`] under `config.cache_dir`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VfsError::Io`] if the cache directory cannot be created.
+    pub fn new(config: VfsCacheConfig) -> Result<Self, VfsError> {
+        fs::create_dir_all(&config.cache_dir)?;
+        Ok(Self {
+            config,
+            state: Mutex::new(CacheState::default()),
+        })
+    }
+
+    /// Configured chunk size in bytes (default `256 KiB`).
+    #[must_use]
+    pub const fn chunk_size_bytes(&self) -> usize {
+        self.config.chunk_size_bytes
+    }
+
+    /// Records that `tenant_id` has passed backend credential authorization for
+    /// `(endpoint_hash, bucket)` so subsequent private cache hits are permitted.
+    pub fn mark_scope_authorized(&self, tenant_id: &str, endpoint_hash: &str, bucket: &str) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.authorized_scopes.insert(
+            (
+                tenant_id.to_owned(),
+                endpoint_hash.to_owned(),
+                bucket.to_owned(),
+            ),
+            Instant::now(),
+        );
+    }
+
+    /// Returns `true` if `tenant_id` has verified authorization for `(endpoint_hash, bucket)`.
+    #[must_use]
+    pub fn is_scope_authorized(&self, tenant_id: &str, endpoint_hash: &str, bucket: &str) -> bool {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.authorized_scopes.contains_key(&(
+            tenant_id.to_owned(),
+            endpoint_hash.to_owned(),
+            bucket.to_owned(),
+        ))
+    }
+
+    /// Reads a cached metadata or negative-dentry entry if unexpired under the
+    /// cache's default TTL.
+    #[must_use]
+    pub fn get_metadata(
+        &self,
+        tenant_id: &str,
+        endpoint_hash: &str,
+        bucket: &str,
+        object_key: &str,
+    ) -> Option<CachedMetadata> {
+        self.get_metadata_with_ttl(
+            tenant_id,
+            endpoint_hash,
+            bucket,
+            object_key,
+            self.config.metadata_ttl,
+        )
+    }
+
+    /// Reads a cached metadata or negative-dentry entry if unexpired under an
+    /// explicit per-mount `ttl` (`Duration::ZERO` always bypasses cached metadata
+    /// so external bucket mutations are observed immediately).
+    #[must_use]
+    pub fn get_metadata_with_ttl(
+        &self,
+        tenant_id: &str,
+        endpoint_hash: &str,
+        bucket: &str,
+        object_key: &str,
+        ttl: Duration,
+    ) -> Option<CachedMetadata> {
+        if ttl.is_zero() {
+            return None;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = (
+            tenant_id.to_owned(),
+            endpoint_hash.to_owned(),
+            bucket.to_owned(),
+            object_key.to_owned(),
+        );
+        if let Some(entry) = guard.metadata.get(&key) {
+            if entry.inserted_at.elapsed() <= ttl {
+                return Some(entry.value.clone());
+            }
+            guard.metadata.remove(&key);
+        }
+        None
+    }
+
+    /// Inserts or refreshes a metadata / negative-dentry cache entry.
+    pub fn put_metadata(
+        &self,
+        tenant_id: &str,
+        endpoint_hash: &str,
+        bucket: &str,
+        object_key: &str,
+        value: CachedMetadata,
+    ) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.metadata.insert(
+            (
+                tenant_id.to_owned(),
+                endpoint_hash.to_owned(),
+                bucket.to_owned(),
+                object_key.to_owned(),
+            ),
+            TimedMetadata {
+                value,
+                inserted_at: Instant::now(),
+            },
+        );
+    }
+
+    /// Reads a cached chunk from local `NVMe` if present AND (when `require_auth`
+    /// is `true`) the tenant's authorization for `(endpoint_hash, bucket)` has
+    /// already been verified.
+    #[must_use]
+    pub fn get_chunk(&self, key: &TenantChunkKey, require_auth: bool) -> Option<Vec<u8>> {
+        let path = self.chunk_path_if_authorized(key, require_auth)?;
+        fs::read(&path).ok()
+    }
+
+    /// Returns the local `NVMe` file path of a cached chunk if authorized and present
+    /// (used by Linux 6.9+ `FUSE_PASSTHROUGH` backing-fd attachment).
+    #[must_use]
+    pub fn chunk_path_if_authorized(
+        &self,
+        key: &TenantChunkKey,
+        require_auth: bool,
+    ) -> Option<PathBuf> {
+        let digest = key.digest_hex();
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if require_auth
+            && !guard.authorized_scopes.contains_key(&(
+                key.tenant_id.clone(),
+                key.endpoint_hash.clone(),
+                key.bucket.clone(),
+            ))
+        {
+            return None;
+        }
+        let disk_path = guard.chunks.get(&digest)?.disk_path.clone();
+        if !disk_path.is_file() {
+            if let Some(removed) = guard.chunks.remove(&digest) {
+                guard.total_disk_bytes = guard.total_disk_bytes.saturating_sub(removed.size_bytes);
+            }
+            return None;
+        }
+        // Touch LRU position.
+        if let Some(pos) = guard.lru.iter().position(|d| d == &digest) {
+            guard.lru.remove(pos);
+        }
+        guard.lru.push_back(digest);
+        Some(disk_path)
+    }
+
+    /// Stores one chunk atomically on `NVMe` and enforces `max_disk_bytes` LRU eviction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VfsError::Io`] on disk write failure.
+    pub fn put_chunk(&self, key: &TenantChunkKey, data: &[u8]) -> Result<PathBuf, VfsError> {
+        let digest = key.digest_hex();
+        let shard = &digest[..2];
+        let shard_dir = self.config.cache_dir.join(shard);
+        fs::create_dir_all(&shard_dir)?;
+        let disk_path = shard_dir.join(format!("{digest}.chunk"));
+        let tmp_path = shard_dir.join(format!("{digest}.tmp"));
+        fs::write(&tmp_path, data)?;
+        fs::rename(&tmp_path, &disk_path)?;
+
+        let size_bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(prev) = guard.chunks.insert(
+            digest.clone(),
+            ChunkIndexEntry {
+                digest: digest.clone(),
+                tenant_id: key.tenant_id.clone(),
+                endpoint_hash: key.endpoint_hash.clone(),
+                bucket: key.bucket.clone(),
+                object_key: key.object_key.clone(),
+                size_bytes,
+                disk_path: disk_path.clone(),
+            },
+        ) {
+            guard.total_disk_bytes = guard.total_disk_bytes.saturating_sub(prev.size_bytes);
+        }
+        guard.total_disk_bytes = guard.total_disk_bytes.saturating_add(size_bytes);
+        if let Some(pos) = guard.lru.iter().position(|d| d == &digest) {
+            guard.lru.remove(pos);
+        }
+        guard.lru.push_back(digest);
+
+        while guard.total_disk_bytes > self.config.max_disk_bytes && guard.chunks.len() > 1 {
+            let Some(oldest) = guard.lru.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = guard.chunks.remove(&oldest) {
+                guard.total_disk_bytes = guard.total_disk_bytes.saturating_sub(evicted.size_bytes);
+                let _ = fs::remove_file(&evicted.disk_path);
+            }
+        }
+        Ok(disk_path)
+    }
+
+    /// Evicts cached metadata and chunks matching `(tenant_id, endpoint_hash, bucket)`
+    /// and optional `prefix` (`None` evicts the entire mount scope).
+    ///
+    /// Returns `(evicted_metadata_entries, evicted_chunk_entries)`.
+    #[must_use]
+    pub fn invalidate_prefix(
+        &self,
+        tenant_id: &str,
+        endpoint_hash: &str,
+        bucket: &str,
+        prefix: Option<&str>,
+    ) -> (u64, u64) {
+        let norm_prefix = prefix.map_or("", |p| p.trim_start_matches('/'));
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+
+        let before_meta = guard.metadata.len();
+        guard.metadata.retain(|(t, ep, b, key), _| {
+            if t != tenant_id || ep != endpoint_hash || b != bucket {
+                return true;
+            }
+            if norm_prefix.is_empty() {
+                return false;
+            }
+            !key.starts_with(norm_prefix)
+        });
+        let evicted_meta =
+            u64::try_from(before_meta.saturating_sub(guard.metadata.len())).unwrap_or(u64::MAX);
+
+        let to_evict: Vec<String> = guard
+            .chunks
+            .values()
+            .filter(|entry| {
+                entry.tenant_id == tenant_id
+                    && entry.endpoint_hash == endpoint_hash
+                    && entry.bucket == bucket
+                    && (norm_prefix.is_empty() || entry.object_key.starts_with(norm_prefix))
+            })
+            .map(|entry| entry.digest.clone())
+            .collect();
+        let mut evicted_chunks = 0_u64;
+        for digest in to_evict {
+            if let Some(entry) = guard.chunks.remove(&digest) {
+                guard.total_disk_bytes = guard.total_disk_bytes.saturating_sub(entry.size_bytes);
+                let _ = fs::remove_file(&entry.disk_path);
+                evicted_chunks = evicted_chunks.saturating_add(1);
+            }
+            if let Some(pos) = guard.lru.iter().position(|d| d == &digest) {
+                guard.lru.remove(pos);
+            }
+        }
+        (evicted_meta, evicted_chunks)
+    }
+
+    /// Returns the total `NVMe` bytes currently tracked by this cache.
+    #[must_use]
+    pub fn total_disk_bytes(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .total_disk_bytes
+    }
+
+    /// Returns the cache root directory.
+    #[must_use]
+    pub fn cache_dir(&self) -> &Path {
+        &self.config.cache_dir
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_cache_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-vfs-cache-test-{name}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn tenant_isolation_and_auth_gate_prevent_cross_tenant_cache_hits() {
+        let dir = temp_cache_dir("isolation");
+        let cache = TenantReadCache::new(VfsCacheConfig::new(&dir)).unwrap();
+        let ep_hash = hash_endpoint("https://oss.example.com");
+
+        let key_a = TenantChunkKey {
+            tenant_id: "tenant-a".into(),
+            endpoint_hash: ep_hash.clone(),
+            bucket: "shared-name".into(),
+            object_key: "secret.txt".into(),
+            etag: "\"etag-1\"".into(),
+            chunk_idx: 0,
+        };
+        let key_b = TenantChunkKey {
+            tenant_id: "tenant-b".into(),
+            ..key_a.clone()
+        };
+        assert_ne!(key_a.digest_hex(), key_b.digest_hex());
+
+        cache.put_chunk(&key_a, b"secret-for-a").unwrap();
+
+        // Auth gate blocks private read until tenant-a is verified.
+        assert!(cache.get_chunk(&key_a, true).is_none());
+        cache.mark_scope_authorized("tenant-a", &ep_hash, "shared-name");
+        assert_eq!(cache.get_chunk(&key_a, true).unwrap(), b"secret-for-a");
+
+        // Even if tenant-b is authorized on its own bucket, it cannot read tenant-a's key.
+        cache.mark_scope_authorized("tenant-b", &ep_hash, "shared-name");
+        assert!(cache.get_chunk(&key_b, true).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lru_eviction_and_prefix_invalidation_work() {
+        let dir = temp_cache_dir("lru");
+        let mut cfg = VfsCacheConfig::new(&dir);
+        cfg.max_disk_bytes = 12;
+        let cache = TenantReadCache::new(cfg).unwrap();
+        let ep_hash = hash_endpoint("https://s3.example.com");
+        cache.mark_scope_authorized("t1", &ep_hash, "b1");
+
+        let k1 = TenantChunkKey {
+            tenant_id: "t1".into(),
+            endpoint_hash: ep_hash.clone(),
+            bucket: "b1".into(),
+            object_key: "dir/a.txt".into(),
+            etag: "e1".into(),
+            chunk_idx: 0,
+        };
+        let k2 = TenantChunkKey {
+            object_key: "dir/b.txt".into(),
+            ..k1.clone()
+        };
+        let k3 = TenantChunkKey {
+            object_key: "other/c.txt".into(),
+            ..k1.clone()
+        };
+
+        cache.put_chunk(&k1, b"123456").unwrap();
+        cache.put_chunk(&k2, b"abcdef").unwrap();
+        assert_eq!(cache.total_disk_bytes(), 12);
+        // Putting k3 evicts oldest (k1).
+        cache.put_chunk(&k3, b"xyz123").unwrap();
+        assert!(cache.get_chunk(&k1, true).is_none());
+        assert!(cache.get_chunk(&k2, true).is_some());
+        assert!(cache.get_chunk(&k3, true).is_some());
+
+        cache.put_metadata("t1", &ep_hash, "b1", "dir/b.txt", CachedMetadata::Negative);
+        cache.put_metadata(
+            "t1",
+            &ep_hash,
+            "b1",
+            "other/c.txt",
+            CachedMetadata::Directory,
+        );
+
+        let (evicted_meta, evicted_chunks) =
+            cache.invalidate_prefix("t1", &ep_hash, "b1", Some("dir/"));
+        assert_eq!(evicted_meta, 1);
+        assert_eq!(evicted_chunks, 1);
+        assert!(
+            cache
+                .get_metadata("t1", &ep_hash, "b1", "dir/b.txt")
+                .is_none()
+        );
+        assert!(
+            cache
+                .get_metadata("t1", &ep_hash, "b1", "other/c.txt")
+                .is_some()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

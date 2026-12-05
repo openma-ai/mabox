@@ -83,6 +83,13 @@ pub enum GuestMountDirective {
         source_path: String,
         target_path: String,
     },
+    /// Host-managed VFS (`ObjectStore`, `OciImage`, `VirtualFs`) attached via
+    /// `FUSE-over-vsock` (`GUEST_VFS_VSOCK_PORT = 1028`, ADR-015 Phase 2).
+    Vfs {
+        mount_id: u32,
+        mount_path: String,
+        read_only: bool,
+    },
 }
 
 /// Secondary `virtio-blk` drive prepared under `<sandbox_dir>/mounts/...`.
@@ -110,12 +117,23 @@ pub struct AttachedWritableVolume {
     pub host_path: PathBuf,
 }
 
+/// One host-managed VFS mount prepared for Firecracker `FUSE-over-vsock` (`port 1028`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreparedVfsMount {
+    pub mount_id: u32,
+    pub mount_name: String,
+    pub mount_path: String,
+    pub read_only: bool,
+}
+
 /// Output of [`prepare_firecracker_mounts`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PreparedFirecrackerMounts {
     pub drives: Vec<PreparedDrive>,
     pub directives: Vec<GuestMountDirective>,
     pub writable_volumes: Vec<AttachedWritableVolume>,
+    /// Host-managed VFS mounts served over `GUEST_VFS_VSOCK_PORT` (`1028`).
+    pub vfs_mounts: Vec<PreparedVfsMount>,
     /// `true` when at least one mount uses `MountKind::HostPath`.
     pub needs_external_mount_hook: bool,
     /// `true` when at least one `VaultRef` uses an external URI scheme not
@@ -300,6 +318,15 @@ pub fn encode_guest_mount_boot_args(
                 validate_cmdline_path(source_path, "vault source_path")?;
                 validate_cmdline_path(target_path, "vault target_path")?;
                 tokens.push(format!("mabox.vault={source_path}:{target_path}"));
+            }
+            GuestMountDirective::Vfs {
+                mount_id,
+                mount_path,
+                read_only,
+            } => {
+                validate_cmdline_path(mount_path, "vfs mount_path")?;
+                let mode = if *read_only { "ro" } else { "rw" };
+                tokens.push(format!("mabox.mount=vfs:{mount_id}:{mount_path}:{mode}"));
             }
         }
     }
@@ -765,6 +792,41 @@ pub fn prepare_firecracker_mounts(
                     "mount {} uses MountKind::Block which is only supported on local Apple VZ microVMs (use MountKind::Shadow or MountKind::Volume on Firecracker)",
                     mount.name
                 ));
+            }
+            MountKind::ObjectStore | MountKind::OciImage | MountKind::VirtualFs => {
+                let mount_id = u32::try_from(out.vfs_mounts.len() + 1)
+                    .map_err(|_| "too many VFS mounts on sandbox".to_owned())?;
+                let read_only = match mount.kind {
+                    MountKind::ObjectStore => {
+                        mount.read_only
+                            || mount
+                                .object_store
+                                .as_ref()
+                                .is_none_or(|cfg| cfg.permissions.is_read_only())
+                    }
+                    MountKind::OciImage => {
+                        mount.read_only
+                            || mount
+                                .oci_image
+                                .as_ref()
+                                .is_none_or(|cfg| !cfg.ephemeral_cow)
+                    }
+                    MountKind::VirtualFs => {
+                        mount.read_only || mount.write_mode == MountWriteMode::ReadOnly
+                    }
+                    _ => true,
+                };
+                out.vfs_mounts.push(PreparedVfsMount {
+                    mount_id,
+                    mount_name: mount.name.clone(),
+                    mount_path: mount.mount_path.clone(),
+                    read_only,
+                });
+                out.directives.push(GuestMountDirective::Vfs {
+                    mount_id,
+                    mount_path: mount.mount_path.clone(),
+                    read_only,
+                });
             }
         }
     }
@@ -1437,6 +1499,76 @@ done
         cleanup_stale_volume_staging_files(&storage);
         assert!(!orphan.exists());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn firecracker_prepares_vfs_mounts_and_encodes_vsock_boot_directives() {
+        let dir = temp_test_dir("fc-vfs-mounts");
+        let storage = LayerStore::new(dir.join("storage"));
+        let policy = SandboxPolicy {
+            mounts: vec![
+                mabox_control::MountSpec {
+                    name: "oss-data".to_owned(),
+                    kind: MountKind::ObjectStore,
+                    source: String::new(),
+                    mount_path: "/mnt/data".to_owned(),
+                    read_only: false,
+                    write_mode: MountWriteMode::ReadOnly,
+                    hide_paths: Vec::new(),
+                    volume_size_mib: None,
+                    volume_digest: None,
+                    object_store: Some(mabox_control::ObjectStoreMountConfig {
+                        endpoint: "https://oss-cn-hangzhou.aliyuncs.com".to_owned(),
+                        bucket: "datasets".to_owned(),
+                        ..mabox_control::ObjectStoreMountConfig::default()
+                    }),
+                    oci_image: None,
+                    virtual_fs: None,
+                },
+                mabox_control::MountSpec {
+                    name: "skills".to_owned(),
+                    kind: MountKind::OciImage,
+                    source: String::new(),
+                    mount_path: "/mnt/skills".to_owned(),
+                    read_only: false,
+                    write_mode: MountWriteMode::ReadWrite,
+                    hide_paths: Vec::new(),
+                    volume_size_mib: None,
+                    volume_digest: None,
+                    object_store: None,
+                    oci_image: Some(mabox_control::OciImageMountConfig {
+                        image_ref: "ghcr.io/openma-ai/skills:v1".to_owned(),
+                        ephemeral_cow: true,
+                        ..mabox_control::OciImageMountConfig::default()
+                    }),
+                    virtual_fs: None,
+                },
+            ],
+            ..SandboxPolicy::default()
+        };
+
+        let prepared = prepare_firecracker_mounts(
+            &storage,
+            &dir.join("sb"),
+            &policy,
+            &BTreeMap::new(),
+            &PrepareMountsOptions::default(),
+        )
+        .expect("prepare firecracker VFS mounts");
+        assert_eq!(prepared.drives.len(), 0);
+        assert_eq!(prepared.vfs_mounts.len(), 2);
+        assert_eq!(prepared.vfs_mounts[0].mount_id, 1);
+        assert!(prepared.vfs_mounts[0].read_only);
+        assert_eq!(prepared.vfs_mounts[1].mount_id, 2);
+        assert!(!prepared.vfs_mounts[1].read_only);
+
+        let cmdline =
+            encode_guest_mount_boot_args(&prepared.directives, false).expect("encode boot args");
+        assert_eq!(
+            cmdline,
+            "mabox.mount=vfs:1:/mnt/data:ro mabox.mount=vfs:2:/mnt/skills:rw"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

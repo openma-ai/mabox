@@ -88,8 +88,20 @@ impl RuntimeBackendKind {
         }
     }
 
+    /// Returns `true` when `MABOX_CRUN_ALLOW_USERNS_FUSE=true` is explicitly
+    /// set on a trusted single-tenant L1 `crun` node (ADR-015 §5.2).
+    #[must_use]
+    pub fn crun_allows_userns_fuse_from_env() -> bool {
+        env::var("MABOX_CRUN_ALLOW_USERNS_FUSE").is_ok_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+    }
+
     /// Returns the default orthogonal runtime capabilities advertised by this
-    /// backend (ADR-014).
+    /// backend (ADR-014 / ADR-015).
     #[must_use]
     pub fn default_capabilities(self, has_gpu: bool) -> Vec<RuntimeCapability> {
         let mut caps = match self {
@@ -101,12 +113,14 @@ impl RuntimeBackendKind {
                 RuntimeCapability::MemoryCheckpoint,
                 RuntimeCapability::CrossSandboxFork,
                 RuntimeCapability::TapNetworking,
+                RuntimeCapability::GuestFuse,
             ],
             Self::Wsl => vec![
                 RuntimeCapability::InvokeHttp,
                 RuntimeCapability::PosixExec,
                 RuntimeCapability::FilesystemRpc,
                 RuntimeCapability::Pty,
+                RuntimeCapability::GuestFuse,
             ],
             Self::GVisor => vec![
                 RuntimeCapability::InvokeHttp,
@@ -115,14 +129,21 @@ impl RuntimeBackendKind {
                 RuntimeCapability::Pty,
                 RuntimeCapability::SubCoreCpu,
                 RuntimeCapability::TapNetworking,
+                RuntimeCapability::GuestFuse,
             ],
-            Self::Crun | Self::LinuxNamespace | Self::Container => vec![
-                RuntimeCapability::InvokeHttp,
-                RuntimeCapability::PosixExec,
-                RuntimeCapability::FilesystemRpc,
-                RuntimeCapability::Pty,
-                RuntimeCapability::SubCoreCpu,
-            ],
+            Self::Crun | Self::LinuxNamespace | Self::Container => {
+                let mut l1 = vec![
+                    RuntimeCapability::InvokeHttp,
+                    RuntimeCapability::PosixExec,
+                    RuntimeCapability::FilesystemRpc,
+                    RuntimeCapability::Pty,
+                    RuntimeCapability::SubCoreCpu,
+                ];
+                if self == Self::Crun && Self::crun_allows_userns_fuse_from_env() {
+                    l1.push(RuntimeCapability::GuestFuse);
+                }
+                l1
+            }
             Self::Isolate => vec![RuntimeCapability::InvokeHttp, RuntimeCapability::SubCoreCpu],
             Self::InMemory => vec![
                 RuntimeCapability::InvokeHttp,

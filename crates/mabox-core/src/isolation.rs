@@ -194,6 +194,10 @@ pub enum RuntimeCapability {
     GpuNvidia,
     /// Dedicated guest L3 TAP network interface (`eth0` + host `nftables`).
     TapNetworking,
+    /// Guest-side user-initiated FUSE mounting inside the sandbox (`/dev/fuse`
+    /// native kernel on L3 `MicroVM`, Sentry virtual FUSE on L2 gVisor, opt-in
+    /// single-tenant `userns` on L1 `crun`; ADR-015).
+    GuestFuse,
 }
 
 impl RuntimeCapability {
@@ -210,6 +214,7 @@ impl RuntimeCapability {
             Self::SubCoreCpu => "sub_core_cpu",
             Self::GpuNvidia => "gpu_nvidia",
             Self::TapNetworking => "tap_networking",
+            Self::GuestFuse => "guest_fuse",
         }
     }
 
@@ -229,6 +234,7 @@ impl RuntimeCapability {
             "sub_core_cpu" | "sub-core-cpu" | "subcore" => Ok(Self::SubCoreCpu),
             "gpu_nvidia" | "gpu-nvidia" | "nvidia" | "gpu" => Ok(Self::GpuNvidia),
             "tap_networking" | "tap-networking" | "tap" => Ok(Self::TapNetworking),
+            "guest_fuse" | "guest-fuse" | "fuse" => Ok(Self::GuestFuse),
             other => Err(format!("unsupported runtime capability {other:?}")),
         }
     }
@@ -252,6 +258,7 @@ pub fn default_micro_vm_capabilities() -> Vec<RuntimeCapability> {
         RuntimeCapability::MemoryCheckpoint,
         RuntimeCapability::CrossSandboxFork,
         RuntimeCapability::TapNetworking,
+        RuntimeCapability::GuestFuse,
     ]
 }
 
@@ -530,5 +537,75 @@ mod tests {
         assert!(!driver_version_satisfies("535.129.03", "550.0"));
         assert!(!driver_version_satisfies("", "535.0"));
         assert!(!driver_version_satisfies("invalid", "535.0"));
+    }
+
+    #[test]
+    fn guest_fuse_capability_parsing_and_fail_closed_auto_upgrade() {
+        assert_eq!(RuntimeCapability::GuestFuse.as_str(), "guest_fuse");
+        assert_eq!(
+            RuntimeCapability::parse("guest_fuse").unwrap(),
+            RuntimeCapability::GuestFuse
+        );
+        assert_eq!(
+            RuntimeCapability::parse("guest-fuse").unwrap(),
+            RuntimeCapability::GuestFuse
+        );
+        assert_eq!(
+            RuntimeCapability::parse("fuse").unwrap(),
+            RuntimeCapability::GuestFuse
+        );
+        assert!(default_micro_vm_capabilities().contains(&RuntimeCapability::GuestFuse));
+
+        let req = IsolationRequirement {
+            min_class: IsolationClass::Container,
+            max_class: Some(IsolationClass::MicroVm),
+            upgrade_policy: IsolationUpgradePolicy::AutoUpgrade,
+            required_capabilities: vec![RuntimeCapability::PosixExec, RuntimeCapability::GuestFuse],
+        };
+
+        // Multi-tenant L1 Container without GuestFuse MUST fail closed.
+        let l1_caps = vec![
+            RuntimeCapability::InvokeHttp,
+            RuntimeCapability::PosixExec,
+            RuntimeCapability::FilesystemRpc,
+            RuntimeCapability::SubCoreCpu,
+        ];
+        assert_eq!(
+            req.resolve_matching_class(&[IsolationClass::Container], &l1_caps),
+            None
+        );
+
+        // L2 gVisor advertising GuestFuse matches via transparent upward auto-upgrade.
+        let l2_caps = vec![
+            RuntimeCapability::InvokeHttp,
+            RuntimeCapability::PosixExec,
+            RuntimeCapability::FilesystemRpc,
+            RuntimeCapability::GuestFuse,
+        ];
+        assert_eq!(
+            req.resolve_matching_class(&[IsolationClass::UserKernel], &l2_caps),
+            Some(IsolationClass::UserKernel)
+        );
+
+        // L3 MicroVM advertising GuestFuse also satisfies the requirement.
+        assert_eq!(
+            req.resolve_matching_class(
+                &[IsolationClass::MicroVm],
+                &default_micro_vm_capabilities()
+            ),
+            Some(IsolationClass::MicroVm)
+        );
+
+        // PinExact on Container without GuestFuse strictly fails closed instead of upgrading.
+        let pinned = IsolationRequirement {
+            min_class: IsolationClass::Container,
+            max_class: None,
+            upgrade_policy: IsolationUpgradePolicy::PinExact,
+            required_capabilities: vec![RuntimeCapability::GuestFuse],
+        };
+        assert_eq!(
+            pinned.resolve_matching_class(&[IsolationClass::UserKernel], &l2_caps),
+            None
+        );
     }
 }

@@ -2341,7 +2341,13 @@ impl AppleVzRuntime {
                         read_only,
                     });
                 }
-                MountKind::Memory => {}
+                // Memory mounts are guest tmpfs; host-managed VFS mounts attach inside
+                // the Linux microVM over `GUEST_VFS_VSOCK_PORT` (`1028`, FUSE-over-vsock)
+                // — zero macFUSE required.
+                MountKind::Memory
+                | MountKind::ObjectStore
+                | MountKind::OciImage
+                | MountKind::VirtualFs => {}
             }
         }
         Ok(PreparedVzMounts {
@@ -3663,6 +3669,7 @@ fn ensure_sparse_file(path: &Path, size_bytes: u64) -> io::Result<()> {
     file.set_len(size_bytes)
 }
 
+#[allow(clippy::too_many_lines)]
 fn build_guest_mount_script(
     policy: &SandboxPolicy,
     shadow_copies: &[(usize, String, bool)],
@@ -3701,7 +3708,11 @@ fn build_guest_mount_script(
                     "mkdir -p {mp} && mount -t virtiofs {opts} {tag} {mp}"
                 ));
             }
-            MountKind::Shadow | MountKind::Block => {}
+            MountKind::Shadow
+            | MountKind::Block
+            | MountKind::ObjectStore
+            | MountKind::OciImage
+            | MountKind::VirtualFs => {}
         }
     }
     if !shadow_copies.is_empty() {

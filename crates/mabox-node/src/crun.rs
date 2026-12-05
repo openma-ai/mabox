@@ -27,9 +27,10 @@ use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use mabox_control::SandboxPolicy;
-use mabox_core::{SandboxId, SandboxSpec, effective_cpu_millicores};
+use mabox_control::{MountKind, SandboxPolicy};
+use mabox_core::{RuntimeCapability, SandboxId, SandboxSpec, effective_cpu_millicores};
 use mabox_storage::{LayerStore, StorageError, clone_file_cow};
+use mabox_vfs::{PreparedHostVfsBind, SandboxVfsManager, VfsError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -157,6 +158,12 @@ pub struct CrunRuntimeConfig {
     pub allow_trusted_internal_cluster: bool,
     /// Local development mode relaxes the cloud single-tenant scope lock.
     pub local_dev: bool,
+    /// Explicitly permits guest-side `/dev/fuse` inside isolated single-tenant
+    /// `user` namespaces (`MABOX_CRUN_ALLOW_USERNS_FUSE=true`; default `false`
+    /// fail-closed, ADR-015 §5.2).
+    pub allow_userns_fuse: bool,
+    /// Optional host-managed VFS manager for zero-credential `ObjectStore` mounts.
+    pub vfs_manager: Option<Arc<SandboxVfsManager>>,
     /// Unified CAS `LayerStore`.
     pub storage: LayerStore,
 }
@@ -178,8 +185,34 @@ impl CrunRuntimeConfig {
             trusted_tenant_scope: None,
             allow_trusted_internal_cluster: false,
             local_dev: false,
+            allow_userns_fuse: false,
+            vfs_manager: None,
             storage,
         }
+    }
+
+    /// Opts a trusted single-tenant `crun` node into isolated `userns` `/dev/fuse`
+    /// (`RuntimeCapability::GuestFuse`, ADR-015 §5.2).
+    #[must_use]
+    pub const fn with_allow_userns_fuse(mut self, enabled: bool) -> Self {
+        self.allow_userns_fuse = enabled;
+        self
+    }
+
+    /// Attaches a node-wide [`SandboxVfsManager`] for host-managed VFS bind mounts.
+    #[must_use]
+    pub fn with_vfs_manager(mut self, manager: Arc<SandboxVfsManager>) -> Self {
+        self.vfs_manager = Some(manager);
+        self
+    }
+
+    /// Returns `true` when this `crun` node is authorized to expose isolated
+    /// `userns` `/dev/fuse` (`RuntimeCapability::GuestFuse`).
+    #[must_use]
+    pub const fn permits_userns_guest_fuse(&self) -> bool {
+        self.allow_userns_fuse
+            && self.enable_user_namespace
+            && (self.trusted_tenant_scope.is_some() || self.local_dev)
     }
 
     /// Pins this node's `crun` runtime exclusively to a single `tenant`.
@@ -264,13 +297,35 @@ impl From<StorageError> for CrunRuntimeError {
 /// daemonless `crun` with `cgroup v2`, dropped `CAP_ALL`, `noNewPrivileges`,
 /// read-only rootfs, masked kernel paths, and `seccomp-bpf` syscall filtering.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn build_hardened_crun_oci_spec_json(
     sandbox_id: &str,
     spec: &SandboxSpec,
     policy: &SandboxPolicy,
     cfg: &CrunRuntimeConfig,
     workspace_host_dir: Option<&Path>,
+) -> Value {
+    build_hardened_crun_oci_spec_json_with_mounts(
+        sandbox_id,
+        spec,
+        policy,
+        cfg,
+        workspace_host_dir,
+        &[],
+    )
+}
+
+/// Builds a hardened OCI Runtime Spec v1.0.2 `config.json` for `crun` including
+/// host-managed VFS bind mounts (`nosuid,nodev,rslave`) and optional trusted
+/// single-tenant `userns` `/dev/fuse` exposure (ADR-015 §5).
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn build_hardened_crun_oci_spec_json_with_mounts(
+    sandbox_id: &str,
+    spec: &SandboxSpec,
+    policy: &SandboxPolicy,
+    cfg: &CrunRuntimeConfig,
+    workspace_host_dir: Option<&Path>,
+    extra_vfs_binds: &[PreparedHostVfsBind],
 ) -> Value {
     let millicores = effective_cpu_millicores(spec.vcpu_count, policy.cpu_millicores);
     let cpu_quota = u64::from(millicores).saturating_mul(100);
@@ -328,6 +383,15 @@ pub fn build_hardened_crun_oci_spec_json(
             "options": ["rbind", "rw", "nosuid", "nodev"]
         }));
     }
+    for vfs_bind in extra_vfs_binds {
+        let rw_flag = if vfs_bind.read_only { "ro" } else { "rw" };
+        mounts.push(json!({
+            "destination": vfs_bind.guest_mount_path,
+            "type": "bind",
+            "source": vfs_bind.host_dir.display().to_string(),
+            "options": ["rbind", rw_flag, "nosuid", "nodev", "rslave"]
+        }));
+    }
 
     let mut namespaces = vec![
         json!({ "type": "pid" }),
@@ -375,13 +439,41 @@ pub fn build_hardened_crun_oci_spec_json(
         ]
     });
 
+    let grant_userns_fuse = cfg.permits_userns_guest_fuse()
+        && policy
+            .isolation
+            .required_capabilities
+            .contains(&RuntimeCapability::GuestFuse);
+    if grant_userns_fuse {
+        linux["devices"] = json!([
+            {
+                "path": "/dev/fuse",
+                "type": "c",
+                "major": 10,
+                "minor": 229,
+                "fileMode": 0o666,
+                "uid": 0,
+                "gid": 0
+            }
+        ]);
+    }
+
     if cfg.enable_seccomp {
+        let denied: Vec<&str> = if grant_userns_fuse {
+            DEFAULT_DENIED_SYSCALLS
+                .iter()
+                .copied()
+                .filter(|&sc| sc != "mount" && sc != "umount2")
+                .collect()
+        } else {
+            DEFAULT_DENIED_SYSCALLS.to_vec()
+        };
         linux["seccomp"] = json!({
             "defaultAction": "SCMP_ACT_ALLOW",
             "architectures": ["SCMP_ARCH_X86_64", "SCMP_ARCH_AARCH64"],
             "syscalls": [
                 {
-                    "names": DEFAULT_DENIED_SYSCALLS,
+                    "names": denied,
                     "action": "SCMP_ACT_ERRNO",
                     "errnoRet": 1
                 }
@@ -435,6 +527,7 @@ pub struct CrunExecHandle {
     crun_bin: PathBuf,
     state_root: PathBuf,
     rootfs_dir: PathBuf,
+    vfs_manager: Option<Arc<SandboxVfsManager>>,
 }
 
 impl CrunExecHandle {
@@ -544,6 +637,15 @@ impl CrunExecHandle {
         guest_path: &str,
         max_bytes: Option<u64>,
     ) -> Result<GuestFileData, CrunRuntimeError> {
+        if let Some(mgr) = &self.vfs_manager
+            && let Some((engine, rel_path)) =
+                mgr.resolve_mount_for_path(&self.sandbox_id, guest_path)
+        {
+            let (data, truncated) = engine
+                .direct_read_file(&rel_path, max_bytes)
+                .map_err(|err| CrunRuntimeError::Config(err.to_string()))?;
+            return Ok(GuestFileData { data, truncated });
+        }
         let resolved = resolve_confined_rootfs_path(&self.rootfs_dir, guest_path, false)
             .map_err(|err| CrunRuntimeError::Config(err.to_string()))?;
         let mut bytes = fs::read(&resolved)?;
@@ -584,6 +686,14 @@ impl CrunExecHandle {
         mode: Option<u32>,
         create_parents: bool,
     ) -> Result<u64, CrunRuntimeError> {
+        if let Some(mgr) = &self.vfs_manager
+            && let Some((engine, rel_path)) =
+                mgr.resolve_mount_for_path(&self.sandbox_id, guest_path)
+        {
+            return engine
+                .direct_write_file(&rel_path, data, create_parents)
+                .map_err(|err| CrunRuntimeError::Config(err.to_string()));
+        }
         let resolved = resolve_confined_rootfs_path(&self.rootfs_dir, guest_path, create_parents)
             .map_err(|err| CrunRuntimeError::Config(err.to_string()))?;
         if create_parents && let Some(parent) = resolved.parent() {
@@ -606,6 +716,22 @@ impl CrunExecHandle {
     ///
     /// Returns [`CrunRuntimeError`] on path traversal error.
     pub fn stat_path(&self, guest_path: &str) -> Result<GuestPathStat, CrunRuntimeError> {
+        if let Some(mgr) = &self.vfs_manager
+            && let Some((engine, rel_path)) =
+                mgr.resolve_mount_for_path(&self.sandbox_id, guest_path)
+        {
+            return match engine.getattr_by_path(&rel_path) {
+                Ok(attr) => Ok(GuestPathStat {
+                    exists: true,
+                    is_dir: attr.is_dir,
+                    is_file: !attr.is_dir,
+                    size_bytes: attr.size,
+                    mode: attr.mode,
+                }),
+                Err(VfsError::NotFound(_)) => Ok(GuestPathStat::default()),
+                Err(err) => Err(CrunRuntimeError::Config(err.to_string())),
+            };
+        }
         let resolved = resolve_confined_rootfs_path(&self.rootfs_dir, guest_path, false)
             .map_err(|err| CrunRuntimeError::Config(err.to_string()))?;
         match fs::symlink_metadata(&resolved) {
@@ -627,6 +753,24 @@ impl CrunExecHandle {
     ///
     /// Returns [`CrunRuntimeError`] on path traversal or I/O error.
     pub fn list_dir(&self, guest_path: &str) -> Result<Vec<GuestDirEntry>, CrunRuntimeError> {
+        if let Some(mgr) = &self.vfs_manager
+            && let Some((engine, rel_path)) =
+                mgr.resolve_mount_for_path(&self.sandbox_id, guest_path)
+        {
+            let entries = engine
+                .readdir_by_path(&rel_path)
+                .map_err(|err| CrunRuntimeError::Config(err.to_string()))?;
+            return Ok(entries
+                .into_iter()
+                .map(|e| GuestDirEntry {
+                    name: e.name,
+                    is_dir: e.is_dir,
+                    is_file: !e.is_dir,
+                    size_bytes: e.size_bytes,
+                    mode: e.mode,
+                })
+                .collect());
+        }
         let resolved = resolve_confined_rootfs_path(&self.rootfs_dir, guest_path, false)
             .map_err(|err| CrunRuntimeError::Config(err.to_string()))?;
         let mut entries = Vec::new();
@@ -828,6 +972,7 @@ impl CrunRuntime {
             crun_bin: self.config.crun_bin.clone(),
             state_root: self.state_root.clone(),
             rootfs_dir: entry.rootfs_dir.clone(),
+            vfs_manager: self.config.vfs_manager.clone(),
         })
     }
 
@@ -935,6 +1080,7 @@ impl RuntimeControl for CrunRuntime {
         self.launch_with_policy(id, spec, &SandboxPolicy::default())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn launch_with_policy(
         &mut self,
         id: &SandboxId,
@@ -943,6 +1089,18 @@ impl RuntimeControl for CrunRuntime {
     ) -> Result<(), Self::Error> {
         let tenant = policy.labels.get("mabox.tenant").map(String::as_str);
         self.authorize_tenant(tenant)?;
+
+        if policy
+            .isolation
+            .required_capabilities
+            .contains(&RuntimeCapability::GuestFuse)
+            && !self.config.permits_userns_guest_fuse()
+        {
+            return Err(CrunRuntimeError::UnsupportedOperation(
+                "multi-tenant L1 crun denies GuestFuse by default (fail-closed); auto-upgrade to L2 gVisor or L3 MicroVM, or enable MABOX_CRUN_ALLOW_USERNS_FUSE=true on a single-tenant node"
+                    .to_owned(),
+            ));
+        }
 
         let id_str = id.as_str().to_owned();
         {
@@ -971,12 +1129,44 @@ impl RuntimeControl for CrunRuntime {
         let workspace_dir = rootfs_dir.join("workspace");
         fs::create_dir_all(&workspace_dir)?;
 
-        let oci_spec = build_hardened_crun_oci_spec_json(
+        let mut extra_vfs_binds = Vec::new();
+        if let Some(vfs_mgr) = &self.config.vfs_manager {
+            let tenant_id = tenant.unwrap_or("default");
+            let empty_secrets = HashMap::new();
+            for mount in &policy.mounts {
+                if matches!(
+                    mount.kind,
+                    MountKind::ObjectStore | MountKind::OciImage | MountKind::VirtualFs
+                ) {
+                    match vfs_mgr.attach_mount_spec(
+                        &id_str,
+                        tenant_id,
+                        1,
+                        mount,
+                        &empty_secrets,
+                        cfg!(target_os = "linux"),
+                    ) {
+                        Ok(Some(bind)) => extra_vfs_binds.push(bind),
+                        Ok(None) => {}
+                        Err(err) => {
+                            vfs_mgr.teardown_sandbox(&id_str, None);
+                            return Err(CrunRuntimeError::Config(format!(
+                                "failed to attach VFS mount {:?}: {err}",
+                                mount.name
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        let oci_spec = build_hardened_crun_oci_spec_json_with_mounts(
             &id_str,
             spec,
             policy,
             &self.config,
             Some(&workspace_dir),
+            &extra_vfs_binds,
         );
         let config_path = bundle_dir.join("config.json");
         fs::write(
@@ -1079,6 +1269,9 @@ impl RuntimeControl for CrunRuntime {
             .ok_or_else(|| CrunRuntimeError::SandboxNotFound(id_str.to_owned()))?;
         let _ = self.run_crun("kill", &[id_str.to_owned(), "SIGTERM".to_owned()]);
         let _ = self.run_crun("delete", &["--force".to_owned(), id_str.to_owned()]);
+        if let Some(vfs_mgr) = &self.config.vfs_manager {
+            vfs_mgr.teardown_sandbox(id_str, None);
+        }
         let _ = fs::remove_dir_all(&entry.bundle_dir);
         Ok(())
     }
@@ -1360,6 +1553,72 @@ mod tests {
             Err(CrunRuntimeError::UnsupportedOperation(_))
         ));
         rt.destroy(&sb_id).expect("destroy");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crun_oci_spec_binds_vfs_mounts_and_gates_guest_fuse_fail_closed() {
+        let dir = std::env::temp_dir().join(format!("crun-vfs-spec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let rootfs = dir.join("rootfs");
+        fs::create_dir_all(&rootfs).unwrap();
+        let spec = SandboxSpec {
+            image_ref: "alpine:3.20".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: std::time::Duration::from_secs(30),
+        };
+
+        let mut policy = SandboxPolicy::default();
+        policy
+            .isolation
+            .required_capabilities
+            .push(RuntimeCapability::GuestFuse);
+
+        let binds = vec![PreparedHostVfsBind {
+            mount_name: "inputs".into(),
+            host_dir: PathBuf::from("/var/lib/mabox/vfs/mnt/inputs"),
+            guest_mount_path: "/mnt/inputs".into(),
+            read_only: true,
+        }];
+
+        // 1) Default/multi-tenant crun denies GuestFuse (no /dev/fuse, mount still blocked in seccomp).
+        let default_cfg = CrunRuntimeConfig::new(&dir, &rootfs);
+        assert!(!default_cfg.permits_userns_guest_fuse());
+        let default_oci = build_hardened_crun_oci_spec_json_with_mounts(
+            "sb-crun-1",
+            &spec,
+            &policy,
+            &default_cfg,
+            None,
+            &binds,
+        );
+        assert!(default_oci["linux"]["devices"].is_null());
+        let mounts_arr = default_oci["mounts"].as_array().unwrap();
+        assert!(mounts_arr.iter().any(|m| {
+            m["destination"] == "/mnt/inputs"
+                && m["source"] == "/var/lib/mabox/vfs/mnt/inputs"
+                && m["options"].as_array().unwrap().iter().any(|o| o == "ro")
+        }));
+
+        // 2) Trusted single-tenant crun with allow_userns_fuse=true exposes /dev/fuse in userns.
+        let single_tenant_cfg = CrunRuntimeConfig::new(&dir, &rootfs)
+            .with_trusted_tenant_scope("acme")
+            .with_allow_userns_fuse(true);
+        assert!(single_tenant_cfg.permits_userns_guest_fuse());
+        let fuse_oci = build_hardened_crun_oci_spec_json_with_mounts(
+            "sb-crun-2",
+            &spec,
+            &policy,
+            &single_tenant_cfg,
+            None,
+            &binds,
+        );
+        let devs = fuse_oci["linux"]["devices"].as_array().unwrap();
+        assert!(devs.iter().any(|d| d["path"] == "/dev/fuse"));
 
         let _ = fs::remove_dir_all(&dir);
     }

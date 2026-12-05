@@ -1,0 +1,30 @@
+[package]
+name = "mabox-vfs"
+version = "0.1.0"
+description = "ADR-015 host-managed virtual filesystem engine, object-store backend, tenant read cache, and pure-Rust FUSE ABI 7.38+ bridge for mabox"
+readme = "../../README.md"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+mabox-control = { path = "../mabox-control", version = "0.1.0" }
+mabox-oci = { path = "../mabox-oci", version = "0.1.0" }
+mabox-protocol = { path = "../mabox-protocol", version = "0.1.0" }
+ring = "0.17"
+s3 = { package = "rust-s3", version = "0.38", default-features = false, features = ["tokio-rustls-tls", "http-credentials"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["fs", "io-util", "rt", "rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[lints.rust]
+unsafe_code = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"

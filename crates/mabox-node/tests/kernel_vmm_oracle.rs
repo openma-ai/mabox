@@ -6173,3 +6173,134 @@ fn remote_cas_template_prewarm_and_persistent_protection_oracle() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn chunked_lazy_rootfs_restore_fallback_and_cow_delta_oracle() {
+    use mabox_storage::{
+        ArtifactBackend, CompressedObjectStore, FilesystemObjectStore, LayerStore,
+        LayerStoreConfig, ObjectArtifactBackend,
+    };
+    use mabox_ublk::{CowBlockDevice, LazyCowRootfsDevice};
+    use std::sync::Arc;
+
+    let root = unique_temp_dir("ublk-rootfs-oracle");
+    let fake_fc = write_fake_firecracker(&root);
+    let kernel = root.join("vmlinux");
+    fs::write(&kernel, b"vmlinux-oracle").expect("write kernel");
+
+    let remote_dir = root.join("remote-cas");
+    let compressed = CompressedObjectStore::with_defaults(FilesystemObjectStore::new(&remote_dir));
+    let backend: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(compressed));
+
+    // Node 1 builds & publishes a 1 MiB chunked rootfs + Golden Snapshot.
+    let node1_state = root.join("node-1-state");
+    let store1 = LayerStore::with_backend(
+        node1_state.join("storage"),
+        LayerStoreConfig::default(),
+        Arc::clone(&backend),
+    )
+    .with_chunked_lazy_memory(true)
+    .with_chunked_lazy_rootfs(true)
+    .with_rootfs_chunk_min_bytes(64 * 1024);
+
+    let rootfs_src = root.join("dev-rootfs.ext4");
+    let mut rootfs_bytes = vec![0_u8; 1024 * 1024];
+    rootfs_bytes[0..8192].fill(0x33);
+    rootfs_bytes[786_432..794_624].fill(0x77);
+    fs::write(&rootfs_src, &rootfs_bytes).expect("write rootfs");
+    let base_blob = store1.put_file(&rootfs_src).expect("put rootfs");
+    let writable = store1
+        .create_writable_layer("sb-node1", &base_blob.digest)
+        .expect("writable");
+    let vmstate = root.join("golden.vmstate");
+    let mem = root.join("golden.mem");
+    fs::write(&vmstate, b"vmstate-ublk-oracle").expect("vmstate");
+    fs::write(&mem, vec![0x22_u8; 256 * 1024]).expect("mem");
+    let _manifest = store1
+        .commit_checkpoint(
+            "sb-node1",
+            "cp-ublk",
+            &base_blob.digest,
+            &writable.path,
+            &vmstate,
+            &mem,
+        )
+        .expect("commit checkpoint");
+    store1.unpin_owner("sb-node1").expect("unpin");
+
+    // Verify Cold Node 2 can restore via `prepare_checkpoint_for_lazy_restore(..., true, true)`
+    // without downloading the 1 MiB base rootfs, write via LazyCowRootfsDevice, and commit a new
+    // checkpoint with exact DiskDelta parity.
+    let node2_storage = LayerStore::with_backend(
+        root.join("node-2-lazy-storage"),
+        LayerStoreConfig::default(),
+        Arc::clone(&backend),
+    );
+    let prep = node2_storage
+        .prepare_checkpoint_for_lazy_restore("sb-lazy-2", "sb-node1", "cp-ublk", true, true)
+        .expect("prepare lazy restore");
+    assert!(!node2_storage.has_local_blob(&base_blob.digest));
+    let lazy_rootfs = prep.lazy_rootfs.expect("lazy_rootfs deferred");
+    let cow_dev =
+        LazyCowRootfsDevice::new(lazy_rootfs, root.join("sb-lazy-2/cow.overlay")).expect("cow");
+    cow_dev
+        .write_at(1024, b"EXT4-SUPERBLOCK-PATCH")
+        .expect("write superblock");
+    let dirty = cow_dev.export_dirty_extents();
+    assert_eq!(dirty, vec![(0, 4096)]);
+    let _ = node2_storage
+        .commit_checkpoint_from_cow_extents_local_with_compat(
+            "sb-lazy-2",
+            "cp-ublk-child",
+            &base_blob,
+            cow_dev.overlay_path(),
+            &dirty,
+            &vmstate,
+            &mem,
+            None,
+        )
+        .expect("commit child checkpoint from cow overlay");
+    let published_child = node2_storage
+        .publish_checkpoint_remote("sb-lazy-2", "cp-ublk-child")
+        .expect("publish child remotely without base rootfs");
+    assert!(!node2_storage.has_local_blob(&base_blob.digest));
+    assert!(published_child.writable_delta.is_some());
+    cow_dev.remove_overlay_file();
+
+    // Verify FirecrackerRuntime on Cold Node 3 (ublk_lazy_rootfs=true) cleanly restores `cp-ublk-child`
+    // (using `/dev/ublkb<id>` on Linux 6.0+ with /dev/ublk-control, or transparently falling back
+    // to local blob + DiskDelta materialization on macOS / non-ublk CI hosts).
+    let node3_state = root.join("node-3-state");
+    let mut fc_cfg = FirecrackerRuntimeConfig::new(&fake_fc, &kernel, &node3_state);
+    fc_cfg.uffd_lazy_memory = false;
+    fc_cfg.ublk_lazy_rootfs = true;
+    let mut rt3 = FirecrackerRuntime::new_with_backend(fc_cfg, backend);
+
+    let sb3 = SandboxId::new("sb-node3").expect("id");
+    let sb3_dir = node3_state.join("sandboxes").join("sb-node3");
+    let (srv, rx) = spawn_mock_fc_server(
+        sb3_dir.join("firecracker.sock"),
+        sb3_dir.join("firecracker.pid"),
+        "PATCH /vm ",
+    );
+    rt3.restore_from(&sb3, "sb-lazy-2", &CheckpointRef::new("cp-ublk-child"))
+        .expect("restore child checkpoint on cold Node 3");
+    srv.join().expect("server");
+    let reqs = rx.recv().expect("reqs");
+    assert!(
+        reqs.iter()
+            .any(|(line, _)| line.starts_with("PUT /snapshot/load ")),
+        "cold Node 3 must load snapshot cleanly via ublk or fallback"
+    );
+    // Verify the mounted `<sandbox_dir>/rootfs.ext4` contains our patched superblock bytes!
+    let mut sb_probe = vec![0_u8; 21];
+    let mut mounted_rootfs = fs::File::open(sb3_dir.join("rootfs.ext4")).expect("open rootfs link");
+    std::io::Seek::seek(&mut mounted_rootfs, std::io::SeekFrom::Start(1024)).expect("seek");
+    std::io::Read::read_exact(&mut mounted_rootfs, &mut sb_probe).expect("read");
+    assert_eq!(&sb_probe, b"EXT4-SUPERBLOCK-PATCH");
+    drop(mounted_rootfs);
+    rt3.destroy(&sb3).expect("destroy sb3");
+
+    let _ = fs::remove_dir_all(&root);
+}

@@ -2735,7 +2735,10 @@ impl FirecrackerRuntime {
                 if !rootfs.is_file() {
                     return Err(FirecrackerRuntimeError::MissingRootfs(rootfs.to_owned()));
                 }
-                let blob = self.resolve_or_import_base_rootfs(rootfs)?;
+                let blob = self
+                    .storage
+                    .put_file(rootfs)
+                    .map_err(FirecrackerRuntimeError::Storage)?;
                 logs.push(format!(
                     "imported local rootfs {} -> {}",
                     spec.base_image, blob.digest
@@ -4061,7 +4064,7 @@ impl FirecrackerRuntime {
         }
         let blob = self
             .storage
-            .put_file(rootfs)
+            .put_file_local_only(rootfs)
             .map_err(FirecrackerRuntimeError::Storage)?;
         if guard.len() >= MAX_ROOTFS_CACHE_ENTRIES {
             guard.clear();
@@ -9562,6 +9565,86 @@ mod tests {
         assert_ne!(updated.digest, first.digest);
 
         std::fs::remove_dir_all(root).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn resolve_or_import_base_rootfs_works_with_read_only_remote_backend_zero_puts() {
+        use std::path::Path;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        #[derive(Debug)]
+        struct ReadOnlyStore {
+            inner: mabox_storage::FilesystemObjectStore,
+            puts: Arc<AtomicU64>,
+        }
+
+        impl mabox_storage::ObjectStore for ReadOnlyStore {
+            fn contains(&self, key: &str) -> Result<bool, mabox_storage::StorageError> {
+                self.inner.contains(key)
+            }
+
+            fn put(&self, _key: &str, _source: &Path) -> Result<u64, mabox_storage::StorageError> {
+                self.puts.fetch_add(1, Ordering::Relaxed);
+                Err(mabox_storage::StorageError::Backend(
+                    "read-only object store rejected put".into(),
+                ))
+            }
+
+            fn get(
+                &self,
+                key: &str,
+                destination: &Path,
+            ) -> Result<u64, mabox_storage::StorageError> {
+                self.inner.get(key, destination)
+            }
+
+            fn delete(&self, key: &str) -> Result<(), mabox_storage::StorageError> {
+                self.inner.delete(key)
+            }
+
+            fn list(&self, prefix: &str) -> Result<Vec<String>, mabox_storage::StorageError> {
+                self.inner.list(prefix)
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "mabox-ro-launch-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("temp dir");
+        let rootfs = root.join("rootfs.ext4");
+        std::fs::write(&rootfs, vec![0x5a_u8; 32 * 1024]).expect("write rootfs");
+
+        let puts = Arc::new(AtomicU64::new(0));
+        let backend: Arc<dyn mabox_storage::ArtifactBackend> =
+            Arc::new(mabox_storage::ObjectArtifactBackend::new(ReadOnlyStore {
+                inner: mabox_storage::FilesystemObjectStore::new(root.join("remote")),
+                puts: Arc::clone(&puts),
+            }));
+        let runtime = FirecrackerRuntime::new_with_backend(
+            super::FirecrackerRuntimeConfig::new("/firecracker", "/vmlinux", root.join("state")),
+            backend,
+        );
+
+        let blob = runtime
+            .resolve_or_import_base_rootfs(&rootfs)
+            .expect("launch base rootfs import must succeed against read-only remote backend");
+        let writable = runtime
+            .storage
+            .create_writable_layer("sb-ro-launch", &blob.digest)
+            .expect("create writable layer");
+        assert!(writable.path.is_file());
+        assert_eq!(
+            puts.load(Ordering::Relaxed),
+            0,
+            "launching from local /rootfs.ext4 must emit zero remote PUT requests"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[cfg(unix)]

@@ -4923,12 +4923,21 @@ pub(crate) async fn create_and_start_sandbox(
         spec["lease_ttl_ms"] = json!(lease_ttl);
     }
 
+    let mut policy_json = serde_json::to_value(&policy)
+        .map_err(|err| format!("failed to serialize create policy: {err}"))?;
+    if !policy.autopause.enabled
+        && let Some(obj) = policy_json.as_object_mut()
+    {
+        // Omit unspecified default autopause so callers do not appear to
+        // explicitly override server/profile defaults when no flag was passed.
+        obj.remove("autopause");
+    }
     let mut create_body = json!({
         "op": "create",
         "tenant": tenant,
         "sandbox": sandbox_id,
         "spec": spec,
-        "policy": policy,
+        "policy": policy_json,
         "idempotency_key": next_id("create"),
         "now_unix_ms": unix_now_ms(),
     });

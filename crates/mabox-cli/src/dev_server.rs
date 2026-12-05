@@ -594,6 +594,7 @@ pub async fn start_dev_server(
         preserved_sandboxes: Vec::new(),
         handover_flag: None,
         preserve_on_shutdown: false,
+        checkpoint_on_shutdown: true,
         metrics: None,
     };
     let (advertised_cpu, advertised_memory_mib) =

@@ -2101,6 +2101,7 @@ impl ServerConfig {
         &self,
         spec: &mut NodeSpec,
         policy: &mut SandboxPolicy,
+        autopause_explicitly_disabled: bool,
     ) -> Result<(), ControlError> {
         let active_profile = if let Some(profile_name) = policy.profile.as_deref() {
             let profile = self.profiles.get(profile_name).ok_or_else(|| {
@@ -2122,6 +2123,7 @@ impl ServerConfig {
                 spec.hard_ttl_ms = Some(default_hard_ttl_ms);
             }
             if !policy.autopause.enabled
+                && !autopause_explicitly_disabled
                 && let Some(default_idle_ms) = profile.default_autopause_idle_ttl_ms
             {
                 policy.autopause.enabled = true;
@@ -2156,6 +2158,7 @@ impl ServerConfig {
             spec.hard_ttl_ms = Some(default_hard_ttl_ms);
         }
         if !policy.autopause.enabled
+            && !autopause_explicitly_disabled
             && let Some(default_idle_ms) = self.default_autopause_idle_ttl_ms
         {
             policy.autopause.enabled = true;
@@ -8438,19 +8441,24 @@ async fn dispatch_repository_async(
             Err(error) => HttpResponse::error(400, format!("invalid prune request: {error}")),
         },
         ("POST", "/v1/command") => match serde_json::from_slice::<CommandRequest>(body) {
-            Ok(command) => match command_repository_async(
-                repo,
-                audit_store,
-                config,
-                runtime,
-                command,
-                principal,
-            )
-            .await
-            {
-                Ok(response) => response,
-                Err(error) => error_response(error),
-            },
+            Ok(command) => {
+                let autopause_explicitly_disabled =
+                    autopause_explicitly_disabled_in_create_body(body);
+                match command_repository_async(
+                    repo,
+                    audit_store,
+                    config,
+                    runtime,
+                    command,
+                    principal,
+                    autopause_explicitly_disabled,
+                )
+                .await
+                {
+                    Ok(response) => response,
+                    Err(error) => error_response(error),
+                }
+            }
             Err(error) => HttpResponse::error(400, format!("invalid command: {error}")),
         },
         ("POST", "/v1/exec") => match serde_json::from_slice::<ExecRequestBody>(body) {
@@ -8463,6 +8471,7 @@ async fn dispatch_repository_async(
                     runtime,
                     command,
                     principal,
+                    false,
                 )
                 .await
                 {
@@ -8659,6 +8668,37 @@ async fn resolve_create_sandbox_id(
     generate_sandbox_id()
 }
 
+/// Returns `true` when a raw JSON `create` command body explicitly specified
+/// `autopause.enabled = false` in either top-level `policy` or `spec.policy`.
+fn autopause_explicitly_disabled_in_create_body(body: &[u8]) -> bool {
+    let Ok(raw) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    if raw.get("op").and_then(Value::as_str) != Some("create") {
+        return false;
+    }
+    let top_policy_explicit = raw
+        .get("policy")
+        .and_then(|p| p.get("autopause"))
+        .and_then(|a| a.get("enabled"))
+        .and_then(Value::as_bool);
+    if let Some(enabled) = top_policy_explicit {
+        return !enabled;
+    }
+    let has_top_policy = raw.get("policy").is_some_and(Value::is_object);
+    if !has_top_policy
+        && let Some(enabled) = raw
+            .get("spec")
+            .and_then(|s| s.get("policy"))
+            .and_then(|p| p.get("autopause"))
+            .and_then(|a| a.get("enabled"))
+            .and_then(Value::as_bool)
+    {
+        return !enabled;
+    }
+    false
+}
+
 #[allow(clippy::too_many_lines)]
 async fn command_repository_async(
     repo: &dyn ControlRepository,
@@ -8667,6 +8707,7 @@ async fn command_repository_async(
     runtime: &ServerRuntime,
     command: CommandRequest,
     principal: &AuthPrincipal,
+    autopause_explicitly_disabled: bool,
 ) -> Result<HttpResponse, ControlError> {
     match command {
         CommandRequest::Create {
@@ -8786,7 +8827,11 @@ async fn command_repository_async(
                     }
                 }
             }
-            config.apply_defaults_and_validate_create(&mut spec, &mut policy)?;
+            config.apply_defaults_and_validate_create(
+                &mut spec,
+                &mut policy,
+                autopause_explicitly_disabled,
+            )?;
             if config.max_sandboxes_per_tenant.is_some() {
                 let active = repo.active_sandbox_count(&tenant).await?;
                 config.check_tenant_quota(&tenant, active)?;
@@ -11379,20 +11424,16 @@ mod tests {
             .await;
         assert_eq!(resp.status, 400);
 
-        // First valid create gets default hard TTL and default autopause policy injected.
+        // First valid create omits autopause so default hard TTL and server default autopause apply.
         let create_1 = serde_json::to_vec(&serde_json::json!({
             "op": "create",
             "tenant": "t-quota",
             "sandbox": "sb-1",
-            "spec": NodeSpec {
-                image_ref: "/rootfs.ext4".into(),
-                vcpu_count: 2,
-                memory_mib: 512,
-                disk_size_mib: None,
-                hard_ttl_ms: None,
-                lease_ttl_ms: None,
-                renewal_window_ms: 1_000,
-                policy: SandboxPolicy::default(),
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 2,
+                "memory_mib": 512,
+                "renewal_window_ms": 1_000,
             },
             "idempotency_key": "idem-1",
             "now_unix_ms": 1_000,
@@ -17694,5 +17735,205 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn builtin_profiles_default_autopause_off_and_explicit_disable_overrides_defaults() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-autopause-defaults-{}-{stamp}",
+            std::process::id()
+        ));
+        let state_path = dir.join("state.json");
+        let lsm_dir = super::derive_lsm_dir(&state_path);
+
+        // 1. Built-in profiles (coding-agent, browser-agent, data-sandbox) MUST default autopause OFF.
+        let server_default = ControlServer::build_with_config(
+            state_path.clone(),
+            Some(lsm_dir.clone()),
+            None,
+            DatabaseSchema::Lsm,
+            false,
+            super::ServerConfig::from_mode(false, None),
+        )
+        .expect("default server");
+        for profile in ["coding-agent", "browser-agent", "data-sandbox"] {
+            let create_req = serde_json::to_vec(&serde_json::json!({
+                "op": "create",
+                "tenant": "acme",
+                "sandbox": format!("sb-{profile}"),
+                "profile": profile,
+                "spec": {
+                    "image_ref": "/rootfs.ext4",
+                    "vcpu_count": 2,
+                    "memory_mib": 1024,
+                    "renewal_window_ms": 5_000,
+                },
+                "idempotency_key": format!("idem-{profile}"),
+                "now_unix_ms": 1_000,
+            }))
+            .expect("json");
+            let resp = server_default
+                .dispatch_async("POST", "/v1/command", None, &create_req)
+                .await;
+            assert_eq!(resp.status, 200, "create {profile} failed");
+            let body: serde_json::Value = serde_json::from_slice(&resp.body).expect("json");
+            assert_eq!(
+                body["sandbox"]["policy"]["autopause"]["enabled"], false,
+                "built-in profile {profile} must default autopause.enabled to false"
+            );
+        }
+
+        // 2. When custom profile OR server default configures `default_autopause_idle_ttl_ms`,
+        //    omitting `autopause` inherits the default, while explicit `autopause: { enabled: false }`
+        //    MUST preserve `enabled: false` in both top-level `policy` and `spec.policy`.
+        let dir2 = std::env::temp_dir().join(format!(
+            "mabox-autopause-explicit-off-{}-{stamp}",
+            std::process::id()
+        ));
+        let state_path2 = dir2.join("state.json");
+        let lsm_dir2 = super::derive_lsm_dir(&state_path2);
+        let mut config = super::ServerConfig::from_mode(false, None);
+        config.default_autopause_idle_ttl_ms = Some(15_000);
+        config.profiles = super::ProfileCatalog::from_json_overlay(
+            r#"[{
+                "name": "custom-idle",
+                "description": "Custom profile with default autopause",
+                "default_vcpu_count": 1,
+                "default_memory_mib": 256,
+                "default_autopause_idle_ttl_ms": 45000
+            }]"#,
+        )
+        .expect("custom overlay");
+        let server_with_defaults = ControlServer::build_with_config(
+            state_path2,
+            Some(lsm_dir2),
+            None,
+            DatabaseSchema::Lsm,
+            false,
+            config,
+        )
+        .expect("server with defaults");
+
+        // 2a. Omitting autopause with custom profile inherits profile default (45s).
+        let req_inherit = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "acme",
+            "sandbox": "sb-inherit",
+            "profile": "custom-idle",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "renewal_window_ms": 5_000,
+            },
+            "idempotency_key": "idem-inherit",
+            "now_unix_ms": 1_000,
+        }))
+        .expect("json");
+        let resp = server_with_defaults
+            .dispatch_async("POST", "/v1/command", None, &req_inherit)
+            .await;
+        assert_eq!(resp.status, 200);
+        let body: serde_json::Value = serde_json::from_slice(&resp.body).expect("json");
+        assert_eq!(body["sandbox"]["policy"]["autopause"]["enabled"], true);
+        assert_eq!(
+            body["sandbox"]["policy"]["autopause"]["idle_ttl_ms"],
+            45_000
+        );
+
+        // 2b. Explicit top-level `policy.autopause: { enabled: false }` overrides BOTH profile & server defaults.
+        let req_explicit_top = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "acme",
+            "sandbox": "sb-explicit-top-off",
+            "profile": "custom-idle",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "renewal_window_ms": 5_000,
+            },
+            "policy": {
+                "autopause": { "enabled": false }
+            },
+            "idempotency_key": "idem-explicit-top-off",
+            "now_unix_ms": 1_000,
+        }))
+        .expect("json");
+        let resp = server_with_defaults
+            .dispatch_async("POST", "/v1/command", None, &req_explicit_top)
+            .await;
+        assert_eq!(resp.status, 200);
+        let body: serde_json::Value = serde_json::from_slice(&resp.body).expect("json");
+        assert_eq!(
+            body["sandbox"]["policy"]["autopause"]["enabled"], false,
+            "explicit policy.autopause.enabled=false must override profile and server defaults"
+        );
+
+        // 2c. Explicit `spec.policy.autopause: { enabled: false }` overrides server default too.
+        let req_explicit_spec = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "acme",
+            "sandbox": "sb-explicit-spec-off",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "renewal_window_ms": 5_000,
+                "policy": {
+                    "autopause": { "enabled": false }
+                }
+            },
+            "idempotency_key": "idem-explicit-spec-off",
+            "now_unix_ms": 1_000,
+        }))
+        .expect("json");
+        let resp = server_with_defaults
+            .dispatch_async("POST", "/v1/command", None, &req_explicit_spec)
+            .await;
+        assert_eq!(resp.status, 200);
+        let body: serde_json::Value = serde_json::from_slice(&resp.body).expect("json");
+        assert_eq!(
+            body["sandbox"]["policy"]["autopause"]["enabled"], false,
+            "explicit spec.policy.autopause.enabled=false must override server defaults"
+        );
+
+        // 2d. Explicit `autopause: { enabled: true, idle_ttl_ms: 120000 }` is respected.
+        let req_explicit_on = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "acme",
+            "sandbox": "sb-explicit-on",
+            "profile": "coding-agent",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 2,
+                "memory_mib": 1024,
+                "renewal_window_ms": 5_000,
+            },
+            "policy": {
+                "autopause": { "enabled": true, "idle_ttl_ms": 120_000 }
+            },
+            "idempotency_key": "idem-explicit-on",
+            "now_unix_ms": 1_000,
+        }))
+        .expect("json");
+        let resp = server_with_defaults
+            .dispatch_async("POST", "/v1/command", None, &req_explicit_on)
+            .await;
+        assert_eq!(resp.status, 200);
+        let body: serde_json::Value = serde_json::from_slice(&resp.body).expect("json");
+        assert_eq!(body["sandbox"]["policy"]["autopause"]["enabled"], true);
+        assert_eq!(
+            body["sandbox"]["policy"]["autopause"]["idle_ttl_ms"],
+            120_000
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }

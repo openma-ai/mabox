@@ -606,6 +606,9 @@ pub enum DisruptionPolicy {
     WaitUntilExpiry,
     /// Eligible for immediate checkpoint+migrate during drains even if busy.
     ImmediateCheckpoint,
+    /// Disposable sandbox: skip checkpointing and remote uploads on planned
+    /// release drains, `SIGTERM`, and Spot preemption — destroy immediately.
+    DestroyOnShutdown,
 }
 
 /// Fenced emergency checkpoint submitted by a worker during unplanned host
@@ -975,10 +978,17 @@ fn validate_mount_specs(mounts: &[MountSpec]) -> Result<(), ControlError> {
     Ok(())
 }
 
+const fn default_autopause_grace_period_ms() -> u64 {
+    30_000
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AutopausePolicy {
+    #[serde(default)]
     pub enabled: bool,
+    #[serde(default)]
     pub idle_ttl_ms: u64,
+    #[serde(default = "default_autopause_grace_period_ms")]
     pub grace_period_ms: u64,
 }
 
@@ -1597,7 +1607,7 @@ impl ProfileCatalog {
             },
             RuntimeProfile {
                 name: "coding-agent".to_owned(),
-                description: "Long-lived coding/SWE agent profile: incremental Diff snapshots, pause eviction, UFFD lazy restore, virtio-balloon memory reclamation, and 10-minute idle autopause.".to_owned(),
+                description: "Long-lived coding/SWE agent profile: incremental Diff snapshots, pause eviction, UFFD lazy restore, virtio-balloon memory reclamation, and opt-in idle autopause.".to_owned(),
                 rootfs_ref: None,
                 kernel_ref: None,
                 golden_snapshot: None,
@@ -1609,7 +1619,7 @@ impl ProfileCatalog {
                 default_disk_size_mib: None,
                 max_disk_size_mib: Some(65_536),
                 default_hard_ttl_ms: None,
-                default_autopause_idle_ttl_ms: Some(600_000),
+                default_autopause_idle_ttl_ms: None,
                 track_dirty_pages: true,
                 evict_on_pause: true,
                 prefer_uffd: true,
@@ -1636,7 +1646,7 @@ impl ProfileCatalog {
             },
             RuntimeProfile {
                 name: "browser-agent".to_owned(),
-                description: "Headless browser/automation profile: UFFD lazy restore, pause eviction, virtio-balloon with free-page reporting, and 5-minute idle autopause.".to_owned(),
+                description: "Headless browser/automation profile: UFFD lazy restore, pause eviction, virtio-balloon with free-page reporting, and opt-in idle autopause.".to_owned(),
                 rootfs_ref: None,
                 kernel_ref: None,
                 golden_snapshot: None,
@@ -1648,7 +1658,7 @@ impl ProfileCatalog {
                 default_disk_size_mib: None,
                 max_disk_size_mib: Some(32_768),
                 default_hard_ttl_ms: None,
-                default_autopause_idle_ttl_ms: Some(300_000),
+                default_autopause_idle_ttl_ms: None,
                 track_dirty_pages: true,
                 evict_on_pause: true,
                 prefer_uffd: true,
@@ -1674,7 +1684,7 @@ impl ProfileCatalog {
             },
             RuntimeProfile {
                 name: "data-sandbox".to_owned(),
-                description: "High-memory batch analytics profile: higher vCPU/RAM ceilings, dirty-page tracking disabled to avoid bulk write-page overhead, and 15-minute idle autopause.".to_owned(),
+                description: "High-memory batch analytics profile: higher vCPU/RAM ceilings, dirty-page tracking disabled to avoid bulk write-page overhead, and opt-in idle autopause.".to_owned(),
                 rootfs_ref: None,
                 kernel_ref: None,
                 golden_snapshot: None,
@@ -1686,7 +1696,7 @@ impl ProfileCatalog {
                 default_disk_size_mib: None,
                 max_disk_size_mib: Some(131_072),
                 default_hard_ttl_ms: None,
-                default_autopause_idle_ttl_ms: Some(900_000),
+                default_autopause_idle_ttl_ms: None,
                 track_dirty_pages: false,
                 evict_on_pause: true,
                 prefer_uffd: true,
@@ -5065,7 +5075,8 @@ impl ControlState {
                         .contains(&(sandbox.tenant.as_str(), sandbox.sandbox.as_str()));
                     if reason == RebalanceReason::Draining {
                         return match sandbox.policy.disruption {
-                            DisruptionPolicy::WaitUntilExpiry => None,
+                            DisruptionPolicy::WaitUntilExpiry
+                            | DisruptionPolicy::DestroyOnShutdown => None,
                             DisruptionPolicy::ImmediateCheckpoint => Some((is_busy, sandbox)),
                             DisruptionPolicy::MigrateWhenIdle => {
                                 if !is_busy

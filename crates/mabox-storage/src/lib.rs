@@ -5264,13 +5264,29 @@ impl LayerStore {
         })
     }
 
-    /// Imports a regular, non-symlink file into the CAS.
+    /// Imports a regular, non-symlink file into the CAS (and publishes it to the
+    /// configured remote backend when present).
     ///
     /// # Errors
     ///
     /// Returns an error when the source is not a regular file or import fails.
     pub fn put_file(&self, source: &Path) -> Result<BlobRef, StorageError> {
         self.put_file_unlocked(source)
+    }
+
+    /// Imports a regular, non-symlink file into the node-local CAS without
+    /// publishing it to any configured remote backend.
+    ///
+    /// Used on read-only launch paths (e.g., local static `/rootfs.ext4`) so
+    /// starting a sandbox never triggers implicit remote object-store writes.
+    /// If a remote checkpoint is later published, `commit_checkpoint` /
+    /// `publish_checkpoint_remote` uploads `base_layer` on demand.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the source is not a regular file or import fails.
+    pub fn put_file_local_only(&self, source: &Path) -> Result<BlobRef, StorageError> {
+        self.put_file_unlocked_with_remote(source, false)
     }
 
     fn put_file_unlocked(&self, source: &Path) -> Result<BlobRef, StorageError> {
@@ -17745,5 +17761,116 @@ mod tests {
             })
             .expect("replay disk delta");
         assert_eq!(replayed, vec![(4096, vec![0xCD_u8; 4096])]);
+    }
+
+    #[test]
+    fn put_file_local_only_skips_remote_publish_and_remote_checkpoint_still_uploads_base_layer() {
+        #[derive(Debug)]
+        struct ReadOnlyRejectingStore {
+            inner: FilesystemObjectStore,
+            put_attempts: Arc<AtomicU64>,
+            allow_writes: Arc<AtomicBool>,
+        }
+
+        impl ObjectStore for ReadOnlyRejectingStore {
+            fn contains(&self, key: &str) -> Result<bool, StorageError> {
+                self.inner.contains(key)
+            }
+
+            fn put(&self, key: &str, source: &Path) -> Result<u64, StorageError> {
+                self.put_attempts.fetch_add(1, Ordering::Relaxed);
+                if !self.allow_writes.load(Ordering::Relaxed) {
+                    return Err(StorageError::Backend(
+                        "read-only remote store rejected put".into(),
+                    ));
+                }
+                self.inner.put(key, source)
+            }
+
+            fn get(&self, key: &str, destination: &Path) -> Result<u64, StorageError> {
+                self.inner.get(key, destination)
+            }
+
+            fn delete(&self, key: &str) -> Result<(), StorageError> {
+                self.inner.delete(key)
+            }
+
+            fn list(&self, prefix: &str) -> Result<Vec<String>, StorageError> {
+                self.inner.list(prefix)
+            }
+        }
+
+        let dir = TestDirectory::new("put-file-local-only");
+        let remote_root = dir.path.join("remote");
+        let node1_root = dir.path.join("node1");
+        let node2_root = dir.path.join("node2");
+        let put_attempts = Arc::new(AtomicU64::new(0));
+        let allow_writes = Arc::new(AtomicBool::new(false));
+        let store_impl = ReadOnlyRejectingStore {
+            inner: FilesystemObjectStore::new(&remote_root),
+            put_attempts: Arc::clone(&put_attempts),
+            allow_writes: Arc::clone(&allow_writes),
+        };
+        let backend: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(store_impl));
+        let remote_probe = FilesystemObjectStore::new(&remote_root);
+
+        let node1 = LayerStore::with_backend(
+            &node1_root,
+            LayerStoreConfig::default(),
+            Arc::clone(&backend),
+        );
+        let rootfs_src = dir.path.join("rootfs.ext4");
+        let vmstate_src = dir.path.join("vmstate.bin");
+        let mem_src = dir.path.join("mem.bin");
+        fs::write(&rootfs_src, vec![0x42_u8; 64 * 1024]).expect("write rootfs");
+        fs::write(&vmstate_src, b"vmstate-v1").expect("write vmstate");
+        fs::write(&mem_src, vec![0x11_u8; 16 * 1024]).expect("write mem");
+
+        // 1. Read-only launch path: `put_file_local_only` + `create_writable_layer` must perform ZERO remote PUTs.
+        let base = node1
+            .put_file_local_only(&rootfs_src)
+            .expect("local-only import must succeed with read-only remote backend");
+        assert_eq!(put_attempts.load(Ordering::Relaxed), 0);
+        assert!(
+            !remote_probe
+                .contains(&blob_key(&base.digest))
+                .expect("contains"),
+            "base rootfs must NOT be uploaded remotely on local-only import"
+        );
+        let writable = node1
+            .create_writable_layer("sb-ro", &base.digest)
+            .expect("create writable layer");
+        assert_eq!(put_attempts.load(Ordering::Relaxed), 0);
+
+        // 2. When a real remote checkpoint IS committed, `commit_checkpoint` uploads `base_layer` on demand.
+        allow_writes.store(true, Ordering::Relaxed);
+        node1
+            .commit_checkpoint(
+                "sb-ro",
+                "cp-1",
+                &base.digest,
+                &writable.path,
+                &vmstate_src,
+                &mem_src,
+            )
+            .expect("remote checkpoint commit must upload base_layer on demand");
+        assert!(put_attempts.load(Ordering::Relaxed) > 0);
+        assert!(
+            remote_probe
+                .contains(&blob_key(&base.digest))
+                .expect("contains"),
+            "base_layer must be present in remote store after remote checkpoint commit"
+        );
+
+        // 3. A second cold node can restore the committed checkpoint cleanly from remote.
+        let node2 = LayerStore::with_backend(
+            &node2_root,
+            LayerStoreConfig::default(),
+            Arc::clone(&backend),
+        );
+        let restored = node2
+            .restore_checkpoint("sb-ro", "cp-1")
+            .expect("cold node restore from remote checkpoint");
+        assert_eq!(restored.manifest.base_layer.digest, base.digest);
     }
 }

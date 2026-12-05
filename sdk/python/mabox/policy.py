@@ -270,10 +270,12 @@ def build_policy_wire(
     if disk_size_mib is not None:
         policy["disk_size_mib"] = disk_size_mib
     if autopause:
-        idle = autopause.get("idle_ttl_ms", autopause.get("idleTtlMs", 60_000))
+        enabled = bool(autopause.get("enabled", True))
+        default_idle = 60_000 if enabled else 0
+        idle = autopause.get("idle_ttl_ms", autopause.get("idleTtlMs", default_idle))
         grace = autopause.get("grace_period_ms", autopause.get("gracePeriodMs", 30_000))
         policy["autopause"] = {
-            "enabled": bool(autopause.get("enabled", True)),
+            "enabled": enabled,
             "idle_ttl_ms": int(idle),
             "grace_period_ms": int(grace),
         }

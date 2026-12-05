@@ -1180,6 +1180,8 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         .map_or(DEFAULT_DRAIN_CONCURRENCY, |v| {
             v.clamp(1, MAX_DRAIN_CONCURRENCY)
         });
+    let checkpoint_on_shutdown =
+        parse_bool_env_default(env::var("MABOX_SHUTDOWN_CHECKPOINT").ok().as_deref(), true);
     let worker_config = ShardedWorkerConfig {
         node_id,
         pool: node_pool,
@@ -1214,6 +1216,7 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         preserved_sandboxes: reattached_sandboxes,
         handover_flag: Some(Arc::clone(&handover_flag)),
         preserve_on_shutdown: reattach_enabled,
+        checkpoint_on_shutdown,
         metrics: Some(node_metrics),
     };
 

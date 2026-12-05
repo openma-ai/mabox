@@ -20,6 +20,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 
@@ -82,10 +84,74 @@ pub struct LazyCowRootfsStats {
     pub base_lazy_stats: LazyMemoryStatsSnapshot,
 }
 
+enum CowBaseSource {
+    LazyRemote(LazyChunkedRootfs),
+    LocalFile {
+        logical_bytes: u64,
+        #[cfg(unix)]
+        file: Arc<File>,
+        #[cfg(not(unix))]
+        path: PathBuf,
+        #[cfg(not(unix))]
+        io_lock: Mutex<()>,
+    },
+}
+
+impl CowBaseSource {
+    fn logical_bytes(&self) -> u64 {
+        match self {
+            Self::LazyRemote(lazy) => lazy.logical_bytes(),
+            Self::LocalFile { logical_bytes, .. } => *logical_bytes,
+        }
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        match self {
+            Self::LazyRemote(lazy) => lazy
+                .read_exact_at(offset, buf)
+                .map_err(|err| io::Error::other(err.to_string())),
+            Self::LocalFile {
+                #[cfg(unix)]
+                file,
+                #[cfg(not(unix))]
+                path,
+                #[cfg(not(unix))]
+                io_lock,
+                ..
+            } => {
+                if buf.is_empty() {
+                    return Ok(());
+                }
+                #[cfg(unix)]
+                {
+                    file.read_exact_at(buf, offset)
+                }
+                #[cfg(not(unix))]
+                {
+                    let _guard = io_lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut f = File::open(path)?;
+                    f.seek(SeekFrom::Start(offset))?;
+                    f.read_exact(buf)
+                }
+            }
+        }
+    }
+
+    fn lazy_stats(&self) -> LazyMemoryStatsSnapshot {
+        match self {
+            Self::LazyRemote(lazy) => lazy.stats(),
+            Self::LocalFile { .. } => LazyMemoryStatsSnapshot::default(),
+        }
+    }
+}
+
 /// Per-sandbox read-write `CoW` block device backed by a shared immutable
-/// [`LazyChunkedRootfs`] and a local sparse `cow.overlay` file.
+/// base ([`LazyChunkedRootfs`] or local immutable CAS file) and a local sparse
+/// `cow.overlay` file.
 pub struct LazyCowRootfsDevice {
-    base: LazyChunkedRootfs,
+    base: CowBaseSource,
     logical_bytes: u64,
     total_blocks: usize,
     overlay_path: PathBuf,
@@ -128,6 +194,32 @@ impl LazyCowRootfsDevice {
     ///
     /// Returns an I/O error if creating or sizing `overlay_path` fails.
     pub fn new(base: LazyChunkedRootfs, overlay_path: impl Into<PathBuf>) -> io::Result<Self> {
+        Self::with_source(CowBaseSource::LazyRemote(base), overlay_path)
+    }
+
+    /// Creates a new sparse per-sandbox `CoW` overlay layered over an immutable
+    /// local base rootfs file (providing O(1) zero-copy rootfs cloning even on
+    /// host filesystems without `FICLONE` reflinks, such as `ext4`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if opening `base_path` or creating `overlay_path` fails.
+    pub fn from_local_file(base_path: &Path, overlay_path: impl Into<PathBuf>) -> io::Result<Self> {
+        let file = File::open(base_path)?;
+        let logical_bytes = file.metadata()?.len();
+        let source = CowBaseSource::LocalFile {
+            logical_bytes,
+            #[cfg(unix)]
+            file: Arc::new(file),
+            #[cfg(not(unix))]
+            path: base_path.to_owned(),
+            #[cfg(not(unix))]
+            io_lock: Mutex::new(()),
+        };
+        Self::with_source(source, overlay_path)
+    }
+
+    fn with_source(base: CowBaseSource, overlay_path: impl Into<PathBuf>) -> io::Result<Self> {
         let logical_bytes = base.logical_bytes();
         if logical_bytes == 0 {
             return Err(io::Error::new(
@@ -173,10 +265,22 @@ impl LazyCowRootfsDevice {
         })
     }
 
-    /// Returns the underlying shared [`LazyChunkedRootfs`].
+    /// Returns the underlying shared [`LazyChunkedRootfs`] when backed by a
+    /// remote chunked rootfs (`None` for local-file `CoW` mode).
     #[must_use]
-    pub fn base(&self) -> &LazyChunkedRootfs {
-        &self.base
+    pub fn base(&self) -> Option<&LazyChunkedRootfs> {
+        match &self.base {
+            CowBaseSource::LazyRemote(lazy) => Some(lazy),
+            CowBaseSource::LocalFile { .. } => None,
+        }
+    }
+
+    /// Triggers background ext4 metadata prefetch when backed by remote chunks
+    /// (no-op for local-file `CoW` mode).
+    pub fn prefetch_ext4_metadata(&self, budget_bytes: u64) {
+        if let CowBaseSource::LazyRemote(lazy) = &self.base {
+            lazy.prefetch_ext4_metadata(budget_bytes);
+        }
     }
 
     /// Returns the local per-sandbox sparse overlay file path.
@@ -253,7 +357,7 @@ impl LazyCowRootfsDevice {
             dirty_bytes: dirty_blocks
                 .saturating_mul(COW_BLOCK_BYTES as u64)
                 .min(self.logical_bytes),
-            base_lazy_stats: self.base.stats(),
+            base_lazy_stats: self.base.lazy_stats(),
         }
     }
 
@@ -422,9 +526,7 @@ impl CowBlockDevice for LazyCowRootfsDevice {
                 self.read_bytes_from_overlay
                     .fetch_add(run_len as u64, Ordering::Relaxed);
             } else {
-                self.base
-                    .read_exact_at(run_offset, dst)
-                    .map_err(|err| io::Error::other(err.to_string()))?;
+                self.base.read_exact_at(run_offset, dst)?;
                 self.read_bytes_from_base
                     .fetch_add(run_len as u64, Ordering::Relaxed);
             }
@@ -472,8 +574,7 @@ impl CowBlockDevice for LazyCowRootfsDevice {
                 // dirty bit so readers never observe half-initialized bytes.
                 let mut merged = [0_u8; COW_BLOCK_BYTES];
                 self.base
-                    .read_exact_at(block_start, &mut merged[..block_len])
-                    .map_err(|err| io::Error::other(err.to_string()))?;
+                    .read_exact_at(block_start, &mut merged[..block_len])?;
                 merged[in_block_off..in_block_off + take]
                     .copy_from_slice(&data[src_pos..src_pos + take]);
                 self.write_overlay_all_at(block_start, &merged[..block_len])?;
@@ -535,8 +636,7 @@ impl CowBlockDevice for LazyCowRootfsDevice {
                 } else {
                     let mut merged = [0_u8; COW_BLOCK_BYTES];
                     self.base
-                        .read_exact_at(block_start, &mut merged[..block_len])
-                        .map_err(|err| io::Error::other(err.to_string()))?;
+                        .read_exact_at(block_start, &mut merged[..block_len])?;
                     merged[in_block_off..in_block_off + take].fill(0);
                     self.write_overlay_all_at(block_start, &merged[..block_len])?;
                     self.set_block_dirty(block);
@@ -714,6 +814,29 @@ mod tests {
         dev_a.remove_overlay_file();
         dev_b.remove_overlay_file();
         dev_c.remove_overlay_file();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_file_cow_device_isolates_writes_and_exports_dirty_extents() {
+        let root = unique_dir("mabox-ublk-local-cow");
+        fs::create_dir_all(&root).expect("mkdir root");
+        let base_path = root.join("base.ext4");
+        let mut base_bytes = vec![0x22_u8; 64 * 1024];
+        base_bytes[0..4096].fill(0x11);
+        fs::write(&base_path, &base_bytes).expect("write base");
+
+        let dev = LazyCowRootfsDevice::from_local_file(&base_path, root.join("cow.overlay"))
+            .expect("dev");
+        assert!(dev.base().is_none());
+        dev.write_at(1024, b"LOCAL-COW-WRITE").expect("write");
+        let mut probe = vec![0_u8; 15];
+        dev.read_at(1024, &mut probe).expect("read");
+        assert_eq!(&probe, b"LOCAL-COW-WRITE");
+        assert_eq!(dev.export_dirty_extents(), vec![(0, 4096)]);
+        // Base file must remain 100% untouched!
+        assert_eq!(fs::read(&base_path).expect("read base"), base_bytes);
+        dev.remove_overlay_file();
         let _ = fs::remove_dir_all(&root);
     }
 }

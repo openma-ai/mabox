@@ -1258,7 +1258,9 @@ pub mod linux_impl {
             queue_id: u16::MAX,
             ..UblksrvCtrlCmd::default()
         };
-        ctrl_ring.submit_ctrl_cmd(ctrl_fd, UBLK_CMD_STOP_DEV, &stop_cmd)
+        ctrl_ring
+            .submit_ctrl_cmd(ctrl_fd, UBLK_CMD_STOP_DEV, &stop_cmd)
+            .map(|_| ())
     }
 
     fn del_ublk_device_only(
@@ -1271,7 +1273,9 @@ pub mod linux_impl {
             queue_id: u16::MAX,
             ..UblksrvCtrlCmd::default()
         };
-        ctrl_ring.submit_ctrl_cmd(ctrl_fd, UBLK_CMD_DEL_DEV, &del_cmd)
+        ctrl_ring
+            .submit_ctrl_cmd(ctrl_fd, UBLK_CMD_DEL_DEV, &del_cmd)
+            .map(|_| ())
     }
 
     #[allow(clippy::too_many_lines)]

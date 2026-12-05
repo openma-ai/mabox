@@ -4693,18 +4693,21 @@ impl RuntimeControl for FirecrackerRuntime {
                             Arc::clone(&dev) as Arc<dyn mabox_ublk::CowBlockDevice>
                         ) {
                             Ok(backend) => {
-                                dev.base().prefetch_ext4_metadata(
-                                    mabox_storage::DEFAULT_ROOTFS_EAGER_PREFETCH_BYTES,
-                                );
+                                let logical_bytes = dev
+                                    .base()
+                                    .map_or(0, mabox_storage::LazyChunkedRootfs::logical_bytes);
+                                let chunked_digest =
+                                    dev.base().map(|b| b.chunked_blob_digest().clone());
                                 let block_path = backend.block_path().to_path_buf();
                                 let base_ref = mabox_storage::BlobRef {
                                     digest: digest.clone(),
-                                    bytes: dev.base().logical_bytes(),
+                                    bytes: logical_bytes,
                                 };
-                                let _ = self.storage.pin_lazy_digests(
-                                    id.as_str(),
-                                    &[digest.clone(), dev.base().chunked_blob_digest().clone()],
-                                );
+                                let mut pin_list = vec![digest.clone()];
+                                if let Some(cd) = chunked_digest {
+                                    pin_list.push(cd);
+                                }
+                                let _ = self.storage.pin_lazy_digests(id.as_str(), &pin_list);
                                 ublk_ready = Some((
                                     base_ref.clone(),
                                     block_path,
@@ -5100,9 +5103,12 @@ impl RuntimeControl for FirecrackerRuntime {
                 .get_mut(id)
                 .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
             let has_ublk_rootfs = record.ublk_rootfs.is_some();
-            let incremental = settings.track_dirty_pages
-                && record.last_checkpoint.is_some()
-                && (!has_ublk_rootfs || self.storage.has_local_blob(&record.base_layer));
+            // `commit_checkpoint_from_cow_extents_local_with_compat` commits a
+            // full memory snapshot paired with the O(dirty blocks) `DiskDelta`,
+            // so `ublk` CoW sandboxes always take a `SnapshotType::Full`
+            // snapshot rather than a diff memory layer.
+            let incremental =
+                settings.track_dirty_pages && record.last_checkpoint.is_some() && !has_ublk_rootfs;
             let snapshot_started_at = Instant::now();
             let snapshot_result = record
                 .session
@@ -5382,38 +5388,55 @@ impl RuntimeControl for FirecrackerRuntime {
             return Err(FirecrackerRuntimeError::Io(error));
         }
 
-        // If `prepare_checkpoint_for_lazy_restore` deferred downloading the multi-GiB
-        // base rootfs, mount a per-sandbox `/dev/ublkb<id>` CoW block device and
-        // replay any compact `writable_delta` onto `cow.overlay`. If starting `ublk`
-        // fails at runtime, transparently fall back to full local rootfs preparation.
+        // If `prepare_checkpoint_for_lazy_restore` deferred downloading a remote
+        // multi-GiB base rootfs OR deferred a slow non-reflink ext4 copy of a
+        // locally cached base rootfs, mount an instant `/dev/ublkb<id>` CoW
+        // block device and replay any compact `writable_delta` onto `cow.overlay`.
+        // If starting `ublk` fails at runtime, transparently fall back to full
+        // local rootfs preparation.
         let mut ublk_rootfs: Option<ActiveUblkRootfs> = None;
-        if let Some(lazy_rootfs) = prepared.lazy_rootfs.take() {
-            let overlay_path = sandbox_dir.join("cow.overlay");
-            let ublk_attempt = mabox_ublk::LazyCowRootfsDevice::new(lazy_rootfs, &overlay_path)
-                .map_err(|e| format!("create cow.overlay: {e}"))
-                .and_then(|dev| {
-                    if let Some(delta) = prepared.manifest.writable_delta.as_ref() {
-                        dev.apply_disk_delta(&self.storage, delta)
-                            .map_err(|e| format!("apply writable_delta: {e}"))?;
-                    }
-                    let dev = Arc::new(dev);
-                    let backend = mabox_ublk::LinuxUblkCowBackend::start(
-                        Arc::clone(&dev) as Arc<dyn mabox_ublk::CowBlockDevice>
-                    )
-                    .map_err(|e| {
-                        dev.remove_overlay_file();
-                        format!("start ublk cow backend: {e}")
-                    })?;
-                    dev.base()
-                        .prefetch_ext4_metadata(mabox_storage::DEFAULT_ROOTFS_EAGER_PREFETCH_BYTES);
-                    Ok((dev, backend))
-                });
+        let lazy_or_local_cow = match (prepared.lazy_rootfs.take(), prepared.local_cow_base.take())
+        {
+            (Some(lazy_rootfs), _) => Some(
+                mabox_ublk::LazyCowRootfsDevice::new(lazy_rootfs, sandbox_dir.join("cow.overlay"))
+                    .map_err(|e| format!("create lazy cow.overlay: {e}")),
+            ),
+            (None, Some((_base_ref, local_base_path))) => Some(
+                mabox_ublk::LazyCowRootfsDevice::from_local_file(
+                    &local_base_path,
+                    sandbox_dir.join("cow.overlay"),
+                )
+                .map_err(|e| format!("create local cow.overlay: {e}")),
+            ),
+            (None, None) => None,
+        };
+        if let Some(dev_res) = lazy_or_local_cow {
+            let ublk_attempt = dev_res.and_then(|dev| {
+                if let Some(delta) = prepared.manifest.writable_delta.as_ref() {
+                    dev.apply_disk_delta(&self.storage, delta)
+                        .map_err(|e| format!("apply writable_delta: {e}"))?;
+                }
+                let dev = Arc::new(dev);
+                let backend = mabox_ublk::LinuxUblkCowBackend::start(
+                    Arc::clone(&dev) as Arc<dyn mabox_ublk::CowBlockDevice>
+                )
+                .map_err(|e| {
+                    dev.remove_overlay_file();
+                    format!("start ublk cow backend: {e}")
+                })?;
+                Ok((dev, backend))
+            });
             match ublk_attempt {
                 Ok((dev, backend)) => {
                     let block_path = backend.block_path().to_path_buf();
                     prepared.writable_rootfs = block_path;
+                    let ublk_base = if prepared.manifest.writable_delta.is_some() {
+                        prepared.manifest.base_layer.clone()
+                    } else {
+                        prepared.manifest.writable_layer.clone()
+                    };
                     ublk_rootfs = Some(ActiveUblkRootfs {
-                        base: prepared.manifest.base_layer.clone(),
+                        base: ublk_base,
                         device: dev,
                         backend,
                     });

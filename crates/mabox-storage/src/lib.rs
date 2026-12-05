@@ -387,9 +387,19 @@ pub const ROOTFS_CHUNK_INDEX_SCHEMA_VERSION: u32 = 1;
 /// 256 KiB zstd [`RootfsChunkIndex`] for cross-node `ublk` lazy rootfs.
 pub const DEFAULT_ROOTFS_CHUNK_MIN_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Default compressed wire budget (4 MiB) eagerly prefetched from the start of
+/// Default compressed wire budget (2 MiB) eagerly prefetched from the start of
 /// a lazy ext4 rootfs (superblock, group descriptors, inode table, root dir).
-pub const DEFAULT_ROOTFS_EAGER_PREFETCH_BYTES: u64 = 4 * 1024 * 1024;
+pub const DEFAULT_ROOTFS_EAGER_PREFETCH_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Default look-ahead chunk coalescing count (4 x 256 KiB = 1 MiB) for lazy
+/// ext4 rootfs Range-GET misses (smaller than memory prefetch to avoid
+/// over-fetching around scattered ext4 metadata block groups).
+pub const DEFAULT_ROOTFS_REMOTE_PREFETCH_CHUNKS: usize = 4;
+
+/// Minimum local base rootfs size (64 MiB) before preferring an O(1) Linux
+/// `ublk` `CoW` overlay over a full `copy` on host filesystems without `FICLONE`
+/// reflinks (such as `ext4`).
+pub const LOCAL_UBLK_COW_MIN_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Sidecar seekable chunk index enabling cross-node `ublk` lazy rootfs boot
 /// and restore via HTTP Range-GET without downloading multi-GiB base rootfs
@@ -1727,6 +1737,12 @@ pub struct PreparedCheckpoint {
     /// multi-GiB base rootfs image; caller attaches a per-sandbox `CoW` overlay
     /// on top of this shared [`LazyChunkedRootfs`].
     pub lazy_rootfs: Option<LazyChunkedRootfs>,
+    /// Present when the base rootfs IS already cached locally, `allow_lazy_rootfs`
+    /// was requested, the rootfs is large (`>= LOCAL_UBLK_COW_MIN_BYTES`), and
+    /// the host filesystem lacks O(1) `FICLONE` reflinks (e.g. `ext4`), so the
+    /// caller can mount an instant O(1) local `ublk` `CoW` overlay instead of
+    /// paying a multi-second full file copy.
+    pub local_cow_base: Option<(BlobRef, PathBuf)>,
     target_owner: String,
 }
 
@@ -4357,6 +4373,9 @@ pub struct LayerStore {
     clone_backend: Arc<dyn WritableCloneBackend>,
     clone_stats: Arc<DiskCloneStats>,
     layout_ready: Arc<AtomicBool>,
+    /// Tri-state probe cache for `FICLONE` reflink support in `<root>/writable`:
+    /// `0 = unknown`, `1 = unsupported (e.g. ext4)`, `2 = supported (XFS/Btrfs/APFS)`.
+    reflink_support: Arc<AtomicU8>,
     gc_active: Arc<AtomicBool>,
     verified_cache: Arc<LockFreeMap<Digest, VerifiedFingerprint>>,
     source_import_cache: Arc<LockFreeMap<PathBuf, PersistedSourceImport>>,
@@ -4475,6 +4494,7 @@ impl LayerStore {
             clone_backend: Arc::new(ReflinkWritableCloneBackend),
             clone_stats: Arc::new(DiskCloneStats::default()),
             layout_ready: Arc::new(AtomicBool::new(false)),
+            reflink_support: Arc::new(AtomicU8::new(0)),
             gc_active: Arc::new(AtomicBool::new(false)),
             verified_cache: Arc::new(verified_cache),
             source_import_cache: Arc::new(source_import_cache),
@@ -4539,6 +4559,7 @@ impl LayerStore {
             clone_backend: Arc::new(ReflinkWritableCloneBackend),
             clone_stats: Arc::new(DiskCloneStats::default()),
             layout_ready: Arc::new(AtomicBool::new(false)),
+            reflink_support: Arc::new(AtomicU8::new(0)),
             gc_active: Arc::new(AtomicBool::new(false)),
             verified_cache: Arc::new(verified_cache),
             source_import_cache: Arc::new(source_import_cache),
@@ -4660,6 +4681,35 @@ impl LayerStore {
         self.object_path(digest).is_file()
     }
 
+    /// Probes once whether `<root>/writable` supports O(1) `FICLONE` reflinks
+    /// (`true` on XFS/Btrfs/APFS, `false` on `ext4`/tmpfs) and caches the result.
+    #[must_use]
+    pub fn writable_dir_supports_reflink(&self) -> bool {
+        match self.reflink_support.load(Ordering::Acquire) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+        let supported = (|| -> bool {
+            if self.ensure_layout().is_err() {
+                return false;
+            }
+            let writable_dir = self.root.join("writable");
+            let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let pid = std::process::id();
+            let src = writable_dir.join(format!(".reflink-probe-src-{pid}-{counter}"));
+            let dst = writable_dir.join(format!(".reflink-probe-dst-{pid}-{counter}"));
+            let ok =
+                fs::write(&src, [0_u8; 4096]).is_ok() && reflink_copy::reflink(&src, &dst).is_ok();
+            let _ = fs::remove_file(&src);
+            let _ = fs::remove_file(&dst);
+            ok
+        })();
+        self.reflink_support
+            .store(if supported { 2 } else { 1 }, Ordering::Release);
+        supported
+    }
+
     fn rootfs_chunk_index_path(&self, rootfs_digest: &Digest) -> PathBuf {
         self.root
             .join("rootfs-chunks")
@@ -4770,8 +4820,14 @@ impl LayerStore {
             let _ = write_atomic(&local_index_path, &encoded);
             fetched
         };
-        let lazy =
-            self.open_or_create_lazy_chunked(index.logical_bytes, &index.chunk_index, remote)?;
+        let lazy = self.open_or_create_lazy_chunked_with_tuning(
+            index.logical_bytes,
+            &index.chunk_index,
+            remote,
+            self.remote_prefetch_chunks
+                .clamp(1, DEFAULT_ROOTFS_REMOTE_PREFETCH_CHUNKS),
+            DEFAULT_ROOTFS_EAGER_PREFETCH_BYTES,
+        )?;
         Ok(Some(LazyChunkedRootfs { index, lazy }))
     }
 
@@ -6129,47 +6185,15 @@ impl LayerStore {
                 Ok(())
             };
 
-        if let Some(digest) = rootfs_digest {
-            ensure_one(digest, &mut report)?;
-            template_digests.push(digest.clone());
-            report
-                .warmed_affinity_keys
-                .push(format!("cas:{}", digest.as_str()));
-        }
-
+        // Pre-warm Golden Snapshot metadata & raw guest memory FIRST (before
+        // pulling the multi-GiB base rootfs), so concurrent heartbeat scans of
+        // `scan_cached_affinity_keys` never advertise `cp:<src>/<ckpt>` ready
+        // until raw guest memory is already materialized for `file_map_private`.
         if let Some((source_sandbox, checkpoint_id)) = golden {
             let manifest_was_local = self.manifest_path(source_sandbox, checkpoint_id).is_file();
             let manifest = self.load_checkpoint(source_sandbox, checkpoint_id)?;
             if !manifest_was_local {
                 report.already_warm = false;
-            }
-            ensure_one(&manifest.base_layer.digest, &mut report)?;
-            template_digests.push(manifest.base_layer.digest.clone());
-            let cas_key = format!("cas:{}", manifest.base_layer.digest.as_str());
-            if !report.warmed_affinity_keys.contains(&cas_key) {
-                report.warmed_affinity_keys.push(cas_key);
-            }
-            ensure_one(&manifest.vm_state.digest, &mut report)?;
-            template_digests.push(manifest.vm_state.digest.clone());
-            if let Some(delta) = &manifest.writable_delta {
-                if let Some(packed) = &delta.packed_blob {
-                    ensure_one(&packed.digest, &mut report)?;
-                    template_digests.push(packed.digest.clone());
-                }
-            } else if manifest.writable_layer.digest != manifest.base_layer.digest {
-                ensure_one(&manifest.writable_layer.digest, &mut report)?;
-                template_digests.push(manifest.writable_layer.digest.clone());
-            }
-            for layer in &manifest.memory_layers {
-                if let Some(packed) = &layer.packed_blob {
-                    ensure_one(&packed.digest, &mut report)?;
-                    template_digests.push(packed.digest.clone());
-                } else {
-                    for chunk in &layer.chunks {
-                        ensure_one(&chunk.blob.digest, &mut report)?;
-                        template_digests.push(chunk.blob.digest.clone());
-                    }
-                }
             }
             if include_memory {
                 let mem_was_local = self.has_local_blob(&manifest.memory.digest);
@@ -6193,9 +6217,46 @@ impl LayerStore {
                 }
                 report.memory_warmed = true;
             }
+            ensure_one(&manifest.vm_state.digest, &mut report)?;
+            template_digests.push(manifest.vm_state.digest.clone());
+            if let Some(delta) = &manifest.writable_delta {
+                if let Some(packed) = &delta.packed_blob {
+                    ensure_one(&packed.digest, &mut report)?;
+                    template_digests.push(packed.digest.clone());
+                }
+            } else if manifest.writable_layer.digest != manifest.base_layer.digest {
+                ensure_one(&manifest.writable_layer.digest, &mut report)?;
+                template_digests.push(manifest.writable_layer.digest.clone());
+            }
+            for layer in &manifest.memory_layers {
+                if let Some(packed) = &layer.packed_blob {
+                    ensure_one(&packed.digest, &mut report)?;
+                    template_digests.push(packed.digest.clone());
+                } else {
+                    for chunk in &layer.chunks {
+                        ensure_one(&chunk.blob.digest, &mut report)?;
+                        template_digests.push(chunk.blob.digest.clone());
+                    }
+                }
+            }
+            ensure_one(&manifest.base_layer.digest, &mut report)?;
+            template_digests.push(manifest.base_layer.digest.clone());
+            let cas_key = format!("cas:{}", manifest.base_layer.digest.as_str());
+            if !report.warmed_affinity_keys.contains(&cas_key) {
+                report.warmed_affinity_keys.push(cas_key);
+            }
             let cp_key = format!("cp:{source_sandbox}/{checkpoint_id}");
             if !report.warmed_affinity_keys.contains(&cp_key) {
                 report.warmed_affinity_keys.push(cp_key);
+            }
+        }
+
+        if let Some(digest) = rootfs_digest {
+            ensure_one(digest, &mut report)?;
+            template_digests.push(digest.clone());
+            let cas_key = format!("cas:{}", digest.as_str());
+            if !report.warmed_affinity_keys.contains(&cas_key) {
+                report.warmed_affinity_keys.push(cas_key);
             }
         }
 
@@ -8169,6 +8230,24 @@ impl LayerStore {
         chunk_index: &MemoryChunkIndex,
         remote: &Arc<dyn ArtifactBackend>,
     ) -> Result<Arc<LazyChunkedMemory>, StorageError> {
+        let eager_budget = (self.remote_eager_prefetch_mib as u64).saturating_mul(1024 * 1024);
+        self.open_or_create_lazy_chunked_with_tuning(
+            logical_bytes,
+            chunk_index,
+            remote,
+            self.remote_prefetch_chunks,
+            eager_budget,
+        )
+    }
+
+    fn open_or_create_lazy_chunked_with_tuning(
+        &self,
+        logical_bytes: u64,
+        chunk_index: &MemoryChunkIndex,
+        remote: &Arc<dyn ArtifactBackend>,
+        prefetch_chunks: usize,
+        eager_prefetch_bytes: u64,
+    ) -> Result<Arc<LazyChunkedMemory>, StorageError> {
         let key = &chunk_index.chunked_blob.digest;
         let guard = self.lazy_memory_cache.pin();
         if let Some(existing) = guard.get(key)
@@ -8184,15 +8263,13 @@ impl LayerStore {
             logical_bytes,
             chunk_index,
             Arc::clone(remote),
-            self.remote_prefetch_chunks,
+            prefetch_chunks,
         )?);
         let selected = match guard.try_insert(key.clone(), Arc::clone(&candidate)) {
             Ok(_) => {
                 self.record_lazy_cache_access(key);
-                if self.remote_eager_prefetch_mib > 0 {
-                    let budget_bytes =
-                        (self.remote_eager_prefetch_mib as u64).saturating_mul(1024 * 1024);
-                    candidate.spawn_eager_prefetch(budget_bytes);
+                if eager_prefetch_bytes > 0 {
+                    candidate.spawn_eager_prefetch(eager_prefetch_bytes);
                 }
                 candidate
             }
@@ -8204,10 +8281,8 @@ impl LayerStore {
                     if let Some(prev) = guard.insert(key.clone(), Arc::clone(&candidate)) {
                         prev.cancel_background_prefetch();
                     }
-                    if self.remote_eager_prefetch_mib > 0 {
-                        let budget_bytes =
-                            (self.remote_eager_prefetch_mib as u64).saturating_mul(1024 * 1024);
-                        candidate.spawn_eager_prefetch(budget_bytes);
+                    if eager_prefetch_bytes > 0 {
+                        candidate.spawn_eager_prefetch(eager_prefetch_bytes);
                     }
                     self.record_lazy_cache_access(key);
                     candidate
@@ -8538,7 +8613,21 @@ impl LayerStore {
         } else {
             None
         };
+        let local_cow_base = if allow_lazy_remote_rootfs
+            && lazy_rootfs.is_none()
+            && rootfs_is_local
+            && rootfs_blob_ref.bytes >= LOCAL_UBLK_COW_MIN_BYTES
+            && !self.writable_dir_supports_reflink()
+        {
+            Some((
+                rootfs_blob_ref.clone(),
+                self.object_path(&rootfs_blob_ref.digest),
+            ))
+        } else {
+            None
+        };
         let defer_rootfs = lazy_rootfs.is_some();
+        let defer_writable_materialize = defer_rootfs || local_cow_base.is_some();
 
         // Kick off parallel background memory prefetch as soon as the manifest
         // arrives so compressed memory stripes stream concurrently with
@@ -8656,7 +8745,7 @@ impl LayerStore {
                 }
             }
         }
-        let writable_rootfs = if defer_rootfs {
+        let writable_rootfs = if defer_writable_materialize {
             PathBuf::new()
         } else {
             let writable_rootfs = self.writable_path(target_owner);
@@ -8695,6 +8784,7 @@ impl LayerStore {
             snapshot_path,
             writable_rootfs,
             lazy_rootfs,
+            local_cow_base,
             manifest,
             target_owner: target_owner.to_owned(),
         })

@@ -1803,6 +1803,33 @@ impl SqliteStore {
         )
     }
 
+    /// Lock-free `fork_from_checkpoint` with optional [`crate::RestoreOptions`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing source/checkpoint or invalid options.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fork_from_checkpoint_with_options(
+        &self,
+        source: &SandboxKey,
+        child: &SandboxKey,
+        idempotency_key: &IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<&SandboxPolicy>,
+        checkpoint_id: Option<&str>,
+        options: &crate::RestoreOptions,
+    ) -> Result<OperationRef, ControlError> {
+        self.inner.fork_from_checkpoint_with_options(
+            source,
+            child,
+            idempotency_key,
+            now_unix_ms,
+            policy_override,
+            checkpoint_id,
+            options,
+        )
+    }
+
     /// Lock-free `restore_checkpoint`.
     ///
     /// # Errors
@@ -1818,6 +1845,30 @@ impl SqliteStore {
     ) -> Result<NodeCommand, ControlError> {
         self.inner
             .restore_checkpoint(key, node, expected_revision, idempotency_key, checkpoint_id)
+    }
+
+    /// Lock-free `restore_checkpoint` with optional [`crate::RestoreOptions`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] when checkpoint is missing/deleting or options fail validation.
+    pub fn restore_checkpoint_with_options(
+        &self,
+        key: &SandboxKey,
+        node: &NodeId,
+        expected_revision: u64,
+        idempotency_key: &IdempotencyKey,
+        checkpoint_id: Option<&str>,
+        options: &crate::RestoreOptions,
+    ) -> Result<NodeCommand, ControlError> {
+        self.inner.restore_checkpoint_with_options(
+            key,
+            node,
+            expected_revision,
+            idempotency_key,
+            checkpoint_id,
+            options,
+        )
     }
 
     /// Persists or updates a durable checkpoint metadata record.

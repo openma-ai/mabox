@@ -293,14 +293,35 @@ impl ControlTransport for DirectControlTransport {
         telemetry: SandboxTelemetrySnapshot,
         checkpoint_remote_state: Option<mabox_control::CheckpointRemoteState>,
     ) -> Result<(), String> {
+        self.post_event_with_metadata(
+            tenant,
+            sandbox,
+            event,
+            telemetry,
+            checkpoint_remote_state,
+            None,
+        )
+        .await
+    }
+
+    async fn post_event_with_metadata(
+        &self,
+        tenant: String,
+        sandbox: String,
+        event: NodeEvent,
+        telemetry: SandboxTelemetrySnapshot,
+        checkpoint_remote_state: Option<mabox_control::CheckpointRemoteState>,
+        restore_outcome: Option<mabox_control::RestoreOutcome>,
+    ) -> Result<(), String> {
         self.server
-            .apply_node_event_typed_with_durability(
+            .apply_node_event_typed_with_outcome(
                 &tenant,
                 &sandbox,
                 &event,
                 telemetry.proxy_egress_bytes,
                 telemetry.paused_storage_bytes,
                 checkpoint_remote_state,
+                restore_outcome,
             )
             .await
             .map(|_| ())

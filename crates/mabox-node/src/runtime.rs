@@ -1478,6 +1478,25 @@ impl ManagedRuntime {
         }
     }
 
+    /// Takes and clears the most recent checkpoint restore outcome (`memory` vs
+    /// `disk` + optional fallback reason) for `id`.
+    pub fn take_last_restore_outcome(
+        &mut self,
+        id: &SandboxId,
+    ) -> Option<mabox_control::RestoreOutcome> {
+        match self {
+            Self::Firecracker(runtime) => runtime.take_last_restore_outcome(id),
+            Self::AppleVz(_)
+            | Self::GVisor(_)
+            | Self::Crun(_)
+            | Self::Isolate(_)
+            | Self::LinuxNamespace(_)
+            | Self::Wsl(_)
+            | Self::Container(_)
+            | Self::InMemory(_) => None,
+        }
+    }
+
     /// Returns a cloned handle to the shared node-wide background checkpoint
     /// upload manager when enabled.
     #[must_use]

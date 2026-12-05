@@ -612,6 +612,219 @@ fn is_absolute_rootfs_path(raw: &str, path: &Path) -> bool {
     path.is_absolute() || raw.starts_with('/')
 }
 
+/// Controls how checkpoint `restore` and `fork` handle VM memory snapshots vs
+/// disk-only cold-boot fallback across heterogeneous hosts or VM shape resizes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreMode {
+    /// Strict memory + disk restore (default). Fails closed if the target host
+    /// cannot load the checkpoint's `vm_state` / memory snapshot (`virtualization_tier`,
+    /// CPU template, architecture, kernel, or VM shape mismatch). Never silently
+    /// drops running guest processes.
+    #[default]
+    Memory,
+    /// Disk-only restore: mounts the checkpoint's rootfs (`base_layer` +
+    /// `writable_delta`, via `ublk` lazy `CoW` when available) without fetching
+    /// `vm_state` or guest memory, and cold-boots a fresh Linux kernel with the
+    /// sandbox's requested `vcpu_count`, `memory_mib`, and `disk_size_mib`.
+    /// Portable across L0/L1 virtualization tiers, CPU generations/vendors, and
+    /// VM shape resizes.
+    Disk,
+    /// Try full memory + disk restore first; if the target host's virtualization
+    /// tier, CPU template, or requested VM shape is incompatible with the
+    /// checkpoint's `vm_state`, automatically fall back to [`Self::Disk`] and
+    /// explicitly report [`RestoreOutcome`] with `fallback_reason`.
+    Auto,
+}
+
+impl RestoreMode {
+    /// Returns `true` when this mode is [`Self::Memory`] (used by serde to omit
+    /// the default value on the wire).
+    #[must_use]
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    pub const fn is_memory(&self) -> bool {
+        matches!(self, Self::Memory)
+    }
+
+    /// Stable lowercase wire representation (`"memory"`, `"disk"`, or `"auto"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::Disk => "disk",
+            Self::Auto => "auto",
+        }
+    }
+
+    /// Parses a case-insensitive restore mode string (`memory`, `disk`, `auto`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "memory" | "strict" | "stateful" => Some(Self::Memory),
+            "disk" | "disk_only" | "disk-only" | "cold" => Some(Self::Disk),
+            "auto" | "memory_or_disk" | "memory-or-disk" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for RestoreMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Explicit observability record reporting how the worker actually restored a
+/// checkpoint (`memory` vs `disk`) and why a fallback occurred when applicable.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RestoreOutcome {
+    /// Actual restore path executed by the worker (`memory` or `disk`).
+    pub mode: RestoreMode,
+    /// Non-empty when `mode` is [`RestoreMode::Disk`], explaining whether
+    /// disk-only restore was explicitly requested (`"requested_disk_only"`) or
+    /// triggered by automatic compatibility fallback under [`RestoreMode::Auto`]
+    /// (e.g. `"virtualization_tier_mismatch"`, `"vcpu_mismatch"`,
+    /// `"memory_mismatch"`, `"cpu_template_mismatch"`, `"disk_size_changed"`,
+    /// `"memory_restore_failed"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+}
+
+impl RestoreOutcome {
+    /// Outcome for a full stateful memory + disk restore.
+    #[must_use]
+    pub const fn memory() -> Self {
+        Self {
+            mode: RestoreMode::Memory,
+            fallback_reason: None,
+        }
+    }
+
+    /// Outcome for a disk-only cold-boot restore with an explicit reason.
+    #[must_use]
+    pub fn disk(reason: impl Into<String>) -> Self {
+        Self {
+            mode: RestoreMode::Disk,
+            fallback_reason: Some(reason.into()),
+        }
+    }
+}
+
+/// Optional per-request overrides applied when restoring or forking a
+/// checkpoint (`op: "restore"` / `op: "fork"`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RestoreOptions {
+    /// Override the sandbox's [`RestoreMode`] (`memory`, `disk`, or `auto`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_mode: Option<RestoreMode>,
+    /// Optional resized vCPU count (requires `disk` or `auto` restore mode when
+    /// differing from the checkpoint's recorded shape).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vcpu_count: Option<u8>,
+    /// Optional resized guest memory in MiB (requires `disk` or `auto` restore
+    /// mode when differing from the checkpoint's recorded shape).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mib: Option<u32>,
+    /// Optional resized writable rootfs target capacity in MiB
+    /// (`64..=1_048_576`, requires `disk` or `auto` restore mode when changed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_size_mib: Option<u32>,
+}
+
+impl RestoreOptions {
+    /// Returns `true` when no restore mode or VM shape overrides are present.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.restore_mode.is_none()
+            && self.vcpu_count.is_none()
+            && self.memory_mib.is_none()
+            && self.disk_size_mib.is_none()
+    }
+
+    /// Returns the effective [`RestoreMode`] combining this override with the
+    /// sandbox's persisted policy.
+    #[must_use]
+    pub fn effective_restore_mode(&self, policy: &SandboxPolicy) -> RestoreMode {
+        self.restore_mode.unwrap_or(policy.restore_mode)
+    }
+
+    /// Returns `true` when any requested shape field differs from the sandbox's
+    /// current spec/policy.
+    #[must_use]
+    pub fn has_shape_resize(&self, spec: &PersistedSpec, policy: &SandboxPolicy) -> bool {
+        self.vcpu_count.is_some_and(|v| v != spec.vcpu_count)
+            || self.memory_mib.is_some_and(|m| m != spec.memory_mib)
+            || self
+                .disk_size_mib
+                .is_some_and(|d| Some(d) != policy.disk_size_mib)
+    }
+
+    /// Validates and applies these overrides onto `(spec, policy)` in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] when `vcpu_count`/`memory_mib`/
+    /// `disk_size_mib` bounds are invalid, or [`ControlError::InvalidNodeState`]
+    /// when a shape resize is requested under strict [`RestoreMode::Memory`].
+    pub fn validate_and_apply(
+        &self,
+        spec: &mut PersistedSpec,
+        policy: &mut SandboxPolicy,
+    ) -> Result<(), ControlError> {
+        let effective_mode = self.effective_restore_mode(policy);
+        if let Some(vcpu) = self.vcpu_count
+            && vcpu == 0
+        {
+            return Err(ControlError::InvalidSpec(
+                "restore vcpu_count must be at least 1".into(),
+            ));
+        }
+        if let Some(mem) = self.memory_mib
+            && mem < 128
+        {
+            return Err(ControlError::InvalidSpec(
+                "restore memory_mib must be at least 128".into(),
+            ));
+        }
+        if let Some(disk_mib) = self.disk_size_mib
+            && !(64..=1_048_576).contains(&disk_mib)
+        {
+            return Err(ControlError::InvalidSpec(
+                "restore disk_size_mib must be between 64 and 1048576 MiB".into(),
+            ));
+        }
+        let shape_resized = self.has_shape_resize(spec, policy);
+        if shape_resized && effective_mode == RestoreMode::Memory {
+            return Err(ControlError::InvalidNodeState(
+                "memory restore cannot resize vcpu_count, memory_mib, or disk_size_mib; set restore_mode=\"disk\" or \"auto\""
+                    .into(),
+            ));
+        }
+        policy.restore_mode = effective_mode;
+        if let Some(vcpu) = self.vcpu_count {
+            spec.vcpu_count = vcpu;
+            // Re-align fractional CPU budget when caller explicitly resizes vCPUs.
+            if policy
+                .cpu_millicores
+                .is_some_and(|mc| mc > u32::from(vcpu) * 1000)
+            {
+                policy.cpu_millicores = None;
+            }
+        }
+        if let Some(mem) = self.memory_mib {
+            spec.memory_mib = mem;
+        }
+        if let Some(disk_mib) = self.disk_size_mib {
+            policy.disk_size_mib = Some(disk_mib);
+        }
+        if effective_mode == RestoreMode::Disk || shape_resized {
+            policy.required_compat_class = None;
+        }
+        policy.validate()?;
+        Ok(())
+    }
+}
+
 /// Controller-owned semantic policy attached to a sandbox.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SandboxPolicy {
@@ -682,6 +895,10 @@ pub struct SandboxPolicy {
     /// Desired checkpoint durability (`remote` default vs `local_only` `NVMe` CAS).
     #[serde(default, skip_serializing_if = "CheckpointDurability::is_remote")]
     pub checkpoint_durability: CheckpointDurability,
+    /// Default checkpoint restore mode (`memory` strict default, `disk`
+    /// portable cold-boot, or `auto` memory-first with explicit disk fallback).
+    #[serde(default, skip_serializing_if = "RestoreMode::is_memory")]
+    pub restore_mode: RestoreMode,
     /// Optional runtime compatibility class required when scheduling/restoring
     /// this sandbox onto a worker node (ADR-012).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -977,6 +1194,7 @@ impl Default for SandboxPolicy {
             disruption: DisruptionPolicy::default(),
             ephemeral: false,
             checkpoint_durability: CheckpointDurability::Remote,
+            restore_mode: RestoreMode::Memory,
             required_compat_class: None,
             isolation: IsolationRequirement::default(),
             cpu_millicores: None,
@@ -4215,6 +4433,10 @@ pub struct PersistedSandbox {
     pub last_activity_unix_ms: u64,
     #[serde(default)]
     pub pending_assignment: bool,
+    /// Last worker-reported restore outcome (`memory` vs `disk` + fallback reason),
+    /// attached dynamically by the control server on sandbox read responses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_outcome: Option<RestoreOutcome>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -6130,7 +6352,10 @@ impl ControlState {
         preferred_artifacts: &[String],
         cloud_policy: Option<&CloudIsolationPolicy>,
     ) -> Result<Option<NodeCapacityView>, String> {
-        let req = SchedulingRequirements::from_sandbox(sandbox, cloud_policy);
+        let mut req = SchedulingRequirements::from_sandbox(sandbox, cloud_policy);
+        if sandbox.policy.restore_mode == RestoreMode::Disk {
+            req.required_compat_class = None;
+        }
 
         if let Some((cp_ref, remote_state)) =
             resolve_checkpoint_remote_state(self, sandbox, override_checkpoint_id)
@@ -6240,6 +6465,40 @@ impl ControlState {
                 preferred_artifacts,
             ) {
                 return Ok(Some(node));
+            }
+        }
+        // Under `RestoreMode::Auto`, if no compat-matched node (e.g. same L0
+        // virtualization tier / CPU template) has capacity, run a second pass
+        // relaxing `required_compat_class` so the worker can perform a clean,
+        // explicitly reported disk-only cold-boot restore instead of failing.
+        if sandbox.policy.restore_mode == RestoreMode::Auto && req.required_compat_class.is_some() {
+            let mut relaxed_req = req;
+            relaxed_req.required_compat_class = None;
+            if let Some(node) = self.select_node_for_requirements(
+                &relaxed_req,
+                now_unix_ms,
+                max_heartbeat_age_ms,
+                strategy,
+                Some(sandbox.pool_id()),
+                preferred_artifacts,
+            ) {
+                return Ok(Some(node));
+            }
+            for fallback_pool in &sandbox.policy.fallback_pools {
+                let fb = normalize_pool_id(fallback_pool);
+                if fb == sandbox.pool_id() {
+                    continue;
+                }
+                if let Some(node) = self.select_node_for_requirements(
+                    &relaxed_req,
+                    now_unix_ms,
+                    max_heartbeat_age_ms,
+                    strategy,
+                    Some(fb),
+                    preferred_artifacts,
+                ) {
+                    return Ok(Some(node));
+                }
             }
         }
         Ok(None)
@@ -9546,6 +9805,34 @@ impl<S: ControlStore> ControlPlane<S> {
         idempotency_key: IdempotencyKey,
         checkpoint_id: Option<&str>,
     ) -> Result<NodeCommand, ControlError> {
+        self.restore_checkpoint_with_options(
+            key,
+            node,
+            expected_revision,
+            idempotency_key,
+            checkpoint_id,
+            &RestoreOptions::default(),
+        )
+    }
+
+    /// Assigns a sandbox to restore a checkpoint with optional [`RestoreOptions`]
+    /// (`restore_mode` and VM shape resize overrides).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::MissingCheckpoint`] when the checkpoint is
+    /// missing, [`ControlError::InvalidNodeState`] when resizing under strict
+    /// memory restore or pool constraints fail, or revision/idempotency errors.
+    #[allow(clippy::too_many_lines)]
+    pub fn restore_checkpoint_with_options(
+        &mut self,
+        key: &SandboxKey,
+        node: &NodeId,
+        expected_revision: u64,
+        idempotency_key: IdempotencyKey,
+        checkpoint_id: Option<&str>,
+        options: &RestoreOptions,
+    ) -> Result<NodeCommand, ControlError> {
         if let Some(cp_id) = checkpoint_id {
             validate_checkpoint_id(cp_id)?;
         }
@@ -9565,10 +9852,10 @@ impl<S: ControlStore> ControlPlane<S> {
             current_sb.checkpoint.as_ref(),
             checkpoint_id,
         )?;
-        if checkpoint_id.is_none() {
+        if checkpoint_id.is_none() && options.is_empty() {
             return self.assign_node(key, node, expected_revision, idempotency_key);
         }
-        // Atomically update sandbox.checkpoint + assign + emit Restore command.
+        // Atomically validate/apply RestoreOptions + update sandbox.checkpoint + assign + emit Restore command.
         self.mutate(|state| {
             if let Some(existing) = state
                 .idempotency
@@ -9629,8 +9916,15 @@ impl<S: ControlStore> ControlPlane<S> {
                 state.sandboxes[sandbox_index].checkpoint.as_ref(),
                 Some(resolved.checkpoint_id.as_str()),
             )?;
+            let mut next_spec = state.sandboxes[sandbox_index].spec.clone();
+            let mut next_policy = state.sandboxes[sandbox_index].policy.clone();
+            if !options.is_empty() {
+                options.validate_and_apply(&mut next_spec, &mut next_policy)?;
+            }
             let (generation, fence_token, command_kind) = {
                 let sandbox = &mut state.sandboxes[sandbox_index];
+                sandbox.spec = next_spec;
+                sandbox.policy = next_policy;
                 if sandbox.fence_token > 0 {
                     sandbox.runtime_generation = sandbox.runtime_generation.saturating_add(1);
                 }
@@ -10179,6 +10473,35 @@ impl<S: ControlStore> ControlPlane<S> {
         policy_override: Option<SandboxPolicy>,
         checkpoint_id: Option<&str>,
     ) -> Result<OperationRef, ControlError> {
+        self.fork_from_checkpoint_with_options(
+            source,
+            child,
+            idempotency_key,
+            now_unix_ms,
+            policy_override,
+            checkpoint_id,
+            &RestoreOptions::default(),
+        )
+    }
+
+    /// Forks a new sandbox from `source`'s latest or historical checkpoint with
+    /// optional [`RestoreOptions`] (`restore_mode` and VM shape resize).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing source/checkpoint, invalid options,
+    /// or idempotency conflicts.
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    pub fn fork_from_checkpoint_with_options(
+        &mut self,
+        source: &SandboxKey,
+        child: SandboxKey,
+        idempotency_key: IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<SandboxPolicy>,
+        checkpoint_id: Option<&str>,
+        options: &RestoreOptions,
+    ) -> Result<OperationRef, ControlError> {
         if let Some(cp_id) = checkpoint_id {
             validate_checkpoint_id(cp_id)?;
         }
@@ -10192,6 +10515,7 @@ impl<S: ControlStore> ControlPlane<S> {
         };
         if normalized_override.is_none()
             && checkpoint_id.is_none()
+            && options.is_empty()
             && let Some(op_ref) =
                 self.store
                     .try_fork(source, &child, &idempotency_key, now_unix_ms)?
@@ -10279,6 +10603,9 @@ impl<S: ControlStore> ControlPlane<S> {
                     override_policy.pool.clone_from(&child_record.policy.pool);
                 }
                 child_record.policy = override_policy;
+            }
+            if !options.is_empty() {
+                options.validate_and_apply(&mut child_record.spec, &mut child_record.policy)?;
             }
             child_record.lease = LeaseRecord::from_spec(&child_record.spec.to_spec()?, now_unix_ms);
             child_record.last_activity_unix_ms = now_unix_ms;
@@ -12430,6 +12757,7 @@ impl PersistedSandbox {
             policy,
             last_activity_unix_ms: now,
             pending_assignment: false,
+            restore_outcome: None,
         }
     }
 
@@ -15405,6 +15733,7 @@ mod tests {
             revision: 1,
             last_activity_unix_ms: 1_000,
             pending_assignment: false,
+            restore_outcome: None,
             lease: LeaseRecord {
                 expires_at_unix_ms: Some(2_000),
                 hard_deadline_unix_ms: Some(21_601_000),

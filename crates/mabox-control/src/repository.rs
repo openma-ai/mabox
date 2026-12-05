@@ -421,6 +421,21 @@ pub trait ControlRepository: Send + Sync + fmt::Debug {
         checkpoint_id: Option<&'a str>,
     ) -> RepoFuture<'a, Result<NodeCommand, ControlError>>;
 
+    /// Restores a checkpoint with optional [`crate::RestoreOptions`] (`restore_mode`
+    /// and VM shape resize).
+    fn restore_checkpoint_with_options<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        node: &'a NodeId,
+        expected_revision: u64,
+        idempotency_key: &'a IdempotencyKey,
+        checkpoint_id: Option<&'a str>,
+        options: &'a crate::RestoreOptions,
+    ) -> RepoFuture<'a, Result<NodeCommand, ControlError>> {
+        let _ = options;
+        self.restore_checkpoint(key, node, expected_revision, idempotency_key, checkpoint_id)
+    }
+
     /// Forks a child sandbox from either the latest checkpoint (`None`) or a
     /// specific historical `checkpoint_id` (`Some(...)`), with optional policy override.
     fn fork_from_checkpoint<'a>(
@@ -432,6 +447,30 @@ pub trait ControlRepository: Send + Sync + fmt::Debug {
         policy_override: Option<&'a SandboxPolicy>,
         checkpoint_id: Option<&'a str>,
     ) -> RepoFuture<'a, Result<OperationRef, ControlError>>;
+
+    /// Forks a child sandbox with optional [`crate::RestoreOptions`] (`restore_mode`
+    /// and VM shape resize).
+    #[allow(clippy::too_many_arguments)]
+    fn fork_from_checkpoint_with_options<'a>(
+        &'a self,
+        source: &'a SandboxKey,
+        child: &'a SandboxKey,
+        idempotency_key: &'a IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<&'a SandboxPolicy>,
+        checkpoint_id: Option<&'a str>,
+        options: &'a crate::RestoreOptions,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
+        let _ = options;
+        self.fork_from_checkpoint(
+            source,
+            child,
+            idempotency_key,
+            now_unix_ms,
+            policy_override,
+            checkpoint_id,
+        )
+    }
 
     /// Persists or updates a durable checkpoint metadata record.
     fn upsert_checkpoint<'a>(
@@ -1053,6 +1092,25 @@ impl ControlRepository for NormalizedPostgresStore {
         ))
     }
 
+    fn restore_checkpoint_with_options<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        node: &'a NodeId,
+        expected_revision: u64,
+        idempotency_key: &'a IdempotencyKey,
+        checkpoint_id: Option<&'a str>,
+        options: &'a crate::RestoreOptions,
+    ) -> RepoFuture<'a, Result<NodeCommand, ControlError>> {
+        Box::pin(self.restore_checkpoint_with_options_async(
+            key,
+            node,
+            expected_revision,
+            idempotency_key,
+            checkpoint_id,
+            options,
+        ))
+    }
+
     fn fork_from_checkpoint<'a>(
         &'a self,
         source: &'a SandboxKey,
@@ -1069,6 +1127,27 @@ impl ControlRepository for NormalizedPostgresStore {
             now_unix_ms,
             policy_override,
             checkpoint_id,
+        ))
+    }
+
+    fn fork_from_checkpoint_with_options<'a>(
+        &'a self,
+        source: &'a SandboxKey,
+        child: &'a SandboxKey,
+        idempotency_key: &'a IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<&'a SandboxPolicy>,
+        checkpoint_id: Option<&'a str>,
+        options: &'a crate::RestoreOptions,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
+        Box::pin(self.fork_from_checkpoint_with_options_async(
+            source,
+            child,
+            idempotency_key,
+            now_unix_ms,
+            policy_override,
+            checkpoint_id,
+            options,
         ))
     }
 
@@ -2025,6 +2104,43 @@ impl ControlRepository for LsmStore {
         }))
     }
 
+    fn restore_checkpoint_with_options<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        node: &'a NodeId,
+        expected_revision: u64,
+        idempotency_key: &'a IdempotencyKey,
+        checkpoint_id: Option<&'a str>,
+        options: &'a crate::RestoreOptions,
+    ) -> RepoFuture<'a, Result<NodeCommand, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.restore_checkpoint_with_options(
+                key,
+                node,
+                expected_revision,
+                idempotency_key,
+                checkpoint_id,
+                options,
+            )));
+        }
+        let store = self.clone();
+        let key = key.clone();
+        let node = node.clone();
+        let idempotency_key = idempotency_key.clone();
+        let checkpoint_id = checkpoint_id.map(ToOwned::to_owned);
+        let options = options.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.restore_checkpoint_with_options(
+                &key,
+                &node,
+                expected_revision,
+                &idempotency_key,
+                checkpoint_id.as_deref(),
+                &options,
+            )
+        }))
+    }
+
     fn fork_from_checkpoint<'a>(
         &'a self,
         source: &'a SandboxKey,
@@ -2058,6 +2174,47 @@ impl ControlRepository for LsmStore {
                 now_unix_ms,
                 policy_override.as_ref(),
                 checkpoint_id.as_deref(),
+            )
+        }))
+    }
+
+    fn fork_from_checkpoint_with_options<'a>(
+        &'a self,
+        source: &'a SandboxKey,
+        child: &'a SandboxKey,
+        idempotency_key: &'a IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<&'a SandboxPolicy>,
+        checkpoint_id: Option<&'a str>,
+        options: &'a crate::RestoreOptions,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.fork_from_checkpoint_with_options(
+                source,
+                child,
+                idempotency_key,
+                now_unix_ms,
+                policy_override,
+                checkpoint_id,
+                options,
+            )));
+        }
+        let store = self.clone();
+        let source = source.clone();
+        let child = child.clone();
+        let idempotency_key = idempotency_key.clone();
+        let policy_override = policy_override.cloned();
+        let checkpoint_id = checkpoint_id.map(ToOwned::to_owned);
+        let options = options.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.fork_from_checkpoint_with_options(
+                &source,
+                &child,
+                &idempotency_key,
+                now_unix_ms,
+                policy_override.as_ref(),
+                checkpoint_id.as_deref(),
+                &options,
             )
         }))
     }
@@ -3149,6 +3306,43 @@ impl ControlRepository for SqliteStore {
         }))
     }
 
+    fn restore_checkpoint_with_options<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        node: &'a NodeId,
+        expected_revision: u64,
+        idempotency_key: &'a IdempotencyKey,
+        checkpoint_id: Option<&'a str>,
+        options: &'a crate::RestoreOptions,
+    ) -> RepoFuture<'a, Result<NodeCommand, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.restore_checkpoint_with_options(
+                key,
+                node,
+                expected_revision,
+                idempotency_key,
+                checkpoint_id,
+                options,
+            )));
+        }
+        let store = self.clone();
+        let key = key.clone();
+        let node = node.clone();
+        let idempotency_key = idempotency_key.clone();
+        let checkpoint_id = checkpoint_id.map(ToOwned::to_owned);
+        let options = options.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.restore_checkpoint_with_options(
+                &key,
+                &node,
+                expected_revision,
+                &idempotency_key,
+                checkpoint_id.as_deref(),
+                &options,
+            )
+        }))
+    }
+
     fn fork_from_checkpoint<'a>(
         &'a self,
         source: &'a SandboxKey,
@@ -3182,6 +3376,47 @@ impl ControlRepository for SqliteStore {
                 now_unix_ms,
                 policy_override.as_ref(),
                 checkpoint_id.as_deref(),
+            )
+        }))
+    }
+
+    fn fork_from_checkpoint_with_options<'a>(
+        &'a self,
+        source: &'a SandboxKey,
+        child: &'a SandboxKey,
+        idempotency_key: &'a IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<&'a SandboxPolicy>,
+        checkpoint_id: Option<&'a str>,
+        options: &'a crate::RestoreOptions,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.fork_from_checkpoint_with_options(
+                source,
+                child,
+                idempotency_key,
+                now_unix_ms,
+                policy_override,
+                checkpoint_id,
+                options,
+            )));
+        }
+        let store = self.clone();
+        let source = source.clone();
+        let child = child.clone();
+        let idempotency_key = idempotency_key.clone();
+        let policy_override = policy_override.cloned();
+        let checkpoint_id = checkpoint_id.map(ToOwned::to_owned);
+        let options = options.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.fork_from_checkpoint_with_options(
+                &source,
+                &child,
+                &idempotency_key,
+                now_unix_ms,
+                policy_override.as_ref(),
+                checkpoint_id.as_deref(),
+                &options,
             )
         }))
     }
@@ -3796,6 +4031,7 @@ enum ActorRequest {
         u64,
         IdempotencyKey,
         Option<String>,
+        Box<crate::RestoreOptions>,
         oneshot::Sender<Result<NodeCommand, ControlError>>,
     ),
     ForkFromCheckpoint(
@@ -3805,6 +4041,7 @@ enum ActorRequest {
         u64,
         Option<Box<SandboxPolicy>>,
         Option<String>,
+        Box<crate::RestoreOptions>,
         oneshot::Sender<Result<OperationRef, ControlError>>,
     ),
     UpsertCheckpoint(
@@ -4255,14 +4492,16 @@ fn dispatch_actor_request<S: ControlStore>(plane: &mut ControlPlane<S>, req: Act
             expected_revision,
             idempotency_key,
             checkpoint_id,
+            options,
             reply,
         ) => {
-            let _ = reply.send(plane.restore_checkpoint(
+            let _ = reply.send(plane.restore_checkpoint_with_options(
                 &key,
                 &node,
                 expected_revision,
                 idempotency_key,
                 checkpoint_id.as_deref(),
+                &options,
             ));
         }
         ActorRequest::ForkFromCheckpoint(
@@ -4272,15 +4511,17 @@ fn dispatch_actor_request<S: ControlStore>(plane: &mut ControlPlane<S>, req: Act
             now_unix_ms,
             policy_override,
             checkpoint_id,
+            options,
             reply,
         ) => {
-            let _ = reply.send(plane.fork_from_checkpoint(
+            let _ = reply.send(plane.fork_from_checkpoint_with_options(
                 &source,
                 child,
                 idempotency_key,
                 now_unix_ms,
                 policy_override.map(|p| *p),
                 checkpoint_id.as_deref(),
+                &options,
             ));
         }
         ActorRequest::UpsertCheckpoint(record, reply) => {
@@ -4915,6 +5156,34 @@ impl ControlRepository for ControlStoreRepository {
                 expected_revision,
                 idempotency_key,
                 checkpoint_id,
+                Box::default(),
+                reply,
+            )
+        }))
+    }
+
+    fn restore_checkpoint_with_options<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        node: &'a NodeId,
+        expected_revision: u64,
+        idempotency_key: &'a IdempotencyKey,
+        checkpoint_id: Option<&'a str>,
+        options: &'a crate::RestoreOptions,
+    ) -> RepoFuture<'a, Result<NodeCommand, ControlError>> {
+        let key = key.clone();
+        let node = node.clone();
+        let idempotency_key = idempotency_key.clone();
+        let checkpoint_id = checkpoint_id.map(ToOwned::to_owned);
+        let options = Box::new(options.clone());
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::RestoreCheckpoint(
+                key,
+                node,
+                expected_revision,
+                idempotency_key,
+                checkpoint_id,
+                options,
                 reply,
             )
         }))
@@ -4942,6 +5211,37 @@ impl ControlRepository for ControlStoreRepository {
                 now_unix_ms,
                 policy_override,
                 checkpoint_id,
+                Box::default(),
+                reply,
+            )
+        }))
+    }
+
+    fn fork_from_checkpoint_with_options<'a>(
+        &'a self,
+        source: &'a SandboxKey,
+        child: &'a SandboxKey,
+        idempotency_key: &'a IdempotencyKey,
+        now_unix_ms: u64,
+        policy_override: Option<&'a SandboxPolicy>,
+        checkpoint_id: Option<&'a str>,
+        options: &'a crate::RestoreOptions,
+    ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
+        let source = source.clone();
+        let child = child.clone();
+        let idempotency_key = idempotency_key.clone();
+        let policy_override = policy_override.cloned().map(Box::new);
+        let checkpoint_id = checkpoint_id.map(ToOwned::to_owned);
+        let options = Box::new(options.clone());
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::ForkFromCheckpoint(
+                source,
+                child,
+                idempotency_key,
+                now_unix_ms,
+                policy_override,
+                checkpoint_id,
+                options,
                 reply,
             )
         }))

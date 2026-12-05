@@ -1978,6 +1978,8 @@ dependencies = [
  "reflink-copy",
  "ring",
  "rust-s3",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "tar",

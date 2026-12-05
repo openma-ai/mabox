@@ -131,10 +131,35 @@ helm_chart() {
         --set-string storage.controlApiToken=ci-control-api-token \
         --set-string storage.databaseSchema=jsonb \
         > target/helm/cloud-jsonb.yaml
+    helm template mabox-cloud-local deploy/helm/mabox \
+        -f deploy/helm/mabox/values.cloud.yaml \
+        --set storage.backend=local \
+        --set-string storage.objectStore.endpoint= \
+        --set-string postgresql.password=ci-render-only-password \
+        --set-string storage.nodeRegistrationToken=ci-node-registration-token \
+        --set-string storage.controlApiToken=ci-control-api-token \
+        > target/helm/cloud-local.yaml
+    helm template mabox-cloud-shared-posix deploy/helm/mabox \
+        -f deploy/helm/mabox/values.cloud.yaml \
+        --set storage.backend=object \
+        --set storage.objectStore.provider=file \
+        --set storage.objectStore.endpoint=file:///mnt/shared/mabox-cas \
+        --set-string storage.objectStore.bucket= \
+        --set-string artifacts.allowedRootfsDirs=/mnt/shared/images \
+        --set-string postgresql.password=ci-render-only-password \
+        --set-string storage.nodeRegistrationToken=ci-node-registration-token \
+        --set-string storage.controlApiToken=ci-control-api-token \
+        > target/helm/cloud-shared-posix.yaml
     scripts/helm-preflight.sh target/helm/cloud.yaml
     scripts/helm-preflight.sh target/helm/cloud-external-pg.yaml
+    scripts/helm-preflight.sh target/helm/cloud-local.yaml
+    scripts/helm-preflight.sh target/helm/cloud-shared-posix.yaml
     grep -Fq 'value: "object"' target/helm/object.yaml
     grep -Fq 'value: "https://object.example.invalid"' target/helm/object.yaml
+    grep -Fq 'value: "local"' target/helm/cloud-local.yaml
+    grep -Fq 'value: "file:///mnt/shared/mabox-cas"' target/helm/cloud-shared-posix.yaml
+    grep -Fq 'name: MABOX_ALLOWED_ROOTFS_DIRS' target/helm/cloud-shared-posix.yaml
+    grep -Fq 'value: "/mnt/shared/images"' target/helm/cloud-shared-posix.yaml
     grep -Fq 'name: MABOX_DATABASE_SCHEMA' target/helm/cloud.yaml
     grep -Fq 'value: "normalized"' target/helm/cloud.yaml
     grep -Fq 'value: "jsonb"' target/helm/cloud-jsonb.yaml
@@ -146,6 +171,7 @@ helm_chart() {
         kubeconform -strict -summary -kubernetes-version 1.37.1 \
             target/helm/single-node.yaml target/helm/cloud.yaml target/helm/cloud-jsonb.yaml \
             target/helm/cloud-external-pg.yaml \
+            target/helm/cloud-local.yaml target/helm/cloud-shared-posix.yaml \
             target/helm/control-only.yaml \
             target/helm/object.yaml
     else

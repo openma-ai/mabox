@@ -31,7 +31,11 @@ pub use protocol::{
     AcquireResponse, ErrorResponse, GraphSummary, LAZY_MEMORY_PROTOCOL_VERSION, LeaseSummary,
     ProviderRequest, ProviderStatusReport, ReleaseResponse,
 };
-pub use rootfs::{COW_BLOCK_BYTES, CowBlockDevice, LazyCowRootfsDevice, LazyCowRootfsStats};
+pub use rootfs::{
+    COW_BLOCK_BYTES, CowBlockDevice, DEFAULT_BASE_CACHE_MAX_BYTES, DEFAULT_BASE_CACHE_PAGE_BYTES,
+    LazyCowRootfsDevice, LazyCowRootfsStats, MountedCowBlockDevice, PosixBaseReadCache,
+    PosixBaseReadCacheStats, UblkCowWritableCloneBackend,
+};
 pub use server::{UblkMetricsServerHandle, UblkProviderServer, start_metrics_server};
 
 /// Errors returned by the ADR-008 shared-memory provider daemon.

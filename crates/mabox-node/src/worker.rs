@@ -94,6 +94,7 @@ pub struct WorkerPollRequest {
     pub active_ingress_sandboxes: Vec<String>,
     pub recent_activity_sandboxes: Vec<String>,
     pub cached_artifacts: Vec<String>,
+    pub peer_advertise_addr: Option<String>,
     pub now_unix_ms: u64,
     pub restarted: bool,
     pub wait_ms: Option<u64>,
@@ -129,10 +130,24 @@ pub struct WorkerPollResponse {
     pub artifact_prewarms: Vec<mabox_control::NodeArtifactPrewarmDispatch>,
 }
 
+/// Default timeout waiting for a target peer node to eagerly materialize and
+/// confirm `Running` during a `drain_strategy=peer` graceful drain.
+pub const DEFAULT_DRAIN_HANDOFF_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Observed sandbox placement state polled by a draining source worker during a
+/// `drain_strategy=peer` handoff.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PeerHandoffStatus {
+    pub observed: SandboxState,
+    pub assigned_node: Option<String>,
+    pub runtime_generation: u64,
+}
+
 /// Summary produced when [`run_sharded_worker`] drains active sandboxes on shutdown.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct WorkerDrainReport {
     pub checkpointed: usize,
+    pub peer_handed_off: usize,
     pub destroyed: usize,
     pub failed: usize,
 }
@@ -219,6 +234,29 @@ pub trait ControlTransport: Clone + Send + Sync + 'static {
         _report: EmergencyCheckpointReport,
     ) -> impl Future<Output = Result<(), String>> + Send {
         std::future::ready(Ok(()))
+    }
+
+    /// Reports a fenced emergency checkpoint and returns the updated sandbox
+    /// placement status (used by `drain_strategy=peer` to discover the assigned
+    /// target peer node and generation to await before source shutdown).
+    fn post_emergency_checkpoint_returning(
+        &self,
+        report: EmergencyCheckpointReport,
+    ) -> impl Future<Output = Result<Option<PeerHandoffStatus>, String>> + Send {
+        async move {
+            self.post_emergency_checkpoint(report).await?;
+            Ok(None)
+        }
+    }
+
+    /// Polls one sandbox's observed state and assigned node (used by a draining
+    /// source node waiting for a peer-migration target to confirm `Running`).
+    fn get_sandbox_handoff_status(
+        &self,
+        _tenant: String,
+        _sandbox: String,
+    ) -> impl Future<Output = Result<Option<PeerHandoffStatus>, String>> + Send {
+        std::future::ready(Ok(None))
     }
 
     /// Streams one live stdout/stderr chunk for an active guest `exec` operation.
@@ -309,6 +347,7 @@ pub struct ShardedWorkerConfig {
     pub local_gc_interval: Option<Duration>,
     pub cloud_only: bool,
     pub cloud_artifact_rootfs: String,
+    pub allowed_rootfs_dirs: Vec<PathBuf>,
     pub profiles: ProfileCatalog,
     pub log_prefix: &'static str,
     pub on_sandbox_started: Option<Arc<dyn Fn(u8, u32) + Send + Sync>>,
@@ -338,6 +377,28 @@ pub struct ShardedWorkerConfig {
     /// `prepare_for_upgrade` so a rolling worker restart reattaches them with
     /// zero VM downtime.
     pub preserve_on_shutdown: bool,
+    /// When `true` (default), graceful `SIGTERM` / Spot preemption shutdown
+    /// checkpoints running sandboxes before destroying them unless an
+    /// individual sandbox opts out via [`mabox_control::DisruptionPolicy::DestroyOnShutdown`].
+    /// When `false` (e.g., `MABOX_SHUTDOWN_CHECKPOINT=false` on disposable RL
+    /// pools), shutdown skips emergency checkpointing and destroys sandboxes
+    /// immediately without uploading to remote storage.
+    pub checkpoint_on_shutdown: bool,
+    /// Optional explicit shutdown/preemption drain strategy (`peer` | `remote` |
+    /// `destroy`). When `None`, falls back to [`Self::checkpoint_on_shutdown`]
+    /// (`true` => `Remote`, `false` => `Destroy`).
+    pub drain_strategy: Option<mabox_control::DrainStrategy>,
+    /// Maximum duration to wait for each target peer node to eagerly materialize
+    /// and confirm `Running` during `drain_strategy=peer` before falling back to
+    /// remote checkpoint (if configured) or exiting. `None` defaults to
+    /// [`DEFAULT_DRAIN_HANDOFF_TIMEOUT`].
+    pub drain_handoff_timeout: Option<Duration>,
+    /// Reachable intra-cluster HTTP/HTTPS base URL (`http(s)://host:port`) of this
+    /// worker's read-only Peer CAS server, advertised on heartbeats.
+    pub peer_advertise_addr: Option<String>,
+    /// Shared per-artifact peer hint directory fed by control-plane `peer_hints`
+    /// on dispatched `Start` and `Restore` commands.
+    pub peer_hints: Option<mabox_storage::PeerHintDirectory>,
     /// Optional lock-free Prometheus metrics collector shared with the node `/metrics` endpoint.
     pub metrics: Option<Arc<NodeMetrics>>,
     /// Ordered isolation tiers offered by this worker (ADR-014).
@@ -367,6 +428,7 @@ struct ActiveSandboxFence {
     generation: u64,
     fence_token: u64,
     compat_class_id: Option<String>,
+    checkpoint_on_shutdown: bool,
 }
 
 impl fmt::Debug for ShardedWorkerConfig {
@@ -404,11 +466,14 @@ struct WorkerShared<T> {
     profiles: ProfileCatalog,
     cloud_only: bool,
     cloud_artifact_rootfs: String,
+    allowed_rootfs_dirs: Vec<PathBuf>,
     log_prefix: &'static str,
     on_sandbox_started: Option<Arc<dyn Fn(u8, u32) + Send + Sync>>,
     ingress_registry: Option<Arc<WorkerIngressRegistry>>,
     on_edge_tunnel_addrs: Option<Arc<dyn Fn(Vec<String>) + Send + Sync>>,
     active_fences: Arc<StdMutex<HashMap<String, ActiveSandboxFence>>>,
+    warmed_affinity_keys: Arc<StdMutex<HashSet<String>>>,
+    peer_hints: Option<mabox_storage::PeerHintDirectory>,
     metrics: Option<Arc<NodeMetrics>>,
     dormant_handler: Option<Arc<DormantFsHandler>>,
 }
@@ -430,11 +495,14 @@ impl<T: Clone> Clone for WorkerShared<T> {
             profiles: self.profiles.clone(),
             cloud_only: self.cloud_only,
             cloud_artifact_rootfs: self.cloud_artifact_rootfs.clone(),
+            allowed_rootfs_dirs: self.allowed_rootfs_dirs.clone(),
             log_prefix: self.log_prefix,
             on_sandbox_started: self.on_sandbox_started.clone(),
             ingress_registry: self.ingress_registry.clone(),
             on_edge_tunnel_addrs: self.on_edge_tunnel_addrs.clone(),
             active_fences: Arc::clone(&self.active_fences),
+            warmed_affinity_keys: Arc::clone(&self.warmed_affinity_keys),
+            peer_hints: self.peer_hints.clone(),
             metrics: self.metrics.clone(),
             dormant_handler: self.dormant_handler.clone(),
         }
@@ -628,6 +696,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         profiles: config.profiles.clone(),
         cloud_only: config.cloud_only,
         cloud_artifact_rootfs: config.cloud_artifact_rootfs.clone(),
+        allowed_rootfs_dirs: config.allowed_rootfs_dirs.clone(),
         log_prefix: config.log_prefix,
         on_sandbox_started: config.on_sandbox_started.clone(),
         ingress_registry: config.ingress_registry.clone(),
@@ -643,12 +712,15 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                             generation: item.generation,
                             fence_token: item.fence_token,
                             compat_class_id: None,
+                            checkpoint_on_shutdown: true,
                         },
                     );
                 }
             }
             initial
         })),
+        warmed_affinity_keys: Arc::new(StdMutex::new(HashSet::new())),
+        peer_hints: config.peer_hints.clone(),
         metrics: config.metrics.clone(),
         dormant_handler: config.dormant_handler.clone(),
     };
@@ -888,11 +960,19 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             });
         }
 
-        if artifact_scanner.is_enabled() && shared.cache_scan_dirty.swap(false, Ordering::AcqRel) {
-            let scanner = artifact_scanner.clone();
-            if let Ok(scanned) = tokio::task::spawn_blocking(move || scanner.scan()).await {
-                cached_artifacts = scanned;
+        if shared.cache_scan_dirty.swap(false, Ordering::AcqRel) {
+            let mut merged = if artifact_scanner.is_enabled() {
+                let scanner = artifact_scanner.clone();
+                tokio::task::spawn_blocking(move || scanner.scan())
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            if let Ok(guard) = shared.warmed_affinity_keys.lock() {
+                merged.extend(guard.iter().cloned());
             }
+            cached_artifacts = mabox_control::normalize_cached_artifacts(merged);
         }
 
         // Arm wakeup notifiers BEFORE polling so no wakeup can be missed.
@@ -956,6 +1036,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             active_ingress_sandboxes,
             recent_activity_sandboxes,
             cached_artifacts: cached_artifacts.clone(),
+            peer_advertise_addr: config.peer_advertise_addr.clone(),
             now_unix_ms: unix_now_ms(),
             restarted,
             wait_ms,
@@ -1190,11 +1271,24 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         return WorkerDrainReport::default();
     }
 
+    let effective_drain_strategy =
+        config
+            .drain_strategy
+            .unwrap_or(if config.checkpoint_on_shutdown {
+                mabox_control::DrainStrategy::Remote
+            } else {
+                mabox_control::DrainStrategy::Destroy
+            });
     let host_preempting = config
         .preemption_checker
         .as_ref()
         .is_some_and(|check| check());
-    if config.preserve_on_shutdown && !host_preempting {
+    let mut detached_for_reattach = HashSet::new();
+    if should_prepare_for_upgrade_on_shutdown(
+        config.preserve_on_shutdown,
+        host_preempting,
+        effective_drain_strategy,
+    ) {
         let upgrade_report = prepare_for_upgrade_all_shards(&shared.shards).await;
         if !upgrade_report.detached_for_reattach.is_empty()
             || !upgrade_report.marked_fail_closed.is_empty()
@@ -1206,6 +1300,8 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                 "prepared rolling upgrade"
             );
         }
+        detached_for_reattach.extend(upgrade_report.detached_for_reattach);
+        detached_for_reattach.extend(upgrade_report.marked_fail_closed);
     }
 
     let drain_report = drain_all_shards_with_reporting(
@@ -1214,7 +1310,13 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         &shared.node_id,
         &shared.active_fences,
         upload_manager.as_ref(),
+        shared.layer_store.as_ref(),
+        effective_drain_strategy,
+        config
+            .drain_handoff_timeout
+            .unwrap_or(DEFAULT_DRAIN_HANDOFF_TIMEOUT),
         effective_drain_concurrency(config.drain_concurrency),
+        &detached_for_reattach,
         config.log_prefix,
     )
     .await;
@@ -1379,6 +1481,24 @@ pub fn reattach_sharded_sandboxes(
     Ok(combined)
 }
 
+/// Decides whether graceful shutdown should detach live VMs for an in-place
+/// rolling worker restart (`prepare_for_upgrade_all_shards`).
+///
+/// Detach is skipped when the host is being preempted OR when the operator
+/// explicitly selected `DrainStrategy::Peer`, because peer handoff needs the
+/// live runtime handles intact in order to pause, hand off via Peer CAS, and
+/// tear down the departing node cleanly.
+#[must_use]
+const fn should_prepare_for_upgrade_on_shutdown(
+    preserve_on_shutdown: bool,
+    host_preempting: bool,
+    drain_strategy: mabox_control::DrainStrategy,
+) -> bool {
+    preserve_on_shutdown
+        && !host_preempting
+        && !matches!(drain_strategy, mabox_control::DrainStrategy::Peer)
+}
+
 /// Detaches reattachable live microVMs across all worker shards during a
 /// graceful rolling worker restart.
 pub async fn prepare_for_upgrade_all_shards(shards: &[NodeShard]) -> UpgradeDrainReport {
@@ -1521,10 +1641,12 @@ fn dispatch_batch<T: ControlTransport>(
                 format!("{}/{}", g.source_sandbox, g.checkpoint_id)
             });
         let op_id = format!(
-            "artifact-prewarm:{}:{}:{}:{}",
+            "artifact-prewarm:{}:{}:{}:{}:{}:{}",
             prewarm.tenant,
             prewarm.template_id,
             prewarm.rootfs_digest.as_deref().unwrap_or(""),
+            prewarm.rootfs_path.as_deref().unwrap_or(""),
+            prewarm.affinity_key.as_deref().unwrap_or(""),
             golden_key
         );
         let inserted = shared
@@ -1544,17 +1666,12 @@ fn dispatch_batch<T: ControlTransport>(
     dispatched_new
 }
 
+#[allow(clippy::too_many_lines)]
 async fn execute_artifact_prewarm_dispatch<T: ControlTransport>(
     ctx: WorkerShared<T>,
     prewarm: mabox_control::NodeArtifactPrewarmDispatch,
     op_id: String,
 ) {
-    let Some(storage) = ctx.layer_store.clone() else {
-        if let Ok(mut guard) = ctx.in_flight.lock() {
-            guard.remove(&op_id);
-        }
-        return;
-    };
     let Ok(_permit) = ctx.prewarm_sem.clone().acquire_owned().await else {
         if let Ok(mut guard) = ctx.in_flight.lock() {
             guard.remove(&op_id);
@@ -1570,25 +1687,91 @@ async fn execute_artifact_prewarm_dispatch<T: ControlTransport>(
         .golden_snapshot
         .as_ref()
         .map(|g| (g.source_sandbox.clone(), g.checkpoint_id.clone()));
+    if !prewarm.peer_hints.is_empty()
+        && let Some(hints) = &ctx.peer_hints
+    {
+        if let Some(digest) = &rootfs_digest {
+            hints.register_blob_peers(digest, &prewarm.peer_hints);
+        }
+        if let Some((src, ckpt)) = &golden {
+            hints.register_checkpoint_peers(src, ckpt, &prewarm.peer_hints);
+        }
+    }
+
+    let rootfs_path = prewarm
+        .rootfs_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let affinity_key = prewarm
+        .affinity_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
     let include_memory = prewarm.include_memory;
     let template_id = prewarm.template_id.clone();
     let reason = prewarm.reason.clone();
     let node_id = ctx.node_id.clone();
     let log_prefix = ctx.log_prefix;
+    let storage_opt = ctx.layer_store.clone();
+    let cloud_only = ctx.cloud_only;
+    let cloud_artifact_rootfs = ctx.cloud_artifact_rootfs.clone();
+    let allowed_rootfs_dirs = ctx.allowed_rootfs_dirs.clone();
 
-    let res = tokio::task::spawn_blocking(move || {
-        storage.prewarm_template_artifacts(
-            rootfs_digest.as_ref(),
-            golden
-                .as_ref()
-                .map(|(sb, ckpt)| (sb.as_str(), ckpt.as_str())),
-            include_memory,
-        )
-    })
-    .await;
-
-    match res {
-        Ok(Ok(report)) => {
+    let res = tokio::task::spawn_blocking(move || -> Result<Vec<String>, String> {
+        let mut warmed_keys: Vec<String> = Vec::new();
+        if let Some(path_str) = &rootfs_path {
+            let p = std::path::Path::new(path_str);
+            let has_traversal = path_str == "/"
+                || !(p.is_absolute() || path_str.starts_with('/'))
+                || p.components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir));
+            if has_traversal {
+                return Err(format!("rejected invalid prewarm rootfs_path {path_str:?}"));
+            }
+            let allowed_exact = path_str == &cloud_artifact_rootfs;
+            let allowed_dir =
+                mabox_control::is_path_in_allowed_rootfs_dirs(path_str, &allowed_rootfs_dirs);
+            if (cloud_only || !allowed_rootfs_dirs.is_empty()) && !allowed_exact && !allowed_dir {
+                return Err(format!(
+                    "rejected prewarm rootfs_path {path_str:?} outside MABOX_ALLOWED_ROOTFS_DIRS"
+                ));
+            }
+            // Read-only prefix warm (up to 256 KiB metadata/superblock) into OS page cache;
+            // NEVER opens the shared POSIX base file for writing.
+            let mut file = std::fs::File::open(p)
+                .map_err(|e| format!("open prewarm rootfs_path {path_str:?}: {e}"))?;
+            let mut scratch = vec![0_u8; 256 * 1024];
+            let _ = std::io::Read::read(&mut file, &mut scratch);
+            if let Some(storage) = &storage_opt {
+                let writable_root = storage.root().join("writable");
+                if mabox_storage::select_writable_clone_strategy(
+                    p,
+                    &writable_root,
+                    mabox_ublk::is_ublk_supported(),
+                ) == mabox_storage::WritableCloneStrategy::CachedCopyThenReflink
+                {
+                    let _ = storage.ensure_cross_fs_cached_copy(p);
+                }
+            }
+            if let Some(path_key) = mabox_control::format_rootfs_path_affinity_key(path_str) {
+                warmed_keys.push(path_key);
+            }
+        }
+        if (rootfs_digest.is_some() || golden.is_some())
+            && let Some(storage) = &storage_opt
+        {
+            let report = storage
+                .prewarm_template_artifacts(
+                    rootfs_digest.as_ref(),
+                    golden
+                        .as_ref()
+                        .map(|(sb, ckpt)| (sb.as_str(), ckpt.as_str())),
+                    include_memory,
+                )
+                .map_err(|e| e.to_string())?;
             tracing::info!(
                 component = log_prefix,
                 node_id = %node_id,
@@ -1600,26 +1783,52 @@ async fn execute_artifact_prewarm_dispatch<T: ControlTransport>(
                 memory_warmed = report.memory_warmed,
                 "completed background template artifact prewarm"
             );
+            if let Some(d) = &rootfs_digest {
+                warmed_keys.push(format!("cas:{}", d.as_str()));
+            }
+            if let Some((sb, ckpt)) = &golden {
+                warmed_keys.push(mabox_control::format_checkpoint_affinity_key(sb, ckpt));
+            }
+        }
+        if let Some(key) = affinity_key {
+            warmed_keys.push(key);
+        }
+        Ok(warmed_keys)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(warmed_keys)) => {
+            if !warmed_keys.is_empty()
+                && let Ok(mut guard) = ctx.warmed_affinity_keys.lock()
+            {
+                if guard.len() > mabox_control::MAX_NODE_CACHED_ARTIFACTS {
+                    guard.clear();
+                }
+                for key in warmed_keys {
+                    guard.insert(key);
+                }
+            }
             ctx.cache_scan_dirty.store(true, Ordering::Release);
             ctx.op_done_notify.notify_one();
         }
         Ok(Err(error)) => {
             tracing::warn!(
                 component = log_prefix,
-                node_id = %node_id,
-                template_id = %template_id,
-                reason = %reason,
+                node_id = %ctx.node_id,
+                template_id = %prewarm.template_id,
+                reason = %prewarm.reason,
                 error = %error,
-                "background template artifact prewarm failed"
+                "background artifact prewarm failed"
             );
         }
         Err(join_error) => {
             tracing::warn!(
                 component = log_prefix,
-                node_id = %node_id,
-                template_id = %template_id,
+                node_id = %ctx.node_id,
+                template_id = %prewarm.template_id,
                 error = %join_error,
-                "background template artifact prewarm task panicked"
+                "background artifact prewarm task panicked"
             );
         }
     }
@@ -2263,19 +2472,47 @@ async fn execute_checkpoint_delete_dispatch<T: ControlTransport>(
     delete: NodeCheckpointDeleteDispatch,
     op_id: String,
 ) {
+    if delete
+        .target_node_id
+        .as_deref()
+        .is_some_and(|target| target != ctx.node_id)
+    {
+        if let Ok(mut guard) = ctx.in_flight.lock() {
+            guard.remove(&op_id);
+        }
+        ctx.op_done_notify.notify_one();
+        return;
+    }
     let shard_idx = worker_shard_index(&delete.source_sandbox, ctx.shards.len());
     let shard = Arc::clone(&ctx.shards[shard_idx]);
     let source_sandbox = delete.source_sandbox.clone();
     let checkpoint_id = delete.checkpoint_id.clone();
+    let local_only = delete.local_only;
     let node_id = ctx.node_id.clone();
 
     let delete_res = match ctx.lifecycle_sem.clone().acquire_owned().await {
         Ok(_permit) => tokio::task::spawn_blocking(move || {
             let mut guard = shard.blocking_lock();
-            guard
-                .agent
-                .runtime_mut()
-                .remove_checkpoint(&source_sandbox, &checkpoint_id)
+            if local_only {
+                let res = guard
+                    .agent
+                    .runtime_mut()
+                    .remove_checkpoint_local_only(&source_sandbox, &checkpoint_id);
+                if let Ok(sb_id) = SandboxId::new(source_sandbox)
+                    && guard
+                        .agent()
+                        .status(&sb_id)
+                        .is_some_and(|st| st.state == SandboxState::Paused)
+                {
+                    let _ = guard.agent_mut().destroy(&sb_id);
+                }
+                res
+            } else {
+                guard
+                    .agent
+                    .runtime_mut()
+                    .remove_checkpoint(&source_sandbox, &checkpoint_id)
+            }
         })
         .await
         .map_err(|e| format!("checkpoint delete task panicked: {e}"))
@@ -2283,37 +2520,46 @@ async fn execute_checkpoint_delete_dispatch<T: ControlTransport>(
         Err(_) => Err("worker shutdown while awaiting checkpoint delete permit".to_owned()),
     };
 
-    let at_unix_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-    let event = match delete_res {
-        Ok(report) => CheckpointDeleteEvent {
-            tenant: delete.tenant,
-            source_sandbox: delete.source_sandbox,
-            checkpoint_id: delete.checkpoint_id,
-            node_id,
-            deleted: true,
-            gc_deleted_blobs: report.map(|r| r.deleted_blobs),
-            error: None,
-            at_unix_ms,
-        },
-        Err(error) => CheckpointDeleteEvent {
-            tenant: delete.tenant,
-            source_sandbox: delete.source_sandbox,
-            checkpoint_id: delete.checkpoint_id,
-            node_id,
-            deleted: false,
-            gc_deleted_blobs: None,
-            error: Some(error),
-            at_unix_ms,
-        },
-    };
-    if let Err(err) = ctx.transport.post_checkpoint_delete_event(event).await {
+    if !local_only {
+        let at_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let event = match delete_res {
+            Ok(report) => CheckpointDeleteEvent {
+                tenant: delete.tenant,
+                source_sandbox: delete.source_sandbox,
+                checkpoint_id: delete.checkpoint_id,
+                node_id,
+                deleted: true,
+                gc_deleted_blobs: report.map(|r| r.deleted_blobs),
+                error: None,
+                at_unix_ms,
+            },
+            Err(error) => CheckpointDeleteEvent {
+                tenant: delete.tenant,
+                source_sandbox: delete.source_sandbox,
+                checkpoint_id: delete.checkpoint_id,
+                node_id,
+                deleted: false,
+                gc_deleted_blobs: None,
+                error: Some(error),
+                at_unix_ms,
+            },
+        };
+        if let Err(err) = ctx.transport.post_checkpoint_delete_event(event).await {
+            tracing::warn!(
+                component = ctx.log_prefix,
+                op_id = %op_id,
+                error = %err,
+                "failed to report checkpoint delete event"
+            );
+        }
+    } else if let Err(err) = delete_res {
         tracing::warn!(
             component = ctx.log_prefix,
             op_id = %op_id,
             error = %err,
-            "failed to report checkpoint delete event"
+            "local-only peer migration pin cleanup failed"
         );
     }
     if let Ok(mut guard) = ctx.in_flight.lock() {
@@ -2443,6 +2689,7 @@ fn validate_apply_spec(
     profiles: &ProfileCatalog,
     cloud_only: bool,
     cloud_artifact_rootfs: &str,
+    allowed_rootfs_dirs: &[PathBuf],
 ) -> Result<SandboxSpec, String> {
     let spec = request.spec.to_spec().map_err(|error| error.to_string())?;
     if !cloud_only {
@@ -2461,16 +2708,77 @@ fn validate_apply_spec(
         spec.image_ref.trim().to_ascii_lowercase().as_str(),
         "macos" | "macos://default"
     );
+    let allowed_rootfs_dir =
+        mabox_control::is_path_in_allowed_rootfs_dirs(&spec.image_ref, allowed_rootfs_dirs);
     if spec.image_ref == cloud_artifact_rootfs
         || profile_rootfs.is_some_and(|allowed| spec.image_ref == allowed)
         || allowed_template_cas
         || allowed_controlled_macos
+        || allowed_rootfs_dir
     {
         return Ok(spec);
     }
     Err(format!(
-        "cloud-only worker accepts only controlled artifact rootfs {cloud_artifact_rootfs}, an allowlisted profile rootfs, or a Ready template CAS rootfs"
+        "cloud-only worker accepts only controlled artifact rootfs {cloud_artifact_rootfs}, an allowlisted profile/directory rootfs, or a Ready template CAS rootfs"
     ))
+}
+
+fn register_dispatch_peer_hints(
+    hints: &mabox_storage::PeerHintDirectory,
+    request: &NodeApplyRequest,
+    profiles: &ProfileCatalog,
+) {
+    if request.peer_hints.is_empty() {
+        return;
+    }
+    if let NodeCommandKind::Restore { checkpoint } = &request.command.kind {
+        hints.register_checkpoint_peers(
+            &checkpoint.source_sandbox,
+            &checkpoint.checkpoint_id,
+            &request.peer_hints,
+        );
+    }
+    if let Some(golden) = &request.spec.policy.template_snapshot {
+        hints.register_checkpoint_peers(
+            &golden.source_sandbox,
+            &golden.checkpoint_id,
+            &request.peer_hints,
+        );
+    } else if let Some(profile_name) = request.spec.policy.profile.as_deref() {
+        if let Some(golden) = profiles
+            .get(profile_name)
+            .and_then(|profile| profile.golden_snapshot.as_ref())
+        {
+            hints.register_checkpoint_peers(
+                &golden.source_sandbox,
+                &golden.checkpoint_id,
+                &request.peer_hints,
+            );
+        }
+    } else if request.spec.policy.template.is_none()
+        && let Some(default_profile) = profiles.get("default")
+        && let Some(golden) = &default_profile.golden_snapshot
+        && request.spec.vcpu_count == default_profile.default_vcpu_count
+        && request.spec.memory_mib == default_profile.default_memory_mib
+    {
+        hints.register_checkpoint_peers(
+            &golden.source_sandbox,
+            &golden.checkpoint_id,
+            &request.peer_hints,
+        );
+    }
+    if let Some(Ok(digest)) = mabox_storage::parse_cas_ref(&request.spec.image_ref) {
+        hints.register_blob_peers(&digest, &request.peer_hints);
+    }
+    for mount in &request.spec.policy.mounts {
+        if mount.kind == mabox_control::MountKind::Volume
+            && let Some(raw_digest) = mount.volume_digest.as_deref()
+            && let Ok(digest) = mabox_storage::parse_cas_ref(raw_digest)
+                .unwrap_or_else(|| mabox_storage::Digest::parse(raw_digest))
+        {
+            hints.register_blob_peers(&digest, &request.peer_hints);
+        }
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2480,6 +2788,9 @@ async fn execute_command_dispatch<T: ControlTransport>(
     op_id: String,
 ) {
     let command = dispatch.request.command.clone();
+    if let Some(hints) = &ctx.peer_hints {
+        register_dispatch_peer_hints(hints, &dispatch.request, &ctx.profiles);
+    }
     let tenant = dispatch.tenant.clone();
     let sandbox_name = command.sandbox.clone();
     if let Ok(mut map) = ctx.sandbox_tenants.lock() {
@@ -2490,6 +2801,21 @@ async fn execute_command_dispatch<T: ControlTransport>(
     }
     let is_start = matches!(command.kind, NodeCommandKind::Start);
     let required_compat_class = dispatch.request.spec.policy.required_compat_class.clone();
+    let profile_ephemeral = dispatch
+        .request
+        .spec
+        .policy
+        .profile
+        .as_deref()
+        .and_then(|name| ctx.profiles.get(name))
+        .is_some_and(|profile| profile.default_ephemeral);
+    let policy_local_only = dispatch.request.local_only_checkpoint
+        || dispatch.request.spec.policy.is_local_only_checkpoints()
+        || profile_ephemeral;
+    let sandbox_checkpoint_on_shutdown = !dispatch.request.spec.policy.ephemeral
+        && !profile_ephemeral
+        && dispatch.request.spec.policy.disruption
+            != mabox_control::DisruptionPolicy::DestroyOnShutdown;
     let shape = (
         dispatch.request.spec.vcpu_count,
         dispatch.request.spec.memory_mib,
@@ -2501,11 +2827,12 @@ async fn execute_command_dispatch<T: ControlTransport>(
     let profiles = ctx.profiles.clone();
     let cloud_only = ctx.cloud_only;
     let cloud_rootfs = ctx.cloud_artifact_rootfs.clone();
+    let allowed_rootfs_dirs = ctx.allowed_rootfs_dirs.clone();
     let ingress_registry = ctx.ingress_registry.clone();
     let dormant_handler = ctx.dormant_handler.clone();
     let tenant_for_dormant = tenant.clone();
 
-    let (event, telemetry, volume_syncs, checkpoint_upload_pending) =
+    let (event, telemetry, volume_syncs, checkpoint_upload_pending, checkpoint_local_only) =
         tokio::task::spawn_blocking(move || {
             let mut node = owned_guard;
             let sandbox_key = dispatch.request.command.sandbox.clone();
@@ -2528,6 +2855,7 @@ async fn execute_command_dispatch<T: ControlTransport>(
                     &profiles,
                     cloud_only,
                     &cloud_rootfs,
+                    &allowed_rootfs_dirs,
                 ) {
                     Ok(spec) => {
                         let base_dir = node
@@ -2592,6 +2920,7 @@ async fn execute_command_dispatch<T: ControlTransport>(
                     SandboxTelemetrySnapshot::default(),
                     Vec::new(),
                     false,
+                    false,
                 );
             }
 
@@ -2616,9 +2945,10 @@ async fn execute_command_dispatch<T: ControlTransport>(
                 &profiles,
                 cloud_only,
                 &cloud_rootfs,
+                &allowed_rootfs_dirs,
             ) {
-                Ok(spec) => match node.apply_with_policy(
-                    &dispatch.request.command,
+                Ok(spec) => match node.apply_request_with_policy(
+                    &dispatch.request,
                     &spec,
                     &dispatch.request.spec.policy,
                 ) {
@@ -2679,7 +3009,18 @@ async fn execute_command_dispatch<T: ControlTransport>(
                     .runtime_mut()
                     .take_last_checkpoint_upload_pending(id)
             });
-            (event, telemetry, volume_syncs, checkpoint_upload_pending)
+            let checkpoint_local_only = sandbox_id.as_ref().is_some_and(|id| {
+                node.agent_mut()
+                    .runtime_mut()
+                    .take_last_checkpoint_local_only(id)
+            });
+            (
+                event,
+                telemetry,
+                volume_syncs,
+                checkpoint_upload_pending,
+                checkpoint_local_only,
+            )
         })
         .await
         .unwrap_or_else(|err| {
@@ -2687,6 +3028,7 @@ async fn execute_command_dispatch<T: ControlTransport>(
                 failed_event(&command, format!("worker task failed: {err}")),
                 SandboxTelemetrySnapshot::default(),
                 Vec::new(),
+                false,
                 false,
             )
         });
@@ -2701,6 +3043,7 @@ async fn execute_command_dispatch<T: ControlTransport>(
                     generation: event.generation,
                     fence_token: event.fence_token,
                     compat_class_id: required_compat_class,
+                    checkpoint_on_shutdown: sandbox_checkpoint_on_shutdown,
                 },
             );
         } else {
@@ -2746,12 +3089,24 @@ async fn execute_command_dispatch<T: ControlTransport>(
         }
     }
 
-    let checkpoint_remote_state = (checkpoint_upload_pending
-        && event.observed == SandboxStateWire::Paused
-        && event.error.is_none())
-    .then(|| CheckpointRemoteState::Uploading {
-        owner_node_id: ctx.node_id.clone(),
-    });
+    let checkpoint_remote_state = if event.observed == SandboxStateWire::Paused
+        && event.error.is_none()
+        && event.checkpoint.is_some()
+    {
+        if checkpoint_local_only || policy_local_only {
+            Some(CheckpointRemoteState::LocalOnly {
+                owner_node_id: ctx.node_id.clone(),
+            })
+        } else if checkpoint_upload_pending {
+            Some(CheckpointRemoteState::Uploading {
+                owner_node_id: ctx.node_id.clone(),
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     if let Err(error) = ctx
         .transport
         .post_event_with_durability(
@@ -2936,19 +3291,49 @@ const fn effective_drain_concurrency(requested: usize) -> usize {
 /// `transport` immediately as each sandbox finishes (so already-uploaded
 /// checkpoints survive hard Spot termination cutoffs, ADR-012), and destroys
 /// all active sandboxes across shards with bounded concurrency.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn drain_all_shards_with_reporting<T: ControlTransport>(
     shards: &Arc<Vec<NodeShard>>,
     transport: &T,
     node_id: &str,
     active_fences: &Arc<StdMutex<HashMap<String, ActiveSandboxFence>>>,
     upload_manager: Option<&CheckpointUploadManager>,
+    layer_store: Option<&mabox_storage::LayerStore>,
+    drain_strategy: mabox_control::DrainStrategy,
+    drain_handoff_timeout: Duration,
     drain_concurrency: usize,
+    detached_for_reattach: &HashSet<String>,
     log_prefix: &'static str,
 ) -> WorkerDrainReport {
     let fence_snapshot: HashMap<String, ActiveSandboxFence> =
         active_fences.lock().map_or_default(|g| g.clone());
+    let skip_checkpoint_ids: Arc<HashSet<String>> = Arc::new(
+        fence_snapshot
+            .iter()
+            .filter(|(_, fence)| !fence.checkpoint_on_shutdown)
+            .map(|(sandbox_id, _)| sandbox_id.clone())
+            .collect(),
+    );
+    let detached_ids: Arc<HashSet<String>> = Arc::new(detached_for_reattach.clone());
     let concurrency = effective_drain_concurrency(drain_concurrency);
     let semaphore = Arc::new(Semaphore::new(concurrency));
+
+    if drain_strategy == mabox_control::DrainStrategy::Peer {
+        return drain_all_shards_peer_handoff(
+            shards,
+            transport,
+            node_id,
+            &fence_snapshot,
+            &skip_checkpoint_ids,
+            layer_store,
+            drain_handoff_timeout,
+            &semaphore,
+            log_prefix,
+        )
+        .await;
+    }
+
+    let checkpoint_on_shutdown = drain_strategy == mabox_control::DrainStrategy::Remote;
     let (checkpoint_tx, mut checkpoint_rx) = mpsc::unbounded_channel::<(String, String, u64)>();
 
     let drain_fut = async move {
@@ -2957,6 +3342,8 @@ async fn drain_all_shards_with_reporting<T: ControlTransport>(
             let shard = Arc::clone(shard);
             let sem = Arc::clone(&semaphore);
             let tx = checkpoint_tx.clone();
+            let skip_ids = Arc::clone(&skip_checkpoint_ids);
+            let skip_detached = Arc::clone(&detached_ids);
             handles.push(tokio::spawn(async move {
                 let Ok(_permit) = sem.acquire_owned().await else {
                     return WorkerDrainReport::default();
@@ -2967,7 +3354,14 @@ async fn drain_all_shards_with_reporting<T: ControlTransport>(
                 }
                 tokio::task::spawn_blocking(move || {
                     let mut node = owned;
-                    drain_single_node_with_checkpoints(&mut node, log_prefix, Some(&tx))
+                    drain_single_node_with_checkpoints(
+                        &mut node,
+                        log_prefix,
+                        checkpoint_on_shutdown,
+                        Some(&skip_ids),
+                        Some(&skip_detached),
+                        Some(&tx),
+                    )
                 })
                 .await
                 .unwrap_or_default()
@@ -2981,6 +3375,7 @@ async fn drain_all_shards_with_reporting<T: ControlTransport>(
         for handle in handles {
             if let Ok(part) = handle.await {
                 total.checkpointed += part.checkpointed;
+                total.peer_handed_off += part.peer_handed_off;
                 total.destroyed += part.destroyed;
                 total.failed += part.failed;
             }
@@ -3031,6 +3426,7 @@ async fn drain_all_shards_with_reporting<T: ControlTransport>(
                             checkpoint_id,
                         },
                         compat_class_id: fence.compat_class_id,
+                        local_only_peer_handoff: false,
                         at_unix_ms,
                     };
                     if let Err(error) = transport.post_emergency_checkpoint(report).await {
@@ -3047,6 +3443,228 @@ async fn drain_all_shards_with_reporting<T: ControlTransport>(
     };
 
     let (total, ()) = tokio::join!(drain_fut, report_fut);
+    total
+}
+
+/// Evacuates active durable sandboxes on graceful shutdown / Spot preemption
+/// directly to healthy same-pool peers (`drain_strategy=peer`), keeping local
+/// checkpoints pinned and the Peer CAS server live until each target peer
+/// confirms `Running` (falling back to remote checkpoint if configured and no
+/// peer accepts within `drain_handoff_timeout`).
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn drain_all_shards_peer_handoff<T: ControlTransport>(
+    shards: &Arc<Vec<NodeShard>>,
+    transport: &T,
+    node_id: &str,
+    fence_snapshot: &HashMap<String, ActiveSandboxFence>,
+    skip_checkpoint_ids: &Arc<HashSet<String>>,
+    layer_store: Option<&mabox_storage::LayerStore>,
+    drain_handoff_timeout: Duration,
+    semaphore: &Arc<Semaphore>,
+    log_prefix: &'static str,
+) -> WorkerDrainReport {
+    let mut total = WorkerDrainReport::default();
+    let mut paused_for_handoff: Vec<(usize, String, String, u64)> = Vec::new();
+
+    // Phase 1: Pause each durable running sandbox with a `LocalOnly` checkpoint
+    // (zero OSS PUTs) while keeping local blobs pinned for the Peer CAS server.
+    let mut pause_handles = Vec::with_capacity(shards.len());
+    for (shard_idx, shard) in shards.iter().enumerate() {
+        let shard = Arc::clone(shard);
+        let sem = Arc::clone(semaphore);
+        let skip_ids = Arc::clone(skip_checkpoint_ids);
+        pause_handles.push(tokio::spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return (WorkerDrainReport::default(), Vec::new());
+            };
+            let owned = shard.lock_owned().await;
+            if owned.agent().active_sandbox_ids().is_empty() {
+                return (WorkerDrainReport::default(), Vec::new());
+            }
+            tokio::task::spawn_blocking(move || {
+                let mut node = owned;
+                let mut part = WorkerDrainReport::default();
+                let mut paused = Vec::new();
+                let timestamp = unix_now_ms();
+                for (index, id) in node.agent().active_sandbox_ids().into_iter().enumerate() {
+                    let Some(status) = node.agent().status(&id) else {
+                        continue;
+                    };
+                    if status.state == SandboxState::Running && !skip_ids.contains(id.as_str()) {
+                        let cp_id = format!("peer-drain-{timestamp}-{shard_idx}-{index}");
+                        let cp = CheckpointRef::new(cp_id.clone()).with_local_only(true);
+                        match node.agent_mut().pause(&id, cp) {
+                            Ok(_) => {
+                                part.checkpointed += 1;
+                                paused.push((shard_idx, id.as_str().to_owned(), cp_id, timestamp));
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    component = log_prefix,
+                                    sandbox_id = %id.as_str(),
+                                    error = %error,
+                                    "peer drain local-only pause failed"
+                                );
+                                part.failed += 1;
+                            }
+                        }
+                    } else if node.agent_mut().destroy(&id).is_ok() {
+                        part.destroyed += 1;
+                    }
+                }
+                (part, paused)
+            })
+            .await
+            .unwrap_or_default()
+        }));
+    }
+    for handle in pause_handles {
+        if let Ok((part, paused)) = handle.await {
+            total.checkpointed += part.checkpointed;
+            total.destroyed += part.destroyed;
+            total.failed += part.failed;
+            paused_for_handoff.extend(paused);
+        }
+    }
+
+    // Phase 2: Report each `LocalOnly` emergency checkpoint to control plane and
+    // wait for the assigned target peer node to materialize & confirm `Running`
+    // BEFORE tearing down this node's local checkpoints or Peer CAS server!
+    let mut handoff_handles = Vec::with_capacity(paused_for_handoff.len());
+    for (shard_idx, sandbox_id, checkpoint_id, at_unix_ms) in paused_for_handoff {
+        let Some(fence) = fence_snapshot.get(&sandbox_id).cloned() else {
+            continue;
+        };
+        let transport = transport.clone();
+        let source_node = node_id.to_owned();
+        let store = layer_store.cloned();
+        let shard = Arc::clone(&shards[shard_idx]);
+        handoff_handles.push(tokio::spawn(async move {
+            let report = EmergencyCheckpointReport {
+                tenant: fence.tenant.clone(),
+                sandbox: sandbox_id.clone(),
+                node_id: source_node.clone(),
+                generation: fence.generation,
+                fence_token: fence.fence_token,
+                checkpoint: ControlCheckpointRef {
+                    source_sandbox: sandbox_id.clone(),
+                    checkpoint_id: checkpoint_id.clone(),
+                },
+                compat_class_id: fence.compat_class_id.clone(),
+                local_only_peer_handoff: true,
+                at_unix_ms,
+            };
+            let initial_status = transport
+                .post_emergency_checkpoint_returning(report)
+                .await
+                .ok()
+                .flatten();
+
+            let mut handed_off = false;
+            if let Some(status) = initial_status
+                && status
+                    .assigned_node
+                    .as_deref()
+                    .is_some_and(|n| n != source_node.as_str())
+            {
+                let min_gen = status.runtime_generation;
+                if status.observed == SandboxState::Running {
+                    handed_off = true;
+                } else {
+                    let deadline = Instant::now() + drain_handoff_timeout;
+                    while Instant::now() < deadline {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        if let Ok(Some(cur)) = transport
+                            .get_sandbox_handoff_status(fence.tenant.clone(), sandbox_id.clone())
+                            .await
+                        {
+                            if cur.observed == SandboxState::Running
+                                && cur.runtime_generation >= min_gen
+                                && cur
+                                    .assigned_node
+                                    .as_deref()
+                                    .is_some_and(|n| n != source_node.as_str())
+                            {
+                                handed_off = true;
+                                break;
+                            }
+                            if cur.observed == SandboxState::Failed {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Fallback to remote object storage if configured and peer handoff did not complete.
+            let mut remote_fallback_ok = false;
+            if !handed_off
+                && let Some(ls) = store
+                && ls.has_remote()
+            {
+                let sb_clone = sandbox_id.clone();
+                let cp_clone = checkpoint_id.clone();
+                if let Ok(Ok(true)) = tokio::task::spawn_blocking(move || {
+                    ls.publish_local_checkpoint_to_remote(&sb_clone, &cp_clone)
+                })
+                .await
+                {
+                    let durable_report = EmergencyCheckpointReport {
+                        tenant: fence.tenant,
+                        sandbox: sandbox_id.clone(),
+                        node_id: source_node,
+                        generation: fence.generation,
+                        fence_token: fence.fence_token,
+                        checkpoint: ControlCheckpointRef {
+                            source_sandbox: sandbox_id.clone(),
+                            checkpoint_id: checkpoint_id.clone(),
+                        },
+                        compat_class_id: fence.compat_class_id,
+                        local_only_peer_handoff: false,
+                        at_unix_ms: unix_now_ms(),
+                    };
+                    remote_fallback_ok = transport
+                        .post_emergency_checkpoint(durable_report)
+                        .await
+                        .is_ok();
+                }
+            }
+
+            // Clean up local migration checkpoint & paused runtime on the departing source node.
+            let sb_cleanup = sandbox_id.clone();
+            let cp_cleanup = checkpoint_id.clone();
+            let destroyed = tokio::task::spawn_blocking(move || {
+                let mut guard = shard.blocking_lock();
+                let _ = guard
+                    .agent
+                    .runtime_mut()
+                    .remove_checkpoint_local_only(&sb_cleanup, &cp_cleanup);
+                if let Ok(id) = SandboxId::new(sb_cleanup)
+                    && guard.agent().status(&id).is_some()
+                {
+                    return guard.agent_mut().destroy(&id).is_ok();
+                }
+                true
+            })
+            .await
+            .unwrap_or(false);
+
+            (handed_off, remote_fallback_ok, destroyed)
+        }));
+    }
+
+    for handle in handoff_handles {
+        if let Ok((handed_off, remote_fallback_ok, destroyed)) = handle.await {
+            if handed_off {
+                total.peer_handed_off += 1;
+            } else if !remote_fallback_ok {
+                total.failed += 1;
+            }
+            if destroyed {
+                total.destroyed += 1;
+            }
+        }
+    }
     total
 }
 
@@ -3083,7 +3701,7 @@ pub async fn drain_all_shards_bounded(
             }
             tokio::task::spawn_blocking(move || {
                 let mut node = owned;
-                drain_single_node_with_checkpoints(&mut node, log_prefix, None)
+                drain_single_node_with_checkpoints(&mut node, log_prefix, true, None, None, None)
             })
             .await
             .unwrap_or_default()
@@ -3103,6 +3721,9 @@ pub async fn drain_all_shards_bounded(
 fn drain_single_node_with_checkpoints<R>(
     node: &mut LoopbackNode<R>,
     log_prefix: &str,
+    checkpoint_on_shutdown: bool,
+    skip_checkpoint_ids: Option<&HashSet<String>>,
+    skip_detached_ids: Option<&HashSet<String>>,
     checkpoint_tx: Option<&mpsc::UnboundedSender<(String, String, u64)>>,
 ) -> WorkerDrainReport
 where
@@ -3123,10 +3744,15 @@ where
 
     let timestamp = unix_now_ms();
     for (index, id) in active_ids.into_iter().enumerate() {
+        if skip_detached_ids.is_some_and(|detached| detached.contains(id.as_str())) {
+            continue;
+        }
         let Some(status) = node.agent().status(&id) else {
             continue;
         };
-        if status.state == SandboxState::Running {
+        let should_checkpoint = checkpoint_on_shutdown
+            && !skip_checkpoint_ids.is_some_and(|skip| skip.contains(id.as_str()));
+        if status.state == SandboxState::Running && should_checkpoint {
             let cp_id = format!("preempt-{timestamp}-{index}");
             let checkpoint = CheckpointRef::new(cp_id.clone());
             match node.agent_mut().pause(&id, checkpoint) {
@@ -3237,12 +3863,14 @@ mod tests {
     };
 
     type RecordedExecChunk = (String, mabox_control::OutputStream, Vec<u8>);
+    type RecordedRemoteState = (String, Option<mabox_control::CheckpointRemoteState>);
 
     #[derive(Clone, Default)]
     struct MockTransport {
         pending: Arc<StdMutex<WorkerPollResponse>>,
         polls: Arc<StdMutex<Vec<WorkerPollRequest>>>,
         events: Arc<StdMutex<Vec<NodeEvent>>>,
+        event_remote_states: Arc<StdMutex<Vec<RecordedRemoteState>>>,
         exec_results: Arc<StdMutex<Vec<NodeExecResult>>>,
         template_events: Arc<StdMutex<Vec<TemplateBuildEvent>>>,
         checkpoint_delete_events: Arc<StdMutex<Vec<CheckpointDeleteEvent>>>,
@@ -3275,6 +3903,23 @@ mod tests {
             event: NodeEvent,
             _telemetry: SandboxTelemetrySnapshot,
         ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+            self.events.lock().expect("lock events").push(event);
+            self.done_notify.notify_waiters();
+            std::future::ready(Ok(()))
+        }
+
+        fn post_event_with_durability(
+            &self,
+            _tenant: String,
+            sandbox: String,
+            event: NodeEvent,
+            _telemetry: SandboxTelemetrySnapshot,
+            checkpoint_remote_state: Option<mabox_control::CheckpointRemoteState>,
+        ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+            self.event_remote_states
+                .lock()
+                .expect("lock remote states")
+                .push((sandbox, checkpoint_remote_state));
             self.events.lock().expect("lock events").push(event);
             self.done_notify.notify_waiters();
             std::future::ready(Ok(()))
@@ -3413,6 +4058,7 @@ mod tests {
             local_gc_interval: None,
             cloud_only: false,
             cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+            allowed_rootfs_dirs: Vec::new(),
             profiles: ProfileCatalog::builtin(),
             log_prefix: "test-worker",
             on_sandbox_started: None,
@@ -3427,6 +4073,11 @@ mod tests {
             preserved_sandboxes: Vec::new(),
             handover_flag: None,
             preserve_on_shutdown: false,
+            checkpoint_on_shutdown: true,
+            drain_strategy: None,
+            drain_handoff_timeout: None,
+            peer_advertise_addr: None,
+            peer_hints: None,
             metrics: None,
             isolation_classes: Vec::new(),
             capabilities: Vec::new(),
@@ -3473,6 +4124,9 @@ mod tests {
                         renewal_window_ms: 30_000,
                         policy: SandboxPolicy::default(),
                     },
+                    peer_hints: Vec::new(),
+                    local_only_checkpoint: false,
+                    eager_peer_handoff: false,
                 },
             });
         }
@@ -3592,6 +4246,7 @@ mod tests {
             local_gc_interval: None,
             cloud_only: false,
             cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+            allowed_rootfs_dirs: Vec::new(),
             profiles: ProfileCatalog::builtin(),
             log_prefix: "test-builder",
             on_sandbox_started: None,
@@ -3606,6 +4261,11 @@ mod tests {
             preserved_sandboxes: Vec::new(),
             handover_flag: None,
             preserve_on_shutdown: false,
+            checkpoint_on_shutdown: true,
+            drain_strategy: None,
+            drain_handoff_timeout: None,
+            peer_advertise_addr: None,
+            peer_hints: None,
             metrics: None,
             isolation_classes: Vec::new(),
             capabilities: Vec::new(),
@@ -3724,6 +4384,7 @@ mod tests {
             local_gc_interval: None,
             cloud_only: false,
             cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+            allowed_rootfs_dirs: Vec::new(),
             profiles: ProfileCatalog::builtin(),
             log_prefix: "test-gc",
             on_sandbox_started: None,
@@ -3738,6 +4399,11 @@ mod tests {
             preserved_sandboxes: Vec::new(),
             handover_flag: None,
             preserve_on_shutdown: false,
+            checkpoint_on_shutdown: true,
+            drain_strategy: None,
+            drain_handoff_timeout: None,
+            peer_advertise_addr: None,
+            peer_hints: None,
             metrics: None,
             isolation_classes: Vec::new(),
             capabilities: Vec::new(),
@@ -3770,6 +4436,8 @@ mod tests {
                     source_sandbox: "sb-del-1".to_owned(),
                     checkpoint_id: "cp-old".to_owned(),
                     pool: DEFAULT_POOL_ID.to_owned(),
+                    target_node_id: None,
+                    local_only: false,
                 });
         }
         transport.notify.notify_waiters();
@@ -3805,6 +4473,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn unified_sharded_worker_executes_volume_delete_and_reports_completion() {
         let transport = MockTransport::default();
         let shards: Arc<Vec<NodeShard>> = Arc::new(
@@ -3838,6 +4507,7 @@ mod tests {
             local_gc_interval: None,
             cloud_only: false,
             cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+            allowed_rootfs_dirs: Vec::new(),
             profiles: ProfileCatalog::builtin(),
             log_prefix: "test-vol-gc",
             on_sandbox_started: None,
@@ -3852,6 +4522,11 @@ mod tests {
             preserved_sandboxes: Vec::new(),
             handover_flag: None,
             preserve_on_shutdown: false,
+            checkpoint_on_shutdown: true,
+            drain_strategy: None,
+            drain_handoff_timeout: None,
+            peer_advertise_addr: None,
+            peer_hints: None,
             metrics: None,
             isolation_classes: Vec::new(),
             capabilities: Vec::new(),
@@ -3979,6 +4654,7 @@ mod tests {
             local_gc_interval: None,
             cloud_only: false,
             cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+            allowed_rootfs_dirs: Vec::new(),
             profiles: ProfileCatalog::builtin(),
             log_prefix: "test-track-a",
             on_sandbox_started: None,
@@ -3993,6 +4669,11 @@ mod tests {
             preserved_sandboxes: Vec::new(),
             handover_flag: Some(Arc::clone(&handover_flag)),
             preserve_on_shutdown: false,
+            checkpoint_on_shutdown: true,
+            drain_strategy: None,
+            drain_handoff_timeout: None,
+            peer_advertise_addr: None,
+            peer_hints: None,
             metrics: None,
             isolation_classes: Vec::new(),
             capabilities: Vec::new(),
@@ -4039,6 +4720,9 @@ mod tests {
                         renewal_window_ms: 30_000,
                         policy: SandboxPolicy::default(),
                     },
+                    peer_hints: Vec::new(),
+                    local_only_checkpoint: false,
+                    eager_peer_handoff: false,
                 },
             });
         }
@@ -4223,6 +4907,7 @@ mod tests {
             local_gc_interval: None,
             cloud_only: false,
             cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+            allowed_rootfs_dirs: Vec::new(),
             profiles: ProfileCatalog::builtin(),
             log_prefix: "test-direct-exec",
             on_sandbox_started: None,
@@ -4237,6 +4922,11 @@ mod tests {
             preserved_sandboxes: Vec::new(),
             handover_flag: None,
             preserve_on_shutdown: false,
+            checkpoint_on_shutdown: true,
+            drain_strategy: None,
+            drain_handoff_timeout: None,
+            peer_advertise_addr: None,
+            peer_hints: None,
             metrics: None,
             isolation_classes: Vec::new(),
             capabilities: Vec::new(),
@@ -4290,6 +4980,9 @@ mod tests {
                         renewal_window_ms: 30_000,
                         policy: SandboxPolicy::default(),
                     },
+                    peer_hints: Vec::new(),
+                    local_only_checkpoint: false,
+                    eager_peer_handoff: false,
                 },
             });
         }
@@ -4436,6 +5129,7 @@ mod tests {
             local_gc_interval: None,
             cloud_only: false,
             cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+            allowed_rootfs_dirs: Vec::new(),
             profiles: ProfileCatalog::builtin(),
             log_prefix: "test-spot-drain",
             on_sandbox_started: None,
@@ -4450,6 +5144,11 @@ mod tests {
             preserved_sandboxes: Vec::new(),
             handover_flag: None,
             preserve_on_shutdown: true,
+            checkpoint_on_shutdown: true,
+            drain_strategy: None,
+            drain_handoff_timeout: None,
+            peer_advertise_addr: None,
+            peer_hints: None,
             metrics: None,
             isolation_classes: Vec::new(),
             capabilities: Vec::new(),
@@ -4498,6 +5197,9 @@ mod tests {
                             renewal_window_ms: 30_000,
                             policy: SandboxPolicy::default(),
                         },
+                        peer_hints: Vec::new(),
+                        local_only_checkpoint: false,
+                        eager_peer_handoff: false,
                     },
                 });
             }
@@ -4631,5 +5333,704 @@ mod tests {
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[1].1, mabox_control::OutputStream::Stderr);
         assert_eq!(chunks[1].2, b"live-err\n");
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn shutdown_drain_skips_checkpoints_when_worker_disabled_or_sandbox_destroy_on_shutdown()
+    {
+        let make_dispatch =
+            |tenant: &str, sandbox: &str, idx: u64, disruption: mabox_control::DisruptionPolicy| {
+                NodeDispatch {
+                    tenant: tenant.to_owned(),
+                    request: NodeApplyRequest {
+                        command: NodeCommand {
+                            operation_id: format!("op-start-{sandbox}-{idx}"),
+                            sandbox: sandbox.to_owned(),
+                            kind: NodeCommandKind::Start,
+                            generation: 1,
+                            fence_token: idx * 10,
+                        },
+                        spec: NodeSpec {
+                            image_ref: "alpine:latest".to_owned(),
+                            vcpu_count: 1,
+                            memory_mib: 256,
+                            disk_size_mib: None,
+                            hard_ttl_ms: None,
+                            lease_ttl_ms: None,
+                            renewal_window_ms: 30_000,
+                            policy: SandboxPolicy {
+                                disruption,
+                                ..SandboxPolicy::default()
+                            },
+                        },
+                        peer_hints: Vec::new(),
+                        local_only_checkpoint: false,
+                        eager_peer_handoff: false,
+                    },
+                }
+            };
+
+        // Case 1: Worker-wide `checkpoint_on_shutdown = false` destroys all running sandboxes with 0 checkpoints.
+        {
+            let transport = MockTransport::default();
+            {
+                let mut pending = transport.pending.lock().expect("pending");
+                for idx in 1..=3_u64 {
+                    pending.commands.push(make_dispatch(
+                        "tenant-rl",
+                        &format!("sb-no-cp-{idx}"),
+                        idx,
+                        mabox_control::DisruptionPolicy::MigrateWhenIdle,
+                    ));
+                }
+            }
+            let shards: Arc<Vec<NodeShard>> = Arc::new(
+                (0..2)
+                    .map(|_| {
+                        Arc::new(AsyncMutex::new(LoopbackNode::new(NodeAgent::new(
+                            ManagedRuntime::InMemory(Box::new(InMemoryRuntime::new(
+                                InMemoryRuntimeConfig::default(),
+                            ))),
+                        ))))
+                    })
+                    .collect(),
+            );
+            let config = ShardedWorkerConfig {
+                node_id: "node-no-cp".to_owned(),
+                pool: DEFAULT_POOL_ID.to_owned(),
+                physical_cpu: 8,
+                overcommit: OvercommitConfig::default(),
+                explicit_cpu: Some(8),
+                explicit_memory_mib: Some(4096),
+                fallback_memory_mib: None,
+                scale_explicit_with_overcommit: false,
+                lifecycle_concurrency: 4,
+                exec_concurrency: 8,
+                drain_concurrency: 4,
+                long_poll_ms: None,
+                active_long_poll_ms: None,
+                active_long_poll_grace: Duration::from_secs(1),
+                idle_poll_initial: Duration::from_millis(10),
+                idle_poll_max: Duration::from_millis(50),
+                local_gc_interval: None,
+                cloud_only: false,
+                cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+                allowed_rootfs_dirs: Vec::new(),
+                profiles: ProfileCatalog::builtin(),
+                log_prefix: "test-no-cp",
+                on_sandbox_started: None,
+                preemption_checker: None,
+                ingress_registry: None,
+                on_edge_tunnel_addrs: None,
+                release_id: "rel-1".to_owned(),
+                agent_version: "0.1.0".to_owned(),
+                supported_compat_classes: Vec::new(),
+                reattach_capable: false,
+                initial_reattached_sandboxes: Vec::new(),
+                preserved_sandboxes: Vec::new(),
+                handover_flag: None,
+                preserve_on_shutdown: false,
+                checkpoint_on_shutdown: false,
+                drain_strategy: None,
+                drain_handoff_timeout: None,
+                peer_advertise_addr: None,
+                peer_hints: None,
+                metrics: None,
+                isolation_classes: Vec::new(),
+                capabilities: Vec::new(),
+                capacity_cpu_millicores: 0,
+                capacity_gpus: 0,
+                gpu_model: None,
+                gpu_vram_mib: 0,
+                cuda_driver_version: None,
+                trusted_tenant_scope: None,
+                dormant_handler: None,
+            };
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let (ready_tx, ready_rx) = oneshot::channel();
+            let handle = tokio::spawn(run_sharded_worker(
+                transport.clone(),
+                Arc::clone(&shards),
+                config,
+                shutdown_rx,
+                Some(ready_tx),
+            ));
+            ready_rx.await.expect("worker ready");
+            transport.notify.notify_waiters();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if transport.events.lock().expect("events").len() >= 3 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("all 3 sandboxes started");
+
+            let _ = shutdown_tx.send(true);
+            let drain = handle.await.expect("drain completed");
+            assert_eq!(drain.checkpointed, 0);
+            assert_eq!(drain.destroyed, 3);
+            assert_eq!(drain.failed, 0);
+            assert!(
+                transport
+                    .emergency_checkpoints
+                    .lock()
+                    .expect("emergency")
+                    .is_empty(),
+                "worker with checkpoint_on_shutdown=false must not report emergency checkpoints"
+            );
+        }
+
+        // Case 2: Worker has `checkpoint_on_shutdown = true`, mixed durable + `DestroyOnShutdown` sandboxes.
+        {
+            let transport = MockTransport::default();
+            {
+                let mut pending = transport.pending.lock().expect("pending");
+                pending.commands.push(make_dispatch(
+                    "tenant-mix",
+                    "sb-durable",
+                    1,
+                    mabox_control::DisruptionPolicy::MigrateWhenIdle,
+                ));
+                pending.commands.push(make_dispatch(
+                    "tenant-mix",
+                    "sb-disposable",
+                    2,
+                    mabox_control::DisruptionPolicy::DestroyOnShutdown,
+                ));
+            }
+            let shards: Arc<Vec<NodeShard>> = Arc::new(
+                (0..2)
+                    .map(|_| {
+                        Arc::new(AsyncMutex::new(LoopbackNode::new(NodeAgent::new(
+                            ManagedRuntime::InMemory(Box::new(InMemoryRuntime::new(
+                                InMemoryRuntimeConfig::default(),
+                            ))),
+                        ))))
+                    })
+                    .collect(),
+            );
+            let config = ShardedWorkerConfig {
+                node_id: "node-mixed-cp".to_owned(),
+                pool: DEFAULT_POOL_ID.to_owned(),
+                physical_cpu: 8,
+                overcommit: OvercommitConfig::default(),
+                explicit_cpu: Some(8),
+                explicit_memory_mib: Some(4096),
+                fallback_memory_mib: None,
+                scale_explicit_with_overcommit: false,
+                lifecycle_concurrency: 4,
+                exec_concurrency: 8,
+                drain_concurrency: 4,
+                long_poll_ms: None,
+                active_long_poll_ms: None,
+                active_long_poll_grace: Duration::from_secs(1),
+                idle_poll_initial: Duration::from_millis(10),
+                idle_poll_max: Duration::from_millis(50),
+                local_gc_interval: None,
+                cloud_only: false,
+                cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+                allowed_rootfs_dirs: Vec::new(),
+                profiles: ProfileCatalog::builtin(),
+                log_prefix: "test-mixed-cp",
+                on_sandbox_started: None,
+                preemption_checker: None,
+                ingress_registry: None,
+                on_edge_tunnel_addrs: None,
+                release_id: "rel-1".to_owned(),
+                agent_version: "0.1.0".to_owned(),
+                supported_compat_classes: Vec::new(),
+                reattach_capable: false,
+                initial_reattached_sandboxes: Vec::new(),
+                preserved_sandboxes: Vec::new(),
+                handover_flag: None,
+                preserve_on_shutdown: false,
+                checkpoint_on_shutdown: true,
+                drain_strategy: None,
+                drain_handoff_timeout: None,
+                peer_advertise_addr: None,
+                peer_hints: None,
+                metrics: None,
+                isolation_classes: Vec::new(),
+                capabilities: Vec::new(),
+                capacity_cpu_millicores: 0,
+                capacity_gpus: 0,
+                gpu_model: None,
+                gpu_vram_mib: 0,
+                cuda_driver_version: None,
+                trusted_tenant_scope: None,
+                dormant_handler: None,
+            };
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let (ready_tx, ready_rx) = oneshot::channel();
+            let handle = tokio::spawn(run_sharded_worker(
+                transport.clone(),
+                Arc::clone(&shards),
+                config,
+                shutdown_rx,
+                Some(ready_tx),
+            ));
+            ready_rx.await.expect("worker ready");
+            transport.notify.notify_waiters();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if transport.events.lock().expect("events").len() >= 2 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("both sandboxes started");
+
+            let _ = shutdown_tx.send(true);
+            let drain = handle.await.expect("drain completed");
+            assert_eq!(drain.checkpointed, 1);
+            assert_eq!(drain.destroyed, 2);
+            assert_eq!(drain.failed, 0);
+            let reports = transport
+                .emergency_checkpoints
+                .lock()
+                .expect("emergency")
+                .clone();
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0].sandbox, "sb-durable");
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn ephemeral_rl_worker_reports_local_only_checkpoint_and_skips_shutdown_checkpoint() {
+        let transport = MockTransport::default();
+        let rl_policy = mabox_control::SandboxPolicy {
+            profile: Some("rl".to_owned()),
+            ..mabox_control::SandboxPolicy::default()
+        };
+        {
+            let mut pending = transport.pending.lock().expect("pending");
+            pending.commands.push(NodeDispatch {
+                tenant: "rl".to_owned(),
+                request: NodeApplyRequest {
+                    command: NodeCommand {
+                        operation_id: "op-rl-start".to_owned(),
+                        sandbox: "sb-rl-1".to_owned(),
+                        generation: 1,
+                        fence_token: 1,
+                        kind: NodeCommandKind::Start,
+                    },
+                    spec: NodeSpec {
+                        image_ref: "/rootfs.ext4".to_owned(),
+                        vcpu_count: 1,
+                        memory_mib: 256,
+                        disk_size_mib: None,
+                        hard_ttl_ms: None,
+                        lease_ttl_ms: None,
+                        renewal_window_ms: 5_000,
+                        policy: rl_policy.clone(),
+                    },
+                    peer_hints: Vec::new(),
+                    local_only_checkpoint: false,
+                    eager_peer_handoff: false,
+                },
+            });
+            pending.commands.push(NodeDispatch {
+                tenant: "rl".to_owned(),
+                request: NodeApplyRequest {
+                    command: NodeCommand {
+                        operation_id: "op-rl-running-start".to_owned(),
+                        sandbox: "sb-rl-running".to_owned(),
+                        generation: 1,
+                        fence_token: 1,
+                        kind: NodeCommandKind::Start,
+                    },
+                    spec: NodeSpec {
+                        image_ref: "/rootfs.ext4".to_owned(),
+                        vcpu_count: 1,
+                        memory_mib: 256,
+                        disk_size_mib: None,
+                        hard_ttl_ms: None,
+                        lease_ttl_ms: None,
+                        renewal_window_ms: 5_000,
+                        policy: rl_policy.clone(),
+                    },
+                    peer_hints: Vec::new(),
+                    local_only_checkpoint: false,
+                    eager_peer_handoff: false,
+                },
+            });
+        }
+        let shards: Arc<Vec<NodeShard>> = Arc::new(
+            (0..2)
+                .map(|_| {
+                    Arc::new(AsyncMutex::new(LoopbackNode::new(NodeAgent::new(
+                        ManagedRuntime::InMemory(Box::new(InMemoryRuntime::new(
+                            InMemoryRuntimeConfig::default(),
+                        ))),
+                    ))))
+                })
+                .collect(),
+        );
+        let config = ShardedWorkerConfig {
+            node_id: "node-rl-1".to_owned(),
+            pool: DEFAULT_POOL_ID.to_owned(),
+            physical_cpu: 8,
+            overcommit: OvercommitConfig::default(),
+            explicit_cpu: Some(8),
+            explicit_memory_mib: Some(4096),
+            fallback_memory_mib: None,
+            scale_explicit_with_overcommit: false,
+            lifecycle_concurrency: 4,
+            exec_concurrency: 8,
+            drain_concurrency: 4,
+            long_poll_ms: None,
+            active_long_poll_ms: None,
+            active_long_poll_grace: Duration::from_secs(1),
+            idle_poll_initial: Duration::from_millis(10),
+            idle_poll_max: Duration::from_millis(50),
+            local_gc_interval: None,
+            cloud_only: false,
+            cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+            allowed_rootfs_dirs: Vec::new(),
+            profiles: ProfileCatalog::builtin(),
+            log_prefix: "test-rl-local-only",
+            on_sandbox_started: None,
+            preemption_checker: None,
+            ingress_registry: None,
+            on_edge_tunnel_addrs: None,
+            release_id: "rel-1".to_owned(),
+            agent_version: "0.1.0".to_owned(),
+            supported_compat_classes: Vec::new(),
+            reattach_capable: false,
+            initial_reattached_sandboxes: Vec::new(),
+            preserved_sandboxes: Vec::new(),
+            handover_flag: None,
+            preserve_on_shutdown: false,
+            checkpoint_on_shutdown: true,
+            drain_strategy: None,
+            drain_handoff_timeout: None,
+            peer_advertise_addr: None,
+            peer_hints: None,
+            metrics: None,
+            isolation_classes: Vec::new(),
+            capabilities: Vec::new(),
+            capacity_cpu_millicores: 0,
+            capacity_gpus: 0,
+            gpu_model: None,
+            gpu_vram_mib: 0,
+            cuda_driver_version: None,
+            trusted_tenant_scope: None,
+            dormant_handler: None,
+        };
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let handle = tokio::spawn(run_sharded_worker(
+            transport.clone(),
+            Arc::clone(&shards),
+            config,
+            shutdown_rx,
+            Some(ready_tx),
+        ));
+        ready_rx.await.expect("worker ready");
+        transport.notify.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if transport.events.lock().expect("events").len() >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("both rl sandboxes started");
+
+        // Snapshot `sb-rl-1` and verify worker reports `CheckpointRemoteState::LocalOnly`.
+        transport
+            .pending
+            .lock()
+            .expect("pending")
+            .commands
+            .push(NodeDispatch {
+                tenant: "rl".to_owned(),
+                request: NodeApplyRequest {
+                    command: NodeCommand {
+                        operation_id: "op-rl-snap".to_owned(),
+                        sandbox: "sb-rl-1".to_owned(),
+                        generation: 2,
+                        fence_token: 2,
+                        kind: NodeCommandKind::Snapshot {
+                            checkpoint_id: "cp-rl-1".to_owned(),
+                        },
+                    },
+                    spec: NodeSpec {
+                        image_ref: "/rootfs.ext4".to_owned(),
+                        vcpu_count: 1,
+                        memory_mib: 256,
+                        disk_size_mib: None,
+                        hard_ttl_ms: None,
+                        lease_ttl_ms: None,
+                        renewal_window_ms: 5_000,
+                        policy: rl_policy,
+                    },
+                    peer_hints: Vec::new(),
+                    local_only_checkpoint: false,
+                    eager_peer_handoff: false,
+                },
+            });
+        transport.notify.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if transport.events.lock().expect("events").len() >= 3 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("rl snapshot completed");
+
+        let states = transport
+            .event_remote_states
+            .lock()
+            .expect("states")
+            .clone();
+        assert!(
+            states.iter().any(|(sb, st)| {
+                sb == "sb-rl-1"
+                    && matches!(
+                        st,
+                        Some(mabox_control::CheckpointRemoteState::LocalOnly { owner_node_id })
+                            if owner_node_id == "node-rl-1"
+                    )
+            }),
+            "rl profile snapshot must report CheckpointRemoteState::LocalOnly; got: {states:?}"
+        );
+
+        // Shut down worker with `checkpoint_on_shutdown = true`: running `sb-rl-running` MUST NOT be emergency-checkpointed.
+        let _ = shutdown_tx.send(true);
+        let drain = handle.await.expect("drain completed");
+        assert_eq!(drain.checkpointed, 0);
+        assert!(
+            transport
+                .emergency_checkpoints
+                .lock()
+                .expect("emergency")
+                .is_empty(),
+            "rl/ephemeral sandbox must skip emergency shutdown checkpointing"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn worker_advertises_peer_addr_and_registers_dispatch_peer_hints() {
+        let transport = MockTransport::default();
+        let digest = mabox_storage::Digest::parse("b".repeat(64)).expect("digest");
+        let peer_hints = mabox_storage::PeerHintDirectory::default();
+        {
+            let mut pending = transport.pending.lock().expect("pending");
+            pending.commands.push(NodeDispatch {
+                tenant: "t-peer".to_owned(),
+                request: NodeApplyRequest {
+                    command: NodeCommand {
+                        operation_id: "op-peer-start".to_owned(),
+                        sandbox: "sb-peer-1".to_owned(),
+                        generation: 1,
+                        fence_token: 1,
+                        kind: NodeCommandKind::Start,
+                    },
+                    spec: NodeSpec {
+                        image_ref: format!("cas://{}", digest.as_str()),
+                        vcpu_count: 1,
+                        memory_mib: 256,
+                        disk_size_mib: None,
+                        hard_ttl_ms: None,
+                        lease_ttl_ms: None,
+                        renewal_window_ms: 5_000,
+                        policy: SandboxPolicy::default(),
+                    },
+                    peer_hints: vec!["http://10.0.0.9:9201".to_owned()],
+                    local_only_checkpoint: false,
+                    eager_peer_handoff: false,
+                },
+            });
+        }
+        let shards: Arc<Vec<NodeShard>> = Arc::new(vec![Arc::new(AsyncMutex::new(
+            LoopbackNode::new(NodeAgent::new(ManagedRuntime::InMemory(Box::new(
+                InMemoryRuntime::new(InMemoryRuntimeConfig::default()),
+            )))),
+        ))]);
+        let config = ShardedWorkerConfig {
+            node_id: "node-peer-1".to_owned(),
+            pool: DEFAULT_POOL_ID.to_owned(),
+            physical_cpu: 4,
+            overcommit: OvercommitConfig::default(),
+            explicit_cpu: Some(4),
+            explicit_memory_mib: Some(4096),
+            fallback_memory_mib: None,
+            scale_explicit_with_overcommit: false,
+            lifecycle_concurrency: 2,
+            exec_concurrency: 4,
+            drain_concurrency: 2,
+            long_poll_ms: None,
+            active_long_poll_ms: None,
+            active_long_poll_grace: Duration::from_secs(1),
+            idle_poll_initial: Duration::from_millis(10),
+            idle_poll_max: Duration::from_millis(50),
+            local_gc_interval: None,
+            cloud_only: false,
+            cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+            allowed_rootfs_dirs: Vec::new(),
+            profiles: ProfileCatalog::builtin(),
+            log_prefix: "test-peer-hints",
+            on_sandbox_started: None,
+            preemption_checker: None,
+            ingress_registry: None,
+            on_edge_tunnel_addrs: None,
+            release_id: "rel-1".to_owned(),
+            agent_version: "0.1.0".to_owned(),
+            supported_compat_classes: Vec::new(),
+            reattach_capable: false,
+            initial_reattached_sandboxes: Vec::new(),
+            preserved_sandboxes: Vec::new(),
+            handover_flag: None,
+            preserve_on_shutdown: false,
+            checkpoint_on_shutdown: false,
+            drain_strategy: None,
+            drain_handoff_timeout: None,
+            peer_advertise_addr: Some("http://10.0.0.5:9201".to_owned()),
+            peer_hints: Some(peer_hints.clone()),
+            metrics: None,
+            isolation_classes: Vec::new(),
+            capabilities: Vec::new(),
+            capacity_cpu_millicores: 0,
+            capacity_gpus: 0,
+            gpu_model: None,
+            gpu_vram_mib: 0,
+            cuda_driver_version: None,
+            trusted_tenant_scope: None,
+            dormant_handler: None,
+        };
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let handle = tokio::spawn(run_sharded_worker(
+            transport.clone(),
+            Arc::clone(&shards),
+            config,
+            shutdown_rx,
+            Some(ready_tx),
+        ));
+        ready_rx.await.expect("worker ready");
+        transport.notify.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if !transport.events.lock().expect("events").is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("start event observed");
+
+        let polls = transport.polls.lock().expect("polls").clone();
+        assert!(
+            polls
+                .iter()
+                .any(|p| p.peer_advertise_addr.as_deref() == Some("http://10.0.0.5:9201")),
+            "worker poll must advertise peer_advertise_addr"
+        );
+        assert_eq!(
+            peer_hints.peers_for_blob(&digest),
+            vec!["http://10.0.0.9:9201".to_owned()],
+            "dispatch peer_hints must be registered into PeerHintDirectory before runtime execution"
+        );
+
+        let _ = shutdown_tx.send(true);
+        let _ = handle.await;
+    }
+
+    #[test]
+    fn should_prepare_for_upgrade_skips_peer_drain_and_preemption() {
+        assert!(!super::should_prepare_for_upgrade_on_shutdown(
+            false,
+            false,
+            mabox_control::DrainStrategy::Destroy
+        ));
+        assert!(super::should_prepare_for_upgrade_on_shutdown(
+            true,
+            false,
+            mabox_control::DrainStrategy::Destroy
+        ));
+        assert!(super::should_prepare_for_upgrade_on_shutdown(
+            true,
+            false,
+            mabox_control::DrainStrategy::Remote
+        ));
+        // Spot preemption must evacuate rather than detach in-place.
+        assert!(!super::should_prepare_for_upgrade_on_shutdown(
+            true,
+            true,
+            mabox_control::DrainStrategy::Remote
+        ));
+        // Explicit `MABOX_DRAIN_STRATEGY=peer` must keep live runtimes attached
+        // so peer handoff can pause & migrate them before exiting.
+        assert!(!super::should_prepare_for_upgrade_on_shutdown(
+            true,
+            false,
+            mabox_control::DrainStrategy::Peer
+        ));
+        assert!(!super::should_prepare_for_upgrade_on_shutdown(
+            true,
+            true,
+            mabox_control::DrainStrategy::Peer
+        ));
+    }
+
+    #[test]
+    fn drain_single_node_skips_detached_reattach_sandboxes() {
+        let mut node = LoopbackNode::new(NodeAgent::new(InMemoryRuntime::new(
+            InMemoryRuntimeConfig::default(),
+        )));
+        let kept = mabox_core::SandboxId::new("sb-detached").expect("id");
+        let drained = mabox_core::SandboxId::new("sb-drained").expect("id");
+        let spec = mabox_core::SandboxSpec {
+            image_ref: "alpine:latest".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(5),
+        };
+        node.agent_mut().create(&kept, &spec).expect("create kept");
+        node.agent_mut()
+            .create(&drained, &spec)
+            .expect("create drained");
+
+        let detached: std::collections::HashSet<String> =
+            [kept.as_str().to_owned()].into_iter().collect();
+        let report = super::drain_single_node_with_checkpoints(
+            &mut node,
+            "test-detached-skip",
+            false,
+            None,
+            Some(&detached),
+            None,
+        );
+        assert_eq!(report.destroyed, 1);
+        assert_eq!(report.failed, 0);
+        assert_eq!(
+            node.agent().status(&kept).map(|s| s.state),
+            Some(mabox_core::SandboxState::Running),
+            "detached sandbox must be left untouched during rolling-restart drain"
+        );
+        assert!(
+            matches!(
+                node.agent().status(&drained).map(|s| s.state),
+                None | Some(mabox_core::SandboxState::Stopped)
+            ),
+            "non-detached sandbox must be destroyed"
+        );
     }
 }

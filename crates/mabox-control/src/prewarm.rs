@@ -204,10 +204,12 @@ fn dispatch_dedup_key(dispatch: &NodeArtifactPrewarmDispatch) -> String {
             format!("{}/{}", g.source_sandbox, g.checkpoint_id)
         });
     format!(
-        "{}:{}:{}:{}:{}",
+        "{}:{}:{}:{}:{}:{}:{}",
         dispatch.tenant,
         dispatch.template_id,
         dispatch.rootfs_digest.as_deref().unwrap_or(""),
+        dispatch.rootfs_path.as_deref().unwrap_or(""),
+        dispatch.affinity_key.as_deref().unwrap_or(""),
         golden,
         dispatch.include_memory
     )
@@ -216,7 +218,7 @@ fn dispatch_dedup_key(dispatch: &NodeArtifactPrewarmDispatch) -> String {
 impl ArtifactPrewarmHub {
     /// Enqueues a pre-warm dispatch for `node_id`. Returns `true` when newly
     /// queued (and the caller should wake `node_id`). When `force` is `false`,
-    /// suppresses duplicate background dispatches within [`AUTO_PREWARM_COOLDOWN_MS`].
+    /// suppresses duplicate background dispatches within `AUTO_PREWARM_COOLDOWN_MS`.
     pub fn enqueue(
         &self,
         node_id: &str,
@@ -408,6 +410,142 @@ pub fn plan_template_prewarm(
     }
 }
 
+/// One item in a batch pre-warm request (`POST /v1/nodes/prewarm`), targeting
+/// a template, a `cas://<sha256>` rootfs, an allowlisted POSIX `.ext4` path,
+/// and/or an explicit RL task `affinity_key`.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct BatchPrewarmItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affinity_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_nodes: Option<usize>,
+    #[serde(default)]
+    pub all_nodes: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_memory: Option<bool>,
+}
+
+/// Request body for `POST /v1/nodes/prewarm` allowing RL trainers / batch
+/// orchestrators to asynchronously pre-stage upcoming rollout artifacts onto
+/// deterministic CHBL Home nodes before rollout steps start.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct BatchPrewarmRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
+    /// Default target CHBL Home node count per item when not overridden on the
+    /// item itself (defaults to `1` when `all_nodes` is `false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_nodes: Option<usize>,
+    #[serde(default)]
+    pub all_nodes: bool,
+    #[serde(default)]
+    pub items: Vec<BatchPrewarmItem>,
+}
+
+/// Computed CHBL placement plan for one batch pre-warm item.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BatchPrewarmItemPlan {
+    pub pool: String,
+    pub primary_affinity_key: String,
+    pub target_nodes: usize,
+    pub total_pool_nodes: usize,
+    pub chbl_home_order: Vec<String>,
+    pub already_warm_nodes: Vec<String>,
+    pub cold_target_nodes: Vec<String>,
+}
+
+/// Per-item outcome returned by `POST /v1/nodes/prewarm`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BatchPrewarmItemReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_ref: Option<String>,
+    pub primary_affinity_key: String,
+    pub target_nodes: usize,
+    pub chbl_home_order: Vec<String>,
+    pub already_warm_nodes: Vec<String>,
+    pub dispatched_nodes: Vec<String>,
+    pub ready: bool,
+}
+
+/// Response body for `POST /v1/nodes/prewarm`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BatchPrewarmResponse {
+    pub tenant: String,
+    pub pool: String,
+    pub total_pool_nodes: usize,
+    pub items: Vec<BatchPrewarmItemReport>,
+    pub total_dispatched: usize,
+}
+
+/// Plans CHBL Home-ring pre-warming for an arbitrary `primary_affinity_key`
+/// (e.g. `affinity:<task_id>`, `path:/mnt/shared/swe-42.ext4`, `cas:<sha256>`,
+/// or `cp:<src>/<ckpt>`) over healthy schedulable nodes in `pool`.
+#[must_use]
+pub fn plan_batch_prewarm_item(
+    primary_affinity_key: &str,
+    pool: &str,
+    all_nodes: &[NodeCapacityView],
+    now_unix_ms: u64,
+    max_heartbeat_age_ms: u64,
+    explicit_target_nodes: Option<usize>,
+    warm_all_nodes: bool,
+) -> BatchPrewarmItemPlan {
+    let pool = normalize_pool_id(pool).to_owned();
+    let eligible: Vec<NodeCapacityView> = all_nodes
+        .iter()
+        .filter(|node| {
+            node.schedulable
+                && node.pool == pool
+                && (max_heartbeat_age_ms == 0
+                    || now_unix_ms.saturating_sub(node.last_heartbeat_unix_ms)
+                        <= max_heartbeat_age_ms)
+        })
+        .cloned()
+        .collect();
+
+    let chbl_home_order = rank_nodes_for_artifact_chbl(&eligible, primary_affinity_key);
+    let target_nodes = if warm_all_nodes {
+        chbl_home_order.len()
+    } else {
+        explicit_target_nodes
+            .unwrap_or(1)
+            .max(1)
+            .min(chbl_home_order.len())
+    };
+
+    let mut already_warm_nodes = Vec::new();
+    let mut cold_target_nodes = Vec::new();
+    for node_id in chbl_home_order.iter().take(target_nodes) {
+        let warm = eligible
+            .iter()
+            .find(|n| n.id == *node_id)
+            .is_some_and(|n| n.cached_artifacts.iter().any(|c| c == primary_affinity_key));
+        if warm {
+            already_warm_nodes.push(node_id.clone());
+        } else {
+            cold_target_nodes.push(node_id.clone());
+        }
+    }
+
+    BatchPrewarmItemPlan {
+        pool,
+        primary_affinity_key: primary_affinity_key.to_owned(),
+        target_nodes,
+        total_pool_nodes: chbl_home_order.len(),
+        chbl_home_order,
+        already_warm_nodes,
+        cold_target_nodes,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -479,6 +617,7 @@ mod tests {
             host_cpu_used_pct: cpu_pct,
             preempting: false,
             cached_artifacts: cached,
+            peer_advertise_addr: None,
             release_id: String::new(),
             agent_version: String::new(),
             supported_compat_classes: Vec::new(),
@@ -653,7 +792,10 @@ mod tests {
             tenant: "acme".to_owned(),
             template_id: "dev-std".to_owned(),
             rootfs_digest: tmpl.rootfs_digest.clone(),
+            rootfs_path: None,
+            affinity_key: None,
             golden_snapshot: tmpl.golden_snapshot.clone(),
+            peer_hints: Vec::new(),
             include_memory: true,
             reason: "auto_hot_heat".to_owned(),
         };

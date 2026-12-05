@@ -50,7 +50,7 @@ The initial HTTP surface has the following routes.
 - `GET /readyz` for durable metadata backend readiness
 - `GET /v1/profiles` to list active workload trimming profiles (`default`,
   `micro-tool`, `coding-agent`, `browser-agent`, `data-sandbox`, `ci-runner`,
-  plus any custom overlay from `MABOX_PROFILES_JSON`)
+  `rl`, plus any custom overlay from `MABOX_PROFILES_JSON`)
 - `GET /v1/state`
 - `GET /v1/nodes` for oversubscription-aware node capacity views (`capacity_cpu`,
   `capacity_memory_mib`, `allocated_*`, `available_*`, `active_sandboxes`, and
@@ -126,12 +126,18 @@ so both phases are independently observable through `/v1/operation/{operation_id
 In the cloud profile, `create` accepts only the configured artifact rootfs
 path and rejects arbitrary host absolute paths.
 
-`create` accepts a `policy` object with `profile`, `autopause`, `network`
+`create` accepts a `policy` object with `profile`, `ephemeral`,
+`checkpoint_durability` (`remote` default vs `local_only`), `disruption`
+(`migrate_when_idle`, `wait_until_expiry`, `immediate_checkpoint`,
+`destroy_on_shutdown`), `autopause`, `network`
 (including L7 `allowed_hosts`, `blocked_hosts`, `allow_private_ips`, and raw
 CIDR `rules`), `secrets` (placeholder bindings with host-side `secret_ref` and
 per-secret `allowed_hosts`), `vaults`, and `mounts` (with `kind` / `write_mode`
-/ `hide_paths`), or a top-level `profile` field as shorthand. Named profiles from `ProfileCatalog` (`MABOX_PROFILES_JSON` overlay over the 6
-built-in presets, including `ci-runner` for ephemeral CI workloads) apply
+/ `hide_paths`), or a top-level `profile` field as shorthand. Named profiles from `ProfileCatalog` (`MABOX_PROFILES_JSON` overlay over the 7
+built-in presets, including `ci-runner` for ephemeral CI workloads and `rl` for
+ephemeral RL rollouts / MCTS / GRPO branching with `default_ephemeral = true`,
+`checkpoint_durability = local_only`, autopause disabled, dirty-page tracking
+enabled, and zero remote checkpoint PUTs) apply
 per-workload CPU/memory/disk ceilings and defaults, default TTL/autopause/egress
 rules, allowlisted `rootfs_ref` overrides, and node-side VMM trimming
 (`kernel_ref`, `boot_args`, `track_dirty_pages`, `evict_on_pause`,
@@ -367,7 +373,24 @@ backends (PostgreSQL 17, SQLite, Fjall LSM, and File/Memory):
     `immediate_checkpoint`) and protecting active `Exec` / ingress streams until
     drain deadline.
   - `POST /v1/node/emergency-checkpoint` commits fenced Spot-preemption
-    checkpoints (`(generation, fence_token)` verified) durably during node shutdown.
+    checkpoints (`(generation, fence_token)` verified) durably during node shutdown,
+    or triggers eager zero-OSS peer handoff (`local_only_peer_handoff: true`) onto a
+    healthy same-pool peer when `MABOX_DRAIN_STRATEGY=peer`.
+  - `POST /v1/node/handoff-status` (authenticated with the worker registration token)
+    lets a draining source worker verify that a target peer has materialized all blobs
+    and reached `Running` before tearing down its Peer CAS server and local pins.
+  - `POST /v1/nodes/rebalance` and `POST /v1/nodes/defrag` accept optional
+    `migration_transport` (`auto` | `peer` | `remote`, defaulting to
+    `MABOX_MIGRATION_TRANSPORT=auto`) for zero-OSS peer live migration with automatic
+    fenced rollback on target restore failure.
+  - `POST /v1/nodes/prewarm` asynchronously pre-stages batch items (`template_id`,
+    `image_ref` as `cas://<sha256>` or allowlisted POSIX `.ext4` path, and/or
+    `affinity_key`) onto deterministic CHBL Home nodes before RL rollout batches
+    start, enforcing `MABOX_ALLOWED_ROOTFS_DIRS` against path traversal/escapes.
+  - `SandboxPolicy.affinity_key` (and allowlisted POSIX `.ext4` `image_ref` paths)
+    participate in bounded-load consistent hashing (CHBL) across `POST /v1/schedule`
+    and `assign` (`node_id: "auto"`) so repeated/concurrent rollouts converge onto
+    warm nodes while spilling smoothly when capacity bounds are reached.
   - `POST /v1/node/poll` supports `reattach_mode: "verified_shims"` for Track A
     `mabox-vm-shim` zero-pause agent handover, preserving live sandboxes with exact
     `(generation, fence_token)` while failing closed on any unverified sandbox.

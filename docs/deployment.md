@@ -70,18 +70,46 @@ Build and publish the runtime artifact image with
 `deploy/images/Dockerfile.artifacts`, then pin `artifacts.image.digest` for a
 repeatable rollout.
 
-The cloud storage contract is mandatory for the cloud profile. Set
-`storage.backend=object` and provide `storage.objectStore.provider` (`gcs`, `s3`,
-or `oss`), an endpoint, bucket, and region. The `gcs` provider uses the native
-Google Cloud Rust client with Application Default Credentials. In GKE, bind the
-chart ServiceAccount to a Google service account with Workload Identity and
-grant that identity access to the bucket. Credentials may come from a dedicated
-`storage.objectStore.credentialsSecret` with keys configured by
-`accessKeyIdKey`, `secretAccessKeyKey`, and `sessionTokenKey`. The node image includes a synchronous S3-compatible adapter for S3,
-OSS, and MinIO endpoints. Those providers use the configured access and secret
-keys or an AWS-compatible credential chain. Access and secret keys must be
-supplied together. A `file://` endpoint remains available for shared-filesystem
-migration tests.
+The cloud profile supports three artifact storage modes depending on your cluster infrastructure:
+
+1. **Remote object storage (`storage.backend=object`, `provider=gcs|s3|oss`)**: Set `storage.objectStore.endpoint`, `bucket`, and `region`. The `gcs` provider uses the native Google Cloud Rust client with Application Default Credentials (Workload Identity in GKE). S3, OSS, and MinIO endpoints use `storage.objectStore.credentialsSecret` (or an AWS-compatible credential chain). Access and secret keys must be supplied together.
+2. **OSS-free shared POSIX filesystem (`storage.backend=object`, `provider=file`, `endpoint=file:///mnt/shared/mabox-cas`)**: Ideal for clusters with Lustre, CPFS, 3FS, JuiceFS, Weka, or high-speed NFS already mounted across workers. No object-store credentials or bucket are required. Workers hydrate immutable blobs via `FilesystemObjectStore::new_local_fast` (retaining `fsync` on `put`, skipping redundant `fsync` on local cache `get`) and serve chunked lazy UFFD restores via native `pread` (`get_range`) while keeping `MABOX_STATE_DIR` writable rootfs layers strictly on node-local NVMe (XFS `reflink=1`).
+3. **OSS-free node-local storage (`storage.backend=local`)**: Runs multi-node clusters with zero external object-store credentials or shared mounts, using each worker's local NVMe CAS (best paired with pre-staged rootfs images, `MABOX_SHUTDOWN_CHECKPOINT=false` on disposable RL worker pools, and intra-cluster peer transfer).
+
+### Allowlisted Pre-Built Rootfs Directories (`MABOX_ALLOWED_ROOTFS_DIRS`)
+
+In addition to `artifacts.rootfsMountPath` (`/rootfs.ext4`), profile `rootfs_ref`, and `cas://<sha256>` templates, you can set `artifacts.allowedRootfsDirs` (rendered as `MABOX_ALLOWED_ROOTFS_DIRS=/mnt/shared/images,/artifacts/rootfs` on both control and node pods) to allow launching pre-built `.ext4` rootfs images directly from controlled local or shared POSIX directories without OCI rebuilds. Both the control plane and node agent reject relative paths, `..` traversal components, root `/`, and symlink escapes outside the canonical allowlisted directory tree.
+
+### Generic Cross-FS CoW Block Backend (`mabox-ublk`) & RL Task-Sticky Batch Prewarm
+
+When immutable `.ext4` rootfs images reside on a separate POSIX filesystem (e.g. Lustre, CPFS, 3FS, JuiceFS, NFS, or a secondary cold disk), `LayerStore` automatically selects the optimal writable clone backend via `WritableCloneBackend`:
+
+1. **Same filesystem (`XFS`/`btrfs`/`APFS`)**: O(1) kernel `FICLONE` / `clonefile` reflink.
+2. **Cross-filesystem + Linux `/dev/ublk-control`**: Zero-copy `mabox-ublk` read-write `CoW` block device (`UblkCowWritableCloneBackend`) serving clean reads via strictly read-only POSIX `pread` + bounded node-local `PosixBaseReadCache` and storing only modified 4 KiB blocks in a per-sandbox sparse NVMe `cow.overlay` (zero full-file copy, zero bytes written back to the shared POSIX mount, compact dirty-extent delta export on snapshot, clean device/overlay teardown on `destroy`).
+3. **Fallback without `/dev/ublk-control`**: Atomically stages one read-only local copy under `<storage_root>/cross-fs-cache/` and O(1) reflinks per-sandbox disks locally.
+
+For RL rollout orchestrators (GRPO / Best-of-N), set `policy.affinity_key` (or use allowlisted POSIX rootfs paths) to pack concurrent rollouts for the same `task_id` onto the same bounded-load CHBL Home node(s), and call `POST /v1/nodes/prewarm` before each training step to asynchronously pre-stage upcoming `template_id`, `cas://<sha256>`, or allowlisted POSIX `.ext4` batch items onto their CHBL Home nodes.
+
+### Intra-Cluster Peer Artifact Transfer (`Local NVMe -> Peer -> Remote`)
+
+Enable `node.peerTransfer.enabled=true` in Helm (or configure `MABOX_PEER_LISTEN_ADDR` / `MABOX_PEER_ADVERTISE_ADDR` directly on `mabox-node-agent`) to expose an authenticated read-only Peer CAS HTTP/HTTPS endpoint on each worker (`GET /v1/peer/blobs/{digest}` with full HTTP `Range` support, and `GET /v1/peer/manifests/{sandbox_id}/{checkpoint_id}`):
+
+- **Authentication**: Enforces constant-time Bearer authentication via `MABOX_PEER_AUTH_TOKEN` (defaulting to `MABOX_NODE_REGISTRATION_TOKEN`) and/or native rustls mTLS (`MABOX_PEER_TLS_CERT_FILE`, `MABOX_PEER_TLS_KEY_FILE`, `MABOX_PEER_TLS_CLIENT_CA_FILE`). Unauthenticated requests are rejected with `401 Unauthorized`.
+- **Control-plane `peer_hints`**: Workers report `peer_advertise_addr` alongside `cached_artifacts` on heartbeats. `mabox-control` attaches same-pool `peer_hints` to dispatched `Start` and `Restore` commands and permits cross-node same-pool restores/forks of `LocalOnly` checkpoints when a healthy peer holds the artifact.
+- **3-tier fallback & integrity**: `PeerFallbackBackend` resolves blobs, manifests, and UFFD byte ranges in order: **Local NVMe CAS -> Intra-cluster Peer -> Optional Remote**. Every full blob and lazy memory chunk is SHA-256 verified before entering local CAS, single-flight coalescing deduplicates concurrent cold fetches on a host, and dead/corrupted/`429`-throttled peers fail over automatically to the next peer or remote store.
+- **Host protection**: `MABOX_PEER_MAX_CONCURRENCY` (default `16`, returning `429 Too Many Requests` when saturated) and optional `MABOX_PEER_MAX_BANDWIDTH_MIB_S` protect live Firecracker sandboxes on the serving worker.
+
+### Peer-Based Zero-OSS Live Migration & Graceful Drain
+
+When `node.peerTransfer.enabled=true` is active across same-pool workers, `rebalance`, `defrag`, and planned/Spot node drains can migrate live sandboxes directly node-to-node with zero remote object-store PUTs:
+
+- **Migration transport (`MABOX_MIGRATION_TRANSPORT` / `control.migrationTransport`)**: Supports `auto` (default: uses `peer` whenever both source and destination workers advertise `peer_advertise_addr` in the same pool, otherwise `remote`), `peer` (zero-OSS peer-only, skipping object-store parking), and `remote` (always routes via object storage). Can also be overridden per request via `migration_transport` in `POST /v1/nodes/rebalance` and `POST /v1/nodes/defrag`.
+- **Two-phase fenced peer handshake**:
+  1. Source node A pauses with `local_only_checkpoint=true` onto local NVMe, holding a bounded-TTL `MigrationPinLease` (zero OSS PUTs).
+  2. Control plane dispatches a fenced `Restore` with monotonic `(generation, fence_token)` and `peer_hints=[A]` to target node B.
+  3. Once B confirms `Running`, control plane records `migration.completed`, transfers `LocalOnly` checkpoint ownership to B, and sends a targeted `local_only` cleanup to release A's temporary migration pin.
+  4. If B fails to restore, control plane automatically records `migration.rolled_back` and rolls back onto healthy source node A (or a durable remote fallback if configured) with bumped `(generation, fence_token)` so stale events from B are rejected with `StaleFence` (`409`).
+- **Graceful peer drain (`MABOX_DRAIN_STRATEGY` / `node.drainStrategy`)**: Supports `peer` | `remote` | `destroy` (defaults to `remote` when `MABOX_SHUTDOWN_CHECKPOINT=true`, else `destroy`). With `MABOX_DRAIN_STRATEGY=peer`, a draining worker pauses durable sandboxes `LocalOnly`, reports `local_only_peer_handoff: true` to `POST /v1/node/emergency-checkpoint`, keeps its Peer CAS server alive while polling `POST /v1/node/handoff-status` until the target peer confirms eager full materialization and `Running` (within `MABOX_DRAIN_HANDOFF_TIMEOUT_SECS`, default `30`), and falls back to promoting the checkpoint to remote storage if configured and no healthy peer accepts within the grace window.
 
 ## Transport boundary
 

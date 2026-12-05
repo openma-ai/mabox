@@ -20,6 +20,8 @@ import {
 import {
   Mount,
   buildPolicyWire,
+  type CheckpointDurability,
+  type DisruptionPolicy,
   type IsolationRequirementWire,
   type MountConfig,
   type NetworkPolicyWire,
@@ -54,6 +56,7 @@ export interface RuntimeProfileView {
   max_disk_size_mib?: number;
   default_hard_ttl_ms?: number;
   default_autopause_idle_ttl_ms?: number;
+  default_ephemeral?: boolean;
   track_dirty_pages: boolean;
   evict_on_pause: boolean;
   prefer_uffd: boolean;
@@ -446,6 +449,14 @@ export interface SandboxCreateOptions extends MaboxClientOptions {
   memoryMib?: number;
   /** Requested per-sandbox writable rootfs size in MiB (`64..=1_048_576`). */
   diskSizeMib?: number;
+  /** Marks this sandbox as ephemeral/local-only (zero remote checkpoint PUTs, autoscaler rebalance/defrag opt-out). */
+  ephemeral?: boolean;
+  /** Checkpoint durability policy (`"remote"` default or `"local_only"`). */
+  checkpointDurability?: CheckpointDurability;
+  /** Planned release-drain disruption policy. */
+  disruption?: DisruptionPolicy;
+  /** Optional CHBL sticky placement affinity key (e.g. RL task_id / rollout group). */
+  affinityKey?: string;
   hardTtlMs?: number;
   leaseTtlMs?: number;
   renewalWindowMs?: number;
@@ -490,6 +501,9 @@ export interface ForkOptions {
   policyOverride?: {
     profile?: string;
     pool?: string;
+    ephemeral?: boolean;
+    checkpointDurability?: CheckpointDurability;
+    disruption?: DisruptionPolicy;
     network?: NetworkPolicyWire;
     secrets?: Record<string, SecretConfig>;
     mounts?: Record<string, MountConfig>;
@@ -1064,6 +1078,42 @@ export class MaboxClient {
       payload.allow_busy_on_preempting = options.allowBusyOnPreempting;
     }
     return this.request<RebalanceExecutionReport>("POST", "/v1/nodes/rebalance", payload);
+  }
+
+  async prewarmNodes(options: {
+    items: Array<{
+      templateId?: string;
+      imageRef?: string;
+      affinityKey?: string;
+      targetNodes?: number;
+      allNodes?: boolean;
+      includeMemory?: boolean;
+    }>;
+    pool?: string;
+    targetNodes?: number;
+    allNodes?: boolean;
+  }): Promise<Record<string, unknown>> {
+    const payload: Record<string, unknown> = {
+      tenant: this.tenant,
+      items: options.items.map((item) => ({
+        ...(item.templateId !== undefined ? { template_id: item.templateId } : {}),
+        ...(item.imageRef !== undefined ? { image_ref: item.imageRef } : {}),
+        ...(item.affinityKey !== undefined ? { affinity_key: item.affinityKey } : {}),
+        ...(item.targetNodes !== undefined ? { target_nodes: item.targetNodes } : {}),
+        ...(item.allNodes !== undefined ? { all_nodes: item.allNodes } : {}),
+        ...(item.includeMemory !== undefined ? { include_memory: item.includeMemory } : {}),
+      })),
+    };
+    if (options.pool !== undefined) {
+      payload.pool = options.pool;
+    }
+    if (options.targetNodes !== undefined) {
+      payload.target_nodes = options.targetNodes;
+    }
+    if (options.allNodes !== undefined) {
+      payload.all_nodes = options.allNodes;
+    }
+    return this.request<Record<string, unknown>>("POST", "/v1/nodes/prewarm", payload);
   }
 
   async claimPending(): Promise<{ assigned: Array<Record<string, unknown>> }> {
@@ -1903,6 +1953,10 @@ export class Sandbox {
       profile: options.profile,
       pool: options.pool,
       diskSizeMib: options.diskSizeMib,
+      ephemeral: options.ephemeral,
+      checkpointDurability: options.checkpointDurability,
+      disruption: options.disruption,
+      affinityKey: options.affinityKey,
       network: options.network,
       secrets: options.secrets,
       mounts: options.mounts,

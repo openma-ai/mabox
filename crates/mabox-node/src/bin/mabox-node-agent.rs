@@ -24,17 +24,19 @@ use mabox_core::{IsolationClass, RuntimeCapability, SandboxSpec};
 use mabox_node::{
     APPLE_MAX_CONCURRENT_MACOS_VMS, AppleVzRuntime, AppleVzRuntimeConfig, BalloonConfig,
     CloudRuntimePolicy, ContainerRuntime, ContainerRuntimeConfig, ControlTransport, CrunRuntime,
-    CrunRuntimeConfig, DEFAULT_DRAIN_CONCURRENCY, DormantFsHandler, FirecrackerRuntime,
-    FirecrackerRuntimeConfig, GVisorNetworkMode, GVisorPlatform, GVisorRuntime,
+    CrunRuntimeConfig, DEFAULT_DRAIN_CONCURRENCY, DEFAULT_PEER_MAX_CONCURRENCY, DormantFsHandler,
+    FirecrackerRuntime, FirecrackerRuntimeConfig, GVisorNetworkMode, GVisorPlatform, GVisorRuntime,
     GVisorRuntimeConfig, GoldenBakeRequest, HostMemoryInfo, HostPreset, HugePagesConfig,
     InMemoryRuntime, InMemoryRuntimeConfig, IsolateEngineKind, IsolateRuntime,
     IsolateRuntimeConfig, LinuxNamespaceConfig, LinuxNamespaceRuntime, LoopbackNode,
     MAX_DRAIN_CONCURRENCY, MacosVmSlotCoordinator, ManagedRuntime, NodeShard, OvercommitConfig,
+    PeerClientConfig, PeerFallbackBackend, PeerHintDirectory, PeerServerConfig,
     PreemptionProbeChain, PreemptionSeverity, RuntimeBackendKind, RuntimeSelection,
     SandboxTelemetrySnapshot, ShardedWorkerConfig, WorkerPollRequest, WorkerPollResponse,
     WslRuntime, WslRuntimeConfig, auto_worker_concurrency, auto_worker_shards, detect_host_memory,
     detect_local_host_memory_mib, probe_host_runtime_report, probe_lazy_memory_capabilities,
     reattach_sharded_sandboxes, require_firecracker_host, run_sharded_worker,
+    start_peer_artifact_server,
 };
 #[cfg(test)]
 use mabox_node::{CheckpointRef, RuntimeControl};
@@ -380,6 +382,7 @@ impl ControlTransport for HttpControlTransport {
             active_ingress_sandboxes: request.active_ingress_sandboxes,
             recent_activity_sandboxes: request.recent_activity_sandboxes,
             cached_artifacts: request.cached_artifacts,
+            peer_advertise_addr: request.peer_advertise_addr,
             release_id: request.release_id,
             agent_version: request.agent_version,
             supported_compat_classes: request.supported_compat_classes,
@@ -572,6 +575,75 @@ impl ControlTransport for HttpControlTransport {
         self.post_event_json("/v1/node/emergency-checkpoint".to_owned(), body)
             .await
     }
+
+    async fn post_emergency_checkpoint_returning(
+        &self,
+        report: mabox_control::EmergencyCheckpointReport,
+    ) -> Result<Option<mabox_node::PeerHandoffStatus>, String> {
+        let body = EmergencyCheckpointRequest {
+            report,
+            registration_token: self.registration_token.clone(),
+        };
+        let mut client = self
+            .event_template
+            .clone_disconnected_with_timeout(CONTROL_IO_TIMEOUT);
+        tokio::task::spawn_blocking(move || {
+            let val = client
+                .post_value("/v1/node/emergency-checkpoint", &body)
+                .map_err(|error| error.to_string())?;
+            Ok(parse_peer_handoff_status_json(&val))
+        })
+        .await
+        .map_err(|error| format!("emergency checkpoint worker task failed: {error}"))?
+    }
+
+    async fn get_sandbox_handoff_status(
+        &self,
+        tenant: String,
+        sandbox: String,
+    ) -> Result<Option<mabox_node::PeerHandoffStatus>, String> {
+        let mut client = self
+            .event_template
+            .clone_disconnected_with_timeout(CONTROL_IO_TIMEOUT);
+        let body = serde_json::json!({
+            "tenant": tenant,
+            "sandbox": sandbox,
+            "registration_token": self.registration_token,
+        });
+        tokio::task::spawn_blocking(move || {
+            let val = client
+                .post_value("/v1/node/handoff-status", &body)
+                .map_err(|error| error.to_string())?;
+            Ok(parse_peer_handoff_status_json(&val))
+        })
+        .await
+        .map_err(|error| format!("sandbox handoff poll task failed: {error}"))?
+    }
+}
+
+fn parse_peer_handoff_status_json(val: &Value) -> Option<mabox_node::PeerHandoffStatus> {
+    let observed = match val.get("observed").and_then(Value::as_str)? {
+        "creating" | "Creating" => mabox_core::SandboxState::Creating,
+        "running" | "Running" => mabox_core::SandboxState::Running,
+        "paused" | "Paused" => mabox_core::SandboxState::Paused,
+        "stopping" | "Stopping" => mabox_core::SandboxState::Stopping,
+        "stopped" | "Stopped" => mabox_core::SandboxState::Stopped,
+        "failed" | "Failed" => mabox_core::SandboxState::Failed,
+        _ => return None,
+    };
+    let assigned_node = val
+        .get("assigned_node")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let runtime_generation = val
+        .get("runtime_generation")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    Some(mabox_node::PeerHandoffStatus {
+        observed,
+        assigned_node,
+        runtime_generation,
+    })
 }
 
 #[allow(
@@ -595,6 +667,8 @@ fn build_control_backend_runtime(
     shared_tap_pool: Option<mabox_node::TapSlotPool>,
     shared_upload_manager: Option<mabox_node::SnapshotUploadManager>,
     shared_macos_slots: Option<Arc<MacosVmSlotCoordinator>>,
+    peer_hints: Option<PeerHintDirectory>,
+    peer_client_config: Option<PeerClientConfig>,
 ) -> Result<
     (
         ManagedRuntime,
@@ -666,7 +740,11 @@ fn build_control_backend_runtime(
                     ),
                 ))
             } else {
-                ManagedRuntime::Firecracker(Box::new(runtime_from_env(config)?))
+                ManagedRuntime::Firecracker(Box::new(runtime_from_env_with_peers(
+                    config,
+                    peer_hints,
+                    peer_client_config,
+                )?))
             };
             Ok((runtime, profiles, overcommit, None))
         }
@@ -1114,6 +1192,25 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(MacosVmSlotCoordinator::new(max_slots))
     });
 
+    let peer_auth_token = env::var("MABOX_PEER_AUTH_TOKEN")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .or_else(|| registration_token.clone());
+    let peer_listen_addr = env::var("MABOX_PEER_LISTEN_ADDR")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    let peer_advertise_addr_env =
+        mabox_control::normalize_peer_advertise_addr(env::var("MABOX_PEER_ADVERTISE_ADDR").ok());
+    let peer_hints = PeerHintDirectory::default();
+    let peer_tls_client = load_peer_tls_client_config()?;
+    let peer_client_config = PeerClientConfig {
+        auth_token: peer_auth_token.clone(),
+        tls_client_config: peer_tls_client,
+        ..PeerClientConfig::default()
+    };
+
     let (first_runtime, profiles, overcommit, fallback_memory_mib) = build_control_backend_runtime(
         backend_kind,
         &host_report,
@@ -1130,6 +1227,8 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         None,
         None,
         shared_macos_slots.clone(),
+        Some(peer_hints.clone()),
+        Some(peer_client_config.clone()),
     )?;
     // Share ONE initialized LayerStore (and its single GcsObjectStore Tokio runtime,
     // `known_remote`, `verified_cache`, and `lazy_memory_cache`), ONE node-wide
@@ -1183,11 +1282,69 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
             shared_tap_pool.clone(),
             shared_upload_manager.clone(),
             shared_macos_slots.clone(),
+            Some(peer_hints.clone()),
+            Some(peer_client_config.clone()),
         )?;
         shard_vec.push(Arc::new(tokio::sync::Mutex::new(LoopbackNode::new(
             mabox_node::NodeAgent::new(rt),
         ))));
     }
+    let (_peer_server_handle, peer_advertise_addr) = if let Some(listen_addr) = peer_listen_addr {
+        if let Some(storage) = shared_storage.clone() {
+            let (tls_server_config, tls_client_auth_required) = load_peer_tls_server_config()?;
+            let max_concurrent_transfers = env::var("MABOX_PEER_MAX_CONCURRENCY")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(DEFAULT_PEER_MAX_CONCURRENCY);
+            let max_bandwidth_bytes_per_sec = env::var("MABOX_PEER_MAX_BANDWIDTH_MIB_S")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&v| v > 0)
+                .map(|mib_s| mib_s.saturating_mul(1024 * 1024));
+            let allow_insecure_no_auth = !cloud_only
+                && parse_bool_env_default(
+                    env::var("MABOX_PEER_ALLOW_INSECURE_NO_AUTH")
+                        .ok()
+                        .as_deref(),
+                    false,
+                );
+            let handle = start_peer_artifact_server(
+                Arc::new(storage),
+                PeerServerConfig {
+                    listen_addr: listen_addr.clone(),
+                    auth_token: peer_auth_token.clone(),
+                    tls_server_config,
+                    tls_client_auth_required,
+                    allow_insecure_no_auth,
+                    max_concurrent_transfers,
+                    max_bandwidth_bytes_per_sec,
+                    ..PeerServerConfig::default()
+                },
+            )?;
+            let derived_advertise = peer_advertise_addr_env
+                .or_else(|| (!handle.addr().ip().is_unspecified()).then(|| handle.base_url()));
+            tracing::info!(
+                listen_addr = %handle.addr(),
+                advertise_addr = ?derived_advertise,
+                max_concurrent_transfers,
+                max_bandwidth_bytes_per_sec = ?max_bandwidth_bytes_per_sec,
+                node_id = %node_id,
+                pool = %node_pool,
+                "mabox-node-agent Peer CAS server listening"
+            );
+            (Some(handle), derived_advertise)
+        } else {
+            tracing::warn!(
+                listen_addr = %listen_addr,
+                runtime = ?backend_kind,
+                "MABOX_PEER_LISTEN_ADDR ignored because runtime backend has no shared LayerStore"
+            );
+            (None, peer_advertise_addr_env)
+        }
+    } else {
+        (None, peer_advertise_addr_env)
+    };
     let node_metrics = Arc::new(mabox_node::NodeMetrics::new());
     let _metrics_server_handle = if let Some(raw_addr) = env::var("MABOX_NODE_METRICS_ADDR")
         .ok()
@@ -1381,6 +1538,21 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
     let isolation_classes = vec![backend_kind.isolation_class()];
     let capabilities = backend_kind.default_capabilities(capacity_gpus > 0);
     let trusted_tenant_scope = cloud_runtime_policy.trusted_tenant_scope;
+    let checkpoint_on_shutdown =
+        parse_bool_env_default(env::var("MABOX_SHUTDOWN_CHECKPOINT").ok().as_deref(), true);
+    let drain_strategy = mabox_control::DrainStrategy::from_env_or_checkpoint_flag(
+        env::var("MABOX_DRAIN_STRATEGY").ok().as_deref(),
+        checkpoint_on_shutdown,
+    );
+    let drain_handoff_timeout = env::var("MABOX_DRAIN_HANDOFF_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .map(Duration::from_secs);
+    let allowed_rootfs_dirs = mabox_control::parse_allowed_rootfs_dirs(
+        env::var("MABOX_ALLOWED_ROOTFS_DIRS").ok().as_deref(),
+    )
+    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
     let worker_config = ShardedWorkerConfig {
         node_id,
         pool: node_pool,
@@ -1401,6 +1573,7 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         local_gc_interval,
         cloud_only,
         cloud_artifact_rootfs,
+        allowed_rootfs_dirs,
         profiles,
         log_prefix: "mabox-node-agent",
         on_sandbox_started: None,
@@ -1415,6 +1588,11 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         preserved_sandboxes: reattached_sandboxes,
         handover_flag: Some(Arc::clone(&handover_flag)),
         preserve_on_shutdown: reattach_enabled,
+        checkpoint_on_shutdown,
+        drain_strategy: Some(drain_strategy),
+        drain_handoff_timeout,
+        peer_advertise_addr,
+        peer_hints: Some(peer_hints),
         metrics: Some(node_metrics),
         isolation_classes,
         capabilities,
@@ -1475,6 +1653,7 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
     }
     tracing::info!(
         checkpointed = report.checkpointed,
+        peer_handed_off = report.peer_handed_off,
         destroyed = report.destroyed,
         failed = report.failed,
         "mabox-node-agent shutdown drain completed"
@@ -1791,6 +1970,8 @@ struct NodePollRequest {
     recent_activity_sandboxes: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     cached_artifacts: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    peer_advertise_addr: Option<String>,
     #[serde(skip_serializing_if = "String::is_empty")]
     release_id: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -2933,8 +3114,73 @@ fn runtime_config(
     Ok(config)
 }
 
+fn env_non_empty_path(name: &str) -> Option<PathBuf> {
+    env::var_os(name)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn load_peer_tls_server_config() -> Result<(Option<Arc<rustls::ServerConfig>>, bool), io::Error> {
+    let cert_file = env_non_empty_path("MABOX_PEER_TLS_CERT_FILE");
+    let key_file = env_non_empty_path("MABOX_PEER_TLS_KEY_FILE");
+    let client_ca_file = env_non_empty_path("MABOX_PEER_TLS_CLIENT_CA_FILE");
+    match (cert_file, key_file) {
+        (None, None) => Ok((None, false)),
+        (Some(cert_file), Some(key_file)) => {
+            let client_auth_required = client_ca_file.is_some();
+            let opts = mabox_control::TlsServerOptions {
+                cert_file,
+                key_file,
+                client_ca_file,
+                allow_unauthenticated_clients: false,
+            };
+            let cfg = mabox_control::build_rustls_server_config(&opts)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+            Ok((Some(cfg), client_auth_required))
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "MABOX_PEER_TLS_CERT_FILE and MABOX_PEER_TLS_KEY_FILE must both be set",
+        )),
+    }
+}
+
+fn load_peer_tls_client_config() -> Result<Option<Arc<rustls::ClientConfig>>, io::Error> {
+    let ca_file = env_non_empty_path("MABOX_PEER_TLS_CA_FILE")
+        .or_else(|| env_non_empty_path("MABOX_TLS_CA_FILE"));
+    let client_cert_file = env_non_empty_path("MABOX_PEER_TLS_CLIENT_CERT_FILE")
+        .or_else(|| env_non_empty_path("MABOX_TLS_CLIENT_CERT_FILE"));
+    let client_key_file = env_non_empty_path("MABOX_PEER_TLS_CLIENT_KEY_FILE")
+        .or_else(|| env_non_empty_path("MABOX_TLS_CLIENT_KEY_FILE"));
+    if ca_file.is_none() && client_cert_file.is_none() && client_key_file.is_none() {
+        return Ok(None);
+    }
+    if client_cert_file.is_some() != client_key_file.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "MABOX_PEER_TLS_CLIENT_CERT_FILE and MABOX_PEER_TLS_CLIENT_KEY_FILE must both be set",
+        ));
+    }
+    let opts = mabox_control::TlsClientOptions {
+        ca_file,
+        client_cert_file,
+        client_key_file,
+    };
+    let cfg = mabox_control::build_rustls_client_config(&opts)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+    Ok(Some(cfg))
+}
+
 fn runtime_from_env(
     config: FirecrackerRuntimeConfig,
+) -> Result<FirecrackerRuntime, Box<dyn std::error::Error>> {
+    runtime_from_env_with_peers(config, None, None)
+}
+
+fn runtime_from_env_with_peers(
+    config: FirecrackerRuntimeConfig,
+    peer_hints: Option<PeerHintDirectory>,
+    peer_client_config: Option<PeerClientConfig>,
 ) -> Result<FirecrackerRuntime, Box<dyn std::error::Error>> {
     let backend = env::var("MABOX_STORAGE_BACKEND").unwrap_or_else(|_| "local".to_owned());
     let endpoint = env::var("MABOX_OBJECT_STORE_ENDPOINT").ok();
@@ -2948,7 +3194,13 @@ fn runtime_from_env(
         endpoint.as_deref(),
         provider.as_deref(),
     )?;
-    runtime_from_storage_backend(config, &backend, endpoint.as_deref())
+    runtime_from_storage_backend_with_peers(
+        config,
+        &backend,
+        endpoint.as_deref(),
+        peer_hints,
+        peer_client_config,
+    )
 }
 
 fn validate_storage_config(
@@ -2957,34 +3209,44 @@ fn validate_storage_config(
     endpoint: Option<&str>,
     provider: Option<&str>,
 ) -> Result<(), io::Error> {
-    if !cloud_only {
-        return Ok(());
-    }
-    if backend != "object" {
-        return Err(io::Error::new(
+    match backend {
+        "local" => Ok(()),
+        "object" => {
+            let endpoint = endpoint.filter(|v| !v.trim().is_empty()).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "MABOX_OBJECT_STORE_ENDPOINT is required when MABOX_STORAGE_BACKEND=object",
+                )
+            })?;
+            if let Some(root) = endpoint.strip_prefix("file://") {
+                let trimmed = root.trim();
+                let path = std::path::Path::new(trimmed);
+                if trimmed.is_empty()
+                    || !(path.is_absolute() || trimmed.starts_with('/'))
+                    || path
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "file:// MABOX_OBJECT_STORE_ENDPOINT must be a normalized absolute path",
+                    ));
+                }
+                return Ok(());
+            }
+            if cloud_only && !matches!(provider, Some("gcs" | "s3" | "oss")) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "remote object store requires MABOX_OBJECT_STORE_PROVIDER=gcs, s3, or oss",
+                ));
+            }
+            Ok(())
+        }
+        other => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "cloud-only worker requires MABOX_STORAGE_BACKEND=object",
-        ));
+            format!("unsupported MABOX_STORAGE_BACKEND value: {other}"),
+        )),
     }
-    if endpoint.is_none_or(str::is_empty) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "cloud-only worker requires MABOX_OBJECT_STORE_ENDPOINT",
-        ));
-    }
-    if endpoint.is_some_and(|value| value.starts_with("file://")) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "cloud-only worker requires a remote object-store endpoint",
-        ));
-    }
-    if !matches!(provider, Some("gcs" | "s3" | "oss")) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "cloud-only worker requires MABOX_OBJECT_STORE_PROVIDER=gcs, s3, or oss",
-        ));
-    }
-    Ok(())
 }
 
 fn validated_spec(
@@ -3002,10 +3264,14 @@ fn validated_spec(
         .as_deref()
         .and_then(|name| profiles.get(name))
         .and_then(|profile| profile.rootfs_ref.as_deref());
+    let allowed_dirs = mabox_control::parse_allowed_rootfs_dirs(
+        env::var("MABOX_ALLOWED_ROOTFS_DIRS").ok().as_deref(),
+    )
+    .map_err(|error| error.to_string())?;
     let allowed_template_cas = request.spec.policy.template.is_some()
         && mabox_storage::parse_cas_ref(&spec.image_ref).is_some_and(|r| r.is_ok());
     if !allowed_template_cas {
-        validate_cloud_image_ref(&spec.image_ref, cloud_only, profile_rootfs)?;
+        validate_cloud_image_ref(&spec.image_ref, cloud_only, profile_rootfs, &allowed_dirs)?;
     }
     Ok(spec)
 }
@@ -3014,6 +3280,7 @@ fn validate_cloud_image_ref(
     image_ref: &str,
     cloud_only: bool,
     profile_rootfs: Option<&str>,
+    allowed_rootfs_dirs: &[PathBuf],
 ) -> Result<(), String> {
     if !cloud_only {
         return Ok(());
@@ -3023,24 +3290,49 @@ fn validate_cloud_image_ref(
         image_ref.trim().to_ascii_lowercase().as_str(),
         "macos" | "macos://default"
     );
+    let allowed_dir = mabox_control::is_path_in_allowed_rootfs_dirs(image_ref, allowed_rootfs_dirs);
     if image_ref == expected
         || profile_rootfs.is_some_and(|allowed| image_ref == allowed)
         || allowed_controlled_macos
+        || allowed_dir
     {
         return Ok(());
     }
     Err(format!(
-        "cloud-only worker accepts only controlled artifact rootfs {expected} or an allowlisted profile rootfs"
+        "cloud-only worker accepts only controlled artifact rootfs {expected}, an allowlisted profile/directory rootfs, or a Ready template CAS rootfs"
     ))
 }
 
+#[cfg(test)]
 fn runtime_from_storage_backend(
     config: FirecrackerRuntimeConfig,
     backend: &str,
     endpoint: Option<&str>,
 ) -> Result<FirecrackerRuntime, Box<dyn std::error::Error>> {
+    runtime_from_storage_backend_with_peers(config, backend, endpoint, None, None)
+}
+
+#[allow(clippy::too_many_lines)]
+fn runtime_from_storage_backend_with_peers(
+    config: FirecrackerRuntimeConfig,
+    backend: &str,
+    endpoint: Option<&str>,
+    peer_hints: Option<PeerHintDirectory>,
+    peer_client_config: Option<PeerClientConfig>,
+) -> Result<FirecrackerRuntime, Box<dyn std::error::Error>> {
     match backend {
-        "local" => Ok(FirecrackerRuntime::new(config)),
+        "local" => {
+            if let Some(hints) = peer_hints {
+                let peer_backend = Arc::new(PeerFallbackBackend::new(
+                    None,
+                    hints,
+                    peer_client_config.unwrap_or_default(),
+                )) as Arc<dyn mabox_storage::ArtifactBackend>;
+                Ok(FirecrackerRuntime::new_with_backend(config, peer_backend))
+            } else {
+                Ok(FirecrackerRuntime::new(config))
+            }
+        }
         "object" => {
             let endpoint = endpoint.ok_or_else(|| {
                 io::Error::new(
@@ -3049,8 +3341,10 @@ fn runtime_from_storage_backend(
                 )
             })?;
             let backend = if let Some(root) = endpoint.strip_prefix("file://") {
+                // Keep `put` durable while skipping redundant `fsync` on local
+                // cache hydration from shared POSIX stores (3FS/CPFS/Lustre/NFS).
                 Arc::new(
-                    ObjectArtifactBackend::new(FilesystemObjectStore::new(root))
+                    ObjectArtifactBackend::new(FilesystemObjectStore::new_local_fast(root))
                         .with_positive_existence_cache(),
                 ) as Arc<dyn mabox_storage::ArtifactBackend>
             } else {
@@ -3125,7 +3419,19 @@ fn runtime_from_storage_backend(
                     }
                 }
             };
-            Ok(FirecrackerRuntime::new_with_backend(config, backend))
+            let effective_backend = if let Some(hints) = peer_hints {
+                Arc::new(PeerFallbackBackend::new(
+                    Some(backend),
+                    hints,
+                    peer_client_config.unwrap_or_default(),
+                )) as Arc<dyn mabox_storage::ArtifactBackend>
+            } else {
+                backend
+            };
+            Ok(FirecrackerRuntime::new_with_backend(
+                config,
+                effective_backend,
+            ))
         }
         other => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -3504,7 +3810,7 @@ fn build_template_cli() -> Result<(), Box<dyn std::error::Error>> {
 fn print_help() {
     println!(
         "mabox-node-agent\n\n  preflight            Check mandatory Firecracker host capabilities\n  probe                Report Firecracker and local container capabilities as JSON\n  serve-stdio          Apply newline-delimited JSON commands\n  serve-framed-stdio   Apply length-delimited native node frames\n  serve-tcp            Listen for length-delimited native node frames\n  serve-control        Poll the native control server and apply commands\n  bake-golden          Cold-boot baseline VM, bake read-only Golden Snapshot, emit RuntimeProfile JSON\n\nEnvironment for serve modes\n  MABOX_RUNTIME (default firecracker; local non-cloud serve-control also accepts auto, container, in-memory)\n  MABOX_CONTAINER_ENGINE (optional docker or podman executable for container runtime)\n  MABOX_LOCAL_DEFAULT_IMAGE (default alpine:3.20 when mapping /rootfs.ext4 in container runtime)\n  MABOX_FIRECRACKER_BIN\n  MABOX_KERNEL_IMAGE\n  MABOX_STATE_DIR (default /var/lib/mabox)\n  MABOX_NODE_ADDR (serve-tcp default 0.0.0.0:9090)\n  MABOX_CONTROL_ENDPOINT (serve-control, http://host:port)\n  MABOX_NODE_ID (serve-control default node-agent)\n  MABOX_CAPACITY_MEMORY_MIB (auto-detected from /proc/meminfo when unset)\n  MABOX_CONTROL_POLL_MS (serve-control base poll interval, default 500)\n  MABOX_CONTROL_IDLE_POLL_MAX_MS (serve-control adaptive idle backoff cap, default 5000)\n  MABOX_CONTROL_LONG_POLL_MS (long-poll wait_ms sent to control server, default 25000; set 0 for scale-to-zero idle backoff)\n  MABOX_CONTROL_ACTIVE_LONG_POLL_MS (adaptive long-poll wait_ms while sandboxes are running when MABOX_CONTROL_LONG_POLL_MS=0, default 25000; 0 disables)\n  MABOX_CONTROL_ACTIVE_GRACE_MS (grace window before reverting to idle backoff after last active sandbox, default 60000)\n  MABOX_NODE_SHARDS (consistent-hash shard count, auto-derived as (nproc/6).clamp(4,32) when unset)\n  MABOX_NODE_CONCURRENCY (lifecycle concurrency budget, auto-derived as (nproc/2).clamp(8,64) when unset)\n  MABOX_HOST_PRESET (semantic host preset: balanced [default], agent-density, or ci-dedicated; explicit env vars override preset defaults)\n  MABOX_HUGE_PAGES (optional host default hugetlbfs setting: none or 2M; defaults to 2M under ci-dedicated)\n  MABOX_LOCAL_GC_INTERVAL_SECS (periodic local LayerStore GC interval, default 600; 0 disables)\n  MABOX_HOT_CACHE_MIB (node-local hot CAS cache capacity in MiB, auto-derived as min(25% avail disk, 32 GiB) when unset)\n  MABOX_WARM_CACHE_MIB (node-local warm CAS cache capacity in MiB, auto-derived as min(50% avail disk, 96 GiB) when unset)\n  MABOX_CHECKPOINT_TIMING (emit checkpoint phase timings when set)\n  MABOX_OBJECT_STORE_COMPRESSION (set false or none to disable zstd transport)\n  MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES (default 4096)\n  MABOX_OBJECT_STORE_COMPRESSION_LEVEL (default 3)\n  MABOX_OBJECT_STORE_PRECOMPRESS_IMPORT (opt in to prepared zstd during CAS import)\n  MABOX_INCREMENTAL_SNAPSHOTS (Firecracker diff snapshots after the first full snapshot, default true)\n  MABOX_EVICT_ON_PAUSE (terminate paused VM and delete local disk after checkpoint commit, default false)\n  MABOX_UFFD_LAZY_MEMORY (serve restored VM memory lazily via built-in userfaultfd server when supported, default true)\n  MABOX_PREFER_SHARED_LOCAL_MEMORY (map local full/Golden Snapshot memory via MAP_PRIVATE File page-cache sharing across VMs instead of private UFFDIO_COPY pages, default true)\n  MABOX_UFFD_PREFETCH_PAGES (contiguous pages prefetched per UFFD fault, default 16, range 1..=64)\n  MABOX_CHUNKED_LAZY_MEMORY (publish seekable 256 KiB chunked memory blobs for cross-node Range-GET UFFD, default true)\n  MABOX_CHUNKED_LAZY_ROOTFS (publish seekable 256 KiB chunked rootfs indices for cross-node ublk lazy rootfs, default true with remote storage)\n  MABOX_UBLK_LAZY_ROOTFS (mount remote chunked rootfs via Linux /dev/ublkb<id> CoW without full rootfs download on cold nodes, default true with remote storage)\n  MABOX_REMOTE_PREFETCH_CHUNKS (logical look-ahead chunks coalesced per cold-node Range-GET miss, default 16)
-  MABOX_REMOTE_EAGER_PREFETCH_MIB (compressed MiB eagerly streamed in parallel during cold-node remote lazy restore, default 64; 0 disables)\n  MABOX_MAX_MEMORY_LAYERS (max incremental memory layers before automatic compaction, default 8; 0 or none disables)\n  MABOX_CPU_OVERCOMMIT_RATIO (CPU oversubscription multiplier >= 1.0, default 1.0)\n  MABOX_MEMORY_OVERCOMMIT_RATIO (memory oversubscription multiplier >= 1.0, default 1.0)\n  MABOX_MEMORY_RESERVE_MIB (physical host RAM reserved before memory overcommit, default 512)\n  MABOX_MEMORY_MAX_UTILIZATION_PCT (hard physical RAM watermark 1..=99 that soft-cordons and rejects launches; default 85 when memory overcommit > 1.0)\n  MABOX_CPU_MAX_UTILIZATION_PCT (optional hard physical CPU watermark 1..=99 that locally soft-cordons capacity to 0; default 0 = governed by control-plane scheduler/autoscaler)\n  MABOX_BALLOON_RECLAIM_THRESHOLD_PCT (soft physical RAM watermark 1..=99 that proactively inflates virtio-balloon; default 75 when memory overcommit > 1.0)\n  MABOX_PROXY_AUDIT (emit built-in vsock egress proxy JSON audit events when set)\n  MABOX_PROFILES_JSON (optional JSON overlay of workload trimming RuntimeProfile entries)\n  MABOX_BALLOON_MIB (optional Firecracker virtio-balloon target size in MiB)\n  MABOX_FREE_PAGE_REPORTING (enable virtio-balloon free page reporting when true)\n  MABOX_LAZY_MEMORY_SOCKET (optional node-local shared ublk provider socket)\n  MABOX_LAZY_MEMORY_TIMEOUT_MS (lazy provider request timeout, default 1000)\n  MABOX_TLS_CERT_FILE / MABOX_TLS_KEY_FILE / MABOX_TLS_CLIENT_CA_FILE (native rustls TLS/mTLS for serve-tcp)\n  MABOX_TLS_CA_FILE / MABOX_TLS_CLIENT_CERT_FILE / MABOX_TLS_CLIENT_KEY_FILE (native rustls TLS/mTLS client for serve-control)\n  MABOX_TAP_NETWORKING (enable built-in virtio-net/TAP + nftables L3 CIDR firewalling when true; default false/air-gapped)\n  MABOX_TAP_SUBNET / MABOX_TAP_DNS / MABOX_TAP_UPSTREAM_IFACE / MABOX_TAP_MTU / MABOX_TAP_NAT / MABOX_TAP_RX_RATE_MIB_S / MABOX_TAP_TX_RATE_MIB_S\n  MABOX_ASYNC_VOLUME_SYNC (stage durable RW volume locally via CoW rename and publish CAS asynchronously; default false, enabled per-profile on ci-runner)\n  MABOX_PIN_PHYSICAL_CORES (pin Firecracker vCPUs onto distinct physical host CPU cores tpc=1 and set smt=false; default false)\n  MABOX_PREEMPTION_PROBES (cloud-agnostic preemption probe list: comma-separated file,gcp,aws,azure,http or auto)\n  MABOX_PREEMPTING_FILE / MABOX_PREEMPTION_HTTP_URL / MABOX_PREEMPTION_HTTP_HEADER / MABOX_GCP_PREEMPTION_PROBE / MABOX_AWS_PREEMPTION_PROBE / MABOX_AZURE_PREEMPTION_PROBE\n  MABOX_DRAIN_CONCURRENCY (bounded parallel shard drain concurrency on shutdown/preemption, default 8, range 1..=64)"
+  MABOX_REMOTE_EAGER_PREFETCH_MIB (compressed MiB eagerly streamed in parallel during cold-node remote lazy restore, default 64; 0 disables)\n  MABOX_MAX_MEMORY_LAYERS (max incremental memory layers before automatic compaction, default 8; 0 or none disables)\n  MABOX_CPU_OVERCOMMIT_RATIO (CPU oversubscription multiplier >= 1.0, default 1.0)\n  MABOX_MEMORY_OVERCOMMIT_RATIO (memory oversubscription multiplier >= 1.0, default 1.0)\n  MABOX_MEMORY_RESERVE_MIB (physical host RAM reserved before memory overcommit, default 512)\n  MABOX_MEMORY_MAX_UTILIZATION_PCT (hard physical RAM watermark 1..=99 that soft-cordons and rejects launches; default 85 when memory overcommit > 1.0)\n  MABOX_CPU_MAX_UTILIZATION_PCT (optional hard physical CPU watermark 1..=99 that locally soft-cordons capacity to 0; default 0 = governed by control-plane scheduler/autoscaler)\n  MABOX_BALLOON_RECLAIM_THRESHOLD_PCT (soft physical RAM watermark 1..=99 that proactively inflates virtio-balloon; default 75 when memory overcommit > 1.0)\n  MABOX_PROXY_AUDIT (emit built-in vsock egress proxy JSON audit events when set)\n  MABOX_PROFILES_JSON (optional JSON overlay of workload trimming RuntimeProfile entries)\n  MABOX_BALLOON_MIB (optional Firecracker virtio-balloon target size in MiB)\n  MABOX_FREE_PAGE_REPORTING (enable virtio-balloon free page reporting when true)\n  MABOX_LAZY_MEMORY_SOCKET (optional node-local shared ublk provider socket)\n  MABOX_LAZY_MEMORY_TIMEOUT_MS (lazy provider request timeout, default 1000)\n  MABOX_TLS_CERT_FILE / MABOX_TLS_KEY_FILE / MABOX_TLS_CLIENT_CA_FILE (native rustls TLS/mTLS for serve-tcp)\n  MABOX_TLS_CA_FILE / MABOX_TLS_CLIENT_CERT_FILE / MABOX_TLS_CLIENT_KEY_FILE (native rustls TLS/mTLS client for serve-control)\n  MABOX_TAP_NETWORKING (enable built-in virtio-net/TAP + nftables L3 CIDR firewalling when true; default false/air-gapped)\n  MABOX_TAP_SUBNET / MABOX_TAP_DNS / MABOX_TAP_UPSTREAM_IFACE / MABOX_TAP_MTU / MABOX_TAP_NAT / MABOX_TAP_RX_RATE_MIB_S / MABOX_TAP_TX_RATE_MIB_S\n  MABOX_ASYNC_VOLUME_SYNC (stage durable RW volume locally via CoW rename and publish CAS asynchronously; default false, enabled per-profile on ci-runner)\n  MABOX_PIN_PHYSICAL_CORES (pin Firecracker vCPUs onto distinct physical host CPU cores tpc=1 and set smt=false; default false)\n  MABOX_PREEMPTION_PROBES (cloud-agnostic preemption probe list: comma-separated file,gcp,aws,azure,http or auto)\n  MABOX_PREEMPTING_FILE / MABOX_PREEMPTION_HTTP_URL / MABOX_PREEMPTION_HTTP_HEADER / MABOX_GCP_PREEMPTION_PROBE / MABOX_AWS_PREEMPTION_PROBE / MABOX_AZURE_PREEMPTION_PROBE\n  MABOX_PEER_LISTEN_ADDR / MABOX_PEER_ADVERTISE_ADDR / MABOX_PEER_AUTH_TOKEN / MABOX_PEER_MAX_CONCURRENCY / MABOX_PEER_MAX_BANDWIDTH_MIB_S / MABOX_PEER_TLS_* (authenticated read-only intra-cluster Peer CAS server & 3-tier fallback)\n  MABOX_DRAIN_STRATEGY (peer | remote | destroy; default remote when MABOX_SHUTDOWN_CHECKPOINT=true else destroy)\n  MABOX_DRAIN_HANDOFF_TIMEOUT_SECS (grace window for peer-based drain handoff before fallback, default 30)\n  MABOX_DRAIN_CONCURRENCY (bounded parallel shard drain concurrency on shutdown/preemption, default 8, range 1..=64)"
     );
 }
 
@@ -3777,7 +4083,7 @@ mod tests {
             runtime_from_storage_backend(config(), "object", Some("file:///tmp/mabox-remote"),)
                 .is_ok()
         );
-        assert!(validate_storage_config(true, "local", None, None).is_err());
+        assert!(validate_storage_config(true, "local", None, None).is_ok());
         assert!(validate_storage_config(true, "object", None, Some("s3")).is_err());
         assert!(
             validate_storage_config(
@@ -3792,21 +4098,57 @@ mod tests {
             validate_storage_config(true, "object", Some("https://object"), Some("s3")).is_ok()
         );
         assert!(
-            validate_storage_config(true, "object", Some("file:///tmp/object"), Some("s3"))
-                .is_err()
+            validate_storage_config(true, "object", Some("file:///mnt/shared/mabox-cas"), None)
+                .is_ok()
         );
-        assert!(validate_cloud_image_ref("/etc/passwd", true, None).is_err());
-        assert!(validate_cloud_image_ref("/rootfs.ext4", true, None).is_ok());
+        assert!(
+            validate_storage_config(true, "object", Some("file://relative/path"), None).is_err()
+        );
+        assert!(validate_storage_config(true, "object", Some("file:///mnt/../etc"), None).is_err());
+        assert!(validate_storage_config(true, "unknown", None, None).is_err());
+        assert!(validate_cloud_image_ref("/etc/passwd", true, None, &[]).is_err());
+        assert!(validate_cloud_image_ref("/rootfs.ext4", true, None, &[]).is_ok());
         assert!(
             validate_cloud_image_ref(
                 "/artifacts/python.ext4",
                 true,
-                Some("/artifacts/python.ext4")
+                Some("/artifacts/python.ext4"),
+                &[]
             )
             .is_ok()
         );
         assert!(
-            validate_cloud_image_ref("/etc/passwd", true, Some("/artifacts/python.ext4")).is_err()
+            validate_cloud_image_ref("/etc/passwd", true, Some("/artifacts/python.ext4"), &[])
+                .is_err()
+        );
+        let allowed_dirs = mabox_control::parse_allowed_rootfs_dirs(Some("/mnt/shared/images"))
+            .expect("parse allowed dirs");
+        assert!(
+            validate_cloud_image_ref(
+                "/mnt/shared/images/task-001.ext4",
+                true,
+                None,
+                &allowed_dirs
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_cloud_image_ref(
+                "/mnt/shared/images/../secret.ext4",
+                true,
+                None,
+                &allowed_dirs
+            )
+            .is_err()
+        );
+        assert!(
+            validate_cloud_image_ref(
+                "/mnt/shared/images-evil/task.ext4",
+                true,
+                None,
+                &allowed_dirs
+            )
+            .is_err()
         );
         assert_eq!(parse_uffd_prefetch_pages(None), 16);
         assert_eq!(parse_uffd_prefetch_pages(Some("0")), 16);
@@ -3871,6 +4213,7 @@ MemAvailable:   12000000 kB
             active_ingress_sandboxes: Vec::new(),
             recent_activity_sandboxes: Vec::new(),
             cached_artifacts: Vec::new(),
+            peer_advertise_addr: None,
             release_id: String::new(),
             agent_version: String::new(),
             supported_compat_classes: Vec::new(),
@@ -4198,6 +4541,7 @@ MemAvailable:   12000000 kB
             active_ingress_sandboxes: vec!["sb-vnc".to_owned()],
             recent_activity_sandboxes: vec!["sb-exec".to_owned()],
             cached_artifacts: vec!["cp:tmpl-py-v1/golden-v1".to_owned()],
+            peer_advertise_addr: Some("http://10.0.0.2:9201".to_owned()),
             release_id: String::new(),
             agent_version: String::new(),
             supported_compat_classes: Vec::new(),

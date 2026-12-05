@@ -15,6 +15,8 @@ google-cloud-gax = "1.15"
 papaya = "0.2"
 reflink-copy = "0.1"
 ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tar = "0.4"

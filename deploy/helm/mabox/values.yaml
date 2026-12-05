@@ -25,6 +25,10 @@ control:
   terminationGracePeriodSeconds: 45
   drainPreStopMs: 5000
   drainTimeoutMs: 25000
+  # Migration transport for rebalance/defrag: "auto" (prefers peer when both
+  # source and target advertise peerTransfer endpoints in the same pool),
+  # "peer" (zero-OSS peer-only), or "remote" (always route via object storage).
+  migrationTransport: "auto"
   autoMigrate: true
   # ADR-014 cloud isolation tier admission (fail-closed default: micro_vm only).
   isolation:
@@ -169,6 +173,22 @@ node:
       limits:
         cpu: 500m
         memory: 512Mi
+  # Optional intra-cluster read-only Peer CAS transfer (Local NVMe -> Peer -> Remote).
+  # Enables cross-node template launches, LocalOnly checkpoint forks, and UFFD
+  # Range fetches over east-west networking without remote object-store writes.
+  peerTransfer:
+    enabled: false
+    port: 9201
+    # Optional explicit advertise URL (e.g., "https://..."). When omitted and
+    # enabled=true, defaults to "http://$(MABOX_POD_IP):<port>".
+    advertiseAddr: ""
+    maxConcurrency: 16
+    maxBandwidthMibPerSec: 0
+  # Graceful drain strategy on SIGTERM / Spot preemption: "" (inherit legacy
+  # MABOX_SHUTDOWN_CHECKPOINT default), "peer" (zero-OSS peer handoff with
+  # remote fallback if configured), "remote", or "destroy".
+  drainStrategy: ""
+  drainHandoffTimeoutSecs: 30
   privileged: true
   allowPrivilegeEscalation: true
   terminationGracePeriodSeconds: 120
@@ -201,6 +221,10 @@ artifacts:
   mode: hostPath
   mountPath: /opt/mabox/artifacts
   rootfsMountPath: /rootfs.ext4
+  # Optional comma-separated allowlisted absolute directory prefixes for
+  # pre-built `.ext4` rootfs images on local NVMe or shared POSIX mounts
+  # (e.g., "/mnt/shared/images,/artifacts/rootfs").
+  allowedRootfsDirs: ""
   files:
     firecracker: firecracker
     kernel: vmlinux

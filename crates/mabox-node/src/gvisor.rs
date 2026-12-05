@@ -1889,6 +1889,8 @@ mod tests {
         let cp = CheckpointRef {
             id: "cp-1".to_owned(),
             source_sandbox: Some(sb1.as_str().to_owned()),
+            local_only: false,
+            eager_handoff: false,
         };
         rt.snapshot(&sb1, &cp).expect("snapshot");
         rt.destroy(&sb1).expect("destroy");

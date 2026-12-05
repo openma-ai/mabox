@@ -316,6 +316,9 @@ ENVIRONMENT VARIABLES:
     MABOX_AUTOSCALER_SCALE_UP_UTILIZATION_PCT Proactive utilization watermark (default: 80; 0 disables)
     MABOX_AUTOSCALER_SCALE_UP_ON_OVERCOMMIT  Scale up when nodes enter mild overcommit sponge (default: true)
     MABOX_AUTOSCALER_ENABLE_REBALANCE        Evacuate pressured/preempting (and in sponge mode, overcommitted) nodes (default: true)
+    MABOX_AUTOSCALER_ENABLE_DEFRAG           Consolidate low-utilization nodes (default: true)
+    MABOX_AUTOSCALER_DISABLE_REBALANCE_POOLS Comma-separated worker pools where rebalance is disabled
+    MABOX_AUTOSCALER_DISABLE_DEFRAG_POOLS    Comma-separated worker pools where defrag is disabled
     MABOX_AUTOSCALER_MAX_HOST_MEMORY_USED_PCT Host RAM pressure threshold for rebalance/scale-up (default: 80)
     MABOX_AUTOSCALER_DRY_RUN                 Log actions without mutating worker hosts (default: false)
     MABOX_WORKER_DRIVER                      Cloud-agnostic driver: auto | http | static | gce | none (default: auto)

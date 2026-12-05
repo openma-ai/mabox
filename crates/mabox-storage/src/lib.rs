@@ -8,6 +8,7 @@
 pub mod compat;
 pub mod dormant;
 pub mod ext4_reader;
+pub mod peer;
 pub mod upload_queue;
 pub use compat::{
     DEFAULT_RETAINED_RUNTIME_SLOTS, RuntimeArtifactSlot, RuntimeCompatFingerprint,
@@ -20,6 +21,10 @@ pub use dormant::{
     OCI_WHITEOUT_PREFIX, normalize_dormant_segments,
 };
 pub use ext4_reader::{Ext4DirEntry, Ext4Error, Ext4FileData, Ext4Reader, Ext4Stat};
+pub use peer::{
+    PeerClientConfig, PeerFallbackBackend, PeerHintDirectory, PeerTransferStatsSnapshot,
+    normalize_peer_url,
+};
 pub use upload_queue::{
     CheckpointLocalCommit, CheckpointUploadConfig, CheckpointUploadManager,
     CheckpointUploadOutcome, DEFAULT_SNAPSHOT_UPLOAD_CONCURRENCY, MAX_SNAPSHOT_UPLOAD_CONCURRENCY,
@@ -901,38 +906,28 @@ impl LazyChunkedMemory {
             claimed,
             committed_count: 0,
         };
-        let wire_bytes =
-            self.remote
-                .fetch_blob_range(&self.chunked_blob_digest, batch_offset, batch_len)?;
-        let wire_len = u64::try_from(wire_bytes.len())
-            .map_err(|_| StorageError::Backend("remote range response length overflow".into()))?;
-        if wire_len != batch_len {
-            return Err(StorageError::Backend(format!(
-                "remote range fetch returned {wire_len} bytes, expected {batch_len}"
-            )));
-        }
+        let mut decoded_chunks: Vec<(usize, Vec<u8>)> = Vec::with_capacity(claimed.len());
+        let _wire_bytes = self.remote.fetch_blob_range_verified(
+            &self.chunked_blob_digest,
+            batch_offset,
+            batch_len,
+            &mut |wire_bytes| {
+                decoded_chunks = decode_and_verify_batch_chunks(
+                    &self.chunks,
+                    claimed,
+                    batch_offset,
+                    batch_len,
+                    wire_bytes,
+                )?;
+                Ok(())
+            },
+        )?;
         self.remote_range_fetches.fetch_add(1, Ordering::Relaxed);
         self.remote_bytes_fetched
             .fetch_add(batch_len, Ordering::Relaxed);
 
         let chunk_size = u64::from(self.chunk_bytes);
-        let mut decompressor: Option<zstd::bulk::Decompressor<'static>> = None;
-
-        for &idx in claimed {
-            let chunk = &self.chunks[idx];
-            let rel_start = usize::try_from(chunk.blob_offset - batch_offset)
-                .map_err(|_| StorageError::Backend("chunk relative offset overflow".into()))?;
-            let blob_len = usize::try_from(chunk.blob_len)
-                .map_err(|_| StorageError::Backend("chunk blob length overflow".into()))?;
-            let slice = wire_bytes
-                .get(rel_start..rel_start + blob_len)
-                .ok_or_else(|| {
-                    StorageError::Backend(format!(
-                        "coalesced range buffer missing slice for chunk {idx}"
-                    ))
-                })?;
-            let raw = decode_and_verify_seekable_chunk(chunk, idx, slice, &mut decompressor)?;
-
+        for (idx, raw) in decoded_chunks {
             let chunk_raw_offset = (idx as u64) * chunk_size;
             self.write_cache_at(chunk_raw_offset, &raw)?;
             self.chunk_states[idx].store(CHUNK_READY, Ordering::Release);
@@ -1156,38 +1151,28 @@ impl LazyChunkedMemory {
             claimed,
             committed_count: 0,
         };
-        let wire_bytes =
-            self.remote
-                .fetch_blob_range(&self.chunked_blob_digest, batch_offset, batch_len)?;
-        let wire_len = u64::try_from(wire_bytes.len())
-            .map_err(|_| StorageError::Backend("remote range response length overflow".into()))?;
-        if wire_len != batch_len {
-            return Err(StorageError::Backend(format!(
-                "remote range fetch returned {wire_len} bytes, expected {batch_len}"
-            )));
-        }
+        let mut decoded_chunks: Vec<(usize, Vec<u8>)> = Vec::with_capacity(claimed.len());
+        let _wire_bytes = self.remote.fetch_blob_range_verified(
+            &self.chunked_blob_digest,
+            batch_offset,
+            batch_len,
+            &mut |wire_bytes| {
+                decoded_chunks = decode_and_verify_batch_chunks(
+                    &self.chunks,
+                    claimed,
+                    batch_offset,
+                    batch_len,
+                    wire_bytes,
+                )?;
+                Ok(())
+            },
+        )?;
         self.remote_range_fetches.fetch_add(1, Ordering::Relaxed);
         self.remote_bytes_fetched
             .fetch_add(batch_len, Ordering::Relaxed);
 
         let chunk_size = u64::from(self.chunk_bytes);
-        let mut decompressor: Option<zstd::bulk::Decompressor<'static>> = None;
-
-        for &idx in claimed {
-            let chunk = &self.chunks[idx];
-            let rel_start = usize::try_from(chunk.blob_offset - batch_offset)
-                .map_err(|_| StorageError::Backend("chunk relative offset overflow".into()))?;
-            let blob_len = usize::try_from(chunk.blob_len)
-                .map_err(|_| StorageError::Backend("chunk blob length overflow".into()))?;
-            let slice = wire_bytes
-                .get(rel_start..rel_start + blob_len)
-                .ok_or_else(|| {
-                    StorageError::Backend(format!(
-                        "coalesced range buffer missing slice for chunk {idx}"
-                    ))
-                })?;
-            let raw = decode_and_verify_seekable_chunk(chunk, idx, slice, &mut decompressor)?;
-
+        for (idx, raw) in decoded_chunks {
             let chunk_raw_offset = (idx as u64) * chunk_size;
             self.write_cache_at(chunk_raw_offset, &raw)?;
             self.chunk_states[idx].store(CHUNK_READY, Ordering::Release);
@@ -1205,6 +1190,41 @@ impl LazyChunkedMemory {
         }
         Ok(())
     }
+}
+
+fn decode_and_verify_batch_chunks(
+    chunks: &[SeekableMemoryChunk],
+    claimed: &[usize],
+    batch_offset: u64,
+    batch_len: u64,
+    wire_bytes: &[u8],
+) -> Result<Vec<(usize, Vec<u8>)>, StorageError> {
+    let wire_len = u64::try_from(wire_bytes.len())
+        .map_err(|_| StorageError::Backend("remote range response length overflow".into()))?;
+    if wire_len != batch_len {
+        return Err(StorageError::Backend(format!(
+            "remote range fetch returned {wire_len} bytes, expected {batch_len}"
+        )));
+    }
+    let mut decompressor: Option<zstd::bulk::Decompressor<'static>> = None;
+    let mut decoded = Vec::with_capacity(claimed.len());
+    for &idx in claimed {
+        let chunk = &chunks[idx];
+        let rel_start = usize::try_from(chunk.blob_offset - batch_offset)
+            .map_err(|_| StorageError::Backend("chunk relative offset overflow".into()))?;
+        let blob_len = usize::try_from(chunk.blob_len)
+            .map_err(|_| StorageError::Backend("chunk blob length overflow".into()))?;
+        let slice = wire_bytes
+            .get(rel_start..rel_start + blob_len)
+            .ok_or_else(|| {
+                StorageError::Backend(format!(
+                    "coalesced range buffer missing slice for chunk {idx}"
+                ))
+            })?;
+        let raw = decode_and_verify_seekable_chunk(chunk, idx, slice, &mut decompressor)?;
+        decoded.push((idx, raw.into_owned()));
+    }
+    Ok(decoded)
 }
 
 fn decode_and_verify_seekable_chunk<'a>(
@@ -1540,16 +1560,80 @@ pub enum DiskCloneMode {
     Reflink,
     /// Full byte copy fallback when the filesystem does not support reflinks.
     Copy,
+    /// Cross-filesystem or non-reflink userspace block-level `CoW` via `mabox-ublk`
+    /// (`pread` on immutable POSIX base + local sparse `NVMe` delta overlay).
+    UblkCow,
 }
 
 impl DiskCloneMode {
-    /// Returns the canonical telemetry label (`"reflink"` or `"copy"`).
+    /// Returns the canonical telemetry label (`"reflink"`, `"copy"`, or `"ublk_cow"`).
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Reflink => "reflink",
             Self::Copy => "copy",
+            Self::UblkCow => "ublk_cow",
         }
+    }
+}
+
+/// Automatic writable clone capability selection result.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WritableCloneStrategy {
+    /// Same-filesystem `FICLONE` / APFS `clonefile` O(1) reflink.
+    Reflink,
+    /// Cross-filesystem (or non-reflink) `mabox-ublk` read-write `CoW` block device.
+    UblkCow,
+    /// Local cached copy into `NVMe` + local `FICLONE` reflink fallback when `ublk` is unavailable.
+    CachedCopyThenReflink,
+}
+
+/// Returns `Some(true)` if `source` and `destination` (or `destination`'s nearest
+/// existing ancestor) reside on the same POSIX filesystem (`st_dev`), `Some(false)`
+/// if they reside on distinct filesystems, or `None` when device identity cannot be
+/// determined (e.g., non-Unix platforms or missing source).
+#[must_use]
+pub fn same_filesystem(source: &Path, destination: &Path) -> Option<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let src_dev = fs::metadata(source).ok()?.dev();
+        let mut dst_probe = destination;
+        loop {
+            if let Ok(meta) = fs::metadata(dst_probe) {
+                return Some(src_dev == meta.dev());
+            }
+            dst_probe = dst_probe.parent()?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (source, destination);
+        None
+    }
+}
+
+/// Selects the optimal writable rootfs clone strategy for `(base_source, destination)`
+/// given whether Linux `/dev/ublk-control` is available:
+/// 1. Same filesystem -> [`WritableCloneStrategy::Reflink`] (`FICLONE` / APFS `clonefile`).
+/// 2. Cross-filesystem + `ublk_available` -> [`WritableCloneStrategy::UblkCow`] (zero full-file copy,
+///    zero writes back to the read-only POSIX mount).
+/// 3. Cross-filesystem without `ublk` -> [`WritableCloneStrategy::CachedCopyThenReflink`].
+#[must_use]
+pub fn select_writable_clone_strategy(
+    base_source: &Path,
+    destination: &Path,
+    ublk_available: bool,
+) -> WritableCloneStrategy {
+    match same_filesystem(base_source, destination) {
+        Some(false) => {
+            if ublk_available {
+                WritableCloneStrategy::UblkCow
+            } else {
+                WritableCloneStrategy::CachedCopyThenReflink
+            }
+        }
+        Some(true) | None => WritableCloneStrategy::Reflink,
     }
 }
 
@@ -1560,21 +1644,37 @@ pub struct DiskCloneOutcome {
     pub bytes: u64,
 }
 
+/// Materialized writable rootfs handle returned by [`WritableCloneBackend::clone_writable_for_sandbox`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WritableLayerHandle {
+    /// Block device path (`/dev/ublkb<id>`) or regular file path attached to the microVM.
+    pub path: PathBuf,
+    pub outcome: DiskCloneOutcome,
+    /// When backed by a `mabox-ublk` `CoW` overlay, the path to the per-sandbox sparse delta file.
+    pub cow_overlay_path: Option<PathBuf>,
+    /// Read-only base path backing a `CoW` overlay (when applicable).
+    pub cow_base_path: Option<PathBuf>,
+}
+
 /// Lock-free telemetry counters for writable rootfs clone operations.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DiskCloneStatsSnapshot {
     pub reflink_hits: u64,
     pub copy_fallbacks: u64,
+    pub ublk_cow_hits: u64,
     pub reflink_bytes: u64,
     pub copy_bytes: u64,
+    pub ublk_cow_bytes: u64,
 }
 
 #[derive(Debug, Default)]
 struct DiskCloneStats {
     reflink_hits: AtomicU64,
     copy_fallbacks: AtomicU64,
+    ublk_cow_hits: AtomicU64,
     reflink_bytes: AtomicU64,
     copy_bytes: AtomicU64,
+    ublk_cow_bytes: AtomicU64,
 }
 
 impl DiskCloneStats {
@@ -1589,6 +1689,11 @@ impl DiskCloneStats {
                 self.copy_fallbacks.fetch_add(1, Ordering::Relaxed);
                 self.copy_bytes.fetch_add(outcome.bytes, Ordering::Relaxed);
             }
+            DiskCloneMode::UblkCow => {
+                self.ublk_cow_hits.fetch_add(1, Ordering::Relaxed);
+                self.ublk_cow_bytes
+                    .fetch_add(outcome.bytes, Ordering::Relaxed);
+            }
         }
     }
 
@@ -1596,14 +1701,17 @@ impl DiskCloneStats {
         DiskCloneStatsSnapshot {
             reflink_hits: self.reflink_hits.load(Ordering::Relaxed),
             copy_fallbacks: self.copy_fallbacks.load(Ordering::Relaxed),
+            ublk_cow_hits: self.ublk_cow_hits.load(Ordering::Relaxed),
             reflink_bytes: self.reflink_bytes.load(Ordering::Relaxed),
             copy_bytes: self.copy_bytes.load(Ordering::Relaxed),
+            ublk_cow_bytes: self.ublk_cow_bytes.load(Ordering::Relaxed),
         }
     }
 }
 
 /// Pluggable block/filesystem copy-on-write backend for materializing private
-/// writable rootfs files from immutable CAS base images.
+/// writable rootfs files from immutable base images (CAS blobs or read-only
+/// cross-FS POSIX `.ext4` files).
 #[allow(clippy::missing_errors_doc)]
 pub trait WritableCloneBackend: Send + Sync + fmt::Debug {
     /// Clones `base_source` into a private writable file at `destination`.
@@ -1616,13 +1724,129 @@ pub trait WritableCloneBackend: Send + Sync + fmt::Debug {
         destination: &Path,
         sync: bool,
     ) -> Result<DiskCloneOutcome, StorageError>;
+
+    /// Materializes a private writable rootfs handle for `sandbox_id` from
+    /// `base_source`, optionally returning a live `mabox-ublk` block device
+    /// path instead of copying across filesystems.
+    fn clone_writable_for_sandbox(
+        &self,
+        sandbox_id: &str,
+        base_source: &Path,
+        destination: &Path,
+        sync: bool,
+    ) -> Result<WritableLayerHandle, StorageError> {
+        let _ = sandbox_id;
+        let outcome = self.clone_writable(base_source, destination, sync)?;
+        Ok(WritableLayerHandle {
+            path: destination.to_path_buf(),
+            outcome,
+            cow_overlay_path: None,
+            cow_base_path: None,
+        })
+    }
+
+    /// Exports coalesced dirty `(offset_bytes, length_bytes)` extents for an
+    /// active `CoW` block device so snapshot/checkpoint creation can pack only
+    /// modified blocks without reading the full base image.
+    fn export_cow_dirty_extents(
+        &self,
+        _writable_path: &Path,
+    ) -> Option<(PathBuf, Vec<(u64, u64)>)> {
+        None
+    }
+
+    /// Releases and cleans up an active `CoW` block device and its sparse
+    /// overlay file for `writable_path`. Returns `true` if a live device was released.
+    fn release_cow_device(&self, _writable_path: &Path) -> bool {
+        false
+    }
+
+    /// Number of currently mounted `CoW` block devices owned by this backend.
+    fn active_cow_device_count(&self) -> usize {
+        0
+    }
+}
+
+/// Caches one read-only cross-FS `.ext4` source into `cache_dir` atomically
+/// (zero writes to `base_source`) so subsequent sandboxes on the same node get
+/// O(1) local `FICLONE` reflinks when `/dev/ublk-control` is unavailable.
+///
+/// # Errors
+///
+/// Returns [`StorageError::Io`] if reading `base_source` or creating the cache
+/// file fails.
+pub fn ensure_cached_local_base_copy(
+    base_source: &Path,
+    cache_dir: &Path,
+) -> Result<PathBuf, StorageError> {
+    let canonical = fs::canonicalize(base_source).unwrap_or_else(|_| base_source.to_path_buf());
+    let meta = fs::metadata(&canonical).map_err(StorageError::Io)?;
+    let size = meta.len();
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
+        .map_or(0_u128, |d| d.as_nanos());
+
+    let mut hasher = Sha256::new();
+    hasher.update(canonical.to_string_lossy().as_bytes());
+    hasher.update(b":");
+    hasher.update(&size.to_le_bytes());
+    hasher.update(b":");
+    hasher.update(&mtime_nanos.to_le_bytes());
+    let key = hex_encode(&hasher.finalize());
+
+    fs::create_dir_all(cache_dir).map_err(StorageError::Io)?;
+    let cached_path = cache_dir.join(format!("{key}.ext4"));
+    if let Ok(existing) = fs::metadata(&cached_path)
+        && existing.is_file()
+        && existing.len() == size
+    {
+        return Ok(cached_path);
+    }
+
+    let tmp_path = temp_sibling(&cached_path);
+    let copy_res = (|| -> io::Result<()> {
+        let mut src = File::open(&canonical)?;
+        let mut dst = File::create(&tmp_path)?;
+        io::copy(&mut src, &mut dst)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = dst.metadata()?.permissions();
+            perms.set_mode(0o444);
+            fs::set_permissions(&tmp_path, perms)?;
+        }
+        fs::rename(&tmp_path, &cached_path)?;
+        Ok(())
+    })();
+    if let Err(err) = copy_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(StorageError::Io(err));
+    }
+    Ok(cached_path)
 }
 
 /// Default [`WritableCloneBackend`] that attempts kernel `FICLONE` / APFS
-/// `clonefile` first and falls back to `fs::copy` only on unsupported or
-/// cross-device filesystems.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ReflinkWritableCloneBackend;
+/// `clonefile` first and falls back to `fs::copy` (or cached local copy + local
+/// `FICLONE` when `cache_dir` is configured) on unsupported or cross-device
+/// filesystems.
+#[derive(Clone, Debug, Default)]
+pub struct ReflinkWritableCloneBackend {
+    cross_fs_cache_dir: Option<PathBuf>,
+}
+
+impl ReflinkWritableCloneBackend {
+    /// Creates a reflink clone backend with an optional local `NVMe` cache directory
+    /// used to stage cross-FS read-only bases once so subsequent sandboxes clone
+    /// in O(1) via local `FICLONE`.
+    #[must_use]
+    pub fn with_cross_fs_cache_dir(cache_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            cross_fs_cache_dir: Some(cache_dir.into()),
+        }
+    }
+}
 
 impl WritableCloneBackend for ReflinkWritableCloneBackend {
     fn clone_writable(
@@ -1639,7 +1863,14 @@ impl WritableCloneBackend for ReflinkWritableCloneBackend {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(StorageError::Io(error)),
         }
-        let (mode, bytes) = match reflink_copy::reflink(base_source, destination) {
+        let effective_source = if same_filesystem(base_source, destination) == Some(false)
+            && let Some(cache_dir) = &self.cross_fs_cache_dir
+        {
+            ensure_cached_local_base_copy(base_source, cache_dir)?
+        } else {
+            base_source.to_path_buf()
+        };
+        let (mode, bytes) = match reflink_copy::reflink(&effective_source, destination) {
             Ok(()) => {
                 let bytes = fs::metadata(destination).map_err(StorageError::Io)?.len();
                 (DiskCloneMode::Reflink, bytes)
@@ -1656,7 +1887,7 @@ impl WritableCloneBackend for ReflinkWritableCloneBackend {
             }
             Err(_) => {
                 let _ = fs::remove_file(destination);
-                let bytes = fs::copy(base_source, destination).map_err(StorageError::Io)?;
+                let bytes = fs::copy(&effective_source, destination).map_err(StorageError::Io)?;
                 (DiskCloneMode::Copy, bytes)
             }
         };
@@ -1691,6 +1922,80 @@ impl WritableCloneBackend for ReflinkWritableCloneBackend {
     }
 }
 
+/// Attempts an instant kernel copy-on-write reflink (`FICLONE` / APFS `clonefile`)
+/// WITHOUT falling back to a full byte copy. Returns `Ok(Some(outcome))` on
+/// success, `Ok(None)` when the underlying filesystem does not support reflinks
+/// or `base_source` and `destination` span different filesystems (`EXDEV`), and
+/// `Err` on permission/missing-source errors.
+///
+/// # Errors
+///
+/// Returns [`StorageError::Io`] on fatal filesystem errors.
+pub fn try_reflink_only(
+    base_source: &Path,
+    destination: &Path,
+    sync: bool,
+) -> Result<Option<DiskCloneOutcome>, StorageError> {
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent).map_err(StorageError::Io)?;
+    }
+    match fs::remove_file(destination) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(StorageError::Io(error)),
+    }
+    match reflink_copy::reflink(base_source, destination) {
+        Ok(()) => {
+            let bytes = fs::metadata(destination).map_err(StorageError::Io)?.len();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = fs::metadata(destination)
+                    .map_err(StorageError::Io)?
+                    .permissions();
+                if perms.mode() & 0o777 != 0o600 {
+                    perms.set_mode(0o600);
+                    fs::set_permissions(destination, perms).map_err(StorageError::Io)?;
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let mut perms = fs::metadata(destination)
+                    .map_err(StorageError::Io)?
+                    .permissions();
+                if perms.readonly() {
+                    perms.set_readonly(false);
+                    fs::set_permissions(destination, perms).map_err(StorageError::Io)?;
+                }
+            }
+            if sync {
+                File::open(destination)
+                    .map_err(StorageError::Io)?
+                    .sync_all()
+                    .map_err(StorageError::Io)?;
+            }
+            Ok(Some(DiskCloneOutcome {
+                mode: DiskCloneMode::Reflink,
+                bytes,
+            }))
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::AlreadyExists
+            ) =>
+        {
+            Err(StorageError::Io(error))
+        }
+        Err(_) => {
+            let _ = fs::remove_file(destination);
+            Ok(None)
+        }
+    }
+}
+
 /// Clones `source` to `destination` using OS copy-on-write (`clonefile` on
 /// APFS, `FICLONE` on XFS/Btrfs, block clone on `ReFS`) and falls back to a
 /// regular copy only when the filesystem does not support reflinks.
@@ -1700,7 +2005,7 @@ impl WritableCloneBackend for ReflinkWritableCloneBackend {
 /// Returns [`StorageError`] when `source` cannot be read or `destination`
 /// cannot be created.
 pub fn clone_file_cow(source: &Path, destination: &Path) -> Result<DiskCloneOutcome, StorageError> {
-    ReflinkWritableCloneBackend.clone_writable(source, destination, false)
+    ReflinkWritableCloneBackend::default().clone_writable(source, destination, false)
 }
 
 /// Attempts a zero-copy `O(1)` directory `CoW` clone (`clonefile(2)` on macOS
@@ -3709,6 +4014,13 @@ impl<S> ObjectArtifactBackend<S> {
 /// Artifact operations required by a node-local cache and checkpoint runtime.
 #[allow(clippy::missing_errors_doc)]
 pub trait ArtifactBackend: Send + Sync + fmt::Debug {
+    /// Returns `true` when this backend accepts durable remote writes (`publish_*`,
+    /// `remove_*`, remote GC). Read-only peer-fallback backends without an upstream
+    /// remote object store return `false`.
+    fn supports_remote_writes(&self) -> bool {
+        true
+    }
+
     /// Publishes a content-addressed blob.
     fn publish_blob(&self, digest: &Digest, source: &Path) -> Result<BlobRef, StorageError>;
 
@@ -3745,6 +4057,24 @@ pub trait ArtifactBackend: Send + Sync + fmt::Debug {
     ) -> Result<Vec<u8>, StorageError> {
         let _ = (digest, offset, length);
         Err(StorageError::Backend("range fetch not supported".into()))
+    }
+
+    /// Fetches `length` bytes starting at `offset` from raw CAS blob `digest`
+    /// and invokes `verify` on the returned bytes before accepting them.
+    ///
+    /// Multi-source backends (such as [`PeerFallbackBackend`]) override this to
+    /// fail over automatically to the next peer or remote backend whenever a
+    /// peer serves corrupted chunk bytes.
+    fn fetch_blob_range_verified(
+        &self,
+        digest: &Digest,
+        offset: u64,
+        length: u64,
+        verify: &mut dyn FnMut(&[u8]) -> Result<(), StorageError>,
+    ) -> Result<Vec<u8>, StorageError> {
+        let bytes = self.fetch_blob_range(digest, offset, length)?;
+        verify(&bytes)?;
+        Ok(bytes)
     }
 
     /// Publishes an immutable checkpoint manifest.
@@ -4361,6 +4691,14 @@ struct RefIndex {
     blobs: BTreeMap<Digest, u64>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct MigrationPinLease {
+    sandbox_id: String,
+    checkpoint_id: String,
+    expires_unix_ms: u64,
+    digests: Vec<Digest>,
+}
+
 /// Content-addressed immutable blobs with hot and warm local cache tiers.
 #[derive(Clone, Debug)]
 pub struct LayerStore {
@@ -4487,6 +4825,7 @@ impl LayerStore {
         let root = root.into();
         let (verified_cache, source_import_cache) = Self::load_verified_index(&root);
         let template_protected = Self::load_template_protected(&root);
+        let cross_fs_cache = root.join("cross-fs-cache");
         Self {
             root,
             config,
@@ -4499,7 +4838,9 @@ impl LayerStore {
             remote_prefetch_chunks: DEFAULT_REMOTE_PREFETCH_CHUNKS,
             remote_eager_prefetch_mib: 0,
             remote: None,
-            clone_backend: Arc::new(ReflinkWritableCloneBackend),
+            clone_backend: Arc::new(ReflinkWritableCloneBackend::with_cross_fs_cache_dir(
+                cross_fs_cache,
+            )),
             clone_stats: Arc::new(DiskCloneStats::default()),
             layout_ready: Arc::new(AtomicBool::new(false)),
             reflink_support: Arc::new(AtomicU8::new(0)),
@@ -4552,6 +4893,7 @@ impl LayerStore {
         let root = root.into();
         let (verified_cache, source_import_cache) = Self::load_verified_index(&root);
         let template_protected = Self::load_template_protected(&root);
+        let cross_fs_cache = root.join("cross-fs-cache");
         Self {
             root,
             config,
@@ -4564,7 +4906,9 @@ impl LayerStore {
             remote_prefetch_chunks: DEFAULT_REMOTE_PREFETCH_CHUNKS,
             remote_eager_prefetch_mib: 0,
             remote: Some(remote),
-            clone_backend: Arc::new(ReflinkWritableCloneBackend),
+            clone_backend: Arc::new(ReflinkWritableCloneBackend::with_cross_fs_cache_dir(
+                cross_fs_cache,
+            )),
             clone_stats: Arc::new(DiskCloneStats::default()),
             layout_ready: Arc::new(AtomicBool::new(false)),
             reflink_support: Arc::new(AtomicU8::new(0)),
@@ -4739,7 +5083,7 @@ impl LayerStore {
         &self,
         rootfs_digest: &Digest,
     ) -> Result<Option<RootfsChunkIndex>, StorageError> {
-        let Some(remote) = &self.remote else {
+        let Some(remote) = self.writable_remote() else {
             return Ok(None);
         };
         if !remote.supports_range_fetch() {
@@ -4987,6 +5331,7 @@ impl LayerStore {
         validate_component(sandbox_id)?;
         validate_component(checkpoint_id)?;
         self.ensure_layout()?;
+        let has_writable_remote = self.has_remote();
         let mut temp_cleanup = TempFileCleanup::default();
         let mut local_pins: Vec<Digest> = Vec::new();
 
@@ -4995,7 +5340,7 @@ impl LayerStore {
             let imported_writable =
                 self.import_cow_overlay_delta_unlocked(base, overlay_path, dirty_ranges)?;
             temp_cleanup.track(imported_writable.packed_precompressed_source.clone());
-            if self.remote.is_some()
+            if has_writable_remote
                 && let Some(packed) = imported_writable
                     .writable_delta
                     .as_ref()
@@ -5013,7 +5358,7 @@ impl LayerStore {
 
             let vm_state = self.put_immutable_file_unlocked_with_remote(snapshot_path, false)?;
             temp_cleanup.track(vm_state.precompressed_source.clone());
-            if self.remote.is_some() {
+            if has_writable_remote {
                 self.pin_upload_digests(std::slice::from_ref(&vm_state.blob.digest));
                 local_pins.push(vm_state.blob.digest.clone());
             }
@@ -5021,7 +5366,7 @@ impl LayerStore {
             let memory =
                 self.put_immutable_file_unlocked_with_options(memory_path, false, false)?;
             temp_cleanup.track(memory.precompressed_source.clone());
-            if self.remote.is_some() {
+            if has_writable_remote {
                 self.pin_upload_digests(std::slice::from_ref(&memory.blob.digest));
                 local_pins.push(memory.blob.digest.clone());
             }
@@ -5043,7 +5388,7 @@ impl LayerStore {
             let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
             write_atomic(&self.manifest_path(sandbox_id, checkpoint_id), &encoded)?;
 
-            let pending_upload = if self.remote.is_some() {
+            let pending_upload = if has_writable_remote {
                 let blobs = manifest_digests(&manifest);
                 self.pin_upload_digests(&blobs);
                 self.unpin_upload_digests(&local_pins);
@@ -5078,10 +5423,39 @@ impl LayerStore {
         })();
 
         drop(temp_cleanup);
-        if commit_res.is_err() && !local_pins.is_empty() && self.remote.is_some() {
+        if commit_res.is_err() && !local_pins.is_empty() && has_writable_remote {
             self.unpin_upload_digests(&local_pins);
         }
         commit_res
+    }
+
+    /// Returns the local filesystem path for immutable CAS blob `digest` if it
+    /// is currently resident in this node's local CAS (never hits peers/remote).
+    #[must_use]
+    pub fn local_object_path(&self, digest: &Digest) -> Option<PathBuf> {
+        let path = self.object_path(digest);
+        path.is_file().then_some(path)
+    }
+
+    /// Reads the raw JSON bytes of a checkpoint manifest strictly from this
+    /// node's local manifest directory (never hits peers/remote).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] on invalid path components or local I/O failure.
+    pub fn load_local_manifest_bytes(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        validate_component(sandbox_id)?;
+        validate_component(checkpoint_id)?;
+        let path = self.manifest_path(sandbox_id, checkpoint_id);
+        match fs::read(&path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(StorageError::Io(error)),
+        }
     }
 
     fn verified_index_path(root: &Path) -> PathBuf {
@@ -5257,10 +5631,10 @@ impl LayerStore {
             }
             Self::commit_object(&temp, &object)?;
         }
-        if publish_remote && let Some(remote) = &self.remote {
+        if publish_remote && let Some(remote) = self.writable_remote() {
             remote.publish_verified_blob(&digest, &object, bytes.len() as u64)?;
         }
-        if enforce_cache && (publish_remote || self.remote.is_none()) {
+        if enforce_cache && (publish_remote || !self.has_remote()) {
             self.promote_hot_with_protected(&digest, &[])?;
         } else {
             self.promote_hot_without_eviction(&digest)?;
@@ -5272,13 +5646,29 @@ impl LayerStore {
         })
     }
 
-    /// Imports a regular, non-symlink file into the CAS.
+    /// Imports a regular, non-symlink file into the CAS (and publishes it to the
+    /// configured remote backend when present).
     ///
     /// # Errors
     ///
     /// Returns an error when the source is not a regular file or import fails.
     pub fn put_file(&self, source: &Path) -> Result<BlobRef, StorageError> {
         self.put_file_unlocked(source)
+    }
+
+    /// Imports a regular, non-symlink file into the node-local CAS without
+    /// publishing it to any configured remote backend.
+    ///
+    /// Used on read-only launch paths (e.g., local static `/rootfs.ext4`) so
+    /// starting a sandbox never triggers implicit remote object-store writes.
+    /// If a remote checkpoint is later published, `commit_checkpoint` /
+    /// `publish_checkpoint_remote` uploads `base_layer` on demand.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the source is not a regular file or import fails.
+    pub fn put_file_local_only(&self, source: &Path) -> Result<BlobRef, StorageError> {
+        self.put_file_unlocked_with_remote(source, false)
     }
 
     fn put_file_unlocked(&self, source: &Path) -> Result<BlobRef, StorageError> {
@@ -5315,10 +5705,10 @@ impl LayerStore {
                     && self.verified_cache.pin().get(&entry.digest)
                         == Some(&VerifiedFingerprint::from_metadata(&obj_meta))
                 {
-                    if publish_remote && let Some(remote) = &self.remote {
+                    if publish_remote && let Some(remote) = self.writable_remote() {
                         remote.publish_verified_blob(&entry.digest, &object, entry.bytes)?;
                     }
-                    if publish_remote || self.remote.is_none() {
+                    if publish_remote || !self.has_remote() {
                         self.promote_hot_with_protected(&entry.digest, &[])?;
                     } else {
                         self.promote_hot_without_eviction(&entry.digest)?;
@@ -5402,10 +5792,10 @@ impl LayerStore {
             }
             Self::commit_object(&temp, &object)?;
         }
-        if publish_remote && let Some(remote) = &self.remote {
+        if publish_remote && let Some(remote) = self.writable_remote() {
             remote.publish_verified_blob(&digest, &object, bytes)?;
         }
-        if publish_remote || self.remote.is_none() {
+        if publish_remote || !self.has_remote() {
             self.promote_hot_with_protected(&digest, &[])?;
         } else {
             self.promote_hot_without_eviction(&digest)?;
@@ -5500,7 +5890,7 @@ impl LayerStore {
         // disks. The immutable object is still held open and uploaded before
         // its manifest is committed. Restore verifies the local copy and
         // refetches it from the remote CAS when a node reboot left it short.
-        if self.remote.is_none() {
+        if !self.has_remote() {
             input.sync_all().map_err(StorageError::Io)?;
         }
         let precompressed_source = if let Some(encoder) = encoder {
@@ -5527,7 +5917,7 @@ impl LayerStore {
             fs::create_dir_all(parent).map_err(StorageError::Io)?;
             match fs::hard_link(source, &object) {
                 Ok(()) => {
-                    if self.remote.is_none() {
+                    if !self.has_remote() {
                         sync_parent(&object)?;
                     }
                 }
@@ -5535,10 +5925,10 @@ impl LayerStore {
                 Err(_) => copy_atomic(source, &object)?,
             }
         }
-        if publish_remote && let Some(remote) = &self.remote {
+        if publish_remote && let Some(remote) = self.writable_remote() {
             remote.publish_verified_blob(&digest, &object, bytes)?;
         }
-        if publish_remote || self.remote.is_none() {
+        if publish_remote || !self.has_remote() {
             self.promote_hot_with_protected(&digest, &[])?;
         } else {
             self.promote_hot_without_eviction(&digest)?;
@@ -6460,15 +6850,196 @@ impl LayerStore {
         })
     }
 
-    /// Imports checkpoint files and atomically publishes one manifest.
+    /// Creates a private writable rootfs handle directly from any read-only
+    /// POSIX `.ext4` path (`base_source`) through the configured
+    /// [`WritableCloneBackend`]:
+    /// - Same-filesystem -> O(1) `FICLONE` / APFS reflink.
+    /// - Cross-filesystem + `mabox-ublk` -> zero-copy `ublk` `CoW` block device
+    ///   backed by `pread` on `base_source` and a local `NVMe` sparse delta overlay.
+    /// - Fallback without `ublk` -> atomic cached local copy + local `FICLONE`.
     ///
     /// # Errors
     ///
-    /// Returns an error when any input cannot be imported or the manifest fails.
-    /// Returns `true` when this store is backed by a remote [`ArtifactBackend`].
+    /// Returns [`StorageError`] if `sandbox_id` is invalid or materializing the
+    /// writable rootfs fails.
+    pub fn create_writable_layer_from_path(
+        &self,
+        sandbox_id: &str,
+        base_source: &Path,
+        sync: bool,
+    ) -> Result<WritableLayerHandle, StorageError> {
+        validate_component(sandbox_id)?;
+        let destination = self.writable_path(sandbox_id);
+        let handle = self.clone_backend.clone_writable_for_sandbox(
+            sandbox_id,
+            base_source,
+            &destination,
+            sync,
+        )?;
+        self.clone_stats.record(handle.outcome);
+        Ok(handle)
+    }
+
+    /// Ensures a cross-FS read-only `.ext4` file is cached locally under
+    /// `<storage_root>/cross-fs-cache/` (read-only copy; zero writes to `base_source`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Io`] on I/O failure.
+    pub fn ensure_cross_fs_cached_copy(&self, base_source: &Path) -> Result<PathBuf, StorageError> {
+        ensure_cached_local_base_copy(base_source, &self.root.join("cross-fs-cache"))
+    }
+
+    /// Returns `(overlay_path, dirty_extents)` if `writable_path` is backed by
+    /// an active `mabox-ublk` `CoW` block device.
+    #[must_use]
+    pub fn export_cow_dirty_extents(
+        &self,
+        writable_path: &Path,
+    ) -> Option<(PathBuf, Vec<(u64, u64)>)> {
+        self.clone_backend.export_cow_dirty_extents(writable_path)
+    }
+
+    /// Releases and cleans up any active `mabox-ublk` `CoW` block device and
+    /// sparse overlay associated with `writable_path`.
+    #[must_use]
+    pub fn release_writable_layer(&self, writable_path: &Path) -> bool {
+        self.clone_backend.release_cow_device(writable_path)
+    }
+
+    /// Returns the number of currently mounted `CoW` block devices owned by the
+    /// configured [`WritableCloneBackend`].
+    #[must_use]
+    pub fn active_cow_device_count(&self) -> usize {
+        self.clone_backend.active_cow_device_count()
+    }
+
+    /// Commits a checkpoint locally directly from a `mabox-ublk` `CoW` sparse
+    /// overlay's coalesced `dirty_ranges` without reading or copying the base
+    /// `.ext4` image. When `local_only` is `true` (or no writable remote store
+    /// is configured), skips remote upload WAL creation (zero OSS writes).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if identifiers are invalid or packing fails.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn commit_checkpoint_from_cow_extents_with_options(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        base: &BlobRef,
+        overlay_path: &Path,
+        dirty_ranges: &[(u64, u64)],
+        snapshot_path: &Path,
+        memory_path: &Path,
+        runtime_compat: Option<RuntimeCompatFingerprint>,
+        local_only: bool,
+    ) -> Result<CheckpointLocalCommit, StorageError> {
+        validate_component(sandbox_id)?;
+        validate_component(checkpoint_id)?;
+        self.ensure_layout()?;
+
+        let mut temp_cleanup = TempFileCleanup::default();
+        let mut local_pins: Vec<Digest> = Vec::new();
+        let enqueue_remote = !local_only && self.has_remote();
+
+        let commit_res = (|| -> Result<CheckpointLocalCommit, StorageError> {
+            let imported_writable =
+                self.import_cow_overlay_delta_unlocked(base, overlay_path, dirty_ranges)?;
+            temp_cleanup.track(imported_writable.packed_precompressed_source.clone());
+            if enqueue_remote
+                && let Some(packed) = imported_writable
+                    .writable_delta
+                    .as_ref()
+                    .and_then(|d| d.packed_blob.as_ref())
+            {
+                self.pin_upload_digests(std::slice::from_ref(&packed.digest));
+                local_pins.push(packed.digest.clone());
+            }
+
+            let vm_state = self.put_immutable_file_unlocked_with_remote(snapshot_path, false)?;
+            temp_cleanup.track(vm_state.precompressed_source.clone());
+            if enqueue_remote {
+                self.pin_upload_digests(std::slice::from_ref(&vm_state.blob.digest));
+                local_pins.push(vm_state.blob.digest.clone());
+            }
+
+            let memory =
+                self.put_immutable_file_unlocked_with_options(memory_path, false, false)?;
+            temp_cleanup.track(memory.precompressed_source.clone());
+            if enqueue_remote {
+                self.pin_upload_digests(std::slice::from_ref(&memory.blob.digest));
+                local_pins.push(memory.blob.digest.clone());
+            }
+
+            let manifest = CheckpointManifest {
+                schema_version: MANIFEST_SCHEMA_VERSION,
+                sandbox_id: sandbox_id.to_owned(),
+                checkpoint_id: checkpoint_id.to_owned(),
+                base_layer: base.clone(),
+                writable_layer: imported_writable.writable_layer,
+                writable_delta: imported_writable.writable_delta,
+                vm_state: vm_state.blob,
+                memory: memory.blob,
+                memory_chunk_index: None,
+                memory_layers: Vec::new(),
+                runtime_compat: runtime_compat.or_else(|| self.default_runtime_compat.clone()),
+                created_at_unix_ms: unix_now_ms(),
+            };
+            let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
+            write_atomic(&self.manifest_path(sandbox_id, checkpoint_id), &encoded)?;
+
+            let pending_upload = if enqueue_remote {
+                let blobs = manifest_digests(&manifest);
+                self.pin_upload_digests(&blobs);
+                self.unpin_upload_digests(&local_pins);
+                local_pins.clone_from(&blobs);
+                let writable_bytes = manifest
+                    .writable_delta
+                    .as_ref()
+                    .and_then(|d| d.packed_blob.as_ref())
+                    .map_or(0, |b| b.bytes);
+                let estimated_bytes = manifest
+                    .vm_state
+                    .bytes
+                    .saturating_add(manifest.memory.bytes)
+                    .saturating_add(writable_bytes);
+                let pending = PendingRemoteUpload {
+                    sandbox_id: sandbox_id.to_owned(),
+                    checkpoint_id: checkpoint_id.to_owned(),
+                    blobs,
+                    estimated_bytes,
+                    needs_memory_chunk_index: self.chunked_lazy_memory,
+                    enqueued_at_unix_ms: unix_now_ms(),
+                };
+                self.write_pending_remote_upload(&pending)?;
+                Some(pending)
+            } else {
+                None
+            };
+            Ok(CheckpointLocalCommit {
+                manifest,
+                pending_upload,
+            })
+        })();
+
+        drop(temp_cleanup);
+        if commit_res.is_err() && !local_pins.is_empty() && enqueue_remote {
+            self.unpin_upload_digests(&local_pins);
+        }
+        commit_res
+    }
+
+    fn writable_remote(&self) -> Option<&Arc<dyn ArtifactBackend>> {
+        self.remote
+            .as_ref()
+            .filter(|remote| remote.supports_remote_writes())
+    }
+
+    /// Returns `true` when this store is backed by a writable remote [`ArtifactBackend`].
     #[must_use]
     pub fn has_remote(&self) -> bool {
-        self.remote.is_some()
+        self.writable_remote().is_some()
     }
 
     /// Directory holding durable write-ahead records for checkpoints awaiting
@@ -6646,12 +7217,75 @@ impl LayerStore {
         memory_path: &Path,
         runtime_compat: Option<RuntimeCompatFingerprint>,
     ) -> Result<CheckpointLocalCommit, StorageError> {
+        self.commit_checkpoint_local_with_options(
+            sandbox_id,
+            checkpoint_id,
+            base_layer,
+            writable_rootfs,
+            snapshot_path,
+            memory_path,
+            runtime_compat,
+            true,
+        )
+    }
+
+    /// Commits a checkpoint strictly into node-local `NVMe` CAS without pinning
+    /// upload digests, writing a pending-upload WAL entry, or uploading to
+    /// `self.remote` (ephemeral / `LocalOnly` checkpoint durability).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if local CAS import or manifest persistence fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_checkpoint_local_only_with_compat(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        base_layer: &Digest,
+        writable_rootfs: &Path,
+        snapshot_path: &Path,
+        memory_path: &Path,
+        runtime_compat: Option<RuntimeCompatFingerprint>,
+    ) -> Result<CheckpointLocalCommit, StorageError> {
+        self.commit_checkpoint_local_with_options(
+            sandbox_id,
+            checkpoint_id,
+            base_layer,
+            writable_rootfs,
+            snapshot_path,
+            memory_path,
+            runtime_compat,
+            false,
+        )
+    }
+
+    /// Commits a checkpoint locally into immutable CAS and atomically persists
+    /// its manifest, optionally enqueueing async remote publication when
+    /// `publish_remote` is `true` and a remote backend is configured.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if local CAS import, manifest persistence, or
+    /// optional WAL persistence fails.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn commit_checkpoint_local_with_options(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        base_layer: &Digest,
+        writable_rootfs: &Path,
+        snapshot_path: &Path,
+        memory_path: &Path,
+        runtime_compat: Option<RuntimeCompatFingerprint>,
+        publish_remote: bool,
+    ) -> Result<CheckpointLocalCommit, StorageError> {
         validate_component(sandbox_id)?;
         validate_component(checkpoint_id)?;
+        let enqueue_remote = publish_remote && self.has_remote();
         let base = self.verify_unlocked(base_layer)?;
         let mut temp_cleanup = TempFileCleanup::default();
         let mut local_pins: Vec<Digest> = vec![base.digest.clone()];
-        if self.remote.is_some() {
+        if enqueue_remote {
             self.pin_upload_digests(std::slice::from_ref(&base.digest));
         }
 
@@ -6659,7 +7293,7 @@ impl LayerStore {
             let import_started_at = Instant::now();
             let imported_writable = self.import_writable_delta_unlocked(&base, writable_rootfs)?;
             temp_cleanup.track(imported_writable.packed_precompressed_source.clone());
-            if self.remote.is_some() {
+            if enqueue_remote {
                 let mut w_pins = vec![imported_writable.writable_layer.digest.clone()];
                 if let Some(packed) = imported_writable
                     .writable_delta
@@ -6681,7 +7315,7 @@ impl LayerStore {
             let vm_state_started_at = Instant::now();
             let vm_state = self.put_immutable_file_unlocked_with_remote(snapshot_path, false)?;
             temp_cleanup.track(vm_state.precompressed_source.clone());
-            if self.remote.is_some() {
+            if enqueue_remote {
                 self.pin_upload_digests(std::slice::from_ref(&vm_state.blob.digest));
                 local_pins.push(vm_state.blob.digest.clone());
             }
@@ -6696,7 +7330,7 @@ impl LayerStore {
             let memory =
                 self.put_immutable_file_unlocked_with_options(memory_path, false, false)?;
             temp_cleanup.track(memory.precompressed_source.clone());
-            if self.remote.is_some() {
+            if enqueue_remote {
                 self.pin_upload_digests(std::slice::from_ref(&memory.blob.digest));
                 local_pins.push(memory.blob.digest.clone());
             }
@@ -6707,6 +7341,23 @@ impl LayerStore {
                 memory_started_at.elapsed(),
             );
 
+            let memory_chunk_index = if !enqueue_remote && self.chunked_lazy_memory {
+                let chunk_started_at = Instant::now();
+                let index = self.build_memory_chunk_index_unlocked(
+                    &self.object_path(&memory.blob.digest),
+                    memory.blob.bytes,
+                )?;
+                emit_checkpoint_timing(
+                    sandbox_id,
+                    checkpoint_id,
+                    "memory_chunk_index",
+                    chunk_started_at.elapsed(),
+                );
+                Some(index)
+            } else {
+                None
+            };
+
             let manifest = CheckpointManifest {
                 schema_version: MANIFEST_SCHEMA_VERSION,
                 sandbox_id: sandbox_id.to_owned(),
@@ -6716,7 +7367,7 @@ impl LayerStore {
                 writable_delta: imported_writable.writable_delta,
                 vm_state: vm_state.blob,
                 memory: memory.blob,
-                memory_chunk_index: None,
+                memory_chunk_index,
                 memory_layers: Vec::new(),
                 runtime_compat: runtime_compat.or_else(|| self.default_runtime_compat.clone()),
                 created_at_unix_ms: unix_now_ms(),
@@ -6731,7 +7382,7 @@ impl LayerStore {
                 manifest_started_at.elapsed(),
             );
 
-            let pending_upload = if self.remote.is_some() {
+            let pending_upload = if enqueue_remote {
                 let blobs = manifest_digests(&manifest);
                 // Replace incremental in-flight pins with the exact canonical
                 // manifest digest pin set before writing the durable WAL entry.
@@ -6768,7 +7419,7 @@ impl LayerStore {
         })();
 
         drop(temp_cleanup);
-        if commit_res.is_err() && !local_pins.is_empty() && self.remote.is_some() {
+        if commit_res.is_err() && !local_pins.is_empty() && enqueue_remote {
             self.unpin_upload_digests(&local_pins);
         }
         commit_res
@@ -6827,8 +7478,80 @@ impl LayerStore {
         memory_diff_path: &Path,
         runtime_compat: Option<RuntimeCompatFingerprint>,
     ) -> Result<CheckpointLocalCommit, StorageError> {
+        self.commit_incremental_checkpoint_local_with_options(
+            sandbox_id,
+            checkpoint_id,
+            parent_sandbox_id,
+            parent_checkpoint_id,
+            base_layer,
+            writable_rootfs,
+            snapshot_path,
+            memory_diff_path,
+            runtime_compat,
+            true,
+        )
+    }
+
+    /// Commits an incremental `Diff` checkpoint strictly into node-local `NVMe`
+    /// CAS without pinning upload digests, writing a pending-upload WAL entry,
+    /// or uploading to `self.remote` (ephemeral / `LocalOnly` durability).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if parent verification, local import, or
+    /// manifest persistence fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_incremental_checkpoint_local_only_with_compat(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        parent_sandbox_id: &str,
+        parent_checkpoint_id: &str,
+        base_layer: &Digest,
+        writable_rootfs: &Path,
+        snapshot_path: &Path,
+        memory_diff_path: &Path,
+        runtime_compat: Option<RuntimeCompatFingerprint>,
+    ) -> Result<CheckpointLocalCommit, StorageError> {
+        self.commit_incremental_checkpoint_local_with_options(
+            sandbox_id,
+            checkpoint_id,
+            parent_sandbox_id,
+            parent_checkpoint_id,
+            base_layer,
+            writable_rootfs,
+            snapshot_path,
+            memory_diff_path,
+            runtime_compat,
+            false,
+        )
+    }
+
+    /// Commits an incremental `Diff` checkpoint locally into immutable CAS and
+    /// atomically persists its manifest, optionally enqueueing async remote
+    /// publication when `publish_remote` is `true` and a remote backend exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if parent verification, local import, or
+    /// optional WAL persistence fails.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn commit_incremental_checkpoint_local_with_options(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        parent_sandbox_id: &str,
+        parent_checkpoint_id: &str,
+        base_layer: &Digest,
+        writable_rootfs: &Path,
+        snapshot_path: &Path,
+        memory_diff_path: &Path,
+        runtime_compat: Option<RuntimeCompatFingerprint>,
+        publish_remote: bool,
+    ) -> Result<CheckpointLocalCommit, StorageError> {
         validate_component(sandbox_id)?;
         validate_component(checkpoint_id)?;
+        let enqueue_remote = publish_remote && self.has_remote();
         let base = self.verify_unlocked(base_layer)?;
         let parent = self.load_checkpoint(parent_sandbox_id, parent_checkpoint_id)?;
         if parent.base_layer.digest != base.digest {
@@ -6882,7 +7605,7 @@ impl LayerStore {
 
         let mut temp_cleanup = TempFileCleanup::default();
         let mut local_pins: Vec<Digest> = vec![base.digest.clone(), parent.memory.digest.clone()];
-        if self.remote.is_some() {
+        if enqueue_remote {
             self.pin_upload_digests(&local_pins);
         }
 
@@ -6992,7 +7715,7 @@ impl LayerStore {
                 manifest_started_at.elapsed(),
             );
 
-            let pending_upload = if self.remote.is_some() {
+            let pending_upload = if enqueue_remote {
                 let blobs = manifest_digests(&manifest);
                 self.pin_upload_digests(&blobs);
                 self.unpin_upload_digests(&local_pins);
@@ -7035,7 +7758,7 @@ impl LayerStore {
         })();
 
         drop(temp_cleanup);
-        if commit_res.is_err() && !local_pins.is_empty() && self.remote.is_some() {
+        if commit_res.is_err() && !local_pins.is_empty() && enqueue_remote {
             self.unpin_upload_digests(&local_pins);
         }
         commit_res
@@ -7049,7 +7772,7 @@ impl LayerStore {
     ///
     /// # Errors
     ///
-    /// Returns [`StorageError::NotFound`] if the local manifest was deleted, or
+    /// Returns [`StorageError::ManifestNotFound`] if the local manifest was deleted, or
     /// any I/O / remote publish error.
     #[allow(clippy::too_many_lines)]
     pub fn publish_checkpoint_remote(
@@ -7080,7 +7803,7 @@ impl LayerStore {
             .and_then(|raw| serde_json::from_slice::<PendingRemoteUpload>(&raw).ok())
             .map_or_else(|| manifest_digests(&manifest), |wal| wal.blobs);
 
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.writable_remote() {
             let mut manifest_updated = false;
             if self.chunked_lazy_memory
                 && manifest.memory_chunk_index.is_none()
@@ -7272,6 +7995,39 @@ impl LayerStore {
         memory_path: &Path,
         runtime_compat: Option<RuntimeCompatFingerprint>,
     ) -> Result<CheckpointManifest, StorageError> {
+        self.commit_checkpoint_with_options(
+            sandbox_id,
+            checkpoint_id,
+            base_layer,
+            writable_rootfs,
+            snapshot_path,
+            memory_path,
+            runtime_compat,
+            true,
+        )
+    }
+
+    /// Variant of [`Self::commit_checkpoint_with_compat`] with an explicit
+    /// `publish_remote` flag. When `publish_remote` is `false`, blobs and
+    /// manifests are committed strictly into node-local `NVMe` CAS with zero
+    /// writes to `self.remote`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] when local CAS import, optional remote
+    /// publication, or manifest persistence fails.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn commit_checkpoint_with_options(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        base_layer: &Digest,
+        writable_rootfs: &Path,
+        snapshot_path: &Path,
+        memory_path: &Path,
+        runtime_compat: Option<RuntimeCompatFingerprint>,
+        publish_remote: bool,
+    ) -> Result<CheckpointManifest, StorageError> {
         validate_component(sandbox_id)?;
         validate_component(checkpoint_id)?;
         let base = self.verify_unlocked(base_layer)?;
@@ -7301,7 +8057,7 @@ impl LayerStore {
         let memory = self.put_immutable_file_unlocked_with_options(
             memory_path,
             false,
-            !self.chunked_lazy_memory,
+            publish_remote && !self.chunked_lazy_memory,
         )?;
         temp_cleanup.track(memory.precompressed_source.clone());
         emit_checkpoint_timing(
@@ -7340,7 +8096,7 @@ impl LayerStore {
             runtime_compat: runtime_compat.or_else(|| self.default_runtime_compat.clone()),
             created_at_unix_ms: unix_now_ms(),
         };
-        if let Some(remote) = &self.remote {
+        if publish_remote && let Some(remote) = self.writable_remote() {
             let mut blobs = Vec::new();
             let base_object = self.object_path(&manifest.base_layer.digest);
             if base_object.is_file() || manifest.writable_delta.is_none() {
@@ -7499,6 +8255,42 @@ impl LayerStore {
         memory_diff_path: &Path,
         runtime_compat: Option<RuntimeCompatFingerprint>,
     ) -> Result<CheckpointManifest, StorageError> {
+        self.commit_incremental_checkpoint_with_options(
+            sandbox_id,
+            checkpoint_id,
+            parent_sandbox_id,
+            parent_checkpoint_id,
+            base_layer,
+            writable_rootfs,
+            snapshot_path,
+            memory_diff_path,
+            runtime_compat,
+            true,
+        )
+    }
+
+    /// Variant of [`Self::commit_incremental_checkpoint_with_compat`] with an
+    /// explicit `publish_remote` flag. When `publish_remote` is `false`, blobs
+    /// and manifests are committed strictly into node-local `NVMe` CAS with zero
+    /// writes to `self.remote`.
+    #[allow(
+        clippy::missing_errors_doc,
+        clippy::too_many_arguments,
+        clippy::too_many_lines
+    )]
+    pub fn commit_incremental_checkpoint_with_options(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        parent_sandbox_id: &str,
+        parent_checkpoint_id: &str,
+        base_layer: &Digest,
+        writable_rootfs: &Path,
+        snapshot_path: &Path,
+        memory_diff_path: &Path,
+        runtime_compat: Option<RuntimeCompatFingerprint>,
+        publish_remote: bool,
+    ) -> Result<CheckpointManifest, StorageError> {
         validate_component(sandbox_id)?;
         validate_component(checkpoint_id)?;
         let base = self.verify_unlocked(base_layer)?;
@@ -7621,7 +8413,7 @@ impl LayerStore {
                 "memory_compact",
                 compact_started_at.elapsed(),
             );
-            let chunk_index = if self.chunked_lazy_memory {
+            let chunk_index = if publish_remote && self.chunked_lazy_memory {
                 let chunk_started_at = Instant::now();
                 let index = self.build_memory_chunk_index_unlocked(
                     &self.object_path(&compacted.blob.digest),
@@ -7670,7 +8462,7 @@ impl LayerStore {
             created_at_unix_ms: unix_now_ms(),
         };
 
-        if let Some(remote) = &self.remote {
+        if publish_remote && let Some(remote) = self.writable_remote() {
             let mut blobs = Vec::new();
             let base_object = self.object_path(&manifest.base_layer.digest);
             if base_object.is_file() || manifest.writable_delta.is_none() {
@@ -7884,7 +8676,7 @@ impl LayerStore {
             memory_layers: Vec::new(),
             ..manifest
         };
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.writable_remote() {
             let blobs = if let Some(chunk_index) = &updated_manifest.memory_chunk_index {
                 [BlobUpload {
                     digest: chunk_index.chunked_blob.digest.clone(),
@@ -7998,7 +8790,7 @@ impl LayerStore {
         let path = self.manifest_path(sandbox_id, checkpoint_id);
         let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
         write_atomic(&path, &encoded)?;
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.writable_remote() {
             remote.publish_manifest(&manifest)?;
         }
         Ok(manifest)
@@ -9102,6 +9894,210 @@ impl LayerStore {
         }
     }
 
+    /// Removes a local checkpoint manifest and releases any associated local
+    /// migration/upload pins WITHOUT modifying any remote object store.
+    ///
+    /// Used when releasing a source worker's temporary peer-migration checkpoint
+    /// after the destination node confirms `Running` and materializes its own copy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when identifiers are invalid or the local manifest file
+    /// cannot be removed.
+    pub fn remove_checkpoint_local_only(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<(), StorageError> {
+        validate_component(sandbox_id)?;
+        validate_component(checkpoint_id)?;
+        self.release_migration_pin(sandbox_id, checkpoint_id)?;
+        let wal_path = self.pending_upload_path(sandbox_id, checkpoint_id);
+        if let Ok(raw) = fs::read(&wal_path)
+            && let Ok(pending) = serde_json::from_slice::<PendingRemoteUpload>(&raw)
+        {
+            self.unpin_upload_digests(&pending.blobs);
+        }
+        let _ = self.remove_pending_remote_upload(sandbox_id, checkpoint_id);
+        match fs::remove_file(self.manifest_path(sandbox_id, checkpoint_id)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(StorageError::Io(error)),
+        }
+    }
+
+    /// Promotes an existing locally committed checkpoint (e.g., a peer-drain
+    /// `LocalOnly` checkpoint whose peer handoff timed out) to the configured
+    /// writable remote backend. Returns `Ok(false)` when no writable remote
+    /// backend is configured.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the local manifest or blobs are missing or remote
+    /// publication fails.
+    pub fn publish_local_checkpoint_to_remote(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<bool, StorageError> {
+        validate_component(sandbox_id)?;
+        validate_component(checkpoint_id)?;
+        let Some(remote) = self.writable_remote() else {
+            return Ok(false);
+        };
+        let manifest_path = self.manifest_path(sandbox_id, checkpoint_id);
+        let raw = fs::read(&manifest_path).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                StorageError::ManifestNotFound {
+                    sandbox_id: sandbox_id.to_owned(),
+                    checkpoint_id: checkpoint_id.to_owned(),
+                }
+            } else {
+                StorageError::Io(error)
+            }
+        })?;
+        let manifest: CheckpointManifest =
+            serde_json::from_slice(&raw).map_err(StorageError::Json)?;
+        let mut uploads = Vec::new();
+        for digest in manifest_digests(&manifest) {
+            let source = self.object_path(&digest);
+            if !source.is_file() {
+                return Err(StorageError::BlobNotFound(digest));
+            }
+            let bytes = fs::metadata(&source).map_err(StorageError::Io)?.len();
+            uploads.push(BlobUpload {
+                digest,
+                source,
+                bytes,
+                precompressed_source: None,
+                precompression_attempted: false,
+                raw_transport: false,
+            });
+        }
+        remote.publish_checkpoint(&manifest, &uploads)?;
+        Ok(true)
+    }
+
+    fn migration_pins_dir(&self) -> PathBuf {
+        self.root.join("migration_pins")
+    }
+
+    fn migration_pin_path(&self, sandbox_id: &str, checkpoint_id: &str) -> PathBuf {
+        self.migration_pins_dir()
+            .join(format!("{sandbox_id}__{checkpoint_id}.json"))
+    }
+
+    /// Creates or refreshes a bounded-TTL local migration pin protecting all
+    /// digests referenced by `(sandbox_id, checkpoint_id)` from local GC while
+    /// a peer node pulls the checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if identifiers are invalid or the lease file cannot be persisted.
+    pub fn pin_migration_checkpoint(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        digests: &[Digest],
+        ttl: Duration,
+    ) -> Result<(), StorageError> {
+        validate_component(sandbox_id)?;
+        validate_component(checkpoint_id)?;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+        let lease = MigrationPinLease {
+            sandbox_id: sandbox_id.to_owned(),
+            checkpoint_id: checkpoint_id.to_owned(),
+            expires_unix_ms: now_ms.saturating_add(ttl_ms),
+            digests: digests.to_vec(),
+        };
+        fs::create_dir_all(self.migration_pins_dir()).map_err(StorageError::Io)?;
+        let encoded = serde_json::to_vec(&lease).map_err(StorageError::Json)?;
+        write_atomic_ephemeral(
+            &self.migration_pin_path(sandbox_id, checkpoint_id),
+            &encoded,
+        )
+    }
+
+    /// Releases a previously acquired temporary migration pin.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if identifiers are invalid or removing the lease file fails.
+    pub fn release_migration_pin(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<(), StorageError> {
+        validate_component(sandbox_id)?;
+        validate_component(checkpoint_id)?;
+        match fs::remove_file(self.migration_pin_path(sandbox_id, checkpoint_id)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(StorageError::Io(error)),
+        }
+    }
+
+    /// Returns the number of active (non-expired) local migration pin leases.
+    #[must_use]
+    pub fn active_migration_pin_count(&self, now: SystemTime) -> usize {
+        let now_ms = now
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let Ok(entries) = fs::read_dir(self.migration_pins_dir()) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .filter_map(|entry| fs::read(entry.path()).ok())
+            .filter_map(|raw| serde_json::from_slice::<MigrationPinLease>(&raw).ok())
+            .filter(|lease| lease.expires_unix_ms > now_ms)
+            .count()
+    }
+
+    /// Sweeps expired temporary migration pin leases (and removes their expired
+    /// local-only migration manifests) so interrupted or abandoned peer migrations
+    /// never leak `NVMe` pins.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on unexpected filesystem failures.
+    pub fn sweep_expired_migration_pins(&self, now: SystemTime) -> Result<usize, StorageError> {
+        let dir = self.migration_pins_dir();
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(StorageError::Io(error)),
+        };
+        let now_ms = now
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let mut swept = 0_usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(raw) = fs::read(&path) else {
+                continue;
+            };
+            let Ok(lease) = serde_json::from_slice::<MigrationPinLease>(&raw) else {
+                let _ = fs::remove_file(&path);
+                swept += 1;
+                continue;
+            };
+            if lease.expires_unix_ms <= now_ms {
+                let _ = fs::remove_file(&path);
+                let _ =
+                    fs::remove_file(self.manifest_path(&lease.sandbox_id, &lease.checkpoint_id));
+                swept += 1;
+            }
+        }
+        Ok(swept)
+    }
+
     /// Removes a manifest while retaining blobs referenced elsewhere.
     ///
     /// # Errors
@@ -9117,7 +10113,7 @@ impl LayerStore {
         // Remove the remote commit first. If the object service is
         // unavailable, retaining the local manifest is safer than deleting
         // only one side of the durable checkpoint.
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.writable_remote() {
             remote.remove_manifest(sandbox_id, checkpoint_id)?;
         }
         let wal_path = self.pending_upload_path(sandbox_id, checkpoint_id);
@@ -9259,6 +10255,7 @@ impl LayerStore {
     pub fn gc(&self, now: SystemTime) -> Result<GcReport, StorageError> {
         self.ensure_layout()?;
         let _guard = GcGuard::try_acquire(&self.gc_active, &self.root, self.config.gc_grace)?;
+        let _ = self.sweep_expired_migration_pins(now)?;
         self.rebuild_refs_unlocked()?;
         let refs: RefIndex =
             serde_json::from_slice(&fs::read(self.refs_path()).map_err(StorageError::Io)?)
@@ -9321,7 +10318,7 @@ impl LayerStore {
     }
 
     fn gc_remote_unlocked(&self, report: &mut GcReport) -> Result<(), StorageError> {
-        let Some(remote) = &self.remote else {
+        let Some(remote) = self.writable_remote() else {
             return Ok(());
         };
         let mut live = BTreeSet::new();
@@ -9529,6 +10526,23 @@ impl LayerStore {
         if let Ok(pending_uploads) = self.list_pending_remote_uploads() {
             for pending in pending_uploads {
                 pinned.extend(pending.blobs);
+            }
+        }
+        if let Ok(entries) = fs::read_dir(self.migration_pins_dir()) {
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                if let Ok(raw) = fs::read(&path)
+                    && let Ok(lease) = serde_json::from_slice::<MigrationPinLease>(&raw)
+                    && lease.expires_unix_ms > now_ms
+                {
+                    pinned.extend(lease.digests);
+                }
             }
         }
         Ok(pinned)
@@ -10934,7 +11948,8 @@ fn validate_memory_chunk_index(
     Ok(())
 }
 
-fn manifest_digests(manifest: &CheckpointManifest) -> Vec<Digest> {
+#[must_use]
+pub fn manifest_digests(manifest: &CheckpointManifest) -> Vec<Digest> {
     let mut digests = vec![
         manifest.base_layer.digest.clone(),
         manifest.writable_layer.digest.clone(),
@@ -15598,8 +16613,11 @@ mod tests {
             } else {
                 self.sync_false_calls.fetch_add(1, AtomicOrdering::Relaxed);
             }
-            let outcome =
-                ReflinkWritableCloneBackend.clone_writable(base_source, destination, sync)?;
+            let outcome = ReflinkWritableCloneBackend::default().clone_writable(
+                base_source,
+                destination,
+                sync,
+            )?;
             Ok(DiskCloneOutcome {
                 mode: self.mode,
                 bytes: outcome.bytes,
@@ -17753,5 +18771,494 @@ mod tests {
             })
             .expect("replay disk delta");
         assert_eq!(replayed, vec![(4096, vec![0xCD_u8; 4096])]);
+    }
+
+    #[test]
+    fn put_file_local_only_skips_remote_publish_and_remote_checkpoint_still_uploads_base_layer() {
+        #[derive(Debug)]
+        struct ReadOnlyRejectingStore {
+            inner: FilesystemObjectStore,
+            put_attempts: Arc<AtomicU64>,
+            allow_writes: Arc<AtomicBool>,
+        }
+
+        impl ObjectStore for ReadOnlyRejectingStore {
+            fn contains(&self, key: &str) -> Result<bool, StorageError> {
+                self.inner.contains(key)
+            }
+
+            fn put(&self, key: &str, source: &Path) -> Result<u64, StorageError> {
+                self.put_attempts.fetch_add(1, Ordering::Relaxed);
+                if !self.allow_writes.load(Ordering::Relaxed) {
+                    return Err(StorageError::Backend(
+                        "read-only remote store rejected put".into(),
+                    ));
+                }
+                self.inner.put(key, source)
+            }
+
+            fn get(&self, key: &str, destination: &Path) -> Result<u64, StorageError> {
+                self.inner.get(key, destination)
+            }
+
+            fn delete(&self, key: &str) -> Result<(), StorageError> {
+                self.inner.delete(key)
+            }
+
+            fn list(&self, prefix: &str) -> Result<Vec<String>, StorageError> {
+                self.inner.list(prefix)
+            }
+        }
+
+        let dir = TestDirectory::new("put-file-local-only");
+        let remote_root = dir.path.join("remote");
+        let node1_root = dir.path.join("node1");
+        let node2_root = dir.path.join("node2");
+        let put_attempts = Arc::new(AtomicU64::new(0));
+        let allow_writes = Arc::new(AtomicBool::new(false));
+        let store_impl = ReadOnlyRejectingStore {
+            inner: FilesystemObjectStore::new(&remote_root),
+            put_attempts: Arc::clone(&put_attempts),
+            allow_writes: Arc::clone(&allow_writes),
+        };
+        let backend: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(store_impl));
+        let remote_probe = FilesystemObjectStore::new(&remote_root);
+
+        let node1 = LayerStore::with_backend(
+            &node1_root,
+            LayerStoreConfig::default(),
+            Arc::clone(&backend),
+        );
+        let rootfs_src = dir.path.join("rootfs.ext4");
+        let vmstate_src = dir.path.join("vmstate.bin");
+        let mem_src = dir.path.join("mem.bin");
+        fs::write(&rootfs_src, vec![0x42_u8; 64 * 1024]).expect("write rootfs");
+        fs::write(&vmstate_src, b"vmstate-v1").expect("write vmstate");
+        fs::write(&mem_src, vec![0x11_u8; 16 * 1024]).expect("write mem");
+
+        // 1. Read-only launch path: `put_file_local_only` + `create_writable_layer` must perform ZERO remote PUTs.
+        let base = node1
+            .put_file_local_only(&rootfs_src)
+            .expect("local-only import must succeed with read-only remote backend");
+        assert_eq!(put_attempts.load(Ordering::Relaxed), 0);
+        assert!(
+            !remote_probe
+                .contains(&blob_key(&base.digest))
+                .expect("contains"),
+            "base rootfs must NOT be uploaded remotely on local-only import"
+        );
+        let writable = node1
+            .create_writable_layer("sb-ro", &base.digest)
+            .expect("create writable layer");
+        assert_eq!(put_attempts.load(Ordering::Relaxed), 0);
+
+        // 2. When a real remote checkpoint IS committed, `commit_checkpoint` uploads `base_layer` on demand.
+        allow_writes.store(true, Ordering::Relaxed);
+        node1
+            .commit_checkpoint(
+                "sb-ro",
+                "cp-1",
+                &base.digest,
+                &writable.path,
+                &vmstate_src,
+                &mem_src,
+            )
+            .expect("remote checkpoint commit must upload base_layer on demand");
+        assert!(put_attempts.load(Ordering::Relaxed) > 0);
+        assert!(
+            remote_probe
+                .contains(&blob_key(&base.digest))
+                .expect("contains"),
+            "base_layer must be present in remote store after remote checkpoint commit"
+        );
+
+        // 3. A second cold node can restore the committed checkpoint cleanly from remote.
+        let node2 = LayerStore::with_backend(
+            &node2_root,
+            LayerStoreConfig::default(),
+            Arc::clone(&backend),
+        );
+        let restored = node2
+            .restore_checkpoint("sb-ro", "cp-1")
+            .expect("cold node restore from remote checkpoint");
+        assert_eq!(restored.manifest.base_layer.digest, base.digest);
+    }
+
+    #[test]
+    fn shared_posix_file_fast_backend_supports_template_and_chunked_uffd_range_restore() {
+        let dir = TestDirectory::new("shared-posix-fast");
+        let shared_posix_root = dir.path.join("shared-posix-mount");
+        let node1_root = dir.path.join("node-1-nvme");
+        let node2_root = dir.path.join("node-2-nvme");
+
+        // Shared POSIX backend (`file://` path using `new_local_fast`) shared by 2 separate worker nodes.
+        let backend: Arc<dyn ArtifactBackend> = Arc::new(
+            ObjectArtifactBackend::new(FilesystemObjectStore::new_local_fast(&shared_posix_root))
+                .with_positive_existence_cache(),
+        );
+        let node1 = LayerStore::with_backend(
+            &node1_root,
+            LayerStoreConfig::default(),
+            Arc::clone(&backend),
+        )
+        .with_chunked_lazy_memory(true)
+        .with_memory_chunk_bytes(64 * 1024);
+
+        let rootfs_src = dir.path.join("template.ext4");
+        let vmstate_src = dir.path.join("vmstate.bin");
+        let mem_src = dir.path.join("mem.bin");
+        fs::write(&rootfs_src, vec![0x33_u8; 128 * 1024]).expect("write rootfs");
+        fs::write(&vmstate_src, b"vmstate-shared-posix").expect("write vmstate");
+        let mut mem_bytes = vec![0_u8; 256 * 1024];
+        for (idx, chunk) in mem_bytes.chunks_mut(4096).enumerate() {
+            if idx % 2 == 0 {
+                chunk.fill(u8::try_from((idx % 251) + 1).unwrap_or(1));
+            }
+        }
+        fs::write(&mem_src, &mem_bytes).expect("write mem");
+
+        let base = node1
+            .put_file(&rootfs_src)
+            .expect("publish template rootfs");
+        let manifest = node1
+            .commit_checkpoint(
+                "tmpl-shared",
+                "golden-v1",
+                &base.digest,
+                &rootfs_src,
+                &vmstate_src,
+                &mem_src,
+            )
+            .expect("commit chunked golden snapshot to shared POSIX store");
+        assert!(
+            manifest.memory_chunk_index.is_some(),
+            "chunked memory index must be created for shared POSIX fast backend"
+        );
+
+        // Cold Node 2 hydrates template rootfs and opens a lazy UFFD MemorySnapshotView
+        // backed by native `pread` (`get_range`) on the shared POSIX store.
+        let node2 = LayerStore::with_backend(
+            &node2_root,
+            LayerStoreConfig::default(),
+            Arc::clone(&backend),
+        )
+        .with_chunked_lazy_memory(true)
+        .with_remote_eager_prefetch_mib(0);
+        let (hydrated_base, local_rootfs) = node2
+            .ensure_blob_local(&base.digest)
+            .expect("hydrate template rootfs from shared POSIX");
+        assert_eq!(hydrated_base.digest, base.digest);
+        assert!(local_rootfs.is_file());
+
+        let prepared = node2
+            .prepare_checkpoint_for_lazy_uffd("sb-node2", "tmpl-shared", "golden-v1")
+            .expect("prepare lazy checkpoint over shared POSIX");
+        assert_eq!(prepared.manifest.base_layer.digest, base.digest);
+        let view = node2
+            .open_memory_snapshot_view(&prepared.manifest)
+            .expect("open lazy memory view over shared POSIX");
+        assert!(
+            view.is_lazy_remote(),
+            "cold node restore over shared POSIX must serve via lazy get_range (pread)"
+        );
+
+        let mut read_back = vec![0_u8; 4096];
+        for page_idx in [0_usize, 1, 16, 32, 62, 63] {
+            let offset = (page_idx * 4096) as u64;
+            let _ = view
+                .read_at(offset, &mut read_back)
+                .expect("read page via shared POSIX get_range");
+            assert_eq!(
+                &read_back[..],
+                &mem_bytes[page_idx * 4096..(page_idx + 1) * 4096],
+                "page {page_idx} bytes must match exact memory snapshot"
+            );
+        }
+        assert!(
+            view.lazy_stats().remote_range_fetches > 0,
+            "lazy restore must perform at least one pread range fetch against shared POSIX"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn local_only_checkpoint_and_incremental_commits_zero_remote_puts_and_local_fork() {
+        #[derive(Debug)]
+        struct ReadOnlyTemplateRemote {
+            inner: FilesystemObjectStore,
+            put_attempts: Arc<AtomicU64>,
+            allow_writes: Arc<AtomicBool>,
+        }
+
+        impl ObjectStore for ReadOnlyTemplateRemote {
+            fn contains(&self, key: &str) -> Result<bool, StorageError> {
+                self.inner.contains(key)
+            }
+
+            fn put(&self, key: &str, source: &Path) -> Result<u64, StorageError> {
+                self.put_attempts.fetch_add(1, Ordering::Relaxed);
+                if !self.allow_writes.load(Ordering::Relaxed) {
+                    return Err(StorageError::Backend(
+                        "read-only remote store rejected checkpoint PUT".into(),
+                    ));
+                }
+                self.inner.put(key, source)
+            }
+
+            fn get(&self, key: &str, destination: &Path) -> Result<u64, StorageError> {
+                self.inner.get(key, destination)
+            }
+
+            fn delete(&self, key: &str) -> Result<(), StorageError> {
+                self.inner.delete(key)
+            }
+
+            fn list(&self, prefix: &str) -> Result<Vec<String>, StorageError> {
+                self.inner.list(prefix)
+            }
+        }
+
+        let dir = TestDirectory::new("local-only-checkpoint-zero-puts");
+        let remote_root = dir.path.join("remote");
+        let builder_root = dir.path.join("builder");
+        let worker_root = dir.path.join("worker");
+        let put_attempts = Arc::new(AtomicU64::new(0));
+        let allow_writes = Arc::new(AtomicBool::new(true));
+        let remote_impl = ReadOnlyTemplateRemote {
+            inner: FilesystemObjectStore::new(&remote_root),
+            put_attempts: Arc::clone(&put_attempts),
+            allow_writes: Arc::clone(&allow_writes),
+        };
+        let backend: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(remote_impl));
+
+        // 1. Seed a shared remote template base rootfs, then flip remote to strictly read-only.
+        let builder = LayerStore::with_backend(
+            &builder_root,
+            LayerStoreConfig::default(),
+            Arc::clone(&backend),
+        );
+        let rootfs_src = dir.path.join("template-rootfs.ext4");
+        fs::write(&rootfs_src, vec![0xAA_u8; 64 * 1024]).expect("write template rootfs");
+        let base_ref = builder
+            .put_file(&rootfs_src)
+            .expect("publish template rootfs");
+        allow_writes.store(false, Ordering::Relaxed);
+        put_attempts.store(0, Ordering::Relaxed);
+
+        // 2. Worker reads template base from remote (0 PUTs), modifies writable rootfs,
+        //    and commits both full and incremental LocalOnly checkpoints with ZERO remote PUTs.
+        let worker = LayerStore::with_backend(
+            &worker_root,
+            LayerStoreConfig::default(),
+            Arc::clone(&backend),
+        );
+        let (hydrated, _) = worker
+            .ensure_blob_local(&base_ref.digest)
+            .expect("fetch template from read-only remote");
+        assert_eq!(hydrated.digest, base_ref.digest);
+        assert_eq!(put_attempts.load(Ordering::Relaxed), 0);
+
+        let writable = worker
+            .create_writable_layer("rl-parent", &base_ref.digest)
+            .expect("create writable layer");
+        let mut modified = vec![0xAA_u8; 64 * 1024];
+        modified[4096..4112].copy_from_slice(b"rl-branch-state!");
+        fs::write(&writable.path, &modified).expect("modify writable rootfs");
+
+        let vmstate_1 = dir.path.join("vmstate-1.bin");
+        let mem_1 = dir.path.join("mem-1.bin");
+        fs::write(&vmstate_1, b"vmstate-cp1").expect("write vmstate1");
+        let mut mem_bytes = vec![0_u8; 512 * 1024];
+        mem_bytes[0..16].copy_from_slice(b"memory-page-zero");
+        fs::write(&mem_1, &mem_bytes).expect("write mem1");
+
+        let commit1 = worker
+            .commit_checkpoint_local_only_with_compat(
+                "rl-parent",
+                "cp-local-1",
+                &base_ref.digest,
+                &writable.path,
+                &vmstate_1,
+                &mem_1,
+                None,
+            )
+            .expect("local-only full checkpoint must succeed with read-only remote");
+        assert!(commit1.pending_upload.is_none());
+        assert_eq!(put_attempts.load(Ordering::Relaxed), 0);
+        assert!(
+            worker
+                .list_pending_remote_uploads()
+                .expect("wal scan")
+                .is_empty(),
+            "local-only checkpoint must not write any pending remote upload WAL entry"
+        );
+
+        // Also verify incremental local-only commit performs ZERO remote PUTs.
+        let vmstate_2 = dir.path.join("vmstate-2.bin");
+        let mem_diff = dir.path.join("mem-diff-2.bin");
+        fs::write(&vmstate_2, b"vmstate-cp2").expect("write vmstate2");
+        write_sparse_diff_file(&mem_diff, 512 * 1024, &[(256 * 1024, b"memory-diff-pg-2")]);
+        let commit2 = worker
+            .commit_incremental_checkpoint_local_only_with_compat(
+                "rl-parent",
+                "cp-local-2",
+                "rl-parent",
+                "cp-local-1",
+                &base_ref.digest,
+                &writable.path,
+                &vmstate_2,
+                &mem_diff,
+                None,
+            )
+            .expect("local-only incremental checkpoint must succeed with read-only remote");
+        assert!(commit2.pending_upload.is_none());
+        assert_eq!(put_attempts.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            worker
+                .list_pending_remote_uploads()
+                .expect("wal scan")
+                .len(),
+            0
+        );
+
+        // Also verify synchronous `commit_checkpoint_with_options(..., publish_remote = false)`.
+        let sync_local = worker
+            .commit_checkpoint_with_options(
+                "rl-parent",
+                "cp-sync-local",
+                &base_ref.digest,
+                &writable.path,
+                &vmstate_1,
+                &mem_1,
+                None,
+                false,
+            )
+            .expect("sync commit with publish_remote=false must succeed with 0 PUTs");
+        assert_eq!(sync_local.checkpoint_id, "cp-sync-local");
+        assert_eq!(put_attempts.load(Ordering::Relaxed), 0);
+
+        // 3. Same-node fork/restore from LocalOnly checkpoint works strictly from local NVMe CAS.
+        let forked = worker
+            .prepare_checkpoint_as("rl-child", "rl-parent", "cp-local-2")
+            .expect("same-node fork restore from local-only checkpoint");
+        assert_eq!(put_attempts.load(Ordering::Relaxed), 0);
+        let child_rootfs = fs::read(&forked.writable_rootfs).expect("read child rootfs");
+        assert_eq!(&child_rootfs[4096..4112], b"rl-branch-state!");
+        let view = worker
+            .open_memory_snapshot_view(&forked.manifest)
+            .expect("open local memory view");
+        let mut pg0 = [0_u8; 16];
+        let mut pg2 = [0_u8; 16];
+        view.read_at(0, &mut pg0).expect("read pg0");
+        view.read_at(256 * 1024, &mut pg2).expect("read pg2");
+        assert_eq!(&pg0, b"memory-page-zero");
+        assert_eq!(&pg2, b"memory-diff-pg-2");
+    }
+
+    #[test]
+    fn migration_pin_lease_local_remove_and_remote_promotion() {
+        let dir = TestDirectory::new("migration-pin-lease");
+        let remote_root = dir.path.join("remote");
+        let remote = Arc::new(ObjectArtifactBackend::new(FilesystemObjectStore::new(
+            &remote_root,
+        )));
+        let store = LayerStore::with_backend(
+            dir.path.join("node-a"),
+            LayerStoreConfig {
+                gc_grace: Duration::from_secs(0),
+                ..LayerStoreConfig::default()
+            },
+            remote.clone() as Arc<dyn ArtifactBackend>,
+        );
+
+        let base = dir.path.join("base.ext4");
+        fs::write(&base, b"base-disk-content").expect("base");
+        let base_ref = store.put_file_local_only(&base).expect("put base");
+
+        let rootfs = dir.path.join("rw.ext4");
+        fs::write(&rootfs, b"rw-disk-content").expect("rw");
+        let vmstate = dir.path.join("vmstate");
+        fs::write(&vmstate, b"vmstate-v1").expect("vmstate");
+        let mem = dir.path.join("mem");
+        fs::write(&mem, vec![0x33_u8; 64 * 1024]).expect("mem");
+
+        let commit = store
+            .commit_checkpoint_local_only_with_compat(
+                "sb-mig",
+                "cp-mig-1",
+                &base_ref.digest,
+                &rootfs,
+                &vmstate,
+                &mem,
+                None,
+            )
+            .expect("local-only commit");
+        let digests: Vec<Digest> = manifest_digests(&commit.manifest).into_iter().collect();
+
+        // Pin with active TTL: GC retains all blobs.
+        store
+            .pin_migration_checkpoint("sb-mig", "cp-mig-1", &digests, Duration::from_secs(300))
+            .expect("pin");
+        assert_eq!(store.active_migration_pin_count(SystemTime::now()), 1);
+        let gc_active = store
+            .gc(SystemTime::now() + Duration::from_secs(10))
+            .expect("gc active");
+        assert_eq!(gc_active.deleted_blobs, 0);
+
+        // Promote to remote (fallback path when drain_strategy=peer times out on OSS cluster).
+        assert!(
+            store
+                .publish_local_checkpoint_to_remote("sb-mig", "cp-mig-1")
+                .expect("promote")
+        );
+        assert!(remote.fetch_manifest("sb-mig", "cp-mig-1").is_ok());
+
+        // Local-only removal releases migration pin & local manifest WITHOUT deleting remote manifest!
+        store
+            .remove_checkpoint_local_only("sb-mig", "cp-mig-1")
+            .expect("local remove");
+        assert_eq!(store.active_migration_pin_count(SystemTime::now()), 0);
+        assert!(
+            store
+                .load_local_manifest_bytes("sb-mig", "cp-mig-1")
+                .expect("check local")
+                .is_none()
+        );
+        assert!(
+            remote.fetch_manifest("sb-mig", "cp-mig-1").is_ok(),
+            "remove_checkpoint_local_only must never delete remote manifests"
+        );
+
+        // Expired migration pin is swept automatically during GC (no orphaned pins).
+        let commit2 = store
+            .commit_checkpoint_local_only_with_compat(
+                "sb-mig",
+                "cp-mig-expired",
+                &base_ref.digest,
+                &rootfs,
+                &vmstate,
+                &mem,
+                None,
+            )
+            .expect("commit2");
+        let digests2: Vec<Digest> = manifest_digests(&commit2.manifest).into_iter().collect();
+        store
+            .pin_migration_checkpoint(
+                "sb-mig",
+                "cp-mig-expired",
+                &digests2,
+                Duration::from_secs(5),
+            )
+            .expect("pin2");
+        let future = SystemTime::now() + Duration::from_secs(60);
+        let gc_after_expiry = store.gc(future).expect("gc expired");
+        assert_eq!(store.active_migration_pin_count(future), 0);
+        assert!(
+            store
+                .load_local_manifest_bytes("sb-mig", "cp-mig-expired")
+                .expect("manifest swept")
+                .is_none()
+        );
+        assert!(gc_after_expiry.deleted_blobs >= 1);
     }
 }

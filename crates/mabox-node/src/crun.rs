@@ -1310,6 +1310,8 @@ mod tests {
                 &CheckpointRef {
                     id: "cp-1".to_owned(),
                     source_sandbox: None,
+                    local_only: false,
+                    eager_handoff: false,
                 }
             ),
             Err(CrunRuntimeError::UnsupportedOperation(_))

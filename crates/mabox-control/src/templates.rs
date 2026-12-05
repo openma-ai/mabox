@@ -488,14 +488,25 @@ pub struct NodeArtifactPrewarmDispatch {
     pub template_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rootfs_digest: Option<String>,
+    /// Optional allowlisted POSIX `.ext4` rootfs path to pre-stage into the
+    /// worker's local read cache / cross-FS fallback cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rootfs_path: Option<String>,
+    /// Optional canonical CHBL placement affinity key (`affinity:...`, `path:...`,
+    /// `cas:...`, or `cp:...`) reported in `cached_artifacts` once warm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affinity_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub golden_snapshot: Option<GoldenSnapshotRef>,
+    /// Optional same-pool peer advertise URLs for OSS-free peer pre-warming.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peer_hints: Vec<String>,
     /// When `true`, materialize Golden Snapshot guest memory from compact
     /// seekable chunks into local Hot cache for zero-copy `file_map_private`.
     #[serde(default = "default_template_true")]
     pub include_memory: bool,
-    /// Human-readable trigger reason (`"explicit_api"`, `"auto_hot_heat"`,
-    /// `"auto_prewarm"`, `"node_scale_out"`).
+    /// Human-readable trigger reason (`"explicit_api"`, `"batch_prewarm"`,
+    /// `"auto_hot_heat"`, `"auto_prewarm"`, `"node_scale_out"`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reason: String,
 }

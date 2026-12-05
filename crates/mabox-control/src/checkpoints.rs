@@ -8,6 +8,54 @@ use crate::{
     SandboxStateWire, TemplateStatus, default_pool_id, is_default_pool_id,
 };
 
+/// Desired persistence durability for checkpoints created by a sandbox.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointDurability {
+    /// Publish checkpoints to remote object storage (or cluster shared store)
+    /// so any compatible worker node can restore/fork them.
+    #[default]
+    Remote,
+    /// Keep checkpoints strictly in node-local `NVMe` CAS with zero remote PUTs
+    /// and zero background remote uploads. Restores and forks are pinned to
+    /// the owning node via hard node affinity (unless intra-cluster peer
+    /// transfer is enabled).
+    LocalOnly,
+}
+
+impl CheckpointDurability {
+    /// Returns `true` when this setting is the default [`Self::Remote`].
+    #[must_use]
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    pub const fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote)
+    }
+
+    /// Returns the wire/CLI string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Remote => "remote",
+            Self::LocalOnly => "local_only",
+        }
+    }
+
+    /// Parses a durability policy string (`remote`, `local_only`, `local-only`, `local`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] on unrecognized values.
+    pub fn parse(raw: &str) -> Result<Self, ControlError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "remote" => Ok(Self::Remote),
+            "local_only" | "local-only" | "local" => Ok(Self::LocalOnly),
+            other => Err(ControlError::InvalidSpec(format!(
+                "invalid checkpoint_durability {other:?}; use remote or local_only"
+            ))),
+        }
+    }
+}
+
 /// Remote durability state of a locally committed checkpoint (ADR-013 PR C).
 ///
 /// Defaults to [`Self::Durable`] so legacy persisted records without this field
@@ -19,6 +67,10 @@ pub enum CheckpointRemoteState {
     /// background remote S3/GCS publication. Same-node restore/fork is ready
     /// immediately; cross-node placement must wait for [`Self::Durable`].
     Uploading { owner_node_id: String },
+    /// Committed strictly in node-local `NVMe` CAS on `owner_node_id` with no
+    /// remote object-store publication (ephemeral / `LocalOnly` durability).
+    /// Same-node restore/fork is pinned to `owner_node_id` via hard affinity.
+    LocalOnly { owner_node_id: String },
     /// Durably published to remote object storage (or local-only single-node mode)
     /// and restorable from any compatible node in the pool.
     #[default]
@@ -35,11 +87,38 @@ impl CheckpointRemoteState {
         matches!(self, Self::Durable)
     }
 
+    /// Returns `true` when this checkpoint is intentionally local-only.
+    #[must_use]
+    pub const fn is_local_only(&self) -> bool {
+        matches!(self, Self::LocalOnly { .. })
+    }
+
     /// Returns the owning node ID while remote upload is still in progress.
     #[must_use]
     pub fn uploading_owner(&self) -> Option<&str> {
         match self {
             Self::Uploading { owner_node_id } => Some(owner_node_id.as_str()),
+            Self::LocalOnly { .. } | Self::Durable | Self::Failed { .. } => None,
+        }
+    }
+
+    /// Returns the owning node ID when this checkpoint is strictly local-only.
+    #[must_use]
+    pub fn local_only_owner(&self) -> Option<&str> {
+        match self {
+            Self::LocalOnly { owner_node_id } => Some(owner_node_id.as_str()),
+            Self::Uploading { .. } | Self::Durable | Self::Failed { .. } => None,
+        }
+    }
+
+    /// Returns the owning node ID whenever this checkpoint only resides on a
+    /// single worker node (either `Uploading` or `LocalOnly`).
+    #[must_use]
+    pub fn pinned_owner(&self) -> Option<&str> {
+        match self {
+            Self::Uploading { owner_node_id } | Self::LocalOnly { owner_node_id } => {
+                Some(owner_node_id.as_str())
+            }
             Self::Durable | Self::Failed { .. } => None,
         }
     }
@@ -127,6 +206,15 @@ pub struct NodeCheckpointDeleteDispatch {
         skip_serializing_if = "is_default_pool_id"
     )]
     pub pool: String,
+    /// When set, ONLY this specific worker node executes the delete (e.g., to
+    /// release a source node's temporary peer-migration checkpoint after the
+    /// destination node confirms `Running`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_node_id: Option<String>,
+    /// When `true`, removes only the local manifest/pin on the worker without
+    /// modifying any remote object store.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_only: bool,
 }
 
 /// Worker callback event posted to `POST /v1/checkpoints/event` after removing

@@ -220,6 +220,8 @@ pub(crate) async fn op_heartbeat(
     let active_ingress = Json(&metrics.active_ingress_sandboxes);
     let normalized_cached = crate::normalize_cached_artifacts(metrics.cached_artifacts);
     let cached_artifacts = Json(&normalized_cached);
+    let peer_advertise_addr =
+        crate::normalize_peer_advertise_addr(metrics.peer_advertise_addr).unwrap_or_default();
     let release_id = metrics.release_id.as_str();
     let agent_version = metrics.agent_version.as_str();
     let supported_compat = Json(&metrics.supported_compat_classes);
@@ -250,10 +252,10 @@ pub(crate) async fn op_heartbeat(
                      node_id, last_heartbeat_unix_ms, capacity_cpu, \
                      capacity_memory_mib, physical_cpu, physical_memory_mib, \
                      host_memory_used_pct, host_cpu_used_pct, preempting, pool, active_ingress_sandboxes, \
-                     cached_artifacts, release_id, agent_version, supported_compat_classes, reattach_capable, \
+                     cached_artifacts, release_id, agent_version, supported_compat_classes, reattach_capable, peer_advertise_addr, \
                      isolation_classes, capabilities, capacity_cpu_millicores, capacity_gpus, \
                      gpu_model, gpu_vram_mib, cuda_driver_version, trusted_tenant_scope, insert_order\
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, nextval('mabox_order_seq')) \
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, nextval('mabox_order_seq')) \
                  ON CONFLICT (node_id) DO UPDATE SET \
                      last_heartbeat_unix_ms = EXCLUDED.last_heartbeat_unix_ms, \
                      capacity_cpu = EXCLUDED.capacity_cpu, \
@@ -270,6 +272,7 @@ pub(crate) async fn op_heartbeat(
                      agent_version = CASE WHEN EXCLUDED.agent_version <> '' THEN EXCLUDED.agent_version ELSE mabox_nodes.agent_version END, \
                      supported_compat_classes = CASE WHEN jsonb_array_length(EXCLUDED.supported_compat_classes) > 0 THEN EXCLUDED.supported_compat_classes ELSE mabox_nodes.supported_compat_classes END, \
                      reattach_capable = EXCLUDED.reattach_capable, \
+                     peer_advertise_addr = CASE WHEN EXCLUDED.peer_advertise_addr <> '' THEN EXCLUDED.peer_advertise_addr ELSE mabox_nodes.peer_advertise_addr END, \
                      isolation_classes = CASE WHEN jsonb_array_length(EXCLUDED.isolation_classes) > 0 THEN EXCLUDED.isolation_classes ELSE mabox_nodes.isolation_classes END, \
                      capabilities = CASE WHEN jsonb_array_length(EXCLUDED.capabilities) > 0 THEN EXCLUDED.capabilities ELSE mabox_nodes.capabilities END, \
                      capacity_cpu_millicores = EXCLUDED.capacity_cpu_millicores, \
@@ -304,6 +307,7 @@ pub(crate) async fn op_heartbeat(
                 &agent_version,
                 &supported_compat,
                 &reattach_capable,
+                &peer_advertise_addr,
                 &isolation_classes,
                 &capabilities,
                 &capacity_cpu_millicores,

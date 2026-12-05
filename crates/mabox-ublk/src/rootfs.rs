@@ -1,18 +1,34 @@
-//! Copy-on-Write (`CoW`) block device layered over a node-wide shared
-//! [`mabox_storage::LazyChunkedRootfs`].
+//! Copy-on-Write (`CoW`) block device layered over either a node-wide shared
+//! [`mabox_storage::LazyChunkedRootfs`] OR **any** read-only POSIX `.ext4` base
+//! file (e.g., Lustre, CPFS, 3FS, `JuiceFS`, NFS, or a secondary cold local
+//! disk), plus [`mabox_storage::WritableCloneBackend`] integration for
+//! `mabox-ublk`.
 //!
 //! Each Firecracker microVM gets its own sparse per-sandbox `cow.overlay` file
-//! and a compact 4 KiB dirty bitmap (64 KiB of RAM for a 2 GiB rootfs):
-//! - Clean 4 KiB blocks (`bitmap == 0`) are served lazily on demand from the
-//!   shared [`LazyChunkedRootfs`] (coalesced HTTP Range-GETs + local sparse
-//!   write-through chunk cache, fail-closed per-chunk SHA-256).
+//! on local `NVMe` and a compact 4 KiB dirty bitmap (64 KiB of RAM for a 2 GiB
+//! rootfs):
+//! - Clean 4 KiB blocks (`bitmap == 0`) are served lazily on demand from either
+//!   the shared [`LazyChunkedRootfs`] (coalesced HTTP Range-GETs + local sparse
+//!   write-through chunk cache, fail-closed per-chunk SHA-256) OR via read-only
+//!   POSIX `pread` through a bounded node-local [`PosixBaseReadCache`] shared
+//!   across concurrent sandboxes (zero bytes ever written to the base).
 //! - Dirty or discarded 4 KiB blocks (`bitmap == 1`) are served directly from
 //!   `cow.overlay` (sparse holes return exact zeros at 0 disk cost).
 //! - On `snapshot()` / `pause()`, [`LazyCowRootfsDevice::export_dirty_extents`]
 //!   yields the exact contiguous dirty byte ranges in `O(dirty blocks)` so
-//!   `mabox-storage` can commit a compact [`mabox_storage::DiskDeltaRef`]
-//!   without ever downloading the multi-GiB base rootfs image.
+//!   `mabox-storage` can commit a compact [`DiskDeltaRef`] without downloading
+//!   or copying the multi-GiB base rootfs image.
+//! - [`UblkCowWritableCloneBackend`] plugs directly into
+//!   [`mabox_storage::LayerStore::with_writable_clone_backend`] with automatic
+//!   3-tier capability selection:
+//!   1. Same-FS `FICLONE` / APFS `clonefile` O(1) reflink.
+//!   2. Cross-FS (or non-reflink) + Linux `/dev/ublk-control` -> `mabox-ublk`
+//!      `CoW` block device (`/dev/ublkb<id>`).
+//!   3. Fallback when `/dev/ublk-control` is absent -> atomic local cached copy
+//!      + O(1) local `FICLONE` reflink.
 
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 #[cfg(not(unix))]
@@ -20,17 +36,25 @@ use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use mabox_storage::{
-    DiskDeltaRef, LayerStore, LazyChunkedRootfs, LazyMemoryStatsSnapshot, StorageError,
+    DiskCloneMode, DiskCloneOutcome, DiskDeltaRef, LayerStore, LazyChunkedRootfs,
+    LazyMemoryStatsSnapshot, ReflinkWritableCloneBackend, StorageError, WritableCloneBackend,
+    WritableCloneStrategy, WritableLayerHandle, select_writable_clone_strategy,
 };
+
+use crate::linux_ublk::{LinuxUblkCowBackend, is_ublk_supported};
 
 /// Granularity of the per-sandbox `CoW` dirty bitmap (4 KiB).
 pub const COW_BLOCK_BYTES: usize = 4096;
+
+/// Default page size for the shared node-local [`PosixBaseReadCache`] (64 KiB).
+pub const DEFAULT_BASE_CACHE_PAGE_BYTES: usize = 64 * 1024;
+
+/// Default total memory cap for the shared node-local [`PosixBaseReadCache`] (64 MiB).
+pub const DEFAULT_BASE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 /// Abstract read-write block device consumed by the Linux `ublk` (`io_uring`)
 /// queue worker and cross-platform unit tests.
@@ -42,8 +66,8 @@ pub trait CowBlockDevice: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns an I/O error on out-of-bounds access, remote fetch/integrity
-    /// failure, or local overlay read failure.
+    /// Returns an I/O error on out-of-bounds access, remote/base fetch failure,
+    /// or local overlay read failure.
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
 
     /// Writes `data` starting at byte `offset`.
@@ -69,6 +93,199 @@ pub trait CowBlockDevice: Send + Sync {
     fn discard(&self, offset: u64, len: u64) -> io::Result<()>;
 }
 
+/// Telemetry snapshot for [`PosixBaseReadCache`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PosixBaseReadCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub cached_pages: usize,
+    pub cached_bytes: usize,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct BaseCacheKey {
+    file_id: String,
+    page_index: u64,
+}
+
+#[derive(Default)]
+struct BaseReadCacheInner {
+    pages: HashMap<BaseCacheKey, Arc<Vec<u8>>>,
+    order: VecDeque<BaseCacheKey>,
+    cached_bytes: usize,
+}
+
+/// Bounded node-local read cache for immutable POSIX base `.ext4` files,
+/// shared across concurrent sandboxes on the same worker node.
+pub struct PosixBaseReadCache {
+    page_bytes: usize,
+    max_bytes: usize,
+    inner: Mutex<BaseReadCacheInner>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    evictions: AtomicU64,
+}
+
+impl fmt::Debug for PosixBaseReadCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PosixBaseReadCache")
+            .field("page_bytes", &self.page_bytes)
+            .field("max_bytes", &self.max_bytes)
+            .field("stats", &self.stats())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PosixBaseReadCache {
+    /// Creates a bounded node-local read cache with custom `max_bytes` and `page_bytes`.
+    #[must_use]
+    pub fn new(max_bytes: usize, page_bytes: usize) -> Self {
+        let page_bytes = page_bytes.max(COW_BLOCK_BYTES);
+        let max_bytes = max_bytes.max(page_bytes);
+        Self {
+            page_bytes,
+            max_bytes,
+            inner: Mutex::new(BaseReadCacheInner::default()),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
+        }
+    }
+
+    /// Creates a read cache with default page size (64 KiB) and capacity (64 MiB).
+    #[must_use]
+    pub fn with_defaults() -> Self {
+        Self::new(DEFAULT_BASE_CACHE_MAX_BYTES, DEFAULT_BASE_CACHE_PAGE_BYTES)
+    }
+
+    /// Returns a point-in-time snapshot of cache hit/miss/eviction metrics.
+    #[must_use]
+    pub fn stats(&self) -> PosixBaseReadCacheStats {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        PosixBaseReadCacheStats {
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            evictions: self.evictions.load(Ordering::Relaxed),
+            cached_pages: guard.pages.len(),
+            cached_bytes: guard.cached_bytes,
+        }
+    }
+
+    /// Reads `[offset..offset + buf.len())` from `file_id`, populating and
+    /// serving aligned `page_bytes` chunks from the bounded shared cache.
+    fn read_exact_at<F>(
+        &self,
+        file_id: &str,
+        logical_bytes: u64,
+        offset: u64,
+        buf: &mut [u8],
+        mut read_raw: F,
+    ) -> io::Result<()>
+    where
+        F: FnMut(u64, &mut [u8]) -> io::Result<()>,
+    {
+        let page_size = self.page_bytes as u64;
+        let mut cursor = offset;
+        let mut dst_pos = 0_usize;
+
+        while dst_pos < buf.len() {
+            let page_index = cursor / page_size;
+            let page_start = page_index * page_size;
+            let page_len = usize::try_from((logical_bytes - page_start).min(page_size))
+                .unwrap_or(self.page_bytes);
+            let in_page_off = usize::try_from(cursor - page_start).unwrap_or(0);
+            let take = (page_len - in_page_off).min(buf.len() - dst_pos);
+
+            let key = BaseCacheKey {
+                file_id: file_id.to_owned(),
+                page_index,
+            };
+            let cached = {
+                let guard = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.pages.get(&key).cloned()
+            };
+            let page = if let Some(hit) = cached {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                hit
+            } else {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                let mut raw = vec![0_u8; page_len];
+                read_raw(page_start, &mut raw)?;
+                let arc = Arc::new(raw);
+                let mut guard = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !guard.pages.contains_key(&key) {
+                    while guard.cached_bytes.saturating_add(page_len) > self.max_bytes
+                        && let Some(evicted_key) = guard.order.pop_front()
+                    {
+                        if let Some(old) = guard.pages.remove(&evicted_key) {
+                            guard.cached_bytes = guard.cached_bytes.saturating_sub(old.len());
+                            self.evictions.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    guard.cached_bytes = guard.cached_bytes.saturating_add(page_len);
+                    guard.pages.insert(key.clone(), Arc::clone(&arc));
+                    guard.order.push_back(key);
+                }
+                arc
+            };
+
+            buf[dst_pos..dst_pos + take].copy_from_slice(&page[in_page_off..in_page_off + take]);
+            cursor += take as u64;
+            dst_pos += take;
+        }
+        Ok(())
+    }
+
+    /// Warms up to `max_bytes` from the start of a read-only POSIX base file
+    /// into this cache (e.g., ext4 superblock and metadata groups on prewarm).
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if opening or reading `base_path` fails.
+    pub fn warm_prefix(&self, base_path: &Path, max_bytes: usize) -> io::Result<usize> {
+        let canonical = fs::canonicalize(base_path).unwrap_or_else(|_| base_path.to_path_buf());
+        let file = File::open(&canonical)?;
+        let meta = file.metadata()?;
+        let logical_bytes = meta.len();
+        if logical_bytes == 0 || max_bytes == 0 {
+            return Ok(0);
+        }
+        let file_id = format!("{}:{logical_bytes}", canonical.display());
+        let to_warm = usize::try_from(logical_bytes.min(max_bytes as u64)).unwrap_or(0);
+        let mut scratch = vec![0_u8; to_warm];
+        self.read_exact_at(&file_id, logical_bytes, 0, &mut scratch, |off, dst| {
+            read_file_exact_at(&file, off, dst)
+        })?;
+        Ok(to_warm)
+    }
+}
+
+fn read_file_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        file.read_exact_at(buf, offset)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut clone = file.try_clone()?;
+        clone.seek(SeekFrom::Start(offset))?;
+        clone.read_exact(buf)
+    }
+}
+
 /// Telemetry snapshot for a [`LazyCowRootfsDevice`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct LazyCowRootfsStats {
@@ -84,24 +301,95 @@ pub struct LazyCowRootfsStats {
     pub base_lazy_stats: LazyMemoryStatsSnapshot,
 }
 
+struct LocalPosixBase {
+    base_path: PathBuf,
+    file_id: String,
+    logical_bytes: u64,
+    #[cfg(unix)]
+    file: Arc<File>,
+    #[cfg(not(unix))]
+    path: PathBuf,
+    #[cfg(not(unix))]
+    io_lock: Mutex<()>,
+    read_cache: Option<Arc<PosixBaseReadCache>>,
+}
+
+impl LocalPosixBase {
+    fn open(base_path: &Path, read_cache: Option<Arc<PosixBaseReadCache>>) -> io::Result<Self> {
+        let canonical = fs::canonicalize(base_path).unwrap_or_else(|_| base_path.to_path_buf());
+        // Strictly read-only open: NEVER opens with write permissions so a
+        // shared POSIX mount (NFS/Lustre/CPFS/3FS/JuiceFS/cold disk) cannot be mutated.
+        let file = File::open(&canonical)?;
+        let logical_bytes = file.metadata()?.len();
+        if logical_bytes == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "CoW base rootfs image must be non-empty",
+            ));
+        }
+        let file_id = format!("{}:{logical_bytes}", canonical.display());
+        Ok(Self {
+            base_path: base_path.to_path_buf(),
+            file_id,
+            logical_bytes,
+            #[cfg(unix)]
+            file: Arc::new(file),
+            #[cfg(not(unix))]
+            path: canonical,
+            #[cfg(not(unix))]
+            io_lock: Mutex::new(()),
+            read_cache,
+        })
+    }
+
+    fn read_raw_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            self.file.read_exact_at(buf, offset)
+        }
+        #[cfg(not(unix))]
+        {
+            let _guard = self
+                .io_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut f = File::open(&self.path)?;
+            f.seek(SeekFrom::Start(offset))?;
+            f.read_exact(buf)
+        }
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if let Some(cache) = &self.read_cache {
+            cache.read_exact_at(
+                &self.file_id,
+                self.logical_bytes,
+                offset,
+                buf,
+                |off, dst| self.read_raw_exact_at(off, dst),
+            )
+        } else {
+            self.read_raw_exact_at(offset, buf)
+        }
+    }
+}
+
 enum CowBaseSource {
     LazyRemote(LazyChunkedRootfs),
-    LocalFile {
-        logical_bytes: u64,
-        #[cfg(unix)]
-        file: Arc<File>,
-        #[cfg(not(unix))]
-        path: PathBuf,
-        #[cfg(not(unix))]
-        io_lock: Mutex<()>,
-    },
+    LocalPosix(LocalPosixBase),
 }
 
 impl CowBaseSource {
     fn logical_bytes(&self) -> u64 {
         match self {
             Self::LazyRemote(lazy) => lazy.logical_bytes(),
-            Self::LocalFile { logical_bytes, .. } => *logical_bytes,
+            Self::LocalPosix(local) => local.logical_bytes,
         }
     }
 
@@ -110,46 +398,22 @@ impl CowBaseSource {
             Self::LazyRemote(lazy) => lazy
                 .read_exact_at(offset, buf)
                 .map_err(|err| io::Error::other(err.to_string())),
-            Self::LocalFile {
-                #[cfg(unix)]
-                file,
-                #[cfg(not(unix))]
-                path,
-                #[cfg(not(unix))]
-                io_lock,
-                ..
-            } => {
-                if buf.is_empty() {
-                    return Ok(());
-                }
-                #[cfg(unix)]
-                {
-                    file.read_exact_at(buf, offset)
-                }
-                #[cfg(not(unix))]
-                {
-                    let _guard = io_lock
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let mut f = File::open(path)?;
-                    f.seek(SeekFrom::Start(offset))?;
-                    f.read_exact(buf)
-                }
-            }
+            Self::LocalPosix(local) => local.read_exact_at(offset, buf),
         }
     }
 
     fn lazy_stats(&self) -> LazyMemoryStatsSnapshot {
         match self {
             Self::LazyRemote(lazy) => lazy.stats(),
-            Self::LocalFile { .. } => LazyMemoryStatsSnapshot::default(),
+            Self::LocalPosix(_) => LazyMemoryStatsSnapshot::default(),
         }
     }
 }
 
 /// Per-sandbox read-write `CoW` block device backed by a shared immutable
-/// base ([`LazyChunkedRootfs`] or local immutable CAS file) and a local sparse
-/// `cow.overlay` file.
+/// base ([`LazyChunkedRootfs`] or any read-only POSIX `.ext4` file) and a local
+/// sparse `NVMe` `cow.overlay` file with a compact 4 KiB dirty bitmap (64 KiB
+/// of RAM per 2 GiB rootfs).
 pub struct LazyCowRootfsDevice {
     base: CowBaseSource,
     logical_bytes: u64,
@@ -172,9 +436,10 @@ pub struct LazyCowRootfsDevice {
     written_bytes: AtomicU64,
 }
 
-impl std::fmt::Debug for LazyCowRootfsDevice {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for LazyCowRootfsDevice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LazyCowRootfsDevice")
+            .field("base_path", &self.base_path())
             .field("logical_bytes", &self.logical_bytes)
             .field("total_blocks", &self.total_blocks)
             .field("overlay_path", &self.overlay_path)
@@ -188,7 +453,7 @@ impl std::fmt::Debug for LazyCowRootfsDevice {
 
 impl LazyCowRootfsDevice {
     /// Creates a new sparse per-sandbox `CoW` overlay at `overlay_path` layered
-    /// over `base`.
+    /// over a remote [`LazyChunkedRootfs`].
     ///
     /// # Errors
     ///
@@ -197,26 +462,35 @@ impl LazyCowRootfsDevice {
         Self::with_source(CowBaseSource::LazyRemote(base), overlay_path)
     }
 
-    /// Creates a new sparse per-sandbox `CoW` overlay layered over an immutable
-    /// local base rootfs file (providing O(1) zero-copy rootfs cloning even on
-    /// host filesystems without `FICLONE` reflinks, such as `ext4`).
+    /// Creates a new sparse per-sandbox `CoW` overlay layered over any read-only
+    /// POSIX `.ext4` base file at `base_path`, writing guest deltas exclusively
+    /// into sparse `overlay_path` on local `NVMe`.
     ///
     /// # Errors
     ///
-    /// Returns an I/O error if opening `base_path` or creating `overlay_path` fails.
-    pub fn from_local_file(base_path: &Path, overlay_path: impl Into<PathBuf>) -> io::Result<Self> {
-        let file = File::open(base_path)?;
-        let logical_bytes = file.metadata()?.len();
-        let source = CowBaseSource::LocalFile {
-            logical_bytes,
-            #[cfg(unix)]
-            file: Arc::new(file),
-            #[cfg(not(unix))]
-            path: base_path.to_owned(),
-            #[cfg(not(unix))]
-            io_lock: Mutex::new(()),
-        };
-        Self::with_source(source, overlay_path)
+    /// Returns an I/O error if opening `base_path` read-only or creating
+    /// `overlay_path` fails.
+    pub fn from_local_file(
+        base_path: impl AsRef<Path>,
+        overlay_path: impl Into<PathBuf>,
+    ) -> io::Result<Self> {
+        Self::from_local_file_cached(base_path, overlay_path, None)
+    }
+
+    /// Opens a read-write `CoW` block device over any read-only POSIX `.ext4`
+    /// file at `base_path` with an optional shared node-local [`PosixBaseReadCache`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if `base_path` cannot be opened read-only or
+    /// `overlay_path` cannot be created and sized sparsely.
+    pub fn from_local_file_cached(
+        base_path: impl AsRef<Path>,
+        overlay_path: impl Into<PathBuf>,
+        read_cache: Option<Arc<PosixBaseReadCache>>,
+    ) -> io::Result<Self> {
+        let base = LocalPosixBase::open(base_path.as_ref(), read_cache)?;
+        Self::with_source(CowBaseSource::LocalPosix(base), overlay_path)
     }
 
     fn with_source(base: CowBaseSource, overlay_path: impl Into<PathBuf>) -> io::Result<Self> {
@@ -266,17 +540,27 @@ impl LazyCowRootfsDevice {
     }
 
     /// Returns the underlying shared [`LazyChunkedRootfs`] when backed by a
-    /// remote chunked rootfs (`None` for local-file `CoW` mode).
+    /// remote chunked rootfs (`None` for local/POSIX-file `CoW` mode).
     #[must_use]
     pub fn base(&self) -> Option<&LazyChunkedRootfs> {
         match &self.base {
             CowBaseSource::LazyRemote(lazy) => Some(lazy),
-            CowBaseSource::LocalFile { .. } => None,
+            CowBaseSource::LocalPosix(_) => None,
+        }
+    }
+
+    /// Returns the read-only POSIX base path when backed by a POSIX `.ext4`
+    /// file (`None` for remote chunked rootfs mode).
+    #[must_use]
+    pub fn base_path(&self) -> Option<&Path> {
+        match &self.base {
+            CowBaseSource::LazyRemote(_) => None,
+            CowBaseSource::LocalPosix(local) => Some(local.base_path.as_path()),
         }
     }
 
     /// Triggers background ext4 metadata prefetch when backed by remote chunks
-    /// (no-op for local-file `CoW` mode).
+    /// (no-op for local/POSIX-file `CoW` mode).
     pub fn prefetch_ext4_metadata(&self, budget_bytes: u64) {
         if let CowBaseSource::LazyRemote(lazy) = &self.base {
             lazy.prefetch_ext4_metadata(budget_bytes);
@@ -494,7 +778,7 @@ impl CowBlockDevice for LazyCowRootfsDevice {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "block index overflow"))?;
 
         // Snapshot contiguous clean/dirty runs under a brief read lock so
-        // remote Range-GETs never hold the bitmap lock.
+        // remote Range-GETs or POSIX base reads never hold the bitmap lock.
         let mut runs: Vec<(u64, usize, bool)> = Vec::new();
         {
             let bitmap = self
@@ -649,31 +933,389 @@ impl CowBlockDevice for LazyCowRootfsDevice {
     }
 }
 
+/// Lifecycle handle for one mounted `CoW` block device (real Linux `ublk`
+/// device or injectable mock mount for portable tests).
+pub trait MountedCowBlockDevice: Send + Sync {
+    fn block_path(&self) -> &Path;
+    fn shutdown(&mut self);
+}
+
+impl MountedCowBlockDevice for LinuxUblkCowBackend {
+    fn block_path(&self) -> &Path {
+        LinuxUblkCowBackend::block_path(self)
+    }
+
+    fn shutdown(&mut self) {
+        LinuxUblkCowBackend::shutdown(self);
+    }
+}
+
+type CowMountFn = Arc<
+    dyn Fn(Arc<LazyCowRootfsDevice>) -> Result<Box<dyn MountedCowBlockDevice>, String>
+        + Send
+        + Sync,
+>;
+
+type StrategyResolverFn = Arc<dyn Fn(&Path, &Path, bool) -> WritableCloneStrategy + Send + Sync>;
+
+struct ActiveCowLease {
+    device: Arc<LazyCowRootfsDevice>,
+    mounted: Box<dyn MountedCowBlockDevice>,
+}
+
+/// [`WritableCloneBackend`] with automatic 3-tier capability selection:
+/// 1. Same-FS `FICLONE` / APFS `clonefile` O(1) reflink.
+/// 2. Cross-FS (or non-reflink ext4) + Linux `/dev/ublk-control` -> `mabox-ublk`
+///    read-write `CoW` block device over read-only POSIX `pread` + shared
+///    [`PosixBaseReadCache`] + per-sandbox sparse `NVMe` `cow.overlay`.
+/// 3. Fallback when `/dev/ublk-control` is absent -> atomic cached local copy +
+///    O(1) local `FICLONE` reflink.
+pub struct UblkCowWritableCloneBackend {
+    overlay_root: PathBuf,
+    read_cache: Arc<PosixBaseReadCache>,
+    fallback: ReflinkWritableCloneBackend,
+    ublk_probe: Arc<dyn Fn() -> bool + Send + Sync>,
+    mounter: CowMountFn,
+    strategy_resolver: StrategyResolverFn,
+    active_leases: Mutex<HashMap<PathBuf, ActiveCowLease>>,
+}
+
+impl fmt::Debug for UblkCowWritableCloneBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UblkCowWritableCloneBackend")
+            .field("overlay_root", &self.overlay_root)
+            .field("active_devices", &self.active_cow_device_count())
+            .field("read_cache", &self.read_cache)
+            .finish_non_exhaustive()
+    }
+}
+
+impl UblkCowWritableCloneBackend {
+    /// Creates a production `UblkCowWritableCloneBackend` storing per-sandbox
+    /// sparse overlays under `<storage_root>/cow-overlays` and cross-FS fallback
+    /// copies under `<storage_root>/cross-fs-cache`.
+    #[must_use]
+    pub fn new(storage_root: impl AsRef<Path>, read_cache_bytes: usize) -> Self {
+        let root = storage_root.as_ref();
+        Self {
+            overlay_root: root.join("cow-overlays"),
+            read_cache: Arc::new(PosixBaseReadCache::new(
+                read_cache_bytes.max(DEFAULT_BASE_CACHE_PAGE_BYTES),
+                DEFAULT_BASE_CACHE_PAGE_BYTES,
+            )),
+            fallback: ReflinkWritableCloneBackend::with_cross_fs_cache_dir(
+                root.join("cross-fs-cache"),
+            ),
+            ublk_probe: Arc::new(is_ublk_supported),
+            mounter: Arc::new(|dev| {
+                let cow: Arc<dyn CowBlockDevice> = dev;
+                LinuxUblkCowBackend::start(cow)
+                    .map(|b| Box::new(b) as Box<dyn MountedCowBlockDevice>)
+                    .map_err(|err| err.to_string())
+            }),
+            strategy_resolver: Arc::new(select_writable_clone_strategy),
+            active_leases: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Creates a configurable instance for portable cross-FS tests (injecting a
+    /// mock `/dev/ublk-control` availability probe, block-device mounter, and
+    /// filesystem-boundary strategy resolver).
+    #[must_use]
+    pub fn with_hooks(
+        storage_root: impl AsRef<Path>,
+        read_cache: Arc<PosixBaseReadCache>,
+        ublk_probe: Arc<dyn Fn() -> bool + Send + Sync>,
+        mounter: CowMountFn,
+        strategy_resolver: StrategyResolverFn,
+    ) -> Self {
+        let root = storage_root.as_ref();
+        Self {
+            overlay_root: root.join("cow-overlays"),
+            read_cache,
+            fallback: ReflinkWritableCloneBackend::with_cross_fs_cache_dir(
+                root.join("cross-fs-cache"),
+            ),
+            ublk_probe,
+            mounter,
+            strategy_resolver,
+            active_leases: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Returns the shared node-local [`PosixBaseReadCache`].
+    #[must_use]
+    pub fn read_cache(&self) -> Arc<PosixBaseReadCache> {
+        Arc::clone(&self.read_cache)
+    }
+
+    /// Looks up the live [`LazyCowRootfsDevice`] for a mounted block path (useful
+    /// for telemetry inspection or portable tests).
+    #[must_use]
+    pub fn get_cow_device(&self, writable_path: &Path) -> Option<Arc<LazyCowRootfsDevice>> {
+        let guard = self
+            .active_leases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .get(writable_path)
+            .map(|lease| Arc::clone(&lease.device))
+    }
+
+    fn mount_cow_device(
+        &self,
+        sandbox_id: &str,
+        base_source: &Path,
+    ) -> Result<WritableLayerHandle, StorageError> {
+        let safe_id: String = sandbox_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let overlay_path = self.overlay_root.join(format!("{safe_id}.cow.overlay"));
+        let dev = Arc::new(
+            LazyCowRootfsDevice::from_local_file_cached(
+                base_source,
+                &overlay_path,
+                Some(Arc::clone(&self.read_cache)),
+            )
+            .map_err(StorageError::Io)?,
+        );
+        let logical_bytes = dev.logical_bytes();
+        let mounted = match (self.mounter)(Arc::clone(&dev)) {
+            Ok(mounted) => mounted,
+            Err(err) => {
+                dev.remove_overlay_file();
+                return Err(StorageError::Backend(format!(
+                    "mabox-ublk CoW mount failed: {err}"
+                )));
+            }
+        };
+        let block_path = mounted.block_path().to_path_buf();
+        let mut guard = self
+            .active_leases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(mut prev) = guard.insert(
+            block_path.clone(),
+            ActiveCowLease {
+                device: dev,
+                mounted,
+            },
+        ) {
+            prev.mounted.shutdown();
+            prev.device.remove_overlay_file();
+        }
+        Ok(WritableLayerHandle {
+            path: block_path,
+            outcome: DiskCloneOutcome {
+                mode: DiskCloneMode::UblkCow,
+                bytes: logical_bytes,
+            },
+            cow_overlay_path: Some(overlay_path),
+            cow_base_path: Some(base_source.to_path_buf()),
+        })
+    }
+}
+
+impl Drop for UblkCowWritableCloneBackend {
+    fn drop(&mut self) {
+        let mut guard = self
+            .active_leases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (_, mut lease) in guard.drain() {
+            lease.mounted.shutdown();
+            lease.device.remove_overlay_file();
+        }
+    }
+}
+
+impl WritableCloneBackend for UblkCowWritableCloneBackend {
+    fn clone_writable(
+        &self,
+        base_source: &Path,
+        destination: &Path,
+        sync: bool,
+    ) -> Result<DiskCloneOutcome, StorageError> {
+        self.fallback.clone_writable(base_source, destination, sync)
+    }
+
+    fn clone_writable_for_sandbox(
+        &self,
+        sandbox_id: &str,
+        base_source: &Path,
+        destination: &Path,
+        sync: bool,
+    ) -> Result<WritableLayerHandle, StorageError> {
+        let ublk_ok = (self.ublk_probe)();
+        let strategy = (self.strategy_resolver)(base_source, destination, ublk_ok);
+        match strategy {
+            WritableCloneStrategy::UblkCow => {
+                if let Ok(handle) = self.mount_cow_device(sandbox_id, base_source) {
+                    return Ok(handle);
+                }
+                // Transparent graceful fallback if mounting ublk fails at runtime.
+                let outcome = self
+                    .fallback
+                    .clone_writable(base_source, destination, sync)?;
+                Ok(WritableLayerHandle {
+                    path: destination.to_path_buf(),
+                    outcome,
+                    cow_overlay_path: None,
+                    cow_base_path: None,
+                })
+            }
+            WritableCloneStrategy::Reflink => {
+                if let Some(outcome) =
+                    mabox_storage::try_reflink_only(base_source, destination, sync)?
+                {
+                    return Ok(WritableLayerHandle {
+                        path: destination.to_path_buf(),
+                        outcome,
+                        cow_overlay_path: None,
+                        cow_base_path: None,
+                    });
+                }
+                // Non-reflink local filesystem (e.g., ext4): prefer ublk CoW over full copy!
+                if ublk_ok && let Ok(handle) = self.mount_cow_device(sandbox_id, base_source) {
+                    return Ok(handle);
+                }
+                let outcome = self
+                    .fallback
+                    .clone_writable(base_source, destination, sync)?;
+                Ok(WritableLayerHandle {
+                    path: destination.to_path_buf(),
+                    outcome,
+                    cow_overlay_path: None,
+                    cow_base_path: None,
+                })
+            }
+            WritableCloneStrategy::CachedCopyThenReflink => {
+                let outcome = self
+                    .fallback
+                    .clone_writable(base_source, destination, sync)?;
+                Ok(WritableLayerHandle {
+                    path: destination.to_path_buf(),
+                    outcome,
+                    cow_overlay_path: None,
+                    cow_base_path: None,
+                })
+            }
+        }
+    }
+
+    fn export_cow_dirty_extents(&self, writable_path: &Path) -> Option<(PathBuf, Vec<(u64, u64)>)> {
+        let guard = self
+            .active_leases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lease = guard.get(writable_path)?;
+        let _ = lease.device.flush();
+        Some((
+            lease.device.overlay_path().to_path_buf(),
+            lease.device.export_dirty_extents(),
+        ))
+    }
+
+    fn release_cow_device(&self, writable_path: &Path) -> bool {
+        let lease = {
+            let mut guard = self
+                .active_leases
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.remove(writable_path)
+        };
+        if let Some(mut lease) = lease {
+            lease.mounted.shutdown();
+            lease.device.remove_overlay_file();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn active_cow_device_count(&self) -> usize {
+        self.active_leases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::thread;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use mabox_storage::{
-        ArtifactBackend, CompressedObjectStore, FilesystemObjectStore, LayerStore,
-        LayerStoreConfig, ObjectArtifactBackend,
+        ArtifactBackend, BlobRef, CompressedObjectStore, Digest, DiskCloneMode,
+        FilesystemObjectStore, LayerStore, LayerStoreConfig, ObjectArtifactBackend,
+        WritableCloneBackend, WritableCloneStrategy,
     };
 
-    use super::{COW_BLOCK_BYTES, CowBlockDevice, LazyCowRootfsDevice};
+    use super::{
+        COW_BLOCK_BYTES, CowBlockDevice, LazyCowRootfsDevice, MountedCowBlockDevice,
+        PosixBaseReadCache, UblkCowWritableCloneBackend,
+    };
 
-    fn unique_dir(prefix: &str) -> std::path::PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()))
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(1);
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let dir = std::env::temp_dir().join(format!(
+                "mabox-ublk-cow-{label}-{}-{seq}-{stamp}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).expect("mkdir test dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct MockMountedDevice {
+        block_path: PathBuf,
+        shutdown_called: Arc<AtomicBool>,
+    }
+
+    impl MountedCowBlockDevice for MockMountedDevice {
+        fn block_path(&self) -> &Path {
+            &self.block_path
+        }
+
+        fn shutdown(&mut self) {
+            self.shutdown_called.store(true, Ordering::SeqCst);
+        }
     }
 
     #[test]
     #[allow(clippy::too_many_lines)]
     fn lazy_cow_rootfs_read_write_partial_rmw_discard_isolation_and_delta_roundtrip() {
-        let root = unique_dir("mabox-ublk-cow-rootfs");
-        fs::create_dir_all(&root).expect("mkdir root");
+        let dir = TestDir::new("remote-chunked-cow");
+        let root = dir.path();
         let remote_root = root.join("remote");
         let compressed =
             CompressedObjectStore::with_defaults(FilesystemObjectStore::new(&remote_root));
@@ -814,13 +1456,12 @@ mod tests {
         dev_a.remove_overlay_file();
         dev_b.remove_overlay_file();
         dev_c.remove_overlay_file();
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn local_file_cow_device_isolates_writes_and_exports_dirty_extents() {
-        let root = unique_dir("mabox-ublk-local-cow");
-        fs::create_dir_all(&root).expect("mkdir root");
+        let dir = TestDir::new("local-cow");
+        let root = dir.path();
         let base_path = root.join("base.ext4");
         let mut base_bytes = vec![0x22_u8; 64 * 1024];
         base_bytes[0..4096].fill(0x11);
@@ -837,6 +1478,243 @@ mod tests {
         // Base file must remain 100% untouched!
         assert_eq!(fs::read(&base_path).expect("read base"), base_bytes);
         dev.remove_overlay_file();
-        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn readonly_posix_base_cow_writes_zero_bytes_to_base_and_isolates_concurrent_sandboxes() {
+        let dir = TestDir::new("readonly-isolation");
+        let base_path = dir.path().join("readonly-shared.ext4");
+        let total_size = 512 * 1024; // 512 KiB
+        let mut base_bytes = vec![0_u8; total_size];
+        for (i, byte) in base_bytes.iter_mut().enumerate() {
+            *byte = u8::try_from((i * 31 + 7) % 251).unwrap_or(0);
+        }
+        fs::write(&base_path, &base_bytes).expect("write base");
+
+        // Enforce strictly read-only file permissions (0o444) to prove CoW never
+        // opens the shared POSIX mount for writing!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&base_path).expect("meta").permissions();
+            perms.set_mode(0o444);
+            fs::set_permissions(&base_path, perms).expect("chmod 0444");
+        }
+
+        let shared_cache = Arc::new(PosixBaseReadCache::new(128 * 1024, 64 * 1024));
+        let warm_bytes = shared_cache
+            .warm_prefix(&base_path, 64 * 1024)
+            .expect("warm prefix");
+        assert_eq!(warm_bytes, 64 * 1024);
+
+        // Spawn 4 concurrent sandboxes sharing the same read-only base & shared read cache.
+        let mut handles = Vec::new();
+        for sb_idx in 0..4_usize {
+            let bp = base_path.clone();
+            let ov = dir.path().join(format!("sb-{sb_idx}.cow.overlay"));
+            let cache = Arc::clone(&shared_cache);
+            let base_ref = base_bytes.clone();
+            handles.push(thread::spawn(move || {
+                let dev = LazyCowRootfsDevice::from_local_file_cached(&bp, &ov, Some(cache))
+                    .expect("open cow dev");
+                let mut expected = base_ref;
+
+                // Partial unaligned RMW write in block 0.
+                let partial = vec![u8::try_from(0xA0 + sb_idx).unwrap_or(0); 1024];
+                dev.write_at(512, &partial).expect("partial write");
+                expected[512..1536].copy_from_slice(&partial);
+
+                // Multi-block write spanning clean & dirty blocks unique per sandbox.
+                let span_offset = 65_536 + (sb_idx as u64) * 16_384;
+                let span_data = vec![u8::try_from(0x40 + sb_idx).unwrap_or(0); 9_000];
+                dev.write_at(span_offset, &span_data).expect("span write");
+                let start = usize::try_from(span_offset).expect("start");
+                expected[start..start + span_data.len()].copy_from_slice(&span_data);
+
+                // Discard a full 4 KiB block -> must read back exact zeros, NOT base bytes.
+                let discard_off = 262_144 + (sb_idx as u64) * 4096;
+                dev.discard(discard_off, COW_BLOCK_BYTES as u64)
+                    .expect("discard");
+                let dstart = usize::try_from(discard_off).expect("dstart");
+                expected[dstart..dstart + COW_BLOCK_BYTES].fill(0);
+
+                dev.flush().expect("flush");
+
+                let mut actual = vec![0_u8; expected.len()];
+                dev.read_at(0, &mut actual).expect("full read");
+                assert_eq!(
+                    actual, expected,
+                    "sandbox {sb_idx} must observe its own writes bit-exact and remain isolated"
+                );
+                let stats = dev.stats();
+                assert!(stats.dirty_blocks >= 4);
+                assert!(stats.read_bytes_from_overlay > 0);
+                assert!(stats.read_bytes_from_base > 0);
+                dev.remove_overlay_file();
+                assert!(!ov.exists());
+            }));
+        }
+        for h in handles {
+            h.join().expect("sandbox thread ok");
+        }
+
+        // Shared node-local read cache served hits across concurrent sandboxes and
+        // respected its bounded 128 KiB byte ceiling!
+        let cache_stats = shared_cache.stats();
+        assert!(
+            cache_stats.hits >= 4,
+            "concurrent sandboxes must hit shared base read cache: {cache_stats:?}"
+        );
+        assert!(
+            cache_stats.cached_bytes <= 128 * 1024,
+            "bounded read cache exceeded limit: {cache_stats:?}"
+        );
+
+        // Read-only base file on POSIX mount is 100% bit-for-bit untouched!
+        assert_eq!(fs::read(&base_path).expect("read base"), base_bytes);
+    }
+
+    #[test]
+    fn cow_dirty_extents_snapshot_export_and_delta_replay_match_bit_exact() {
+        let dir = TestDir::new("snapshot-delta");
+        let base_path = dir.path().join("shared-base.ext4");
+        let base_bytes = vec![0x3C_u8; 256 * 1024];
+        fs::write(&base_path, &base_bytes).expect("write base");
+
+        let dev_a = LazyCowRootfsDevice::from_local_file(&base_path, dir.path().join("a.overlay"))
+            .expect("dev a");
+        let mut expected = base_bytes.clone();
+        dev_a
+            .write_at(1024, b"RL-AGENT-CHECKPOINT-DELTA")
+            .expect("write");
+        expected[1024..1024 + 25].copy_from_slice(b"RL-AGENT-CHECKPOINT-DELTA");
+        dev_a.discard(131_072, 4096).expect("discard");
+        expected[131_072..131_072 + 4096].fill(0);
+        dev_a.flush().expect("flush");
+
+        let extents = dev_a.export_dirty_extents();
+        assert_eq!(extents, vec![(0, 4096), (131_072, 4096)]);
+
+        let store = LayerStore::new(dir.path().join("store"));
+        let vmstate = dir.path().join("vm.state");
+        let mem = dir.path().join("vm.mem");
+        fs::write(&vmstate, b"vmstate").expect("vmstate");
+        fs::write(&mem, vec![0x55_u8; 16 * 1024]).expect("mem");
+        let fake_base_ref = BlobRef {
+            digest: Digest::parse("a".repeat(64)).expect("digest"),
+            bytes: u64::try_from(base_bytes.len()).expect("len"),
+        };
+
+        let commit = store
+            .commit_checkpoint_from_cow_extents_with_options(
+                "sb-cow-1",
+                "cp-cow-1",
+                &fake_base_ref,
+                dev_a.overlay_path(),
+                &extents,
+                &vmstate,
+                &mem,
+                None,
+                true,
+            )
+            .expect("commit cow checkpoint");
+        let delta = commit
+            .manifest
+            .writable_delta
+            .as_ref()
+            .expect("writable_delta present");
+        assert!(
+            delta.packed_blob.as_ref().is_some_and(|b| b.bytes == 8192),
+            "packed delta must contain ONLY the 8 KiB of dirty blocks, not 256 KiB base"
+        );
+
+        // Replay delta onto a fresh CoW device over the same read-only base!
+        let dev_b = LazyCowRootfsDevice::from_local_file(&base_path, dir.path().join("b.overlay"))
+            .expect("dev b");
+        dev_b
+            .apply_disk_delta(&store, delta)
+            .expect("replay disk delta");
+        let mut actual_b = vec![0_u8; expected.len()];
+        dev_b.read_at(0, &mut actual_b).expect("read b");
+        assert_eq!(actual_b, expected);
+
+        dev_a.remove_overlay_file();
+        dev_b.remove_overlay_file();
+    }
+
+    #[test]
+    fn ublk_writable_clone_backend_selects_cow_cross_fs_and_falls_back_cleanly_without_ublk() {
+        let dir = TestDir::new("capability-selection");
+        let base_path = dir.path().join("remote-mount-base.ext4");
+        let base_bytes = vec![0x5A_u8; 128 * 1024];
+        fs::write(&base_path, &base_bytes).expect("write base");
+
+        // 1. Cross-FS with `/dev/ublk-control` available -> mounts `UblkCow` with ZERO copy!
+        let ublk_available = Arc::new(AtomicBool::new(true));
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let counter = Arc::new(AtomicU64::new(0));
+        let probe_flag = Arc::clone(&ublk_available);
+        let sh_flag = Arc::clone(&shutdown_flag);
+        let cnt = Arc::clone(&counter);
+        let backend = Arc::new(UblkCowWritableCloneBackend::with_hooks(
+            dir.path().join("store-ublk"),
+            Arc::new(PosixBaseReadCache::with_defaults()),
+            Arc::new(move || probe_flag.load(Ordering::SeqCst)),
+            Arc::new(move |_dev| {
+                let id = cnt.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(MockMountedDevice {
+                    block_path: PathBuf::from(format!("/dev/ublkb-mock-{id}")),
+                    shutdown_called: Arc::clone(&sh_flag),
+                }))
+            }),
+            Arc::new(|_src, _dst, ublk_ok| {
+                if ublk_ok {
+                    WritableCloneStrategy::UblkCow
+                } else {
+                    WritableCloneStrategy::CachedCopyThenReflink
+                }
+            }),
+        ));
+
+        let store =
+            LayerStore::with_config(dir.path().join("store-ublk"), LayerStoreConfig::default())
+                .with_writable_clone_backend(Arc::clone(&backend) as Arc<dyn WritableCloneBackend>);
+
+        let handle = store
+            .create_writable_layer_from_path("sb-cross-1", &base_path, false)
+            .expect("mount cross-fs ublk cow");
+        assert_eq!(handle.outcome.mode, DiskCloneMode::UblkCow);
+        assert_eq!(handle.path, PathBuf::from("/dev/ublkb-mock-0"));
+        assert_eq!(store.active_cow_device_count(), 1);
+        assert_eq!(store.disk_clone_stats().ublk_cow_hits, 1);
+
+        // Write through mounted CoW device, verify dirty extents exported, then release cleanly!
+        let cow_dev = backend
+            .get_cow_device(&handle.path)
+            .expect("live cow device");
+        cow_dev.write_at(4096, b"hello-ublk-cow").expect("write");
+        let (ov_path, extents) = store
+            .export_cow_dirty_extents(&handle.path)
+            .expect("dirty extents");
+        assert!(ov_path.is_file());
+        assert_eq!(extents, vec![(4096, 4096)]);
+
+        assert!(store.release_writable_layer(&handle.path));
+        assert!(shutdown_flag.load(Ordering::SeqCst));
+        assert_eq!(store.active_cow_device_count(), 0);
+        assert!(!ov_path.exists(), "overlay must be reclaimed on release");
+
+        // 2. Graceful fallback when `/dev/ublk-control` is ABSENT -> local cached copy + reflink!
+        ublk_available.store(false, Ordering::SeqCst);
+        let fallback_handle = store
+            .create_writable_layer_from_path("sb-fallback-1", &base_path, false)
+            .expect("fallback clone without ublk");
+        assert_ne!(fallback_handle.outcome.mode, DiskCloneMode::UblkCow);
+        assert!(fallback_handle.path.is_file());
+        assert_eq!(
+            fs::read(&fallback_handle.path).expect("read fallback"),
+            base_bytes
+        );
+        assert_eq!(store.active_cow_device_count(), 0);
     }
 }

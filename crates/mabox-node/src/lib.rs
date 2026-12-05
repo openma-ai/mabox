@@ -60,6 +60,7 @@ pub mod isolate;
 mod linux_ns;
 mod local;
 pub mod metrics;
+pub mod peer_server;
 pub mod preemption;
 mod runtime;
 pub mod storage_mounts;
@@ -79,6 +80,10 @@ pub use dormant_fs::{
     DormantWakePlan, WakeStrategy,
 };
 pub use metrics::{NodeMetrics, NodeMetricsServerHandle, start_node_metrics_server};
+pub use peer_server::{
+    DEFAULT_PEER_MAX_CONCURRENCY, PeerArtifactServerHandle, PeerServerConfig, PeerServerMetrics,
+    PeerServerMetricsSnapshot, start_peer_artifact_server,
+};
 pub use preemption::{
     AwsImdsPreemptionProbe, AzureImdsPreemptionProbe, DEFAULT_CLOUD_METADATA_ADDR,
     DEFAULT_PREEMPTION_HTTP_TIMEOUT, DEFAULT_PREEMPTION_PROBE_INTERVAL, FilePreemptionProbe,
@@ -134,6 +139,7 @@ pub use mabox_storage::{
     CheckpointUploadConfig as SnapshotUploadConfig,
     CheckpointUploadManager as SnapshotUploadManager,
     CheckpointUploadOutcome as SnapshotUploadOutcome, DEFAULT_SNAPSHOT_UPLOAD_CONCURRENCY,
+    PeerClientConfig, PeerFallbackBackend, PeerHintDirectory, PeerTransferStatsSnapshot,
 };
 pub use mabox_uffd::{
     UffdServerConfig as LazyUffdServerConfig, UffdStatsSnapshot as LazyUffdStatsSnapshot,
@@ -152,8 +158,9 @@ pub use vz::{
     discover_local_rootfs_image, load_macos_image_bundle, probe_apple_vz_capabilities,
 };
 pub use worker::{
-    ControlTransport, DEFAULT_DRAIN_CONCURRENCY, DEFAULT_WORKER_SHARDS, MAX_DRAIN_CONCURRENCY,
-    NodeShard, ShardedWorkerConfig, WorkerDrainReport, WorkerPollRequest, WorkerPollResponse,
+    ControlTransport, DEFAULT_DRAIN_CONCURRENCY, DEFAULT_DRAIN_HANDOFF_TIMEOUT,
+    DEFAULT_WORKER_SHARDS, MAX_DRAIN_CONCURRENCY, NodeShard, PeerHandoffStatus,
+    ShardedWorkerConfig, WorkerDrainReport, WorkerPollRequest, WorkerPollResponse,
     auto_worker_concurrency, auto_worker_shards, compute_worker_advertised_capacity,
     compute_worker_physical_capacity, drain_all_shards, drain_all_shards_bounded,
     prepare_for_upgrade_all_shards, reattach_sharded_sandboxes, reclaim_across_shards,
@@ -605,6 +612,14 @@ pub struct CheckpointRef {
     /// checkpoint belongs to the sandbox currently being restored.
     pub source_sandbox: Option<String>,
     pub id: String,
+    /// When `true` on pause/snapshot, commits strictly to local `NVMe` (`LocalOnly`)
+    /// with a bounded-TTL migration pin and zero remote object-store writes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_only: bool,
+    /// When `true` on restore, eagerly materializes all checkpoint blobs locally
+    /// before reporting `Running` (e.g. when migrating off a draining/preempting peer).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub eager_handoff: bool,
 }
 
 impl CheckpointRef {
@@ -614,6 +629,8 @@ impl CheckpointRef {
         Self {
             source_sandbox: None,
             id: id.into(),
+            local_only: false,
+            eager_handoff: false,
         }
     }
 
@@ -623,7 +640,23 @@ impl CheckpointRef {
         Self {
             source_sandbox: Some(source_sandbox.into()),
             id: id.into(),
+            local_only: false,
+            eager_handoff: false,
         }
+    }
+
+    /// Marks this checkpoint pause as `LocalOnly` (zero remote object-store writes).
+    #[must_use]
+    pub const fn with_local_only(mut self, local_only: bool) -> Self {
+        self.local_only = local_only;
+        self
+    }
+
+    /// Marks this restore for eager full local materialization before `Running`.
+    #[must_use]
+    pub const fn with_eager_handoff(mut self, eager_handoff: bool) -> Self {
+        self.eager_handoff = eager_handoff;
+        self
     }
 }
 
@@ -2051,6 +2084,7 @@ pub struct FirecrackerRuntime {
     evicted_paused: HashMap<SandboxId, EvictedPausedRecord>,
     last_telemetry: HashMap<SandboxId, SandboxTelemetrySnapshot>,
     last_checkpoint_upload_pending: HashMap<SandboxId, bool>,
+    last_checkpoint_local_only: HashMap<SandboxId, bool>,
     last_volume_syncs: HashMap<SandboxId, Vec<(String, String)>>,
     completed_async_volume_syncs: Arc<Mutex<Vec<(String, String, String)>>>,
     pending_volume_sync_threads: Vec<thread::JoinHandle<()>>,
@@ -2091,15 +2125,19 @@ impl FirecrackerRuntime {
     /// Creates an empty Firecracker runtime backend.
     #[must_use]
     pub fn new(config: FirecrackerRuntimeConfig) -> Self {
-        let storage = LayerStore::with_config(
-            config.state_dir.join("storage"),
-            config.storage_config.clone(),
-        )
-        .with_max_memory_layers(config.max_memory_layers)
-        .with_chunked_lazy_memory(config.chunked_lazy_memory)
-        .with_chunked_lazy_rootfs(config.chunked_lazy_rootfs)
-        .with_remote_prefetch_chunks(config.remote_prefetch_chunks)
-        .with_remote_eager_prefetch_mib(config.remote_eager_prefetch_mib);
+        let storage_root = config.state_dir.join("storage");
+        let ublk_clone_backend: Arc<dyn mabox_storage::WritableCloneBackend> =
+            Arc::new(mabox_ublk::UblkCowWritableCloneBackend::new(
+                &storage_root,
+                mabox_ublk::DEFAULT_BASE_CACHE_MAX_BYTES,
+            ));
+        let storage = LayerStore::with_config(&storage_root, config.storage_config.clone())
+            .with_writable_clone_backend(ublk_clone_backend)
+            .with_max_memory_layers(config.max_memory_layers)
+            .with_chunked_lazy_memory(config.chunked_lazy_memory)
+            .with_chunked_lazy_rootfs(config.chunked_lazy_rootfs)
+            .with_remote_prefetch_chunks(config.remote_prefetch_chunks)
+            .with_remote_eager_prefetch_mib(config.remote_eager_prefetch_mib);
         storage_mounts::cleanup_stale_volume_staging_files(&storage);
         let tap_allocator = TapSlotAllocator::new(&config.tap_network.subnet_cidr)
             .unwrap_or_else(|_| TapSlotAllocator::default_subnet());
@@ -2112,6 +2150,7 @@ impl FirecrackerRuntime {
             evicted_paused: HashMap::new(),
             last_telemetry: HashMap::new(),
             last_checkpoint_upload_pending: HashMap::new(),
+            last_checkpoint_local_only: HashMap::new(),
             last_volume_syncs: HashMap::new(),
             completed_async_volume_syncs: Arc::new(Mutex::new(Vec::new())),
             pending_volume_sync_threads: Vec::new(),
@@ -2132,8 +2171,14 @@ impl FirecrackerRuntime {
         backend: Arc<dyn ArtifactBackend>,
     ) -> Self {
         let storage_root = config.state_dir.join("storage");
+        let ublk_clone_backend: Arc<dyn mabox_storage::WritableCloneBackend> =
+            Arc::new(mabox_ublk::UblkCowWritableCloneBackend::new(
+                &storage_root,
+                mabox_ublk::DEFAULT_BASE_CACHE_MAX_BYTES,
+            ));
         let storage =
-            LayerStore::with_backend(storage_root, config.storage_config.clone(), backend)
+            LayerStore::with_backend(&storage_root, config.storage_config.clone(), backend)
+                .with_writable_clone_backend(ublk_clone_backend)
                 .with_max_memory_layers(config.max_memory_layers)
                 .with_chunked_lazy_memory(config.chunked_lazy_memory)
                 .with_chunked_lazy_rootfs(config.chunked_lazy_rootfs)
@@ -2152,6 +2197,7 @@ impl FirecrackerRuntime {
             evicted_paused: HashMap::new(),
             last_telemetry: HashMap::new(),
             last_checkpoint_upload_pending: HashMap::new(),
+            last_checkpoint_local_only: HashMap::new(),
             last_volume_syncs: HashMap::new(),
             completed_async_volume_syncs: Arc::new(Mutex::new(Vec::new())),
             pending_volume_sync_threads: Vec::new(),
@@ -2218,6 +2264,7 @@ impl FirecrackerRuntime {
             evicted_paused: HashMap::new(),
             last_telemetry: HashMap::new(),
             last_checkpoint_upload_pending: HashMap::new(),
+            last_checkpoint_local_only: HashMap::new(),
             last_volume_syncs: HashMap::new(),
             completed_async_volume_syncs: Arc::new(Mutex::new(Vec::new())),
             pending_volume_sync_threads: Vec::new(),
@@ -2404,6 +2451,13 @@ impl FirecrackerRuntime {
         self.last_checkpoint_upload_pending
             .remove(id)
             .unwrap_or(false)
+    }
+
+    /// Takes and clears whether the most recent `snapshot` for `id` committed
+    /// strictly locally (`true` => control plane should record
+    /// `CheckpointRemoteState::LocalOnly`).
+    pub fn take_last_checkpoint_local_only(&mut self, id: &SandboxId) -> bool {
+        self.last_checkpoint_local_only.remove(id).unwrap_or(false)
     }
 
     /// Startup crash-recovery scan: replays all durable pending-upload WAL
@@ -2637,6 +2691,7 @@ impl FirecrackerRuntime {
                 max_disk_size_mib: None,
                 default_hard_ttl_ms: None,
                 default_autopause_idle_ttl_ms: None,
+                default_ephemeral: false,
                 track_dirty_pages: true,
                 evict_on_pause: true,
                 prefer_uffd: true,
@@ -2755,7 +2810,10 @@ impl FirecrackerRuntime {
                 if !rootfs.is_file() {
                     return Err(FirecrackerRuntimeError::MissingRootfs(rootfs.to_owned()));
                 }
-                let blob = self.resolve_or_import_base_rootfs(rootfs)?;
+                let blob = self
+                    .storage
+                    .put_file(rootfs)
+                    .map_err(FirecrackerRuntimeError::Storage)?;
                 logs.push(format!(
                     "imported local rootfs {} -> {}",
                     spec.base_image, blob.digest
@@ -2988,6 +3046,27 @@ impl FirecrackerRuntime {
     #[must_use]
     pub fn storage(&self) -> &LayerStore {
         &self.storage
+    }
+
+    /// Removes only the local checkpoint manifest and temporary migration pin
+    /// without touching any remote object store, and runs best-effort local GC.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError::Storage`] on fatal I/O or GC error.
+    pub fn remove_checkpoint_local_only(
+        &self,
+        source_sandbox: &str,
+        checkpoint_id: &str,
+    ) -> Result<Option<mabox_storage::GcReport>, FirecrackerRuntimeError> {
+        self.storage
+            .remove_checkpoint_local_only(source_sandbox, checkpoint_id)
+            .map_err(FirecrackerRuntimeError::Storage)?;
+        match self.storage.gc(SystemTime::now()) {
+            Ok(report) => Ok(Some(report)),
+            Err(StorageError::GcInProgress) => Ok(None),
+            Err(error) => Err(FirecrackerRuntimeError::Storage(error)),
+        }
     }
 
     /// Removes one durable checkpoint manifest (remote and local) and runs an
@@ -4081,7 +4160,7 @@ impl FirecrackerRuntime {
         }
         let blob = self
             .storage
-            .put_file(rootfs)
+            .put_file_local_only(rootfs)
             .map_err(FirecrackerRuntimeError::Storage)?;
         if guard.len() >= MAX_ROOTFS_CACHE_ENTRIES {
             guard.clear();
@@ -4091,6 +4170,7 @@ impl FirecrackerRuntime {
     }
 
     fn cleanup_writable_rootfs(&self, writable_rootfs: &Path) {
+        let _ = self.storage.release_writable_layer(writable_rootfs);
         if writable_rootfs.as_os_str().is_empty() || writable_rootfs.starts_with("/dev/") {
             return;
         }
@@ -4786,17 +4866,50 @@ impl RuntimeControl for FirecrackerRuntime {
             if !rootfs.is_file() {
                 return Err(FirecrackerRuntimeError::MissingRootfs(rootfs.to_owned()));
             }
-            let blob = self.resolve_or_import_base_rootfs(rootfs)?;
-            let writable = self
-                .storage
-                .create_writable_layer(id.as_str(), &blob.digest)
-                .map_err(FirecrackerRuntimeError::Storage)?;
+            let writable_root = self.storage.root().join("writable");
+            let cross_fs_ublk = policy.disk_size_mib.is_none()
+                && mabox_storage::select_writable_clone_strategy(
+                    rootfs,
+                    &writable_root,
+                    mabox_ublk::is_ublk_supported(),
+                ) == mabox_storage::WritableCloneStrategy::UblkCow;
+            let (blob, writable_path) = if cross_fs_ublk {
+                // Zero-copy cross-FS POSIX CoW via mabox-ublk: serves reads via
+                // read-only pread + bounded local cache and writes deltas to a
+                // per-sandbox sparse overlay on NVMe with ZERO full-file copy and
+                // ZERO writes back to the read-only POSIX mount.
+                let handle = self
+                    .storage
+                    .create_writable_layer_from_path(id.as_str(), rootfs, false)
+                    .map_err(FirecrackerRuntimeError::Storage)?;
+                let synth_digest = compute_posix_base_identity_digest(rootfs, handle.outcome.bytes);
+                let blob = BlobRef {
+                    digest: synth_digest,
+                    bytes: handle.outcome.bytes,
+                };
+                (blob, handle.path)
+            } else {
+                let effective_base =
+                    if mabox_storage::same_filesystem(rootfs, &writable_root) == Some(false) {
+                        self.storage
+                            .ensure_cross_fs_cached_copy(rootfs)
+                            .map_err(FirecrackerRuntimeError::Storage)?
+                    } else {
+                        rootfs.to_path_buf()
+                    };
+                let blob = self.resolve_or_import_base_rootfs(&effective_base)?;
+                let writable = self
+                    .storage
+                    .create_writable_layer(id.as_str(), &blob.digest)
+                    .map_err(FirecrackerRuntimeError::Storage)?;
+                (blob, writable.path)
+            };
             if let Err(error) = fs::create_dir_all(&sandbox_dir) {
                 let _ = self.storage.unpin_owner(id.as_str());
-                self.cleanup_writable_rootfs(&writable.path);
+                self.cleanup_writable_rootfs(&writable_path);
                 return Err(FirecrackerRuntimeError::Io(error));
             }
-            (blob, writable.path)
+            (blob, writable_path)
         };
         let mut needs_online_grow = false;
         if let Some(target_disk_mib) = policy.disk_size_mib {
@@ -5083,7 +5196,7 @@ impl RuntimeControl for FirecrackerRuntime {
     #[allow(clippy::too_many_lines)]
     fn snapshot(&mut self, id: &SandboxId, checkpoint: &CheckpointRef) -> Result<(), Self::Error> {
         validate_path_component(checkpoint.id.as_str())?;
-        let (settings, estimated_upload_bytes) = {
+        let (settings, estimated_upload_bytes, local_only_checkpoint) = {
             let record = self
                 .sandboxes
                 .get(id)
@@ -5092,12 +5205,21 @@ impl RuntimeControl for FirecrackerRuntime {
                 .spec
                 .as_ref()
                 .map_or(256_u64, |spec| u64::from(spec.memory_mib));
+            let profile_ephemeral = record
+                .policy
+                .profile
+                .as_deref()
+                .and_then(|name| self.config.profiles.get(name))
+                .is_some_and(|profile| profile.default_ephemeral);
             (
                 self.resolve_vm_settings(&record.policy),
                 mem_mib.saturating_mul(1024 * 1024),
+                checkpoint.local_only
+                    || record.policy.is_local_only_checkpoints()
+                    || profile_ephemeral,
             )
         };
-        if let Some(uploader) = self.upload_manager.as_ref() {
+        if !local_only_checkpoint && let Some(uploader) = self.upload_manager.as_ref() {
             uploader
                 .admit_or_wait(estimated_upload_bytes, Duration::from_secs(60))
                 .map_err(FirecrackerRuntimeError::Storage)?;
@@ -5188,11 +5310,24 @@ impl RuntimeControl for FirecrackerRuntime {
             self.host_runtime_compat()
                 .with_vm_shape(spec_vcpu, spec_memory_mib, Some(tap_enabled));
         let commit_started_at = Instant::now();
-        let commit_result = if let Some((base_ref, overlay_path, dirty_extents)) = ublk_cow_snapshot
-        {
-            let local_commit = self
-                .storage
-                .commit_checkpoint_from_cow_extents_local_with_compat(
+        let cow_snapshot = ublk_cow_snapshot.or_else(|| {
+            self.storage.export_cow_dirty_extents(&writable_rootfs).map(
+                |(overlay_path, dirty_extents)| {
+                    let base_bytes = fs::metadata(&overlay_path).map_or(0, |m| m.len());
+                    (
+                        BlobRef {
+                            digest: base_layer.clone(),
+                            bytes: base_bytes,
+                        },
+                        overlay_path,
+                        dirty_extents,
+                    )
+                },
+            )
+        });
+        let commit_result = if let Some((base_ref, overlay_path, dirty_extents)) = cow_snapshot {
+            self.storage
+                .commit_checkpoint_from_cow_extents_with_options(
                     id.as_str(),
                     checkpoint.id.as_str(),
                     &base_ref,
@@ -5201,24 +5336,81 @@ impl RuntimeControl for FirecrackerRuntime {
                     &snapshot_path,
                     &mem_file_path,
                     Some(snapshot_compat),
-                );
-            local_commit.and_then(|commit| {
-                if let Some(uploader) = self.upload_manager.as_ref() {
-                    let pending = if let Some(upload) = commit.pending_upload {
-                        uploader.enqueue(upload);
-                        true
+                    local_only_checkpoint,
+                )
+                .and_then(|commit| {
+                    if checkpoint.local_only {
+                        let digests = mabox_storage::manifest_digests(&commit.manifest);
+                        let _ = self.storage.pin_migration_checkpoint(
+                            id.as_str(),
+                            checkpoint.id.as_str(),
+                            &digests,
+                            Duration::from_secs(600),
+                        );
+                    }
+                    if local_only_checkpoint {
+                        Ok((commit.manifest, false))
+                    } else if let Some(uploader) = self.upload_manager.as_ref() {
+                        let pending = if let Some(upload) = commit.pending_upload {
+                            uploader.enqueue(upload);
+                            true
+                        } else {
+                            false
+                        };
+                        Ok((commit.manifest, pending))
+                    } else if self.storage.has_remote() {
+                        let published = self
+                            .storage
+                            .publish_checkpoint_remote(id.as_str(), checkpoint.id.as_str())?;
+                        Ok((published, false))
                     } else {
-                        false
-                    };
-                    Ok((commit.manifest, pending))
-                } else if self.storage.has_remote() {
-                    let published = self
-                        .storage
-                        .publish_checkpoint_remote(id.as_str(), checkpoint.id.as_str())?;
-                    Ok((published, false))
-                } else {
-                    Ok((commit.manifest, false))
+                        Ok((commit.manifest, false))
+                    }
+                })
+        } else if local_only_checkpoint {
+            let local_res = if incremental {
+                let Some(parent) = parent_checkpoint else {
+                    return Err(FirecrackerRuntimeError::Storage(StorageError::Backend(
+                        "incremental snapshot has no parent checkpoint".into(),
+                    )));
+                };
+                let parent_sandbox = parent.source_sandbox.as_deref().unwrap_or(id.as_str());
+                self.storage
+                    .commit_incremental_checkpoint_local_only_with_compat(
+                        id.as_str(),
+                        checkpoint.id.as_str(),
+                        parent_sandbox,
+                        parent.id.as_str(),
+                        &base_layer,
+                        &writable_rootfs,
+                        &snapshot_path,
+                        &mem_file_path,
+                        Some(snapshot_compat),
+                    )
+            } else {
+                self.storage.commit_checkpoint_local_only_with_compat(
+                    id.as_str(),
+                    checkpoint.id.as_str(),
+                    &base_layer,
+                    &writable_rootfs,
+                    &snapshot_path,
+                    &mem_file_path,
+                    Some(snapshot_compat),
+                )
+            };
+            local_res.map(|local_commit| {
+                if checkpoint.local_only {
+                    let digests: Vec<_> = mabox_storage::manifest_digests(&local_commit.manifest)
+                        .into_iter()
+                        .collect();
+                    let _ = self.storage.pin_migration_checkpoint(
+                        id.as_str(),
+                        checkpoint.id.as_str(),
+                        &digests,
+                        Duration::from_secs(600),
+                    );
                 }
+                (local_commit.manifest, false)
             })
         } else if let Some(uploader) = self.upload_manager.as_ref() {
             let local_res = if incremental {
@@ -5320,6 +5512,8 @@ impl RuntimeControl for FirecrackerRuntime {
                 );
                 self.last_checkpoint_upload_pending
                     .insert(id.clone(), upload_pending);
+                self.last_checkpoint_local_only
+                    .insert(id.clone(), local_only_checkpoint);
                 if let Some(record) = self.sandboxes.get_mut(id) {
                     record.last_checkpoint = Some(checkpoint.clone());
                 }
@@ -5376,8 +5570,11 @@ impl RuntimeControl for FirecrackerRuntime {
             .as_deref()
             .unwrap_or_else(|| id.as_str());
         let restore_storage_started_at = Instant::now();
-        let allow_lazy_memory = settings.prefer_uffd && mabox_uffd::is_supported();
-        let allow_lazy_rootfs = self.config.ublk_lazy_rootfs && mabox_ublk::is_ublk_supported();
+        let allow_lazy_memory =
+            !checkpoint.eager_handoff && settings.prefer_uffd && mabox_uffd::is_supported();
+        let allow_lazy_rootfs = !checkpoint.eager_handoff
+            && self.config.ublk_lazy_rootfs
+            && mabox_ublk::is_ublk_supported();
         let prepare_res = self.storage.prepare_checkpoint_for_lazy_restore(
             id.as_str(),
             source_sandbox,
@@ -5888,6 +6085,9 @@ impl RuntimeControl for FirecrackerRuntime {
         };
 
         self.evicted_paused.remove(id);
+        let _ = self
+            .storage
+            .release_migration_pin(source_sandbox, checkpoint.id.as_str());
         let guest_agent = GuestAgentClient::new(&vsock_path, GUEST_AGENT_PORT);
         // Best-effort wall-clock resync after snapshot load so TLS/JWT/SigV4
         // inside restored microVMs do not fail with stale snapshot timestamps.
@@ -8092,11 +8292,48 @@ where
     ///
     /// Returns an error when fencing, validation, policy enforcement, or the
     /// runtime lifecycle operation fails.
+    /// Applies a full [`mabox_control::NodeApplyRequest`] honoring peer
+    /// migration flags (`local_only_checkpoint` and `eager_peer_handoff`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoopbackError`] on stale fencing or runtime transition failure.
+    pub fn apply_request_with_policy(
+        &mut self,
+        request: &mabox_control::NodeApplyRequest,
+        spec: &SandboxSpec,
+        policy: &SandboxPolicy,
+    ) -> Result<NodeEvent, LoopbackError<R::Error>> {
+        self.apply_with_policy_and_flags(
+            &request.command,
+            spec,
+            policy,
+            request.local_only_checkpoint,
+            request.eager_peer_handoff,
+        )
+    }
+
+    /// Applies one fenced control command with sandbox policy and default migration flags.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoopbackError`] on stale fencing or runtime transition failure.
     pub fn apply_with_policy(
         &mut self,
         command: &NodeCommand,
         spec: &SandboxSpec,
         policy: &SandboxPolicy,
+    ) -> Result<NodeEvent, LoopbackError<R::Error>> {
+        self.apply_with_policy_and_flags(command, spec, policy, false, false)
+    }
+
+    fn apply_with_policy_and_flags(
+        &mut self,
+        command: &NodeCommand,
+        spec: &SandboxSpec,
+        policy: &SandboxPolicy,
+        local_only_checkpoint: bool,
+        eager_peer_handoff: bool,
     ) -> Result<NodeEvent, LoopbackError<R::Error>> {
         if let Some(event) = self.completed.get(&command.operation_id) {
             return Ok(event.clone());
@@ -8121,12 +8358,14 @@ where
             }
             NodeCommandKind::Pause => self.agent.pause(
                 &id,
-                CheckpointRef::new(format!("pause-{}", command.operation_id)),
+                CheckpointRef::new(format!("pause-{}", command.operation_id))
+                    .with_local_only(local_only_checkpoint),
             ),
             NodeCommandKind::Resume => self.agent.resume(&id),
-            NodeCommandKind::Snapshot { checkpoint_id } => self
-                .agent
-                .pause(&id, CheckpointRef::new(checkpoint_id.clone())),
+            NodeCommandKind::Snapshot { checkpoint_id } => self.agent.pause(
+                &id,
+                CheckpointRef::new(checkpoint_id.clone()).with_local_only(local_only_checkpoint),
+            ),
             NodeCommandKind::Restore { checkpoint } => {
                 let source_sandbox = checkpoint.source_sandbox.as_str();
                 self.agent.clear_existing_for_restore(&id).and_then(|()| {
@@ -8137,7 +8376,8 @@ where
                         CheckpointRef::from_source(
                             source_sandbox.to_owned(),
                             checkpoint.checkpoint_id.clone(),
-                        ),
+                        )
+                        .with_eager_handoff(eager_peer_handoff),
                         policy,
                         unix_now_ms(),
                     )
@@ -8347,6 +8587,20 @@ pub fn should_use_shared_local_memory_file(
     base_memory_is_local: bool,
 ) -> bool {
     prefer_shared_local_memory && manifest.memory_layers.is_empty() && base_memory_is_local
+}
+
+fn compute_posix_base_identity_digest(base_path: &Path, logical_bytes: u64) -> Digest {
+    let canonical = fs::canonicalize(base_path).unwrap_or_else(|_| base_path.to_path_buf());
+    let mtime_nanos = fs::metadata(&canonical)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
+        .map_or(0_u128, |d| d.as_nanos());
+    let payload = format!(
+        "posix-base:{}:{logical_bytes}:{mtime_nanos}",
+        canonical.display()
+    );
+    Digest::from_bytes(payload.as_bytes())
 }
 
 #[cfg(test)]
@@ -9582,6 +9836,86 @@ mod tests {
         assert_ne!(updated.digest, first.digest);
 
         std::fs::remove_dir_all(root).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn resolve_or_import_base_rootfs_works_with_read_only_remote_backend_zero_puts() {
+        use std::path::Path;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        #[derive(Debug)]
+        struct ReadOnlyStore {
+            inner: mabox_storage::FilesystemObjectStore,
+            puts: Arc<AtomicU64>,
+        }
+
+        impl mabox_storage::ObjectStore for ReadOnlyStore {
+            fn contains(&self, key: &str) -> Result<bool, mabox_storage::StorageError> {
+                self.inner.contains(key)
+            }
+
+            fn put(&self, _key: &str, _source: &Path) -> Result<u64, mabox_storage::StorageError> {
+                self.puts.fetch_add(1, Ordering::Relaxed);
+                Err(mabox_storage::StorageError::Backend(
+                    "read-only object store rejected put".into(),
+                ))
+            }
+
+            fn get(
+                &self,
+                key: &str,
+                destination: &Path,
+            ) -> Result<u64, mabox_storage::StorageError> {
+                self.inner.get(key, destination)
+            }
+
+            fn delete(&self, key: &str) -> Result<(), mabox_storage::StorageError> {
+                self.inner.delete(key)
+            }
+
+            fn list(&self, prefix: &str) -> Result<Vec<String>, mabox_storage::StorageError> {
+                self.inner.list(prefix)
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "mabox-ro-launch-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("temp dir");
+        let rootfs = root.join("rootfs.ext4");
+        std::fs::write(&rootfs, vec![0x5a_u8; 32 * 1024]).expect("write rootfs");
+
+        let puts = Arc::new(AtomicU64::new(0));
+        let backend: Arc<dyn mabox_storage::ArtifactBackend> =
+            Arc::new(mabox_storage::ObjectArtifactBackend::new(ReadOnlyStore {
+                inner: mabox_storage::FilesystemObjectStore::new(root.join("remote")),
+                puts: Arc::clone(&puts),
+            }));
+        let runtime = FirecrackerRuntime::new_with_backend(
+            super::FirecrackerRuntimeConfig::new("/firecracker", "/vmlinux", root.join("state")),
+            backend,
+        );
+
+        let blob = runtime
+            .resolve_or_import_base_rootfs(&rootfs)
+            .expect("launch base rootfs import must succeed against read-only remote backend");
+        let writable = runtime
+            .storage
+            .create_writable_layer("sb-ro-launch", &blob.digest)
+            .expect("create writable layer");
+        assert!(writable.path.is_file());
+        assert_eq!(
+            puts.load(Ordering::Relaxed),
+            0,
+            "launching from local /rootfs.ext4 must emit zero remote PUT requests"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[cfg(unix)]

@@ -29,6 +29,8 @@ export {
   netRule,
   tapNetwork,
   type AutopausePolicyWire,
+  type CheckpointDurability,
+  type DisruptionPolicy,
   type IsolationClass,
   type IsolationRequirementWire,
   type IsolationUpgradePolicy,

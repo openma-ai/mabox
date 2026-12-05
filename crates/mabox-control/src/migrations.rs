@@ -183,6 +183,7 @@ CREATE INDEX IF NOT EXISTS idx_mabox_rollouts_pool_status \
     ON mabox_rollouts (pool, status);";
 
 const PG_V3_EXPAND_SQL: &str = "\
+ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS peer_advertise_addr TEXT NOT NULL DEFAULT '';\
 ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS isolation_classes JSONB NOT NULL DEFAULT '[\"micro_vm\"]'::jsonb;\
 ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS capabilities JSONB NOT NULL DEFAULT '[\"invoke_http\",\"posix_exec\",\"filesystem_rpc\",\"pty\",\"memory_checkpoint\",\"cross_sandbox_fork\",\"tap_networking\"]'::jsonb;\
 ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS capacity_cpu_millicores BIGINT NOT NULL DEFAULT 0;\

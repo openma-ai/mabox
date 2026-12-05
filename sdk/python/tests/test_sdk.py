@@ -885,6 +885,12 @@ class TestPythonSdk(unittest.TestCase):
         self.assertEqual(normalize_command("echo hi"), ("/bin/sh", ["-lc", "echo hi"]))
         self.assertEqual(normalize_command(["python3", "-V"]), ("python3", ["-V"]))
 
+        wire_disabled = build_policy_wire(autopause={"enabled": False})
+        self.assertEqual(
+            wire_disabled["autopause"],
+            {"enabled": False, "idle_ttl_ms": 0, "grace_period_ms": 30_000},
+        )
+
     def test_sync_sandbox_lifecycle_streaming_fs_checkpoint_fork_tools_and_pagination(self) -> None:
         state = MockState()
         server, endpoint = start_mock_server(state)
@@ -1141,6 +1147,28 @@ class TestPythonSdk(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_ephemeral_and_local_only_policy_wire(self) -> None:
+        from mabox.policy import build_policy_wire
+
+        rl_policy = build_policy_wire(
+            profile="rl",
+            ephemeral=True,
+            checkpoint_durability="local_only",
+            disruption="destroy_on_shutdown",
+            affinity_key="swe-django-1234",
+        )
+        self.assertEqual(
+            rl_policy,
+            {
+                "profile": "rl",
+                "ephemeral": True,
+                "checkpoint_durability": "local_only",
+                "disruption": "destroy_on_shutdown",
+                "affinity_key": "swe-django-1234",
+            },
+        )
+        self.assertEqual(build_policy_wire(checkpoint_durability="remote"), {})
 
 
 if __name__ == "__main__":

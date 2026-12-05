@@ -922,6 +922,19 @@ impl ManagedRuntime {
         }
     }
 
+    /// Takes and clears whether the most recent snapshot for `id` committed
+    /// strictly locally (`CheckpointRemoteState::LocalOnly`).
+    pub fn take_last_checkpoint_local_only(&mut self, id: &SandboxId) -> bool {
+        match self {
+            Self::Firecracker(runtime) => runtime.take_last_checkpoint_local_only(id),
+            Self::AppleVz(_)
+            | Self::LinuxNamespace(_)
+            | Self::Wsl(_)
+            | Self::Container(_)
+            | Self::InMemory(_) => false,
+        }
+    }
+
     /// Returns a cloned handle to the shared node-wide background checkpoint
     /// upload manager when enabled.
     #[must_use]
@@ -942,11 +955,8 @@ impl ManagedRuntime {
     pub fn shared_layer_store(&self) -> Option<mabox_storage::LayerStore> {
         match self {
             Self::Firecracker(runtime) => Some(runtime.storage().clone()),
-            Self::AppleVz(_)
-            | Self::LinuxNamespace(_)
-            | Self::Wsl(_)
-            | Self::Container(_)
-            | Self::InMemory(_) => None,
+            Self::InMemory(runtime) => runtime.layer_store(),
+            Self::AppleVz(_) | Self::LinuxNamespace(_) | Self::Wsl(_) | Self::Container(_) => None,
         }
     }
 
@@ -1078,7 +1088,8 @@ impl ManagedRuntime {
             Self::AppleVz(runtime) => Some(runtime.storage().clone()),
             Self::LinuxNamespace(runtime) => Some(runtime.storage().clone()),
             Self::Wsl(runtime) => Some(runtime.storage().clone()),
-            Self::Container(_) | Self::InMemory(_) => None,
+            Self::Container(_) => None,
+            Self::InMemory(runtime) => runtime.layer_store(),
         }
     }
 
@@ -1105,7 +1116,8 @@ impl ManagedRuntime {
             Self::AppleVz(runtime) => Some(runtime.storage().root().to_path_buf()),
             Self::LinuxNamespace(runtime) => Some(runtime.storage().root().to_path_buf()),
             Self::Wsl(runtime) => Some(runtime.storage().root().to_path_buf()),
-            Self::Container(_) | Self::InMemory(_) => None,
+            Self::Container(_) => None,
+            Self::InMemory(runtime) => runtime.layer_store().map(|s| s.root().to_path_buf()),
         }
     }
 
@@ -1145,6 +1157,31 @@ impl ManagedRuntime {
                 ManagedRuntimeError::LinuxNamespace(LinuxNamespaceError::Storage(error))
             }),
             Self::Wsl(_) | Self::Container(_) | Self::InMemory(_) => Ok(None),
+        }
+    }
+
+    /// Removes only the local checkpoint manifest and temporary migration pin
+    /// without touching any remote object store.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedRuntimeError`] on fatal local I/O or GC failure.
+    pub fn remove_checkpoint_local_only(
+        &mut self,
+        source_sandbox: &str,
+        checkpoint_id: &str,
+    ) -> Result<Option<GcReport>, ManagedRuntimeError> {
+        match self {
+            Self::Firecracker(runtime) => runtime
+                .remove_checkpoint_local_only(source_sandbox, checkpoint_id)
+                .map_err(ManagedRuntimeError::Firecracker),
+            Self::InMemory(runtime) => {
+                runtime.remove_checkpoint_local_only(source_sandbox, checkpoint_id);
+                Ok(None)
+            }
+            Self::AppleVz(_) | Self::LinuxNamespace(_) | Self::Wsl(_) | Self::Container(_) => {
+                self.remove_checkpoint(source_sandbox, checkpoint_id)
+            }
         }
     }
 

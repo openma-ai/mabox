@@ -14,7 +14,8 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
-use serde::Serialize;
+use mabox_storage::{LayerStore, manifest_digests};
+use serde::{Deserialize, Serialize};
 
 use super::{
     ActiveExecProcess, CheckpointRef, ExecRequest, ExecSignal, GuestArchiveStats, GuestDirEntry,
@@ -711,7 +712,7 @@ impl fmt::Display for InMemoryRuntimeError {
 
 impl std::error::Error for InMemoryRuntimeError {}
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct InMemoryCheckpoint {
     vcpus: u32,
     memory_mib: u64,
@@ -725,6 +726,8 @@ pub struct InMemoryRuntime {
     config: InMemoryRuntimeConfig,
     sandboxes: HashMap<SandboxId, InMemoryRecord>,
     checkpoints: HashMap<String, InMemoryCheckpoint>,
+    layer_store: Option<LayerStore>,
+    fail_restores: bool,
     used_vcpus: u32,
     used_memory_mib: u64,
     operation_count: usize,
@@ -738,10 +741,31 @@ impl InMemoryRuntime {
             config,
             sandboxes: HashMap::new(),
             checkpoints: HashMap::new(),
+            layer_store: None,
+            fail_restores: false,
             used_vcpus: 0,
             used_memory_mib: 0,
             operation_count: 0,
         }
+    }
+
+    /// Attaches a real [`LayerStore`] so snapshots and restores flow through
+    /// real CAS objects, manifests, migration pins, and peer/remote backends.
+    #[must_use]
+    pub fn with_layer_store(mut self, storage: LayerStore) -> Self {
+        self.layer_store = Some(storage);
+        self
+    }
+
+    /// Configures whether restore operations inject a failure (for chaos testing).
+    pub fn set_fail_restores(&mut self, fail: bool) {
+        self.fail_restores = fail;
+    }
+
+    /// Returns a cloned handle to the attached [`LayerStore`], if any.
+    #[must_use]
+    pub fn layer_store(&self) -> Option<LayerStore> {
+        self.layer_store.clone()
     }
 
     /// Returns a lock-free [`InMemoryExecHandle`] for a running sandbox.
@@ -778,6 +802,36 @@ impl InMemoryRuntime {
             .remove(&format!("{source_sandbox}:{checkpoint_id}"))
             .is_some();
         let bare = self.checkpoints.remove(checkpoint_id).is_some();
+        if let Some(store) = &self.layer_store {
+            let _ = store.remove_checkpoint(source_sandbox, checkpoint_id);
+        }
+        scoped || bare
+    }
+
+    /// Removes only the local checkpoint entry and local migration pin without
+    /// modifying any remote store.
+    pub fn remove_checkpoint_local_only(
+        &mut self,
+        source_sandbox: &str,
+        checkpoint_id: &str,
+    ) -> bool {
+        let scoped = self
+            .checkpoints
+            .remove(&format!("{source_sandbox}:{checkpoint_id}"))
+            .is_some();
+        let bare = self.checkpoints.remove(checkpoint_id).is_some();
+        if let Some(store) = &self.layer_store {
+            let _ = store.remove_checkpoint_local_only(source_sandbox, checkpoint_id);
+        }
+        if let Ok(sb_id) = SandboxId::new(source_sandbox.to_owned())
+            && self
+                .sandboxes
+                .get(&sb_id)
+                .is_some_and(|rec| rec.state == InMemoryState::Paused)
+            && let Some(removed) = self.sandboxes.remove(&sb_id)
+        {
+            self.release(&removed);
+        }
         scoped || bare
     }
 
@@ -862,15 +916,74 @@ impl InMemoryRuntime {
             let guard = record.data.lock().unwrap_or_else(PoisonError::into_inner);
             (guard.files.clone(), guard.dirs.clone())
         };
-        self.checkpoints.insert(
-            checkpoint_key(checkpoint),
-            InMemoryCheckpoint {
-                vcpus: record.vcpus,
-                memory_mib: record.memory_mib,
-                files,
-                dirs,
-            },
-        );
+        let cp_data = InMemoryCheckpoint {
+            vcpus: record.vcpus,
+            memory_mib: record.memory_mib,
+            files,
+            dirs,
+        };
+        if let Some(store) = &self.layer_store {
+            let staging = store.root().join("inmem-staging").join(format!(
+                "{}-{}",
+                id.as_str(),
+                checkpoint.id
+            ));
+            std::fs::create_dir_all(&staging)
+                .map_err(|e| InMemoryRuntimeError::Fs(e.to_string()))?;
+            let encoded = serde_json::to_vec(&cp_data)
+                .map_err(|e| InMemoryRuntimeError::Fs(e.to_string()))?;
+            let base_file = staging.join("base.ext4");
+            let rw_file = staging.join("rw.ext4");
+            let vm_file = staging.join("vmstate.bin");
+            let mem_file = staging.join("mem.bin");
+            std::fs::write(&base_file, b"inmem-base")
+                .map_err(|e| InMemoryRuntimeError::Fs(e.to_string()))?;
+            std::fs::write(&rw_file, &encoded)
+                .map_err(|e| InMemoryRuntimeError::Fs(e.to_string()))?;
+            std::fs::write(&vm_file, b"inmem-vmstate")
+                .map_err(|e| InMemoryRuntimeError::Fs(e.to_string()))?;
+            std::fs::write(&mem_file, vec![0x11_u8; 64 * 1024])
+                .map_err(|e| InMemoryRuntimeError::Fs(e.to_string()))?;
+            let base_ref = store
+                .put_file_local_only(&base_file)
+                .map_err(|e| InMemoryRuntimeError::Fs(e.to_string()))?;
+            let manifest = if checkpoint.local_only {
+                let commit = store
+                    .commit_checkpoint_local_only_with_compat(
+                        id.as_str(),
+                        &checkpoint.id,
+                        &base_ref.digest,
+                        &rw_file,
+                        &vm_file,
+                        &mem_file,
+                        None,
+                    )
+                    .map_err(|e| InMemoryRuntimeError::Fs(e.to_string()))?;
+                let digests: Vec<_> = manifest_digests(&commit.manifest).into_iter().collect();
+                let _ = store.pin_migration_checkpoint(
+                    id.as_str(),
+                    &checkpoint.id,
+                    &digests,
+                    Duration::from_secs(600),
+                );
+                commit.manifest
+            } else {
+                store
+                    .commit_checkpoint_with_compat(
+                        id.as_str(),
+                        &checkpoint.id,
+                        &base_ref.digest,
+                        &rw_file,
+                        &vm_file,
+                        &mem_file,
+                        None,
+                    )
+                    .map_err(|e| InMemoryRuntimeError::Fs(e.to_string()))?
+            };
+            let _ = manifest;
+            let _ = std::fs::remove_dir_all(&staging);
+        }
+        self.checkpoints.insert(checkpoint_key(checkpoint), cp_data);
         Ok(())
     }
 }
@@ -935,10 +1048,37 @@ impl RuntimeControl for InMemoryRuntime {
 
     fn restore(&mut self, id: &SandboxId, checkpoint: &CheckpointRef) -> Result<(), Self::Error> {
         self.begin("restore")?;
+        if self.fail_restores {
+            return Err(InMemoryRuntimeError::InjectedFailure {
+                operation: "restore",
+            });
+        }
         if self.sandboxes.contains_key(id) {
             return Err(InMemoryRuntimeError::AlreadyExists(id.clone()));
         }
-        let checkpoint_data = self.checkpoints.get(&checkpoint_key(checkpoint)).cloned();
+        let mut checkpoint_data = self.checkpoints.get(&checkpoint_key(checkpoint)).cloned();
+        if checkpoint_data.is_none()
+            && let Some(store) = &self.layer_store
+        {
+            let source_sandbox = checkpoint
+                .source_sandbox
+                .as_deref()
+                .unwrap_or_else(|| id.as_str());
+            let prepared = store
+                .prepare_checkpoint_as(id.as_str(), source_sandbox, &checkpoint.id)
+                .map_err(|e| {
+                    InMemoryRuntimeError::Fs(format!("peer/storage prepare failed: {e}"))
+                })?;
+            let restored = store.finish_prepared_checkpoint(prepared).map_err(|e| {
+                InMemoryRuntimeError::Fs(format!("peer/storage materialize failed: {e}"))
+            })?;
+            let raw = std::fs::read(&restored.writable_rootfs)
+                .map_err(|e| InMemoryRuntimeError::Fs(e.to_string()))?;
+            let decoded: InMemoryCheckpoint = serde_json::from_slice(&raw).map_err(|e| {
+                InMemoryRuntimeError::Fs(format!("invalid checkpoint payload: {e}"))
+            })?;
+            checkpoint_data = Some(decoded);
+        }
         let (vcpus, memory_mib) = checkpoint_data
             .as_ref()
             .map_or((1, 1), |cp| (cp.vcpus, cp.memory_mib));
@@ -983,6 +1123,13 @@ impl RuntimeControl for InMemoryRuntime {
                 data: Arc::new(Mutex::new(restored_data)),
             },
         );
+        if let Some(store) = &self.layer_store {
+            let source_sandbox = checkpoint
+                .source_sandbox
+                .as_deref()
+                .unwrap_or_else(|| id.as_str());
+            let _ = store.release_migration_pin(source_sandbox, &checkpoint.id);
+        }
         Ok(())
     }
 

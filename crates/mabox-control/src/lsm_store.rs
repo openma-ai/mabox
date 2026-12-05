@@ -1935,6 +1935,9 @@ impl LsmStore {
                             &sandbox.spec.to_spec()?,
                             sandbox.policy,
                         ),
+                        peer_hints: Vec::new(),
+                        local_only_checkpoint: false,
+                        eager_peer_handoff: false,
                     },
                 })
             })
@@ -2051,7 +2054,9 @@ impl LsmStore {
         let pool = crate::normalize_pool_id(&metrics.pool).to_owned();
         let recent_activity = metrics.recent_activity_sandboxes;
         let cached_artifacts = crate::normalize_cached_artifacts(metrics.cached_artifacts);
+        let peer_advertise_addr = crate::normalize_peer_advertise_addr(metrics.peer_advertise_addr);
         let (
+            prev_peer_addr,
             prev_release,
             prev_agent_ver,
             prev_compat,
@@ -2061,6 +2066,7 @@ impl LsmStore {
         ) = existing_arc.as_ref().map_or_else(
             || {
                 (
+                    None,
                     String::new(),
                     String::new(),
                     Vec::new(),
@@ -2071,6 +2077,7 @@ impl LsmStore {
             },
             |e| {
                 (
+                    e.item.peer_advertise_addr.clone(),
                     e.item.release_id.clone(),
                     e.item.agent_version.clone(),
                     e.item.supported_compat_classes.clone(),
@@ -2095,6 +2102,7 @@ impl LsmStore {
                 pool,
                 active_ingress_sandboxes: metrics.active_ingress_sandboxes,
                 cached_artifacts,
+                peer_advertise_addr: peer_advertise_addr.or(prev_peer_addr),
                 release_id: if metrics.release_id.is_empty() {
                     prev_release
                 } else {
@@ -2320,7 +2328,13 @@ impl LsmStore {
             created_unix_ms: report.at_unix_ms,
             deleted_unix_ms: None,
             error: None,
-            remote_state: CheckpointRemoteState::Durable,
+            remote_state: if report.local_only_peer_handoff {
+                CheckpointRemoteState::LocalOnly {
+                    owner_node_id: report.node_id.clone(),
+                }
+            } else {
+                CheckpointRemoteState::Durable
+            },
             durable_unix_ms: None,
         });
         let audit_seq = self.inner.alloc_seq();
@@ -4593,6 +4607,8 @@ impl LsmStore {
                                     "source_generation": plan.current_generation,
                                     "fence_token": plan.current_fence_token,
                                     "checkpoint_id": checkpoint_id,
+                                    "transport": plan.transport.as_str(),
+                                    "eager_handoff": false,
                                 }),
                             )?;
                         }
@@ -4729,6 +4745,12 @@ impl LsmStore {
                                     "checkpoint_id": checkpoint_id,
                                     "reason": entry.reason.as_str(),
                                     "action": entry.action,
+                                    "transport": plan.transport.as_str(),
+                                    "eager_handoff": matches!(
+                                        entry.reason,
+                                        crate::RebalanceReason::Draining
+                                            | crate::RebalanceReason::Preempting
+                                    ),
                                 }),
                             )?;
                         }
@@ -6207,6 +6229,8 @@ impl LsmStore {
                 source_sandbox: cp.sandbox.clone(),
                 checkpoint_id: cp.checkpoint_id.clone(),
                 pool: cp.pool.clone(),
+                target_node_id: None,
+                local_only: false,
             })
             .collect()
     }
@@ -6323,7 +6347,11 @@ impl LsmStore {
             Some(existing) => {
                 let mut next = existing.as_ref().clone();
                 if next.durable_unix_ms.is_some()
-                    && matches!(event.remote_state, CheckpointRemoteState::Uploading { .. })
+                    && matches!(
+                        event.remote_state,
+                        CheckpointRemoteState::Uploading { .. }
+                            | CheckpointRemoteState::LocalOnly { .. }
+                    )
                 {
                     regressed = true;
                     next
@@ -6337,7 +6365,8 @@ impl LsmStore {
                         CheckpointRemoteState::Failed { reason } => {
                             next.error = Some(reason.clone());
                         }
-                        CheckpointRemoteState::Uploading { owner_node_id } => {
+                        CheckpointRemoteState::Uploading { owner_node_id }
+                        | CheckpointRemoteState::LocalOnly { owner_node_id } => {
                             if next.node_id.is_none() {
                                 next.node_id = Some(owner_node_id.clone());
                             }
@@ -6375,10 +6404,11 @@ impl LsmStore {
         } else {
             let audit_seq = self.inner.alloc_seq();
             let order = self.inner.alloc_order();
-            let action = if event.remote_state.is_durable() {
-                "checkpoint.durable"
-            } else {
-                "checkpoint.upload_failed"
+            let action = match &event.remote_state {
+                CheckpointRemoteState::Durable => "checkpoint.durable",
+                CheckpointRemoteState::LocalOnly { .. } => "checkpoint.local_only",
+                CheckpointRemoteState::Failed { .. } => "checkpoint.upload_failed",
+                CheckpointRemoteState::Uploading { .. } => unreachable!(),
             };
             let audit = AuditEvent {
                 event_id: format!("audit-{audit_seq}"),

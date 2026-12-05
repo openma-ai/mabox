@@ -1293,6 +1293,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
             active_ingress_sandboxes: vec!["sb-drain-live".to_owned()],
             recent_activity_sandboxes: Vec::new(),
             cached_artifacts: Vec::new(),
+            peer_advertise_addr: None,
             release_id: "rel-v1".to_owned(),
             agent_version: "0.1.0-v1".to_owned(),
             supported_compat_classes: vec![compat_v1.clone()],
@@ -1317,6 +1318,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
             active_ingress_sandboxes: Vec::new(),
             recent_activity_sandboxes: Vec::new(),
             cached_artifacts: Vec::new(),
+            peer_advertise_addr: None,
             release_id: "rel-v2".to_owned(),
             agent_version: "0.1.0-v2".to_owned(),
             supported_compat_classes: vec![compat_v1.clone(), compat_v2.clone()],
@@ -1497,6 +1499,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
                 checkpoint_id: "emergency-stale".to_owned(),
             },
             compat_class_id: Some(compat_v1.clone()),
+            local_only_peer_handoff: false,
             at_unix_ms: 11_500,
         })
         .await;
@@ -1517,6 +1520,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
                 checkpoint_id: "emergency-11600".to_owned(),
             },
             compat_class_id: Some(compat_v1.clone()),
+            local_only_peer_handoff: false,
             at_unix_ms: 11_600,
         })
         .await
@@ -1558,6 +1562,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
                 checkpoint_id: "emergency-11700".to_owned(),
             },
             compat_class_id: Some(compat_v1),
+            local_only_peer_handoff: false,
             at_unix_ms: 11_700,
         })
         .await

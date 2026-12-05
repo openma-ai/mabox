@@ -49,11 +49,18 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- if empty .Values.storage.objectStore.endpoint -}}
 {{- fail "storage.objectStore.endpoint is required when storage.backend=object" -}}
 {{- end -}}
+{{- if hasPrefix "file://" .Values.storage.objectStore.endpoint -}}
+{{- $posixPath := trimPrefix "file://" .Values.storage.objectStore.endpoint -}}
+{{- if or (empty $posixPath) (not (hasPrefix "/" $posixPath)) -}}
+{{- fail "file:// storage.objectStore.endpoint must use an absolute POSIX path" -}}
+{{- end -}}
+{{- else -}}
 {{- if empty .Values.storage.objectStore.bucket -}}
 {{- fail "storage.objectStore.bucket is required when storage.backend=object" -}}
 {{- end -}}
 {{- if and (ne .Values.storage.objectStore.provider "gcs") (ne .Values.storage.objectStore.provider "s3") (ne .Values.storage.objectStore.provider "oss") -}}
 {{- fail "storage.objectStore.provider must be gcs, s3, or oss" -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -70,9 +77,6 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- if eq .Values.profile "cloud" -}}
 {{- if not .Values.node.cloudOnly -}}
 {{- fail "cloud profile requires node.cloudOnly=true" -}}
-{{- end -}}
-{{- if ne .Values.storage.backend "object" -}}
-{{- fail "cloud profile requires storage.backend=object" -}}
 {{- end -}}
 {{- if and (not .Values.storage.existingSecret) (empty (include "mabox.databaseDsn" .)) -}}
 {{- fail "cloud profile requires storage.databaseDsn, storage.existingSecret, or postgresql.enabled" -}}

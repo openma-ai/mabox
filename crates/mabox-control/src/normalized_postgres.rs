@@ -139,6 +139,7 @@ ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS preempting BOOLEAN NOT NULL DEF
 ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS pool TEXT NOT NULL DEFAULT 'default';\
 ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS active_ingress_sandboxes JSONB NOT NULL DEFAULT '[]'::jsonb;\
 ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS cached_artifacts JSONB NOT NULL DEFAULT '[]'::jsonb;\
+ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS peer_advertise_addr TEXT NOT NULL DEFAULT '';\
 CREATE TABLE IF NOT EXISTS mabox_exec_requests (\
     operation_id TEXT PRIMARY KEY,\
     tenant_id TEXT NOT NULL,\
@@ -1540,6 +1541,8 @@ impl NormalizedPostgresStore {
                                     "source_generation": plan.current_generation,
                                     "fence_token": plan.current_fence_token,
                                     "checkpoint_id": checkpoint_id,
+                                    "transport": plan.transport.as_str(),
+                                    "eager_handoff": false,
                                 }),
                             )
                             .await?;
@@ -1683,6 +1686,12 @@ impl NormalizedPostgresStore {
                                     "checkpoint_id": checkpoint_id,
                                     "reason": entry.reason.as_str(),
                                     "action": entry.action,
+                                    "transport": plan.transport.as_str(),
+                                    "eager_handoff": matches!(
+                                        entry.reason,
+                                        crate::RebalanceReason::Draining
+                                            | crate::RebalanceReason::Preempting
+                                    ),
                                 }),
                             )
                             .await?;
@@ -1905,7 +1914,13 @@ impl NormalizedPostgresStore {
             created_unix_ms: report.at_unix_ms,
             deleted_unix_ms: None,
             error: None,
-            remote_state: crate::CheckpointRemoteState::Durable,
+            remote_state: if report.local_only_peer_handoff {
+                crate::CheckpointRemoteState::LocalOnly {
+                    owner_node_id: report.node_id.clone(),
+                }
+            } else {
+                crate::CheckpointRemoteState::Durable
+            },
             durable_unix_ms: None,
         };
         let cp_payload = Json(&cp_rec);
@@ -3335,6 +3350,8 @@ impl NormalizedPostgresStore {
                 source_sandbox: row.try_get(1).map_err(backend_err)?,
                 checkpoint_id: row.try_get(2).map_err(backend_err)?,
                 pool: row.try_get(3).map_err(backend_err)?,
+                target_node_id: None,
+                local_only: false,
             });
         }
         Ok(out)
@@ -3459,6 +3476,7 @@ impl NormalizedPostgresStore {
             && matches!(
                 event.remote_state,
                 crate::CheckpointRemoteState::Uploading { .. }
+                    | crate::CheckpointRemoteState::LocalOnly { .. }
             )
         {
             return Ok(Some(rec));
@@ -3472,7 +3490,8 @@ impl NormalizedPostgresStore {
             crate::CheckpointRemoteState::Failed { reason } => {
                 rec.error = Some(reason.clone());
             }
-            crate::CheckpointRemoteState::Uploading { owner_node_id } => {
+            crate::CheckpointRemoteState::Uploading { owner_node_id }
+            | crate::CheckpointRemoteState::LocalOnly { owner_node_id } => {
                 if rec.node_id.is_none() {
                     rec.node_id = Some(owner_node_id.clone());
                 }
@@ -3483,10 +3502,11 @@ impl NormalizedPostgresStore {
             event.remote_state,
             crate::CheckpointRemoteState::Uploading { .. }
         ) {
-            let action = if event.remote_state.is_durable() {
-                "checkpoint.durable"
-            } else {
-                "checkpoint.upload_failed"
+            let action = match &event.remote_state {
+                crate::CheckpointRemoteState::Durable => "checkpoint.durable",
+                crate::CheckpointRemoteState::LocalOnly { .. } => "checkpoint.local_only",
+                crate::CheckpointRemoteState::Failed { .. } => "checkpoint.upload_failed",
+                crate::CheckpointRemoteState::Uploading { .. } => unreachable!(),
             };
             let details = json!({
                 "checkpoint_id": event.checkpoint_id,
@@ -4434,6 +4454,9 @@ impl NormalizedPostgresStore {
                             &sandbox.spec.to_spec()?,
                             sandbox.policy,
                         ),
+                        peer_hints: Vec::new(),
+                        local_only_checkpoint: false,
+                        eager_peer_handoff: false,
                     },
                 })
             })
@@ -4867,7 +4890,7 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
                 physical_cpu, physical_memory_mib, host_memory_used_pct, host_cpu_used_pct, \
                 preempting, pool, active_ingress_sandboxes, cached_artifacts, release_id, \
                 agent_version, supported_compat_classes, lifecycle_state, drain_reason, \
-                drain_deadline_unix_ms, reattach_capable \
+                drain_deadline_unix_ms, reattach_capable, peer_advertise_addr \
          FROM mabox_nodes ORDER BY insert_order ASC",
         decode_node,
     )
@@ -5386,6 +5409,7 @@ async fn apply_node_delta(
             .map(|v| u64_to_i64(v, "node.drain_deadline_unix_ms"))
             .transpose()?;
         let reattach_capable = node.reattach_capable;
+        let peer_advertise_addr = node.peer_advertise_addr.as_deref().unwrap_or("");
         let insert_order = usize_to_i64(order, "node.insert_order")?;
         let stmt = tx
             .prepare_cached(
@@ -5394,8 +5418,8 @@ async fn apply_node_delta(
                      capacity_memory_mib, physical_cpu, physical_memory_mib, \
                      host_memory_used_pct, host_cpu_used_pct, preempting, pool, active_ingress_sandboxes, \
                      cached_artifacts, release_id, agent_version, supported_compat_classes, lifecycle_state, \
-                     drain_reason, drain_deadline_unix_ms, reattach_capable, insert_order\
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20) \
+                     drain_reason, drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, insert_order\
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21) \
                  ON CONFLICT (node_id) DO UPDATE SET \
                      last_heartbeat_unix_ms = EXCLUDED.last_heartbeat_unix_ms, \
                      capacity_cpu = EXCLUDED.capacity_cpu, \
@@ -5415,6 +5439,7 @@ async fn apply_node_delta(
                      drain_reason = EXCLUDED.drain_reason, \
                      drain_deadline_unix_ms = EXCLUDED.drain_deadline_unix_ms, \
                      reattach_capable = EXCLUDED.reattach_capable, \
+                     peer_advertise_addr = EXCLUDED.peer_advertise_addr, \
                      insert_order = EXCLUDED.insert_order",
             )
             .await
@@ -5441,6 +5466,7 @@ async fn apply_node_delta(
                 &node.drain_reason,
                 &drain_deadline,
                 &reattach_capable,
+                &peer_advertise_addr,
                 &insert_order,
             ],
         )
@@ -5757,6 +5783,9 @@ fn decode_node(row: &Row) -> Result<PersistedNode, StoreError> {
             .map(|v| i64_to_u64(v, "node.drain_deadline_unix_ms"))
             .transpose()?,
         reattach_capable: row.try_get(18).map_err(backend_err)?,
+        peer_advertise_addr: crate::normalize_peer_advertise_addr(
+            row.try_get::<_, String>(19).ok(),
+        ),
     })
 }
 

@@ -162,6 +162,10 @@ spec:
               value: {{ .Values.node.kernelImage | quote }}
             - name: MABOX_ARTIFACT_ROOTFS
               value: {{ .Values.artifacts.rootfsMountPath | quote }}
+            {{- if .Values.artifacts.allowedRootfsDirs }}
+            - name: MABOX_ALLOWED_ROOTFS_DIRS
+              value: {{ .Values.artifacts.allowedRootfsDirs | quote }}
+            {{- end }}
             - name: MABOX_CONTROL_ENDPOINT
               # Use the namespace-qualified Service name so the worker does
               # not depend on a pod's DNS search list. The explicit endpoint
@@ -204,6 +208,30 @@ spec:
             - name: MABOX_LAZY_MEMORY_TIMEOUT_MS
               value: {{ .Values.node.lazyMemory.timeoutMs | quote }}
             {{- end }}
+            {{- if .Values.node.peerTransfer.enabled }}
+            - name: MABOX_POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: MABOX_PEER_LISTEN_ADDR
+              value: {{ printf "0.0.0.0:%v" .Values.node.peerTransfer.port | quote }}
+            - name: MABOX_PEER_ADVERTISE_ADDR
+              value: {{ default (printf "http://$(MABOX_POD_IP):%v" .Values.node.peerTransfer.port) .Values.node.peerTransfer.advertiseAddr | quote }}
+            - name: MABOX_PEER_MAX_CONCURRENCY
+              value: {{ .Values.node.peerTransfer.maxConcurrency | default 16 | quote }}
+            {{- if gt (int (.Values.node.peerTransfer.maxBandwidthMibPerSec | default 0)) 0 }}
+            - name: MABOX_PEER_MAX_BANDWIDTH_MIB_S
+              value: {{ .Values.node.peerTransfer.maxBandwidthMibPerSec | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.node.drainStrategy }}
+            - name: MABOX_DRAIN_STRATEGY
+              value: {{ .Values.node.drainStrategy | quote }}
+            {{- end }}
+            {{- if .Values.node.drainHandoffTimeoutSecs }}
+            - name: MABOX_DRAIN_HANDOFF_TIMEOUT_SECS
+              value: {{ .Values.node.drainHandoffTimeoutSecs | quote }}
+            {{- end }}
             {{- if and .Values.storage.objectStore.credentialsSecret (ne .Values.storage.objectStore.provider "gcs") }}
             - name: MABOX_OBJECT_STORE_ACCESS_KEY_ID
               valueFrom:
@@ -237,6 +265,11 @@ spec:
             - name: node
               containerPort: {{ .Values.node.port }}
               protocol: TCP
+            {{- if .Values.node.peerTransfer.enabled }}
+            - name: peer-cas
+              containerPort: {{ .Values.node.peerTransfer.port }}
+              protocol: TCP
+            {{- end }}
           {{- with .Values.node.resources }}
           resources:
             {{- toYaml . | nindent 12 }}

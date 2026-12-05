@@ -2398,3 +2398,25 @@ test("Template.autoPrewarm, prewarm, and prewarmStatus wire CHBL pre-warm API", 
     await mock.close();
   }
 });
+
+test("buildPolicyWire encodes ephemeral, checkpointDurability, destroy_on_shutdown, and affinityKey", () => {
+  const rlPolicy = buildPolicyWire({
+    profile: "rl",
+    ephemeral: true,
+    checkpointDurability: "local_only",
+    disruption: "destroy_on_shutdown",
+    affinityKey: "swe-django-1234",
+  });
+  assert.deepEqual(rlPolicy, {
+    profile: "rl",
+    ephemeral: true,
+    checkpoint_durability: "local_only",
+    disruption: "destroy_on_shutdown",
+    affinity_key: "swe-django-1234",
+  });
+
+  const remoteDefault = buildPolicyWire({
+    checkpointDurability: "remote",
+  });
+  assert.deepEqual(remoteDefault, {});
+});

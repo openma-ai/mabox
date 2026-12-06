@@ -2309,7 +2309,7 @@ async fn fingerprint_backend(repo: &dyn ControlRepository) -> BackendStateFinger
     }
 }
 
-/// FVDD 4-Backend Differential Oracle (ADR-017):
+/// FVDD 4-Backend Differential Oracle (ADR-018):
 /// Drives an identical deterministic pseudo-random sequence of interleaved
 /// lifecycle, fencing, emergency-checkpoint, durability-regression, volume,
 /// node-restart, and lease-expiry commands simultaneously across:

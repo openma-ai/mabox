@@ -1,4 +1,4 @@
-# ADR-016: TLA+ Formal Verification & Implicit State Machine Hardening
+# ADR-017: TLA+ Formal Verification & Implicit State Machine Hardening
 
 - **Status**: Accepted & Implemented
 - **Date**: 2026-12-05
@@ -37,4 +37,4 @@ Unit tests alone do not exhaustively explore concurrent command interleavings, d
 
 - **Positive**: High-severity concurrency races, silent data-loss transitions, deadlocks, and cross-tenant privilege escalations are mathematically caught and permanently regression-tested in both TLA+ and Rust unit/integration tests.
 - **Trade-offs**: Modifying core lifecycle, storage, VFS, proxy, or scheduling state transitions now requires keeping the corresponding `.tla` model synchronized and passing `scripts/verify-tla.sh`.
-- **Follow-up Architecture**: See [ADR-017: Formal-Verification-Driven Design (FVDD), Pure Sans-I/O Core & 6-Slot Pareto Verification Matrix](ADR-017-fvdd-sans-io-core-and-verification-matrix.md) for the pure functional `mabox-core::fsm` kernel, structural purity gate (`scripts/check_fvdd.py`), built-in exhaustive BFS checker, 4-backend differential oracle, and async cancel-safety harnesses.
+- **Follow-up Architecture**: See [ADR-018: Formal-Verification-Driven Design (FVDD), Pure Sans-I/O Core & 6-Slot Pareto Verification Matrix](ADR-018-fvdd-sans-io-core-and-verification-matrix.md) for the pure functional `mabox-core::fsm` kernel, structural purity gate (`scripts/check_fvdd.py`), built-in exhaustive BFS checker, 4-backend differential oracle, and async cancel-safety harnesses.

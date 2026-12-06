@@ -32,5 +32,5 @@ Each specification exposes `CONSTANT Buggy` (`FALSE` in `<Model>.cfg`, `TRUE` in
 
 ## Architecture Decision Records
 
-- [ADR-016: TLA+ Formal Verification & Implicit State Machine Hardening](../../docs/adr/ADR-016-tla-formal-verification-and-state-machine-invariants.md) — cross-subsystem invariant matrix and TLC verification rules.
-- [ADR-017: Formal-Verification-Driven Design (FVDD), Pure Sans-I/O Core & 6-Slot Pareto Verification Matrix](../../docs/adr/ADR-017-fvdd-sans-io-core-and-verification-matrix.md) — pure Rust Sans-I/O `mabox-core::fsm` kernel, structural purity lint (`scripts/check_fvdd.py`), built-in exhaustive BFS checker, 4-backend differential oracle, and async cancel-safety testing.
+- [ADR-017: TLA+ Formal Verification & Implicit State Machine Hardening](../../docs/adr/ADR-017-tla-formal-verification-and-state-machine-invariants.md) — cross-subsystem invariant matrix and TLC verification rules.
+- [ADR-018: Formal-Verification-Driven Design (FVDD), Pure Sans-I/O Core & 6-Slot Pareto Verification Matrix](../../docs/adr/ADR-018-fvdd-sans-io-core-and-verification-matrix.md) — pure Rust Sans-I/O `mabox-core::fsm` kernel, structural purity lint (`scripts/check_fvdd.py`), built-in exhaustive BFS checker, 4-backend differential oracle, and async cancel-safety testing.

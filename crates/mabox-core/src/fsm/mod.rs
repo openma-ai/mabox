@@ -1,5 +1,5 @@
 //! Formal-Verification-Driven Design (FVDD) pure Sans-I/O state-machine core
-//! (ADR-017).
+//! (ADR-018).
 //!
 //! Every module under `mabox_core::fsm` obeys strict verification-friendly
 //! structural invariants enforced statically in CI by `scripts/check_fvdd.py`:

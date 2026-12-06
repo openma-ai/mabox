@@ -1,4 +1,4 @@
-//! Pure Sans-I/O Trace Validation Engine (`INV-S12`, ADR-017).
+//! Pure Sans-I/O Trace Validation Engine (`INV-S12`, ADR-018).
 //!
 //! Bridges production/staging runtime traces directly into the verified pure
 //! [`PureStateMachine`] implementations (`SandboxFsm`, `CheckpointDagFsm`,

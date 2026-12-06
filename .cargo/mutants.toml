@@ -1,4 +1,4 @@
-# Slot 6a: `cargo-mutants` Mutation Testing Configuration (ADR-017)
+# Slot 6a: `cargo-mutants` Mutation Testing Configuration (ADR-018)
 # Focuses mutation testing on pure Sans-I/O FSMs, security decision policies,
 # and monotonic fencing guards so every mutated branch MUST be killed by tests.
 

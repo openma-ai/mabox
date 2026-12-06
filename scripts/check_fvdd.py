@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Enforce Formal-Verification-Driven Design (FVDD) architectural invariants.
 
-Checks all 5 FVDD rings and 6 orthogonal verification slots (ADR-017):
+Checks all 5 FVDD rings and 6 orthogonal verification slots (ADR-018):
 1. Pure Sans-I/O boundary inside `crates/mabox-core/src/fsm/`:
    Forbids wall-clock time, filesystem/network/process/env I/O, async/await,
    non-deterministic hash maps (`HashMap`/`HashSet`/`RandomState`), locks/interior

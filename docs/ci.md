@@ -54,7 +54,7 @@ Nightly and manual deep verification runs in `.github/workflows/fvdd-deep.yml`, 
 coverage-guided `Bolero` + `libFuzzer` parser fuzzing, `Kani` bounded symbolic model checking,
 full `.cargo/mutants.toml` mutation testing across all 8 FSM/isolation files, and live
 PostgreSQL 16 normalized-schema repository TCK tests. All numbered invariants are tracked in
-[formal/invariants.md](../formal/invariants.md) and [ADR-017](adr/ADR-017-fvdd-sans-io-core-and-verification-matrix.md).
+[formal/invariants.md](../formal/invariants.md) and [ADR-018](adr/ADR-018-fvdd-sans-io-core-and-verification-matrix.md).
 
 For local coverage runs, install the pinned tools and LLVM support first.
 

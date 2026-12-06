@@ -1,5 +1,5 @@
 //! Slot 2b: Anvil-Inspired Eventually Stable Reconciliation (ESR) Liveness Suite
-//! (`INV-L1`, `INV-L2`, ADR-017).
+//! (`INV-L1`, `INV-L2`, ADR-018).
 //!
 //! Verifies that under injected real-world infrastructure faults:
 //! 1. Crashed / restarted worker nodes stranding active sandboxes,

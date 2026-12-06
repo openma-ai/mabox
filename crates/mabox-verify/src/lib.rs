@@ -1,4 +1,4 @@
-//! Ring 4 Verification Suite (`crates/mabox-verify/`, ADR-017).
+//! Ring 4 Verification Suite (`crates/mabox-verify/`, ADR-018).
 //!
 //! Strictly `publish = false` dev/test workspace crate isolating heavy
 //! verification harnesses (`Bolero`, `Kani`, `Lean 4 DRT`, `Shuttle`,

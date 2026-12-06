@@ -1,12 +1,12 @@
-# ADR-017: Formal-Verification-Driven Design (FVDD), Pure Sans-I/O Core & 6-Slot Pareto Verification Matrix
+# ADR-018: Formal-Verification-Driven Design (FVDD), Pure Sans-I/O Core & 6-Slot Pareto Verification Matrix
 
 - **Status**: Accepted & Fully Implemented (All 5 FVDD Rings & All 6 Pareto Verification Slots Gated in CI)
 - **Date**: 2026-12-05
-- **Prerequisites**: [ADR-016: TLA+ Formal Verification & Implicit State Machine Hardening](ADR-016-tla-formal-verification-and-state-machine-invariants.md)
+- **Prerequisites**: [ADR-017: TLA+ Formal Verification & Implicit State Machine Hardening](ADR-017-tla-formal-verification-and-state-machine-invariants.md)
 
 ## Context
 
-In [ADR-016](ADR-016-tla-formal-verification-and-state-machine-invariants.md), we audited all 16 crates of `mabox`, formalized 11 TLA+ specifications verified with official TLC, and fixed every verified state-machine and cross-tenant isolation bug across the workspace.
+In [ADR-017](ADR-017-tla-formal-verification-and-state-machine-invariants.md), we audited all 16 crates of `mabox`, formalized 11 TLA+ specifications verified with official TLC, and fixed every verified state-machine and cross-tenant isolation bug across the workspace.
 
 However, maintaining mathematical specifications solely outside the Rust codebase creates a structural **Refinement Gap** (model-vs-code drift) and allows future changes to re-introduce I/O, wall-clock nondeterminism, or duplicated ad-hoc guards across our 4 control-plane storage backends (`MemoryStore`, `FileStore`, `SqliteStore`, `LsmStore`, plus `NormalizedPostgresStore`), worker agents, and host-managed VFS.
 

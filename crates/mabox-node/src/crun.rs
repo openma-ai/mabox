@@ -1739,20 +1739,43 @@ impl CrunExecHandle {
         for entry_res in archive.entries()? {
             let mut entry = entry_res?;
             let rel = entry.path()?.into_owned();
-            if rel.is_absolute()
-                || rel
-                    .components()
-                    .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
-            {
-                return Err(CrunRuntimeError::Config(format!(
-                    "archive entry escapes destination: {}",
-                    rel.display()
-                )));
+            let mut rel_parts: Vec<String> = Vec::new();
+            for comp in rel.components() {
+                match comp {
+                    Component::CurDir => {}
+                    Component::Normal(seg) => rel_parts.push(seg.to_string_lossy().into_owned()),
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                        return Err(CrunRuntimeError::Config(format!(
+                            "archive entry escapes destination: {}",
+                            rel.display()
+                        )));
+                    }
+                }
             }
-            let target = canonical_dest.join(&rel);
+            if rel_parts.is_empty() {
+                continue;
+            }
+            let rel_abs = format!("/{}", rel_parts.join("/"));
+            // Enforce full symlink confinement under `canonical_dest` on EVERY tar
+            // entry so tenant-created symlinks inside the container rootfs can never
+            // redirect `archive_upload` writes onto the host filesystem.
+            let target = resolve_confined_rootfs_path(&canonical_dest, &rel_abs, true)
+                .map_err(|err| CrunRuntimeError::Config(err.to_string()))?;
             if entry.header().entry_type().is_dir() {
+                if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return Err(CrunRuntimeError::Config(format!(
+                        "archive entry collides with symlink: {}",
+                        rel.display()
+                    )));
+                }
                 fs::create_dir_all(&target)?;
             } else if entry.header().entry_type().is_file() {
+                if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return Err(CrunRuntimeError::Config(format!(
+                        "archive entry collides with symlink: {}",
+                        rel.display()
+                    )));
+                }
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent)?;
                 }
@@ -3444,52 +3467,8 @@ fn write_oci_metadata_to_rootfs(
 }
 
 fn unpack_tar_safely(tar_path: &Path, dest_dir: &Path) -> Result<(), CrunRuntimeError> {
-    let file = fs::File::open(tar_path)?;
-    let mut archive = tar::Archive::new(file);
-    for entry_res in archive.entries()? {
-        let mut entry = entry_res?;
-        let rel = entry.path()?.into_owned();
-        if rel.is_absolute()
-            || rel
-                .components()
-                .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
-        {
-            return Err(CrunRuntimeError::Config(format!(
-                "CAS tar entry escapes rootfs: {}",
-                rel.display()
-            )));
-        }
-        let target = dest_dir.join(&rel);
-        let entry_type = entry.header().entry_type();
-        if entry_type.is_dir() {
-            fs::create_dir_all(&target)?;
-        } else if entry_type.is_file() {
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let mode = entry.header().mode().ok();
-            let mut data = Vec::new();
-            entry.read_to_end(&mut data)?;
-            fs::write(&target, &data)?;
-            #[cfg(unix)]
-            if let Some(m) = mode {
-                use std::os::unix::fs::PermissionsExt as _;
-                let _ = fs::set_permissions(&target, fs::Permissions::from_mode(m & 0o7777));
-            }
-            #[cfg(not(unix))]
-            let _ = mode;
-        } else if entry_type.is_symlink() {
-            #[cfg(unix)]
-            if let Ok(Some(link_target)) = entry.link_name() {
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                let _ = fs::remove_file(&target);
-                let _ = std::os::unix::fs::symlink(link_target.as_ref(), &target);
-            }
-        }
-    }
-    Ok(())
+    crate::engine_kit::async_cas::unpack_directory_from_tar(tar_path, dest_dir)
+        .map_err(CrunRuntimeError::Config)
 }
 
 pub(crate) fn sanitize_id_fragment(raw: &str) -> String {
@@ -4608,6 +4587,115 @@ esac
             b"disk-snapshot-data"
         );
         rt_b.destroy(&sb_restored).expect("destroy restored");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn crun_archive_upload_and_cas_unpack_block_symlink_escape() {
+        let dir = unique_dir("symlink-escape-bughunt");
+        let rootfs = dir.join("rootfs");
+        let outside = dir.join("outside");
+        fs::create_dir_all(rootfs.join("workspace")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let outside_victim = outside.join("secret.txt");
+        fs::write(&outside_victim, b"HOST-SECRET").unwrap();
+
+        // Tenant inside container creates symlinks pointing outside rootfs.
+        std::os::unix::fs::symlink(&outside, rootfs.join("workspace/esc")).unwrap();
+        std::os::unix::fs::symlink(&outside_victim, rootfs.join("workspace/evil")).unwrap();
+
+        let handle = CrunExecHandle {
+            sandbox_id: "sb-escape".to_owned(),
+            crun_bin: PathBuf::from("/bin/false"),
+            state_root: dir.join("state"),
+            rootfs_dir: rootfs.clone(),
+            vfs_manager: None,
+            active_execs: Arc::new(Mutex::new(HashMap::new())),
+        };
+
+        // Vector 10a-1: upload archive with `esc/pwned.txt` through tenant dir symlink.
+        let mut tar_dir_esc = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar_dir_esc);
+            let mut hdr = tar::Header::new_gnu();
+            let payload = b"PWNED-HOST";
+            hdr.set_size(payload.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            b.append_data(&mut hdr, "esc/pwned.txt", &payload[..])
+                .unwrap();
+            b.finish().unwrap();
+        }
+        let mut cursor = io::Cursor::new(&tar_dir_esc);
+        let res1 = handle.archive_upload("/workspace", false, None, &mut cursor);
+        assert!(
+            res1.is_err(),
+            "archive_upload must reject tar entry escaping via dir symlink!"
+        );
+        assert!(
+            !outside.join("pwned.txt").exists(),
+            "CRITICAL ESCAPE: crun archive_upload created file outside sandbox rootfs!"
+        );
+
+        // Vector 10a-2: upload archive with `evil` overwriting host file through leaf symlink.
+        let mut tar_leaf_esc = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar_leaf_esc);
+            let mut hdr = tar::Header::new_gnu();
+            let payload = b"OVERWRITTEN";
+            hdr.set_size(payload.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            b.append_data(&mut hdr, "evil", &payload[..]).unwrap();
+            b.finish().unwrap();
+        }
+        let mut cursor2 = io::Cursor::new(&tar_leaf_esc);
+        let res2 = handle.archive_upload("/workspace", false, None, &mut cursor2);
+        assert!(
+            res2.is_err(),
+            "archive_upload must reject tar entry escaping via leaf symlink!"
+        );
+        assert_eq!(
+            fs::read(&outside_victim).unwrap(),
+            b"HOST-SECRET",
+            "CRITICAL ESCAPE: crun archive_upload overwrote host file via leaf symlink!"
+        );
+
+        // Vector 10b: unpack_tar_safely with Symlink("esc" -> outside) + File("esc/cas_pwn.txt").
+        let mut tar_cas = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar_cas);
+            let mut sh = tar::Header::new_gnu();
+            sh.set_entry_type(tar::EntryType::Symlink);
+            sh.set_size(0);
+            sh.set_mode(0o777);
+            sh.set_cksum();
+            b.append_link(&mut sh, "esc", &outside).unwrap();
+
+            let mut fh = tar::Header::new_gnu();
+            let payload = b"CAS-PWN";
+            fh.set_size(payload.len() as u64);
+            fh.set_mode(0o644);
+            fh.set_cksum();
+            b.append_data(&mut fh, "esc/cas_pwn.txt", &payload[..])
+                .unwrap();
+            b.finish().unwrap();
+        }
+        let cas_tar = dir.join("evil.tar");
+        fs::write(&cas_tar, &tar_cas).unwrap();
+        let cas_dest = dir.join("cas-dest");
+        fs::create_dir_all(&cas_dest).unwrap();
+        let res3 = unpack_tar_safely(&cas_tar, &cas_dest);
+        assert!(
+            res3.is_err(),
+            "unpack_tar_safely must reject symlink escape"
+        );
+        assert!(
+            !outside.join("cas_pwn.txt").exists(),
+            "CRITICAL ESCAPE: unpack_tar_safely wrote outside dest_dir!"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

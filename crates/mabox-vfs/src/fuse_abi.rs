@@ -529,7 +529,11 @@ impl FuseSession {
         else {
             return encode_error_reply(unique, posix_errno::EINVAL);
         };
-        match self.engine.read(fh, offset, size as usize) {
+        // Cap single FUSE read replies to `FUSE_MAX_READAHEAD_BYTES` (1 MiB) so
+        // untrusted guests over FUSE-over-vsock cannot trigger unbounded host
+        // allocations or exceed `MAX_VFS_VSOCK_FRAME_BYTES` (2 MiB).
+        let capped_size = (size as usize).min(FUSE_MAX_READAHEAD_BYTES as usize);
+        match self.engine.read(fh, offset, capped_size) {
             Ok(bytes) => encode_ok_reply(unique, &bytes),
             Err(err) => encode_error_reply(unique, err.errno()),
         }
@@ -621,7 +625,7 @@ impl FuseSession {
             guard.get(&dh).cloned().unwrap_or_default()
         };
         let start = usize::try_from(offset).unwrap_or(entries.len());
-        let cap = max_size as usize;
+        let cap = (max_size as usize).min(FUSE_MAX_READAHEAD_BYTES as usize);
         let mut out = Vec::new();
         for (idx, entry) in entries.iter().enumerate().skip(start) {
             let next_off = u64::try_from(idx + 1).unwrap_or(u64::MAX);
@@ -935,6 +939,66 @@ mod tests {
             .unwrap();
         let err_code = i32::from_ne_bytes(ioctl_reply[4..8].try_into().unwrap());
         assert_eq!(err_code, -posix_errno::EOPNOTSUPP);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fuse_read_caps_reply_within_vsock_frame_limit() {
+        let root = std::env::temp_dir().join(format!("mabox-fuse-cap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let store = Arc::new(InMemoryObjectStore::new("https://oss.example.com", "b"));
+        // Seed a >2 MiB object exceeding `MAX_VFS_VSOCK_FRAME_BYTES`.
+        let oversize = (mabox_protocol::MAX_VFS_VSOCK_FRAME_BYTES as usize) + 16 * 1024;
+        store.seed_object("big.bin", vec![0x42_u8; oversize]);
+        let cache =
+            Arc::new(TenantReadCache::new(VfsCacheConfig::new(root.join("cache"))).unwrap());
+        let engine = Arc::new(
+            MaboxVfsEngine::new(
+                VfsEngineOptions::new(
+                    "b",
+                    "tenant-1",
+                    "/mnt/b",
+                    root.join("stage"),
+                    1,
+                    ObjectStoreMountConfig {
+                        endpoint: "https://oss.example.com".to_owned(),
+                        bucket: "b".to_owned(),
+                        ..ObjectStoreMountConfig::default()
+                    },
+                ),
+                store,
+                cache,
+            )
+            .unwrap(),
+        );
+        let session = FuseSession::new(engine, None);
+        let lookup = session
+            .handle_frame(&make_req(opcode::FUSE_LOOKUP, 1, ROOT_INO, b"big.bin\0"))
+            .unwrap();
+        let ino = read_u64(&lookup, FUSE_OUT_HEADER_LEN).unwrap();
+        let open = session
+            .handle_frame(&make_req(opcode::FUSE_OPEN, 2, ino, &[0_u8; 8]))
+            .unwrap();
+        let fh = read_u64(&open, FUSE_OUT_HEADER_LEN).unwrap();
+
+        // Guest sends FUSE_READ with size = u32::MAX over FUSE-over-vsock.
+        let mut read_body = Vec::new();
+        push_u64(&mut read_body, fh);
+        push_u64(&mut read_body, 0);
+        push_u32(&mut read_body, u32::MAX);
+        let reply = session
+            .handle_frame(&make_req(opcode::FUSE_READ, 3, ino, &read_body))
+            .unwrap();
+        let mut wire = Vec::new();
+        mabox_protocol::write_vfs_vsock_frame(
+            &mut wire,
+            &mabox_protocol::VfsVsockFrame::FuseResponse {
+                mount_id: 1,
+                raw_fuse: reply,
+            },
+        )
+        .expect("FUSE_READ reply must fit inside MAX_VFS_VSOCK_FRAME_BYTES");
 
         let _ = fs::remove_dir_all(&root);
     }

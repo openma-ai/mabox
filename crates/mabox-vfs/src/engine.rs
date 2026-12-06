@@ -1495,7 +1495,8 @@ impl MaboxVfsEngine {
         let etag = attr.etag.clone().unwrap_or_default();
         let require_auth = self.backend.requires_auth_gate();
 
-        let mut out = Vec::with_capacity(usize::try_from(max_readable).unwrap_or(0));
+        let mut out =
+            Vec::with_capacity(usize::try_from(max_readable).unwrap_or(0).min(256 * 1024));
         let mut cursor = offset;
         while cursor < end_exclusive {
             let chunk_idx = cursor / chunk_size;
@@ -2314,64 +2315,156 @@ impl MaboxVfsEngine {
 
         // BarrierSync mode: pure local staging swap (zero OSS calls!).
         if self.options.config.sync_mode == VfsSyncMode::BarrierSync {
+            let quotas = self.options.config.quotas;
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             guard.ensure_not_fenced()?;
-            let moved_mutation = if let Some(existing_staged) = guard.staged.remove(&src_rel) {
-                // If `src_rel` was a staged overwrite/append of a pre-existing
-                // remote object (`created_in_session == false`), record a
-                // `StagedMutation::Delete` for `src_rel` so the old remote key
-                // is actually deleted on `flush()`.
-                if let StagedMutation::Write {
-                    created_in_session: false,
-                    ref base_etag,
-                    ..
-                } = existing_staged
-                {
+
+            let moved_mutation = match guard.staged.get(&src_rel) {
+                Some(StagedMutation::Delete { .. }) => {
+                    // Concurrent unlink deleted `src_rel` after our initial getattr().
+                    return Err(VfsError::NotFound(src_rel));
+                }
+                Some(StagedMutation::Write {
+                    created_in_session, ..
+                }) => {
+                    let src_keeps_entry = !*created_in_session;
+                    let dst_already_staged = guard.staged.contains_key(&dst_rel);
+                    let projected_dirty = guard.staged.len() + usize::from(!dst_already_staged)
+                        - usize::from(!src_keeps_entry);
+                    if projected_dirty > guard.staged.len()
+                        && u64::try_from(projected_dirty).unwrap_or(u64::MAX)
+                            > quotas.max_dirty_files
+                    {
+                        return Err(VfsError::DiskQuota(format!(
+                            "max_dirty_files quota exceeded ({})",
+                            quotas.max_dirty_files
+                        )));
+                    }
+                    let Some(existing_staged) = guard.staged.remove(&src_rel) else {
+                        return Err(VfsError::NotFound(src_rel));
+                    };
+                    // If `src_rel` was a staged overwrite/append of a pre-existing
+                    // remote object (`created_in_session == false`), record a
+                    // `StagedMutation::Delete` for `src_rel` so the old remote key
+                    // is actually deleted on `flush()`.
+                    if let StagedMutation::Write {
+                        created_in_session: false,
+                        ref base_etag,
+                        ..
+                    } = existing_staged
+                    {
+                        let del_seq = Self::next_mutation_seq_locked(&mut guard);
+                        guard.staged.insert(
+                            src_rel.clone(),
+                            StagedMutation::Delete {
+                                base_etag: base_etag.clone(),
+                                mutation_seq: del_seq,
+                            },
+                        );
+                    }
+                    existing_staged
+                }
+                None => {
+                    // Pre-existing remote object moved during BarrierSync: stage bytes at dst + delete src.
+                    // Enforce both `max_staging_bytes` and `max_dirty_files` BEFORE downloading
+                    // remote bytes, and re-verify under the lock after writing the staging file.
+                    let dst_reclaim_bytes = match guard.staged.get(&dst_rel) {
+                        Some(StagedMutation::Write { size_bytes, .. }) => *size_bytes,
+                        _ => 0,
+                    };
+                    let pre_projected_bytes = guard
+                        .used_staging_bytes
+                        .saturating_sub(dst_reclaim_bytes)
+                        .saturating_add(src_attr.size);
+                    if pre_projected_bytes > quotas.max_staging_bytes {
+                        return Err(VfsError::NoSpace(format!(
+                            "staging quota exceeded: {pre_projected_bytes} > {} bytes",
+                            quotas.max_staging_bytes
+                        )));
+                    }
+                    let pre_projected_dirty =
+                        guard.staged.len() + 1 + usize::from(!guard.staged.contains_key(&dst_rel));
+                    if u64::try_from(pre_projected_dirty).unwrap_or(u64::MAX)
+                        > quotas.max_dirty_files
+                    {
+                        return Err(VfsError::DiskQuota(format!(
+                            "max_dirty_files quota exceeded ({})",
+                            quotas.max_dirty_files
+                        )));
+                    }
+
+                    drop(guard);
+                    let bytes = self.read_full_bytes(&src_rel)?;
+                    let seq = self.next_stage_seq.fetch_add(1, Ordering::Relaxed);
+                    let stage_path = self.options.staging_dir.join(format!("stage-{seq}.bin"));
+                    fs::write(&stage_path, &bytes)?;
+                    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                    guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Err(err) = guard.ensure_not_fenced() {
+                        let _ = fs::remove_file(&stage_path);
+                        return Err(err);
+                    }
+                    match guard.staged.get(&src_rel) {
+                        Some(StagedMutation::Delete { .. }) => {
+                            let _ = fs::remove_file(&stage_path);
+                            return Err(VfsError::NotFound(src_rel));
+                        }
+                        Some(StagedMutation::Write { .. }) => {
+                            let _ = fs::remove_file(&stage_path);
+                            return Err(VfsError::PreconditionFailed(format!(
+                                "source file {src_rel:?} was concurrently modified during rename"
+                            )));
+                        }
+                        None => {}
+                    }
+                    let dst_reclaim_now = match guard.staged.get(&dst_rel) {
+                        Some(StagedMutation::Write { size_bytes, .. }) => *size_bytes,
+                        _ => 0,
+                    };
+                    let projected_bytes = guard
+                        .used_staging_bytes
+                        .saturating_sub(dst_reclaim_now)
+                        .saturating_add(len);
+                    if projected_bytes > quotas.max_staging_bytes {
+                        let _ = fs::remove_file(&stage_path);
+                        return Err(VfsError::NoSpace(format!(
+                            "staging quota exceeded: {projected_bytes} > {} bytes",
+                            quotas.max_staging_bytes
+                        )));
+                    }
+                    let projected_dirty =
+                        guard.staged.len() + 1 + usize::from(!guard.staged.contains_key(&dst_rel));
+                    if u64::try_from(projected_dirty).unwrap_or(u64::MAX) > quotas.max_dirty_files {
+                        let _ = fs::remove_file(&stage_path);
+                        return Err(VfsError::DiskQuota(format!(
+                            "max_dirty_files quota exceeded ({})",
+                            quotas.max_dirty_files
+                        )));
+                    }
+
+                    guard.used_staging_bytes = guard.used_staging_bytes.saturating_add(len);
                     let del_seq = Self::next_mutation_seq_locked(&mut guard);
                     guard.staged.insert(
                         src_rel.clone(),
                         StagedMutation::Delete {
-                            base_etag: base_etag.clone(),
+                            base_etag: src_attr.etag.clone(),
                             mutation_seq: del_seq,
                         },
                     );
-                }
-                existing_staged
-            } else {
-                // Pre-existing remote object moved during BarrierSync: stage bytes at dst + delete src.
-                drop(guard);
-                let bytes = self.read_full_bytes(&src_rel)?;
-                let seq = self.next_stage_seq.fetch_add(1, Ordering::Relaxed);
-                let stage_path = self.options.staging_dir.join(format!("stage-{seq}.bin"));
-                fs::write(&stage_path, &bytes)?;
-                let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-                guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Err(err) = guard.ensure_not_fenced() {
-                    let _ = fs::remove_file(&stage_path);
-                    return Err(err);
-                }
-                guard.used_staging_bytes = guard.used_staging_bytes.saturating_add(len);
-                let del_seq = Self::next_mutation_seq_locked(&mut guard);
-                guard.staged.insert(
-                    src_rel.clone(),
-                    StagedMutation::Delete {
-                        base_etag: src_attr.etag.clone(),
-                        mutation_seq: del_seq,
-                    },
-                );
-                let write_seq = Self::next_mutation_seq_locked(&mut guard);
-                StagedMutation::Write {
-                    kind: if dst_existing.is_some() {
-                        VfsDiffKind::Overwrite
-                    } else {
-                        VfsDiffKind::Create
-                    },
-                    staging_file: stage_path,
-                    size_bytes: len,
-                    base_etag: dst_existing.as_ref().and_then(|d| d.etag.clone()),
-                    created_in_session: false,
-                    mtime_secs: unix_now_secs(),
-                    mutation_seq: write_seq,
+                    let write_seq = Self::next_mutation_seq_locked(&mut guard);
+                    StagedMutation::Write {
+                        kind: if dst_existing.is_some() {
+                            VfsDiffKind::Overwrite
+                        } else {
+                            VfsDiffKind::Create
+                        },
+                        staging_file: stage_path,
+                        size_bytes: len,
+                        base_etag: dst_existing.as_ref().and_then(|d| d.etag.clone()),
+                        created_in_session: false,
+                        mtime_secs: unix_now_secs(),
+                        mutation_seq: write_seq,
+                    }
                 }
             };
 
@@ -3575,6 +3668,59 @@ mod tests {
             engine.direct_write_file(&name, b"x", false).unwrap();
             engine.unlink(&name).unwrap();
         }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn barrier_sync_rename_enforces_staging_bytes_and_dirty_files_quotas() {
+        let root =
+            std::env::temp_dir().join(format!("mabox-vfs-rename-quota-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let store = Arc::new(InMemoryObjectStore::new("https://oss.example.com", "q"));
+        store.seed_object("big.bin", vec![0xAB_u8; 4096]);
+        store.seed_object("small.bin", b"ok");
+        let cache =
+            Arc::new(TenantReadCache::new(VfsCacheConfig::new(root.join("cache"))).unwrap());
+        let mut cfg = ObjectStoreMountConfig {
+            endpoint: "https://oss.example.com".to_owned(),
+            bucket: "q".to_owned(),
+            sync_mode: VfsSyncMode::BarrierSync,
+            ..ObjectStoreMountConfig::default()
+        };
+        cfg.permissions.allow_create = true;
+        cfg.permissions.allow_overwrite = true;
+        cfg.permissions.allow_delete = true;
+        cfg.quotas.max_staging_bytes = 512;
+        cfg.quotas.max_dirty_files = 1;
+        let engine = MaboxVfsEngine::new(
+            VfsEngineOptions::new("q", "tenant-q", "/mnt/q", root.join("stage"), 1, cfg),
+            store,
+            cache,
+        )
+        .unwrap();
+
+        // Bug #7a: renaming a 4096-byte remote object when max_staging_bytes=512 MUST fail with NoSpace!
+        let err = engine
+            .rename("big.bin", "big-moved.bin")
+            .expect_err("rename exceeding max_staging_bytes must be rejected");
+        assert!(
+            matches!(err, VfsError::NoSpace(_)),
+            "expected NoSpace(-ENOSPC), got {err:?}"
+        );
+        assert_eq!(engine.diff().staged_bytes, 0);
+
+        // Bug #7a (part 2): renaming a remote object creates 2 staged entries (Delete src + Write dst),
+        // which exceeds max_dirty_files=1 and MUST fail with DiskQuota(-EDQUOT)!
+        let err2 = engine
+            .rename("small.bin", "small-moved.bin")
+            .expect_err("rename exceeding max_dirty_files must be rejected");
+        assert!(
+            matches!(err2, VfsError::DiskQuota(_)),
+            "expected DiskQuota(-EDQUOT), got {err2:?}"
+        );
+        assert_eq!(engine.diff().staged_bytes, 0);
+        assert_eq!(engine.diff().entries.len(), 0);
+
         let _ = fs::remove_dir_all(root);
     }
 }

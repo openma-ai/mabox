@@ -15,13 +15,17 @@
 
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 
+use mabox_control::{ObjectStoreMountConfig, VfsSyncMode};
 use mabox_core::fsm::PureStateMachine;
 use mabox_core::fsm::guest_vfs::{GuestVfsBridgeEvent, GuestVfsBridgeFsm, GuestVfsBridgeState};
 use mabox_core::fsm::policy::{CheckpointDagEvent, CheckpointDagFsm, CheckpointDagState};
 use mabox_core::fsm::tunnel::{TunnelReplicaEvent, TunnelReplicaFsm, TunnelReplicaState};
 use mabox_oci::{OciImageRef, base64_decode, base64_encode};
-use mabox_protocol::{read_frame_opt, read_pty_frame_opt, read_vfs_vsock_frame_opt};
+use mabox_protocol::{
+    MAX_VFS_VSOCK_FRAME_BYTES, read_frame_opt, read_pty_frame_opt, read_vfs_vsock_frame_opt,
+};
 use mabox_proxy::edge_proxy::{decode_http_chunked_body, parse_transfer_encoding_chunked};
 use mabox_proxy::preview_token::{
     PREVIEW_SCOPE, PreviewTokenClaims, sign_preview_token, verify_agent_token, verify_preview_token,
@@ -32,8 +36,14 @@ use mabox_storage::peer::{
     decode_peer_chunked_body_bytes, normalize_peer_url, parse_peer_http_response_head_bytes,
 };
 use mabox_storage::{Digest, parse_cas_ref};
+use mabox_vfs::backend::InMemoryObjectStore;
+use mabox_vfs::fuse_abi::FuseSession;
+use mabox_vfs::lisafs::{
+    LisafsSession, MAX_LISAFS_MESSAGE_BYTES, read_lisafs_message_opt, write_lisafs_message,
+};
 use mabox_vfs::oci_backend::{normalize_oci_sub_path, parse_estargz_footer};
 use mabox_vfs::s3_backend::{infer_region_from_host, resolve_use_path_style};
+use mabox_vfs::{MaboxVfsEngine, TenantReadCache, VfsCacheConfig, VfsEngineOptions};
 use mabox_workspace::patch::{
     validate_patch, validate_repo_relative_path, validate_symlink_target,
 };
@@ -339,6 +349,69 @@ fn bolero_core_fsm_event_sequences_always_preserve_invariants() {
                 gv = out.state;
             }
             GuestVfsBridgeFsm::check_invariants(&gv).expect("INV-S7/L4 violated under fuzz");
+        }
+    });
+}
+
+#[test]
+fn bolero_lisafs_and_fuse_abi_decoders_never_panic_or_exceed_wire_limits() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(InMemoryObjectStore::new("https://oss.example.com", "fuzz"));
+    store.seed_object("dir/file.txt", b"hello");
+    store.seed_object("big.bin", vec![0x55_u8; MAX_LISAFS_MESSAGE_BYTES + 4096]);
+    let cache = Arc::new(
+        TenantReadCache::new(VfsCacheConfig::new(dir.path().join("cache"))).expect("cache"),
+    );
+    let engine = Arc::new(
+        MaboxVfsEngine::new(
+            VfsEngineOptions::new(
+                "fuzz",
+                "tenant-fuzz",
+                "/mnt/fuzz",
+                dir.path().join("stage"),
+                1,
+                ObjectStoreMountConfig {
+                    endpoint: "https://oss.example.com".to_owned(),
+                    bucket: "fuzz".to_owned(),
+                    sync_mode: VfsSyncMode::BarrierSync,
+                    ..ObjectStoreMountConfig::default()
+                },
+            ),
+            store,
+            cache,
+        )
+        .expect("engine"),
+    );
+    let sessions = std::panic::AssertUnwindSafe((
+        LisafsSession::new(Arc::clone(&engine)),
+        FuseSession::new(engine, None),
+    ));
+
+    bolero::check!().for_each(|bytes: &[u8]| {
+        let (lisafs, fuse) = &*sessions;
+        // 1. Raw lisafs wire frame decoder never panics or over-allocates on arbitrary bytes.
+        let mut cursor = Cursor::new(bytes);
+        let _ = read_lisafs_message_opt(&mut cursor);
+
+        // 2. Arbitrary lisafs dispatch never panics and ALWAYS fits in a valid lisafs wire frame.
+        if bytes.len() >= 2 {
+            let msg_id = u16::from_le_bytes([bytes[0], bytes[1]]);
+            let (resp_id, resp_payload) = lisafs.dispatch(msg_id, &bytes[2..]);
+            assert!(
+                resp_payload.len() <= MAX_LISAFS_MESSAGE_BYTES,
+                "lisafs reply {resp_id} exceeded MAX_LISAFS_MESSAGE_BYTES"
+            );
+            let mut wire = Vec::new();
+            write_lisafs_message(&mut wire, resp_id, &resp_payload)
+                .expect("every lisafs dispatch reply must be frameable");
+        }
+
+        // 3. Arbitrary Linux FUSE ABI frames never panic and ALWAYS fit inside VFS vsock limit.
+        if let Some(reply) = fuse.handle_frame(bytes) {
+            assert!(
+                reply.len() <= MAX_VFS_VSOCK_FRAME_BYTES as usize,
+                "FUSE reply exceeded MAX_VFS_VSOCK_FRAME_BYTES"
+            );
         }
     });
 }

@@ -21,19 +21,25 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use mabox_control::fsm::vfs::{VfsFenceEvent, VfsFenceState};
 use mabox_control::{
     CheckpointRef, ControlPlane, ControlStore, CreateRequest, IdempotencyKey, LsmStore,
-    MemoryStore, NodeEvent, NodeId, SandboxKey, SandboxStateWire, SqliteStore,
+    MemoryStore, NodeEvent, NodeId, ObjectStoreMountConfig, SandboxKey, SandboxStateWire,
+    SqliteStore, VfsSyncMode,
 };
-use mabox_core::fsm::FenceStamp;
 use mabox_core::fsm::sandbox::{PureSandboxRecord, SandboxClusterState, SandboxEvent, SandboxFsm};
 use mabox_core::fsm::trace::{TraceStep, validate_trace};
 use mabox_core::fsm::vfs::{TenantChunkLruState, TenantScopeAuthTable};
+use mabox_core::fsm::{FenceStamp, PureStateMachine};
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use mabox_proxy::ingress_tunnel::{
     EdgeTunnelRegistry, SandboxIngressTarget, WorkerIngressRegistry, serve_worker_tunnel_connection,
 };
-use mabox_vfs::{TenantChunkKey, TenantReadCache, VfsCacheConfig, hash_endpoint};
+use mabox_vfs::backend::{InMemoryObjectStore, VfsObjectStore};
+use mabox_vfs::{
+    MaboxVfsEngine, TenantChunkKey, TenantReadCache, VfsCacheConfig, VfsEngineOptions, VfsError,
+    hash_endpoint,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Notify, Semaphore, watch};
 
@@ -937,6 +943,184 @@ fn randomized_fault_injection_vfs_read_cache_matches_pure_auth_and_lru_fsm() {
                 model_lru.total_disk_bytes,
                 "seed={seed} step={step} disk byte accounting diverged from pure TenantChunkLruFsm"
             );
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn randomized_fault_injection_vfs_engine_barrier_sync_preserves_quotas_and_fences() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let names = [
+        "r0.bin", "r1.bin", "a.txt", "b.txt", "c.txt", "d.txt", "e.txt",
+    ];
+    let max_staging_bytes = 256_u64;
+    let max_dirty_files = 4_u64;
+
+    for seed in 1_u64..=16 {
+        let mut rng = TraceRng::new(seed ^ 0x5646_535F_4655_5A5A);
+        let store = Arc::new(InMemoryObjectStore::new(
+            "https://oss.example.com",
+            "vfs-fi",
+        ));
+        // Seed pre-existing remote objects (one larger than staging quota to hammer Bug #7!).
+        store.seed_object("r0.bin", vec![0xAA_u8; 512]);
+        store.seed_object("r1.bin", vec![0xBB_u8; 64]);
+
+        let cache = Arc::new(
+            TenantReadCache::new(VfsCacheConfig::new(
+                dir.path().join(format!("vfs-cache-{seed}")),
+            ))
+            .expect("cache"),
+        );
+        let mut cfg = ObjectStoreMountConfig {
+            endpoint: "https://oss.example.com".to_owned(),
+            bucket: "vfs-fi".to_owned(),
+            sync_mode: VfsSyncMode::BarrierSync,
+            ..ObjectStoreMountConfig::default()
+        };
+        cfg.permissions.allow_create = true;
+        cfg.permissions.allow_overwrite = true;
+        cfg.permissions.allow_delete = true;
+        cfg.quotas.max_staging_bytes = max_staging_bytes;
+        cfg.quotas.max_dirty_files = max_dirty_files;
+        cfg.commit_guard.max_deletes_per_flush = 16;
+
+        let backend: Arc<dyn VfsObjectStore> = store.clone();
+        let engine = MaboxVfsEngine::new(
+            VfsEngineOptions::new(
+                "vfs-fi",
+                "tenant-fi",
+                "/mnt/vfs-fi",
+                dir.path().join(format!("vfs-stage-{seed}")),
+                1,
+                cfg,
+            ),
+            backend,
+            cache,
+        )
+        .expect("engine");
+        let mut fence_model = VfsFenceState::new(1);
+
+        for step in 0..40_usize {
+            let op = rng.usize_range(8);
+            match op {
+                0 | 1 => {
+                    let target = names[rng.usize_range(names.len())];
+                    let len = [16_usize, 64, 128, 300][rng.usize_range(4)];
+                    let payload = vec![u8::try_from(step % 251).unwrap_or(1); len];
+                    let res = engine.direct_write_file(target, &payload, false);
+                    if fence_model.fenced_out {
+                        assert!(matches!(res, Err(VfsError::StaleFence { .. })));
+                    }
+                }
+                2 => {
+                    let src = names[rng.usize_range(names.len())];
+                    let dst = names[rng.usize_range(names.len())];
+                    let res = engine.rename(src, dst);
+                    if fence_model.fenced_out && src != dst {
+                        assert!(matches!(res, Err(VfsError::StaleFence { .. })));
+                    }
+                }
+                3 => {
+                    let target = names[rng.usize_range(names.len())];
+                    let res = engine.unlink(target);
+                    if fence_model.fenced_out {
+                        assert!(matches!(res, Err(VfsError::StaleFence { .. })));
+                    }
+                }
+                4 => {
+                    // Fault-injected flush (randomly offline or stale fence token).
+                    let inject_outage = rng.usize_range(2) == 0;
+                    let use_stale = rng.usize_range(3) == 0;
+                    store.set_offline(inject_outage);
+                    let token = if use_stale {
+                        fence_model.active_fence_token.saturating_sub(1)
+                    } else {
+                        fence_model.active_fence_token
+                    };
+                    let before_entries = engine.diff().entries.len();
+                    let res = engine.flush(token);
+                    store.set_offline(false);
+                    if fence_model.fenced_out || use_stale {
+                        assert!(
+                            matches!(res, Err(VfsError::StaleFence { .. })),
+                            "seed={seed} step={step} stale/fenced flush must fail closed"
+                        );
+                    } else if inject_outage && before_entries > 0 {
+                        assert!(
+                            matches!(res, Err(VfsError::BackendIo(_))),
+                            "seed={seed} step={step} offline flush with dirty entries must return BackendIo"
+                        );
+                        // Failed offline flush MUST NOT silently discard uncommitted staged entries!
+                        assert_eq!(
+                            engine.diff().entries.len(),
+                            before_entries,
+                            "seed={seed} step={step} failed offline flush lost staged entries!"
+                        );
+                    }
+                }
+                5 => {
+                    let _ = engine.rollback();
+                    assert_eq!(engine.diff().staged_bytes, 0);
+                    assert_eq!(engine.diff().entries.len(), 0);
+                }
+                6 => {
+                    // Advance or attempt to regress fence token; mirror directly in `VfsFenceFsm`.
+                    let prev = fence_model.active_fence_token;
+                    let candidate = if rng.usize_range(2) == 0 {
+                        prev + 1
+                    } else {
+                        prev.saturating_sub(1)
+                    };
+                    engine.update_fence_token(candidate);
+                    if let Ok(out) = mabox_control::fsm::vfs::VfsFenceFsm::step(
+                        &fence_model,
+                        &VfsFenceEvent::UpdateFence {
+                            new_fence: candidate,
+                        },
+                    ) {
+                        fence_model = out.state;
+                    }
+                    if candidate > prev {
+                        // Stale token MUST still be rejected after monotonic advance!
+                        assert!(matches!(
+                            engine.flush(prev),
+                            Err(VfsError::StaleFence { .. })
+                        ));
+                    }
+                }
+                _ => {
+                    engine.fence_out();
+                    fence_model = mabox_control::fsm::vfs::VfsFenceFsm::step(
+                        &fence_model,
+                        &VfsFenceEvent::FenceOut,
+                    )
+                    .expect("VfsFenceFsm::FenceOut is total")
+                    .state;
+                }
+            }
+
+            // Hard quota conservation invariants MUST hold after EVERY single step!
+            let diff = engine.diff();
+            assert!(
+                diff.staged_bytes <= max_staging_bytes,
+                "seed={seed} step={step} staging bytes {} exceeded quota {max_staging_bytes}!",
+                diff.staged_bytes
+            );
+            assert!(
+                u64::try_from(diff.entries.len()).unwrap_or(u64::MAX) <= max_dirty_files,
+                "seed={seed} step={step} dirty files {} exceeded quota {max_dirty_files}!",
+                diff.entries.len()
+            );
+        }
+
+        // If not fenced out, a final online flush must cleanly drain all staged mutations
+        // and leave remote object store readable!
+        if !fence_model.fenced_out {
+            store.set_offline(false);
+            let _ = engine.flush(fence_model.active_fence_token);
+            assert!(store.head_object("r0.bin").is_ok());
         }
     }
 }

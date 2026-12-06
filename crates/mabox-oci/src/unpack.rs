@@ -184,13 +184,18 @@ fn apply_tar_layer<R: Read>(
 
         match entry_type {
             EntryType::Directory => {
-                if target_abs.symlink_metadata().is_ok() && !target_abs.is_dir() {
+                // Use `symlink_metadata()` (never `Path::is_dir()`, which follows symlinks!)
+                // so a prior symlink pointing to an outside host directory is unlinked and
+                // replaced with a real directory instead of chmodding the outside target.
+                if let Ok(meta) = target_abs.symlink_metadata()
+                    && !meta.file_type().is_dir()
+                {
                     remove_any(&target_abs)?;
                 }
                 fs::create_dir_all(&target_abs)?;
                 make_dir_writable(&target_abs);
                 if let Some(m) = mode {
-                    deferred_dir_modes.push((target_abs, m));
+                    deferred_dir_modes.push((rel_path.clone(), m));
                 }
                 record_created_with_ancestors(&mut created_in_layer, &rel_path);
             }
@@ -256,8 +261,17 @@ fn apply_tar_layer<R: Read>(
     }
 
     // Apply directory modes bottom-up so read-only dirs don't block child writes.
-    for (dir, mode) in deferred_dir_modes.into_iter().rev() {
-        set_unix_mode(&dir, mode);
+    // Re-verify symlink containment on every deferred relative path because a
+    // later tar entry in the same layer may have replaced the directory (or one
+    // of its ancestors) with an escaping symlink.
+    for (dir_rel, mode) in deferred_dir_modes.into_iter().rev() {
+        if verify_path_no_symlink_escape(dest_dir, &dir_rel).is_err() {
+            continue;
+        }
+        let dir_abs = dest_dir.join(&dir_rel);
+        if fs::symlink_metadata(&dir_abs).is_ok_and(|meta| meta.file_type().is_dir()) {
+            set_unix_mode(&dir_abs, mode);
+        }
     }
     Ok(())
 }
@@ -510,6 +524,10 @@ fn remove_any(path: &Path) -> io::Result<()> {
 #[cfg(unix)]
 fn set_unix_mode(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
+    // Never follow a symlink when applying POSIX permissions.
+    if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return;
+    }
     let masked = mode & 0o7777;
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(masked));
 }
@@ -855,6 +873,166 @@ mod tests {
             fs::read_to_string(rootfs.join("etc/conf/sub/new.conf")).unwrap(),
             "fresh"
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn directory_entry_and_deferred_modes_never_chmod_outside_host_directory_via_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "mabox-oci-symlink-chmod-escape-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let outside_a = base.join("outside-a");
+        let outside_b = base.join("outside-b");
+        let outside_c = base.join("outside-c");
+        let outside_c_inner = outside_c.join("inner");
+        fs::create_dir_all(&outside_a).unwrap();
+        fs::create_dir_all(&outside_b).unwrap();
+        fs::create_dir_all(&outside_c_inner).unwrap();
+        fs::set_permissions(&outside_a, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&outside_b, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&outside_c_inner, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Vector 9a: Symlink `escape -> outside_a` followed by Directory `escape` (mode 0o777).
+        // Unfixed code checked `!target_abs.is_dir()` (which follows symlinks -> false!),
+        // skipped remove_any, and chmodded `outside_a` to 0o777!
+        let mut tar_a = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar_a);
+            let mut sh = tar::Header::new_gnu();
+            sh.set_entry_type(EntryType::Symlink);
+            sh.set_size(0);
+            sh.set_mode(0o777);
+            sh.set_cksum();
+            b.append_link(&mut sh, "escape", &outside_a).unwrap();
+
+            let mut dh = tar::Header::new_gnu();
+            dh.set_entry_type(EntryType::Directory);
+            dh.set_size(0);
+            dh.set_mode(0o777);
+            dh.set_cksum();
+            b.append_data(&mut dh, "escape", io::empty()).unwrap();
+            b.finish().unwrap();
+        }
+        let l_a = base.join("a.tar");
+        fs::write(&l_a, &tar_a).unwrap();
+        let rootfs_a = base.join("rootfs-a");
+        unpack_oci_layers(
+            &[PulledLayer {
+                digest: "sha256:9a".to_owned(),
+                media_type: "application/vnd.oci.image.layer.v1.tar".to_owned(),
+                path: l_a,
+                size_bytes: 0,
+                cache_hit: false,
+            }],
+            &rootfs_a,
+        )
+        .unwrap();
+        let mode_a = fs::metadata(&outside_a).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode_a, 0o700,
+            "Bug #9a: Symlink->Directory chmodded outside host dir from 0700 to {mode_a:04o}!"
+        );
+        assert!(
+            fs::symlink_metadata(rootfs_a.join("escape"))
+                .unwrap()
+                .file_type()
+                .is_dir(),
+            "Directory entry must replace prior symlink with a real directory"
+        );
+
+        // Vector 9b: Directory `dir` (mode 0o777) followed by Symlink `dir -> outside_b` in same layer.
+        // Deferred dir mode pass at end of layer followed symlink and chmodded `outside_b` to 0o777!
+        let mut tar_b = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar_b);
+            let mut dh = tar::Header::new_gnu();
+            dh.set_entry_type(EntryType::Directory);
+            dh.set_size(0);
+            dh.set_mode(0o777);
+            dh.set_cksum();
+            b.append_data(&mut dh, "dir", io::empty()).unwrap();
+
+            let mut sh = tar::Header::new_gnu();
+            sh.set_entry_type(EntryType::Symlink);
+            sh.set_size(0);
+            sh.set_mode(0o777);
+            sh.set_cksum();
+            b.append_link(&mut sh, "dir", &outside_b).unwrap();
+            b.finish().unwrap();
+        }
+        let l_b = base.join("b.tar");
+        fs::write(&l_b, &tar_b).unwrap();
+        let rootfs_b = base.join("rootfs-b");
+        unpack_oci_layers(
+            &[PulledLayer {
+                digest: "sha256:9b".to_owned(),
+                media_type: "application/vnd.oci.image.layer.v1.tar".to_owned(),
+                path: l_b,
+                size_bytes: 0,
+                cache_hit: false,
+            }],
+            &rootfs_b,
+        )
+        .unwrap();
+        let mode_b = fs::metadata(&outside_b).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode_b, 0o700,
+            "Bug #9b: Directory->Symlink deferred mode chmodded outside host dir from 0700 to {mode_b:04o}!"
+        );
+
+        // Vector 9c: Directory `sub/inner` (mode 0o777) followed by Symlink `sub -> outside_c`.
+        // Deferred dir mode pass for `sub/inner` traversed symlink `sub` and chmodded `outside_c/inner`!
+        let mut tar_c = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar_c);
+            let mut dh1 = tar::Header::new_gnu();
+            dh1.set_entry_type(EntryType::Directory);
+            dh1.set_size(0);
+            dh1.set_mode(0o755);
+            dh1.set_cksum();
+            b.append_data(&mut dh1, "sub", io::empty()).unwrap();
+
+            let mut dh2 = tar::Header::new_gnu();
+            dh2.set_entry_type(EntryType::Directory);
+            dh2.set_size(0);
+            dh2.set_mode(0o777);
+            dh2.set_cksum();
+            b.append_data(&mut dh2, "sub/inner", io::empty()).unwrap();
+
+            let mut sh = tar::Header::new_gnu();
+            sh.set_entry_type(EntryType::Symlink);
+            sh.set_size(0);
+            sh.set_mode(0o777);
+            sh.set_cksum();
+            b.append_link(&mut sh, "sub", &outside_c).unwrap();
+            b.finish().unwrap();
+        }
+        let l_c = base.join("c.tar");
+        fs::write(&l_c, &tar_c).unwrap();
+        let rootfs_c = base.join("rootfs-c");
+        unpack_oci_layers(
+            &[PulledLayer {
+                digest: "sha256:9c".to_owned(),
+                media_type: "application/vnd.oci.image.layer.v1.tar".to_owned(),
+                path: l_c,
+                size_bytes: 0,
+                cache_hit: false,
+            }],
+            &rootfs_c,
+        )
+        .unwrap();
+        let mode_c = fs::metadata(&outside_c_inner).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode_c, 0o700,
+            "Bug #9c: nested Directory->parent Symlink deferred mode chmodded outside host dir from 0700 to {mode_c:04o}!"
+        );
+
         let _ = fs::remove_dir_all(&base);
     }
 }

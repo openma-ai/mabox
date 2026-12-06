@@ -1190,7 +1190,6 @@ impl RuntimeControl for InMemoryRuntime {
 
     fn pause(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
         self.begin("pause")?;
-        self.fenced_egress.insert(id.clone());
         let record = self
             .sandboxes
             .get_mut(id)
@@ -1202,6 +1201,7 @@ impl RuntimeControl for InMemoryRuntime {
             });
         }
         record.state = InMemoryState::Paused;
+        self.fenced_egress.insert(id.clone());
         Ok(())
     }
 
@@ -1346,7 +1346,6 @@ impl RuntimeControl for InMemoryRuntime {
 
     fn destroy(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
         self.begin("destroy")?;
-        self.fenced_egress.insert(id.clone());
         let record = self
             .sandboxes
             .remove(id)
@@ -1627,5 +1626,24 @@ mod tests {
         assert_eq!(report.created_sandboxes, 2);
         assert_eq!(report.create_rejections, 1);
         assert_eq!(runtime.operation_count(), 0);
+    }
+
+    #[test]
+    fn failed_pause_and_destroy_do_not_poison_fenced_egress() {
+        use crate::RuntimeControl;
+        use mabox_core::SandboxId;
+
+        let mut runtime = InMemoryRuntime::new(InMemoryRuntimeConfig::default());
+        let missing = SandboxId::new("sb-missing").expect("valid id");
+        assert!(runtime.pause(&missing).is_err());
+        assert!(
+            !runtime.is_egress_fenced(&missing),
+            "failed pause on missing sandbox must not poison fenced_egress"
+        );
+        assert!(runtime.destroy(&missing).is_err());
+        assert!(
+            !runtime.is_egress_fenced(&missing),
+            "failed destroy on missing sandbox must not poison fenced_egress"
+        );
     }
 }

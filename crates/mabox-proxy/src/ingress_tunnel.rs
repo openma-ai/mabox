@@ -29,6 +29,13 @@ use tokio::time::timeout;
 #[cfg(unix)]
 use tokio::net::UnixStream;
 
+use mabox_core::fsm::PureStateMachine;
+use mabox_core::fsm::tunnel::{
+    EdgeStreamOpenEffect, EdgeStreamOpenEvent, EdgeStreamOpenFsm, EdgeStreamOpenState,
+    ReplicaTunnelPhase, TunnelOpenDecision, evaluate_tunnel_stream_open,
+    is_pre_first_byte_retryable_open_message,
+};
+
 use crate::preview_token::DEFAULT_POOL_ID;
 use crate::{MULTIPLEXED_INGRESS_VSOCK_PORT, ProxyError};
 
@@ -70,16 +77,19 @@ const FRAME_REPLICA_DRAINING: u8 = 13;
 
 /// Error prefix emitted by worker `FRAME_OPEN_ERR` when a replica's
 /// authoritative `hard_concurrency` ceiling is saturated.
-pub const MUX_OPEN_ERR_BUSY_PREFIX: &str = "BUSY:";
+pub const MUX_OPEN_ERR_BUSY_PREFIX: &str = mabox_core::fsm::tunnel::MUX_OPEN_ERR_BUSY_PREFIX;
 /// Error prefix emitted by worker `FRAME_OPEN_ERR` when a replica is draining.
-pub const MUX_OPEN_ERR_DRAINING_PREFIX: &str = "DRAINING:";
+pub const MUX_OPEN_ERR_DRAINING_PREFIX: &str =
+    mabox_core::fsm::tunnel::MUX_OPEN_ERR_DRAINING_PREFIX;
 /// Error prefix emitted by worker `FRAME_OPEN_ERR` when a `Dormant` sandbox
 /// receives a non-zero business port stream or live-kernel operation requiring
 /// compute wake (ADR-014 §4.1).
-pub const MUX_OPEN_ERR_WAKE_REQUIRED_PREFIX: &str = "WAKE_REQUIRED:";
+pub const MUX_OPEN_ERR_WAKE_REQUIRED_PREFIX: &str =
+    mabox_core::fsm::tunnel::MUX_OPEN_ERR_WAKE_REQUIRED_PREFIX;
 /// Error prefix emitted by worker `FRAME_OPEN_ERR` when a `Dormant` stream
 /// carries a stale `fence_token` (`E_STALE_FENCE`, ADR-014 §4.1).
-pub const MUX_OPEN_ERR_STALE_FENCE_PREFIX: &str = "E_STALE_FENCE:";
+pub const MUX_OPEN_ERR_STALE_FENCE_PREFIX: &str =
+    mabox_core::fsm::tunnel::MUX_OPEN_ERR_STALE_FENCE_PREFIX;
 
 /// Returns `true` when an error returned from opening a `MaboxMux` stream
 /// indicates a pre-first-byte authoritative rejection (`BUSY:` or `DRAINING:`)
@@ -87,9 +97,7 @@ pub const MUX_OPEN_ERR_STALE_FENCE_PREFIX: &str = "E_STALE_FENCE:";
 #[must_use]
 pub fn is_pre_first_byte_retryable_open_error(err: &ProxyError) -> bool {
     match err {
-        ProxyError::Handshake(msg) => {
-            msg.contains(MUX_OPEN_ERR_BUSY_PREFIX) || msg.contains(MUX_OPEN_ERR_DRAINING_PREFIX)
-        }
+        ProxyError::Handshake(msg) => is_pre_first_byte_retryable_open_message(msg),
         _ => false,
     }
 }
@@ -599,27 +607,45 @@ struct PendingOpenGuard {
     streams: Arc<ConcurrentHashMap<u32, Arc<StreamSlot>>>,
     pending_opens: Arc<ConcurrentHashMap<u32, watch::Sender<OpenReply>>>,
     outbound_tx: mpsc::Sender<MuxFrame>,
-    send_rst_on_drop: bool,
-    armed: bool,
+    fsm: EdgeStreamOpenState,
+}
+
+impl PendingOpenGuard {
+    fn step(&mut self, event: EdgeStreamOpenEvent) {
+        let Ok(outcome) = EdgeStreamOpenFsm::step(&self.fsm, &event) else {
+            return;
+        };
+        mabox_core::invariant!(
+            EdgeStreamOpenFsm::check_invariants(&outcome.state).is_ok(),
+            "EdgeStreamOpenFsm violated INV-S8 after {event:?}"
+        );
+        self.fsm = outcome.state;
+        for effect in outcome.effects {
+            match effect {
+                EdgeStreamOpenEffect::RemovePending => {
+                    self.pending_opens.pin().remove(&self.stream_id);
+                }
+                EdgeStreamOpenEffect::RemoveAndCloseSlot => {
+                    if let Some(slot) = self.streams.pin().remove(&self.stream_id) {
+                        slot.closed.store(true, Ordering::Release);
+                        slot.window_notify.notify_waiters();
+                    }
+                }
+                EdgeStreamOpenEffect::SendRst => {
+                    let _ = self.outbound_tx.try_send(MuxFrame {
+                        frame_type: FRAME_RST,
+                        stream_id: self.stream_id,
+                        payload: Bytes::new(),
+                    });
+                }
+            }
+        }
+    }
 }
 
 impl Drop for PendingOpenGuard {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        self.pending_opens.pin().remove(&self.stream_id);
-        if let Some(slot) = self.streams.pin().remove(&self.stream_id) {
-            slot.closed.store(true, Ordering::Release);
-            slot.window_notify.notify_waiters();
-        }
-        if self.send_rst_on_drop {
-            let _ = self.outbound_tx.try_send(MuxFrame {
-                frame_type: FRAME_RST,
-                stream_id: self.stream_id,
-                payload: Bytes::new(),
-            });
-        }
+        self.step(EdgeStreamOpenEvent::DropGuard);
     }
 }
 
@@ -676,7 +702,17 @@ impl EdgeNodeSession {
         sandbox_id: &str,
         guest_port: u16,
     ) -> Result<MuxStream, ProxyError> {
-        if guest_port == GUEST_AGENT_MUX_PORT {
+        if evaluate_tunnel_stream_open(
+            true,
+            guest_port,
+            ReplicaTunnelPhase::Active,
+            false,
+            0,
+            None,
+            None,
+            0,
+        ) == TunnelOpenDecision::RejectReservedGuestAgentPort
+        {
             return Err(ProxyError::InvalidRequest(
                 "guest_port must be > 0 for preview ingress streams".to_owned(),
             ));
@@ -700,7 +736,17 @@ impl EdgeNodeSession {
         guest_port: u16,
         max_concurrency: Option<u32>,
     ) -> Result<MuxStream, ProxyError> {
-        if guest_port == GUEST_AGENT_MUX_PORT {
+        if evaluate_tunnel_stream_open(
+            true,
+            guest_port,
+            ReplicaTunnelPhase::Active,
+            false,
+            0,
+            None,
+            None,
+            0,
+        ) == TunnelOpenDecision::RejectReservedGuestAgentPort
+        {
             return Err(ProxyError::InvalidRequest(
                 "guest ingress port must be > 0".to_owned(),
             ));
@@ -784,8 +830,7 @@ impl EdgeNodeSession {
             streams: Arc::clone(&self.streams),
             pending_opens: Arc::clone(&self.pending_opens),
             outbound_tx: self.outbound_tx.clone(),
-            send_rst_on_drop: false,
-            armed: true,
+            fsm: EdgeStreamOpenState::allocated(),
         };
 
         let payload = serde_json::to_vec(&OpenPayload {
@@ -809,8 +854,8 @@ impl EdgeNodeSession {
             return Err(ProxyError::Runtime("tunnel writer closed".to_owned()));
         }
         // FRAME_OPEN has been queued; if this future is cancelled or times out before
-        // OpenOk/OpenErr, Drop must send FRAME_RST so the worker aborts its dial/stream.
-        guard.send_rst_on_drop = true;
+        // OpenOk/OpenErr, EdgeStreamOpenFsm::step(DropGuard) emits SendRst.
+        guard.step(EdgeStreamOpenEvent::OpenFrameQueued);
 
         let Ok(reply) = timeout(STREAM_OPEN_TIMEOUT, async {
             loop {
@@ -835,14 +880,13 @@ impl EdgeNodeSession {
         let reply = match reply {
             Ok(val) => val,
             Err(err) => {
-                guard.send_rst_on_drop = false;
+                guard.step(EdgeStreamOpenEvent::ReceiveOpenErrOrTunnelClosed);
                 return Err(err);
             }
         };
         match reply {
             OpenReply::Ok => {
-                guard.armed = false;
-                self.pending_opens.pin().remove(&stream_id);
+                guard.step(EdgeStreamOpenEvent::ReceiveOpenOk);
                 self.streams_opened_total.fetch_add(1, Ordering::Relaxed);
                 let (client_side, mux_side) = tokio::io::duplex(INITIAL_STREAM_WINDOW as usize);
                 spawn_stream_pumps(
@@ -857,7 +901,7 @@ impl EdgeNodeSession {
                 Ok(MuxStream::new(client_side))
             }
             OpenReply::Err(message) => {
-                guard.send_rst_on_drop = false;
+                guard.step(EdgeStreamOpenEvent::ReceiveOpenErrOrTunnelClosed);
                 Err(ProxyError::Handshake(format!(
                     "worker {} rejected ingress to {sandbox_id}:{guest_port}: {message}",
                     self.node_id
@@ -1605,17 +1649,26 @@ impl WorkerIngressRegistry {
         sandbox_id: &str,
         max_concurrency: Option<u32>,
     ) -> Result<ActiveStreamGuard, &'static str> {
-        if self.draining.load(Ordering::SeqCst) {
+        let is_rejected_draining = |draining: bool| {
+            let phase = if draining {
+                ReplicaTunnelPhase::Draining
+            } else {
+                ReplicaTunnelPhase::Active
+            };
+            evaluate_tunnel_stream_open(false, 1, phase, false, 0, None, None, 0)
+                == TunnelOpenDecision::RejectDraining
+        };
+        if is_rejected_draining(self.draining.load(Ordering::SeqCst)) {
             return Err("DRAINING: worker agent draining streams for hot handover");
         }
-        if self.is_sandbox_draining(sandbox_id) {
+        if is_rejected_draining(self.is_sandbox_draining(sandbox_id)) {
             return Err("DRAINING: replica is draining");
         }
         // Increment total_active_streams with SeqCst BEFORE re-checking `draining`
         // (Dekker ordering paired with `begin_stream_drain`) so drain can never
         // observe total == 0 while a new stream is being admitted.
         self.total_active_streams.fetch_add(1, Ordering::SeqCst);
-        if self.draining.load(Ordering::SeqCst) {
+        if is_rejected_draining(self.draining.load(Ordering::SeqCst)) {
             if self.total_active_streams.fetch_sub(1, Ordering::SeqCst) == 1 {
                 self.drain_notify.notify_waiters();
             }
@@ -1630,18 +1683,22 @@ impl WorkerIngressRegistry {
                 Arc::new(SandboxStreamTracker::new(now_ms))
             })
             .clone();
-        if let Some(limit) = max_concurrency
-            && limit > 0
-        {
-            let limit_u64 = u64::from(limit);
+        if let Some(limit) = max_concurrency.filter(|&l| l > 0) {
             let admitted = tracker
                 .open_streams
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                    if current < limit_u64 {
-                        Some(current + 1)
-                    } else {
-                        None
-                    }
+                    let active = u32::try_from(current).unwrap_or(u32::MAX);
+                    (evaluate_tunnel_stream_open(
+                        false,
+                        1,
+                        ReplicaTunnelPhase::Active,
+                        false,
+                        active,
+                        Some(limit),
+                        None,
+                        0,
+                    ) == TunnelOpenDecision::Admit)
+                        .then_some(current + 1)
                 })
                 .is_ok();
             if !admitted {
@@ -1656,7 +1713,7 @@ impl WorkerIngressRegistry {
 
         // Re-check per-sandbox drain after incrementing open_streams to close
         // the check-then-increment race with `mark_sandbox_draining`.
-        if self.is_sandbox_draining(sandbox_id) {
+        if is_rejected_draining(self.is_sandbox_draining(sandbox_id)) {
             tracker.open_streams.fetch_sub(1, Ordering::AcqRel);
             if self.total_active_streams.fetch_sub(1, Ordering::SeqCst) == 1 {
                 self.drain_notify.notify_waiters();
@@ -2263,21 +2320,33 @@ async fn dial_worker_backend(
             }
         }
         SandboxIngressTarget::DormantLocal { fence_token } => {
-            if guest_port != GUEST_AGENT_MUX_PORT {
-                Err(format!(
+            match evaluate_tunnel_stream_open(
+                false,
+                guest_port,
+                ReplicaTunnelPhase::Active,
+                true,
+                0,
+                None,
+                req_fence_token,
+                fence_token,
+            ) {
+                TunnelOpenDecision::RejectWakeRequired => Err(format!(
                     "{MUX_OPEN_ERR_WAKE_REQUIRED_PREFIX} sandbox {sandbox_id} is dormant; compute wake required for guest port {guest_port}"
-                ))
-            } else if (fence_token > 0 && req_fence_token != Some(fence_token))
-                || matches!(req_fence_token, Some(req_ft) if req_ft != fence_token)
-            {
-                Err(format!(
+                )),
+                TunnelOpenDecision::RejectStaleFence => Err(format!(
                     "{MUX_OPEN_ERR_STALE_FENCE_PREFIX} expected fence_token={fence_token}, got {req_fence_token:?}"
-                ))
-            } else if let Some(connector) = dormant_connector {
-                connector(sandbox_id, req_fence_token.unwrap_or(fence_token))
-                    .map(BackendStream::Duplex)
-            } else {
-                Err("dormant agent connector is not configured on this worker".to_owned())
+                )),
+                TunnelOpenDecision::Admit => {
+                    if let Some(connector) = dormant_connector {
+                        connector(sandbox_id, req_fence_token.unwrap_or(fence_token))
+                            .map(BackendStream::Duplex)
+                    } else {
+                        Err("dormant agent connector is not configured on this worker".to_owned())
+                    }
+                }
+                other => Err(format!(
+                    "dormant sandbox {sandbox_id} rejected stream open: {other:?}"
+                )),
             }
         }
     }

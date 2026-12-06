@@ -11510,38 +11510,42 @@ impl<S: ControlStore> ControlPlane<S> {
             }) else {
                 return Ok(None);
             };
-            if event.deleted {
-                if state.checkpoints[pos].status != CheckpointStatus::Deleting {
-                    return Err(ControlError::InvalidNodeState(format!(
-                        "cannot finalize delete for checkpoint {}/{}/{} in status {:?}",
-                        event.tenant,
-                        event.source_sandbox,
-                        event.checkpoint_id,
-                        state.checkpoints[pos].status
-                    )));
+            match mabox_core::fsm::checkpoint::evaluate_checkpoint_delete_event(
+                state.checkpoints[pos].status.as_fsm_status(),
+                event.deleted,
+            ) {
+                Ok(mabox_core::fsm::checkpoint::CheckpointDeleteOutcome::FinalizeDeleted) => {
+                    let mut removed = state.checkpoints.remove(pos);
+                    removed.deleted_unix_ms = Some(event.at_unix_ms);
+                    removed.error = None;
+                    state.next_sequence = state.next_sequence.saturating_add(1);
+                    state.audit_events.push(AuditEvent {
+                        event_id: format!("audit-{}", state.next_sequence),
+                        at_unix_ms: event.at_unix_ms,
+                        tenant: event.tenant.clone(),
+                        sandbox: event.source_sandbox.clone(),
+                        action: "checkpoint.deleted".to_owned(),
+                        actor: event.node_id.clone(),
+                        operation_id: None,
+                        details: json!({
+                            "checkpoint_id": event.checkpoint_id,
+                            "gc_deleted_blobs": event.gc_deleted_blobs,
+                        }),
+                    });
+                    Ok(Some(removed))
                 }
-                let mut removed = state.checkpoints.remove(pos);
-                removed.deleted_unix_ms = Some(event.at_unix_ms);
-                removed.error = None;
-                state.next_sequence = state.next_sequence.saturating_add(1);
-                state.audit_events.push(AuditEvent {
-                    event_id: format!("audit-{}", state.next_sequence),
-                    at_unix_ms: event.at_unix_ms,
-                    tenant: event.tenant.clone(),
-                    sandbox: event.source_sandbox.clone(),
-                    action: "checkpoint.deleted".to_owned(),
-                    actor: event.node_id.clone(),
-                    operation_id: None,
-                    details: json!({
-                        "checkpoint_id": event.checkpoint_id,
-                        "gc_deleted_blobs": event.gc_deleted_blobs,
-                    }),
-                });
-                Ok(Some(removed))
-            } else {
-                let cp = &mut state.checkpoints[pos];
-                cp.error.clone_from(&event.error);
-                Ok(Some(cp.clone()))
+                Ok(mabox_core::fsm::checkpoint::CheckpointDeleteOutcome::KeepDeletingWithError) => {
+                    let cp = &mut state.checkpoints[pos];
+                    cp.error.clone_from(&event.error);
+                    Ok(Some(cp.clone()))
+                }
+                Err(_) => Err(ControlError::InvalidNodeState(format!(
+                    "cannot finalize delete for checkpoint {}/{}/{} in status {:?}",
+                    event.tenant,
+                    event.source_sandbox,
+                    event.checkpoint_id,
+                    state.checkpoints[pos].status
+                ))),
             }
         })
     }

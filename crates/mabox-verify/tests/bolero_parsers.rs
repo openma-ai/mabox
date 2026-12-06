@@ -261,22 +261,32 @@ fn bolero_core_fsm_event_sequences_always_preserve_invariants() {
             }
             TunnelReplicaFsm::check_invariants(&tunnel).expect("INV-S8 violated under fuzz");
 
-            let gv_ev = match b % 9 {
-                0 => GuestVfsBridgeEvent::HostConnect {
+            let gv_ev = match b % 11 {
+                0 => GuestVfsBridgeEvent::HostTransportConnected,
+                1 => GuestVfsBridgeEvent::HostConnect {
                     generation: u64::from(b & 3),
                     fence_token: u64::from((b >> 2) & 3),
                 },
-                1 => GuestVfsBridgeEvent::MountAttach,
-                2 => GuestVfsBridgeEvent::BeginFuseRequest,
-                3 => GuestVfsBridgeEvent::CompleteFuseRequest,
-                4 => GuestVfsBridgeEvent::Quiesce,
-                5 => GuestVfsBridgeEvent::ResumeAfterRestore {
+                2 => GuestVfsBridgeEvent::MountAttach {
+                    mount_id: u32::from((b & 1) + 1),
+                },
+                3 => GuestVfsBridgeEvent::BeginFuseRequest,
+                4 => GuestVfsBridgeEvent::CompleteFuseRequest,
+                5 => GuestVfsBridgeEvent::QuiesceReq {
+                    fence_token: u64::from((b >> 2) & 3),
+                },
+                6 => GuestVfsBridgeEvent::QuiesceDrainDeadlineExpired,
+                7 => GuestVfsBridgeEvent::ResumeAfterRestore {
                     generation: u64::from(b & 3),
                     fence_token: u64::from((b >> 2) & 3),
                 },
-                6 => GuestVfsBridgeEvent::HostDisconnect,
-                7 => GuestVfsBridgeEvent::WatchdogExpired,
-                _ => GuestVfsBridgeEvent::Unmount,
+                8 => GuestVfsBridgeEvent::HostDisconnect,
+                9 => GuestVfsBridgeEvent::WatchdogExpired {
+                    expected_epoch: gv.disconnect_epoch,
+                },
+                _ => GuestVfsBridgeEvent::MountDetach {
+                    mount_id: u32::from((b & 1) + 1),
+                },
             };
             if let Ok(out) = GuestVfsBridgeFsm::step(&gv, &gv_ev) {
                 gv = out.state;

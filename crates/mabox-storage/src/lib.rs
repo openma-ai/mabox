@@ -11796,13 +11796,16 @@ impl LayerStore {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => return Err(StorageError::Io(error)),
                 }
+                let protected_or_pinned = is_protected(&entry.digest)
+                    || pinned.contains(&entry.digest)
+                    || entry.modified > in_flight_cutoff
+                    || self.cache_path(CacheTier::Hot, &entry.digest).is_file();
                 if !demote_to_warm
-                    && self.has_remote()
-                    && !is_protected(&entry.digest)
-                    && !pinned.contains(&entry.digest)
-                    && !local_only_digests.contains(&entry.digest)
-                    && entry.modified <= in_flight_cutoff
-                    && !self.cache_path(CacheTier::Hot, &entry.digest).is_file()
+                    && mabox_core::fsm::checkpoint::can_evict_local_blob(
+                        self.has_remote(),
+                        local_only_digests.contains(&entry.digest),
+                        protected_or_pinned,
+                    )
                 {
                     self.invalidate_verified(&entry.digest);
                     match fs::remove_file(self.object_path(&entry.digest)) {

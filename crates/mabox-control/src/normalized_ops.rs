@@ -2177,7 +2177,12 @@ pub(crate) async fn resolve_pg_checkpoint(
             .map_err(backend_err)?
         {
             let status: String = row.try_get(0).map_err(backend_err)?;
-            if status == "deleting" {
+            let fsm_status = if status == "deleting" {
+                mabox_core::fsm::checkpoint::CheckpointLifecycleStatus::Deleting
+            } else {
+                mabox_core::fsm::checkpoint::CheckpointLifecycleStatus::Active
+            };
+            if mabox_core::fsm::checkpoint::evaluate_checkpoint_resolvable(fsm_status).is_err() {
                 return Err(ControlError::InvalidNodeState(format!(
                     "checkpoint {}/{req_id} is being deleted",
                     key.sandbox

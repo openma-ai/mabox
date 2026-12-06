@@ -69,9 +69,10 @@ fn shuttle_concurrent_guest_vfs_bridge_preserves_invariants_under_quiesce_and_di
             )
             .unwrap()
             .state;
-            init = GuestVfsBridgeFsm::step(&init, &GuestVfsBridgeEvent::MountAttach)
-                .unwrap()
-                .state;
+            init =
+                GuestVfsBridgeFsm::step(&init, &GuestVfsBridgeEvent::MountAttach { mount_id: 1 })
+                    .unwrap()
+                    .state;
             let state = Arc::new(Mutex::new(init));
 
             // Thread 1 & 2: Guest FUSE request threads (begin + complete).
@@ -105,16 +106,20 @@ fn shuttle_concurrent_guest_vfs_bridge_preserves_invariants_under_quiesce_and_di
             // Thread 3: Host quiesce / disconnect / watchdog / restore.
             let s2 = Arc::clone(&state);
             let t_host = thread::spawn(move || {
-                for ev in [
-                    GuestVfsBridgeEvent::Quiesce,
-                    GuestVfsBridgeEvent::HostDisconnect,
-                    GuestVfsBridgeEvent::WatchdogExpired,
-                    GuestVfsBridgeEvent::ResumeAfterRestore {
-                        generation: 2,
-                        fence_token: 2,
-                    },
-                ] {
+                for step_idx in 0..5 {
                     let mut st = s2.lock().unwrap();
+                    let ev = match step_idx {
+                        0 => GuestVfsBridgeEvent::QuiesceReq { fence_token: 2 },
+                        1 => GuestVfsBridgeEvent::QuiesceDrainDeadlineExpired,
+                        2 => GuestVfsBridgeEvent::HostDisconnect,
+                        3 => GuestVfsBridgeEvent::WatchdogExpired {
+                            expected_epoch: st.disconnect_epoch,
+                        },
+                        _ => GuestVfsBridgeEvent::ResumeAfterRestore {
+                            generation: 2,
+                            fence_token: 3,
+                        },
+                    };
                     if let Ok(out) = GuestVfsBridgeFsm::step(&st, &ev) {
                         *st = out.state;
                     }

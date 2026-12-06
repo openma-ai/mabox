@@ -3571,6 +3571,11 @@ impl NormalizedPostgresStore {
                         &event.checkpoint_id,
                     )
                     .await?
+                    && mabox_core::fsm::checkpoint::evaluate_checkpoint_delete_event(
+                        existing.status.as_fsm_status(),
+                        true,
+                    )
+                    .is_err()
                 {
                     return Err(ControlError::InvalidNodeState(format!(
                         "cannot finalize delete for checkpoint {}/{}/{} in status {:?}",
@@ -3608,8 +3613,20 @@ impl NormalizedPostgresStore {
             else {
                 return Ok(None);
             };
-            rec.error.clone_from(&event.error);
-            Ok(Some(self.upsert_checkpoint_async(&rec).await?))
+            match mabox_core::fsm::checkpoint::evaluate_checkpoint_delete_event(
+                rec.status.as_fsm_status(),
+                false,
+            ) {
+                Ok(mabox_core::fsm::checkpoint::CheckpointDeleteOutcome::KeepDeletingWithError) => {
+                    rec.error.clone_from(&event.error);
+                    Ok(Some(self.upsert_checkpoint_async(&rec).await?))
+                }
+                Ok(mabox_core::fsm::checkpoint::CheckpointDeleteOutcome::FinalizeDeleted)
+                | Err(_) => Err(ControlError::InvalidNodeState(format!(
+                    "cannot finalize delete for checkpoint {}/{}/{} in status {:?}",
+                    event.tenant, event.source_sandbox, event.checkpoint_id, rec.status
+                ))),
+            }
         }
     }
 

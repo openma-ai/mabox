@@ -247,24 +247,37 @@ def check_verify_crate(errors: list[str]) -> int:
     return len(required_suites)
 
 
-def check_production_delegation(errors: list[str]) -> None:
+def check_production_delegation(errors: list[str]) -> int:
     expected_refs = (
         ("crates/mabox-core/src/isolation.rs", "fsm::policy::"),
         ("crates/mabox-control/src/lib.rs", "mabox_core::fsm::"),
+        ("crates/mabox-control/src/lib.rs", "evaluate_checkpoint_delete_event"),
+        ("crates/mabox-control/src/checkpoints.rs", "evaluate_checkpoint_delete_pins"),
+        ("crates/mabox-control/src/checkpoints.rs", "evaluate_checkpoint_resolvable"),
         ("crates/mabox-control/src/auth.rs", "mabox_core::fsm::policy::"),
         ("crates/mabox-control/src/lsm_store.rs", "mabox_core::fsm::"),
+        ("crates/mabox-control/src/lsm_store.rs", "evaluate_checkpoint_delete_event"),
+        ("crates/mabox-control/src/lsm_store.rs", "evaluate_checkpoint_delete_pins"),
         ("crates/mabox-control/src/normalized_postgres.rs", "mabox_core::fsm::"),
+        (
+            "crates/mabox-control/src/normalized_postgres.rs",
+            "evaluate_checkpoint_delete_event",
+        ),
+        ("crates/mabox-control/src/normalized_ops.rs", "evaluate_checkpoint_resolvable"),
         ("crates/mabox-control/src/releases.rs", "mabox_core::fsm::rollout::"),
         ("crates/mabox-control/src/k8s_rollout.rs", "mabox_core::fsm::rollout::"),
+        ("crates/mabox-storage/src/lib.rs", "can_evict_local_blob"),
         ("crates/mabox-proxy/src/lib.rs", "mabox_core::fsm::policy::"),
-        ("crates/mabox-proxy/src/ingress_tunnel.rs", "mabox_core::fsm::tunnel::"),
-        ("crates/mabox-guest-agent/src/vfs_bridge.rs", "mabox_core::fsm::guest_vfs::"),
+        ("crates/mabox-proxy/src/ingress_tunnel.rs", "EdgeStreamOpenFsm::step"),
+        ("crates/mabox-proxy/src/ingress_tunnel.rs", "evaluate_tunnel_stream_open"),
+        ("crates/mabox-guest-agent/src/vfs_bridge.rs", "GuestVfsBridgeFsm::step"),
         ("crates/mabox-vfs/src/engine.rs", "mabox_control::fsm::vfs::"),
     )
     for rel_path, token in expected_refs:
         full = ROOT / rel_path
         if not full.is_file() or token not in full.read_text(encoding="utf-8"):
             errors.append(f"{rel_path}: expected production delegation to `{token}`")
+    return len(expected_refs)
 
 
 def main() -> int:
@@ -274,7 +287,7 @@ def main() -> int:
     tla_count = check_tla_pairs(errors)
     lean_count = check_lean_proofs(errors)
     suite_count = check_verify_crate(errors)
-    check_production_delegation(errors)
+    delegation_count = check_production_delegation(errors)
     if errors:
         for err in errors:
             print(f"error: {err}", file=sys.stderr)
@@ -283,7 +296,7 @@ def main() -> int:
         f"FVDD structural check passed: {fsm_count} pure Sans-I/O FSM modules, "
         f"{inv_count} numbered invariants, {tla_count} paired TLA+ models, "
         f"{lean_count} Lean 4 proof modules, {suite_count} Ring-4 verify suites, "
-        f"11 production delegations verified"
+        f"{delegation_count} production delegations verified"
     )
     return 0
 

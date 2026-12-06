@@ -3078,7 +3078,11 @@ impl LsmStore {
                 key.sandbox.as_str().to_owned(),
                 req_id.to_owned(),
             )) {
-                if rec.status == CheckpointStatus::Deleting {
+                if mabox_core::fsm::checkpoint::evaluate_checkpoint_resolvable(
+                    rec.status.as_fsm_status(),
+                )
+                .is_err()
+                {
                     return Err(ControlError::InvalidNodeState(format!(
                         "checkpoint {}/{req_id} is being deleted",
                         key.sandbox
@@ -3096,7 +3100,10 @@ impl LsmStore {
                     cp.tenant == key.tenant
                         && cp.sandbox == cur.source_sandbox
                         && cp.checkpoint_id == cur.checkpoint_id
-                        && cp.status == CheckpointStatus::Deleting
+                        && mabox_core::fsm::checkpoint::evaluate_checkpoint_resolvable(
+                            cp.status.as_fsm_status(),
+                        )
+                        .is_err()
                 });
                 if is_deleting {
                     return Err(ControlError::InvalidNodeState(format!(
@@ -3116,7 +3123,10 @@ impl LsmStore {
             cp.tenant == key.tenant
                 && cp.sandbox == cur.source_sandbox
                 && cp.checkpoint_id == cur.checkpoint_id
-                && cp.status == CheckpointStatus::Deleting
+                && mabox_core::fsm::checkpoint::evaluate_checkpoint_resolvable(
+                    cp.status.as_fsm_status(),
+                )
+                .is_err()
         });
         if is_deleting {
             return Err(ControlError::InvalidNodeState(format!(
@@ -6494,9 +6504,9 @@ impl LsmStore {
     ) -> Result<CheckpointRecord, ControlError> {
         validate_checkpoint_id(checkpoint_id)?;
         // Fail-closed tenant-scoped pin safety checks across templates, sandboxes, and in-flight restores.
-        for tmpl in self.inner.templates.pin().values() {
+        let template_pin = self.inner.templates.pin().values().find_map(|tmpl| {
             if tmpl.status == TemplateStatus::Deleting || tmpl.tenant != tenant {
-                continue;
+                return None;
             }
             let pinned_primary = tmpl
                 .golden_snapshot
@@ -6506,54 +6516,78 @@ impl LsmStore {
                 .golden_snapshots_by_compat
                 .values()
                 .any(|g| g.source_sandbox == sandbox && g.checkpoint_id == checkpoint_id);
-            if pinned_primary || pinned_compat {
+            (pinned_primary || pinned_compat).then(|| tmpl.template_id.clone())
+        });
+        let active_sandbox_pin = self.inner.sandboxes.pin().values().find_map(|sb| {
+            if sb.item.tenant != tenant || sb.item.observed == SandboxStateWire::Stopped {
+                return None;
+            }
+            sb.item
+                .checkpoint
+                .as_ref()
+                .is_some_and(|cp| cp.source_sandbox == sandbox && cp.checkpoint_id == checkpoint_id)
+                .then(|| sb.item.sandbox.clone())
+        });
+        let active_sandbox_template_pin = self.inner.sandboxes.pin().values().find_map(|sb| {
+            if sb.item.tenant != tenant || sb.item.observed == SandboxStateWire::Stopped {
+                return None;
+            }
+            sb.item
+                .policy
+                .template_snapshot
+                .as_ref()
+                .is_some_and(|g| g.source_sandbox == sandbox && g.checkpoint_id == checkpoint_id)
+                .then(|| sb.item.sandbox.clone())
+        });
+        let in_flight_restore_pin = {
+            let ops_g = self.inner.operations.pin();
+            ops_g.values().find_map(|op| {
+                (op.item.tenant == tenant
+                    && matches!(
+                        op.item.phase,
+                        OperationPhase::Pending | OperationPhase::Running
+                    )
+                    && matches!(
+                        &op.item.command,
+                        Some(NodeCommandKind::Restore { checkpoint })
+                            if checkpoint.source_sandbox == sandbox
+                                && checkpoint.checkpoint_id == checkpoint_id
+                    ))
+                .then(|| op.item.id.clone())
+            })
+        };
+        match mabox_core::fsm::checkpoint::evaluate_checkpoint_delete_pins(
+            template_pin.is_some(),
+            active_sandbox_pin.is_some(),
+            active_sandbox_template_pin.is_some(),
+            in_flight_restore_pin.is_some(),
+        ) {
+            Ok(()) => {}
+            Err(mabox_core::fsm::checkpoint::CheckpointPinKind::Template) => {
                 return Err(ControlError::InvalidNodeState(format!(
                     "checkpoint {sandbox}/{checkpoint_id} is pinned by template {}",
-                    tmpl.template_id
+                    template_pin.unwrap_or_default()
                 )));
             }
-        }
-        for sb in self.inner.sandboxes.pin().values() {
-            if sb.item.tenant != tenant || sb.item.observed == SandboxStateWire::Stopped {
-                continue;
-            }
-            if let Some(cp) = &sb.item.checkpoint
-                && cp.source_sandbox == sandbox
-                && cp.checkpoint_id == checkpoint_id
-            {
+            Err(mabox_core::fsm::checkpoint::CheckpointPinKind::ActiveSandbox) => {
                 return Err(ControlError::InvalidNodeState(format!(
                     "checkpoint {sandbox}/{checkpoint_id} is pinned by active sandbox {}",
-                    sb.item.sandbox
+                    active_sandbox_pin.unwrap_or_default()
                 )));
             }
-            if let Some(golden) = &sb.item.policy.template_snapshot
-                && golden.source_sandbox == sandbox
-                && golden.checkpoint_id == checkpoint_id
-            {
+            Err(mabox_core::fsm::checkpoint::CheckpointPinKind::ActiveSandboxTemplate) => {
                 return Err(ControlError::InvalidNodeState(format!(
                     "checkpoint {sandbox}/{checkpoint_id} is pinned by active sandbox {} template snapshot",
-                    sb.item.sandbox
+                    active_sandbox_template_pin.unwrap_or_default()
                 )));
             }
-        }
-        let ops_g = self.inner.operations.pin();
-        for op in ops_g.values() {
-            if op.item.tenant == tenant
-                && matches!(
-                    op.item.phase,
-                    OperationPhase::Pending | OperationPhase::Running
-                )
-                && let Some(NodeCommandKind::Restore { checkpoint }) = &op.item.command
-                && checkpoint.source_sandbox == sandbox
-                && checkpoint.checkpoint_id == checkpoint_id
-            {
+            Err(mabox_core::fsm::checkpoint::CheckpointPinKind::InFlightRestore) => {
                 return Err(ControlError::InvalidNodeState(format!(
                     "checkpoint {sandbox}/{checkpoint_id} is referenced by in-flight restore operation {}",
-                    op.item.id
+                    in_flight_restore_pin.unwrap_or_default()
                 )));
             }
         }
-        drop(ops_g);
 
         let key = (
             tenant.to_owned(),
@@ -6653,7 +6687,12 @@ impl LsmStore {
             let Some(prev) = cp_g.get(&key).cloned() else {
                 return Ok(None);
             };
-            if prev.status != CheckpointStatus::Deleting {
+            if mabox_core::fsm::checkpoint::evaluate_checkpoint_delete_event(
+                prev.status.as_fsm_status(),
+                true,
+            )
+            .is_err()
+            {
                 return Err(ControlError::InvalidNodeState(format!(
                     "cannot finalize delete for checkpoint {}/{}/{} in status {:?}",
                     event.tenant, event.source_sandbox, event.checkpoint_id, prev.status
@@ -6687,11 +6726,22 @@ impl LsmStore {
         } else {
             let res = cp_g.compute(key, |entry| match entry {
                 Some((_, current)) => {
-                    let mut next = current.as_ref().clone();
-                    next.error.clone_from(&event.error);
-                    Operation::Insert(Arc::new(next))
+                    match mabox_core::fsm::checkpoint::evaluate_checkpoint_delete_event(
+                        current.status.as_fsm_status(),
+                        false,
+                    ) {
+                        Ok(
+                            mabox_core::fsm::checkpoint::CheckpointDeleteOutcome::KeepDeletingWithError,
+                        ) => {
+                            let mut next = current.as_ref().clone();
+                            next.error.clone_from(&event.error);
+                            Operation::Insert(Arc::new(next))
+                        }
+                        Ok(mabox_core::fsm::checkpoint::CheckpointDeleteOutcome::FinalizeDeleted)
+                        | Err(_) => Operation::Abort(Some(current.status)),
+                    }
                 }
-                None => Operation::Abort(()),
+                None => Operation::Abort(None),
             });
             match res {
                 Compute::Updated {
@@ -6702,6 +6752,10 @@ impl LsmStore {
                     self.inner.commit_batch_with_meta(batch)?;
                     Ok(Some(updated.as_ref().clone()))
                 }
+                Compute::Aborted(Some(status)) => Err(ControlError::InvalidNodeState(format!(
+                    "cannot finalize delete for checkpoint {}/{}/{} in status {status:?}",
+                    event.tenant, event.source_sandbox, event.checkpoint_id
+                ))),
                 _ => Ok(None),
             }
         }

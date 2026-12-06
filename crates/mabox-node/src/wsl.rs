@@ -279,7 +279,9 @@ struct ManagedWslSandbox {
     airgapped: bool,
     proxy_handle: Option<ProxyServerHandle>,
     proxy_env: BTreeMap<String, String>,
-    paused: bool,
+    /// Authoritative pure Sans-I/O execution & egress-fencing phase
+    /// (`mabox_core::fsm::node::RuntimeInstanceLifecycleFsm`).
+    lifecycle: mabox_core::fsm::node::RuntimeInstancePhase,
 }
 
 /// Native Windows Hyper-V / WSL2 sandbox runtime implementing [`RuntimeControl`].
@@ -678,7 +680,7 @@ impl WslRuntime {
                 airgapped,
                 proxy_handle,
                 proxy_env,
-                paused: false,
+                lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
             },
         );
         Ok(())
@@ -741,7 +743,7 @@ impl RuntimeControl for WslRuntime {
                 airgapped,
                 proxy_handle,
                 proxy_env,
-                paused: false,
+                lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
             },
         );
         Ok(())
@@ -757,7 +759,7 @@ impl RuntimeControl for WslRuntime {
             .sandboxes
             .get(id)
             .ok_or_else(|| WslRuntimeError::NotFound(id.clone()))?;
-        if sandbox.paused {
+        if sandbox.lifecycle.is_paused() {
             return Err(WslRuntimeError::CommandFailed(format!(
                 "cannot exec in paused sandbox {id}"
             )));
@@ -816,10 +818,16 @@ impl RuntimeControl for WslRuntime {
             .sandboxes
             .get_mut(id)
             .ok_or_else(|| WslRuntimeError::NotFound(id.clone()))?;
+        let plan = sandbox.lifecycle.plan_pause().map_err(|err| {
+            WslRuntimeError::CommandFailed(format!("sandbox {id} pause rejected: {err:?}"))
+        })?;
+        if plan == mabox_core::fsm::node::InstancePausePlan::AlreadyPausedNoOp {
+            return Ok(());
+        }
         if let Some(handle) = sandbox.proxy_handle.as_ref() {
             handle.fence();
         }
-        sandbox.paused = true;
+        let _ = sandbox.lifecycle.commit_paused();
         Ok(())
     }
 
@@ -828,7 +836,7 @@ impl RuntimeControl for WslRuntime {
             .sandboxes
             .get(id)
             .ok_or_else(|| WslRuntimeError::NotFound(id.clone()))?;
-        if !sandbox.paused {
+        if !sandbox.lifecycle.is_paused() {
             return Err(WslRuntimeError::CommandFailed(format!(
                 "sandbox {id} must be paused before snapshot"
             )));
@@ -903,10 +911,16 @@ impl RuntimeControl for WslRuntime {
             .sandboxes
             .get_mut(id)
             .ok_or_else(|| WslRuntimeError::NotFound(id.clone()))?;
+        let plan = sandbox.lifecycle.plan_resume().map_err(|err| {
+            WslRuntimeError::CommandFailed(format!("sandbox {id} resume rejected: {err:?}"))
+        })?;
+        if plan == mabox_core::fsm::node::InstanceResumePlan::AlreadyRunningNoOp {
+            return Ok(());
+        }
         if let Some(handle) = sandbox.proxy_handle.as_ref() {
             handle.unfence();
         }
-        sandbox.paused = false;
+        let _ = sandbox.lifecycle.commit_resumed(true);
         Ok(())
     }
 
@@ -914,6 +928,7 @@ impl RuntimeControl for WslRuntime {
         let Some(mut sandbox) = self.sandboxes.remove(id) else {
             return Ok(());
         };
+        sandbox.lifecycle.mark_destroyed();
         if let Some(mut handle) = sandbox.proxy_handle.take() {
             handle.fence();
             handle.shutdown();
@@ -923,19 +938,23 @@ impl RuntimeControl for WslRuntime {
     }
 
     fn fence_egress(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
-        if let Some(sandbox) = self.sandboxes.get(id)
-            && let Some(handle) = sandbox.proxy_handle.as_ref()
-        {
-            handle.fence();
+        if let Some(sandbox) = self.sandboxes.get_mut(id) {
+            if let Some(handle) = sandbox.proxy_handle.as_ref() {
+                handle.fence();
+            }
+            let _ = sandbox.lifecycle.commit_quarantine_fence();
         }
         Ok(())
     }
 
     fn is_egress_fenced(&self, id: &SandboxId) -> bool {
-        self.sandboxes
-            .get(id)
-            .and_then(|sandbox| sandbox.proxy_handle.as_ref())
-            .is_some_and(ProxyServerHandle::is_fenced)
+        self.sandboxes.get(id).is_some_and(|sandbox| {
+            sandbox.lifecycle.is_egress_fenced()
+                || sandbox
+                    .proxy_handle
+                    .as_ref()
+                    .is_some_and(ProxyServerHandle::is_fenced)
+        })
     }
 }
 
@@ -1163,7 +1182,7 @@ mod tests {
             airgapped: true,
             proxy_handle: None,
             proxy_env: BTreeMap::new(),
-            paused: false,
+            lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
         };
         let req = ExecRequest {
             request_id: 1,
@@ -1179,5 +1198,140 @@ mod tests {
             matches!(attempt, PersistentExecAttempt::FailedAfterDispatch(_)),
             "post-dispatch failure must not silently fall back and double-execute"
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn wsl_runtime_lifecycle_preserves_quarantine_on_spurious_resume_and_tracks_proxyless_fence() {
+        use std::net::SocketAddr;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use mabox_core::SandboxId;
+        use mabox_core::fsm::node::RuntimeInstancePhase;
+        use mabox_proxy::{EgressProxyPolicy, EgressProxyServer};
+
+        use super::WslRuntimeConfig;
+        use crate::RuntimeControl;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-wsl-lifecycle-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let mut cfg = WslRuntimeConfig::new(&dir);
+        cfg.wsl_bin = std::path::PathBuf::from("/nonexistent-mabox-wsl");
+        let mut runtime = WslRuntime::new(cfg);
+
+        let spec = SandboxSpec {
+            image_ref: "default".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+
+        // 1) Proxy-less / airgapped WSL sandbox: fence_egress must persist in lifecycle phase
+        // (regression for Bug #26) and spurious resume must NOT lift quarantine (Bug #25).
+        let id_proxyless = SandboxId::new("wsl-proxyless").expect("id");
+        runtime.sandboxes.insert(
+            id_proxyless.clone(),
+            ManagedWslSandbox {
+                guest_dir: "/tmp/wsl-proxyless".to_owned(),
+                spec: spec.clone(),
+                policy: SandboxPolicy::default(),
+                airgapped: true,
+                proxy_handle: None,
+                proxy_env: BTreeMap::new(),
+                lifecycle: RuntimeInstancePhase::RunningOpen,
+            },
+        );
+        assert!(!runtime.is_egress_fenced(&id_proxyless));
+        runtime.fence_egress(&id_proxyless).expect("fence");
+        assert!(
+            runtime.is_egress_fenced(&id_proxyless),
+            "proxy-less WSL sandbox must report egress fenced after fence_egress"
+        );
+        runtime.resume(&id_proxyless).expect("spurious resume");
+        assert!(
+            runtime.is_egress_fenced(&id_proxyless),
+            "spurious resume on running quarantined WSL sandbox must NOT lift quarantine"
+        );
+        assert_eq!(
+            runtime.sandboxes[&id_proxyless].lifecycle,
+            RuntimeInstancePhase::RunningQuarantined
+        );
+        runtime.pause(&id_proxyless).expect("pause");
+        assert_eq!(
+            runtime.sandboxes[&id_proxyless].lifecycle,
+            RuntimeInstancePhase::PausedFenced
+        );
+        runtime.resume(&id_proxyless).expect("resume after pause");
+        assert_eq!(
+            runtime.sandboxes[&id_proxyless].lifecycle,
+            RuntimeInstancePhase::RunningOpen
+        );
+        assert!(!runtime.is_egress_fenced(&id_proxyless));
+
+        // 2) Proxy-backed WSL sandbox: spurious resume while RunningQuarantined must NEVER
+        // call proxy_handle.unfence() (regression for Bug #25).
+        let proxy = EgressProxyServer::spawn_tcp(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            EgressProxyPolicy::default(),
+            None,
+        )
+        .expect("spawn tcp proxy");
+        let id_proxied = SandboxId::new("wsl-proxied").expect("id");
+        runtime.sandboxes.insert(
+            id_proxied.clone(),
+            ManagedWslSandbox {
+                guest_dir: "/tmp/wsl-proxied".to_owned(),
+                spec,
+                policy: SandboxPolicy::default(),
+                airgapped: false,
+                proxy_handle: Some(proxy),
+                proxy_env: BTreeMap::new(),
+                lifecycle: RuntimeInstancePhase::RunningOpen,
+            },
+        );
+        runtime.fence_egress(&id_proxied).expect("fence proxied");
+        assert!(runtime.is_egress_fenced(&id_proxied));
+        assert!(
+            runtime.sandboxes[&id_proxied]
+                .proxy_handle
+                .as_ref()
+                .expect("proxy")
+                .is_fenced()
+        );
+        runtime
+            .resume(&id_proxied)
+            .expect("spurious resume on quarantined proxied sandbox");
+        assert!(
+            runtime.sandboxes[&id_proxied]
+                .proxy_handle
+                .as_ref()
+                .expect("proxy")
+                .is_fenced(),
+            "spurious resume must not unfence a quarantined WSL proxy"
+        );
+        assert!(runtime.is_egress_fenced(&id_proxied));
+
+        // Pause -> Resume cleanly unfences once legitimately paused.
+        runtime.pause(&id_proxied).expect("pause proxied");
+        runtime.resume(&id_proxied).expect("resume proxied");
+        assert!(
+            !runtime.sandboxes[&id_proxied]
+                .proxy_handle
+                .as_ref()
+                .expect("proxy")
+                .is_fenced()
+        );
+        assert!(!runtime.is_egress_fenced(&id_proxied));
+
+        runtime.destroy(&id_proxyless).expect("destroy proxyless");
+        runtime.destroy(&id_proxied).expect("destroy proxied");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

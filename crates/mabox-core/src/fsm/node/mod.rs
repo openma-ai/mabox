@@ -5,16 +5,19 @@
 //! - [`vz_slots`]: Apple VZ 2-slot physical macOS VM LRU coordinator (`VzSlotCoordinatorFsm`).
 //! - [`resource_pool`]: Grouped NUMA/GPU resource pool (`GroupedResourcePoolFsm`), bounded TAP/veth network slot lifecycle (`NetworkSlotPoolFsm`), and cross-tenant TAP slot security sanitization (`TapSlotSecurityFsm`).
 //! - [`dormant`]: Node-local dormant rootfs, wake strategy, exclusive waking barrier, and quiesce lifecycle (`DormantLifecycleFsm`).
-//! - [`instance_lifecycle`]: Unified live runtime sandbox instance execution & egress-fencing lifecycle across all 6 host runtimes (`RuntimeInstanceLifecycleFsm`).
+//! - [`instance_lifecycle`]: Unified live runtime sandbox instance execution & egress-fencing lifecycle across all 7 host runtimes (`RuntimeInstanceLifecycleFsm`).
+//! - [`preemption`]: Cloud-agnostic monotonic preemption latching & network poll-throttling (`PreemptionLatchFsm`).
 
 pub mod dormant;
 pub mod instance_lifecycle;
+pub mod preemption;
 pub mod resource_pool;
 pub mod vz_slots;
 pub mod worker;
 
 pub use dormant::*;
 pub use instance_lifecycle::*;
+pub use preemption::*;
 pub use resource_pool::*;
 pub use vz_slots::*;
 pub use worker::*;

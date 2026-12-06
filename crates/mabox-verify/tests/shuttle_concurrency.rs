@@ -11,7 +11,9 @@
 use std::sync::Arc;
 
 use mabox_core::fsm::PureStateMachine;
-use mabox_core::fsm::checkpoint::UploadQueueState;
+use mabox_core::fsm::checkpoint::{
+    InFlightFetchEffect, InFlightFetchEvent, InFlightFetchFsm, InFlightFetchPhase, UploadQueueState,
+};
 use mabox_core::fsm::guest_vfs::{
     GuestVfsBridgeEvent, GuestVfsBridgeFsm, GuestVfsBridgeState, GuestVfsFenceDecision,
     evaluate_guest_vfs_fence,
@@ -26,7 +28,7 @@ use mabox_core::fsm::vfs::{
     PureVfsDiffKind, TenantChunkLruState, VfsStagingState, WriteHandleFinalizeAction,
     WriteHandlePhase,
 };
-use shuttle::sync::Mutex;
+use shuttle::sync::{Condvar, Mutex};
 use shuttle::thread;
 
 #[test]
@@ -636,6 +638,131 @@ fn shuttle_concurrent_runtime_instance_lifecycle_preserves_quarantine_and_fence_
                 "lifecycle phase and host kernel fence MUST remain bit-exact synchronized"
             );
             assert!(!final_g.0.is_paused() || final_g.0.is_egress_fenced());
+        },
+        200,
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn shuttle_concurrent_single_flight_chunk_load_never_orphans_or_amplifies_failures() {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum SlotState {
+        Pending,
+        Ready(u8),
+        Failed,
+    }
+
+    struct FlightSlot {
+        state: Mutex<SlotState>,
+        ready: Condvar,
+    }
+
+    shuttle::check_random(
+        || {
+            // Mirrors `mabox-ublk::SharedPageCache::get_or_load_chunk` driven by
+            // `InFlightFetchFsm`: 4 concurrent threads fault on chunk 0 across
+            // both failing and succeeding leaders (Bug #27 concurrency check).
+            let in_flight: Arc<Mutex<std::collections::HashMap<u64, Arc<FlightSlot>>>> =
+                Arc::new(Mutex::new(std::collections::HashMap::new()));
+            let backend_calls = Arc::new(Mutex::new(0_usize));
+            let mut handles = Vec::new();
+
+            for tid in 0..4_u8 {
+                let in_flight = Arc::clone(&in_flight);
+                let backend_calls = Arc::clone(&backend_calls);
+                handles.push(thread::spawn(move || {
+                    let (slot, is_leader) = {
+                        let mut map = in_flight.lock().unwrap();
+                        if let Some(existing) = map.get(&0) {
+                            (Arc::clone(existing), false)
+                        } else {
+                            let created = Arc::new(FlightSlot {
+                                state: Mutex::new(SlotState::Pending),
+                                ready: Condvar::new(),
+                            });
+                            map.insert(0, Arc::clone(&created));
+                            (created, true)
+                        }
+                    };
+
+                    if !is_leader {
+                        let mut st = slot.state.lock().unwrap();
+                        while *st == SlotState::Pending {
+                            st = slot.ready.wait(st).unwrap();
+                        }
+                        let outcome = *st;
+                        drop(st);
+                        // Invariant (Bug #27): settled slot MUST already be removed
+                        // from `in_flight` BEFORE waking followers.
+                        let still_same_slot = in_flight
+                            .lock()
+                            .unwrap()
+                            .get(&0)
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &slot));
+                        assert!(
+                            !still_same_slot,
+                            "settled single-flight slot must be removed before notifying followers"
+                        );
+                        assert_ne!(outcome, SlotState::Pending);
+                        return;
+                    }
+
+                    // Leader executes storage read; even tids fail, odd tids succeed.
+                    let mut phase = InFlightFetchPhase::Pending;
+                    let mut calls = backend_calls.lock().unwrap();
+                    *calls += 1;
+                    drop(calls);
+
+                    let mut value = None;
+                    if tid % 2 == 1 {
+                        let (next, _) =
+                            InFlightFetchFsm::transition(phase, InFlightFetchEvent::SetReady);
+                        phase = next;
+                        value = Some(42_u8);
+                    }
+
+                    // Drop-guard settlement driven by `InFlightFetchFsm`.
+                    let (final_phase, effect) =
+                        InFlightFetchFsm::transition(phase, InFlightFetchEvent::DropLeader);
+                    let terminal = match effect.expect("pending/ready leader must emit effect") {
+                        InFlightFetchEffect::RemoveAndPublishReady => {
+                            assert_eq!(final_phase, InFlightFetchPhase::SettledReady);
+                            SlotState::Ready(value.expect("ready value"))
+                        }
+                        InFlightFetchEffect::RemoveAndPublishFailed => {
+                            assert_eq!(final_phase, InFlightFetchPhase::SettledFailed);
+                            SlotState::Failed
+                        }
+                    };
+                    // Remove from `in_flight` FIRST, then publish and notify.
+                    {
+                        let mut map = in_flight.lock().unwrap();
+                        if map.get(&0).is_some_and(|cur| Arc::ptr_eq(cur, &slot)) {
+                            map.remove(&0);
+                        }
+                    }
+                    {
+                        let mut st = slot.state.lock().unwrap();
+                        *st = terminal;
+                    }
+                    slot.ready.notify_all();
+                }));
+            }
+
+            for h in handles {
+                h.join().unwrap();
+            }
+
+            assert_eq!(
+                in_flight.lock().unwrap().len(),
+                0,
+                "in_flight map must be empty after all threads finish"
+            );
+            assert!(
+                *backend_calls.lock().unwrap() <= 4,
+                "single-flight must never amplify beyond thread count"
+            );
         },
         200,
     );

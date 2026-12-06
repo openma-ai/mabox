@@ -24,6 +24,7 @@ use mabox_core::fsm::node::{
     CompletedOpCacheFsm, CompletedOpCacheState, CompletedOpEvent, DormantLifecycleEvent,
     DormantLifecycleFsm, DormantLifecycleState, GroupedResourcePoolEvent, GroupedResourcePoolFsm,
     GroupedResourcePoolState, NetworkSlotPoolEvent, NetworkSlotPoolFsm, NetworkSlotPoolState,
+    PreemptionLatchEvent, PreemptionLatchFsm, PreemptionLatchState, PreemptionSeverity,
     PureDormantBacking, RuntimeInstanceEvent, RuntimeInstanceLifecycleFsm, RuntimeInstancePhase,
     TapSlotSecurityEvent, TapSlotSecurityFsm, TapSlotSecurityPhase, VzSlotCoordinatorFsm,
     VzSlotEvent, VzSlotTableState,
@@ -253,12 +254,13 @@ fn run_swarm_seed(seed: u64, steps_per_seed: usize) {
     let mut relay_slot_state = RelaySlotPhase::QueuedOnNode;
     let mut guest_svc_state = GuestServiceProcessState::NotStarted;
     let mut rt_inst_state = RuntimeInstancePhase::RunningOpen;
+    let mut preempt_state = PreemptionLatchState::new(10);
 
     let mut next_stream_id = 1_u32;
 
     for step in 0..steps_per_seed {
-        // Choose which FSM domain to step on this tick (weighted across all 30 FSMs).
-        match rng.usize_range(27) {
+        // Choose which FSM domain to step on this tick (weighted across all 31 FSMs).
+        match rng.usize_range(28) {
             0 => {
                 // SandboxFsm
                 let tenant = u8::try_from(1 + rng.usize_range(2)).unwrap_or(1);
@@ -1192,7 +1194,7 @@ fn run_swarm_seed(seed: u64, steps_per_seed: usize) {
                     &ev,
                 );
             }
-            _ => {
+            26 => {
                 // RuntimeInstanceLifecycleFsm
                 let ev = match rng.usize_range(4) {
                     0 => RuntimeInstanceEvent::FenceEgress {
@@ -1218,6 +1220,47 @@ fn run_swarm_seed(seed: u64, steps_per_seed: usize) {
                 );
                 if rt_inst_state.is_destroyed() {
                     rt_inst_state = RuntimeInstancePhase::RunningOpen;
+                }
+            }
+            _ => {
+                // PreemptionLatchFsm
+                let prev = preempt_state;
+                let now_ms = u64::try_from(step * 3).unwrap_or(0);
+                let ev = match rng.usize_range(3) {
+                    0 => PreemptionLatchEvent::BeginPoll { now_ms },
+                    1 => PreemptionLatchEvent::ObserveSignal {
+                        severity: match rng.usize_range(3) {
+                            0 => PreemptionSeverity::None,
+                            1 => PreemptionSeverity::RebalanceRecommended,
+                            _ => PreemptionSeverity::Imminent,
+                        },
+                    },
+                    _ => PreemptionLatchEvent::CompleteNetworkSweep { now_ms },
+                };
+                drive_step::<PreemptionLatchFsm>(
+                    "PreemptionLatchFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut preempt_state,
+                    &ev,
+                );
+                assert!(
+                    preempt_state.severity >= prev.severity,
+                    "PreemptionLatchFsm severity regressed at seed={seed} step={step}"
+                );
+                assert!(
+                    preempt_state.last_network_poll_ms >= prev.last_network_poll_ms,
+                    "PreemptionLatchFsm network poll timestamp regressed at seed={seed} step={step}"
+                );
+                if prev.severity == PreemptionSeverity::Imminent {
+                    assert_eq!(
+                        preempt_state, prev,
+                        "PreemptionLatchFsm Imminent must be strictly absorbing"
+                    );
+                    if rng.one_in(4) {
+                        preempt_state = PreemptionLatchState::new(10);
+                    }
                 }
             }
         }

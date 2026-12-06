@@ -50,7 +50,7 @@ export interface SecretBindingWire {
   secret_ref: string;
 }
 
-export type MountKind = "host_path" | "memory" | "shadow" | "volume";
+export type MountKind = "host_path" | "memory" | "shadow";
 export type MountWriteMode = "read_write" | "read_only" | "ephemeral";
 
 export interface MountSpecWire {
@@ -61,8 +61,6 @@ export interface MountSpecWire {
   kind?: MountKind;
   write_mode?: MountWriteMode;
   hide_paths?: string[];
-  volume_size_mib?: number;
-  volume_digest?: string;
 }
 
 export interface AutopausePolicyWire {
@@ -247,7 +245,7 @@ export const Mount = {
     };
   },
 
-  /** Strictly read-only mount backed by a host artifact or volume reference. */
+  /** Strictly read-only mount backed by a host artifact or storage reference. */
   readonly(source: string): MountConfig {
     return {
       kind: "host_path",
@@ -288,21 +286,6 @@ export const Mount = {
       readOnly: writeMode === "read_only",
       writeMode,
       hidePaths: options?.hide ? [...options.hide] : [],
-    };
-  },
-
-  /**
-   * Durable persistent volume managed by the control plane (`/v1/volumes`)
-   * that survives sandbox destroy and re-attaches across sandboxes in the same pool.
-   */
-  volume(volumeId: string, options?: { readOnly?: boolean }): MountConfig {
-    const readOnly = options?.readOnly ?? false;
-    return {
-      kind: "volume",
-      source: volumeId,
-      readOnly,
-      writeMode: readOnly ? "read_only" : "read_write",
-      hidePaths: [],
     };
   },
 } as const;

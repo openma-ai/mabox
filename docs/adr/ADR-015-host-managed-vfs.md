@@ -12,7 +12,7 @@ Agent workloads running on Mabox require two distinct categories of storage that
 
 | Workload Category | Mabox Primitive | Semantics & Properties |
 |---|---|---|
-| **Agent workspace & heavy random-write POSIX** (`git`, `sqlite`, `npm`, `cargo`, `/tmp`, `/run`) | Sandbox local rootfs or existing **`MountKind::Volume`** (block-level CoW `ext4`) | 100% native random-write POSIX at kernel block speed |
+| **Agent workspace & heavy random-write POSIX** (`git`, `sqlite`, `npm`, `cargo`, `/tmp`, `/run`) | Sandbox local rootfs (block-level CoW `ext4` + `Checkpoint` / `RestoreMode::Disk`) | 100% native random-write POSIX at kernel block speed |
 | **External cloud object storage** (arbitrary S3 / Aliyun OSS / Cloudflare R2 / GCS / MinIO, user uploads, Memory stores, Outputs) | **`MountKind::ObjectStore`** (host-managed `crates/mabox-vfs`) | **No in-place random writes**; default read-only with explicit user-controlled write switches; zero-disk streaming Multipart uploads; zero credentials inside sandboxes; unified across Dormant/L1/L2/L3 |
 | **OCI images & artifacts** (model weights, toolchains, Skills, benchmark repos) | **`MountKind::OciImage`** (host-managed `crates/mabox-vfs` + `mabox-oci`) | Default read-only (optional `ephemeral_cow`); eStargz/`zstd:chunked` TOC lazy pull & standard layer Peer CAS reuse |
 | **User-run FUSE inside sandboxes** (`AppImage`/`squashfuse`, `fuse-overlayfs`, `sshfs`, custom FUSE) | **`RuntimeCapability::GuestFuse`** | Native on L3 (`Firecracker`/`AppleVz`), Sentry virtual FUSE on L2 (`gVisor`), fail-closed denied on multi-tenant L1 (`crun`) with automatic upward upgrade to L2/L3 |

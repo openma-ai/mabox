@@ -143,12 +143,9 @@ rules, allowlisted `rootfs_ref` overrides, and node-side VMM trimming
 (`kernel_ref`, `boot_args`, `track_dirty_pages`, `evict_on_pause`,
 `prefer_uffd`, `balloon_mib`, `free_page_reporting`, optional `smt`,
 `drive_io_engine` (`sync`/`async` via `io_uring` with host fallback),
-`rootfs_cache_type` (`writeback`/`unsafe` for disposable rootfs & ephemeral CoW
-cache volumes while durable `ReadWrite` volumes stay `writeback`), `huge_pages`
-(`none`/`2m`), `disk_bandwidth_mib_s`/`disk_iops_limit`, `async_volume_sync`
-(O(1) local `CoW` clone + atomic rename synchronously on `pause`/`destroy` with
-background `CAS` publish against an immutable snapshot; enabled on `ci-runner`,
-or globally via `MABOX_ASYNC_VOLUME_SYNC`), `pin_physical_cores` (Linux
+`rootfs_cache_type` (`writeback`/`unsafe` for disposable rootfs & ephemeral shadow
+drives while non-ephemeral `ReadWrite` drives stay `writeback`), `huge_pages`
+(`none`/`2m`), `disk_bandwidth_mib_s`/`disk_iops_limit`, `pin_physical_cores` (Linux
 `sched_setaffinity` pinning of each guest vCPU onto a distinct physical host CPU
 core `tpc=1` with `smt=false`, or globally via `MABOX_PIN_PHYSICAL_CORES`), and
 optional `golden_snapshot` fast-clone). The same policy is returned by `get` and by
@@ -257,40 +254,25 @@ Both `POST /v1/command` `op: "restore"` and `op: "fork"` accept an optional
 `"checkpoint_id"` field to roll back in place or branch from any retained
 historical `active` checkpoint (rather than only the sandbox's latest pointer).
 
-## Persistent Volumes, Native Cloud Mounts & Disk Sizing (`/v1/volumes`)
+## Native Cloud Mounts & Per-Sandbox Disk Sizing
 
-The control plane manages durable per-tenant `VolumeRecord` resources across all
-`ControlRepository` backends (PostgreSQL `mabox_volumes`, SQLite `mabox_volumes`,
-LSM `volumes`, and File/Memory) and enforces per-sandbox rootfs sizing plus
-aggregate tenant storage quotas:
+The control plane enforces per-sandbox rootfs sizing and aggregate tenant disk
+quotas alongside native Firecracker mount and secret preparation:
 
-- `POST /v1/volumes` provisions a volume (`tenant`, `volume_id`, `size_mib` in
-  `64..=1_048_576`, optional `pool`), enforcing `MABOX_MAX_DISK_SIZE_MIB` and
-  `MABOX_MAX_TENANT_DISK_MIB`.
-- `GET /v1/volumes[?tenant=...]` lists volumes; `GET /v1/volumes/{volume_id}[?tenant=...&wait_ms=...]`
-  inspects one volume (long-polling while `status == "deleting"`).
-- `POST /v1/volumes/{volume_id}/attach` and `POST /v1/volumes/{volume_id}/detach`
-  manage explicit bindings while enforcing pool alignment and single-writer
-  exclusivity (1 read-write sandbox OR multiple concurrent read-only sandboxes;
-  conflicts return `409 Conflict`).
-- `DELETE /v1/volumes/{volume_id}[?tenant=...&wait_ms=...]` fails closed with
-  `409 Conflict` if attached or pinned by any non-`Stopped` sandbox; otherwise
-  transitions to `deleting`, dispatches `volume_deletes` on `/v1/node/poll`, and
-  wakes waiters when the worker posts `POST /v1/volumes/event` (`deleted: true`).
-- `POST /v1/command` (`op: "create"`) accepts `spec.disk_size_mib` (inheriting
-  from template, profile `default_disk_size_mib`, or `MABOX_DEFAULT_DISK_SIZE_MIB`,
-  bounded by profile `max_disk_size_mib`, `MABOX_MAX_DISK_SIZE_MIB`, and
-  `MABOX_MAX_TENANT_DISK_MIB`), auto-attaches any `kind: "volume"` mounts, and
-  auto-detaches them when the sandbox transitions to `Stopped` or `Failed`.
+- `POST /v1/command` (`op: "create"`) accepts `spec.disk_size_mib` (in
+  `64..=1_048_576`, inheriting from template, profile `default_disk_size_mib`,
+  or `MABOX_DEFAULT_DISK_SIZE_MIB`, bounded by profile `max_disk_size_mib`,
+  `MABOX_MAX_DISK_SIZE_MIB`, and `MABOX_MAX_TENANT_DISK_MIB`).
 - On cloud Firecracker workers, `MountKind::Memory` (tmpfs), `MountKind::Shadow`
   (CoW `.ext4` or directory packed with `hide_paths` stripped + guest overlayfs),
-  `MountKind::Volume` (durable `.ext4` synced back to CAS on `pause`/`destroy`),
-  built-in `env://`/`file://` `VaultRef` secrets (read-only secret drive), and
-  `disk_size_mib` expansion (offline `resize2fs` or online PID 1 `mabox.grow_root=1`)
-  run natively via `mabox-guest-agent` PID 1 without requiring external
-  `MABOX_MOUNT_HOOK` or `MABOX_VAULT_HOOK` scripts (`MountKind::HostPath` and
-  external vault URIs such as `vault://` continue to fail closed unless their
-  respective hooks are configured).
+  host-managed VFS mounts (`MountKind::ObjectStore`, `MountKind::OciImage`,
+  `MountKind::VirtualFs` over `FUSE-over-vsock`), built-in `env://`/`file://`
+  `VaultRef` secrets (read-only secret drive), and `disk_size_mib` expansion
+  (offline `resize2fs` or online PID 1 `mabox.grow_root=1`) run natively via
+  `mabox-guest-agent` PID 1 without requiring external `MABOX_MOUNT_HOOK` or
+  `MABOX_VAULT_HOOK` scripts (`MountKind::HostPath` and external vault URIs such
+  as `vault://` continue to fail closed unless their respective hooks are
+  configured).
 
 ## Multi-Tenant Auth, RBAC, Quotas & Native TLS/mTLS (`/v1/keys`, `/v1/quotas`)
 
@@ -313,7 +295,7 @@ multi-resource tenant quotas, and native `rustls` TLS/mTLS:
   non-empty `tenant` claim for every non-`admin` role.
 - **RBAC roles & strict server-side tenant binding**:
   - `admin`: full cluster, node, edge, autoscaler, and `/v1/keys` access.
-  - `tenant`: sandbox, template, checkpoint, volume, metering, audit, and quota
+  - `tenant`: sandbox, template, checkpoint, metering, audit, and quota
     operations strictly bound to the credential's tenant (`403 Forbidden` on
     cross-tenant requests or foreign operation/route lookups).
   - `builder`: template CRUD (`/v1/templates*`) plus `/v1/profiles` and
@@ -326,8 +308,8 @@ multi-resource tenant quotas, and native `rustls` TLS/mTLS:
     `Retry-After`.
   - `MABOX_MAX_CONCURRENT_BUILDS_PER_TENANT`: caps concurrent `Pending` +
     `Building` template builds per tenant (`429`).
-  - `MABOX_MAX_STORAGE_BYTES_PER_TENANT`: caps aggregate checkpoint + persistent
-    volume storage bytes per tenant (`429`).
+  - `MABOX_MAX_STORAGE_BYTES_PER_TENANT`: caps aggregate checkpoint storage
+    bytes per tenant (`429`).
   - `MABOX_MAX_EGRESS_BYTES_PER_TENANT` & `MABOX_EGRESS_QUOTA_WINDOW_MS`
     (default 24h): caps rolling proxy egress bytes per tenant (`429`).
   - `GET /v1/quotas[?tenant=...]` returns configured ceilings alongside live

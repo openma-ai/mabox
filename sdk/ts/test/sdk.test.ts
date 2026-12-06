@@ -8,7 +8,6 @@ import {
   Sandbox,
   Secret,
   Template,
-  Volume,
   allowHosts,
   buildPolicyWire,
   denyAllNetwork,
@@ -74,7 +73,6 @@ async function startMockControlServer() {
   const sandboxes = new Map<string, MockSandbox>();
   const templates = new Map<string, Record<string, unknown>>();
   const checkpoints = new Map<string, Record<string, unknown>>();
-  const volumes = new Map<string, Record<string, unknown>>();
   const apiKeys = new Map<string, Record<string, unknown>>();
   const ops = new Map<string, { phase: string; error: string | null }>();
   const execOps = new Map<string, MockExecOp>();
@@ -151,9 +149,9 @@ async function startMockControlServer() {
       const activeSandboxes = [...sandboxes.values()].filter(
         (s) => s.tenant === tenant && s.observed !== "Stopped",
       ).length;
-      const storageBytes = [...volumes.values()]
-        .filter((v) => v.tenant === tenant)
-        .reduce((acc, v) => acc + Number(v.size_mib ?? 0) * 1024 * 1024, 0);
+      const storageBytes = [...checkpoints.values()]
+        .filter((cp) => cp.tenant === tenant)
+        .reduce((acc, cp) => acc + Number(cp.storage_bytes ?? 0), 0);
       sendJson(res, 200, {
         tenant,
         limits: {
@@ -302,128 +300,6 @@ async function startMockControlServer() {
         templates.delete(`${String(found.tenant)}/${String(found.template_id)}`);
         sendJson(res, 200, found);
         return;
-      }
-    }
-
-    if (method === "GET" && pathname === "/v1/volumes") {
-      const tenant = urlObj.searchParams.get("tenant");
-      const list = [...volumes.values()].filter((v) => !tenant || v.tenant === tenant);
-      sendJson(res, 200, { volumes: list });
-      return;
-    }
-
-    if (method === "POST" && pathname === "/v1/volumes") {
-      const body = await readJson(req);
-      recordedRequests.push({ method, url: pathname, body });
-      const tenant = String(body.tenant ?? "default");
-      const volumeId = String(body.volume_id);
-      const vKey = `${tenant}/${volumeId}`;
-      if (volumes.has(vKey)) {
-        sendJson(res, 409, { error: `volume ${volumeId} already exists` });
-        return;
-      }
-      const now = Date.now();
-      const record: Record<string, unknown> = {
-        tenant,
-        volume_id: volumeId,
-        size_mib: Number(body.size_mib),
-        pool: String(body.pool ?? "default"),
-        status: "available",
-        storage_digest: null,
-        attachments: [],
-        created_unix_ms: now,
-        updated_unix_ms: now,
-        error: null,
-      };
-      volumes.set(vKey, record);
-      sendJson(res, 201, record);
-      return;
-    }
-
-    if (pathname.startsWith("/v1/volumes/")) {
-      const rest = pathname.slice("/v1/volumes/".length);
-      const tenant = urlObj.searchParams.get("tenant") ?? "default";
-      if (method === "POST" && rest.endsWith("/attach")) {
-        const body = await readJson(req);
-        const volId = decodeURIComponent(rest.slice(0, -"/attach".length));
-        const bodyTenant = String(body.tenant ?? tenant);
-        const vol = volumes.get(`${bodyTenant}/${volId}`);
-        if (!vol) {
-          sendJson(res, 404, { error: `volume ${volId} not found` });
-          return;
-        }
-        const atts = vol.attachments as Array<Record<string, unknown>>;
-        const sbName = String(body.sandbox);
-        const ro = Boolean(body.read_only);
-        const others = atts.filter((a) => a.sandbox !== sbName);
-        if ((!ro && others.length > 0) || (ro && others.some((a) => !a.read_only))) {
-          sendJson(res, 409, { error: `volume ${volId} is already attached` });
-          return;
-        }
-        vol.attachments = [
-          ...others,
-          {
-            sandbox: sbName,
-            mount_path: String(body.mount_path),
-            read_only: ro,
-            attached_unix_ms: Date.now(),
-          },
-        ];
-        vol.status = "attached";
-        vol.updated_unix_ms = Date.now();
-        sendJson(res, 200, vol);
-        return;
-      }
-      if (method === "POST" && rest.endsWith("/detach")) {
-        const body = await readJson(req);
-        const volId = decodeURIComponent(rest.slice(0, -"/detach".length));
-        const bodyTenant = String(body.tenant ?? tenant);
-        const vol = volumes.get(`${bodyTenant}/${volId}`);
-        if (!vol) {
-          sendJson(res, 404, { error: `volume ${volId} not found` });
-          return;
-        }
-        const sbName = String(body.sandbox);
-        const remaining = (vol.attachments as Array<Record<string, unknown>>).filter(
-          (a) => a.sandbox !== sbName,
-        );
-        vol.attachments = remaining;
-        vol.status = remaining.length === 0 ? "available" : "attached";
-        if (typeof body.storage_digest === "string") {
-          vol.storage_digest = body.storage_digest;
-        }
-        vol.updated_unix_ms = Date.now();
-        sendJson(res, 200, vol);
-        return;
-      }
-      if (!rest.includes("/")) {
-        const volId = decodeURIComponent(rest);
-        const vKey = `${tenant}/${volId}`;
-        const vol = volumes.get(vKey);
-        if (!vol) {
-          sendJson(res, 404, { error: `volume ${volId} not found` });
-          return;
-        }
-        if (method === "GET") {
-          sendJson(res, 200, vol);
-          return;
-        }
-        if (method === "DELETE") {
-          const atts = vol.attachments as Array<Record<string, unknown>>;
-          if (atts.length > 0) {
-            sendJson(res, 409, {
-              error: `volume ${volId} is pinned by active attachment on sandbox ${String(atts[0]?.sandbox)}`,
-            });
-            return;
-          }
-          volumes.delete(vKey);
-          sendJson(res, 200, {
-            deleted: true,
-            status: "deleted",
-            volume: { ...vol, status: "deleting" },
-          });
-          return;
-        }
       }
     }
 
@@ -883,36 +759,6 @@ async function startMockControlServer() {
         if (spec.disk_size_mib !== undefined) {
           policy.disk_size_mib = spec.disk_size_mib;
         }
-        if (Array.isArray(policy.mounts)) {
-          for (const mount of policy.mounts as Array<Record<string, unknown>>) {
-            if (mount.kind === "volume") {
-              const volId = String(mount.source);
-              const vol = volumes.get(`${tenant}/${volId}`);
-              if (!vol) {
-                sendJson(res, 404, { error: `volume ${volId} not found` });
-                return;
-              }
-              const atts = vol.attachments as Array<Record<string, unknown>>;
-              const ro = Boolean(mount.read_only);
-              const others = atts.filter((a) => a.sandbox !== sandbox);
-              if ((!ro && others.length > 0) || (ro && others.some((a) => !a.read_only))) {
-                sendJson(res, 409, { error: `volume ${volId} is already attached` });
-                return;
-              }
-              mount.volume_size_mib = vol.size_mib;
-              vol.attachments = [
-                ...others,
-                {
-                  sandbox,
-                  mount_path: String(mount.mount_path),
-                  read_only: ro,
-                  attached_unix_ms: Date.now(),
-                },
-              ];
-              vol.status = "attached";
-            }
-          }
-        }
         const sb: MockSandbox = {
           tenant,
           sandbox,
@@ -976,17 +822,6 @@ async function startMockControlServer() {
         sb.observed = "Stopped";
         sb.assigned_node = null;
         sb.revision += 1;
-        for (const vol of volumes.values()) {
-          if (vol.tenant === tenant) {
-            const remaining = (vol.attachments as Array<Record<string, unknown>>).filter(
-              (a) => a.sandbox !== sandbox,
-            );
-            vol.attachments = remaining;
-            if (remaining.length === 0 && vol.status === "attached") {
-              vol.status = "available";
-            }
-          }
-        }
       } else if (op === "renew_lease") {
         sb.lease.expires_at_unix_ms += Number(body.extension_ms ?? 0);
         sb.revision += 1;
@@ -1601,33 +1436,16 @@ test("Issue #6 snapshot management API: list, historical fork/restore by checkpo
   }
 });
 
-test("Issue #7 persistent volumes, Mount.volume(), diskSizeMib, exclusivity 409, and auto-detach", async () => {
+test("sandbox diskSizeMib and Mount.memory() policy wiring", async () => {
   const mock = await startMockControlServer();
   try {
-    const vol = await Volume.create("vol-sdk-data", 1024, {
-      endpoint: mock.endpoint,
-      token: "test-token",
-      tenant: "acme",
-    });
-    assert.equal(vol.id, "vol-sdk-data");
-    assert.equal(vol.sizeMib, 1024);
-    assert.equal(vol.status, "available");
-
-    const listed = await Volume.list({
-      endpoint: mock.endpoint,
-      token: "test-token",
-      tenant: "acme",
-    });
-    assert.equal(listed.length, 1);
-
     await using sb = await Sandbox.create({
       endpoint: mock.endpoint,
       token: "test-token",
       tenant: "acme",
-      sandboxId: "sb-vol-sdk",
+      sandboxId: "sb-disk-sdk",
       diskSizeMib: 4096,
       mounts: {
-        "/data": vol.mount(),
         "/scratch": Mount.memory(),
       },
     });
@@ -1636,37 +1454,7 @@ test("Issue #7 persistent volumes, Mount.volume(), diskSizeMib, exclusivity 409,
       (r) => r.url === "/v1/command" && r.body.op === "create",
     );
     assert.equal((createReq?.body.spec as Record<string, unknown>)?.disk_size_mib, 4096);
-
-    const attached = await vol.refresh();
-    assert.equal(attached.status, "attached");
-    assert.equal(attached.attachments?.[0]?.sandbox, "sb-vol-sdk");
-
-    // Second sandbox trying to mount same volume while RW writer is active fails with 409!
-    await assert.rejects(
-      Sandbox.create({
-        endpoint: mock.endpoint,
-        token: "test-token",
-        tenant: "acme",
-        sandboxId: "sb-vol-conflict",
-        mounts: { "/data": Mount.volume("vol-sdk-data", { readOnly: true }) },
-      }),
-      (err: unknown) => err instanceof Error && err.message.includes("409"),
-    );
-
-    // Deleting attached volume fails with 409!
-    await assert.rejects(
-      vol.delete({ waitMs: 1000 }),
-      (err: unknown) => err instanceof Error && err.message.includes("409"),
-    );
-
-    // Destroying sandbox auto-detaches volume so delete succeeds cleanly.
     await sb.destroy();
-    const detached = await vol.refresh();
-    assert.equal(detached.status, "available");
-
-    const deleted = await vol.delete({ waitMs: 1000 });
-    assert.equal(deleted.deleted, true);
-    assert.equal(deleted.status, "deleted");
   } finally {
     await mock.close();
   }

@@ -27,9 +27,9 @@ use mabox_control::{
     CheckpointRemoteState, DataRpcResultPayload, EmergencyCheckpointReport, ExecSignalEvent,
     MountKind, NodeApplyRequest, NodeCheckpointDeleteDispatch, NodeCommand, NodeCommandKind,
     NodeDataRpcDispatch, NodeDispatch, NodeEvent, NodeExecDispatch, NodeExecRequest,
-    NodeExecResult, NodeExecSignalDispatch, NodeTemplateBuildDispatch, NodeVolumeDeleteDispatch,
-    OutputStream, ProfileCatalog, ReattachedSandbox, SandboxDataRpcKind, SandboxStateWire,
-    TemplateBuildEvent, TemplateStatus, VolumeSyncEvent, normalize_pool_id,
+    NodeExecResult, NodeExecSignalDispatch, NodeTemplateBuildDispatch, OutputStream,
+    ProfileCatalog, ReattachedSandbox, SandboxDataRpcKind, SandboxStateWire, TemplateBuildEvent,
+    TemplateStatus, normalize_pool_id,
 };
 use mabox_core::{IsolationClass, RuntimeCapability, SandboxId, SandboxSpec, SandboxState};
 use mabox_proxy::ingress_tunnel::{SandboxIngressTarget, WorkerIngressRegistry};
@@ -125,7 +125,6 @@ pub struct WorkerPollResponse {
     pub edge_tunnel_addrs: Vec<String>,
     pub template_builds: Vec<NodeTemplateBuildDispatch>,
     pub checkpoint_deletes: Vec<NodeCheckpointDeleteDispatch>,
-    pub volume_deletes: Vec<NodeVolumeDeleteDispatch>,
     pub exec_signals: Vec<NodeExecSignalDispatch>,
     pub data_rpcs: Vec<NodeDataRpcDispatch>,
     pub artifact_prewarms: Vec<mabox_control::NodeArtifactPrewarmDispatch>,
@@ -230,14 +229,6 @@ pub trait ControlTransport: Clone + Send + Sync + 'static {
     fn post_checkpoint_delete_event(
         &self,
         _event: CheckpointDeleteEvent,
-    ) -> impl Future<Output = Result<(), String>> + Send {
-        std::future::ready(Ok(()))
-    }
-
-    /// Reports a persistent volume sync or deletion completion event.
-    fn post_volume_event(
-        &self,
-        _event: VolumeSyncEvent,
     ) -> impl Future<Output = Result<(), String>> + Send {
         std::future::ready(Ok(()))
     }
@@ -939,7 +930,6 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         if *shutdown_rx.borrow() {
             break;
         }
-        flush_completed_async_volume_syncs(&shared).await;
 
         if last_pressure_check.elapsed() >= PRESSURE_CHECK_INTERVAL {
             last_pressure_check = Instant::now();
@@ -1387,15 +1377,6 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         config.log_prefix,
     )
     .await;
-    for node_shard in shared.shards.iter() {
-        let node_shard = Arc::clone(node_shard);
-        let _ = tokio::task::spawn_blocking(move || {
-            let mut guard = node_shard.blocking_lock();
-            guard.agent.runtime_mut().wait_for_pending_volume_syncs();
-        })
-        .await;
-    }
-    flush_completed_async_volume_syncs(&shared).await;
     if let Some(uploader) = &upload_manager {
         let pending_before = uploader.pending_count();
         if pending_before > 0 {
@@ -1446,55 +1427,6 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         let _ = handle.await;
     }
     drain_report
-}
-
-async fn flush_completed_async_volume_syncs<T: ControlTransport>(ctx: &WorkerShared<T>) {
-    let mut completed = Vec::new();
-    for shard in ctx.shards.iter() {
-        if let Ok(mut guard) = shard.try_lock() {
-            completed.extend(
-                guard
-                    .agent
-                    .runtime_mut()
-                    .drain_completed_async_volume_syncs(),
-            );
-        }
-    }
-    if completed.is_empty() {
-        return;
-    }
-    let sync_now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-    for (sandbox_id, volume_id, digest) in completed {
-        let tenant = ctx
-            .sandbox_tenants
-            .lock()
-            .ok()
-            .and_then(|guard| guard.get(&sandbox_id).cloned())
-            .unwrap_or_default();
-        if tenant.is_empty() {
-            continue;
-        }
-        if let Err(error) = ctx
-            .transport
-            .post_volume_event(VolumeSyncEvent {
-                tenant,
-                volume_id: volume_id.clone(),
-                node_id: ctx.node_id.clone(),
-                storage_digest: Some(digest),
-                deleted: false,
-                error: None,
-                at_unix_ms: sync_now_ms,
-            })
-            .await
-        {
-            eprintln!(
-                "{} failed to report async volume sync sandbox_id={sandbox_id} volume_id={volume_id}: {error}",
-                ctx.log_prefix
-            );
-        }
-    }
 }
 
 /// Reattaches live Firecracker sandboxes across consistent-hash `shards`,
@@ -1667,22 +1599,6 @@ fn dispatch_batch<T: ControlTransport>(
         let ctx = shared.clone();
         tokio::spawn(async move {
             execute_checkpoint_delete_dispatch(ctx, delete, op_id).await;
-        });
-    }
-
-    for delete in response.volume_deletes {
-        let op_id = format!("volume-delete:{}:{}", delete.tenant, delete.volume_id);
-        let inserted = shared
-            .in_flight
-            .lock()
-            .is_ok_and(|mut guard| guard.insert(op_id.clone()));
-        if !inserted {
-            continue;
-        }
-        dispatched_new += 1;
-        let ctx = shared.clone();
-        tokio::spawn(async move {
-            execute_volume_delete_dispatch(ctx, delete, op_id).await;
         });
     }
 
@@ -2654,64 +2570,6 @@ async fn execute_data_rpc_dispatch<T: ControlTransport>(
     }
 }
 
-async fn execute_volume_delete_dispatch<T: ControlTransport>(
-    ctx: WorkerShared<T>,
-    delete: NodeVolumeDeleteDispatch,
-    op_id: String,
-) {
-    let shard_idx = worker_shard_index(&delete.volume_id, ctx.shards.len());
-    let shard = Arc::clone(&ctx.shards[shard_idx]);
-    let volume_id = delete.volume_id.clone();
-    let node_id = ctx.node_id.clone();
-
-    let delete_res = match ctx.lifecycle_sem.clone().acquire_owned().await {
-        Ok(_permit) => tokio::task::spawn_blocking(move || {
-            let mut guard = shard.blocking_lock();
-            guard.agent.runtime_mut().remove_volume(&volume_id)
-        })
-        .await
-        .map_err(|e| format!("volume delete task panicked: {e}"))
-        .and_then(|res| res.map_err(|e| e.to_string())),
-        Err(_) => Err("worker shutdown while awaiting volume delete permit".to_owned()),
-    };
-
-    let at_unix_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-    let event = match delete_res {
-        Ok(_report) => VolumeSyncEvent {
-            tenant: delete.tenant,
-            volume_id: delete.volume_id,
-            node_id,
-            storage_digest: None,
-            deleted: true,
-            error: None,
-            at_unix_ms,
-        },
-        Err(error) => VolumeSyncEvent {
-            tenant: delete.tenant,
-            volume_id: delete.volume_id,
-            node_id,
-            storage_digest: None,
-            deleted: false,
-            error: Some(error),
-            at_unix_ms,
-        },
-    };
-    if let Err(err) = ctx.transport.post_volume_event(event).await {
-        tracing::warn!(
-            component = ctx.log_prefix,
-            op_id = %op_id,
-            error = %err,
-            "failed to report volume delete event"
-        );
-    }
-    if let Ok(mut guard) = ctx.in_flight.lock() {
-        guard.remove(&op_id);
-    }
-    ctx.op_done_notify.notify_one();
-}
-
 async fn execute_checkpoint_delete_dispatch<T: ControlTransport>(
     ctx: WorkerShared<T>,
     delete: NodeCheckpointDeleteDispatch,
@@ -3015,15 +2873,6 @@ fn register_dispatch_peer_hints(
     if let Some(Ok(digest)) = mabox_storage::parse_cas_ref(&request.spec.image_ref) {
         hints.register_blob_peers(&digest, &request.peer_hints);
     }
-    for mount in &request.spec.policy.mounts {
-        if mount.kind == mabox_control::MountKind::Volume
-            && let Some(raw_digest) = mount.volume_digest.as_deref()
-            && let Ok(digest) = mabox_storage::parse_cas_ref(raw_digest)
-                .unwrap_or_else(|| mabox_storage::Digest::parse(raw_digest))
-        {
-            hints.register_blob_peers(&digest, &request.peer_hints);
-        }
-    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -3079,92 +2928,216 @@ async fn execute_command_dispatch<T: ControlTransport>(
     let dormant_start_ops = Arc::clone(&ctx.dormant_start_ops);
     let tenant_for_dormant = tenant.clone();
 
-    let (
-        event,
-        telemetry,
-        volume_syncs,
-        checkpoint_upload_pending,
-        checkpoint_local_only,
-        restore_outcome,
-    ) = tokio::task::spawn_blocking(move || {
-        let mut node = owned_guard;
-        let sandbox_key = dispatch.request.command.sandbox.clone();
-        let fence_token = dispatch.request.command.fence_token;
+    let (event, telemetry, checkpoint_upload_pending, checkpoint_local_only, restore_outcome) =
+        tokio::task::spawn_blocking(move || {
+            let mut node = owned_guard;
+            let sandbox_key = dispatch.request.command.sandbox.clone();
+            let fence_token = dispatch.request.command.fence_token;
 
-        // ADR-014 §4: Lazy-compute `Start` materializes zero-compute `Dormant`
-        // rootfs storage without booting a VM/container and registers
-        // `DormantLocal` on `MaboxMux (port 0)`.
-        let currently_dormant = dormant_handler
-            .as_ref()
-            .and_then(|h| h.status(&sandbox_key).ok())
-            .is_some_and(|snap| snap.state == DormantLocalState::Dormant);
-        let is_replayed_dormant_start = currently_dormant
-            && matches!(dispatch.request.command.kind, NodeCommandKind::Start)
-            && dormant_start_ops.lock().is_ok_and(|map| {
-                map.get(&sandbox_key)
-                    .is_some_and(|id| id == &dispatch.request.command.operation_id)
-            });
-        if is_replayed_dormant_start {
-            return (
-                NodeEvent {
-                    operation_id: dispatch.request.command.operation_id.clone(),
-                    sandbox: sandbox_key,
-                    observed: SandboxStateWire::Dormant,
-                    generation: dispatch.request.command.generation,
-                    fence_token,
-                    checkpoint: None,
-                    error: None,
-                },
-                SandboxTelemetrySnapshot::default(),
-                Vec::new(),
-                false,
-                false,
-                None,
-            );
-        }
-        if currently_dormant && matches!(dispatch.request.command.kind, NodeCommandKind::Destroy) {
-            if let Some(handler) = &dormant_handler {
-                handler.unregister(&sandbox_key);
+            // ADR-014 §4: Lazy-compute `Start` materializes zero-compute `Dormant`
+            // rootfs storage without booting a VM/container and registers
+            // `DormantLocal` on `MaboxMux (port 0)`.
+            let currently_dormant = dormant_handler
+                .as_ref()
+                .and_then(|h| h.status(&sandbox_key).ok())
+                .is_some_and(|snap| snap.state == DormantLocalState::Dormant);
+            let is_replayed_dormant_start = currently_dormant
+                && matches!(dispatch.request.command.kind, NodeCommandKind::Start)
+                && dormant_start_ops.lock().is_ok_and(|map| {
+                    map.get(&sandbox_key)
+                        .is_some_and(|id| id == &dispatch.request.command.operation_id)
+                });
+            if is_replayed_dormant_start {
+                return (
+                    NodeEvent {
+                        operation_id: dispatch.request.command.operation_id.clone(),
+                        sandbox: sandbox_key,
+                        observed: SandboxStateWire::Dormant,
+                        generation: dispatch.request.command.generation,
+                        fence_token,
+                        checkpoint: None,
+                        error: None,
+                    },
+                    SandboxTelemetrySnapshot::default(),
+                    false,
+                    false,
+                    None,
+                );
             }
-            if let Some(vfs) = &vfs_manager {
-                vfs.teardown_sandbox(&sandbox_key, Some(fence_token));
+            if currently_dormant
+                && matches!(dispatch.request.command.kind, NodeCommandKind::Destroy)
+            {
+                if let Some(handler) = &dormant_handler {
+                    handler.unregister(&sandbox_key);
+                }
+                if let Some(vfs) = &vfs_manager {
+                    vfs.teardown_sandbox(&sandbox_key, Some(fence_token));
+                }
+                if let Ok(mut map) = dormant_start_ops.lock() {
+                    map.remove(&sandbox_key);
+                }
+                if let Some(registry) = &ingress_registry {
+                    registry.unregister(&sandbox_key);
+                }
+                let dormant_dir = node
+                    .agent()
+                    .runtime()
+                    .storage_root()
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join("dormant")
+                    .join(&sandbox_key);
+                let _ = fs::remove_dir_all(&dormant_dir);
+                return (
+                    NodeEvent {
+                        operation_id: dispatch.request.command.operation_id.clone(),
+                        sandbox: sandbox_key,
+                        observed: SandboxStateWire::Stopped,
+                        generation: dispatch.request.command.generation,
+                        fence_token,
+                        checkpoint: None,
+                        error: None,
+                    },
+                    SandboxTelemetrySnapshot::default(),
+                    false,
+                    false,
+                    None,
+                );
             }
-            if let Ok(mut map) = dormant_start_ops.lock() {
-                map.remove(&sandbox_key);
+            if matches!(dispatch.request.command.kind, NodeCommandKind::Start)
+                && dispatch.request.spec.policy.lazy_compute
+                && !currently_dormant
+                && let Some(handler) = &dormant_handler
+            {
+                let event = match validate_apply_spec(
+                    &dispatch.request,
+                    &profiles,
+                    cloud_only,
+                    &cloud_rootfs,
+                    &allowed_rootfs_dirs,
+                ) {
+                    Ok(spec) => {
+                        let base_dir = node
+                            .agent()
+                            .runtime()
+                            .storage_root()
+                            .unwrap_or_else(std::env::temp_dir)
+                            .join("dormant")
+                            .join(&sandbox_key);
+                        let upper_dir = base_dir.join("upper");
+                        let image_path = PathBuf::from(&spec.image_ref);
+                        let backing = if image_path.is_file() {
+                            DormantRootfsBacking::Ext4Image(image_path)
+                        } else if image_path.is_dir() {
+                            DormantRootfsBacking::Directory(image_path)
+                        } else {
+                            let lower_dir = base_dir.join("lower");
+                            let _ = fs::create_dir_all(&lower_dir);
+                            DormantRootfsBacking::Directory(lower_dir)
+                        };
+                        match DormantRootfsStore::open(backing, upper_dir).and_then(|store| {
+                            handler
+                                .register_dormant(
+                                    sandbox_key.clone(),
+                                    tenant_for_dormant.clone(),
+                                    fence_token,
+                                    store,
+                                )
+                                .map_err(|err| {
+                                    mabox_storage::DormantFsError::Io(io::Error::other(
+                                        err.to_string(),
+                                    ))
+                                })
+                        }) {
+                            Ok(()) => {
+                                if let Some(vfs) = &vfs_manager {
+                                    let empty_secrets = HashMap::new();
+                                    for mount in &dispatch.request.spec.policy.mounts {
+                                        if matches!(
+                                            mount.kind,
+                                            MountKind::ObjectStore
+                                                | MountKind::OciImage
+                                                | MountKind::VirtualFs
+                                        ) && let Err(err) = vfs.attach_mount_spec(
+                                            &sandbox_key,
+                                            &tenant_for_dormant,
+                                            fence_token,
+                                            mount,
+                                            &empty_secrets,
+                                            false,
+                                        ) {
+                                            vfs.teardown_sandbox(&sandbox_key, None);
+                                            handler.unregister(&sandbox_key);
+                                            return (
+                                                failed_event(
+                                                    &dispatch.request.command,
+                                                    format!(
+                                                        "dormant VFS mount {:?} failed: {err}",
+                                                        mount.name
+                                                    ),
+                                                ),
+                                                SandboxTelemetrySnapshot::default(),
+                                                false,
+                                                false,
+                                                None,
+                                            );
+                                        }
+                                    }
+                                }
+                                if let Ok(mut map) = dormant_start_ops.lock() {
+                                    map.insert(
+                                        sandbox_key.clone(),
+                                        dispatch.request.command.operation_id.clone(),
+                                    );
+                                }
+                                if let Some(registry) = &ingress_registry {
+                                    registry.register(
+                                        sandbox_key.clone(),
+                                        SandboxIngressTarget::DormantLocal { fence_token },
+                                    );
+                                }
+                                NodeEvent {
+                                    operation_id: dispatch.request.command.operation_id.clone(),
+                                    sandbox: sandbox_key,
+                                    observed: SandboxStateWire::Dormant,
+                                    generation: dispatch.request.command.generation,
+                                    fence_token,
+                                    checkpoint: None,
+                                    error: None,
+                                }
+                            }
+                            Err(err) => failed_event(
+                                &dispatch.request.command,
+                                format!("dormant rootfs setup failed: {err}"),
+                            ),
+                        }
+                    }
+                    Err(error) => failed_event(&dispatch.request.command, error),
+                };
+                return (
+                    event,
+                    SandboxTelemetrySnapshot::default(),
+                    false,
+                    false,
+                    None,
+                );
             }
-            if let Some(registry) = &ingress_registry {
-                registry.unregister(&sandbox_key);
+
+            // ADR-014 §4: Acquire exclusive `Waking` barrier when promoting a
+            // `Dormant` sandbox to `Running` so concurrent dormant FS writes
+            // cannot race against runtime launch.
+            let mut waking_acquired = false;
+            if currently_dormant
+                && matches!(
+                    dispatch.request.command.kind,
+                    NodeCommandKind::Start | NodeCommandKind::Resume
+                )
+                && let Some(handler) = &dormant_handler
+                && let Ok(snap) = handler.status(&sandbox_key)
+                && handler.begin_wake(&sandbox_key, snap.fence_token).is_ok()
+            {
+                waking_acquired = true;
             }
-            let dormant_dir = node
-                .agent()
-                .runtime()
-                .storage_root()
-                .unwrap_or_else(std::env::temp_dir)
-                .join("dormant")
-                .join(&sandbox_key);
-            let _ = fs::remove_dir_all(&dormant_dir);
-            return (
-                NodeEvent {
-                    operation_id: dispatch.request.command.operation_id.clone(),
-                    sandbox: sandbox_key,
-                    observed: SandboxStateWire::Stopped,
-                    generation: dispatch.request.command.generation,
-                    fence_token,
-                    checkpoint: None,
-                    error: None,
-                },
-                SandboxTelemetrySnapshot::default(),
-                Vec::new(),
-                false,
-                false,
-                None,
-            );
-        }
-        if matches!(dispatch.request.command.kind, NodeCommandKind::Start)
-            && dispatch.request.spec.policy.lazy_compute
-            && !currently_dormant
-            && let Some(handler) = &dormant_handler
-        {
+
             let event = match validate_apply_spec(
                 &dispatch.request,
                 &profiles,
@@ -3173,267 +3146,137 @@ async fn execute_command_dispatch<T: ControlTransport>(
                 &allowed_rootfs_dirs,
             ) {
                 Ok(spec) => {
-                    let base_dir = node
-                        .agent()
-                        .runtime()
-                        .storage_root()
-                        .unwrap_or_else(std::env::temp_dir)
-                        .join("dormant")
-                        .join(&sandbox_key);
-                    let upper_dir = base_dir.join("upper");
-                    let image_path = PathBuf::from(&spec.image_ref);
-                    let backing = if image_path.is_file() {
-                        DormantRootfsBacking::Ext4Image(image_path)
-                    } else if image_path.is_dir() {
-                        DormantRootfsBacking::Directory(image_path)
-                    } else {
-                        let lower_dir = base_dir.join("lower");
-                        let _ = fs::create_dir_all(&lower_dir);
-                        DormantRootfsBacking::Directory(lower_dir)
-                    };
-                    match DormantRootfsStore::open(backing, upper_dir).and_then(|store| {
-                        handler
-                            .register_dormant(
-                                sandbox_key.clone(),
-                                tenant_for_dormant.clone(),
-                                fence_token,
-                                store,
+                    let mut effective_policy = dispatch.request.spec.policy.clone();
+                    if !dispatch.tenant.trim().is_empty() {
+                        // Authoritatively stamp the control-plane authenticated tenant onto the
+                        // runtime policy so L1 `CrunRuntime` single-tenant scope enforcement and
+                        // L0 `Workerd` per-tenant OS process isolation cannot be spoofed or left
+                        // unset by caller labels.
+                        effective_policy
+                            .labels
+                            .insert("mabox.tenant".to_owned(), dispatch.tenant.clone());
+                    }
+                    // When promoting a zero-compute `Dormant` sandbox via `Resume`,
+                    // the underlying runtime has not booted a guest/container yet, so
+                    // execute `Start` to launch compute cleanly.
+                    let mut effective_request = dispatch.request.clone();
+                    if currently_dormant
+                        && matches!(effective_request.command.kind, NodeCommandKind::Resume)
+                    {
+                        effective_request.command.kind = NodeCommandKind::Start;
+                    }
+                    if matches!(dispatch.request.command.kind, NodeCommandKind::Pause)
+                        && let Some(vfs) = &vfs_manager
+                        && let Err(err) = vfs.flush_all_barrier_mounts(&sandbox_key, fence_token)
+                    {
+                        tracing::warn!(
+                            sandbox = %sandbox_key,
+                            error = %err,
+                            "auto-flush of BarrierSync VFS mounts failed before Pause"
+                        );
+                    }
+                    if matches!(
+                        dispatch.request.command.kind,
+                        NodeCommandKind::Start | NodeCommandKind::Resume
+                    ) && let Some(vfs) = &vfs_manager
+                    {
+                        vfs.update_sandbox_fence(&sandbox_key, fence_token);
+                    }
+                    match node.apply_request_with_policy(
+                        &effective_request,
+                        &spec,
+                        &effective_policy,
+                    ) {
+                        Ok(event) => event,
+                        Err(error) => {
+                            // Preserve actual live runtime state when a transition fails
+                            // recoverably (e.g., Pause snapshot failed & runtime resumed to
+                            // Running, or Resume failed transiently while still Paused) so
+                            // live VMs keep ingress registered and never leak as `Failed`.
+                            let actual_observed =
+                                SandboxId::new(dispatch.request.command.sandbox.clone())
+                                    .ok()
+                                    .and_then(|id| node.agent().sandbox_state(&id))
+                                    .map_or(SandboxStateWire::Failed, SandboxStateWire::from);
+                            failed_event_with_state(
+                                &dispatch.request.command,
+                                actual_observed,
+                                error.to_string(),
                             )
-                            .map_err(|err| {
-                                mabox_storage::DormantFsError::Io(io::Error::other(err.to_string()))
-                            })
-                    }) {
-                        Ok(()) => {
-                            if let Some(vfs) = &vfs_manager {
-                                let empty_secrets = HashMap::new();
-                                for mount in &dispatch.request.spec.policy.mounts {
-                                    if matches!(
-                                        mount.kind,
-                                        MountKind::ObjectStore
-                                            | MountKind::OciImage
-                                            | MountKind::VirtualFs
-                                    ) && let Err(err) = vfs.attach_mount_spec(
-                                        &sandbox_key,
-                                        &tenant_for_dormant,
-                                        fence_token,
-                                        mount,
-                                        &empty_secrets,
-                                        false,
-                                    ) {
-                                        vfs.teardown_sandbox(&sandbox_key, None);
-                                        handler.unregister(&sandbox_key);
-                                        return (
-                                            failed_event(
-                                                &dispatch.request.command,
-                                                format!(
-                                                    "dormant VFS mount {:?} failed: {err}",
-                                                    mount.name
-                                                ),
-                                            ),
-                                            SandboxTelemetrySnapshot::default(),
-                                            Vec::new(),
-                                            false,
-                                            false,
-                                            None,
-                                        );
-                                    }
-                                }
-                            }
-                            if let Ok(mut map) = dormant_start_ops.lock() {
-                                map.insert(
-                                    sandbox_key.clone(),
-                                    dispatch.request.command.operation_id.clone(),
-                                );
-                            }
-                            if let Some(registry) = &ingress_registry {
-                                registry.register(
-                                    sandbox_key.clone(),
-                                    SandboxIngressTarget::DormantLocal { fence_token },
-                                );
-                            }
-                            NodeEvent {
-                                operation_id: dispatch.request.command.operation_id.clone(),
-                                sandbox: sandbox_key,
-                                observed: SandboxStateWire::Dormant,
-                                generation: dispatch.request.command.generation,
-                                fence_token,
-                                checkpoint: None,
-                                error: None,
-                            }
                         }
-                        Err(err) => failed_event(
-                            &dispatch.request.command,
-                            format!("dormant rootfs setup failed: {err}"),
-                        ),
                     }
                 }
                 Err(error) => failed_event(&dispatch.request.command, error),
             };
-            return (
+            if waking_acquired && let Some(handler) = &dormant_handler {
+                if event.observed == SandboxStateWire::Running {
+                    let _ = handler.finish_wake(&sandbox_key, fence_token);
+                    if let Ok(mut map) = dormant_start_ops.lock() {
+                        map.remove(&sandbox_key);
+                    }
+                } else {
+                    let _ = handler.abort_wake(&sandbox_key);
+                }
+            }
+            if matches!(dispatch.request.command.kind, NodeCommandKind::Destroy) {
+                if let Some(handler) = &dormant_handler {
+                    handler.unregister(&sandbox_key);
+                    if let Ok(mut map) = dormant_start_ops.lock() {
+                        map.remove(&sandbox_key);
+                    }
+                }
+                if let Some(vfs) = &vfs_manager {
+                    vfs.teardown_sandbox(&sandbox_key, Some(fence_token));
+                }
+            }
+            if let Some(registry) = &ingress_registry
+                && let Ok(sandbox_id) = SandboxId::new(dispatch.request.command.sandbox.clone())
+            {
+                if event.observed == SandboxStateWire::Running {
+                    if let Some(target) = node.agent().runtime().sandbox_ingress_target(&sandbox_id)
+                    {
+                        registry.register(dispatch.request.command.sandbox.clone(), target);
+                    }
+                } else if event.observed != SandboxStateWire::Dormant {
+                    registry.unregister(&dispatch.request.command.sandbox);
+                }
+            }
+            let sandbox_id = SandboxId::new(dispatch.request.command.sandbox.clone()).ok();
+            let telemetry = sandbox_id
+                .as_ref()
+                .and_then(|id| node.agent_mut().runtime_mut().take_last_telemetry(id))
+                .unwrap_or_default();
+            let checkpoint_upload_pending = sandbox_id.as_ref().is_some_and(|id| {
+                node.agent_mut()
+                    .runtime_mut()
+                    .take_last_checkpoint_upload_pending(id)
+            });
+            let checkpoint_local_only = sandbox_id.as_ref().is_some_and(|id| {
+                node.agent_mut()
+                    .runtime_mut()
+                    .take_last_checkpoint_local_only(id)
+            });
+            let restore_outcome = sandbox_id
+                .as_ref()
+                .and_then(|id| node.agent_mut().runtime_mut().take_last_restore_outcome(id));
+            (
                 event,
+                telemetry,
+                checkpoint_upload_pending,
+                checkpoint_local_only,
+                restore_outcome,
+            )
+        })
+        .await
+        .unwrap_or_else(|err| {
+            (
+                failed_event(&command, format!("worker task failed: {err}")),
                 SandboxTelemetrySnapshot::default(),
-                Vec::new(),
                 false,
                 false,
                 None,
-            );
-        }
-
-        // ADR-014 §4: Acquire exclusive `Waking` barrier when promoting a
-        // `Dormant` sandbox to `Running` so concurrent dormant FS writes
-        // cannot race against runtime launch.
-        let mut waking_acquired = false;
-        if currently_dormant
-            && matches!(
-                dispatch.request.command.kind,
-                NodeCommandKind::Start | NodeCommandKind::Resume
             )
-            && let Some(handler) = &dormant_handler
-            && let Ok(snap) = handler.status(&sandbox_key)
-            && handler.begin_wake(&sandbox_key, snap.fence_token).is_ok()
-        {
-            waking_acquired = true;
-        }
-
-        let event = match validate_apply_spec(
-            &dispatch.request,
-            &profiles,
-            cloud_only,
-            &cloud_rootfs,
-            &allowed_rootfs_dirs,
-        ) {
-            Ok(spec) => {
-                let mut effective_policy = dispatch.request.spec.policy.clone();
-                if !dispatch.tenant.trim().is_empty() {
-                    // Authoritatively stamp the control-plane authenticated tenant onto the
-                    // runtime policy so L1 `CrunRuntime` single-tenant scope enforcement and
-                    // L0 `Workerd` per-tenant OS process isolation cannot be spoofed or left
-                    // unset by caller labels.
-                    effective_policy
-                        .labels
-                        .insert("mabox.tenant".to_owned(), dispatch.tenant.clone());
-                }
-                // When promoting a zero-compute `Dormant` sandbox via `Resume`,
-                // the underlying runtime has not booted a guest/container yet, so
-                // execute `Start` to launch compute cleanly.
-                let mut effective_request = dispatch.request.clone();
-                if currently_dormant
-                    && matches!(effective_request.command.kind, NodeCommandKind::Resume)
-                {
-                    effective_request.command.kind = NodeCommandKind::Start;
-                }
-                if matches!(dispatch.request.command.kind, NodeCommandKind::Pause)
-                    && let Some(vfs) = &vfs_manager
-                    && let Err(err) = vfs.flush_all_barrier_mounts(&sandbox_key, fence_token)
-                {
-                    tracing::warn!(
-                        sandbox = %sandbox_key,
-                        error = %err,
-                        "auto-flush of BarrierSync VFS mounts failed before Pause"
-                    );
-                }
-                if matches!(
-                    dispatch.request.command.kind,
-                    NodeCommandKind::Start | NodeCommandKind::Resume
-                ) && let Some(vfs) = &vfs_manager
-                {
-                    vfs.update_sandbox_fence(&sandbox_key, fence_token);
-                }
-                match node.apply_request_with_policy(&effective_request, &spec, &effective_policy) {
-                    Ok(event) => event,
-                    Err(error) => {
-                        // Preserve actual live runtime state when a transition fails
-                        // recoverably (e.g., Pause snapshot failed & runtime resumed to
-                        // Running, or Resume failed transiently while still Paused) so
-                        // live VMs keep ingress registered and never leak as `Failed`.
-                        let actual_observed =
-                            SandboxId::new(dispatch.request.command.sandbox.clone())
-                                .ok()
-                                .and_then(|id| node.agent().sandbox_state(&id))
-                                .map_or(SandboxStateWire::Failed, SandboxStateWire::from);
-                        failed_event_with_state(
-                            &dispatch.request.command,
-                            actual_observed,
-                            error.to_string(),
-                        )
-                    }
-                }
-            }
-            Err(error) => failed_event(&dispatch.request.command, error),
-        };
-        if waking_acquired && let Some(handler) = &dormant_handler {
-            if event.observed == SandboxStateWire::Running {
-                let _ = handler.finish_wake(&sandbox_key, fence_token);
-                if let Ok(mut map) = dormant_start_ops.lock() {
-                    map.remove(&sandbox_key);
-                }
-            } else {
-                let _ = handler.abort_wake(&sandbox_key);
-            }
-        }
-        if matches!(dispatch.request.command.kind, NodeCommandKind::Destroy) {
-            if let Some(handler) = &dormant_handler {
-                handler.unregister(&sandbox_key);
-                if let Ok(mut map) = dormant_start_ops.lock() {
-                    map.remove(&sandbox_key);
-                }
-            }
-            if let Some(vfs) = &vfs_manager {
-                vfs.teardown_sandbox(&sandbox_key, Some(fence_token));
-            }
-        }
-        if let Some(registry) = &ingress_registry
-            && let Ok(sandbox_id) = SandboxId::new(dispatch.request.command.sandbox.clone())
-        {
-            if event.observed == SandboxStateWire::Running {
-                if let Some(target) = node.agent().runtime().sandbox_ingress_target(&sandbox_id) {
-                    registry.register(dispatch.request.command.sandbox.clone(), target);
-                }
-            } else if event.observed != SandboxStateWire::Dormant {
-                registry.unregister(&dispatch.request.command.sandbox);
-            }
-        }
-        let sandbox_id = SandboxId::new(dispatch.request.command.sandbox.clone()).ok();
-        let telemetry = sandbox_id
-            .as_ref()
-            .and_then(|id| node.agent_mut().runtime_mut().take_last_telemetry(id))
-            .unwrap_or_default();
-        let volume_syncs = sandbox_id
-            .as_ref()
-            .map_or_default(|id| node.agent_mut().runtime_mut().take_last_volume_syncs(id));
-        let checkpoint_upload_pending = sandbox_id.as_ref().is_some_and(|id| {
-            node.agent_mut()
-                .runtime_mut()
-                .take_last_checkpoint_upload_pending(id)
         });
-        let checkpoint_local_only = sandbox_id.as_ref().is_some_and(|id| {
-            node.agent_mut()
-                .runtime_mut()
-                .take_last_checkpoint_local_only(id)
-        });
-        let restore_outcome = sandbox_id
-            .as_ref()
-            .and_then(|id| node.agent_mut().runtime_mut().take_last_restore_outcome(id));
-        (
-            event,
-            telemetry,
-            volume_syncs,
-            checkpoint_upload_pending,
-            checkpoint_local_only,
-            restore_outcome,
-        )
-    })
-    .await
-    .unwrap_or_else(|err| {
-        (
-            failed_event(&command, format!("worker task failed: {err}")),
-            SandboxTelemetrySnapshot::default(),
-            Vec::new(),
-            false,
-            false,
-            None,
-        )
-    });
     drop(permit);
 
     if let Ok(mut fences) = ctx.active_fences.lock() {
@@ -3461,34 +3304,6 @@ async fn execute_command_dispatch<T: ControlTransport>(
         && let Some(hook) = &ctx.on_sandbox_started
     {
         hook(shape.0, shape.1);
-    }
-
-    // Report synced volume digests BEFORE reporting the lifecycle event so any
-    // subsequent attach after `Stopped`/`Paused` observes the latest digest.
-    let sync_now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-    for (volume_id, digest) in volume_syncs {
-        if let Err(error) = ctx
-            .transport
-            .post_volume_event(VolumeSyncEvent {
-                tenant: tenant.clone(),
-                volume_id: volume_id.clone(),
-                node_id: ctx.node_id.clone(),
-                storage_digest: Some(digest),
-                deleted: false,
-                error: None,
-                at_unix_ms: sync_now_ms,
-            })
-            .await
-        {
-            tracing::warn!(
-                component = ctx.log_prefix,
-                volume = %volume_id,
-                error = %error,
-                "worker volume sync event delivery failed"
-            );
-        }
     }
 
     let checkpoint_remote_state = if event.observed == SandboxStateWire::Paused
@@ -4296,8 +4111,8 @@ mod tests {
         ExecRequest as ControlExecRequest, NodeApplyRequest, NodeCheckpointDeleteDispatch,
         NodeCommand, NodeCommandKind, NodeDataRpcDispatch, NodeDispatch, NodeEvent,
         NodeExecDispatch, NodeExecRequest, NodeExecResult, NodeSpec, NodeTemplateBuildDispatch,
-        NodeVolumeDeleteDispatch, ProfileCatalog, SandboxDataRpcKind, SandboxPolicy,
-        SandboxStateWire, TemplateBuildEvent, TemplateSpec, TemplateStatus, VolumeSyncEvent,
+        ProfileCatalog, SandboxDataRpcKind, SandboxPolicy, SandboxStateWire, TemplateBuildEvent,
+        TemplateSpec, TemplateStatus,
     };
     use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot, watch};
 
@@ -4322,7 +4137,6 @@ mod tests {
         exec_results: Arc<StdMutex<Vec<NodeExecResult>>>,
         template_events: Arc<StdMutex<Vec<TemplateBuildEvent>>>,
         checkpoint_delete_events: Arc<StdMutex<Vec<CheckpointDeleteEvent>>>,
-        volume_events: Arc<StdMutex<Vec<VolumeSyncEvent>>>,
         emergency_checkpoints: Arc<StdMutex<Vec<EmergencyCheckpointReport>>>,
         data_rpc_results: Arc<StdMutex<Vec<(String, DataRpcResultPayload)>>>,
         exec_chunks: Arc<StdMutex<Vec<RecordedExecChunk>>>,
@@ -4406,18 +4220,6 @@ mod tests {
             self.checkpoint_delete_events
                 .lock()
                 .expect("lock checkpoint delete events")
-                .push(event);
-            self.done_notify.notify_waiters();
-            std::future::ready(Ok(()))
-        }
-
-        fn post_volume_event(
-            &self,
-            event: VolumeSyncEvent,
-        ) -> impl std::future::Future<Output = Result<(), String>> + Send {
-            self.volume_events
-                .lock()
-                .expect("lock volume events")
                 .push(event);
             self.done_notify.notify_waiters();
             std::future::ready(Ok(()))
@@ -4913,119 +4715,6 @@ mod tests {
             assert_eq!(events[0].source_sandbox, "sb-del-1");
             assert_eq!(events[0].checkpoint_id, "cp-old");
             assert_eq!(events[0].node_id, "gc-node-1");
-        }
-
-        let _ = shutdown_tx.send(true);
-        let drain = worker_handle.await.expect("worker stopped cleanly");
-        assert_eq!(drain.failed, 0);
-    }
-
-    #[tokio::test]
-    #[allow(clippy::too_many_lines)]
-    async fn unified_sharded_worker_executes_volume_delete_and_reports_completion() {
-        let transport = MockTransport::default();
-        let shards: Arc<Vec<NodeShard>> = Arc::new(
-            (0..2)
-                .map(|_| {
-                    Arc::new(AsyncMutex::new(LoopbackNode::new(NodeAgent::new(
-                        ManagedRuntime::InMemory(Box::new(InMemoryRuntime::new(
-                            InMemoryRuntimeConfig::default(),
-                        ))),
-                    ))))
-                })
-                .collect(),
-        );
-        let config = ShardedWorkerConfig {
-            node_id: "vol-gc-node-1".to_owned(),
-            pool: DEFAULT_POOL_ID.to_owned(),
-            physical_cpu: 4,
-            overcommit: OvercommitConfig::default(),
-            explicit_cpu: Some(8),
-            explicit_memory_mib: Some(4096),
-            fallback_memory_mib: None,
-            scale_explicit_with_overcommit: false,
-            lifecycle_concurrency: 2,
-            exec_concurrency: 4,
-            drain_concurrency: 4,
-            long_poll_ms: Some(100),
-            active_long_poll_ms: None,
-            active_long_poll_grace: Duration::ZERO,
-            idle_poll_initial: Duration::from_millis(20),
-            idle_poll_max: Duration::from_millis(100),
-            local_gc_interval: None,
-            cloud_only: false,
-            cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
-            allowed_rootfs_dirs: Vec::new(),
-            profiles: ProfileCatalog::builtin(),
-            log_prefix: "test-vol-gc",
-            on_sandbox_started: None,
-            preemption_checker: None,
-            ingress_registry: None,
-            on_edge_tunnel_addrs: None,
-            release_id: String::new(),
-            agent_version: String::new(),
-            supported_compat_classes: Vec::new(),
-            reattach_capable: false,
-            initial_reattached_sandboxes: Vec::new(),
-            preserved_sandboxes: Vec::new(),
-            handover_flag: None,
-            preserve_on_shutdown: false,
-            checkpoint_on_shutdown: true,
-            drain_strategy: None,
-            drain_handoff_timeout: None,
-            peer_advertise_addr: None,
-            peer_hints: None,
-            metrics: None,
-            isolation_classes: Vec::new(),
-            capabilities: Vec::new(),
-            capacity_cpu_millicores: 0,
-            capacity_gpus: 0,
-            gpu_model: None,
-            gpu_vram_mib: 0,
-            cuda_driver_version: None,
-            trusted_tenant_scope: None,
-            dormant_handler: None,
-        };
-
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let (ready_tx, ready_rx) = oneshot::channel();
-        let worker_handle = tokio::spawn(run_sharded_worker(
-            transport.clone(),
-            Arc::clone(&shards),
-            config,
-            shutdown_rx,
-            Some(ready_tx),
-        ));
-        ready_rx.await.expect("worker registered");
-
-        {
-            let mut pending = transport.pending.lock().expect("pending");
-            pending.volume_deletes.push(NodeVolumeDeleteDispatch {
-                tenant: "acme".to_owned(),
-                volume_id: "vol-reclaim-1".to_owned(),
-                pool: DEFAULT_POOL_ID.to_owned(),
-                storage_digest: None,
-            });
-        }
-        transport.notify.notify_waiters();
-
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                if !transport.volume_events.lock().expect("events").is_empty() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("volume delete event delivered");
-
-        {
-            let events = transport.volume_events.lock().expect("events");
-            assert_eq!(events.len(), 1);
-            assert!(events[0].deleted);
-            assert_eq!(events[0].volume_id, "vol-reclaim-1");
-            assert_eq!(events[0].node_id, "vol-gc-node-1");
         }
 
         let _ = shutdown_tx.send(true);

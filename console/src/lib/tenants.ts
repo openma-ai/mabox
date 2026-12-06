@@ -20,7 +20,6 @@ export function collectObservedTenants(state?: ControlState | null): string[] {
   };
   for (const s of state.sandboxes ?? []) add(s.tenant);
   for (const t of state.templates ?? []) add(t.tenant);
-  for (const v of state.volumes ?? []) add(v.tenant);
   for (const c of state.checkpoints ?? []) add(c.tenant);
   for (const a of state.audit_events ?? []) add(a.tenant);
   return Array.from(seen).sort();

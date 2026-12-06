@@ -34,7 +34,7 @@ pub enum Role {
     /// Full cluster-wide administrative privileges across all tenants, nodes,
     /// edges, autoscaler, and API key management.
     Admin,
-    /// Full sandbox, template, checkpoint, and volume lifecycle within one bound tenant.
+    /// Full sandbox, template, and checkpoint lifecycle within one bound tenant.
     Tenant,
     /// Scoped to building, listing, inspecting, and deleting templates within one bound tenant.
     Builder,
@@ -678,7 +678,6 @@ pub fn authorize_route(
         || route_path == "/v1/templates/event"
         || route_path == "/v1/checkpoints/event"
         || route_path == "/v1/checkpoints/durability"
-        || route_path == "/v1/volumes/event"
         || route_path == "/v1/edge/heartbeat"
         || route_path.starts_with("/v1/edge/")
         || route_path == "/v1/edges"
@@ -909,10 +908,9 @@ mod tests {
         assert!(authorize_route(&tenant, "POST", "/v1/command", Some("heartbeat")).is_err());
         assert!(authorize_route(&builder, "POST", "/v1/templates", None).is_ok());
         assert!(authorize_route(&builder, "POST", "/v1/command", Some("create")).is_err());
-        assert!(authorize_route(&builder, "POST", "/v1/volumes", None).is_err());
-        assert!(authorize_route(&readonly, "GET", "/v1/volumes", None).is_ok());
+        assert!(authorize_route(&readonly, "GET", "/v1/checkpoints", None).is_ok());
         assert!(authorize_route(&readonly, "POST", "/v1/command", Some("get")).is_ok());
         assert!(authorize_route(&readonly, "POST", "/v1/command", Some("create")).is_err());
-        assert!(authorize_route(&readonly, "DELETE", "/v1/volumes/v1", None).is_err());
+        assert!(authorize_route(&readonly, "DELETE", "/v1/templates/t1", None).is_err());
     }
 }

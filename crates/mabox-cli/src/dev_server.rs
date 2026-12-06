@@ -32,7 +32,7 @@ use mabox_control::http_server::{ControlServer, TypedNodePoll, serve_on_listener
 use mabox_control::{
     CheckpointDeleteEvent, DataRpcResultPayload, ExecSignalEvent, IsolationClass, NodeEvent,
     NodeExecResult, OutputStream, ProfileCatalog, RuntimeCapability, TemplateBuildEvent,
-    VolumeSyncEvent, default_micro_vm_capabilities, normalize_runtime_capabilities,
+    default_micro_vm_capabilities, normalize_runtime_capabilities,
 };
 use mabox_node::{
     AppleVzRuntime, AppleVzRuntimeConfig, ContainerRuntime, ContainerRuntimeConfig,
@@ -267,7 +267,6 @@ impl ControlTransport for DirectControlTransport {
             edge_tunnel_addrs: Vec::new(),
             template_builds: out.template_builds,
             checkpoint_deletes: out.checkpoint_deletes,
-            volume_deletes: out.volume_deletes,
             exec_signals: out.exec_signals,
             data_rpcs: out.data_rpcs,
             artifact_prewarms: out.artifact_prewarms,
@@ -366,14 +365,6 @@ impl ControlTransport for DirectControlTransport {
     ) -> Result<(), String> {
         self.server
             .apply_checkpoint_delete_event_typed(&event)
-            .await
-            .map(|_| ())
-            .map_err(|error| error.to_string())
-    }
-
-    async fn post_volume_event(&self, event: VolumeSyncEvent) -> Result<(), String> {
-        self.server
-            .apply_volume_event_typed(&event)
             .await
             .map(|_| ())
             .map_err(|error| error.to_string())
@@ -1581,13 +1572,12 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::too_many_lines)]
-    async fn embedded_dev_server_manages_persistent_volumes_and_disk_sizing() {
-        let dir = TempDir::new("dev-volumes");
+    async fn embedded_dev_server_manages_sandbox_disk_sizing() {
+        let dir = TempDir::new("dev-disk-sizing");
         let mut opts = DevServerOptions::local_defaults(
             "127.0.0.1:0".to_owned(),
             dir.0.clone(),
-            "local-vol-node".to_owned(),
+            "local-disk-node".to_owned(),
             RuntimeSelection::InMemory,
             LocalStoreKind::Sqlite,
         );
@@ -1609,29 +1599,14 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
-        // 1. Provision persistent volume via POST /v1/volumes.
-        let created_vol: Value = client
-            .post_json(
-                "/v1/volumes",
-                &json!({
-                    "tenant": "default",
-                    "volume_id": "vol-dev-1",
-                    "size_mib": 1024
-                }),
-            )
-            .await
-            .expect("create volume");
-        assert_eq!(created_vol["volume_id"], "vol-dev-1");
-        assert_eq!(created_vol["status"], "available");
-
-        // 2. Launch sandbox with explicit disk_size_mib and MountKind::Volume.
+        // Launch sandbox with explicit rootfs `disk_size_mib`.
         let created_sb: Value = client
             .post_json(
                 "/v1/command",
                 &json!({
                     "op": "create",
                     "tenant": "default",
-                    "sandbox": "sb-vol-dev",
+                    "sandbox": "sb-disk-dev",
                     "spec": {
                         "image_ref": "/rootfs.ext4",
                         "vcpu_count": 1,
@@ -1639,26 +1614,13 @@ mod tests {
                         "disk_size_mib": 2048,
                         "renewal_window_ms": 30_000
                     },
-                    "policy": {
-                        "mounts": [{
-                            "name": "data",
-                            "source": "vol-dev-1",
-                            "mount_path": "/data",
-                            "read_only": false,
-                            "kind": "volume"
-                        }]
-                    },
-                    "idempotency_key": "vol-dev-create",
+                    "idempotency_key": "disk-dev-create",
                     "now_unix_ms": unix_now_ms()
                 }),
             )
             .await
             .expect("create sb");
         assert_eq!(created_sb["sandbox"]["policy"]["disk_size_mib"], 2048);
-        assert_eq!(
-            created_sb["sandbox"]["policy"]["mounts"][0]["volume_size_mib"],
-            1024
-        );
 
         let assign: Value = client
             .post_json(
@@ -1666,10 +1628,10 @@ mod tests {
                 &json!({
                     "op": "assign",
                     "tenant": "default",
-                    "sandbox": "sb-vol-dev",
-                    "node_id": "local-vol-node",
+                    "sandbox": "sb-disk-dev",
+                    "node_id": "local-disk-node",
                     "expected_revision": 1,
-                    "idempotency_key": "vol-dev-assign"
+                    "idempotency_key": "disk-dev-assign"
                 }),
             )
             .await
@@ -1683,21 +1645,10 @@ mod tests {
             .expect("wait assign");
         assert_eq!(done["operation"]["phase"], "Succeeded");
 
-        // 3. Volume is attached -> DELETE rejects with 409 Conflict!
-        let pinned_err = client
-            .delete_json::<Value>("/v1/volumes/vol-dev-1?tenant=default")
-            .await
-            .expect_err("attached volume delete must fail");
-        assert!(
-            pinned_err.to_string().contains("409"),
-            "expected 409 conflict, got {pinned_err}"
-        );
-
-        // 4. Destroy sandbox -> Stopped auto-detaches volume!
         let sb: Value = client
             .post_json(
                 "/v1/command",
-                &json!({ "op": "get", "tenant": "default", "sandbox": "sb-vol-dev" }),
+                &json!({ "op": "get", "tenant": "default", "sandbox": "sb-disk-dev" }),
             )
             .await
             .expect("get sb");
@@ -1707,9 +1658,9 @@ mod tests {
                 &json!({
                     "op": "destroy",
                     "tenant": "default",
-                    "sandbox": "sb-vol-dev",
+                    "sandbox": "sb-disk-dev",
                     "expected_revision": sb["revision"].as_u64().expect("rev"),
-                    "idempotency_key": "vol-dev-destroy"
+                    "idempotency_key": "disk-dev-destroy"
                 }),
             )
             .await
@@ -1722,25 +1673,6 @@ mod tests {
             .await
             .expect("wait destroy");
         assert_eq!(destroy_done["operation"]["phase"], "Succeeded");
-
-        let vol_after: Value = client
-            .get_json("/v1/volumes/vol-dev-1?tenant=default")
-            .await
-            .expect("inspect volume");
-        assert_eq!(vol_after["status"], "available");
-
-        // 5. Delete volume with ?wait_ms=5000 -> worker reclaims & wakes client cleanly!
-        let deleted: Value = client
-            .delete_json("/v1/volumes/vol-dev-1?tenant=default&wait_ms=5000")
-            .await
-            .expect("delete volume");
-        assert_eq!(deleted["deleted"], true);
-
-        let listed: Value = client
-            .get_json("/v1/volumes?tenant=default")
-            .await
-            .expect("list volumes");
-        assert_eq!(listed["volumes"].as_array().expect("arr").len(), 0);
 
         running.shutdown().await;
     }

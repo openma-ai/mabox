@@ -241,24 +241,21 @@ mabox run --template py-ds --deny-network -- python3 -c "import numpy; print(num
 
 See [ADR-011](adr/ADR-011-oci-template-builder.md) for the full design.
 
-## Persistent Volumes & Per-Sandbox Disk Sizing (`mabox volume`)
+## Per-Sandbox Disk Sizing
 
-Provision durable volumes that survive `mabox rm` and re-attach across sandboxes
-with single-writer safety, and configure per-sandbox writable rootfs sizes:
+Configure per-sandbox writable rootfs sizes (`64..=1_048_576` MiB) on creation
+or disk-mode restore/fork, and preserve workspace state across runs with
+checkpoints:
 
 ```bash
-# Provision a 2 GiB persistent volume
-mabox volume create shared-cache --size-mib 2048
-mabox volume ls
+# Launch a sandbox with a 4 GiB writable rootfs
+mabox create --id agent-a --disk-size-mib 4096
+mabox exec agent-a -- sh -c "echo persisted > /workspace/state.txt"
 
-# Launch a sandbox with a 4 GiB rootfs and the persistent volume mounted at /data
-mabox create --id agent-a --disk-size-mib 4096 --volume shared-cache:/data
-mabox exec agent-a -- sh -c "echo persisted > /data/state.txt"
-mabox rm agent-a
-
-# Re-attach the same volume read-only to another sandbox, then clean up
-mabox run --volume shared-cache:/data:ro -- cat /data/state.txt
-mabox volume rm shared-cache
+# Pause to commit a durable checkpoint, then fork or restore later
+mabox pause agent-a
+mabox fork agent-a agent-b --mode disk --disk-size-mib 8192
+mabox exec agent-b -- cat /workspace/state.txt
 ```
 
 ## Multi-Tenant API Keys, Quotas & Native TLS/mTLS (`mabox key`, `mabox quotas`)

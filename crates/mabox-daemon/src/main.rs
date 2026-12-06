@@ -451,10 +451,6 @@ impl Daemon {
                 );
                 config.tap_network = TapNetworkConfig::from_env()
                     .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
-                config.async_volume_sync = parse_bool_env_default(
-                    env::var("MABOX_ASYNC_VOLUME_SYNC").ok().as_deref(),
-                    false,
-                );
                 config.pin_physical_cores = parse_bool_env_default(
                     env::var("MABOX_PIN_PHYSICAL_CORES").ok().as_deref(),
                     false,
@@ -1031,7 +1027,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         "-h" | "--help" | "help" => {
             println!(
-                "mabox-daemon\n\n  stdio              Run the JSONL native API on stdin/stdout\n  unix [PATH]        Run the same API on a Unix socket\n\nEnvironment\n  MABOX_RUNTIME (default firecracker; local non-cloud mode also accepts auto, apple-vz, linux-ns, wsl, container, in-memory)\n  MABOX_FIRECRACKER_BIN\n  MABOX_KERNEL_IMAGE\n  MABOX_STATE_DIR (default /var/lib/mabox)\n  MABOX_NODE_ID (default single-node)\n  MABOX_DAEMON_STORE (default sqlite, preserving existing control.lsm or legacy control-state.json; accepts sqlite, lsm, rocksdb, file)\n  MABOX_UFFD_LAZY_MEMORY (default true)\n  MABOX_INCREMENTAL_SNAPSHOTS (default true)\n  MABOX_TAP_NETWORKING (default false; enable built-in virtio-net/TAP + nftables L3 networking)\n  MABOX_ASYNC_VOLUME_SYNC (default false; stage RW volumes locally via CoW rename and publish CAS in background)\n  MABOX_PIN_PHYSICAL_CORES (default false; pin Firecracker vCPUs onto distinct physical host CPU cores tpc=1)"
+                "mabox-daemon\n\n  stdio              Run the JSONL native API on stdin/stdout\n  unix [PATH]        Run the same API on a Unix socket\n\nEnvironment\n  MABOX_RUNTIME (default firecracker; local non-cloud mode also accepts auto, apple-vz, linux-ns, wsl, container, in-memory)\n  MABOX_FIRECRACKER_BIN\n  MABOX_KERNEL_IMAGE\n  MABOX_STATE_DIR (default /var/lib/mabox)\n  MABOX_NODE_ID (default single-node)\n  MABOX_DAEMON_STORE (default sqlite, preserving existing control.lsm or legacy control-state.json; accepts sqlite, lsm, rocksdb, file)\n  MABOX_UFFD_LAZY_MEMORY (default true)\n  MABOX_INCREMENTAL_SNAPSHOTS (default true)\n  MABOX_TAP_NETWORKING (default false; enable built-in virtio-net/TAP + nftables L3 networking)\n  MABOX_PIN_PHYSICAL_CORES (default false; pin Firecracker vCPUs onto distinct physical host CPU cores tpc=1)"
             );
             Ok(())
         }

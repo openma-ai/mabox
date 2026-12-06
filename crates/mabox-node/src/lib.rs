@@ -2656,6 +2656,10 @@ impl FirecrackerRuntime {
         let checkpoint_ref = CheckpointRef::new(request.checkpoint_id.clone());
 
         let bake_started = Instant::now();
+        // Always import raw filesystem rootfs paths into CAS before baking so
+        // cross-FS mounts never produce a synthetic `posix-base:` digest that
+        // is missing from local CAS / remote S3 on subsequent golden restores.
+        let bake_spec = self.prepare_golden_bake_spec(&request.spec)?;
         let mut bake_policy = request.policy.clone();
         // Force a true cold boot even if the configured profile already points
         // at a previous golden snapshot.
@@ -2672,7 +2676,7 @@ impl FirecrackerRuntime {
             let _ = self.config.profiles.upsert(default_profile);
         }
 
-        let launch_res = self.launch_with_policy(&sandbox_id, &request.spec, &bake_policy);
+        let launch_res = self.launch_with_policy(&sandbox_id, &bake_spec, &bake_policy);
 
         if let Some(golden) = saved_default_golden
             && let Some(mut default_profile) = self.config.profiles.get("default").cloned()
@@ -4503,7 +4507,7 @@ impl FirecrackerRuntime {
             }
             fs::remove_file(pid_path).map_err(FirecrackerRuntimeError::Io)?;
         }
-        let preserve_slots: std::collections::BTreeSet<u32> = self
+        let mut preserve_slots: std::collections::BTreeSet<u32> = self
             .sandboxes
             .iter()
             .filter_map(|(id, record)| {
@@ -4513,6 +4517,9 @@ impl FirecrackerRuntime {
                     .flatten()
             })
             .collect();
+        if let Some(pool) = &self.tap_pool {
+            preserve_slots.extend(pool.active_slot_ids());
+        }
         let _ = tap_network::reclaim_orphaned_host_network_slots(
             self.config.tap_network.backend,
             &preserve_slots,
@@ -4839,6 +4846,40 @@ impl FirecrackerRuntime {
         }
         guard.insert(fingerprint, blob.clone());
         Ok(blob)
+    }
+
+    fn import_raw_rootfs_for_cas(&self, rootfs: &Path) -> Result<BlobRef, FirecrackerRuntimeError> {
+        if !rootfs.is_absolute() {
+            return Err(FirecrackerRuntimeError::RootfsMustBeAbsolute(
+                rootfs.display().to_string(),
+            ));
+        }
+        if !rootfs.is_file() {
+            return Err(FirecrackerRuntimeError::MissingRootfs(rootfs.to_owned()));
+        }
+        let writable_root = self.storage.root().join("writable");
+        let effective_base =
+            if mabox_storage::same_filesystem(rootfs, &writable_root) == Some(false) {
+                self.storage
+                    .ensure_cross_fs_cached_copy(rootfs)
+                    .map_err(FirecrackerRuntimeError::Storage)?
+            } else {
+                rootfs.to_path_buf()
+            };
+        self.resolve_or_import_base_rootfs(&effective_base)
+    }
+
+    fn prepare_golden_bake_spec(
+        &self,
+        spec: &SandboxSpec,
+    ) -> Result<SandboxSpec, FirecrackerRuntimeError> {
+        if parse_cas_ref(&spec.image_ref).is_some() {
+            return Ok(spec.clone());
+        }
+        let base_blob = self.import_raw_rootfs_for_cas(Path::new(&spec.image_ref))?;
+        let mut resolved = spec.clone();
+        resolved.image_ref = format_cas_ref(&base_blob.digest);
+        Ok(resolved)
     }
 
     fn cleanup_writable_rootfs(&self, writable_rootfs: &Path) {
@@ -5709,6 +5750,7 @@ impl RuntimeControl for FirecrackerRuntime {
             incremental,
             spec_vcpu,
             spec_memory_mib,
+            spec_image_ref,
             tap_enabled,
             snapshot_result,
             elapsed,
@@ -5763,6 +5805,7 @@ impl RuntimeControl for FirecrackerRuntime {
                 incremental,
                 record.spec.as_ref().map(|spec| spec.vcpu_count),
                 record.spec.as_ref().map(|spec| spec.memory_mib),
+                record.spec.as_ref().map(|spec| spec.image_ref.clone()),
                 record.tap_attachment.is_some(),
                 snapshot_result,
                 snapshot_started_at.elapsed(),
@@ -5783,21 +5826,39 @@ impl RuntimeControl for FirecrackerRuntime {
             self.host_runtime_compat()
                 .with_vm_shape(spec_vcpu, spec_memory_mib, Some(tap_enabled));
         let commit_started_at = Instant::now();
-        let cow_snapshot = ublk_cow_snapshot.or_else(|| {
-            self.storage.export_cow_dirty_extents(&writable_rootfs).map(
-                |(overlay_path, dirty_extents)| {
-                    let base_bytes = fs::metadata(&overlay_path).map_or(0, |m| m.len());
-                    (
-                        BlobRef {
-                            digest: base_layer.clone(),
-                            bytes: base_bytes,
-                        },
-                        overlay_path,
-                        dirty_extents,
-                    )
-                },
-            )
-        });
+        let mut promoted_base_layer: Option<Digest> = None;
+        let cow_snapshot = if let Some(ublk_snap) = ublk_cow_snapshot {
+            Some(ublk_snap)
+        } else if let Some((overlay_path, dirty_extents)) =
+            self.storage.export_cow_dirty_extents(&writable_rootfs)
+        {
+            // Cross-FS POSIX UblkCow sandboxes boot with a synthetic base
+            // digest to avoid full copies on ephemeral runs. When a checkpoint
+            // is committed, promote the raw base rootfs into CAS so the
+            // resulting manifest references a real, restorable base blob.
+            let base_ref = if !self.storage.has_local_blob(&base_layer)
+                && let Some(ref raw_image_ref) = spec_image_ref
+                && parse_cas_ref(raw_image_ref).is_none()
+            {
+                let real_base = self.import_raw_rootfs_for_cas(Path::new(raw_image_ref))?;
+                promoted_base_layer = Some(real_base.digest.clone());
+                real_base
+            } else {
+                let base_bytes = fs::metadata(&overlay_path).map_or(0, |m| m.len());
+                BlobRef {
+                    digest: base_layer.clone(),
+                    bytes: base_bytes,
+                }
+            };
+            Some((base_ref, overlay_path, dirty_extents))
+        } else {
+            None
+        };
+        if let Some(real_digest) = promoted_base_layer
+            && let Some(record) = self.sandboxes.get_mut(id)
+        {
+            record.base_layer = real_digest;
+        }
         let commit_result = if let Some((base_ref, overlay_path, dirty_extents)) = cow_snapshot {
             self.storage
                 .commit_checkpoint_from_cow_extents_with_options(
@@ -11767,6 +11828,54 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
             rt.check_golden_snapshot_compatibility(&golden, &small_spec, &tap_policy),
             Err("vcpu_mismatch")
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prepare_golden_bake_spec_imports_raw_rootfs_into_cas() {
+        let root = std::env::temp_dir().join(format!(
+            "mabox-golden-cas-import-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let base_rootfs = root.join("dev-rootfs.ext4");
+        let payload = vec![0x5a_u8; 8192];
+        std::fs::write(&base_rootfs, &payload).expect("write rootfs");
+        let expected_digest = mabox_storage::Digest::from_bytes(&payload);
+
+        let cfg = super::FirecrackerRuntimeConfig::new("/bin/true", &base_rootfs, &root);
+        let rt = FirecrackerRuntime::new(cfg);
+
+        let raw_spec = SandboxSpec {
+            image_ref: base_rootfs.display().to_string(),
+            vcpu_count: 2,
+            memory_mib: 2048,
+            hard_ttl: Some(Duration::from_secs(3600)),
+            lease_ttl: Some(Duration::from_secs(600)),
+            renewal_window: Duration::from_secs(30),
+        };
+        let prepared = rt
+            .prepare_golden_bake_spec(&raw_spec)
+            .expect("prepare golden bake spec");
+        assert_eq!(
+            prepared.image_ref,
+            super::format_cas_ref(&expected_digest),
+            "golden bake must rewrite raw path to real CAS digest instead of synthetic posix-base"
+        );
+        assert!(
+            rt.storage().has_local_blob(&expected_digest),
+            "imported golden base layer must exist in LayerStore CAS"
+        );
+
+        // Already-CAS refs pass through unchanged.
+        let passthrough = rt
+            .prepare_golden_bake_spec(&prepared)
+            .expect("cas passthrough");
+        assert_eq!(passthrough.image_ref, prepared.image_ref);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -163,6 +163,25 @@ impl FuseSession {
         *self.caps.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn close_all_session_resources(&self) {
+        let leaked_backings: Vec<i32> = {
+            let mut guard = self
+                .passthrough_backings
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.drain().map(|(_, id)| id).collect()
+        };
+        if let Some(ref binder) = self.passthrough_binder {
+            for backing_id in leaked_backings {
+                binder.close_backing(backing_id);
+            }
+        }
+        self.open_dirs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
     /// Processes a single raw FUSE kernel request frame and returns the raw
     /// response frame (`None` for fire-and-forget opcodes like `FUSE_FORGET`).
     #[must_use]
@@ -183,7 +202,11 @@ impl FuseSession {
         match hdr.opcode {
             opcode::FUSE_FORGET | opcode::FUSE_BATCH_FORGET => None,
             opcode::FUSE_INIT => Some(self.handle_init(hdr.unique, body)),
-            opcode::FUSE_DESTROY | opcode::FUSE_ACCESS => Some(encode_ok_reply(hdr.unique, &[])),
+            opcode::FUSE_DESTROY => {
+                self.close_all_session_resources();
+                Some(encode_ok_reply(hdr.unique, &[]))
+            }
+            opcode::FUSE_ACCESS => Some(encode_ok_reply(hdr.unique, &[])),
             opcode::FUSE_LOOKUP => Some(self.handle_lookup(hdr.unique, hdr.nodeid, body)),
             opcode::FUSE_GETATTR => Some(self.handle_getattr(hdr.unique, hdr.nodeid)),
             opcode::FUSE_SETATTR => Some(self.handle_setattr(hdr.unique, hdr.nodeid, body)),
@@ -658,6 +681,12 @@ impl FuseSession {
     }
 }
 
+impl Drop for FuseSession {
+    fn drop(&mut self) {
+        self.close_all_session_resources();
+    }
+}
+
 /// Encodes a successful `fuse_out_header` + payload.
 #[must_use]
 pub fn encode_ok_reply(unique: u64, payload: &[u8]) -> Vec<u8> {
@@ -999,6 +1028,99 @@ mod tests {
             },
         )
         .expect("FUSE_READ reply must fit inside MAX_VFS_VSOCK_FRAME_BYTES");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fuse_destroy_and_drop_close_all_open_passthrough_backings_and_dirs() {
+        struct TrackingPassthroughBinder {
+            next_id: AtomicI32,
+            closed: Mutex<Vec<i32>>,
+        }
+        impl PassthroughBinder for TrackingPassthroughBinder {
+            fn open_backing(&self, _path: &Path) -> Option<i32> {
+                Some(self.next_id.fetch_add(1, Ordering::SeqCst))
+            }
+            fn close_backing(&self, backing_id: i32) {
+                self.closed.lock().unwrap().push(backing_id);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "mabox-vfs-fuse-destroy-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let store = Arc::new(InMemoryObjectStore::new("https://oss.example.com", "b-dt"));
+        store.seed_object("doc.txt", b"hello".to_vec());
+        let cache =
+            Arc::new(TenantReadCache::new(VfsCacheConfig::new(root.join("cache"))).unwrap());
+        let engine = Arc::new(
+            MaboxVfsEngine::new(
+                VfsEngineOptions::new(
+                    "b-dt",
+                    "tenant-1",
+                    "/mnt/b-dt",
+                    root.join("stage"),
+                    1,
+                    ObjectStoreMountConfig {
+                        endpoint: "https://oss.example.com".to_owned(),
+                        bucket: "b-dt".to_owned(),
+                        ..ObjectStoreMountConfig::default()
+                    },
+                ),
+                store,
+                cache,
+            )
+            .unwrap(),
+        );
+        let binder = Arc::new(TrackingPassthroughBinder {
+            next_id: AtomicI32::new(10),
+            closed: Mutex::new(Vec::new()),
+        });
+        let session = FuseSession::new(engine, Some(binder.clone()));
+
+        let mut init_body = Vec::new();
+        push_u32(&mut init_body, 7);
+        push_u32(&mut init_body, 40);
+        push_u32(&mut init_body, 1024 * 1024);
+        let flags = init_flags::FUSE_INIT_EXT | init_flags::FUSE_PASSTHROUGH;
+        #[allow(clippy::cast_possible_truncation)]
+        push_u32(&mut init_body, (flags & 0xffff_ffff) as u32);
+        #[allow(clippy::cast_possible_truncation)]
+        push_u32(&mut init_body, (flags >> 32) as u32);
+        let _ = session.handle_frame(&make_req(opcode::FUSE_INIT, 1, 0, &init_body));
+
+        let lookup = session
+            .handle_frame(&make_req(opcode::FUSE_LOOKUP, 2, ROOT_INO, b"doc.txt\0"))
+            .unwrap();
+        let ino = read_u64(&lookup, FUSE_OUT_HEADER_LEN).unwrap();
+        let open = session
+            .handle_frame(&make_req(opcode::FUSE_OPEN, 3, ino, &[0_u8; 8]))
+            .unwrap();
+        let fh = read_u64(&open, FUSE_OUT_HEADER_LEN).unwrap();
+        let mut read_body = Vec::new();
+        push_u64(&mut read_body, fh);
+        push_u64(&mut read_body, 0);
+        push_u32(&mut read_body, 16);
+        let _ = session.handle_frame(&make_req(opcode::FUSE_READ, 4, ino, &read_body));
+        let _ = session.handle_frame(&make_req(opcode::FUSE_OPEN, 5, ino, &[0_u8; 8]));
+        let _ = session.handle_frame(&make_req(opcode::FUSE_OPENDIR, 6, ROOT_INO, &[]));
+        assert_eq!(session.passthrough_backings.lock().unwrap().len(), 1);
+        assert_eq!(session.open_dirs.lock().unwrap().len(), 1);
+
+        // FUSE_DESTROY must close all leaked passthrough backings and open_dirs.
+        let _ = session.handle_frame(&make_req(opcode::FUSE_DESTROY, 7, 0, &[]));
+        assert!(session.passthrough_backings.lock().unwrap().is_empty());
+        assert!(session.open_dirs.lock().unwrap().is_empty());
+        assert_eq!(*binder.closed.lock().unwrap(), vec![10]);
+
+        // Open another passthrough backing and drop the session without FUSE_RELEASE/FUSE_DESTROY.
+        let _ = session.handle_frame(&make_req(opcode::FUSE_OPEN, 8, ino, &[0_u8; 8]));
+        assert_eq!(session.passthrough_backings.lock().unwrap().len(), 1);
+        drop(session);
+        assert_eq!(*binder.closed.lock().unwrap(), vec![10, 11]);
 
         let _ = fs::remove_dir_all(&root);
     }

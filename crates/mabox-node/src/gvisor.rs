@@ -3786,8 +3786,6 @@ impl RuntimeControl for GVisorRuntime {
         };
         let upload_pending =
             !checkpoint.local_only && self.platform.async_cas().pending_count() > 0;
-        self.last_checkpoint_upload_pending
-            .insert(id.clone(), upload_pending);
 
         let meta = GVisorCheckpointMeta {
             source_sandbox,
@@ -3804,6 +3802,8 @@ impl RuntimeControl for GVisorRuntime {
             GVisorRuntimeError::InvalidBundle(format!("failed to encode checkpoint meta: {err}"))
         })?;
         fs::write(cp_dir.join("metadata.json"), meta_bytes)?;
+        self.last_checkpoint_upload_pending
+            .insert(id.clone(), upload_pending);
         self.last_telemetry.insert(
             id.clone(),
             SandboxTelemetrySnapshot {

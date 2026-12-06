@@ -22,6 +22,7 @@ use mabox_control::{
 #[cfg(test)]
 use mabox_core::SandboxState;
 use mabox_core::{IsolationClass, RuntimeCapability, SandboxSpec};
+use mabox_node::engine_kit::EngineHostPresetConfig;
 use mabox_node::{
     APPLE_MAX_CONCURRENT_MACOS_VMS, AppleVzRuntime, AppleVzRuntimeConfig, BalloonConfig,
     CloudRuntimePolicy, ContainerRuntime, ContainerRuntimeConfig, ControlTransport, CrunRuntime,
@@ -49,6 +50,7 @@ use mabox_storage::{
     S3ObjectStore,
 };
 use mabox_uffd::{DEFAULT_PREFETCH_PAGES, is_supported as uffd_is_supported};
+use mabox_vfs::{OutboundEndpointPolicy, SandboxVfsManager};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -412,7 +414,6 @@ impl ControlTransport for HttpControlTransport {
                     edge_tunnel_addrs: resp.edge_tunnel_addrs,
                     template_builds: resp.template_builds,
                     checkpoint_deletes: resp.checkpoint_deletes,
-                    volume_deletes: resp.volume_deletes,
                     exec_signals: resp.exec_signals,
                     data_rpcs: resp.data_rpcs,
                     artifact_prewarms: resp.artifact_prewarms,
@@ -524,15 +525,6 @@ impl ControlTransport for HttpControlTransport {
             registration_token: self.registration_token.clone(),
         };
         self.post_event_json("/v1/checkpoints/event".to_owned(), body)
-            .await
-    }
-
-    async fn post_volume_event(&self, event: mabox_control::VolumeSyncEvent) -> Result<(), String> {
-        let body = VolumeEventRequest {
-            event,
-            registration_token: self.registration_token.clone(),
-        };
-        self.post_event_json("/v1/volumes/event".to_owned(), body)
             .await
     }
 
@@ -849,9 +841,16 @@ fn build_control_backend_runtime(
             let initial_cpu = explicit_capacity_cpu.unwrap_or(physical_cpu);
             let platform = GVisorPlatform::parse(env::var("MABOX_GVISOR_PLATFORM").ok().as_deref())
                 .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
-            let network_mode =
-                GVisorNetworkMode::parse(env::var("MABOX_GVISOR_NETWORK").ok().as_deref())
-                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+            let default_network_mode = if cfg!(target_os = "linux") {
+                GVisorNetworkMode::Sandbox
+            } else {
+                GVisorNetworkMode::None
+            };
+            let network_mode = match env::var("MABOX_GVISOR_NETWORK") {
+                Ok(raw) if !raw.trim().is_empty() => GVisorNetworkMode::parse(Some(&raw))
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?,
+                _ => default_network_mode,
+            };
             let capacity_gpus = env::var("MABOX_CAPACITY_GPUS")
                 .ok()
                 .and_then(|v| v.trim().parse::<u32>().ok())
@@ -874,18 +873,73 @@ fn build_control_backend_runtime(
                     "1" | "true" | "yes"
                 )
             });
+            let cloud_only = env::var("MABOX_CLOUD_ONLY")
+                .is_ok_and(|value| value.eq_ignore_ascii_case("true"))
+                || env::var("MABOX_PROFILE").is_ok_and(|value| value.eq_ignore_ascii_case("cloud"));
+            let read_only_rootfs = env::var("MABOX_GVISOR_READ_ONLY_ROOTFS").is_ok_and(|raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                )
+            });
+            let use_overlayfs = env::var("MABOX_GVISOR_OVERLAYFS").map_or(true, |raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                )
+            });
+            let pull_remote_oci = env::var("MABOX_GVISOR_PULL_OCI").map_or(true, |raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                )
+            });
+            let run_oci_entrypoint = env::var("MABOX_GVISOR_RUN_OCI_ENTRYPOINT").is_ok_and(|raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                )
+            });
+            let host_settings = resolve_engine_host_settings(RuntimeBackendKind::GVisor)?;
             let mut cfg =
                 GVisorRuntimeConfig::new(runsc_bin, bundle_root, state_dir.join("gvisor"))
                     .with_capacity(initial_cpu, detected_mem)
-                    .with_gpus(capacity_gpus, gpu_devices);
+                    .with_gpus(capacity_gpus, gpu_devices)
+                    .with_network_mode(network_mode)
+                    .with_read_only_rootfs(read_only_rootfs)
+                    .with_overlayfs(use_overlayfs)
+                    .with_pull_remote_oci_images(pull_remote_oci)
+                    .with_run_oci_entrypoint(run_oci_entrypoint)
+                    .with_host_preset(host_settings.host_preset)
+                    .with_prefer_lazy_oci_vfs(host_settings.prefer_lazy_oci_vfs);
             if let Some(gpu_alloc) = shared_nvidia_gpus {
                 cfg = cfg.with_shared_gpu_allocator(gpu_alloc);
             }
+            if let Some(slots) = host_settings.net_prewarm_slots {
+                cfg = cfg.with_net_prewarm_slots(slots);
+            }
+            if let Some(pin) = host_settings.pin_physical_cores {
+                cfg = cfg.with_pin_physical_cores(pin);
+            }
+            if let Some(pct) = host_settings.cgroup_memory_high_pct {
+                cfg = cfg.with_cgroup_memory_high_pct(pct);
+            }
+            if let Ok(vfs_mgr) =
+                SandboxVfsManager::new(state_dir.join("vfs"), OutboundEndpointPolicy::from_env())
+            {
+                cfg = cfg.with_vfs_manager(Arc::new(vfs_mgr));
+            }
             cfg.platform = platform;
-            cfg.network_mode = network_mode;
             cfg.capacity_cpu_millicores = capacity_cpu_millicores;
+            cfg.local_dev = !cloud_only;
             if nvproxy_env {
                 cfg.nvproxy = true;
+            }
+            if let Some(pause_bin) = env::var_os("MABOX_PAUSE_BIN").filter(|v| !v.is_empty()) {
+                cfg = cfg.with_pause_bin(PathBuf::from(pause_bin));
+            }
+            if let Some(storage) = shared_storage {
+                cfg = cfg.with_storage(storage);
             }
             cfg.default_rootfs_dir = env::var_os("MABOX_ROOTFS_DIR")
                 .map(PathBuf::from)
@@ -893,17 +947,23 @@ fn build_control_backend_runtime(
             cfg.profiles = profiles.clone();
             if emit_banner {
                 eprintln!(
-                    "mabox-node-agent control transport ready runtime=gvisor platform={} network={} nvproxy={} gpus={} node_id={node_id} pool={node_pool} endpoint={control_endpoint} capacity_cpu={initial_cpu} capacity_memory_mib={detected_mem}",
+                    "mabox-node-agent control transport ready runtime=gvisor preset={} platform={} network={} overlayfs={} pull_oci={} ro_rootfs={} nvproxy={} gpus={} cpu_ratio={} mem_ratio={} node_id={node_id} pool={node_pool} endpoint={control_endpoint} capacity_cpu={initial_cpu} capacity_memory_mib={detected_mem}",
+                    host_settings.host_preset.as_str(),
                     platform.as_str(),
                     network_mode.as_str(),
+                    cfg.use_overlayfs,
+                    cfg.pull_remote_oci_images,
+                    cfg.read_only_rootfs,
                     cfg.nvproxy,
                     capacity_gpus,
+                    host_settings.overcommit.cpu_ratio,
+                    host_settings.overcommit.memory_ratio,
                 );
             }
             Ok((
                 ManagedRuntime::GVisor(Box::new(GVisorRuntime::new(cfg))),
                 profiles,
-                OvercommitConfig::default(),
+                host_settings.overcommit,
                 Some(detected_mem),
             ))
         }
@@ -937,20 +997,99 @@ fn build_control_backend_runtime(
                 .is_ok_and(|value| value.eq_ignore_ascii_case("true"))
                 || env::var("MABOX_PROFILE").is_ok_and(|value| value.eq_ignore_ascii_case("cloud"));
             cfg.local_dev = !cloud_only;
+            // Production general-OCI / CI / HTTP Serverless defaults (ADR-016):
+            // writable overlayfs upperdir, remote OCI pull via mabox-oci, executable /tmp
+            // for CI toolchains, and veth+nftables networking with mandatory IMDS blocking.
+            let read_only_rootfs = env::var("MABOX_CRUN_READ_ONLY_ROOTFS").is_ok_and(|raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                )
+            });
+            let use_overlayfs = env::var("MABOX_CRUN_OVERLAYFS").map_or(true, |raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                )
+            });
+            let allow_tmp_exec =
+                env::var("MABOX_CRUN_ALLOW_TMP_EXEC").map_or(!read_only_rootfs, |raw| {
+                    matches!(
+                        raw.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes"
+                    )
+                });
+            let pull_remote_oci = env::var("MABOX_CRUN_PULL_OCI").map_or(true, |raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                )
+            });
+            let run_oci_entrypoint = env::var("MABOX_CRUN_RUN_OCI_ENTRYPOINT").is_ok_and(|raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                )
+            });
+            let default_net_mode = if cfg!(target_os = "linux") {
+                mabox_node::CrunNetworkMode::VethNftables
+            } else {
+                mabox_node::CrunNetworkMode::Airgapped
+            };
+            let network_mode = match env::var("MABOX_CRUN_NETWORK_MODE") {
+                Ok(raw) if !raw.trim().is_empty() => mabox_node::CrunNetworkMode::parse(Some(&raw))
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?,
+                _ => default_net_mode,
+            };
+            let host_settings = resolve_engine_host_settings(RuntimeBackendKind::Crun)?;
+            cfg = cfg
+                .with_read_only_rootfs(read_only_rootfs)
+                .with_overlayfs(use_overlayfs)
+                .with_allow_tmp_exec(allow_tmp_exec)
+                .with_pull_remote_oci_images(pull_remote_oci)
+                .with_run_oci_entrypoint(run_oci_entrypoint)
+                .with_network_mode(network_mode)
+                .with_host_preset(host_settings.host_preset)
+                .with_prefer_lazy_oci_vfs(host_settings.prefer_lazy_oci_vfs);
+            if let Some(slots) = host_settings.net_prewarm_slots {
+                cfg = cfg.with_net_prewarm_slots(slots);
+            }
+            if let Some(pin) = host_settings.pin_physical_cores {
+                cfg = cfg.with_pin_physical_cores(pin);
+            }
+            if let Some(pct) = host_settings.cgroup_memory_high_pct {
+                cfg = cfg.with_cgroup_memory_high_pct(pct);
+            }
+            if let Ok(vfs_mgr) =
+                SandboxVfsManager::new(state_dir.join("vfs"), OutboundEndpointPolicy::from_env())
+            {
+                cfg = cfg.with_vfs_manager(Arc::new(vfs_mgr));
+            }
+            if let Some(pause_bin) = env::var_os("MABOX_PAUSE_BIN").filter(|v| !v.is_empty()) {
+                cfg = cfg.with_pause_bin(PathBuf::from(pause_bin));
+            }
             if let Some(storage) = shared_storage {
                 cfg.storage = storage;
             }
             if emit_banner {
                 eprintln!(
-                    "mabox-node-agent control transport ready runtime=crun seccomp={} ro_rootfs={} trusted_tenant_scope={:?} node_id={node_id} pool={node_pool} endpoint={control_endpoint} capacity_memory_mib={detected_mem}",
-                    cfg.enable_seccomp, cfg.read_only_rootfs, cfg.trusted_tenant_scope,
+                    "mabox-node-agent control transport ready runtime=crun preset={} seccomp={} ro_rootfs={} overlayfs={} net={} pull_oci={} cpu_ratio={} mem_ratio={} trusted_tenant_scope={:?} node_id={node_id} pool={node_pool} endpoint={control_endpoint} capacity_memory_mib={detected_mem}",
+                    host_settings.host_preset.as_str(),
+                    cfg.enable_seccomp,
+                    cfg.read_only_rootfs,
+                    cfg.use_overlayfs,
+                    cfg.network_mode.as_str(),
+                    cfg.pull_remote_oci_images,
+                    host_settings.overcommit.cpu_ratio,
+                    host_settings.overcommit.memory_ratio,
+                    cfg.trusted_tenant_scope,
                 );
             }
             let runtime = CrunRuntime::new(cfg)?;
             Ok((
                 ManagedRuntime::Crun(Box::new(runtime)),
                 profiles,
-                OvercommitConfig::default(),
+                host_settings.overcommit,
                 Some(detected_mem),
             ))
         }
@@ -975,7 +1114,39 @@ fn build_control_backend_runtime(
             } else {
                 IsolateEngineKind::Wasmtime
             };
-            let mut cfg = IsolateRuntimeConfig::new(state_dir.join("isolate"), engine);
+            let precompile_wasm = env::var("MABOX_ISOLATE_PRECOMPILE").map_or(true, |raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                )
+            });
+            let pull_remote_oci = env::var("MABOX_ISOLATE_PULL_OCI").map_or(true, |raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                )
+            });
+            let readiness_ms = env::var("MABOX_ISOLATE_READINESS_TIMEOUT_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(5_000);
+            let readiness_timeout = (readiness_ms > 0).then(|| Duration::from_millis(readiness_ms));
+            let isolate_user_id = env::var("MABOX_ISOLATE_RUN_AS_UID")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok());
+            let isolate_group_id = env::var("MABOX_ISOLATE_RUN_AS_GID")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok());
+            let host_settings = resolve_engine_host_settings(RuntimeBackendKind::Isolate)?;
+            let mut cfg = IsolateRuntimeConfig::new(state_dir.join("isolate"), engine)
+                .with_precompile_wasm(precompile_wasm)
+                .with_pull_remote_oci_images(pull_remote_oci)
+                .with_readiness_timeout(readiness_timeout)
+                .with_run_as_uid_gid(isolate_user_id, isolate_group_id)
+                .with_host_preset(host_settings.host_preset);
+            if let Some(pin) = host_settings.pin_physical_cores {
+                cfg = cfg.with_pin_physical_cores(pin);
+            }
             if let Some(bin) = env::var_os("MABOX_WASMTIME_BIN") {
                 cfg = cfg.with_wasmtime_bin(PathBuf::from(bin));
             }
@@ -987,8 +1158,16 @@ fn build_control_backend_runtime(
             }
             if emit_banner {
                 eprintln!(
-                    "mabox-node-agent control transport ready runtime=isolate engine={} per_tenant_process={} node_id={node_id} pool={node_pool} endpoint={control_endpoint} capacity_memory_mib={detected_mem}",
+                    "mabox-node-agent control transport ready runtime=isolate preset={} engine={} precompile={} pull_oci={} readiness_ms={} cpu_ratio={} mem_ratio={} run_as_uid={:?} run_as_gid={:?} per_tenant_process={} node_id={node_id} pool={node_pool} endpoint={control_endpoint} capacity_memory_mib={detected_mem}",
+                    host_settings.host_preset.as_str(),
                     engine.as_str(),
+                    cfg.precompile_wasm,
+                    cfg.pull_remote_oci_images,
+                    readiness_ms,
+                    host_settings.overcommit.cpu_ratio,
+                    host_settings.overcommit.memory_ratio,
+                    cfg.run_as_uid,
+                    cfg.run_as_gid,
                     cfg.require_per_tenant_process_isolation,
                 );
             }
@@ -996,7 +1175,7 @@ fn build_control_backend_runtime(
             Ok((
                 ManagedRuntime::Isolate(Box::new(runtime)),
                 profiles,
-                OvercommitConfig::default(),
+                host_settings.overcommit,
                 Some(detected_mem),
             ))
         }
@@ -1939,8 +2118,6 @@ struct NodePollResponse {
     #[serde(default)]
     checkpoint_deletes: Vec<mabox_control::NodeCheckpointDeleteDispatch>,
     #[serde(default)]
-    volume_deletes: Vec<mabox_control::NodeVolumeDeleteDispatch>,
-    #[serde(default)]
     exec_signals: Vec<mabox_control::NodeExecSignalDispatch>,
     #[serde(default)]
     data_rpcs: Vec<mabox_control::NodeDataRpcDispatch>,
@@ -1967,14 +2144,6 @@ struct ExecSignalEventPostRequest {
 #[derive(Debug, Serialize)]
 struct DataRpcCompletePostRequest {
     result: mabox_control::DataRpcResultPayload,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    registration_token: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-struct VolumeEventRequest {
-    #[serde(flatten)]
-    event: mabox_control::VolumeSyncEvent,
     #[serde(skip_serializing_if = "Option::is_none")]
     registration_token: Option<String>,
 }
@@ -3032,6 +3201,98 @@ fn parse_huge_pages_env(
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ResolvedEngineHostSettings {
+    host_preset: HostPreset,
+    overcommit: OvercommitConfig,
+    pin_physical_cores: Option<bool>,
+    net_prewarm_slots: Option<usize>,
+    cgroup_memory_high_pct: Option<u8>,
+    prefer_lazy_oci_vfs: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_engine_host_settings_from_values(
+    backend: RuntimeBackendKind,
+    host_preset: HostPreset,
+    cpu_ratio: Option<&str>,
+    memory_ratio: Option<&str>,
+    reserve_mib: Option<&str>,
+    max_util_pct: Option<&str>,
+    max_cpu_util_pct: Option<&str>,
+    pin_physical_cores: Option<&str>,
+    net_prewarm_slots: Option<&str>,
+    cgroup_memory_high_pct: Option<&str>,
+    lazy_oci_vfs: Option<&str>,
+) -> ResolvedEngineHostSettings {
+    let base = EngineHostPresetConfig::resolve(backend, host_preset);
+    let mut overcommit = base.overcommit;
+    if cpu_ratio.is_some() {
+        overcommit.cpu_ratio = parse_overcommit_ratio(cpu_ratio, overcommit.cpu_ratio);
+    }
+    if memory_ratio.is_some() {
+        overcommit.memory_ratio = parse_overcommit_ratio(memory_ratio, overcommit.memory_ratio);
+    }
+    if let Some(reserve) = reserve_mib.and_then(|v| v.trim().parse::<u64>().ok()) {
+        overcommit.host_memory_reserve_mib = reserve;
+    }
+    if let Some(pct) = max_util_pct.and_then(|v| v.trim().parse::<u8>().ok()) {
+        overcommit.max_host_memory_utilization_pct = pct.min(99);
+    }
+    if let Some(pct) = max_cpu_util_pct.and_then(|v| v.trim().parse::<u8>().ok()) {
+        overcommit.max_host_cpu_utilization_pct = pct.min(99);
+    }
+    let pin_override = pin_physical_cores.and_then(|raw| {
+        let lower = raw.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "1" | "true" | "yes" => Some(true),
+            "0" | "false" | "no" => Some(false),
+            _ => None,
+        }
+    });
+    let prewarm_override = net_prewarm_slots.and_then(|v| v.trim().parse::<usize>().ok());
+    let mem_high_override =
+        cgroup_memory_high_pct.and_then(|v| v.trim().parse::<u8>().ok().map(|p| p.min(99)));
+    let prefer_lazy_oci_vfs = lazy_oci_vfs.is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    });
+    ResolvedEngineHostSettings {
+        host_preset,
+        overcommit,
+        pin_physical_cores: pin_override,
+        net_prewarm_slots: prewarm_override,
+        cgroup_memory_high_pct: mem_high_override,
+        prefer_lazy_oci_vfs,
+    }
+}
+
+fn resolve_engine_host_settings(
+    backend: RuntimeBackendKind,
+) -> Result<ResolvedEngineHostSettings, Box<dyn std::error::Error>> {
+    let host_preset =
+        HostPreset::from_env().map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+    Ok(resolve_engine_host_settings_from_values(
+        backend,
+        host_preset,
+        env::var("MABOX_CPU_OVERCOMMIT_RATIO").ok().as_deref(),
+        env::var("MABOX_MEMORY_OVERCOMMIT_RATIO").ok().as_deref(),
+        env::var("MABOX_HOST_MEMORY_RESERVE_MIB").ok().as_deref(),
+        env::var("MABOX_MAX_HOST_MEMORY_UTILIZATION_PCT")
+            .ok()
+            .as_deref(),
+        env::var("MABOX_MAX_HOST_CPU_UTILIZATION_PCT")
+            .ok()
+            .as_deref(),
+        env::var("MABOX_PIN_PHYSICAL_CORES").ok().as_deref(),
+        env::var("MABOX_NET_PREWARM_SLOTS").ok().as_deref(),
+        env::var("MABOX_CGROUP_MEMORY_HIGH_PCT").ok().as_deref(),
+        env::var("MABOX_LAZY_OCI_VFS").ok().as_deref(),
+    ))
+}
+
 fn parse_overcommit_config(
     preset: HostPreset,
     cpu_ratio: Option<&str>,
@@ -3149,8 +3410,6 @@ fn runtime_config(
     config.storage_config = mabox_node::layer_store_config_from_env_for_path(&config.state_dir);
     config.tap_network = mabox_node::TapNetworkConfig::from_env()
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
-    config.async_volume_sync =
-        parse_bool_env_default(env::var("MABOX_ASYNC_VOLUME_SYNC").ok().as_deref(), false);
     config.pin_physical_cores = parse_bool_env_default(
         env::var("MABOX_PIN_PHYSICAL_CORES").ok().as_deref(),
         preset_defaults.pin_physical_cores,
@@ -3386,10 +3645,19 @@ fn validate_cloud_image_ref(
         "macos" | "macos://default"
     );
     let allowed_dir = mabox_control::is_path_in_allowed_rootfs_dirs(image_ref, allowed_rootfs_dirs);
+    let oci_capable_runtime = env::var("MABOX_RUNTIME").is_ok_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "crun" | "gvisor" | "isolate" | "wasmtime" | "workerd"
+        )
+    });
+    let allowed_remote_oci =
+        oci_capable_runtime && mabox_control::is_valid_cloud_remote_oci_image_ref(image_ref);
     if image_ref == expected
         || profile_rootfs.is_some_and(|allowed| image_ref == allowed)
         || allowed_controlled_macos
         || allowed_dir
+        || allowed_remote_oci
     {
         return Ok(());
     }
@@ -3905,7 +4173,7 @@ fn build_template_cli() -> Result<(), Box<dyn std::error::Error>> {
 fn print_help() {
     println!(
         "mabox-node-agent\n\n  preflight            Check mandatory Firecracker host capabilities\n  probe                Report Firecracker and local container capabilities as JSON\n  serve-stdio          Apply newline-delimited JSON commands\n  serve-framed-stdio   Apply length-delimited native node frames\n  serve-tcp            Listen for length-delimited native node frames\n  serve-control        Poll the native control server and apply commands\n  bake-golden          Cold-boot baseline VM, bake read-only Golden Snapshot, emit RuntimeProfile JSON\n\nEnvironment for serve modes\n  MABOX_RUNTIME (default firecracker; local non-cloud serve-control also accepts auto, container, in-memory)\n  MABOX_CONTAINER_ENGINE (optional docker or podman executable for container runtime)\n  MABOX_LOCAL_DEFAULT_IMAGE (default alpine:3.20 when mapping /rootfs.ext4 in container runtime)\n  MABOX_FIRECRACKER_BIN\n  MABOX_KERNEL_IMAGE\n  MABOX_STATE_DIR (default /var/lib/mabox)\n  MABOX_NODE_ADDR (serve-tcp default 0.0.0.0:9090)\n  MABOX_CONTROL_ENDPOINT (serve-control, http://host:port)\n  MABOX_NODE_ID (serve-control default node-agent)\n  MABOX_CAPACITY_MEMORY_MIB (auto-detected from /proc/meminfo when unset)\n  MABOX_CONTROL_POLL_MS (serve-control base poll interval, default 500)\n  MABOX_CONTROL_IDLE_POLL_MAX_MS (serve-control adaptive idle backoff cap, default 5000)\n  MABOX_CONTROL_LONG_POLL_MS (long-poll wait_ms sent to control server, default 25000; set 0 for scale-to-zero idle backoff)\n  MABOX_CONTROL_ACTIVE_LONG_POLL_MS (adaptive long-poll wait_ms while sandboxes are running when MABOX_CONTROL_LONG_POLL_MS=0, default 25000; 0 disables)\n  MABOX_CONTROL_ACTIVE_GRACE_MS (grace window before reverting to idle backoff after last active sandbox, default 60000)\n  MABOX_NODE_SHARDS (consistent-hash shard count, auto-derived as (nproc/6).clamp(4,32) when unset)\n  MABOX_NODE_CONCURRENCY (lifecycle concurrency budget, auto-derived as (nproc/2).clamp(8,64) when unset)\n  MABOX_HOST_PRESET (semantic host preset: balanced [default], agent-density, or ci-dedicated; explicit env vars override preset defaults)\n  MABOX_HUGE_PAGES (optional host default hugetlbfs setting: none or 2M; defaults to 2M under ci-dedicated)\n  MABOX_LOCAL_GC_INTERVAL_SECS (periodic local LayerStore GC interval, default 600; 0 disables)\n  MABOX_HOT_CACHE_MIB (node-local hot CAS cache capacity in MiB, auto-derived as min(25% avail disk, 32 GiB) when unset)\n  MABOX_WARM_CACHE_MIB (node-local warm CAS cache capacity in MiB, auto-derived as min(50% avail disk, 96 GiB) when unset)\n  MABOX_CHECKPOINT_TIMING (emit checkpoint phase timings when set)\n  MABOX_OBJECT_STORE_COMPRESSION (set false or none to disable zstd transport)\n  MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES (default 4096)\n  MABOX_OBJECT_STORE_COMPRESSION_LEVEL (default 3)\n  MABOX_OBJECT_STORE_PRECOMPRESS_IMPORT (opt in to prepared zstd during CAS import)\n  MABOX_INCREMENTAL_SNAPSHOTS (Firecracker diff snapshots after the first full snapshot, default true)\n  MABOX_EVICT_ON_PAUSE (terminate paused VM and delete local disk after checkpoint commit, default false)\n  MABOX_UFFD_LAZY_MEMORY (serve restored VM memory lazily via built-in userfaultfd server when supported, default true)\n  MABOX_PREFER_SHARED_LOCAL_MEMORY (map local full/Golden Snapshot memory via MAP_PRIVATE File page-cache sharing across VMs instead of private UFFDIO_COPY pages, default true)\n  MABOX_UFFD_PREFETCH_PAGES (contiguous pages prefetched per UFFD fault, default 16, range 1..=64)\n  MABOX_CHUNKED_LAZY_MEMORY (publish seekable 256 KiB chunked memory blobs for cross-node Range-GET UFFD, default true)\n  MABOX_CHUNKED_LAZY_ROOTFS (publish seekable 256 KiB chunked rootfs indices for cross-node ublk lazy rootfs, default true with remote storage)\n  MABOX_UBLK_LAZY_ROOTFS (mount remote chunked rootfs via Linux /dev/ublkb<id> CoW without full rootfs download on cold nodes, default true with remote storage)\n  MABOX_REMOTE_PREFETCH_CHUNKS (logical look-ahead chunks coalesced per cold-node Range-GET miss, default 16)
-  MABOX_REMOTE_EAGER_PREFETCH_MIB (compressed MiB eagerly streamed in parallel during cold-node remote lazy restore, default 64; 0 disables)\n  MABOX_MAX_MEMORY_LAYERS (max incremental memory layers before automatic compaction, default 8; 0 or none disables)\n  MABOX_CPU_OVERCOMMIT_RATIO (CPU oversubscription multiplier >= 1.0, default 1.0)\n  MABOX_MEMORY_OVERCOMMIT_RATIO (memory oversubscription multiplier >= 1.0, default 1.0)\n  MABOX_MEMORY_RESERVE_MIB (physical host RAM reserved before memory overcommit, default 512)\n  MABOX_MEMORY_MAX_UTILIZATION_PCT (hard physical RAM watermark 1..=99 that soft-cordons and rejects launches; default 85 when memory overcommit > 1.0)\n  MABOX_CPU_MAX_UTILIZATION_PCT (optional hard physical CPU watermark 1..=99 that locally soft-cordons capacity to 0; default 0 = governed by control-plane scheduler/autoscaler)\n  MABOX_BALLOON_RECLAIM_THRESHOLD_PCT (soft physical RAM watermark 1..=99 that proactively inflates virtio-balloon; default 75 when memory overcommit > 1.0)\n  MABOX_PROXY_AUDIT (emit built-in vsock egress proxy JSON audit events when set)\n  MABOX_PROFILES_JSON (optional JSON overlay of workload trimming RuntimeProfile entries)\n  MABOX_BALLOON_MIB (optional Firecracker virtio-balloon target size in MiB)\n  MABOX_FREE_PAGE_REPORTING (enable virtio-balloon free page reporting when true)\n  MABOX_LAZY_MEMORY_SOCKET (optional node-local shared ublk provider socket)\n  MABOX_LAZY_MEMORY_TIMEOUT_MS (lazy provider request timeout, default 1000)\n  MABOX_TLS_CERT_FILE / MABOX_TLS_KEY_FILE / MABOX_TLS_CLIENT_CA_FILE (native rustls TLS/mTLS for serve-tcp)\n  MABOX_TLS_CA_FILE / MABOX_TLS_CLIENT_CERT_FILE / MABOX_TLS_CLIENT_KEY_FILE (native rustls TLS/mTLS client for serve-control)\n  MABOX_TAP_NETWORKING (enable built-in virtio-net/TAP + nftables L3 CIDR firewalling when true; default false/air-gapped)\n  MABOX_TAP_SUBNET / MABOX_TAP_DNS / MABOX_TAP_UPSTREAM_IFACE / MABOX_TAP_MTU / MABOX_TAP_NAT / MABOX_TAP_RX_RATE_MIB_S / MABOX_TAP_TX_RATE_MIB_S\n  MABOX_ASYNC_VOLUME_SYNC (stage durable RW volume locally via CoW rename and publish CAS asynchronously; default false, enabled per-profile on ci-runner)\n  MABOX_PIN_PHYSICAL_CORES (pin Firecracker vCPUs onto distinct physical host CPU cores tpc=1 and set smt=false; default false)\n  MABOX_PREEMPTION_PROBES (cloud-agnostic preemption probe list: comma-separated file,gcp,aws,azure,http or auto)\n  MABOX_PREEMPTING_FILE / MABOX_PREEMPTION_HTTP_URL / MABOX_PREEMPTION_HTTP_HEADER / MABOX_GCP_PREEMPTION_PROBE / MABOX_AWS_PREEMPTION_PROBE / MABOX_AZURE_PREEMPTION_PROBE\n  MABOX_PEER_LISTEN_ADDR / MABOX_PEER_ADVERTISE_ADDR / MABOX_PEER_AUTH_TOKEN / MABOX_PEER_MAX_CONCURRENCY / MABOX_PEER_MAX_BANDWIDTH_MIB_S / MABOX_PEER_TLS_* (authenticated read-only intra-cluster Peer CAS server & 3-tier fallback)\n  MABOX_DRAIN_STRATEGY (peer | remote | destroy; default remote when MABOX_SHUTDOWN_CHECKPOINT=true else destroy)\n  MABOX_DRAIN_HANDOFF_TIMEOUT_SECS (grace window for peer-based drain handoff before fallback, default 30)\n  MABOX_DRAIN_CONCURRENCY (bounded parallel shard drain concurrency on shutdown/preemption, default 8, range 1..=64)"
+  MABOX_REMOTE_EAGER_PREFETCH_MIB (compressed MiB eagerly streamed in parallel during cold-node remote lazy restore, default 64; 0 disables)\n  MABOX_MAX_MEMORY_LAYERS (max incremental memory layers before automatic compaction, default 8; 0 or none disables)\n  MABOX_CPU_OVERCOMMIT_RATIO (CPU oversubscription multiplier >= 1.0, default 1.0)\n  MABOX_MEMORY_OVERCOMMIT_RATIO (memory oversubscription multiplier >= 1.0, default 1.0)\n  MABOX_MEMORY_RESERVE_MIB (physical host RAM reserved before memory overcommit, default 512)\n  MABOX_MEMORY_MAX_UTILIZATION_PCT (hard physical RAM watermark 1..=99 that soft-cordons and rejects launches; default 85 when memory overcommit > 1.0)\n  MABOX_CPU_MAX_UTILIZATION_PCT (optional hard physical CPU watermark 1..=99 that locally soft-cordons capacity to 0; default 0 = governed by control-plane scheduler/autoscaler)\n  MABOX_BALLOON_RECLAIM_THRESHOLD_PCT (soft physical RAM watermark 1..=99 that proactively inflates virtio-balloon; default 75 when memory overcommit > 1.0)\n  MABOX_PROXY_AUDIT (emit built-in vsock egress proxy JSON audit events when set)\n  MABOX_PROFILES_JSON (optional JSON overlay of workload trimming RuntimeProfile entries)\n  MABOX_BALLOON_MIB (optional Firecracker virtio-balloon target size in MiB)\n  MABOX_FREE_PAGE_REPORTING (enable virtio-balloon free page reporting when true)\n  MABOX_LAZY_MEMORY_SOCKET (optional node-local shared ublk provider socket)\n  MABOX_LAZY_MEMORY_TIMEOUT_MS (lazy provider request timeout, default 1000)\n  MABOX_TLS_CERT_FILE / MABOX_TLS_KEY_FILE / MABOX_TLS_CLIENT_CA_FILE (native rustls TLS/mTLS for serve-tcp)\n  MABOX_TLS_CA_FILE / MABOX_TLS_CLIENT_CERT_FILE / MABOX_TLS_CLIENT_KEY_FILE (native rustls TLS/mTLS client for serve-control)\n  MABOX_TAP_NETWORKING (enable built-in virtio-net/TAP + nftables L3 CIDR firewalling when true; default false/air-gapped)\n  MABOX_TAP_SUBNET / MABOX_TAP_DNS / MABOX_TAP_UPSTREAM_IFACE / MABOX_TAP_MTU / MABOX_TAP_NAT / MABOX_TAP_RX_RATE_MIB_S / MABOX_TAP_TX_RATE_MIB_S\n  MABOX_PIN_PHYSICAL_CORES (pin Firecracker vCPUs onto distinct physical host CPU cores tpc=1 and set smt=false; default false)\n  MABOX_PREEMPTION_PROBES (cloud-agnostic preemption probe list: comma-separated file,gcp,aws,azure,http or auto)\n  MABOX_PREEMPTING_FILE / MABOX_PREEMPTION_HTTP_URL / MABOX_PREEMPTION_HTTP_HEADER / MABOX_GCP_PREEMPTION_PROBE / MABOX_AWS_PREEMPTION_PROBE / MABOX_AZURE_PREEMPTION_PROBE\n  MABOX_PEER_LISTEN_ADDR / MABOX_PEER_ADVERTISE_ADDR / MABOX_PEER_AUTH_TOKEN / MABOX_PEER_MAX_CONCURRENCY / MABOX_PEER_MAX_BANDWIDTH_MIB_S / MABOX_PEER_TLS_* (authenticated read-only intra-cluster Peer CAS server & 3-tier fallback)\n  MABOX_DRAIN_STRATEGY (peer | remote | destroy; default remote when MABOX_SHUTDOWN_CHECKPOINT=true else destroy)\n  MABOX_DRAIN_HANDOFF_TIMEOUT_SECS (grace window for peer-based drain handoff before fallback, default 30)\n  MABOX_DRAIN_CONCURRENCY (bounded parallel shard drain concurrency on shutdown/preemption, default 8, range 1..=64)"
     );
 }
 
@@ -4701,5 +4969,49 @@ MemAvailable:   12000000 kB
         )
         .expect("v_new must rebind metrics port immediately after handover listener release");
         drop(rebound);
+    }
+
+    #[test]
+    fn engine_host_settings_inherit_semantic_presets_and_honor_explicit_overrides() {
+        let gv_density = super::resolve_engine_host_settings_from_values(
+            super::RuntimeBackendKind::GVisor,
+            HostPreset::AgentDensity,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!((gv_density.overcommit.cpu_ratio - 3.0).abs() < f64::EPSILON);
+        assert!((gv_density.overcommit.memory_ratio - 2.0).abs() < f64::EPSILON);
+        assert!(gv_density.pin_physical_cores.is_none());
+        assert!(!gv_density.prefer_lazy_oci_vfs);
+
+        let crun_override = super::resolve_engine_host_settings_from_values(
+            super::RuntimeBackendKind::Crun,
+            HostPreset::Balanced,
+            Some("4.0"),
+            Some("1.75"),
+            Some("1024"),
+            Some("88"),
+            Some("92"),
+            Some("true"),
+            Some("12"),
+            Some("78"),
+            Some("true"),
+        );
+        assert!((crun_override.overcommit.cpu_ratio - 4.0).abs() < f64::EPSILON);
+        assert!((crun_override.overcommit.memory_ratio - 1.75).abs() < f64::EPSILON);
+        assert_eq!(crun_override.overcommit.host_memory_reserve_mib, 1024);
+        assert_eq!(crun_override.overcommit.max_host_memory_utilization_pct, 88);
+        assert_eq!(crun_override.overcommit.max_host_cpu_utilization_pct, 92);
+        assert_eq!(crun_override.pin_physical_cores, Some(true));
+        assert_eq!(crun_override.net_prewarm_slots, Some(12));
+        assert_eq!(crun_override.cgroup_memory_high_pct, Some(78));
+        assert!(crun_override.prefer_lazy_oci_vfs);
     }
 }

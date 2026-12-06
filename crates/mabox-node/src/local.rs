@@ -985,11 +985,6 @@ impl InMemoryRuntime {
         scoped || bare
     }
 
-    /// Removes one persistent volume entry from the in-memory runtime (no-op).
-    pub const fn remove_volume(&mut self, _volume_id: &str) -> bool {
-        true
-    }
-
     /// Returns whether a checkpoint is currently present in the in-memory runtime.
     #[must_use]
     pub fn has_checkpoint(&self, source_sandbox: &str, checkpoint_id: &str) -> bool {

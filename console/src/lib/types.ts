@@ -28,7 +28,7 @@ export interface SecretBinding {
   secret_ref: string;
 }
 
-export type MountKind = "host_path" | "memory" | "shadow" | "volume";
+export type MountKind = "host_path" | "memory" | "shadow";
 export type MountWriteMode = "read_write" | "read_only" | "ephemeral";
 
 export interface MountSpec {
@@ -39,8 +39,6 @@ export interface MountSpec {
   kind?: MountKind;
   write_mode?: MountWriteMode;
   hide_paths?: string[];
-  volume_size_mib?: number;
-  volume_digest?: string;
 }
 
 export interface AutopausePolicy {
@@ -275,7 +273,6 @@ export interface RuntimeProfileView {
   huge_pages?: "none" | "2m" | null;
   disk_bandwidth_mib_s?: number | null;
   disk_iops_limit?: number | null;
-  async_volume_sync?: boolean | null;
   pin_physical_cores?: boolean | null;
   required_capabilities: string[];
 }
@@ -345,29 +342,6 @@ export interface CheckpointRecord {
   compat_class_id?: string | null;
   created_unix_ms: number;
   deleted_unix_ms?: number | null;
-  error?: string | null;
-}
-
-export type VolumeStatus = "available" | "attached" | "deleting";
-
-export interface VolumeAttachment {
-  sandbox: string;
-  mount_path: string;
-  read_only: boolean;
-  ephemeral?: boolean;
-  attached_unix_ms: number;
-}
-
-export interface VolumeRecord {
-  tenant: string;
-  volume_id: string;
-  size_mib: number;
-  pool?: string;
-  status: VolumeStatus;
-  storage_digest?: string | null;
-  attachments?: VolumeAttachment[];
-  created_unix_ms: number;
-  updated_unix_ms: number;
   error?: string | null;
 }
 
@@ -581,7 +555,6 @@ export interface ControlState {
   audit_events?: AuditEvent[];
   templates?: TemplateRecord[];
   checkpoints?: CheckpointRecord[];
-  volumes?: VolumeRecord[];
   releases?: ReleaseManifest[];
   rollouts?: RolloutRecord[];
 }

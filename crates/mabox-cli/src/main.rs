@@ -276,10 +276,6 @@ async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
             cmd_snapshot(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
         }
-        "volume" | "volumes" => {
-            cmd_volume(&mut globals, args).await?;
-            Ok(ExitCode::SUCCESS)
-        }
         "key" | "keys" => {
             cmd_key(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
@@ -2193,298 +2189,6 @@ async fn wait_for_checkpoint_deleted(
                 if val["status"].as_str() != Some("deleting") {
                     return Err(format!(
                         "checkpoint {sandbox}:{checkpoint_id} deletion aborted (status={})",
-                        val["status"].as_str().unwrap_or("unknown")
-                    ));
-                }
-            }
-            Err(err) if err.to_string().contains("404") => {
-                resp["deleted"] = json!(true);
-                resp["status"] = json!("deleted");
-                break;
-            }
-            Err(err) => return Err(err.to_string()),
-        }
-    }
-    Ok(resp)
-}
-
-async fn cmd_volume(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
-    let Some((subcmd, rest)) = args.split_first() else {
-        print_volume_help();
-        return Ok(());
-    };
-    match subcmd.as_str() {
-        "create" => cmd_volume_create(globals, rest).await,
-        "ls" | "list" => cmd_volume_ls(globals, rest).await,
-        "inspect" | "get" => cmd_volume_inspect(globals, rest).await,
-        "rm" | "delete" => cmd_volume_rm(globals, rest).await,
-        "-h" | "--help" | "help" => {
-            print_volume_help();
-            Ok(())
-        }
-        other => Err(format!(
-            "unknown volume subcommand {other:?}; use `create`, `ls`, `inspect`, or `rm`"
-        )),
-    }
-}
-
-fn print_volume_help() {
-    println!(
-        "mabox volume — manage durable persistent volumes attached across sandboxes
-
-USAGE
-  mabox volume create <VOLUME_ID> --size-mib <MIB> [--pool POOL]
-  mabox volume ls
-  mabox volume inspect <VOLUME_ID>
-  mabox volume rm <VOLUME_ID> [--no-wait] [--timeout-ms MS]"
-    );
-}
-
-async fn cmd_volume_create(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
-    let mut volume_id: Option<String> = None;
-    let mut size_mib: Option<u32> = None;
-    let mut pool: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
-            "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
-            "--tenant" => globals.tenant = take_value(args, &mut i, "--tenant")?,
-            "--json" => {
-                globals.json_output = true;
-                i += 1;
-            }
-            "--size-mib" | "--size" => {
-                let raw = take_value(args, &mut i, "--size-mib")?;
-                size_mib = Some(
-                    raw.parse::<u32>()
-                        .map_err(|e| format!("invalid --size-mib: {e}"))?,
-                );
-            }
-            "--pool" => {
-                pool = Some(take_value(args, &mut i, "--pool")?);
-            }
-            other if !other.starts_with('-') && volume_id.is_none() => {
-                volume_id = Some(other.to_owned());
-                i += 1;
-            }
-            other => {
-                return Err(format!(
-                    "unknown argument for `mabox volume create`: {other}"
-                ));
-            }
-        }
-    }
-    let Some(volume_id) = volume_id else {
-        return Err(
-            "usage: mabox volume create <VOLUME_ID> --size-mib <MIB> [--pool POOL]".to_owned(),
-        );
-    };
-    let size_mib = size_mib.unwrap_or(1024);
-    let mut payload = json!({
-        "tenant": globals.tenant,
-        "volume_id": volume_id,
-        "size_mib": size_mib,
-    });
-    if let Some(pool) = pool {
-        payload["pool"] = json!(pool);
-    }
-    let client = globals.client()?;
-    let created: Value = client
-        .post_json("/v1/volumes", &payload)
-        .await
-        .map_err(|e| e.to_string())?;
-    if globals.json_output {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&created).map_err(|e| e.to_string())?
-        );
-    } else {
-        println!(
-            "created volume {} ({} MiB, pool={}, status={})",
-            created["volume_id"].as_str().unwrap_or(&volume_id),
-            created["size_mib"].as_u64().unwrap_or(u64::from(size_mib)),
-            created["pool"].as_str().unwrap_or("default"),
-            created["status"].as_str().unwrap_or("available"),
-        );
-    }
-    Ok(())
-}
-
-async fn cmd_volume_ls(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
-            "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
-            "--tenant" => globals.tenant = take_value(args, &mut i, "--tenant")?,
-            "--json" => {
-                globals.json_output = true;
-                i += 1;
-            }
-            other => return Err(format!("unknown argument for `mabox volume ls`: {other}")),
-        }
-    }
-    let client = globals.client()?;
-    let path = format!("/v1/volumes?tenant={}", globals.tenant);
-    let resp: Value = client.get_json(&path).await.map_err(|e| e.to_string())?;
-    if globals.json_output {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
-        );
-        return Ok(());
-    }
-    println!(
-        "{:<24} {:<10} {:<12} {:<12} {:<24} DIGEST",
-        "VOLUME", "SIZE_MIB", "STATUS", "POOL", "ATTACHMENTS"
-    );
-    if let Some(list) = resp["volumes"].as_array() {
-        for vol in list {
-            let attachments = vol["attachments"]
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|a| {
-                            let sb = a["sandbox"].as_str()?;
-                            let mode = if a["read_only"].as_bool().unwrap_or(false) {
-                                "ro"
-                            } else {
-                                "rw"
-                            };
-                            Some(format!("{sb}({mode})"))
-                        })
-                        .collect::<Vec<_>>()
-                        .join(",")
-                })
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "-".to_owned());
-            let digest = vol["storage_digest"]
-                .as_str()
-                .map_or_else(|| "-".to_owned(), |d| d[..d.len().min(12)].to_owned());
-            println!(
-                "{:<24} {:<10} {:<12} {:<12} {:<24} {}",
-                vol["volume_id"].as_str().unwrap_or("-"),
-                vol["size_mib"].as_u64().unwrap_or(0),
-                vol["status"].as_str().unwrap_or("-"),
-                vol["pool"].as_str().unwrap_or("default"),
-                attachments,
-                digest,
-            );
-        }
-    }
-    Ok(())
-}
-
-async fn cmd_volume_inspect(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
-    let volume_id = parse_single_sandbox_arg(globals, args, "mabox volume inspect <VOLUME_ID>")?;
-    let client = globals.client()?;
-    let path = format!("/v1/volumes/{volume_id}?tenant={}", globals.tenant);
-    let record: Value = client.get_json(&path).await.map_err(|e| e.to_string())?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&record).map_err(|e| e.to_string())?
-    );
-    Ok(())
-}
-
-async fn cmd_volume_rm(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
-    let mut volume_id: Option<String> = None;
-    let mut wait = true;
-    let mut timeout_ms: u64 = 30_000;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
-            "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
-            "--tenant" => globals.tenant = take_value(args, &mut i, "--tenant")?,
-            "--json" => {
-                globals.json_output = true;
-                i += 1;
-            }
-            "--no-wait" => {
-                wait = false;
-                i += 1;
-            }
-            "--timeout-ms" => {
-                let raw = take_value(args, &mut i, "--timeout-ms")?;
-                timeout_ms = raw
-                    .parse::<u64>()
-                    .map_err(|e| format!("invalid --timeout-ms: {e}"))?;
-            }
-            other if !other.starts_with('-') && volume_id.is_none() => {
-                volume_id = Some(other.to_owned());
-                i += 1;
-            }
-            other => return Err(format!("unknown option for `mabox volume rm`: {other}")),
-        }
-    }
-    let Some(volume_id) = volume_id else {
-        return Err("usage: mabox volume rm <VOLUME_ID> [--no-wait] [--timeout-ms MS]".to_owned());
-    };
-    let client = globals.client()?;
-    let initial_wait = if wait {
-        timeout_ms.min(DEFAULT_WAIT_MS)
-    } else {
-        0
-    };
-    let delete_path = if initial_wait > 0 {
-        format!(
-            "/v1/volumes/{volume_id}?tenant={}&wait_ms={initial_wait}",
-            globals.tenant
-        )
-    } else {
-        format!("/v1/volumes/{volume_id}?tenant={}", globals.tenant)
-    };
-    let mut resp: Value = client
-        .delete_json(&delete_path)
-        .await
-        .map_err(|e| e.to_string())?;
-    if wait && !resp["deleted"].as_bool().unwrap_or(false) {
-        resp =
-            wait_for_volume_deleted(&client, &globals.tenant, &volume_id, timeout_ms, resp).await?;
-    }
-    if globals.json_output {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
-        );
-    } else if resp["deleted"].as_bool().unwrap_or(false) {
-        println!("deleted volume {volume_id}");
-    } else {
-        println!("scheduled volume {volume_id} for deletion");
-    }
-    Ok(())
-}
-
-async fn wait_for_volume_deleted(
-    client: &ApiClient,
-    tenant: &str,
-    volume_id: &str,
-    timeout_ms: u64,
-    mut resp: Value,
-) -> Result<Value, String> {
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-    while !resp["deleted"].as_bool().unwrap_or(false) {
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return Err(format!(
-                "timed out waiting for volume {volume_id} deletion after {timeout_ms}ms"
-            ));
-        }
-        let remaining = u64::try_from(deadline.saturating_duration_since(now).as_millis())
-            .unwrap_or(DEFAULT_WAIT_MS)
-            .clamp(100, DEFAULT_WAIT_MS);
-        let poll_path = format!("/v1/volumes/{volume_id}?tenant={tenant}&wait_ms={remaining}");
-        match client.get_json::<Value>(&poll_path).await {
-            Ok(val) => {
-                if val["deleted"].as_bool().unwrap_or(false) {
-                    resp = val;
-                    break;
-                }
-                if val["status"].as_str() != Some("deleting") {
-                    return Err(format!(
-                        "volume {volume_id} deletion aborted (status={})",
                         val["status"].as_str().unwrap_or("unknown")
                     ));
                 }
@@ -4928,13 +4632,6 @@ fn parse_create_flags(
                     .mounts
                     .push(parse_mount_flag(&raw, MountKind::Shadow, idx)?);
             }
-            "--volume" => {
-                let raw = take_value(args, &mut i, "--volume")?;
-                let idx = flags.mounts.len();
-                flags
-                    .mounts
-                    .push(parse_mount_flag(&raw, MountKind::Volume, idx)?);
-            }
             "--hide" => {
                 flags.shadow_hides.push(take_value(args, &mut i, "--hide")?);
             }
@@ -5761,7 +5458,6 @@ SANDBOX LIFECYCLE (IDENTICAL ON LOCAL & CLOUD)
   restore           Restore or roll back a sandbox (`--checkpoint ID`, `--mode memory|disk|auto`, `--vcpu`, `--memory-mib`, `--disk-size-mib`)
   fork              Fork a new sandbox from a checkpoint (`--checkpoint ID`, `--mode memory|disk|auto`, `--vcpu`, `--memory-mib`, `--disk-size-mib`)
   snapshot          List, inspect, and delete checkpoints with GC reclaim (`snapshot ls|inspect|rm`)
-  volume            Create, list, inspect, and remove persistent volumes (`volume create|ls|inspect|rm`)
   key               Create, list, and revoke scoped multi-tenant API keys (`key create|ls|rm`)
   quotas            Inspect live tenant quota usage and configured ceilings
   rm | destroy      Destroy a sandbox
@@ -6630,16 +6326,16 @@ mod tests {
             "py-data-science".to_owned(),
             "--disk-size-mib".to_owned(),
             "4096".to_owned(),
-            "--volume".to_owned(),
-            "vol-data:/data:ro".to_owned(),
+            "--shadow".to_owned(),
+            "/tmp/repo:/data:ro".to_owned(),
             "--deny-network".to_owned(),
         ];
         let (flags, positional) = parse_create_flags(&mut globals, &args, false).expect("parse");
         assert_eq!(flags.template.as_deref(), Some("py-data-science"));
         assert_eq!(flags.disk_size_mib, Some(4096));
         assert_eq!(flags.mounts.len(), 1);
-        assert_eq!(flags.mounts[0].kind, MountKind::Volume);
-        assert_eq!(flags.mounts[0].source, "vol-data");
+        assert_eq!(flags.mounts[0].kind, MountKind::Shadow);
+        assert_eq!(flags.mounts[0].source, "/tmp/repo");
         assert_eq!(flags.mounts[0].mount_path, "/data");
         assert!(flags.mounts[0].read_only);
         assert!(flags.deny_network);

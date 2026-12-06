@@ -95,8 +95,6 @@ pub struct ShimStateDescriptor {
     pub spec: Option<serde_json::Value>,
     #[serde(default)]
     pub policy_redacted: serde_json::Value,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub attached_writable_volumes: Vec<String>,
     pub updated_unix_ms: u64,
 }
 
@@ -1020,7 +1018,6 @@ mod tests {
             last_checkpoint: None,
             spec: None,
             policy_redacted: serde_json::json!({"redacted": true}),
-            attached_writable_volumes: Vec::new(),
             updated_unix_ms: 0,
         };
 
@@ -1129,7 +1126,6 @@ mod tests {
             last_checkpoint: None,
             spec: None,
             policy_redacted: serde_json::json!({}),
-            attached_writable_volumes: Vec::new(),
             updated_unix_ms: 0,
         };
 
@@ -1230,7 +1226,6 @@ mod tests {
             last_checkpoint: None,
             spec: None,
             policy_redacted: serde_json::json!({}),
-            attached_writable_volumes: Vec::new(),
             updated_unix_ms: 0,
         };
 

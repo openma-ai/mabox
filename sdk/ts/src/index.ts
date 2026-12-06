@@ -76,7 +76,6 @@ export {
   MaboxApiError,
   MaboxClient,
   Sandbox,
-  Volume,
   type AgentTokenView,
   type AgentToolDefinition,
   type ApiKeyRecordView,
@@ -90,7 +89,6 @@ export {
   type DefragExecutionReport,
   type DefragMigrationPlan,
   type DeleteCheckpointResult,
-  type DeleteVolumeResult,
   type EdgeInstanceView,
   type ForkOptions,
   type RestoreOptions,
@@ -121,9 +119,6 @@ export {
   type TenantQuotaUsageView,
   type TenantQuotaView,
   type TenantUsage,
-  type VolumeAttachmentView,
-  type VolumeRecordView,
-  type VolumeStatus,
 } from "./sandbox.ts";
 export {
   type ControlVersionView,

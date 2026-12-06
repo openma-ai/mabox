@@ -25,7 +25,6 @@ import type {
   TemplateRecord,
   TemplateSpec,
   TenantQuotaView,
-  VolumeRecord,
 } from "./types";
 
 export class MaboxApiError extends Error {
@@ -462,47 +461,6 @@ export const maboxApi = {
     apiRequest<{ deleted: boolean; status: string; checkpoint: CheckpointRecord }>(
       "DELETE",
       `/v1/sandboxes/${encodeURIComponent(sandbox)}/checkpoints/${encodeURIComponent(checkpointId)}?tenant=${encodeURIComponent(tenant)}&wait_ms=3000`,
-    ),
-
-  // Volumes
-  listVolumes: async (tenant?: string, signal?: AbortSignal) => {
-    const qs = tenant ? `?tenant=${encodeURIComponent(tenant)}` : "";
-    const res = await apiRequest<{ volumes: VolumeRecord[] }>("GET", `/v1/volumes${qs}`, undefined, signal);
-    return res.volumes;
-  },
-  createVolume: (input: { tenant: string; volumeId: string; sizeMib: number; pool?: string }) =>
-    apiRequest<VolumeRecord>("POST", "/v1/volumes", {
-      tenant: input.tenant || "default",
-      volume_id: input.volumeId,
-      size_mib: input.sizeMib,
-      pool: input.pool || "default",
-    }),
-  attachVolume: (input: {
-    tenant: string;
-    volumeId: string;
-    sandbox: string;
-    mountPath: string;
-    readOnly?: boolean;
-    ephemeral?: boolean;
-    pool?: string;
-  }) =>
-    apiRequest<VolumeRecord>("POST", `/v1/volumes/${encodeURIComponent(input.volumeId)}/attach`, {
-      tenant: input.tenant || "default",
-      sandbox: input.sandbox,
-      mount_path: input.mountPath,
-      read_only: input.readOnly ?? false,
-      ephemeral: input.ephemeral ?? false,
-      pool: input.pool || "default",
-    }),
-  detachVolume: (input: { tenant: string; volumeId: string; sandbox: string }) =>
-    apiRequest<VolumeRecord>("POST", `/v1/volumes/${encodeURIComponent(input.volumeId)}/detach`, {
-      tenant: input.tenant || "default",
-      sandbox: input.sandbox,
-    }),
-  deleteVolume: (tenant: string, volumeId: string) =>
-    apiRequest<{ deleted: boolean; status: string; volume: VolumeRecord }>(
-      "DELETE",
-      `/v1/volumes/${encodeURIComponent(volumeId)}?tenant=${encodeURIComponent(tenant)}&wait_ms=3000`,
     ),
 
   // Releases & Rollouts

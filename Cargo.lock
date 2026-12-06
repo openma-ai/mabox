@@ -2069,6 +2069,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mabox-pause"
+version = "0.1.0"
+dependencies = [
+ "nix 0.31.4",
+]
+
+[[package]]
 name = "mabox-protocol"
 version = "0.1.0"
 dependencies = [

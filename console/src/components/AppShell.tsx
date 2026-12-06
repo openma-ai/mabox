@@ -22,7 +22,6 @@ const ROUTE_CHORDS: Record<string, string> = {
   "/templates": "t",
   "/profiles": "p",
   "/checkpoints": "c",
-  "/volumes": "v",
   "/nodes": "n",
   "/releases": "r",
   "/operations": "o",

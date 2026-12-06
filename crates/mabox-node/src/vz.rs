@@ -2302,7 +2302,6 @@ impl AppleVzRuntime {
     }
 
     fn prepare_host_shares(
-        &self,
         sandbox_dir: &Path,
         policy: &SandboxPolicy,
     ) -> Result<PreparedVzMounts, AppleVzRuntimeError> {
@@ -2379,19 +2378,6 @@ impl AppleVzRuntime {
                         data_disk_path = Some(disk_path);
                     }
                     block_mounts.push((block_idx, mount.mount_path.clone(), read_only));
-                }
-                MountKind::Volume => {
-                    let vol_dir = crate::storage_mounts::ensure_local_volume_dir(
-                        &self.config.work_dir,
-                        &mount.source,
-                    )
-                    .map_err(AppleVzRuntimeError::Policy)?;
-                    let read_only = mount.read_only || mount.write_mode == MountWriteMode::ReadOnly;
-                    shares.push(VzShareConfig {
-                        tag: format!("mabox_v{idx}"),
-                        host_path: vol_dir.display().to_string(),
-                        read_only,
-                    });
                 }
                 // Memory mounts are guest tmpfs; host-managed VFS mounts attach inside
                 // the Linux microVM over `GUEST_VFS_VSOCK_PORT` (`1028`, FUSE-over-vsock)
@@ -2603,7 +2589,7 @@ impl AppleVzRuntime {
                 data_disk_path: override_data_disk,
             }
         } else {
-            self.prepare_host_shares(&sandbox_dir, policy)?
+            Self::prepare_host_shares(&sandbox_dir, policy)?
         };
 
         let attached_placeholder_vdb =
@@ -2817,20 +2803,6 @@ impl AppleVzRuntime {
             Err(StorageError::GcInProgress) => Ok(None),
             Err(error) => Err(AppleVzRuntimeError::Storage(error)),
         }
-    }
-
-    /// Removes a local persistent volume directory and any cached volume image.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AppleVzRuntimeError`] if deletion or GC fails.
-    pub fn remove_volume(
-        &self,
-        volume_id: &str,
-    ) -> Result<Option<mabox_storage::GcReport>, AppleVzRuntimeError> {
-        crate::storage_mounts::remove_local_volume_dir(&self.config.work_dir, volume_id)?;
-        crate::storage_mounts::remove_volume_storage(&self.config.storage, volume_id)
-            .map_err(AppleVzRuntimeError::Storage)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -3198,7 +3170,7 @@ impl AppleVzRuntime {
         let mounts_ok = !policy
             .mounts
             .iter()
-            .any(|m| matches!(m.kind, MountKind::HostPath | MountKind::Volume));
+            .any(|m| matches!(m.kind, MountKind::HostPath));
         let block_mounts: Vec<_> = policy
             .mounts
             .iter()
@@ -3769,18 +3741,6 @@ fn build_guest_mount_script(
             MountKind::HostPath => {
                 let mp = shell_single_quote(&mount.mount_path);
                 let tag = format!("mabox_m{idx}");
-                let opts = if mount.read_only || mount.write_mode == MountWriteMode::ReadOnly {
-                    "-o ro"
-                } else {
-                    ""
-                };
-                script_lines.push(format!(
-                    "mkdir -p {mp} && mount -t virtiofs {opts} {tag} {mp}"
-                ));
-            }
-            MountKind::Volume => {
-                let mp = shell_single_quote(&mount.mount_path);
-                let tag = format!("mabox_v{idx}");
                 let opts = if mount.read_only || mount.write_mode == MountWriteMode::ReadOnly {
                     "-o ro"
                 } else {

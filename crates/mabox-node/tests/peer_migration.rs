@@ -9,7 +9,7 @@ use mabox_control::{
     CheckpointDeleteEvent, CheckpointDurabilityEvent, CheckpointRemoteState, ControlError,
     DEFAULT_POOL_ID, DataRpcResultPayload, DrainStrategy, EmergencyCheckpointReport,
     ExecSignalEvent, NodeEvent, NodeExecResult, OutputStream, ProfileCatalog, SandboxStateWire,
-    TemplateBuildEvent, VolumeSyncEvent,
+    TemplateBuildEvent,
 };
 use mabox_core::{SandboxId, SandboxState};
 use mabox_node::{
@@ -118,7 +118,6 @@ impl ControlTransport for InProcessControlTransport {
             edge_tunnel_addrs: Vec::new(),
             template_builds: out.template_builds,
             checkpoint_deletes: out.checkpoint_deletes,
-            volume_deletes: out.volume_deletes,
             exec_signals: out.exec_signals,
             data_rpcs: out.data_rpcs,
             artifact_prewarms: out.artifact_prewarms,
@@ -196,14 +195,6 @@ impl ControlTransport for InProcessControlTransport {
     ) -> Result<(), String> {
         self.server
             .apply_checkpoint_delete_event_typed(&event)
-            .await
-            .map(|_| ())
-            .map_err(|error| error.to_string())
-    }
-
-    async fn post_volume_event(&self, event: VolumeSyncEvent) -> Result<(), String> {
-        self.server
-            .apply_volume_event_typed(&event)
             .await
             .map(|_| ())
             .map_err(|error| error.to_string())

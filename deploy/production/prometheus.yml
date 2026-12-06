@@ -1,0 +1,28 @@
+# Prometheus scrape configuration for a full-stack Mabox production cluster.
+# Replace placeholder private VPC IPs before starting Prometheus on your
+# monitoring/control host.
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: mabox-control-server
+    static_configs:
+      - targets: ["127.0.0.1:9100"]
+        labels:
+          role: control-plane
+
+  - job_name: mabox-edge-proxy
+    static_configs:
+      - targets: ["127.0.0.1:9101"]
+        labels:
+          role: edge-proxy
+
+  - job_name: mabox-workers
+    static_configs:
+      - targets:
+          - "172.31.10.21:9102"
+          - "172.31.10.22:9102"
+        labels:
+          role: bare-metal-worker

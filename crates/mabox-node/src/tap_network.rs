@@ -597,6 +597,13 @@ impl TapSlotAllocator {
         self.in_use.len()
     }
 
+    /// Returns a snapshot of all slot IDs currently allocated by this allocator
+    /// (including pre-warmed, in-use, and cooling-down pooled slots).
+    #[must_use]
+    pub fn active_slots(&self) -> BTreeSet<u32> {
+        self.in_use.clone()
+    }
+
     fn build_attachment(
         &self,
         slot: u32,
@@ -1823,16 +1830,17 @@ impl TapSlotPool {
         guard.allocator.reserve_slot(slot)
     }
 
-    /// Returns all TAP slot IDs owned by this pool (pre-warmed, reused, in-use,
-    /// or cooling) so orphan cleanup never destroys live or pre-warmed TAPs.
+    /// Returns all slot IDs currently owned by this pool (`new_slots`,
+    /// `reused_slots`, `in_use`, cooling-down, and in-flight allocations) so
+    /// startup orphan reclaim never deletes live pre-warmed slots.
     #[must_use]
-    pub fn active_slots(&self) -> Vec<u32> {
+    pub fn active_slot_ids(&self) -> BTreeSet<u32> {
         let guard = self
             .inner
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.allocator.allocated_slots()
+        guard.allocator.active_slots()
     }
 
     /// Waits up to `timeout` until `new_slots_pool` holds at least `target`
@@ -1884,6 +1892,59 @@ impl TapSlotPool {
         guard.teardown_queue.is_empty() && guard.cooling_inflight == 0
     }
 
+    fn pop_healthy_pooled_slot(&self) -> Option<PooledSlot> {
+        loop {
+            let candidate = {
+                let mut guard = self
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(slot) = guard.reused_slots.pop_front() {
+                    Some((slot, true))
+                } else if let Some(slot) = guard.new_slots.pop_front() {
+                    if guard.new_slots.len() < self.inner.config.pool.new_slots_target {
+                        self.inner.refill_cv.notify_one();
+                    }
+                    Some((slot, false))
+                } else {
+                    self.inner.refill_cv.notify_one();
+                    None
+                }
+            };
+            let (slot, from_reused) = candidate?;
+            if self.inner.config.backend == TapBackendKind::LinuxSystem
+                && !slot_kernel_healthy(&slot.attachment)
+            {
+                destroy_pooled_slot_kernel(&slot.attachment);
+                let mut guard = self
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.allocator.release(slot.attachment.slot);
+                guard.stats.total_destroyed = guard.stats.total_destroyed.saturating_add(1);
+                if guard.new_slots.len() < self.inner.config.pool.new_slots_target {
+                    self.inner.refill_cv.notify_one();
+                }
+                continue;
+            }
+            let mut guard = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if from_reused {
+                guard.stats.total_acquired_from_reused =
+                    guard.stats.total_acquired_from_reused.saturating_add(1);
+            } else {
+                guard.stats.total_acquired_from_new =
+                    guard.stats.total_acquired_from_new.saturating_add(1);
+            }
+            return Some(slot);
+        }
+    }
+
     /// Acquires a ready network slot in `O(1)` from `reused_slots_pool` or
     /// `new_slots_pool` (falling back to on-demand creation during extreme
     /// bursts), mutating the single host `nftables` table only when `policy`
@@ -1905,30 +1966,7 @@ impl TapSlotPool {
         }
 
         let default_policy = is_default_pool_policy(policy);
-        let popped = {
-            let mut guard = self
-                .inner
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(slot) = guard.reused_slots.pop_front() {
-                guard.stats.total_acquired_from_reused =
-                    guard.stats.total_acquired_from_reused.saturating_add(1);
-                Some(slot)
-            } else if let Some(slot) = guard.new_slots.pop_front() {
-                guard.stats.total_acquired_from_new =
-                    guard.stats.total_acquired_from_new.saturating_add(1);
-                if guard.new_slots.len() < self.inner.config.pool.new_slots_target {
-                    self.inner.refill_cv.notify_one();
-                }
-                Some(slot)
-            } else {
-                self.inner.refill_cv.notify_one();
-                None
-            }
-        };
-
-        let mut slot = if let Some(slot) = popped {
+        let mut slot = if let Some(slot) = self.pop_healthy_pooled_slot() {
             slot
         } else {
             let created = allocate_and_create_slot(&self.inner)?;
@@ -2284,6 +2322,12 @@ fn teardown_worker_loop(inner: &TapSlotPoolInner) {
             }
             job.slot.fenced = false;
         }
+        if reset_ok
+            && inner.config.backend == TapBackendKind::LinuxSystem
+            && !slot_kernel_healthy(&job.slot.attachment)
+        {
+            reset_ok = false;
+        }
 
         // 2) Decide whether to cool down & recycle into `reused_slots_pool` or destroy.
         let mut should_recycle = reset_ok && inner.config.pool.reused_slots_capacity > 0;
@@ -2368,9 +2412,32 @@ pub fn parse_orphan_slot_ids(
     found.into_iter().collect()
 }
 
+fn slot_kernel_healthy(attachment: &TapAttachment) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(ns) = &attachment.netns_name {
+            let ns_ok = Path::new(&format!("/var/run/netns/{ns}")).exists()
+                || Path::new(&format!("/run/netns/{ns}")).exists();
+            let veth_ok = attachment
+                .host_veth
+                .as_deref()
+                .is_none_or(|veth| Path::new(&format!("/sys/class/net/{veth}")).exists());
+            ns_ok && veth_ok
+        } else {
+            Path::new(&format!("/sys/class/net/{}", attachment.tap_name)).exists()
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = attachment;
+        true
+    }
+}
+
 /// Startup orphan reclaim: scans host Linux network namespaces (`mbx_ns_*`) and
 /// host network interfaces (`mbxveth*`, `mbxtap*`) and tears down any orphaned
-/// slots left behind by an unclean process crash, skipping `preserve_slots`.
+/// slots left behind by an unclean process crash, skipping `preserve_slots` and
+/// every slot actively claimed by live allocators/pools in this process.
 #[must_use]
 pub fn reclaim_orphaned_host_network_slots(
     backend: TapBackendKind,
@@ -2399,7 +2466,11 @@ pub fn reclaim_orphaned_host_network_slots(
                 }
             }
         }
-        let orphans = parse_orphan_slot_ids(&netns_names, &netdev_names, preserve_slots);
+        let mut effective_preserve = preserve_slots.clone();
+        if let Ok(claimed) = global_linux_tap_slots().lock() {
+            effective_preserve.extend(claimed.iter().copied());
+        }
+        let orphans = parse_orphan_slot_ids(&netns_names, &netdev_names, &effective_preserve);
         for slot in &orphans {
             let synthetic = TapAttachment {
                 slot: *slot,
@@ -3550,7 +3621,7 @@ ens4\t0000800A\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n";
         };
         let pool = TapSlotPool::new(cfg).expect("create pool");
         assert!(pool.wait_until_new_pool_ready(1, Duration::from_secs(2)));
-        let active_before = pool.active_slots();
+        let active_before = pool.active_slot_ids();
         assert!(
             !active_before.is_empty(),
             "active_slots must include pre-warmed TAP slots"
@@ -3579,5 +3650,40 @@ ens4\t0000800A\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n";
 
         pool.shutdown();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_orphan_reclaim_preserves_live_pool_prewarmed_slots() {
+        let mut cfg = TapNetworkConfig {
+            enabled: true,
+            backend: TapBackendKind::DryRun,
+            ..TapNetworkConfig::default()
+        };
+        cfg.pool.use_netns = true;
+        cfg.pool.new_slots_target = 3;
+        cfg.pool.reused_slots_capacity = 2;
+        cfg.pool.return_delay_ms = 10;
+
+        let pool = TapSlotPool::new(cfg).expect("pool");
+        assert!(pool.wait_until_new_pool_ready(3, Duration::from_secs(2)));
+
+        let active = pool.active_slot_ids();
+        assert_eq!(active.len(), 3);
+
+        // Simulate startup orphan scan observing the pool's freshly pre-warmed
+        // netns slots alongside a truly orphaned crash slot (slot 99).
+        let mut netns: Vec<String> = active.iter().map(|s| format!("mbx_ns_{s}")).collect();
+        netns.push("mbx_ns_99".to_owned());
+        let mut netdevs: Vec<String> = active.iter().map(|s| format!("mbxveth{s}")).collect();
+        netdevs.push("mbxveth99".to_owned());
+
+        let orphans = parse_orphan_slot_ids(&netns, &netdevs, &active);
+        assert_eq!(
+            orphans,
+            vec![99],
+            "only true crash orphans may be reclaimed; live pool slots must be spared"
+        );
+
+        pool.shutdown();
     }
 }

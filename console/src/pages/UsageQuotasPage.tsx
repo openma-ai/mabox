@@ -140,7 +140,7 @@ export function UsageQuotasPage() {
                 }
               />
               <QuotaBar
-                label="Snapshot + volume storage"
+                label="Checkpoint storage"
                 used={q.usage.storage_bytes}
                 limit={q.limits.max_storage_bytes}
                 usedLabel={formatBytes(q.usage.storage_bytes)}

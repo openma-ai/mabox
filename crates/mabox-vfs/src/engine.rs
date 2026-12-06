@@ -1248,7 +1248,7 @@ impl MaboxVfsEngine {
                     }
                 } else {
                     return Err(VfsError::NotSupported(format!(
-                        "in-place random write to existing object {rel_path:?} is forbidden on ObjectStore mounts; use O_TRUNC full overwrite or local disk/Volume"
+                        "in-place random write to existing object {rel_path:?} is forbidden on ObjectStore mounts; use O_TRUNC full overwrite or sandbox local rootfs"
                     )));
                 }
             }

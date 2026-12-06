@@ -655,7 +655,6 @@ fn profile_trimming_dispatches_per_workload_vmm_and_golden_snapshot() {
         huge_pages: None,
         disk_bandwidth_mib_s: None,
         disk_iops_limit: None,
-        async_volume_sync: None,
         pin_physical_cores: None,
         required_capabilities: Vec::new(),
     };
@@ -985,7 +984,6 @@ fn chaos_corrupted_blob_and_missing_golden_fail_closed() {
         huge_pages: None,
         disk_bandwidth_mib_s: None,
         disk_iops_limit: None,
-        async_volume_sync: None,
         pin_physical_cores: None,
         required_capabilities: Vec::new(),
     };
@@ -2905,6 +2903,7 @@ fn bin_packing_defrag_fencing_metering_and_autoscaler_oracle() {
         machine_type: "n4-highcpu-8".to_owned(),
         spot: true,
         created_unix_ms: 1_000,
+        trusted_tenant_scope: None,
     }];
     let d_before_cd =
         auto_state.reconcile(&policy_zero, &empty_plane.state().unwrap(), &inst, 10_000);
@@ -3149,6 +3148,7 @@ fn wave7_mild_overcommit_sponge_rebalance_ha_autoscaler_and_https_oracle() {
         machine_type: "c3-highcpu-4".to_owned(),
         spot: true,
         created_unix_ms: 1_000,
+        trusted_tenant_scope: None,
     };
     let policy_warm = AutoscalerPolicy {
         min_nodes: 1,
@@ -4925,12 +4925,14 @@ fn oracle_15_ci_runner_vmm_knobs_and_agent_zero_regression() {
     config.profiles = catalog;
     let mut runtime = FirecrackerRuntime::new(config);
 
-    // Pre-populate two local volume backing images so `prepare_firecracker_mounts`
+    // Pre-populate two local ext4 shadow images so `prepare_firecracker_mounts`
     // clones them via CoW without needing host `mke2fs`.
-    let vol_dir = root.join("state/storage/volumes");
-    fs::create_dir_all(&vol_dir).expect("create volumes dir");
-    fs::write(vol_dir.join("repo-cache.ext4"), b"fake-cow-cache-ext4").expect("write cache vol");
-    fs::write(vol_dir.join("durable-db.ext4"), b"fake-durable-ext4").expect("write durable vol");
+    let shadow_dir = root.join("shadow-images");
+    fs::create_dir_all(&shadow_dir).expect("create shadow images dir");
+    let cache_img = shadow_dir.join("repo-cache.ext4");
+    let rw_img = shadow_dir.join("writable-scratch.ext4");
+    fs::write(&cache_img, b"fake-cow-cache-ext4").expect("write cache img");
+    fs::write(&rw_img, b"fake-rw-ext4").expect("write rw img");
 
     let ci_spec = SandboxSpec {
         image_ref: rootfs.display().to_string(),
@@ -4941,9 +4943,9 @@ fn oracle_15_ci_runner_vmm_knobs_and_agent_zero_regression() {
         renewal_window: Duration::from_secs(30),
     };
 
-    // Case 1: Built-in `ci-runner` mounts an ephemeral CoW cache volume (`Unsafe`)
-    // alongside a durable ReadWrite volume (MUST stay `Writeback`!), disables
-    // dirty-page tracking, enables `io_engine = Async`, and trims virtio-balloon.
+    // Case 1: Built-in `ci-runner` mounts an ephemeral shadow drive (`Unsafe`)
+    // alongside a non-ephemeral ReadWrite shadow drive (MUST stay `Writeback`!),
+    // disables dirty-page tracking, enables `io_engine = Async`, and trims virtio-balloon.
     let ci_id = SandboxId::new("ci-job-1").expect("valid id");
     let ci_dir = root.join("state/sandboxes/ci-job-1");
     let (srv, rx) = spawn_mock_fc_server(
@@ -4956,22 +4958,20 @@ fn oracle_15_ci_runner_vmm_knobs_and_agent_zero_regression() {
         mounts: vec![
             MountSpec {
                 name: "cargo-cache".to_owned(),
-                source: "repo-cache".to_owned(),
+                source: cache_img.display().to_string(),
                 mount_path: "/cache/cargo".to_owned(),
                 read_only: false,
-                kind: MountKind::Volume,
+                kind: MountKind::Shadow,
                 write_mode: MountWriteMode::Ephemeral,
-                volume_size_mib: Some(128),
                 ..MountSpec::default()
             },
             MountSpec {
-                name: "durable-state".to_owned(),
-                source: "durable-db".to_owned(),
+                name: "rw-state".to_owned(),
+                source: rw_img.display().to_string(),
                 mount_path: "/var/lib/durable".to_owned(),
                 read_only: false,
-                kind: MountKind::Volume,
+                kind: MountKind::Shadow,
                 write_mode: MountWriteMode::ReadWrite,
-                volume_size_mib: Some(128),
                 ..MountSpec::default()
             },
         ],
@@ -4988,20 +4988,20 @@ fn oracle_15_ci_runner_vmm_knobs_and_agent_zero_regression() {
     assert_eq!(rootfs_req["io_engine"], "Async");
     assert_eq!(rootfs_req["cache_type"], "Unsafe");
 
-    let cow_vol_req = &ci_reqs["PUT /drives/vol_0 HTTP/1.1"];
-    assert_eq!(cow_vol_req["is_read_only"], false);
-    assert_eq!(cow_vol_req["io_engine"], "Async");
+    let ephemeral_shadow_req = &ci_reqs["PUT /drives/shadow_0 HTTP/1.1"];
+    assert_eq!(ephemeral_shadow_req["is_read_only"], true);
+    assert_eq!(ephemeral_shadow_req["io_engine"], "Async");
     assert_eq!(
-        cow_vol_req["cache_type"], "Unsafe",
-        "ephemeral CoW cache volume should use Unsafe cache on ci-runner"
+        ephemeral_shadow_req["cache_type"], "Unsafe",
+        "ephemeral shadow drive should use Unsafe cache on ci-runner"
     );
 
-    let durable_vol_req = &ci_reqs["PUT /drives/vol_1 HTTP/1.1"];
-    assert_eq!(durable_vol_req["is_read_only"], false);
-    assert_eq!(durable_vol_req["io_engine"], "Async");
+    let rw_shadow_req = &ci_reqs["PUT /drives/shadow_1 HTTP/1.1"];
+    assert_eq!(rw_shadow_req["is_read_only"], false);
+    assert_eq!(rw_shadow_req["io_engine"], "Async");
     assert_eq!(
-        durable_vol_req["cache_type"], "Writeback",
-        "durable ReadWrite volume must NEVER use Unsafe cache even on ci-runner"
+        rw_shadow_req["cache_type"], "Writeback",
+        "non-ephemeral ReadWrite drive must NEVER use Unsafe cache even on ci-runner"
     );
 
     let ci_mc = &ci_reqs["PUT /machine-config HTTP/1.1"];
@@ -5097,18 +5097,16 @@ fn oracle_15_ci_runner_vmm_knobs_and_agent_zero_regression() {
         "coding-agent must keep virtio-balloon intact"
     );
     runtime.destroy(&agent_id).expect("destroy agent-zero-reg");
-    runtime.wait_for_pending_volume_syncs();
 
     let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
 #[allow(clippy::too_many_lines)]
-fn oracle_16_async_volume_sync_and_physical_core_pinning() {
-    use mabox_control::{MountKind, MountSpec, MountWriteMode};
+fn oracle_16_physical_core_pinning() {
     use mabox_node::HostCpuTopology;
 
-    let root = unique_temp_dir("oracle16-pin-async-vol");
+    let root = unique_temp_dir("oracle16-pin-phys");
     let fake_fc = write_fake_firecracker(&root);
     let kernel = root.join("vmlinux-c4");
     let rootfs = root.join("rootfs.ext4");
@@ -5118,7 +5116,7 @@ fn oracle_16_async_volume_sync_and_physical_core_pinning() {
     let catalog = ProfileCatalog::from_json_overlay(
         r#"[{
             "name": "ci-c4-phys",
-            "description": "GCP c4-lssd tpc=1 pinned CI runner with async CAS volume sync",
+            "description": "GCP c4-lssd tpc=1 pinned CI runner",
             "default_vcpu_count": 4,
             "default_memory_mib": 8192,
             "max_vcpu_count": 32,
@@ -5129,7 +5127,6 @@ fn oracle_16_async_volume_sync_and_physical_core_pinning() {
             "drive_io_engine": "async",
             "rootfs_cache_type": "unsafe",
             "huge_pages": "2m",
-            "async_volume_sync": true,
             "pin_physical_cores": true
         }]"#,
     )
@@ -5153,11 +5150,6 @@ fn oracle_16_async_volume_sync_and_physical_core_pinning() {
         .with_os_cpu_affinity(false);
     assert_eq!(runtime.free_physical_cores(), 8);
 
-    let vol_dir = root.join("state/storage/volumes");
-    fs::create_dir_all(&vol_dir).expect("create volumes dir");
-    fs::write(vol_dir.join("main-cache.ext4"), b"INITIAL_MAIN_CACHE").expect("seed main vol");
-    fs::write(vol_dir.join("sync-vol.ext4"), b"INITIAL_SYNC_VOL").expect("seed sync vol");
-
     let spec4 = SandboxSpec {
         image_ref: rootfs.display().to_string(),
         vcpu_count: 4,
@@ -5167,7 +5159,7 @@ fn oracle_16_async_volume_sync_and_physical_core_pinning() {
         renewal_window: Duration::from_secs(30),
     };
 
-    // 1. Launch first pinned `ci-c4-phys` sandbox with a ReadWrite cache volume.
+    // 1. Launch first pinned `ci-c4-phys` sandbox.
     let sb1 = SandboxId::new("c4-phys-1").expect("sb1");
     let sb1_dir = root.join("state/sandboxes/c4-phys-1");
     let (srv1, rx1) = spawn_mock_fc_server(
@@ -5177,15 +5169,6 @@ fn oracle_16_async_volume_sync_and_physical_core_pinning() {
     );
     let phys_policy_1 = SandboxPolicy {
         profile: Some("ci-c4-phys".to_owned()),
-        mounts: vec![MountSpec {
-            name: "main-cache".to_owned(),
-            source: "main-cache".to_owned(),
-            mount_path: "/cache".to_owned(),
-            kind: MountKind::Volume,
-            write_mode: MountWriteMode::ReadWrite,
-            volume_size_mib: Some(128),
-            ..MountSpec::default()
-        }],
         ..SandboxPolicy::default()
     };
     runtime
@@ -5221,49 +5204,14 @@ fn oracle_16_async_volume_sync_and_physical_core_pinning() {
     assert_eq!(runtime.pinned_cpus(&sb2), Some(&[4, 5, 6, 7][..]));
     assert_eq!(runtime.free_physical_cores(), 0);
 
-    // Mutate sb1's mounted RW volume image as the guest would during `main` build.
-    fs::write(
-        sb1_dir.join("mounts/vol_main-cache.ext4"),
-        b"UPDATED_MAIN_CACHE_FROM_CI",
-    )
-    .expect("mutate sb1 volume");
-
-    // 3. Destroy sb1: local volume is atomically updated synchronously, cores [0..3]
-    // are immediately returned via RAII Drop, and CAS upload completes asynchronously.
+    // 3. Destroy sb1: cores [0..3] are immediately returned via RAII Drop.
     runtime.destroy(&sb1).expect("destroy c4-phys-1");
     assert_eq!(runtime.free_physical_cores(), 4);
-    assert_eq!(
-        fs::read(vol_dir.join("main-cache.ext4")).expect("read updated local backing"),
-        b"UPDATED_MAIN_CACHE_FROM_CI"
-    );
-
-    runtime.wait_for_pending_volume_syncs();
-    let async_syncs = runtime.drain_completed_async_volume_syncs();
-    assert_eq!(async_syncs.len(), 1);
-    assert_eq!(async_syncs[0].0, "c4-phys-1");
-    assert_eq!(async_syncs[0].1, "main-cache");
-    let parsed_digest =
-        mabox_storage::Digest::parse(&async_syncs[0].2).expect("valid published digest");
-    let (_blob, cas_path) = runtime
-        .storage()
-        .ensure_blob_local(&parsed_digest)
-        .expect("async CAS blob present");
-    assert_eq!(
-        fs::read(&cas_path).expect("read published CAS blob"),
-        b"UPDATED_MAIN_CACHE_FROM_CI"
-    );
-    for entry in fs::read_dir(&vol_dir).expect("read vol dir").flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        assert!(
-            !name.starts_with(".publish-"),
-            "unexpected leftover publish snapshot: {name}"
-        );
-    }
 
     runtime.destroy(&sb2).expect("destroy c4-phys-2");
     assert_eq!(runtime.free_physical_cores(), 8);
 
-    // 4. Zero-regression check: `default` profile stays unpinned and uses strict synchronous sync.
+    // 4. Zero-regression check: `default` profile stays unpinned.
     let sb_def = SandboxId::new("default-sync-1").expect("sb_def");
     let sb_def_dir = root.join("state/sandboxes/default-sync-1");
     let (srv3, _rx3) = spawn_mock_fc_server(
@@ -5273,15 +5221,6 @@ fn oracle_16_async_volume_sync_and_physical_core_pinning() {
     );
     let def_policy = SandboxPolicy {
         profile: Some("default".to_owned()),
-        mounts: vec![MountSpec {
-            name: "sync-vol".to_owned(),
-            source: "sync-vol".to_owned(),
-            mount_path: "/data".to_owned(),
-            kind: MountKind::Volume,
-            write_mode: MountWriteMode::ReadWrite,
-            volume_size_mib: Some(128),
-            ..MountSpec::default()
-        }],
         ..SandboxPolicy::default()
     };
     runtime
@@ -5290,15 +5229,7 @@ fn oracle_16_async_volume_sync_and_physical_core_pinning() {
     srv3.join().expect("srv3 exit");
     assert_eq!(runtime.pinned_cpus(&sb_def), None);
     assert_eq!(runtime.free_physical_cores(), 8);
-    fs::write(
-        sb_def_dir.join("mounts/vol_sync-vol.ext4"),
-        b"STRICT_SYNC_BYTES",
-    )
-    .expect("mutate sync-vol");
     runtime.destroy(&sb_def).expect("destroy default");
-    let sync_results = runtime.take_last_volume_syncs(&sb_def);
-    assert_eq!(sync_results.len(), 1);
-    assert_eq!(sync_results[0].0, "sync-vol");
 
     let _ = fs::remove_dir_all(&root);
 }

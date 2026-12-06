@@ -54,7 +54,11 @@
         "firecracker_version": { "type": ["string", "null"] },
         "object_store_provider": { "type": "string", "enum": ["s3", "gcs", "local", "mixed_none"] },
         "object_store_bucket": { "type": ["string", "null"] },
-        "control_plane_topology": { "type": "string" }
+        "control_plane_topology": { "type": "string" },
+        "client_network_origin": { "type": "string", "enum": ["public_internet", "vpc_internal"] },
+        "client_region": { "type": ["string", "null"] },
+        "client_provider": { "type": ["string", "null"] },
+        "public_https_rtt_ms": { "type": ["number", "null"], "minimum": 0 }
       }
     },
     "production_checks": {

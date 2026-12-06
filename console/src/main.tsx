@@ -61,11 +61,6 @@ const routes: RouteObject[] = [
         handle: { crumb: "Checkpoints" },
       },
       {
-        path: "volumes",
-        lazy: async () => ({ Component: (await import("./pages/VolumesList")).VolumesList }),
-        handle: { crumb: "Volumes" },
-      },
-      {
         path: "nodes",
         lazy: async () => ({ Component: (await import("./pages/NodesList")).NodesList }),
         handle: { crumb: "Nodes & Fleet" },

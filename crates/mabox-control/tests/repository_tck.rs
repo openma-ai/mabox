@@ -18,14 +18,13 @@ use mabox_control::{
     CheckpointDeleteEvent, CheckpointRef, CheckpointStatus, ControlError, ControlRepository,
     ControlStoreRepository, CreateRequest, DesiredState, DisruptionPolicy,
     EmergencyCheckpointReport, ExecRequest, FileStore, GoldenSnapshotRef, IdempotencyKey, LsmStore,
-    MemoryStore, MountKind, MountSpec, NetworkAction, NetworkPolicy, NodeCommandKind, NodeEvent,
-    NodeExecResult, NodeHeartbeatMetrics, NodeId, NodeLifecycleState, OperationKind,
-    OperationPhase, ReattachedSandbox, RebalanceConfig, RebalanceReason, ReleaseArtifacts,
-    ReleaseCompatSpec, ReleaseImages, ReleaseManifest, Role, RolloutPhase, RolloutStatus,
-    RolloutStrategy, SandboxKey, SandboxPolicy, SandboxStateWire, SchedulerStrategy, SloGuardrails,
-    SqliteStore, StartRolloutRequest, TemplateBuildEvent, TemplateOciMetadata, TemplateRecord,
-    TemplateSpec, TemplateStatus, VerifiedArtifactRef, VolumeAttachment, VolumeRecord,
-    VolumeStatus, VolumeSyncEvent, generate_api_key, pause_rollout, promote_rollout,
+    MemoryStore, NetworkAction, NetworkPolicy, NodeCommandKind, NodeEvent, NodeExecResult,
+    NodeHeartbeatMetrics, NodeId, NodeLifecycleState, OperationKind, OperationPhase,
+    ReattachedSandbox, RebalanceConfig, RebalanceReason, ReleaseArtifacts, ReleaseCompatSpec,
+    ReleaseImages, ReleaseManifest, Role, RolloutPhase, RolloutStatus, RolloutStrategy, SandboxKey,
+    SandboxPolicy, SandboxStateWire, SchedulerStrategy, SloGuardrails, SqliteStore,
+    StartRolloutRequest, TemplateBuildEvent, TemplateOciMetadata, TemplateRecord, TemplateSpec,
+    TemplateStatus, VerifiedArtifactRef, generate_api_key, pause_rollout, promote_rollout,
     resume_rollout, start_rollout,
 };
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
@@ -891,305 +890,25 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
         "[{backend}] finalized checkpoint delete must append checkpoint.deleted audit event"
     );
 
-    // 10. Durable persistent volumes: create, single-writer exclusivity, cross-pool
-    // guard, fail-closed delete while attached, auto-detach on Stopped, worker GC delete.
-    let vol_record = VolumeRecord {
-        tenant: "tenant-tck".to_owned(),
-        volume_id: "vol-data".to_owned(),
-        size_mib: 512,
-        pool: "default".to_owned(),
-        status: VolumeStatus::Available,
-        storage_digest: None,
-        attachments: Vec::new(),
-        created_unix_ms: 9_000,
-        updated_unix_ms: 9_000,
-        error: None,
-    };
-    let created_vol = repo
-        .create_volume(&vol_record)
-        .await
-        .unwrap_or_else(|e| panic!("[{backend}] create_volume: {e}"));
-    assert_eq!(created_vol.status, VolumeStatus::Available);
-    assert!(
-        repo.create_volume(&vol_record).await.is_err(),
-        "[{backend}] duplicate volume_id must be rejected"
-    );
-
-    // Cross-pool attach fails closed.
-    let rw_attach = VolumeAttachment {
-        sandbox: "sb-vol-1".to_owned(),
-        mount_path: "/data".to_owned(),
-        read_only: false,
-        ephemeral: false,
-        attached_unix_ms: 9_100,
-    };
-    assert!(
-        repo.attach_volume("tenant-tck", "vol-data", &rw_attach, "gpu-pool", 9_100)
-            .await
-            .is_err(),
-        "[{backend}] cross-pool attach must be rejected"
-    );
-
-    // Create sandbox referencing vol-data and attach RW.
-    let sb_vol = key("tenant-tck", "sb-vol-1");
-    let vol_policy = SandboxPolicy {
+    // 10. Per-sandbox writable rootfs disk sizing persists across repository backends.
+    let sb_disk = key("tenant-tck", "sb-disk-1");
+    let disk_policy = SandboxPolicy {
         disk_size_mib: Some(2048),
-        mounts: vec![MountSpec {
-            name: "data".to_owned(),
-            source: "vol-data".to_owned(),
-            mount_path: "/data".to_owned(),
-            read_only: false,
-            kind: MountKind::Volume,
-            volume_size_mib: Some(512),
-            ..MountSpec::default()
-        }],
         ..SandboxPolicy::default()
     };
-    let sb_vol_created = repo
+    let sb_disk_created = repo
         .create_with_policy(
             &CreateRequest {
-                key: sb_vol.clone(),
+                key: sb_disk,
                 spec: sample_spec(None, None),
-                idempotency_key: idem("tck-vol-sb-create"),
+                idempotency_key: idem("tck-disk-sb-create"),
                 now_unix_ms: 9_100,
             },
-            &vol_policy,
+            &disk_policy,
         )
         .await
-        .unwrap_or_else(|e| panic!("[{backend}] create sb-vol-1: {e}"));
-    assert_eq!(sb_vol_created.sandbox.policy.disk_size_mib, Some(2048));
-
-    let attached = repo
-        .attach_volume("tenant-tck", "vol-data", &rw_attach, "default", 9_100)
-        .await
-        .unwrap_or_else(|e| panic!("[{backend}] attach_volume RW: {e}"));
-    assert_eq!(attached.status, VolumeStatus::Attached);
-    assert_eq!(attached.attachments.len(), 1);
-
-    // Second sandbox trying to attach RO or RW while RW writer holds lock must fail!
-    let conflict_ro = VolumeAttachment {
-        sandbox: "sb-vol-2".to_owned(),
-        mount_path: "/data".to_owned(),
-        read_only: true,
-        ephemeral: false,
-        attached_unix_ms: 9_150,
-    };
-    assert!(
-        repo.attach_volume("tenant-tck", "vol-data", &conflict_ro, "default", 9_150)
-            .await
-            .is_err(),
-        "[{backend}] attaching RO while RW writer is active must be rejected"
-    );
-
-    // Concurrent ephemeral CoW cache clones (e.g. CI PR runners) ARE allowed
-    // alongside an active RW writer because they clone the immutable committed
-    // digest and never write back to durable storage.
-    let cow_pr_1 = VolumeAttachment {
-        sandbox: "sb-ci-pr-1".to_owned(),
-        mount_path: "/cache".to_owned(),
-        read_only: false,
-        ephemeral: true,
-        attached_unix_ms: 9_160,
-    };
-    let cow_pr_2 = VolumeAttachment {
-        sandbox: "sb-ci-pr-2".to_owned(),
-        mount_path: "/cache".to_owned(),
-        read_only: false,
-        ephemeral: true,
-        attached_unix_ms: 9_165,
-    };
-    let v_cow1 = repo
-        .attach_volume("tenant-tck", "vol-data", &cow_pr_1, "default", 9_160)
-        .await
-        .unwrap_or_else(|e| panic!("[{backend}] attach ephemeral CoW 1 alongside RW: {e}"));
-    assert_eq!(v_cow1.attachments.len(), 2);
-    let v_cow2 = repo
-        .attach_volume("tenant-tck", "vol-data", &cow_pr_2, "default", 9_165)
-        .await
-        .unwrap_or_else(|e| panic!("[{backend}] attach ephemeral CoW 2 alongside RW: {e}"));
-    assert_eq!(v_cow2.attachments.len(), 3);
-    repo.detach_volume("tenant-tck", "vol-data", "sb-ci-pr-1", None, 9_170)
-        .await
-        .expect("detach ephemeral CoW 1");
-    repo.detach_volume("tenant-tck", "vol-data", "sb-ci-pr-2", None, 9_175)
-        .await
-        .expect("detach ephemeral CoW 2");
-
-    // Deleting an attached volume fails closed.
-    assert!(
-        repo.request_delete_volume("tenant-tck", "vol-data", 9_200)
-            .await
-            .is_err(),
-        "[{backend}] deleting attached volume must fail closed"
-    );
-
-    // Sync digest from worker event before stopping sandbox.
-    let digest_hex = "c".repeat(64);
-    let synced = repo
-        .apply_volume_event(&VolumeSyncEvent {
-            tenant: "tenant-tck".to_owned(),
-            volume_id: "vol-data".to_owned(),
-            node_id: node_b.as_str().to_owned(),
-            storage_digest: Some(digest_hex.clone()),
-            deleted: false,
-            error: None,
-            at_unix_ms: 9_250,
-        })
-        .await
-        .unwrap_or_else(|e| panic!("[{backend}] apply_volume_event sync: {e}"))
-        .expect("synced volume");
-    assert_eq!(synced.storage_digest.as_deref(), Some(digest_hex.as_str()));
-
-    // Assign -> start -> destroy sb-vol-1 -> Stopped transition auto-detaches vol-data!
-    let sb_vol_assign = repo
-        .assign_node(
-            &sb_vol,
-            &node_b,
-            sb_vol_created.sandbox.revision,
-            &idem("tck-vol-sb-assign"),
-        )
-        .await
-        .expect("assign sb-vol-1");
-    let sb_vol_running = repo
-        .apply_node_event(
-            &sb_vol,
-            &NodeEvent {
-                operation_id: sb_vol_assign.operation_id,
-                sandbox: "sb-vol-1".to_owned(),
-                observed: SandboxStateWire::Running,
-                generation: sb_vol_assign.generation,
-                fence_token: sb_vol_assign.fence_token,
-                checkpoint: None,
-                error: None,
-            },
-        )
-        .await
-        .expect("sb-vol-1 running");
-    let destroy_op = repo
-        .request_node_command(
-            &sb_vol,
-            sb_vol_running.revision,
-            &idem("tck-vol-sb-destroy"),
-            OperationKind::Destroy,
-            DesiredState::Stopped,
-            &NodeCommandKind::Destroy,
-        )
-        .await
-        .expect("destroy sb-vol-1");
-    let _stopped = repo
-        .apply_node_event(
-            &sb_vol,
-            &NodeEvent {
-                operation_id: destroy_op.operation_id,
-                sandbox: "sb-vol-1".to_owned(),
-                observed: SandboxStateWire::Stopped,
-                generation: destroy_op.sandbox.runtime_generation,
-                fence_token: destroy_op.sandbox.fence_token,
-                checkpoint: None,
-                error: None,
-            },
-        )
-        .await
-        .expect("sb-vol-1 stopped");
-
-    let after_stop = repo
-        .get_volume("tenant-tck", "vol-data")
-        .await
-        .expect("get volume after stop")
-        .expect("volume still exists");
-    assert_eq!(
-        after_stop.status,
-        VolumeStatus::Available,
-        "[{backend}] Stopped transition must auto-detach volume"
-    );
-    assert_eq!(after_stop.attachments, Vec::new());
-
-    // Multi-reader RO attaches succeed concurrently when no writer is active.
-    let ro_1 = VolumeAttachment {
-        sandbox: "sb-ro-1".to_owned(),
-        mount_path: "/ro".to_owned(),
-        read_only: true,
-        ephemeral: false,
-        attached_unix_ms: 9_300,
-    };
-    let ro_2 = VolumeAttachment {
-        sandbox: "sb-ro-2".to_owned(),
-        mount_path: "/ro".to_owned(),
-        read_only: true,
-        ephemeral: false,
-        attached_unix_ms: 9_310,
-    };
-    let v_ro1 = repo
-        .attach_volume("tenant-tck", "vol-data", &ro_1, "default", 9_300)
-        .await
-        .expect("attach ro 1");
-    assert_eq!(v_ro1.attachments.len(), 1);
-    let v_ro2 = repo
-        .attach_volume("tenant-tck", "vol-data", &ro_2, "default", 9_310)
-        .await
-        .expect("attach ro 2");
-    assert_eq!(v_ro2.attachments.len(), 2);
-    // RW attach rejected while readers hold volume.
-    assert!(
-        repo.attach_volume("tenant-tck", "vol-data", &rw_attach, "default", 9_320)
-            .await
-            .is_err(),
-        "[{backend}] RW attach while RO readers exist must be rejected"
-    );
-    repo.detach_volume("tenant-tck", "vol-data", "sb-ro-1", None, 9_330)
-        .await
-        .expect("detach ro 1");
-    repo.detach_volume("tenant-tck", "vol-data", "sb-ro-2", None, 9_340)
-        .await
-        .expect("detach ro 2");
-
-    // Now delete volume -> Deleting -> pending_volume_deletes -> worker completion -> removed + audit!
-    let deleting_vol = repo
-        .request_delete_volume("tenant-tck", "vol-data", 9_400)
-        .await
-        .unwrap_or_else(|e| panic!("[{backend}] request_delete_volume: {e}"));
-    assert_eq!(deleting_vol.status, VolumeStatus::Deleting);
-
-    let pending_vol_deletes = repo
-        .pending_volume_deletes("default", 16)
-        .await
-        .unwrap_or_else(|e| panic!("[{backend}] pending_volume_deletes: {e}"));
-    assert!(
-        pending_vol_deletes
-            .iter()
-            .any(|d| d.tenant == "tenant-tck" && d.volume_id == "vol-data"),
-        "[{backend}] pending_volume_deletes must contain vol-data"
-    );
-
-    let vol_finalized = repo
-        .apply_volume_event(&VolumeSyncEvent {
-            tenant: "tenant-tck".to_owned(),
-            volume_id: "vol-data".to_owned(),
-            node_id: node_b.as_str().to_owned(),
-            storage_digest: None,
-            deleted: true,
-            error: None,
-            at_unix_ms: 9_500,
-        })
-        .await
-        .unwrap_or_else(|e| panic!("[{backend}] apply_volume_event deleted: {e}"));
-    assert!(vol_finalized.is_some());
-    assert!(
-        repo.get_volume("tenant-tck", "vol-data")
-            .await
-            .expect("get deleted vol")
-            .is_none(),
-        "[{backend}] deleted volume must be absent"
-    );
-    let vol_audits = repo.audit_events().await.expect("vol audits");
-    assert!(
-        vol_audits.iter().any(|e| e.action == "volume.created"),
-        "[{backend}] create_volume must append volume.created audit event"
-    );
-    assert!(
-        vol_audits.iter().any(|e| e.action == "volume.deleted"),
-        "[{backend}] finalized volume delete must append volume.deleted audit event"
-    );
+        .unwrap_or_else(|e| panic!("[{backend}] create sb-disk-1: {e}"));
+    assert_eq!(sb_disk_created.sandbox.policy.disk_size_mib, Some(2048));
 
     // 11. Multi-tenant scoped API keys CRUD, duplicate rejection, tenant filtering,
     // revocation, and audit trail parity across all repositories.
@@ -2216,15 +1935,12 @@ type CheckpointFingerprintRow = (
     mabox_control::CheckpointRemoteState,
     Option<u64>,
 );
-type VolumeFingerprintRow = (String, String, VolumeStatus, Vec<String>);
-
 /// Normalized state projection across all 4 control-plane persistence backends
 /// for bit-for-bit differential equivalence verification.
 #[derive(Debug, Eq, PartialEq)]
 struct BackendStateFingerprint {
     sandboxes: Vec<SandboxFingerprintRow>,
     checkpoints: Vec<CheckpointFingerprintRow>,
-    volumes: Vec<VolumeFingerprintRow>,
 }
 
 async fn fingerprint_backend(repo: &dyn ControlRepository) -> BackendStateFingerprint {
@@ -2281,37 +1997,15 @@ async fn fingerprint_backend(repo: &dyn ControlRepository) -> BackendStateFinger
         .collect();
     checkpoints.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
 
-    let mut volumes: Vec<_> = state
-        .volumes
-        .iter()
-        .map(|v| {
-            let mut atts: Vec<String> = v.attachments.iter().map(|a| a.sandbox.clone()).collect();
-            atts.sort();
-            let rw_count = v
-                .attachments
-                .iter()
-                .filter(|a| !a.read_only && !a.ephemeral)
-                .count();
-            mabox_core::invariant!(
-                rw_count <= 1,
-                "volume {} exceeded single-RW exclusivity ({rw_count})",
-                v.volume_id
-            );
-            (v.tenant.clone(), v.volume_id.clone(), v.status, atts)
-        })
-        .collect();
-    volumes.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
-
     BackendStateFingerprint {
         sandboxes,
         checkpoints,
-        volumes,
     }
 }
 
 /// FVDD 4-Backend Differential Oracle (ADR-018):
 /// Drives an identical deterministic pseudo-random sequence of interleaved
-/// lifecycle, fencing, emergency-checkpoint, durability-regression, volume,
+/// lifecycle, fencing, emergency-checkpoint, durability-regression,
 /// node-restart, and lease-expiry commands simultaneously across:
 /// 1. `ControlStoreRepository<MemoryStore>`
 /// 2. `ControlStoreRepository<FileStore>`
@@ -2346,25 +2040,11 @@ async fn differential_oracle_proves_identical_semantics_across_all_local_backend
         key("tenant-beta", "sb-diff-3"),
     ];
 
-    // Seed identical nodes & volumes across all 4 backends.
+    // Seed identical nodes across all 4 backends.
     for repo in backends {
         for n in &nodes {
             repo.heartbeat(n, 8, 8192, 1_000).await.expect("hb");
         }
-        repo.create_volume(&VolumeRecord {
-            tenant: "tenant-alpha".to_owned(),
-            volume_id: "vol-diff-1".to_owned(),
-            size_mib: 128,
-            pool: "default".to_owned(),
-            status: VolumeStatus::Available,
-            storage_digest: None,
-            attachments: Vec::new(),
-            created_unix_ms: 1_000,
-            updated_unix_ms: 1_000,
-            error: None,
-        })
-        .await
-        .expect("create vol");
     }
 
     let mut rng = XorShift64(0x5EED_CAFE_F00D_1234);
@@ -2372,7 +2052,7 @@ async fn differential_oracle_proves_identical_semantics_across_all_local_backend
 
     for step in 0..80_u64 {
         now += 50;
-        let op_kind = rng.next_usize(9);
+        let op_kind = rng.next_usize(7);
         let sb_idx = rng.next_usize(sb_keys.len());
         let sb_key = &sb_keys[sb_idx];
         let node = &nodes[rng.next_usize(nodes.len())];
@@ -2509,41 +2189,6 @@ async fn differential_oracle_proves_identical_semantics_across_all_local_backend
                 }
             }
             5 => {
-                // Volume attach (testing RW exclusivity across sandboxes)
-                let att = VolumeAttachment {
-                    sandbox: sb_key.sandbox.as_str().to_owned(),
-                    mount_path: "/data".to_owned(),
-                    read_only: rng.next_usize(3) == 0,
-                    ephemeral: false,
-                    attached_unix_ms: now,
-                };
-                for repo in backends {
-                    outcomes.push(
-                        repo.attach_volume("tenant-alpha", "vol-diff-1", &att, "default", now)
-                            .await
-                            .map(|_| "ok")
-                            .map_err(|e| classify_control_error(&e)),
-                    );
-                }
-            }
-            6 => {
-                // Volume detach
-                for repo in backends {
-                    outcomes.push(
-                        repo.detach_volume(
-                            "tenant-alpha",
-                            "vol-diff-1",
-                            sb_key.sandbox.as_str(),
-                            None,
-                            now,
-                        )
-                        .await
-                        .map(|_| "ok")
-                        .map_err(|e| classify_control_error(&e)),
-                    );
-                }
-            }
-            7 => {
                 // Node restart reconciliation
                 for repo in backends {
                     outcomes.push(
@@ -2555,26 +2200,49 @@ async fn differential_oracle_proves_identical_semantics_across_all_local_backend
                 }
             }
             _ => {
-                // Pending command completion via NodeEvent (Running or Stopped)
-                let state = mem.load_state().await.expect("mem state");
-                let pending_op = state.operations.iter().find(|op| {
-                    op.tenant == sb_key.tenant
-                        && op.sandbox == sb_key.sandbox.as_str()
-                        && op.phase == OperationPhase::Running
-                });
-                let Some(op) = pending_op else {
-                    continue;
-                };
-                let ev = NodeEvent {
-                    operation_id: op.id.clone(),
-                    sandbox: sb_key.sandbox.as_str().to_owned(),
-                    generation: op.generation,
-                    fence_token: op.fence_token,
-                    observed: SandboxStateWire::Running,
-                    checkpoint: None,
-                    error: None,
-                };
+                // Pending command completion via NodeEvent (Running or Stopped).
+                // Each backend mints opaque sequence-based `operation_id`s independently
+                // (lock-free atomic sequences may skip IDs on aborted attempts), so look
+                // up each backend's matching Running op and verify all 4 agree on its
+                // presence and exact `(generation, fence_token)` before applying!
+                let mut per_backend_ops = Vec::with_capacity(backends.len());
                 for repo in backends {
+                    let st = repo.load_state().await.expect("backend state");
+                    let pending = st
+                        .operations
+                        .into_iter()
+                        .find(|op| {
+                            op.tenant == sb_key.tenant
+                                && op.sandbox == sb_key.sandbox.as_str()
+                                && op.phase == OperationPhase::Running
+                        })
+                        .map(|op| (op.id, op.generation, op.fence_token));
+                    per_backend_ops.push(pending);
+                }
+                let ref_shape = per_backend_ops[0].as_ref().map(|(_, g, f)| (*g, *f));
+                for (idx, item) in per_backend_ops.iter().enumerate().skip(1) {
+                    assert_eq!(
+                        ref_shape,
+                        item.as_ref().map(|(_, g, f)| (*g, *f)),
+                        "Running op presence/fence divergence at step {step} between {} and {}",
+                        backends[0].backend_name(),
+                        backends[idx].backend_name(),
+                    );
+                }
+                if ref_shape.is_none() {
+                    continue;
+                }
+                for (repo, item) in backends.into_iter().zip(per_backend_ops.into_iter()) {
+                    let (operation_id, generation, fence_token) = item.expect("verified Some");
+                    let ev = NodeEvent {
+                        operation_id,
+                        sandbox: sb_key.sandbox.as_str().to_owned(),
+                        generation,
+                        fence_token,
+                        observed: SandboxStateWire::Running,
+                        checkpoint: None,
+                        error: None,
+                    };
                     outcomes.push(
                         repo.apply_node_event(sb_key, &ev)
                             .await

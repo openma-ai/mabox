@@ -69,7 +69,7 @@ class SecretConfig:
 class MountConfig:
     """Declarative sandbox filesystem mount configuration."""
 
-    kind: str  # "host_path" | "memory" | "shadow" | "volume"
+    kind: str  # "host_path" | "memory" | "shadow"
     source: str
     read_only: bool
     write_mode: str  # "read_write" | "read_only" | "ephemeral"
@@ -245,17 +245,6 @@ class Mount:
             read_only=(write_mode == "read_only"),
             write_mode=write_mode,
             hide_paths=tuple(hide) if hide else (),
-        )
-
-    @staticmethod
-    def volume(volume_id: str, *, read_only: bool = False) -> MountConfig:
-        """Durable control-plane persistent volume (`/v1/volumes`)."""
-        return MountConfig(
-            kind="volume",
-            source=volume_id,
-            read_only=read_only,
-            write_mode="read_only" if read_only else "read_write",
-            hide_paths=(),
         )
 
 

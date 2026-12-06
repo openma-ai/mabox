@@ -115,7 +115,6 @@ export function ProfilesList() {
                       <TagPill mono>huge:{p.huge_pages}</TagPill>
                     )}
                     {p.pin_physical_cores && <TagPill mono>core-pin</TagPill>}
-                    {p.async_volume_sync && <TagPill mono>async-vol-sync</TagPill>}
                   </div>
                 </div>
 

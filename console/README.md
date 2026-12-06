@@ -44,7 +44,6 @@ VITE_API_TARGET=https://mabox-control.example.com pnpm dev
 - `g t` — Templates
 - `g p` — Profiles
 - `g c` — Checkpoints
-- `g v` — Volumes
 - `g n` — Nodes & Fleet
 - `g r` — Releases & Rollouts
 - `g o` — Operations & Audit

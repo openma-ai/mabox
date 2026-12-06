@@ -9,14 +9,11 @@ use std::time::Instant;
 use papaya::HashMap as LockFreeMap;
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    ControlState, SandboxStateWire, TemplateStatus, VolumeStatus, tenant_allocated_disk_mib,
-};
+use crate::{ControlState, SandboxStateWire, TemplateStatus, tenant_allocated_disk_mib};
 
 /// Default rolling window for tenant egress bandwidth quotas (24 hours).
 pub const DEFAULT_EGRESS_QUOTA_WINDOW_MS: u64 = 86_400_000;
 
-const MIB_BYTES: u64 = 1024 * 1024;
 const SCALE: u64 = 100; // 0.01-token fixed-point resolution
 const MAX_SCALED_TOKENS: u64 = (1_u64 << 24) - 1;
 const TIME_MASK: u64 = (1_u64 << 40) - 1;
@@ -217,21 +214,12 @@ pub fn compute_tenant_quota_usage(
         })
         .count() as u64;
 
-    let checkpoint_bytes: u64 = state
+    let storage_bytes: u64 = state
         .checkpoints
         .iter()
         .filter(|cp| cp.tenant == tenant)
         .filter_map(|cp| cp.storage_bytes)
         .fold(0_u64, u64::saturating_add);
-
-    let volume_bytes: u64 = state
-        .volumes
-        .iter()
-        .filter(|v| v.tenant == tenant && v.status != VolumeStatus::Deleting)
-        .map(|v| u64::from(v.size_mib).saturating_mul(MIB_BYTES))
-        .fold(0_u64, u64::saturating_add);
-
-    let storage_bytes = checkpoint_bytes.saturating_add(volume_bytes);
 
     let window = if egress_window_ms == 0 {
         DEFAULT_EGRESS_QUOTA_WINDOW_MS

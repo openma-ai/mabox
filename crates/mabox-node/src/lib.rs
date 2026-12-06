@@ -56,6 +56,7 @@ mod container;
 pub mod cpu_pinning;
 pub mod crun;
 pub mod dormant_fs;
+pub mod engine_kit;
 mod gvisor;
 pub mod isolate;
 mod linux_ns;
@@ -73,8 +74,10 @@ mod wsl;
 
 pub use cpu_pinning::{CpuPinLease, HostCpuTopology, PhysicalCore, PhysicalCoreAllocator};
 pub use crun::{
-    CrunCapabilities, CrunExecHandle, CrunRuntime, CrunRuntimeConfig, CrunRuntimeError,
-    DEFAULT_DENIED_SYSCALLS, build_hardened_crun_oci_spec_json, probe_crun_capabilities,
+    CrunCapabilities, CrunExecHandle, CrunNetworkAttachment, CrunNetworkBackend, CrunNetworkMode,
+    CrunRuntime, CrunRuntimeConfig, CrunRuntimeError, CrunSpecOverrides, DEFAULT_DENIED_SYSCALLS,
+    allocate_crun_slot_ips, build_crun_oci_spec_json_with_options,
+    build_hardened_crun_oci_spec_json, probe_crun_capabilities, render_crun_nftables_ruleset,
 };
 pub use dormant_fs::{
     DormantFsHandler, DormantHandlerError, DormantLocalState, DormantSandboxSnapshot,
@@ -103,14 +106,17 @@ pub use container::{
     ContainerRuntimeError, DEFAULT_LOCAL_CONTAINER_IMAGE, probe_container_capabilities,
 };
 pub use gvisor::{
-    GVisorExecHandle, GVisorNetworkMode, GVisorPlatform, GVisorRuntime, GVisorRuntimeConfig,
-    GVisorRuntimeError, build_oci_runtime_spec_json, build_runsc_base_args,
+    GVisorExecHandle, GVisorNetworkAttachment, GVisorNetworkBackend, GVisorNetworkMode,
+    GVisorPlatform, GVisorRuntime, GVisorRuntimeConfig, GVisorRuntimeError, GVisorSpecOverrides,
+    allocate_gvisor_slot_ips, build_gvisor_oci_spec_json_with_options, build_oci_runtime_spec_json,
+    build_oci_runtime_spec_json_with_mounts, build_runsc_base_args, render_gvisor_nftables_ruleset,
     resolve_confined_rootfs_path,
 };
 pub use isolate::{
     IsolateCapabilities, IsolateEndpoint, IsolateEngineKind, IsolateMeteringSnapshot,
     IsolateRuntime, IsolateRuntimeConfig, IsolateRuntimeError, build_wasmtime_serve_args,
-    build_workerd_capnp_config, probe_isolate_capabilities,
+    build_wasmtime_serve_args_with_env, build_workerd_capnp_config,
+    build_workerd_capnp_config_with_network, probe_isolate_capabilities,
 };
 pub use linux_ns::{
     LinuxNamespaceCapabilities, LinuxNamespaceConfig, LinuxNamespaceError, LinuxNamespaceRuntime,
@@ -1373,12 +1379,6 @@ pub struct FirecrackerRuntimeConfig {
     /// configuration (`MABOX_TAP_*`). Disabled by default to preserve air-gapped
     /// zero-NIC mode unless explicitly opted into.
     pub tap_network: TapNetworkConfig,
-    /// When `true`, durable `ReadWrite` persistent volumes stage their local
-    /// `volumes/<id>.ext4` atomically via O(1) `CoW` clone + rename synchronously
-    /// on `pause`/`destroy`, while SHA-256 hashing and `CAS`/remote publish run
-    /// asynchronously against an immutable `CoW` snapshot. Individual profiles
-    /// (such as `ci-runner`) can also enable this per-profile.
-    pub async_volume_sync: bool,
     /// When `true`, Firecracker sandboxes default to pinning each guest vCPU onto
     /// a distinct physical host CPU core (`tpc=1`) and forcing guest `smt = false`.
     /// Individual profiles can override this via `RuntimeProfile::pin_physical_cores`.
@@ -1678,7 +1678,6 @@ impl fmt::Debug for FirecrackerRuntimeConfig {
             .field("has_cpu_config_json", &self.cpu_config_json.is_some())
             .field("runtime_slots_dir", &self.runtime_slots_dir)
             .field("tap_network", &self.tap_network)
-            .field("async_volume_sync", &self.async_volume_sync)
             .field("pin_physical_cores", &self.pin_physical_cores)
             .field("default_huge_pages", &self.default_huge_pages)
             .field("async_checkpoint_upload", &self.async_checkpoint_upload)
@@ -1734,7 +1733,6 @@ impl FirecrackerRuntimeConfig {
             cpu_config_json: None,
             runtime_slots_dir: None,
             tap_network: TapNetworkConfig::default(),
-            async_volume_sync: false,
             pin_physical_cores: false,
             default_huge_pages: None,
             async_checkpoint_upload: true,
@@ -1778,7 +1776,6 @@ struct EffectiveVmSettings {
     rootfs_cache_type: Option<DriveCacheType>,
     huge_pages: Option<HugePagesConfig>,
     drive_rate_limiter: Option<RateLimiter>,
-    async_volume_sync: bool,
     pin_physical_cores: bool,
 }
 
@@ -1879,8 +1876,6 @@ pub struct ReattachManifest {
     pub last_checkpoint: Option<CheckpointRef>,
     #[serde(default)]
     pub policy: SandboxPolicy,
-    #[serde(default)]
-    pub attached_writable_volumes: Vec<storage_mounts::AttachedWritableVolume>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tap_attachment: Option<TapAttachment>,
     #[serde(default)]
@@ -2013,7 +2008,6 @@ struct FirecrackerRecord {
     last_checkpoint: Option<CheckpointRef>,
     spec: Option<SandboxSpec>,
     policy: SandboxPolicy,
-    attached_writable_volumes: Vec<storage_mounts::AttachedWritableVolume>,
     tap_attachment: Option<TapAttachment>,
     cpu_pin_lease: Option<CpuPinLease>,
     egress_fenced: bool,
@@ -2037,7 +2031,6 @@ impl FirecrackerRecord {
             balloon_mib: self.balloon_mib,
             last_checkpoint: self.last_checkpoint.clone(),
             policy: self.policy.clone(),
-            attached_writable_volumes: self.attached_writable_volumes.clone(),
             tap_attachment: self.tap_attachment.clone(),
             egress_fenced: self.egress_fenced,
             state: self.state,
@@ -2111,9 +2104,6 @@ pub struct FirecrackerRuntime {
     last_checkpoint_upload_pending: HashMap<SandboxId, bool>,
     last_checkpoint_local_only: HashMap<SandboxId, bool>,
     last_restore_outcome: HashMap<SandboxId, mabox_control::RestoreOutcome>,
-    last_volume_syncs: HashMap<SandboxId, Vec<(String, String)>>,
-    completed_async_volume_syncs: Arc<Mutex<Vec<(String, String, String)>>>,
-    pending_volume_sync_threads: Vec<thread::JoinHandle<()>>,
     rootfs_cache: LockFreeMap<RootfsFingerprint, BlobRef>,
     tap_allocator: TapSlotAllocator,
     tap_pool: Option<TapSlotPool>,
@@ -2164,7 +2154,6 @@ impl FirecrackerRuntime {
             .with_chunked_lazy_rootfs(config.chunked_lazy_rootfs)
             .with_remote_prefetch_chunks(config.remote_prefetch_chunks)
             .with_remote_eager_prefetch_mib(config.remote_eager_prefetch_mib);
-        storage_mounts::cleanup_stale_volume_staging_files(&storage);
         let tap_allocator = TapSlotAllocator::new(&config.tap_network.subnet_cidr)
             .unwrap_or_else(|_| TapSlotAllocator::default_subnet());
         let tap_pool = Self::build_tap_pool(&config);
@@ -2178,9 +2167,6 @@ impl FirecrackerRuntime {
             last_checkpoint_upload_pending: HashMap::new(),
             last_checkpoint_local_only: HashMap::new(),
             last_restore_outcome: HashMap::new(),
-            last_volume_syncs: HashMap::new(),
-            completed_async_volume_syncs: Arc::new(Mutex::new(Vec::new())),
-            pending_volume_sync_threads: Vec::new(),
             rootfs_cache: LockFreeMap::new(),
             tap_allocator,
             tap_pool,
@@ -2211,7 +2197,6 @@ impl FirecrackerRuntime {
                 .with_chunked_lazy_rootfs(config.chunked_lazy_rootfs)
                 .with_remote_prefetch_chunks(config.remote_prefetch_chunks)
                 .with_remote_eager_prefetch_mib(config.remote_eager_prefetch_mib);
-        storage_mounts::cleanup_stale_volume_staging_files(&storage);
         let upload_manager = Self::build_upload_manager(&config, &storage);
         let tap_allocator = TapSlotAllocator::new(&config.tap_network.subnet_cidr)
             .unwrap_or_else(|_| TapSlotAllocator::default_subnet());
@@ -2226,9 +2211,6 @@ impl FirecrackerRuntime {
             last_checkpoint_upload_pending: HashMap::new(),
             last_checkpoint_local_only: HashMap::new(),
             last_restore_outcome: HashMap::new(),
-            last_volume_syncs: HashMap::new(),
-            completed_async_volume_syncs: Arc::new(Mutex::new(Vec::new())),
-            pending_volume_sync_threads: Vec::new(),
             rootfs_cache: LockFreeMap::new(),
             tap_allocator,
             tap_pool,
@@ -2294,9 +2276,6 @@ impl FirecrackerRuntime {
             last_checkpoint_upload_pending: HashMap::new(),
             last_checkpoint_local_only: HashMap::new(),
             last_restore_outcome: HashMap::new(),
-            last_volume_syncs: HashMap::new(),
-            completed_async_volume_syncs: Arc::new(Mutex::new(Vec::new())),
-            pending_volume_sync_threads: Vec::new(),
             rootfs_cache: LockFreeMap::new(),
             tap_allocator,
             tap_pool,
@@ -2335,7 +2314,7 @@ impl FirecrackerRuntime {
             .filter_map(|record| record.tap_attachment.as_ref().map(|att| att.slot))
             .collect();
         if let Some(pool) = &self.tap_pool {
-            slots.extend(pool.active_slots());
+            slots.extend(pool.active_slot_ids());
         }
         slots.into_iter().collect()
     }
@@ -2688,6 +2667,10 @@ impl FirecrackerRuntime {
         let checkpoint_ref = CheckpointRef::new(request.checkpoint_id.clone());
 
         let bake_started = Instant::now();
+        // Always import raw filesystem rootfs paths into CAS before baking so
+        // cross-FS mounts never produce a synthetic `posix-base:` digest that
+        // is missing from local CAS / remote S3 on subsequent golden restores.
+        let bake_spec = self.prepare_golden_bake_spec(&request.spec)?;
         let mut bake_policy = request.policy.clone();
         // Force a true cold boot even if the configured profile already points
         // at a previous golden snapshot.
@@ -2704,7 +2687,7 @@ impl FirecrackerRuntime {
             let _ = self.config.profiles.upsert(default_profile);
         }
 
-        let launch_res = self.launch_with_policy(&sandbox_id, &request.spec, &bake_policy);
+        let launch_res = self.launch_with_policy(&sandbox_id, &bake_spec, &bake_policy);
 
         if let Some(golden) = saved_default_golden
             && let Some(mut default_profile) = self.config.profiles.get("default").cloned()
@@ -2851,7 +2834,6 @@ impl FirecrackerRuntime {
                 huge_pages: None,
                 disk_bandwidth_mib_s: None,
                 disk_iops_limit: None,
-                async_volume_sync: None,
                 pin_physical_cores: None,
                 required_capabilities: Vec::new(),
             });
@@ -3294,180 +3276,6 @@ impl FirecrackerRuntime {
         }
     }
 
-    /// Removes one persistent volume's local backing image and runs a
-    /// best-effort GC pass to reclaim unreferenced CAS blobs.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FirecrackerRuntimeError::Storage`] on fatal I/O or GC error.
-    pub fn remove_volume(
-        &self,
-        volume_id: &str,
-    ) -> Result<Option<mabox_storage::GcReport>, FirecrackerRuntimeError> {
-        storage_mounts::remove_volume_storage(&self.storage, volume_id)
-            .map_err(FirecrackerRuntimeError::Storage)
-    }
-
-    /// Takes any `(volume_id, storage_digest_hex)` sync outcomes captured when
-    /// `id` paused or was destroyed so the worker can report them to
-    /// `POST /v1/volumes/event`.
-    #[must_use]
-    pub fn take_last_volume_syncs(&mut self, id: &SandboxId) -> Vec<(String, String)> {
-        let mut syncs = self.last_volume_syncs.remove(id).unwrap_or_default();
-        self.reap_finished_volume_sync_threads();
-        if let Ok(mut guard) = self.completed_async_volume_syncs.lock() {
-            let mut remaining = Vec::with_capacity(guard.len());
-            for item in guard.drain(..) {
-                if item.0 == id.as_str() {
-                    syncs.push((item.1, item.2));
-                } else {
-                    remaining.push(item);
-                }
-            }
-            *guard = remaining;
-        }
-        syncs
-    }
-
-    /// Drains all completed background asynchronous volume `CAS` publish
-    /// results as `(sandbox_id, volume_id, storage_digest_hex)` tuples.
-    #[must_use]
-    pub fn drain_completed_async_volume_syncs(&mut self) -> Vec<(String, String, String)> {
-        self.reap_finished_volume_sync_threads();
-        self.completed_async_volume_syncs
-            .lock()
-            .map_or_default(|mut guard| std::mem::take(&mut *guard))
-    }
-
-    /// Blocks until every in-flight background asynchronous volume `CAS`
-    /// publish thread has finished.
-    pub fn wait_for_pending_volume_syncs(&mut self) {
-        for handle in self.pending_volume_sync_threads.drain(..) {
-            let _ = handle.join();
-        }
-    }
-
-    fn reap_finished_volume_sync_threads(&mut self) {
-        let mut still_running = Vec::with_capacity(self.pending_volume_sync_threads.len());
-        for handle in self.pending_volume_sync_threads.drain(..) {
-            if handle.is_finished() {
-                let _ = handle.join();
-            } else {
-                still_running.push(handle);
-            }
-        }
-        self.pending_volume_sync_threads = still_running;
-    }
-
-    fn sync_and_record_volumes(
-        &mut self,
-        id: &SandboxId,
-        volumes: &[storage_mounts::AttachedWritableVolume],
-        async_publish: bool,
-    ) {
-        if volumes.is_empty() {
-            return;
-        }
-        if !async_publish {
-            let mut synced = Vec::new();
-            for (volume_id, result) in storage_mounts::sync_writable_volumes(&self.storage, volumes)
-            {
-                match result {
-                    Ok(digest) => synced.push((volume_id, digest)),
-                    Err(error) => {
-                        eprintln!(
-                            "mabox volume sync warning sandbox_id={} volume_id={} error={error}",
-                            id.as_str(),
-                            volume_id
-                        );
-                    }
-                }
-            }
-            if !synced.is_empty() {
-                self.last_volume_syncs
-                    .entry(id.clone())
-                    .or_default()
-                    .extend(synced);
-            }
-            return;
-        }
-
-        // Fast-path async publish: stage local `volumes/<id>.ext4` atomically
-        // via O(1) CoW clone + rename synchronously (~1ms), then hand off the
-        // immutable `.publish-*.ext4` snapshot to a background CAS publisher.
-        let mut staged_items = Vec::new();
-        for (volume_id, outcome) in
-            storage_mounts::stage_writable_volumes_locally(&self.storage, volumes)
-        {
-            match outcome {
-                Ok(staged) => staged_items.push(staged),
-                Err(error) => {
-                    eprintln!(
-                        "mabox volume local stage warning sandbox_id={} volume_id={} error={error}",
-                        id.as_str(),
-                        volume_id
-                    );
-                }
-            }
-        }
-        if staged_items.is_empty() {
-            return;
-        }
-
-        self.reap_finished_volume_sync_threads();
-        let storage = self.storage.clone();
-        let sandbox_id = id.as_str().to_owned();
-        let completed = Arc::clone(&self.completed_async_volume_syncs);
-        let staged_fallback = staged_items.clone();
-        let spawn_result = thread::Builder::new()
-            .name("mabox-vol-sync".to_owned())
-            .spawn(move || {
-                for item in &staged_items {
-                    match storage_mounts::publish_staged_volume_to_cas(&storage, item) {
-                        Ok(digest) => {
-                            if let Ok(mut guard) = completed.lock() {
-                                guard.push((sandbox_id.clone(), item.volume_id.clone(), digest));
-                            }
-                        }
-                        Err(error) => {
-                            eprintln!(
-                                "mabox async volume CAS publish warning sandbox_id={sandbox_id} volume_id={} error={error}",
-                                item.volume_id
-                            );
-                        }
-                    }
-                }
-            });
-        match spawn_result {
-            Ok(handle) => self.pending_volume_sync_threads.push(handle),
-            Err(error) => {
-                eprintln!(
-                    "mabox async volume sync thread spawn warning sandbox_id={} error={error}; publishing synchronously",
-                    id.as_str()
-                );
-                let mut synced = Vec::new();
-                for item in &staged_fallback {
-                    match storage_mounts::publish_staged_volume_to_cas(&self.storage, item) {
-                        Ok(digest) => synced.push((item.volume_id.clone(), digest)),
-                        Err(pub_err) => {
-                            eprintln!(
-                                "mabox volume sync warning sandbox_id={} volume_id={} error={pub_err}",
-                                id.as_str(),
-                                item.volume_id
-                            );
-                        }
-                    }
-                }
-                if !synced.is_empty() {
-                    self.last_volume_syncs
-                        .entry(id.clone())
-                        .or_default()
-                        .extend(synced);
-                }
-            }
-        }
-    }
-
     fn pin_firecracker_child(
         &self,
         id: &SandboxId,
@@ -3834,8 +3642,6 @@ impl FirecrackerRuntime {
                 profile.disk_bandwidth_mib_s,
                 profile.disk_iops_limit,
             );
-            let async_volume_sync =
-                self.config.async_volume_sync || profile.async_volume_sync.unwrap_or(false);
             let pin_physical_cores = profile
                 .pin_physical_cores
                 .unwrap_or(self.config.pin_physical_cores);
@@ -3857,7 +3663,6 @@ impl FirecrackerRuntime {
                 rootfs_cache_type,
                 huge_pages,
                 drive_rate_limiter,
-                async_volume_sync,
                 pin_physical_cores,
             }
         } else {
@@ -3889,7 +3694,6 @@ impl FirecrackerRuntime {
                 rootfs_cache_type: None,
                 huge_pages: self.config.default_huge_pages,
                 drive_rate_limiter: None,
-                async_volume_sync: self.config.async_volume_sync,
                 pin_physical_cores: self.config.pin_physical_cores,
             }
         };
@@ -4284,7 +4088,6 @@ impl FirecrackerRuntime {
             last_checkpoint,
             spec: Some(spec.clone()),
             policy: normalized_policy,
-            attached_writable_volumes: prepared_mounts.writable_volumes,
             tap_attachment,
             cpu_pin_lease,
             egress_fenced: false,
@@ -4619,7 +4422,7 @@ impl FirecrackerRuntime {
                 .flatten()
         }));
         if let Some(pool) = &self.tap_pool {
-            preserve_slots.extend(pool.active_slots());
+            preserve_slots.extend(pool.active_slot_ids());
         }
         let _ = tap_network::reclaim_orphaned_host_network_slots(
             self.config.tap_network.backend,
@@ -4845,7 +4648,6 @@ impl FirecrackerRuntime {
                 last_checkpoint: manifest.last_checkpoint.clone(),
                 spec: None,
                 policy: normalized_policy,
-                attached_writable_volumes: manifest.attached_writable_volumes.clone(),
                 tap_attachment: manifest.tap_attachment.clone(),
                 cpu_pin_lease: None,
                 egress_fenced: should_be_fenced,
@@ -4950,6 +4752,40 @@ impl FirecrackerRuntime {
         }
         guard.insert(fingerprint, blob.clone());
         Ok(blob)
+    }
+
+    fn import_raw_rootfs_for_cas(&self, rootfs: &Path) -> Result<BlobRef, FirecrackerRuntimeError> {
+        if !rootfs.is_absolute() {
+            return Err(FirecrackerRuntimeError::RootfsMustBeAbsolute(
+                rootfs.display().to_string(),
+            ));
+        }
+        if !rootfs.is_file() {
+            return Err(FirecrackerRuntimeError::MissingRootfs(rootfs.to_owned()));
+        }
+        let writable_root = self.storage.root().join("writable");
+        let effective_base =
+            if mabox_storage::same_filesystem(rootfs, &writable_root) == Some(false) {
+                self.storage
+                    .ensure_cross_fs_cached_copy(rootfs)
+                    .map_err(FirecrackerRuntimeError::Storage)?
+            } else {
+                rootfs.to_path_buf()
+            };
+        self.resolve_or_import_base_rootfs(&effective_base)
+    }
+
+    fn prepare_golden_bake_spec(
+        &self,
+        spec: &SandboxSpec,
+    ) -> Result<SandboxSpec, FirecrackerRuntimeError> {
+        if parse_cas_ref(&spec.image_ref).is_some() {
+            return Ok(spec.clone());
+        }
+        let base_blob = self.import_raw_rootfs_for_cas(Path::new(&spec.image_ref))?;
+        let mut resolved = spec.clone();
+        resolved.image_ref = format_cas_ref(&base_blob.digest);
+        Ok(resolved)
     }
 
     fn cleanup_writable_rootfs(&self, writable_rootfs: &Path) {
@@ -5422,7 +5258,7 @@ impl FirecrackerRuntime {
             .map_err(FirecrackerRuntimeError::Api)?;
         for drive in extra_drives {
             // Only disposable ephemeral CoW/shadow drives inherit `Unsafe` cache;
-            // durable `ReadWrite` persistent volumes always remain `Writeback`.
+            // non-ephemeral `ReadWrite` drives always remain `Writeback`.
             let drive_cache_type = if drive.is_ephemeral {
                 settings.rootfs_cache_type
             } else if settings.rootfs_cache_type.is_some() && !drive.is_read_only {
@@ -5826,6 +5662,7 @@ impl RuntimeControl for FirecrackerRuntime {
             incremental,
             spec_vcpu,
             spec_memory_mib,
+            spec_image_ref,
             tap_enabled,
             snapshot_result,
             elapsed,
@@ -5880,6 +5717,7 @@ impl RuntimeControl for FirecrackerRuntime {
                 incremental,
                 record.spec.as_ref().map(|spec| spec.vcpu_count),
                 record.spec.as_ref().map(|spec| spec.memory_mib),
+                record.spec.as_ref().map(|spec| spec.image_ref.clone()),
                 record.tap_attachment.is_some(),
                 snapshot_result,
                 snapshot_started_at.elapsed(),
@@ -5900,21 +5738,39 @@ impl RuntimeControl for FirecrackerRuntime {
             self.host_runtime_compat()
                 .with_vm_shape(spec_vcpu, spec_memory_mib, Some(tap_enabled));
         let commit_started_at = Instant::now();
-        let cow_snapshot = ublk_cow_snapshot.or_else(|| {
-            self.storage.export_cow_dirty_extents(&writable_rootfs).map(
-                |(overlay_path, dirty_extents)| {
-                    let base_bytes = fs::metadata(&overlay_path).map_or(0, |m| m.len());
-                    (
-                        BlobRef {
-                            digest: base_layer.clone(),
-                            bytes: base_bytes,
-                        },
-                        overlay_path,
-                        dirty_extents,
-                    )
-                },
-            )
-        });
+        let mut promoted_base_layer: Option<Digest> = None;
+        let cow_snapshot = if let Some(ublk_snap) = ublk_cow_snapshot {
+            Some(ublk_snap)
+        } else if let Some((overlay_path, dirty_extents)) =
+            self.storage.export_cow_dirty_extents(&writable_rootfs)
+        {
+            // Cross-FS POSIX UblkCow sandboxes boot with a synthetic base
+            // digest to avoid full copies on ephemeral runs. When a checkpoint
+            // is committed, promote the raw base rootfs into CAS so the
+            // resulting manifest references a real, restorable base blob.
+            let base_ref = if !self.storage.has_local_blob(&base_layer)
+                && let Some(ref raw_image_ref) = spec_image_ref
+                && parse_cas_ref(raw_image_ref).is_none()
+            {
+                let real_base = self.import_raw_rootfs_for_cas(Path::new(raw_image_ref))?;
+                promoted_base_layer = Some(real_base.digest.clone());
+                real_base
+            } else {
+                let base_bytes = fs::metadata(&overlay_path).map_or(0, |m| m.len());
+                BlobRef {
+                    digest: base_layer.clone(),
+                    bytes: base_bytes,
+                }
+            };
+            Some((base_ref, overlay_path, dirty_extents))
+        } else {
+            None
+        };
+        if let Some(real_digest) = promoted_base_layer
+            && let Some(record) = self.sandboxes.get_mut(id)
+        {
+            record.base_layer = real_digest;
+        }
         let commit_result = if let Some((base_ref, overlay_path, dirty_extents)) = cow_snapshot {
             self.storage
                 .commit_checkpoint_from_cow_extents_with_options(
@@ -6120,11 +5976,6 @@ impl RuntimeControl for FirecrackerRuntime {
             }
         }
         snapshot_result?;
-        let writable_volumes = self
-            .sandboxes
-            .get(id)
-            .map_or_default(|r| r.attached_writable_volumes.clone());
-        self.sync_and_record_volumes(id, &writable_volumes, settings.async_volume_sync);
         if settings.evict_on_pause {
             self.evict_paused_sandbox(id, checkpoint)?;
         }
@@ -6317,9 +6168,7 @@ impl RuntimeControl for FirecrackerRuntime {
             self.release_sandbox_tap(&att, &sandbox_dir);
         }
         drop(record.cpu_pin_lease.take());
-        let async_volume_sync = self.resolve_vm_settings(&record.policy).async_volume_sync;
-        self.sync_and_record_volumes(id, &record.attached_writable_volumes, async_volume_sync);
-        let _ = remove_file_if_exists(&record.socket_path);
+        remove_file_if_exists(&record.socket_path).map_err(FirecrackerRuntimeError::Io)?;
         let _ = remove_file_if_exists(&sandbox_dir.join("guest.vsock"));
         let _ = remove_file_if_exists(
             &sandbox_dir.join(format!("guest.vsock_{GUEST_EGRESS_PROXY_PORT}")),
@@ -6979,7 +6828,6 @@ impl FirecrackerRuntime {
             last_checkpoint: Some(checkpoint.clone()),
             spec: spec_opt.cloned(),
             policy: normalized_policy,
-            attached_writable_volumes: Vec::new(),
             tap_attachment,
             cpu_pin_lease,
             egress_fenced: false,
@@ -10877,7 +10725,6 @@ mod tests {
                 last_checkpoint: None,
                 spec: Some(spec()),
                 policy: SandboxPolicy::default(),
-                attached_writable_volumes: Vec::new(),
                 tap_attachment: None,
                 cpu_pin_lease: None,
                 egress_fenced: false,
@@ -11030,7 +10877,6 @@ mod tests {
                 last_checkpoint: None,
                 spec: Some(spec()),
                 policy: SandboxPolicy::default(),
-                attached_writable_volumes: Vec::new(),
                 tap_attachment: None,
                 cpu_pin_lease: None,
                 egress_fenced: false,
@@ -11790,7 +11636,6 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
                 last_checkpoint: None,
                 spec: Some(spec()),
                 policy: live_policy,
-                attached_writable_volumes: Vec::new(),
                 tap_attachment: Some(tap_att.clone()),
                 cpu_pin_lease: None,
                 egress_fenced: false,
@@ -11816,7 +11661,6 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
             balloon_mib: 0,
             last_checkpoint: None,
             policy: SandboxPolicy::default(),
-            attached_writable_volumes: Vec::new(),
             tap_attachment: None,
             egress_fenced: false,
             state: SandboxStateWire::Running,
@@ -12228,5 +12072,53 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         drop(lease0);
         drop(lease1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_golden_bake_spec_imports_raw_rootfs_into_cas() {
+        let root = std::env::temp_dir().join(format!(
+            "mabox-golden-cas-import-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let base_rootfs = root.join("dev-rootfs.ext4");
+        let payload = vec![0x5a_u8; 8192];
+        std::fs::write(&base_rootfs, &payload).expect("write rootfs");
+        let expected_digest = mabox_storage::Digest::from_bytes(&payload);
+
+        let cfg = super::FirecrackerRuntimeConfig::new("/bin/true", &base_rootfs, &root);
+        let rt = FirecrackerRuntime::new(cfg);
+
+        let raw_spec = SandboxSpec {
+            image_ref: base_rootfs.display().to_string(),
+            vcpu_count: 2,
+            memory_mib: 2048,
+            hard_ttl: Some(Duration::from_secs(3600)),
+            lease_ttl: Some(Duration::from_secs(600)),
+            renewal_window: Duration::from_secs(30),
+        };
+        let prepared = rt
+            .prepare_golden_bake_spec(&raw_spec)
+            .expect("prepare golden bake spec");
+        assert_eq!(
+            prepared.image_ref,
+            super::format_cas_ref(&expected_digest),
+            "golden bake must rewrite raw path to real CAS digest instead of synthetic posix-base"
+        );
+        assert!(
+            rt.storage().has_local_blob(&expected_digest),
+            "imported golden base layer must exist in LayerStore CAS"
+        );
+
+        // Already-CAS refs pass through unchanged.
+        let passthrough = rt
+            .prepare_golden_bake_spec(&prepared)
+            .expect("cas passthrough");
+        assert_eq!(passthrough.image_ref, prepared.image_ref);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

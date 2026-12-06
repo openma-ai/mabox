@@ -131,19 +131,27 @@ impl RuntimeBackendKind {
                 RuntimeCapability::TapNetworking,
                 RuntimeCapability::GuestFuse,
             ],
-            Self::Crun | Self::LinuxNamespace | Self::Container => {
+            Self::Crun => {
                 let mut l1 = vec![
                     RuntimeCapability::InvokeHttp,
                     RuntimeCapability::PosixExec,
                     RuntimeCapability::FilesystemRpc,
                     RuntimeCapability::Pty,
                     RuntimeCapability::SubCoreCpu,
+                    RuntimeCapability::TapNetworking,
                 ];
-                if self == Self::Crun && Self::crun_allows_userns_fuse_from_env() {
+                if Self::crun_allows_userns_fuse_from_env() {
                     l1.push(RuntimeCapability::GuestFuse);
                 }
                 l1
             }
+            Self::LinuxNamespace | Self::Container => vec![
+                RuntimeCapability::InvokeHttp,
+                RuntimeCapability::PosixExec,
+                RuntimeCapability::FilesystemRpc,
+                RuntimeCapability::Pty,
+                RuntimeCapability::SubCoreCpu,
+            ],
             Self::Isolate => vec![RuntimeCapability::InvokeHttp, RuntimeCapability::SubCoreCpu],
             Self::InMemory => vec![
                 RuntimeCapability::InvokeHttp,
@@ -1350,6 +1358,24 @@ impl ManagedRuntime {
         }
     }
 
+    /// Returns the runtime's local OCI image cache target (`work_dir` + cache
+    /// key namespace) for OCI-native backends (`Crun`, `GVisor`, `Isolate`) so
+    /// background batch prewarms populate the exact cache checked at launch.
+    #[must_use]
+    pub fn oci_prewarm_target(&self) -> Option<(PathBuf, &'static str)> {
+        match self {
+            Self::Crun(runtime) => Some((runtime.work_dir().to_path_buf(), "crun-oci-v1")),
+            Self::GVisor(runtime) => Some((runtime.state_dir().to_path_buf(), "gvisor-oci-v1")),
+            Self::Isolate(runtime) => Some((runtime.work_dir().to_path_buf(), "isolate-oci-v1")),
+            Self::Firecracker(_)
+            | Self::AppleVz(_)
+            | Self::LinuxNamespace(_)
+            | Self::Wsl(_)
+            | Self::Container(_)
+            | Self::InMemory(_) => None,
+        }
+    }
+
     /// Cleans up orphaned host resources belonging to a prior crashed instance,
     /// returning the number of cleaned processes or containers.
     ///
@@ -1399,10 +1425,10 @@ impl ManagedRuntime {
                 .cleanup_orphaned_processes()
                 .map_err(ManagedRuntimeError::AppleVz),
             Self::GVisor(runtime) => runtime
-                .cleanup_orphaned_sandboxes()
+                .cleanup_orphaned_sandboxes_skipping(skip_sandboxes)
                 .map_err(ManagedRuntimeError::GVisor),
             Self::Crun(runtime) => runtime
-                .cleanup_orphaned_sandboxes()
+                .cleanup_orphaned_sandboxes_skipping(skip_sandboxes)
                 .map_err(ManagedRuntimeError::Crun),
             Self::Isolate(runtime) => runtime
                 .cleanup_orphaned_isolates()
@@ -1446,9 +1472,13 @@ impl ManagedRuntime {
             Self::Firecracker(runtime) => runtime
                 .reattach_sandboxes_matching(predicate)
                 .map_err(ManagedRuntimeError::Firecracker),
+            Self::GVisor(runtime) => runtime
+                .reattach_sandboxes_matching(predicate)
+                .map_err(ManagedRuntimeError::GVisor),
+            Self::Crun(runtime) => runtime
+                .reattach_sandboxes_matching(predicate)
+                .map_err(ManagedRuntimeError::Crun),
             Self::AppleVz(_)
-            | Self::GVisor(_)
-            | Self::Crun(_)
             | Self::Isolate(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
@@ -1458,13 +1488,13 @@ impl ManagedRuntime {
     }
 
     /// Prepares live sandboxes for a rolling worker restart, detaching
-    /// reattachable microVMs without killing them when supported.
+    /// reattachable microVMs or containers without killing them when supported.
     pub fn prepare_for_upgrade(&mut self) -> UpgradeDrainReport {
         match self {
             Self::Firecracker(runtime) => runtime.prepare_for_upgrade(),
+            Self::GVisor(runtime) => runtime.prepare_for_upgrade(),
+            Self::Crun(runtime) => runtime.prepare_for_upgrade(),
             Self::AppleVz(_)
-            | Self::GVisor(_)
-            | Self::Crun(_)
             | Self::Isolate(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
@@ -1491,8 +1521,8 @@ impl ManagedRuntime {
     pub fn take_last_checkpoint_upload_pending(&mut self, id: &SandboxId) -> bool {
         match self {
             Self::Firecracker(runtime) => runtime.take_last_checkpoint_upload_pending(id),
+            Self::GVisor(runtime) => runtime.take_last_checkpoint_upload_pending(id),
             Self::AppleVz(_)
-            | Self::GVisor(_)
             | Self::Crun(_)
             | Self::Isolate(_)
             | Self::LinuxNamespace(_)
@@ -1928,84 +1958,6 @@ impl ManagedRuntime {
         }
     }
 
-    /// Removes one persistent volume's backing storage from the active backend
-    /// and runs a best-effort GC pass to reclaim unreferenced blobs.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ManagedRuntimeError`] when removing the volume or running
-    /// storage GC fails.
-    pub fn remove_volume(
-        &mut self,
-        volume_id: &str,
-    ) -> Result<Option<GcReport>, ManagedRuntimeError> {
-        match self {
-            Self::Firecracker(runtime) => runtime
-                .remove_volume(volume_id)
-                .map_err(ManagedRuntimeError::Firecracker),
-            Self::AppleVz(runtime) => runtime
-                .remove_volume(volume_id)
-                .map_err(ManagedRuntimeError::AppleVz),
-            Self::GVisor(_) | Self::Crun(_) | Self::Isolate(_) => Ok(None),
-            Self::LinuxNamespace(runtime) => runtime
-                .remove_volume(volume_id)
-                .map_err(ManagedRuntimeError::LinuxNamespace),
-            Self::Wsl(runtime) => runtime
-                .remove_volume(volume_id)
-                .map_err(ManagedRuntimeError::Wsl),
-            Self::Container(runtime) => runtime
-                .remove_volume(volume_id)
-                .map(|()| None)
-                .map_err(ManagedRuntimeError::Container),
-            Self::InMemory(runtime) => {
-                runtime.remove_volume(volume_id);
-                Ok(None)
-            }
-        }
-    }
-
-    /// Takes any `(volume_id, storage_digest_hex)` volume sync results captured
-    /// when `id` paused or was destroyed.
-    #[must_use]
-    pub fn take_last_volume_syncs(&mut self, id: &SandboxId) -> Vec<(String, String)> {
-        match self {
-            Self::Firecracker(runtime) => runtime.take_last_volume_syncs(id),
-            Self::AppleVz(_)
-            | Self::GVisor(_)
-            | Self::Crun(_)
-            | Self::Isolate(_)
-            | Self::LinuxNamespace(_)
-            | Self::Wsl(_)
-            | Self::Container(_)
-            | Self::InMemory(_) => Vec::new(),
-        }
-    }
-
-    /// Drains any completed asynchronous background volume `CAS` publish
-    /// results as `(sandbox_id, volume_id, storage_digest_hex)` tuples.
-    #[must_use]
-    pub fn drain_completed_async_volume_syncs(&mut self) -> Vec<(String, String, String)> {
-        match self {
-            Self::Firecracker(runtime) => runtime.drain_completed_async_volume_syncs(),
-            Self::AppleVz(_)
-            | Self::GVisor(_)
-            | Self::Crun(_)
-            | Self::Isolate(_)
-            | Self::LinuxNamespace(_)
-            | Self::Wsl(_)
-            | Self::Container(_)
-            | Self::InMemory(_) => Vec::new(),
-        }
-    }
-
-    /// Waits for any in-flight background asynchronous volume `CAS` publish
-    /// threads to finish (used during graceful worker drain).
-    pub fn wait_for_pending_volume_syncs(&mut self) {
-        if let Self::Firecracker(runtime) = self {
-            runtime.wait_for_pending_volume_syncs();
-        }
-    }
-
     /// Returns the container name for `id` when running on [`ContainerRuntime`].
     #[must_use]
     pub fn container_name(&self, id: &SandboxId) -> Option<String> {
@@ -2078,17 +2030,15 @@ impl ManagedRuntime {
                     ..TemplateBuildOutcome::default()
                 })
             }
-            Self::GVisor(_) => Err(ManagedRuntimeError::GVisor(
-                GVisorRuntimeError::Unsupported("build_template"),
-            )),
-            Self::Crun(_) => Err(ManagedRuntimeError::Crun(
-                CrunRuntimeError::UnsupportedOperation("build_template".to_owned()),
-            )),
-            Self::Isolate(_) => Err(ManagedRuntimeError::Isolate(
-                IsolateRuntimeError::UnsupportedCapability(
-                    "isolate runtime does not support build_template".to_owned(),
-                ),
-            )),
+            Self::GVisor(runtime) => runtime
+                .build_template(tenant, template_id, version, spec)
+                .map_err(ManagedRuntimeError::GVisor),
+            Self::Crun(runtime) => runtime
+                .build_template(tenant, template_id, version, spec)
+                .map_err(ManagedRuntimeError::Crun),
+            Self::Isolate(runtime) => runtime
+                .build_template(tenant, template_id, version, spec)
+                .map_err(ManagedRuntimeError::Isolate),
             Self::Wsl(_) => Err(ManagedRuntimeError::Wsl(WslRuntimeError::CommandFailed(
                 "template builds on Windows require WSL2 Firecracker or --runtime container"
                     .to_owned(),
@@ -2220,20 +2170,21 @@ impl ManagedRuntime {
         }
     }
 
-    /// Returns the live [`SandboxIngressTarget`] (`FirecrackerVsock` or L0
-    /// `Isolate` `FixedTcp`) for registering `id` in `WorkerIngressRegistry`.
+    /// Returns the live [`SandboxIngressTarget`] (`FirecrackerVsock`, L2
+    /// `GVisor` `DirectTcp`, L1 `Crun` `DirectTcp`, or L0 `Isolate` `FixedTcp`)
+    /// for registering `id` in `WorkerIngressRegistry`.
     #[must_use]
     pub fn sandbox_ingress_target(&self, id: &SandboxId) -> Option<SandboxIngressTarget> {
         match self {
             Self::Firecracker(runtime) => runtime
                 .sandbox_vsock_path(id)
                 .map(SandboxIngressTarget::firecracker_vsock),
+            Self::GVisor(runtime) => runtime.ingress_target(id),
+            Self::Crun(runtime) => runtime.ingress_target(id),
             Self::Isolate(runtime) => runtime
                 .ingress_endpoint(id)
                 .map(|endpoint| endpoint.ingress_target),
             Self::AppleVz(_)
-            | Self::GVisor(_)
-            | Self::Crun(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::Container(_)

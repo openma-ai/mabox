@@ -8,6 +8,7 @@ members = [
     "crates/mabox-guest-agent",
     "crates/mabox-node",
     "crates/mabox-oci",
+    "crates/mabox-pause",
     "crates/mabox-protocol",
     "crates/mabox-proxy",
     "crates/mabox-storage",

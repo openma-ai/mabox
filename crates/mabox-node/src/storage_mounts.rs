@@ -1,11 +1,11 @@
-//! Native Firecracker cloud mounts, persistent volume backing, built-in vault
-//! secret images, and per-sandbox `ext4` disk expansion.
+//! Native Firecracker cloud mounts, built-in vault secret images, and
+//! per-sandbox `ext4` disk expansion.
 //!
 //! This module implements host-side storage preparation so cloud Firecracker
-//! sandboxes support `MountKind::Memory`, `MountKind::Shadow`,
-//! `MountKind::Volume`, built-in `env://`/`file://` `VaultRef` secrets, and
-//! configurable `disk_size_mib` rootfs expansion natively — without requiring
-//! external `MABOX_MOUNT_HOOK` or `MABOX_VAULT_HOOK` scripts.
+//! sandboxes support `MountKind::Memory`, `MountKind::Shadow`, built-in
+//! `env://`/`file://` `VaultRef` secrets, and configurable `disk_size_mib`
+//! rootfs expansion natively — without requiring external `MABOX_MOUNT_HOOK`
+//! or `MABOX_VAULT_HOOK` scripts.
 //!
 //! External hooks remain strictly required (fail-closed) only for:
 //! - `MountKind::HostPath` in cloud Firecracker (`MABOX_MOUNT_HOOK`)
@@ -18,19 +18,15 @@ use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mabox_control::{
     MIN_DISK_SIZE_MIB, MountKind, MountWriteMode, SandboxPolicy, VaultRef, validate_disk_size_mib,
-    validate_volume_id,
 };
 use mabox_oci::{Ext4PackOptions, pack_ext4_rootfs};
-use mabox_storage::{Digest, GcReport, LayerStore, StorageError, clone_file_cow};
-use serde::{Deserialize, Serialize};
+use mabox_storage::{Digest, LayerStore, clone_file_cow};
 
 const MIB: u64 = 1024 * 1024;
-const DEFAULT_VOLUME_SIZE_MIB: u32 = 256;
 const VAULT_MOUNT_DIR: &str = "/run/mabox-vaults";
 
 /// Result of expanding a writable sandbox rootfs `ext4` image to a requested
@@ -104,19 +100,9 @@ pub struct PreparedDrive {
     pub is_read_only: bool,
     /// `true` when this drive is a disposable sandbox-private `CoW`/ephemeral
     /// clone that is never synced back to durable storage (safe for
-    /// `cache_type = "Unsafe"` on CI profiles). Durable `ReadWrite` persistent
-    /// volumes always have `is_ephemeral = false`.
+    /// `cache_type = "Unsafe"` on CI profiles). Non-ephemeral `ReadWrite`
+    /// drives always have `is_ephemeral = false`.
     pub is_ephemeral: bool,
-}
-
-/// Writable persistent volume attached to a running sandbox that must be synced
-/// back to durable CAS / object storage when the sandbox pauses or destroys.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct AttachedWritableVolume {
-    pub volume_id: String,
-    pub host_path: PathBuf,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tenant: Option<String>,
 }
 
 /// One host-managed VFS mount prepared for Firecracker `FUSE-over-vsock` (`port 1028`).
@@ -133,7 +119,6 @@ pub struct PreparedVfsMount {
 pub struct PreparedFirecrackerMounts {
     pub drives: Vec<PreparedDrive>,
     pub directives: Vec<GuestMountDirective>,
-    pub writable_volumes: Vec<AttachedWritableVolume>,
     /// Host-managed VFS mounts served over `GUEST_VFS_VSOCK_PORT` (`1028`).
     pub vfs_mounts: Vec<PreparedVfsMount>,
     /// `true` when at least one mount uses `MountKind::HostPath`.
@@ -349,71 +334,6 @@ pub fn append_boot_args(base: &str, extra: &str) -> String {
     format!("{base} {extra}")
 }
 
-/// Returns the node-local persistent volume image path inside `LayerStore`.
-#[must_use]
-pub fn volume_backing_path(storage: &LayerStore, volume_id: &str) -> PathBuf {
-    storage
-        .root()
-        .join("volumes")
-        .join(format!("{volume_id}.ext4"))
-}
-
-/// Returns the tenant-scoped node-local persistent volume image path inside
-/// `LayerStore` (falling back to [`volume_backing_path`] when `tenant` is unset).
-#[must_use]
-pub fn tenant_volume_backing_path(
-    storage: &LayerStore,
-    tenant: Option<&str>,
-    volume_id: &str,
-) -> PathBuf {
-    if let Some(tenant_raw) = tenant.map(str::trim).filter(|s| !s.is_empty()) {
-        let safe_tenant = crate::template_builder::sanitize_template_path_segment(tenant_raw);
-        storage
-            .root()
-            .join("volumes")
-            .join(safe_tenant)
-            .join(format!("{volume_id}.ext4"))
-    } else {
-        volume_backing_path(storage, volume_id)
-    }
-}
-
-/// Returns the node-local directory path for directory-backed local runtimes
-/// (`AppleVzRuntime`, `ContainerRuntime`, `LinuxNamespaceRuntime`, `WslRuntime`).
-#[must_use]
-pub fn local_volume_dir(state_dir: &Path, volume_id: &str) -> PathBuf {
-    state_dir.join("volumes").join(volume_id)
-}
-
-/// Ensures a directory-backed local persistent volume exists and returns its path.
-///
-/// # Errors
-///
-/// Returns an error if `volume_id` is invalid or the directory cannot be created.
-pub fn ensure_local_volume_dir(state_dir: &Path, volume_id: &str) -> Result<PathBuf, String> {
-    validate_volume_id(volume_id).map_err(|e| e.to_string())?;
-    let dir = local_volume_dir(state_dir, volume_id);
-    fs::create_dir_all(&dir)
-        .map_err(|err| format!("failed to create volume dir {}: {err}", dir.display()))?;
-    Ok(dir)
-}
-
-/// Removes a directory-backed local persistent volume if present.
-///
-/// # Errors
-///
-/// Returns [`io::Error`] if deletion fails for a reason other than `NotFound`.
-pub fn remove_local_volume_dir(state_dir: &Path, volume_id: &str) -> Result<(), io::Error> {
-    validate_volume_id(volume_id)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
-    let dir = local_volume_dir(state_dir, volume_id);
-    match fs::remove_dir_all(&dir) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err),
-    }
-}
-
 fn normalize_hide_path(raw: &str) -> String {
     raw.trim()
         .trim_start_matches("./")
@@ -573,131 +493,13 @@ fn unique_temp_dir(parent: &Path, prefix: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-fn atomic_clone_to_backing(src: &Path, backing: &Path, volume_id: &str) -> Result<(), String> {
-    let parent = backing
-        .parent()
-        .ok_or_else(|| format!("volume {volume_id} backing path has no parent"))?;
-    fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-    let seq = PUBLISH_SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(
-        ".init-{volume_id}-{}-{seq}.ext4",
-        std::process::id()
-    ));
-    let _ = fs::remove_file(&tmp);
-    clone_file_cow(src, &tmp).map_err(|err| {
-        format!(
-            "failed to stage volume {volume_id} backing {}: {err}",
-            tmp.display()
-        )
-    })?;
-    fs::rename(&tmp, backing).map_err(|err| {
-        let _ = fs::remove_file(&tmp);
-        format!(
-            "failed to atomically replace volume {volume_id} backing {}: {err}",
-            backing.display()
-        )
-    })?;
-    Ok(())
-}
-
-fn materialize_volume_image(
-    storage: &LayerStore,
-    tenant: Option<&str>,
-    volume_id: &str,
-    size_mib: u32,
-    storage_digest: Option<&str>,
-    target_path: &Path,
-    options: &PrepareMountsOptions,
-) -> Result<(), String> {
-    validate_volume_id(volume_id).map_err(|e| e.to_string())?;
-    let size_mib = size_mib.max(MIN_DISK_SIZE_MIB);
-    let backing = tenant_volume_backing_path(storage, tenant, volume_id);
-    if let Some(parent) = backing.parent() {
-        fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-    }
-    if let Some(parent) = target_path.parent() {
-        fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-    }
-
-    if let Some(raw_digest) = storage_digest.map(str::trim).filter(|s| !s.is_empty()) {
-        let hex = raw_digest.strip_prefix("sha256:").unwrap_or(raw_digest);
-        let digest = Digest::parse(hex).map_err(|err| {
-            format!("invalid storage_digest {raw_digest:?} on volume {volume_id}: {err}")
-        })?;
-        let (_blob, local_blob_path) = storage
-            .ensure_blob_local(&digest)
-            .map_err(|err| format!("failed to materialize volume {volume_id} blob {hex}: {err}"))?;
-        clone_file_cow(&local_blob_path, target_path).map_err(|err| {
-            format!(
-                "failed to clone volume {volume_id} into {}: {err}",
-                target_path.display()
-            )
-        })?;
-        let _ = atomic_clone_to_backing(&local_blob_path, &backing, volume_id);
-        return Ok(());
-    }
-
-    if backing.is_file() {
-        clone_file_cow(&backing, target_path).map_err(|err| {
-            format!(
-                "failed to clone local volume {volume_id} into {}: {err}",
-                target_path.display()
-            )
-        })?;
-        return Ok(());
-    }
-
-    // First-time volume provisioning: format an empty ext4 filesystem image of
-    // `size_mib` MiB atomically into the tenant-scoped backing path, then
-    // CoW-clone it into the sandbox's private mount directory.
-    let backing_parent = backing.parent().unwrap_or_else(|| Path::new("."));
-    let empty_stage = unique_temp_dir(backing_parent, "vol-init")?;
-    let seq = PUBLISH_SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_backing = backing_parent.join(format!(
-        ".init-{volume_id}-{}-{seq}.ext4",
-        std::process::id()
-    ));
-    let _ = fs::remove_file(&tmp_backing);
-    let pack_res = pack_ext4_rootfs(
-        &empty_stage,
-        &tmp_backing,
-        &Ext4PackOptions {
-            size_mib: Some(size_mib),
-            min_size_mib: size_mib.min(MIN_DISK_SIZE_MIB),
-            max_size_mib: size_mib.max(65_536),
-            label: format!("vol-{}", &volume_id[..volume_id.len().min(12)]),
-            mke2fs_bin: options.mke2fs_bin.clone(),
-            ..Ext4PackOptions::default()
-        },
-    );
-    let _ = fs::remove_dir_all(&empty_stage);
-    if let Err(err) = pack_res {
-        let _ = fs::remove_file(&tmp_backing);
-        return Err(format!(
-            "failed to initialize ext4 volume {volume_id}: {err}"
-        ));
-    }
-    fs::rename(&tmp_backing, &backing).map_err(|err| {
-        let _ = fs::remove_file(&tmp_backing);
-        format!("failed to atomically commit initialized volume {volume_id}: {err}")
-    })?;
-
-    clone_file_cow(&backing, target_path).map_err(|err| {
-        format!(
-            "failed to clone initialized volume {volume_id} into {}: {err}",
-            target_path.display()
-        )
-    })?;
-    Ok(())
-}
-
-/// Prepares all native Firecracker mounts, persistent volumes, and built-in
-/// `VaultRef` secret drives under `<sandbox_dir>/mounts/`.
+/// Prepares all native Firecracker mounts and built-in `VaultRef` secret
+/// drives under `<sandbox_dir>/mounts/`.
 ///
 /// # Errors
 ///
-/// Returns an actionable error string when a mount source, volume image, or
-/// built-in secret cannot be materialized or validated.
+/// Returns an actionable error string when a mount source or built-in secret
+/// cannot be materialized or validated.
 #[allow(clippy::too_many_lines)]
 pub fn prepare_firecracker_mounts(
     storage: &LayerStore,
@@ -806,61 +608,9 @@ pub fn prepare_firecracker_mounts(
                     mode: guest_mode,
                 });
             }
-            MountKind::Volume => {
-                if !needs_mounts_dir {
-                    fs::create_dir_all(&mounts_dir).map_err(|err| err.to_string())?;
-                    needs_mounts_dir = true;
-                }
-                validate_volume_id(&mount.source).map_err(|e| e.to_string())?;
-                let tenant = policy
-                    .labels
-                    .get("mabox.tenant")
-                    .map(String::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let filename = format!("vol_{}.ext4", mount.source);
-                let host_path = mounts_dir.join(&filename);
-                let relative_path = format!("mounts/{filename}");
-                let size_mib = mount.volume_size_mib.unwrap_or(DEFAULT_VOLUME_SIZE_MIB);
-                materialize_volume_image(
-                    storage,
-                    tenant,
-                    &mount.source,
-                    size_mib,
-                    mount.volume_digest.as_deref(),
-                    &host_path,
-                    options,
-                )?;
-                let read_only = mount.read_only || mount.write_mode == MountWriteMode::ReadOnly;
-                let ephemeral = !read_only && mount.write_mode == MountWriteMode::Ephemeral;
-                let dev = virtio_blk_device_name(out.drives.len())?;
-                out.drives.push(PreparedDrive {
-                    drive_id: format!("vol_{idx}"),
-                    relative_path,
-                    host_path: host_path.clone(),
-                    is_read_only: read_only,
-                    is_ephemeral: ephemeral,
-                });
-                out.directives.push(GuestMountDirective::Blk {
-                    device: dev,
-                    mount_path: mount.mount_path.clone(),
-                    mode: if read_only {
-                        BlkGuestMountMode::ReadOnly
-                    } else {
-                        BlkGuestMountMode::ReadWrite
-                    },
-                });
-                if !read_only && !ephemeral {
-                    out.writable_volumes.push(AttachedWritableVolume {
-                        volume_id: mount.source.clone(),
-                        host_path,
-                        tenant: tenant.map(ToOwned::to_owned),
-                    });
-                }
-            }
             MountKind::Block => {
                 return Err(format!(
-                    "mount {} uses MountKind::Block which is only supported on local Apple VZ microVMs (use MountKind::Shadow or MountKind::Volume on Firecracker)",
+                    "mount {} uses MountKind::Block which is only supported on local Apple VZ microVMs (use MountKind::Shadow on Firecracker)",
                     mount.name
                 ));
             }
@@ -980,200 +730,6 @@ fn write_secret_file_0400(path: &Path, bytes: &[u8]) -> Result<(), String> {
         })?;
     }
     Ok(())
-}
-
-/// Locally committed writable volume plus an immutable `CoW` snapshot file
-/// safe to hash and publish into `LayerStore` CAS asynchronously.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct StagedVolumePublish {
-    pub volume_id: String,
-    pub backing_path: PathBuf,
-    pub publish_snapshot_path: PathBuf,
-}
-
-static PUBLISH_SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(1);
-
-/// Atomically updates each node-local `volumes/<volume_id>.ext4` via O(1)
-/// `CoW` clone + rename and takes an immutable `CoW` publish snapshot
-/// (`volumes/.publish-<volume_id>-<pid>-<seq>.ext4`) so subsequent CAS hashing
-/// can run either synchronously or on a background thread without racing newer
-/// sandbox launches on the same node.
-#[must_use]
-pub fn stage_writable_volumes_locally(
-    storage: &LayerStore,
-    volumes: &[AttachedWritableVolume],
-) -> Vec<(String, Result<StagedVolumePublish, String>)> {
-    let mut results = Vec::with_capacity(volumes.len());
-    for vol in volumes {
-        if !vol.host_path.is_file() {
-            continue;
-        }
-        let outcome = (|| -> Result<StagedVolumePublish, String> {
-            let backing =
-                tenant_volume_backing_path(storage, vol.tenant.as_deref(), &vol.volume_id);
-            let parent = backing
-                .parent()
-                .ok_or_else(|| format!("volume {} backing path has no parent", vol.volume_id))?;
-            fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-            let seq = PUBLISH_SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp_backing = parent.join(format!(
-                ".sync-{}-{}-{seq}.ext4",
-                vol.volume_id,
-                std::process::id()
-            ));
-            let _ = fs::remove_file(&tmp_backing);
-            clone_file_cow(&vol.host_path, &tmp_backing).map_err(|err| {
-                format!(
-                    "failed to stage synced volume {} to {}: {err}",
-                    vol.volume_id,
-                    tmp_backing.display()
-                )
-            })?;
-            fs::rename(&tmp_backing, &backing).map_err(|err| {
-                let _ = fs::remove_file(&tmp_backing);
-                format!(
-                    "failed to atomically replace volume {} backing {}: {err}",
-                    vol.volume_id,
-                    backing.display()
-                )
-            })?;
-            let publish_snapshot_path = parent.join(format!(
-                ".publish-{}-{}-{seq}.ext4",
-                vol.volume_id,
-                std::process::id()
-            ));
-            let _ = fs::remove_file(&publish_snapshot_path);
-            clone_file_cow(&backing, &publish_snapshot_path).map_err(|err| {
-                format!(
-                    "failed to create immutable publish snapshot for volume {}: {err}",
-                    vol.volume_id
-                )
-            })?;
-            Ok(StagedVolumePublish {
-                volume_id: vol.volume_id.clone(),
-                backing_path: backing,
-                publish_snapshot_path,
-            })
-        })();
-        results.push((vol.volume_id.clone(), outcome));
-    }
-    results
-}
-
-/// Publishes one locally staged immutable volume snapshot to `LayerStore` CAS
-/// (and any configured remote artifact backend) and removes the temporary
-/// snapshot file regardless of outcome.
-///
-/// # Errors
-///
-/// Returns a descriptive error string when CAS hashing or remote upload fails.
-pub fn publish_staged_volume_to_cas(
-    storage: &LayerStore,
-    staged: &StagedVolumePublish,
-) -> Result<String, String> {
-    let result = storage
-        .put_file(&staged.publish_snapshot_path)
-        .map_err(|err| {
-            format!(
-                "failed to publish volume {} to CAS storage: {err}",
-                staged.volume_id
-            )
-        });
-    let _ = fs::remove_file(&staged.publish_snapshot_path);
-    result.map(|blob| blob.digest.as_str().to_owned())
-}
-
-fn cleanup_volume_staging_dir(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if (name_str.starts_with(".publish-")
-            || name_str.starts_with(".sync-")
-            || name_str.starts_with(".init-"))
-            && name_str.ends_with(".ext4")
-        {
-            let _ = fs::remove_file(entry.path());
-        }
-    }
-}
-
-/// Best-effort cleanup of orphaned `.publish-*.ext4`, `.sync-*.ext4`, or
-/// `.init-*.ext4` staging files left behind under `<storage>/volumes/` (and
-/// tenant subdirectories) after an abrupt crash.
-pub fn cleanup_stale_volume_staging_files(storage: &LayerStore) {
-    let volumes_dir = storage.root().join("volumes");
-    cleanup_volume_staging_dir(&volumes_dir);
-    let Ok(entries) = fs::read_dir(&volumes_dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if entry.path().is_dir() {
-            cleanup_volume_staging_dir(&entry.path());
-        }
-    }
-}
-
-/// Persists modified writable volume images back into the local `volumes/`
-/// cache and `LayerStore` CAS (including any configured remote artifact
-/// backend), returning `(volume_id, Result<digest_hex, error>)` for each volume.
-#[must_use]
-pub fn sync_writable_volumes(
-    storage: &LayerStore,
-    volumes: &[AttachedWritableVolume],
-) -> Vec<(String, Result<String, String>)> {
-    stage_writable_volumes_locally(storage, volumes)
-        .into_iter()
-        .map(|(volume_id, staged)| match staged {
-            Ok(item) => {
-                let res = publish_staged_volume_to_cas(storage, &item);
-                (volume_id, res)
-            }
-            Err(err) => (volume_id, Err(err)),
-        })
-        .collect()
-}
-
-/// Deletes the local persistent volume image from `LayerStore` and runs a
-/// best-effort GC pass to reclaim unreferenced CAS blobs.
-///
-/// # Errors
-///
-/// Returns [`StorageError`] on fatal I/O or GC failure (concurrent GC passes
-/// are tolerated and return `Ok(None)`).
-pub fn remove_volume_storage(
-    storage: &LayerStore,
-    volume_id: &str,
-) -> Result<Option<GcReport>, StorageError> {
-    validate_volume_id(volume_id)
-        .map_err(|err| StorageError::Backend(format!("invalid volume_id: {err}")))?;
-    let backing = volume_backing_path(storage, volume_id);
-    match fs::remove_file(&backing) {
-        Ok(()) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(StorageError::Io(err)),
-    }
-    let volumes_dir = storage.root().join("volumes");
-    if let Ok(entries) = fs::read_dir(&volumes_dir) {
-        let filename = format!("{volume_id}.ext4");
-        for entry in entries.flatten() {
-            let candidate = entry.path().join(&filename);
-            if candidate.is_file() {
-                match fs::remove_file(&candidate) {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                    Err(err) => return Err(StorageError::Io(err)),
-                }
-            }
-        }
-    }
-    match storage.gc(SystemTime::now()) {
-        Ok(report) => Ok(Some(report)),
-        Err(StorageError::GcInProgress) => Ok(None),
-        Err(err) => Err(err),
-    }
 }
 
 #[cfg(test)]
@@ -1309,9 +865,8 @@ done
     }
 
     #[cfg(unix)]
-    #[allow(clippy::too_many_lines)]
     #[test]
-    fn prepare_firecracker_mounts_handles_memory_shadow_volume_and_builtin_vaults() {
+    fn prepare_firecracker_mounts_handles_memory_shadow_and_builtin_vaults() {
         let dir = temp_test_dir("fc-mounts");
         let storage = LayerStore::new(dir.join("storage"));
         let sandbox_dir = dir.join("sb-1");
@@ -1352,14 +907,6 @@ done
                     hide_paths: vec![".env".into()],
                     ..MountSpec::default()
                 },
-                MountSpec {
-                    name: "cache".into(),
-                    kind: MountKind::Volume,
-                    source: "vol-cache".into(),
-                    mount_path: "/data".into(),
-                    volume_size_mib: Some(128),
-                    ..MountSpec::default()
-                },
             ],
             vaults: vec![
                 VaultRef {
@@ -1383,16 +930,13 @@ done
                 .expect("prepare mounts");
         assert!(!prepared.needs_external_mount_hook);
         assert!(!prepared.needs_external_vault_hook);
-        assert_eq!(prepared.drives.len(), 3);
+        assert_eq!(prepared.drives.len(), 2);
         assert_eq!(prepared.drives[0].relative_path, "mounts/shadow_1.ext4");
         assert!(prepared.drives[0].is_read_only);
-        assert_eq!(
-            prepared.drives[1].relative_path,
-            "mounts/vol_vol-cache.ext4"
-        );
-        assert!(!prepared.drives[1].is_read_only);
-        assert_eq!(prepared.drives[2].relative_path, "mounts/vaults.ext4");
-        assert!(prepared.drives[2].is_read_only);
+        assert!(prepared.drives[0].is_ephemeral);
+        assert_eq!(prepared.drives[1].relative_path, "mounts/vaults.ext4");
+        assert!(prepared.drives[1].is_read_only);
+        assert!(!prepared.drives[1].is_ephemeral);
 
         // Shadow image contains `src/app.py` and excludes `.env`.
         let shadow_img = fs::read_to_string(&prepared.drives[0].host_path).expect("shadow img");
@@ -1401,118 +945,13 @@ done
         assert!(!shadow_img.contains("TOP_SECRET"));
 
         // Built-in vault image contains both secrets and no staging dir lingers.
-        let vault_img = fs::read_to_string(&prepared.drives[2].host_path).expect("vault img");
+        let vault_img = fs::read_to_string(&prepared.drives[1].host_path).expect("vault img");
         assert!(vault_img.contains("file-secret-value"));
         assert!(vault_img.contains("override-secret"));
 
-        // Mutate the writable volume image and sync it back to CAS storage.
-        fs::write(
-            &prepared.writable_volumes[0].host_path,
-            b"VOLUME_PERSISTED_DATA",
-        )
-        .expect("write volume data");
-        let syncs = sync_writable_volumes(&storage, &prepared.writable_volumes);
-        assert_eq!(syncs.len(), 1);
-        let (vol_id, digest_res) = &syncs[0];
-        assert_eq!(vol_id, "vol-cache");
-        let digest = digest_res.as_ref().expect("synced digest").clone();
-        assert_eq!(digest.len(), 64);
-
-        // Second sandbox attaching the same volume by `volume_digest` receives the
-        // exact persisted contents!
+        // HostPath & unknown vault:// still require external hooks (fail closed).
         let sandbox_dir_2 = dir.join("sb-2");
         fs::create_dir_all(&sandbox_dir_2).expect("sandbox dir 2");
-        let policy_2 = SandboxPolicy {
-            mounts: vec![MountSpec {
-                name: "cache".into(),
-                kind: MountKind::Volume,
-                source: "vol-cache".into(),
-                mount_path: "/data".into(),
-                read_only: true,
-                volume_size_mib: Some(128),
-                volume_digest: Some(digest),
-                ..MountSpec::default()
-            }],
-            ..SandboxPolicy::default()
-        };
-        let prepared_2 = prepare_firecracker_mounts(
-            &storage,
-            &sandbox_dir_2,
-            &policy_2,
-            &BTreeMap::new(),
-            &opts,
-        )
-        .expect("prepare mounts sb-2");
-        assert_eq!(prepared_2.writable_volumes, Vec::new());
-        assert!(prepared_2.drives[0].is_read_only);
-        assert!(!prepared_2.drives[0].is_ephemeral);
-        assert_eq!(
-            fs::read(&prepared_2.drives[0].host_path).expect("read persisted vol"),
-            b"VOLUME_PERSISTED_DATA"
-        );
-
-        // Third sandbox mounting the SAME volume with `MountWriteMode::Ephemeral`
-        // (branch-aware CI CoW cache clone) gets a private writable ext4 copy
-        // seeded with the committed digest, marked `is_ephemeral = true`, and
-        // omitted from `writable_volumes` so PR mutations never pollute `main`.
-        let sandbox_dir_pr = dir.join("sb-pr-cow");
-        fs::create_dir_all(&sandbox_dir_pr).expect("sandbox dir pr");
-        let policy_pr = SandboxPolicy {
-            mounts: vec![MountSpec {
-                name: "ci-cache".into(),
-                kind: MountKind::Volume,
-                source: "vol-cache".into(),
-                mount_path: "/cache".into(),
-                read_only: false,
-                write_mode: MountWriteMode::Ephemeral,
-                volume_size_mib: Some(128),
-                volume_digest: Some(
-                    policy_2.mounts[0]
-                        .volume_digest
-                        .clone()
-                        .expect("digest present"),
-                ),
-                ..MountSpec::default()
-            }],
-            ..SandboxPolicy::default()
-        };
-        let prepared_pr = prepare_firecracker_mounts(
-            &storage,
-            &sandbox_dir_pr,
-            &policy_pr,
-            &BTreeMap::new(),
-            &opts,
-        )
-        .expect("prepare mounts sb-pr-cow");
-        assert_eq!(prepared_pr.writable_volumes, Vec::new());
-        assert!(!prepared_pr.drives[0].is_read_only);
-        assert!(prepared_pr.drives[0].is_ephemeral);
-        assert_eq!(
-            prepared_pr.directives,
-            vec![GuestMountDirective::Blk {
-                device: "/dev/vdb".into(),
-                mount_path: "/cache".into(),
-                mode: BlkGuestMountMode::ReadWrite,
-            }]
-        );
-        assert_eq!(
-            fs::read(&prepared_pr.drives[0].host_path).expect("read pr cow vol"),
-            b"VOLUME_PERSISTED_DATA"
-        );
-        fs::write(&prepared_pr.drives[0].host_path, b"PR_EPHEMERAL_MUTATION")
-            .expect("mutate pr cow vol");
-        // Durable backing volume remains completely untouched.
-        assert_eq!(
-            fs::read(volume_backing_path(&storage, "vol-cache")).expect("read durable backing"),
-            b"VOLUME_PERSISTED_DATA"
-        );
-
-        // Removing volume storage cleans the backing file cleanly.
-        assert!(volume_backing_path(&storage, "vol-cache").is_file());
-        remove_volume_storage(&storage, "vol-cache").expect("remove volume");
-        assert!(!volume_backing_path(&storage, "vol-cache").is_file());
-
-        // HostPath & unknown vault:// still require external hooks (fail closed).
         let external_policy = SandboxPolicy {
             mounts: vec![MountSpec {
                 name: "host".into(),
@@ -1544,67 +983,6 @@ done
     }
 
     #[test]
-    fn stage_writable_volumes_locally_isolates_publish_snapshot_from_concurrent_overwrite() {
-        let dir = temp_test_dir("async-vol-stage");
-        let storage = LayerStore::new(dir.join("storage"));
-        let sb_vol = dir.join("sb-main/mounts/vol_ci-cache.ext4");
-        fs::create_dir_all(sb_vol.parent().expect("parent")).expect("mkdir");
-        fs::write(&sb_vol, b"MAIN_CACHE_V1_BYTES").expect("write v1");
-
-        let staged = stage_writable_volumes_locally(
-            &storage,
-            &[AttachedWritableVolume {
-                volume_id: "ci-cache".to_owned(),
-                host_path: sb_vol.clone(),
-                tenant: None,
-            }],
-        );
-        assert_eq!(staged.len(), 1);
-        let item = staged[0]
-            .1
-            .as_ref()
-            .expect("local CoW stage should succeed")
-            .clone();
-        assert_eq!(
-            fs::read(&item.backing_path).expect("read live backing"),
-            b"MAIN_CACHE_V1_BYTES"
-        );
-        assert!(item.publish_snapshot_path.is_file());
-
-        // Simulate a newer `main` run overwriting the live local backing before
-        // the background CAS publisher finishes hashing V1.
-        fs::write(&item.backing_path, b"MAIN_CACHE_V2_CONCURRENT").expect("overwrite backing");
-
-        let digest_v1 =
-            publish_staged_volume_to_cas(&storage, &item).expect("publish isolated V1 snapshot");
-        assert!(
-            !item.publish_snapshot_path.exists(),
-            "temporary publish snapshot must be removed after publish"
-        );
-
-        let parsed = Digest::parse(&digest_v1).expect("valid sha256 digest");
-        let (_blob, cas_path) = storage.ensure_blob_local(&parsed).expect("fetch V1 blob");
-        assert_eq!(
-            fs::read(&cas_path).expect("read CAS blob"),
-            b"MAIN_CACHE_V1_BYTES",
-            "async CAS publish must hash the immutable V1 snapshot, never concurrent V2"
-        );
-        // Live local backing keeps V2 intact.
-        assert_eq!(
-            fs::read(&item.backing_path).expect("read live backing"),
-            b"MAIN_CACHE_V2_CONCURRENT"
-        );
-
-        // Stale staging cleanup removes orphaned `.publish-*.ext4` files.
-        let orphan = storage.root().join("volumes/.publish-stale-1-1.ext4");
-        fs::write(&orphan, b"stale").expect("write orphan");
-        cleanup_stale_volume_staging_files(&storage);
-        assert!(!orphan.exists());
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn firecracker_prepares_vfs_mounts_and_encodes_vsock_boot_directives() {
         let dir = temp_test_dir("fc-vfs-mounts");
         let storage = LayerStore::new(dir.join("storage"));
@@ -1618,8 +996,6 @@ done
                     read_only: false,
                     write_mode: MountWriteMode::ReadOnly,
                     hide_paths: Vec::new(),
-                    volume_size_mib: None,
-                    volume_digest: None,
                     object_store: Some(mabox_control::ObjectStoreMountConfig {
                         endpoint: "https://oss-cn-hangzhou.aliyuncs.com".to_owned(),
                         bucket: "datasets".to_owned(),
@@ -1636,8 +1012,6 @@ done
                     read_only: false,
                     write_mode: MountWriteMode::ReadWrite,
                     hide_paths: Vec::new(),
-                    volume_size_mib: None,
-                    volume_digest: None,
                     object_store: None,
                     oci_image: Some(mabox_control::OciImageMountConfig {
                         image_ref: "ghcr.io/openma-ai/skills:v1".to_owned(),
@@ -1671,71 +1045,6 @@ done
             cmdline,
             "mabox.mount=vfs:1:/mnt/data:ro mabox.mount=vfs:2:/mnt/skills:rw"
         );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn tenant_scoped_volumes_isolate_same_volume_id_and_write_atomically() {
-        let dir = temp_test_dir("tenant-vol");
-        let storage = LayerStore::new(dir.join("storage"));
-        let first_blob_src = dir.join("blob-a.ext4");
-        let second_blob_src = dir.join("blob-b.ext4");
-        fs::write(&first_blob_src, b"TENANT_A_VOLUME_BYTES").expect("write blob a");
-        fs::write(&second_blob_src, b"TENANT_B_VOLUME_BYTES").expect("write blob b");
-        let blob_a = storage.put_file(&first_blob_src).expect("put a");
-        let blob_b = storage.put_file(&second_blob_src).expect("put b");
-
-        let make_policy = |tenant: &str, digest: &str| {
-            let mut labels = BTreeMap::new();
-            labels.insert("mabox.tenant".to_owned(), tenant.to_owned());
-            SandboxPolicy {
-                labels,
-                mounts: vec![MountSpec {
-                    name: "data".into(),
-                    kind: MountKind::Volume,
-                    source: "shared-name".into(),
-                    mount_path: "/data".into(),
-                    read_only: false,
-                    write_mode: MountWriteMode::ReadWrite,
-                    volume_size_mib: Some(64),
-                    volume_digest: Some(digest.to_owned()),
-                    ..MountSpec::default()
-                }],
-                ..SandboxPolicy::default()
-            }
-        };
-
-        let prep_a = prepare_firecracker_mounts(
-            &storage,
-            &dir.join("sb-a"),
-            &make_policy("tenant-a", blob_a.digest.as_str()),
-            &BTreeMap::new(),
-            &PrepareMountsOptions::default(),
-        )
-        .expect("prep a");
-        let prep_b = prepare_firecracker_mounts(
-            &storage,
-            &dir.join("sb-b"),
-            &make_policy("tenant-b", blob_b.digest.as_str()),
-            &BTreeMap::new(),
-            &PrepareMountsOptions::default(),
-        )
-        .expect("prep b");
-
-        let path_a = tenant_volume_backing_path(&storage, Some("tenant-a"), "shared-name");
-        let path_b = tenant_volume_backing_path(&storage, Some("tenant-b"), "shared-name");
-        assert_ne!(path_a, path_b);
-        assert_eq!(fs::read(&path_a).unwrap(), b"TENANT_A_VOLUME_BYTES");
-        assert_eq!(fs::read(&path_b).unwrap(), b"TENANT_B_VOLUME_BYTES");
-        assert_eq!(
-            prep_a.writable_volumes[0].tenant.as_deref(),
-            Some("tenant-a")
-        );
-        assert_eq!(
-            prep_b.writable_volumes[0].tenant.as_deref(),
-            Some("tenant-b")
-        );
-
         let _ = fs::remove_dir_all(&dir);
     }
 }

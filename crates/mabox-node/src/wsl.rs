@@ -626,20 +626,6 @@ impl WslRuntime {
         }
     }
 
-    /// Removes a local persistent volume directory and any cached volume image.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`WslRuntimeError`] if deletion or GC fails.
-    pub fn remove_volume(
-        &self,
-        volume_id: &str,
-    ) -> Result<Option<mabox_storage::GcReport>, WslRuntimeError> {
-        crate::storage_mounts::remove_local_volume_dir(&self.config.work_dir, volume_id)?;
-        crate::storage_mounts::remove_volume_storage(&self.config.storage, volume_id)
-            .map_err(|error| WslRuntimeError::CommandFailed(error.to_string()))
-    }
-
     fn restore_internal(
         &mut self,
         id: &SandboxId,

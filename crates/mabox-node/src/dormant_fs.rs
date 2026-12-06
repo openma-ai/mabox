@@ -34,6 +34,10 @@ use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use mabox_core::fsm::node::dormant::{
+    DormantLifecycleError, DormantLifecycleState, PureDormantBacking, PureDormantState,
+    PureWakeStrategy,
+};
 use mabox_protocol::{DirEntry, Frame, MAX_FRAME_BYTES, Payload};
 use mabox_proxy::ingress_tunnel::DormantAgentConnector;
 use mabox_storage::{
@@ -190,12 +194,59 @@ impl From<StorageError> for DormantHandlerError {
     }
 }
 
+const fn from_pure_dormant_state(state: PureDormantState) -> DormantLocalState {
+    match state {
+        PureDormantState::Dormant => DormantLocalState::Dormant,
+        PureDormantState::Waking => DormantLocalState::Waking,
+        PureDormantState::Running => DormantLocalState::Running,
+        PureDormantState::Paused => DormantLocalState::Paused,
+        PureDormantState::Stopped => DormantLocalState::Stopped,
+    }
+}
+
+const fn from_pure_wake_strategy(strategy: PureWakeStrategy) -> WakeStrategy {
+    match strategy {
+        PureWakeStrategy::DirectoryDirectFlush => WakeStrategy::DirectoryDirectFlush,
+        PureWakeStrategy::GoldenSnapshotPlusFlush => WakeStrategy::GoldenSnapshotPlusFlush,
+        PureWakeStrategy::CleanColdBootPlusFlush => WakeStrategy::CleanColdBootPlusFlush,
+    }
+}
+
+fn map_dormant_fsm_error(sandbox_id: &str, err: DormantLifecycleError) -> DormantHandlerError {
+    match err {
+        DormantLifecycleError::StaleFence { expected, actual } => DormantHandlerError::StaleFence {
+            sandbox_id: sandbox_id.to_owned(),
+            expected,
+            actual,
+        },
+        DormantLifecycleError::WakingInProgress => {
+            DormantHandlerError::WakingInProgress(sandbox_id.to_owned())
+        }
+        DormantLifecycleError::NotDormant { state } => DormantHandlerError::NotDormant {
+            sandbox_id: sandbox_id.to_owned(),
+            state: from_pure_dormant_state(state),
+        },
+        DormantLifecycleError::BackgroundProcessesActive => {
+            DormantHandlerError::BackgroundProcessesActive(sandbox_id.to_owned())
+        }
+        DormantLifecycleError::PausedCannotDirectlyDormant => {
+            DormantHandlerError::PausedCannotDirectlyDormant(sandbox_id.to_owned())
+        }
+        DormantLifecycleError::InvalidTransition { from, to } => {
+            DormantHandlerError::InvalidTransition {
+                sandbox_id: sandbox_id.to_owned(),
+                from: from_pure_dormant_state(from),
+                to: from_pure_dormant_state(to),
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 struct DormantEntry {
     tenant: String,
-    state: DormantLocalState,
-    fence_token: u64,
-    dirty_since_last_wake: bool,
+    /// Authoritative pure Sans-I/O dormant/wake/quiesce FSM (`DormantLifecycleFsm`).
+    fsm: DormantLifecycleState,
     store: DormantRootfsStore,
 }
 
@@ -262,17 +313,19 @@ impl DormantFsHandler {
         let sandbox_id = sandbox_id.into();
         let mut guard = self.lock_entries();
         if let Some(existing) = guard.get(&sandbox_id)
-            && existing.state == DormantLocalState::Waking
+            && existing.fsm.state == PureDormantState::Waking
         {
             return Err(DormantHandlerError::WakingInProgress(sandbox_id));
         }
+        let backing = match store.backing() {
+            DormantRootfsBacking::Directory(_) => PureDormantBacking::Directory,
+            DormantRootfsBacking::Ext4Image(_) => PureDormantBacking::Ext4Image,
+        };
         guard.insert(
             sandbox_id,
             DormantEntry {
                 tenant: tenant.into(),
-                state: DormantLocalState::Dormant,
-                fence_token,
-                dirty_since_last_wake: false,
+                fsm: DormantLifecycleState::new_dormant(backing, fence_token),
                 store,
             },
         );
@@ -300,9 +353,9 @@ impl DormantFsHandler {
         Ok(DormantSandboxSnapshot {
             sandbox_id: sandbox_id.to_owned(),
             tenant: entry.tenant.clone(),
-            state: entry.state,
-            fence_token: entry.fence_token,
-            dirty_since_last_wake: entry.dirty_since_last_wake,
+            state: from_pure_dormant_state(entry.fsm.state),
+            fence_token: entry.fsm.fence_token,
+            dirty_since_last_wake: entry.fsm.dirty_since_last_wake,
             upper_usage_bytes,
             has_pending_upper_changes,
         })
@@ -564,16 +617,6 @@ impl DormantFsHandler {
     ) -> Result<DormantWakePlan, DormantHandlerError> {
         let mut guard = self.lock_entries();
         let entry = require_dormant_and_fenced_mut(&mut guard, sandbox_id, expected_fence_token)?;
-        let strategy = match entry.store.backing() {
-            DormantRootfsBacking::Directory(_) => WakeStrategy::DirectoryDirectFlush,
-            DormantRootfsBacking::Ext4Image(_) => {
-                if entry.dirty_since_last_wake {
-                    WakeStrategy::CleanColdBootPlusFlush
-                } else {
-                    WakeStrategy::GoldenSnapshotPlusFlush
-                }
-            }
-        };
         let has_pending_changes = entry
             .store
             .has_pending_upper_changes()
@@ -588,7 +631,12 @@ impl DormantFsHandler {
         } else {
             None
         };
-        entry.state = DormantLocalState::Waking;
+        let strategy = from_pure_wake_strategy(
+            entry
+                .fsm
+                .begin_wake(expected_fence_token)
+                .map_err(|err| map_dormant_fsm_error(sandbox_id, err))?,
+        );
         Ok(DormantWakePlan {
             strategy,
             pending_upper_tar,
@@ -612,13 +660,10 @@ impl DormantFsHandler {
         let entry = guard
             .get(sandbox_id)
             .ok_or_else(|| DormantHandlerError::NotFound(sandbox_id.to_owned()))?;
-        if entry.state != DormantLocalState::Waking {
-            return Err(DormantHandlerError::InvalidTransition {
-                sandbox_id: sandbox_id.to_owned(),
-                from: entry.state,
-                to: DormantLocalState::Waking,
-            });
-        }
+        entry
+            .fsm
+            .verify_waking()
+            .map_err(|err| map_dormant_fsm_error(sandbox_id, err))?;
         entry
             .store
             .apply_upper_to_dir(target_rootfs)
@@ -642,26 +687,12 @@ impl DormantFsHandler {
         let entry = guard
             .get_mut(sandbox_id)
             .ok_or_else(|| DormantHandlerError::NotFound(sandbox_id.to_owned()))?;
-        if entry.state != DormantLocalState::Waking {
-            return Err(DormantHandlerError::InvalidTransition {
-                sandbox_id: sandbox_id.to_owned(),
-                from: entry.state,
-                to: DormantLocalState::Running,
-            });
-        }
-        if new_fence_token < entry.fence_token {
-            return Err(DormantHandlerError::StaleFence {
-                sandbox_id: sandbox_id.to_owned(),
-                expected: entry.fence_token,
-                actual: new_fence_token,
-            });
-        }
+        let mut next_fsm = entry.fsm;
+        next_fsm
+            .finish_wake(new_fence_token)
+            .map_err(|err| map_dormant_fsm_error(sandbox_id, err))?;
         entry.store.clear_upper().map_err(DormantHandlerError::Fs)?;
-        if matches!(entry.store.backing(), DormantRootfsBacking::Ext4Image(_)) {
-            entry.dirty_since_last_wake = true;
-        }
-        entry.fence_token = new_fence_token;
-        entry.state = DormantLocalState::Running;
+        entry.fsm = next_fsm;
         Ok(())
     }
 
@@ -677,15 +708,10 @@ impl DormantFsHandler {
         let entry = guard
             .get_mut(sandbox_id)
             .ok_or_else(|| DormantHandlerError::NotFound(sandbox_id.to_owned()))?;
-        if entry.state != DormantLocalState::Waking {
-            return Err(DormantHandlerError::InvalidTransition {
-                sandbox_id: sandbox_id.to_owned(),
-                from: entry.state,
-                to: DormantLocalState::Dormant,
-            });
-        }
-        entry.state = DormantLocalState::Dormant;
-        Ok(())
+        entry
+            .fsm
+            .abort_wake()
+            .map_err(|err| map_dormant_fsm_error(sandbox_id, err))
     }
 
     /// Marks a `Running` sandbox as `Paused` (live guest RAM checkpoint active).
@@ -699,15 +725,10 @@ impl DormantFsHandler {
         let entry = guard
             .get_mut(sandbox_id)
             .ok_or_else(|| DormantHandlerError::NotFound(sandbox_id.to_owned()))?;
-        if entry.state != DormantLocalState::Running {
-            return Err(DormantHandlerError::InvalidTransition {
-                sandbox_id: sandbox_id.to_owned(),
-                from: entry.state,
-                to: DormantLocalState::Paused,
-            });
-        }
-        entry.state = DormantLocalState::Paused;
-        Ok(())
+        entry
+            .fsm
+            .mark_paused()
+            .map_err(|err| map_dormant_fsm_error(sandbox_id, err))
     }
 
     /// Marks a `Paused` sandbox as `Running` again with `new_fence_token`.
@@ -725,23 +746,10 @@ impl DormantFsHandler {
         let entry = guard
             .get_mut(sandbox_id)
             .ok_or_else(|| DormantHandlerError::NotFound(sandbox_id.to_owned()))?;
-        if entry.state != DormantLocalState::Paused {
-            return Err(DormantHandlerError::InvalidTransition {
-                sandbox_id: sandbox_id.to_owned(),
-                from: entry.state,
-                to: DormantLocalState::Running,
-            });
-        }
-        if new_fence_token < entry.fence_token {
-            return Err(DormantHandlerError::StaleFence {
-                sandbox_id: sandbox_id.to_owned(),
-                expected: entry.fence_token,
-                actual: new_fence_token,
-            });
-        }
-        entry.fence_token = new_fence_token;
-        entry.state = DormantLocalState::Running;
-        Ok(())
+        entry
+            .fsm
+            .mark_resumed(new_fence_token)
+            .map_err(|err| map_dormant_fsm_error(sandbox_id, err))
     }
 
     /// Quiesces a `Running` sandbox back to `Dormant` once idle, strictly
@@ -766,26 +774,10 @@ impl DormantFsHandler {
         let entry = guard
             .get_mut(sandbox_id)
             .ok_or_else(|| DormantHandlerError::NotFound(sandbox_id.to_owned()))?;
-        if entry.state == DormantLocalState::Paused {
-            return Err(DormantHandlerError::PausedCannotDirectlyDormant(
-                sandbox_id.to_owned(),
-            ));
-        }
-        if entry.state != DormantLocalState::Running {
-            return Err(DormantHandlerError::InvalidTransition {
-                sandbox_id: sandbox_id.to_owned(),
-                from: entry.state,
-                to: DormantLocalState::Dormant,
-            });
-        }
-        if has_background_processes {
-            return Err(DormantHandlerError::BackgroundProcessesActive(
-                sandbox_id.to_owned(),
-            ));
-        }
-        entry.fence_token = new_fence_token;
-        entry.state = DormantLocalState::Dormant;
-        Ok(())
+        entry
+            .fsm
+            .enter_dormant_from_running(new_fence_token, has_background_processes)
+            .map_err(|err| map_dormant_fsm_error(sandbox_id, err))
     }
 
     /// Exports `dormant_upper/` into [`LayerStore`] CAS (and its configured
@@ -841,10 +833,10 @@ impl DormantFsHandler {
         let entry = guard
             .get(sandbox_id)
             .ok_or_else(|| DormantHandlerError::NotFound(sandbox_id.to_owned()))?;
-        if entry.state != DormantLocalState::Dormant {
+        if entry.fsm.state != PureDormantState::Dormant {
             return Err(DormantHandlerError::NotDormant {
                 sandbox_id: sandbox_id.to_owned(),
-                state: entry.state,
+                state: from_pure_dormant_state(entry.fsm.state),
             });
         }
         entry
@@ -857,7 +849,7 @@ impl DormantFsHandler {
     pub fn unregister(&self, sandbox_id: &str) -> Option<DormantLocalState> {
         self.lock_entries()
             .remove(sandbox_id)
-            .map(|entry| entry.state)
+            .map(|entry| from_pure_dormant_state(entry.fsm.state))
     }
 
     /// Lists all sandboxes currently tracked in `DormantLocalState::Dormant`.
@@ -866,7 +858,7 @@ impl DormantFsHandler {
         let mut ids: Vec<String> = self
             .lock_entries()
             .iter()
-            .filter(|(_, entry)| entry.state == DormantLocalState::Dormant)
+            .filter(|(_, entry)| entry.fsm.state == PureDormantState::Dormant)
             .map(|(id, _)| id.clone())
             .collect();
         ids.sort();
@@ -1113,23 +1105,10 @@ fn check_dormant_and_fenced(
     entry: &DormantEntry,
     fence_token: u64,
 ) -> Result<(), DormantHandlerError> {
-    if entry.state == DormantLocalState::Waking {
-        return Err(DormantHandlerError::WakingInProgress(sandbox_id.to_owned()));
-    }
-    if entry.state != DormantLocalState::Dormant {
-        return Err(DormantHandlerError::NotDormant {
-            sandbox_id: sandbox_id.to_owned(),
-            state: entry.state,
-        });
-    }
-    if entry.fence_token != fence_token {
-        return Err(DormantHandlerError::StaleFence {
-            sandbox_id: sandbox_id.to_owned(),
-            expected: entry.fence_token,
-            actual: fence_token,
-        });
-    }
-    Ok(())
+    entry
+        .fsm
+        .check_dormant_access(fence_token)
+        .map_err(|err| map_dormant_fsm_error(sandbox_id, err))
 }
 
 fn map_fs_error(sandbox_id: &str, err: DormantFsError) -> DormantHandlerError {

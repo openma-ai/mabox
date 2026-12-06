@@ -8,6 +8,8 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use mabox_core::fsm::node::resource_pool::GroupedResourcePoolState;
+
 /// One physical host CPU core and its associated OS logical CPU IDs (`SMT` siblings).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PhysicalCore {
@@ -147,7 +149,8 @@ fn detect_linux_sysfs_topology() -> Option<HostCpuTopology> {
 #[derive(Debug)]
 struct PhysicalCorePool {
     topology: HostCpuTopology,
-    reserved: Vec<bool>,
+    /// Authoritative pure Sans-I/O NUMA-grouped core pool (`GroupedResourcePoolFsm`).
+    fsm: GroupedResourcePoolState<usize, u32>,
 }
 
 /// Thread-safe allocator that hands out disjoint physical host CPU cores with
@@ -161,12 +164,14 @@ impl PhysicalCoreAllocator {
     /// Creates an allocator backed by an explicit [`HostCpuTopology`].
     #[must_use]
     pub fn new(topology: HostCpuTopology) -> Self {
-        let len = topology.physical_core_count();
+        let entries = topology
+            .cores()
+            .iter()
+            .enumerate()
+            .map(|(idx, core)| (idx, core.socket_id));
+        let fsm = GroupedResourcePoolState::from_entries(entries);
         Self {
-            pool: Arc::new(Mutex::new(PhysicalCorePool {
-                topology,
-                reserved: vec![false; len],
-            })),
+            pool: Arc::new(Mutex::new(PhysicalCorePool { topology, fsm })),
         }
     }
 
@@ -179,17 +184,13 @@ impl PhysicalCoreAllocator {
     /// Returns total physical cores tracked by this allocator.
     #[must_use]
     pub fn total_core_count(&self) -> usize {
-        self.pool
-            .lock()
-            .map_or(0, |guard| guard.topology.physical_core_count())
+        self.pool.lock().map_or(0, |guard| guard.fsm.total_count())
     }
 
     /// Returns currently unreserved physical cores available for `tpc=1` pinning.
     #[must_use]
     pub fn free_core_count(&self) -> usize {
-        self.pool.lock().map_or(0, |guard| {
-            guard.reserved.iter().filter(|&&used| !used).count()
-        })
+        self.pool.lock().map_or(0, |guard| guard.fsm.free_count())
     }
 
     /// Reserves `count` distinct free physical cores, preferring a single socket
@@ -198,48 +199,10 @@ impl PhysicalCoreAllocator {
     /// Returns `None` if `count == 0` or fewer than `count` physical cores are free.
     #[must_use]
     pub fn allocate(&self, count: usize) -> Option<CpuPinLease> {
-        if count == 0 {
-            return None;
-        }
         let mut guard = self.pool.lock().ok()?;
-        let mut free_by_socket: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-        let mut total_free = 0_usize;
-        for (idx, core) in guard.topology.cores().iter().enumerate() {
-            if !guard.reserved[idx] {
-                free_by_socket.entry(core.socket_id).or_default().push(idx);
-                total_free += 1;
-            }
-        }
-        if total_free < count {
-            return None;
-        }
-
-        // Prefer a single socket that can satisfy the entire vCPU reservation
-        // to avoid cross-NUMA latency on multi-socket servers.
-        let chosen_indices: Vec<usize> = if let Some((_socket, indices)) = free_by_socket
-            .iter()
-            .find(|(_socket, indices)| indices.len() >= count)
-        {
-            indices[..count].to_vec()
-        } else {
-            let mut combined = Vec::with_capacity(count);
-            for indices in free_by_socket.values() {
-                for &idx in indices {
-                    combined.push(idx);
-                    if combined.len() == count {
-                        break;
-                    }
-                }
-                if combined.len() == count {
-                    break;
-                }
-            }
-            combined
-        };
-
-        let mut logical_cpus = Vec::with_capacity(count);
+        let chosen_indices = guard.fsm.allocate_grouped(count)?;
+        let mut logical_cpus = Vec::with_capacity(chosen_indices.len());
         for &idx in &chosen_indices {
-            guard.reserved[idx] = true;
             logical_cpus.push(guard.topology.cores()[idx].primary_logical_cpu());
         }
         logical_cpus.sort_unstable();
@@ -273,11 +236,7 @@ impl CpuPinLease {
 impl Drop for CpuPinLease {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.pool.lock() {
-            for &idx in &self.reserved_indices {
-                if let Some(slot) = guard.reserved.get_mut(idx) {
-                    *slot = false;
-                }
-            }
+            guard.fsm.release_many(&self.reserved_indices);
         }
     }
 }

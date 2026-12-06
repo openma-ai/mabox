@@ -3421,22 +3421,20 @@ impl GVisorRuntime {
                 .allocated_gpu_devices
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let free: Vec<String> = pool
-                .into_iter()
-                .filter(|dev| !gpu_guard.contains(dev))
-                .collect();
-            let available_gpus = u32::try_from(free.len()).unwrap_or(u32::MAX);
-            if available_gpus < requested_gpus {
-                return Err(GVisorRuntimeError::GpuUnavailable {
-                    requested_gpus,
-                    available_gpus,
-                    reason: "insufficient unallocated NVIDIA GPU slots on this host".to_owned(),
-                });
-            }
             let take_count = usize::try_from(requested_gpus).unwrap_or(0);
-            allocated_gpus.extend(free.into_iter().take(take_count));
-            for dev in &allocated_gpus {
-                gpu_guard.insert(dev.clone());
+            match mabox_core::fsm::node::resource_pool::allocate_exclusive_from_pool(
+                &pool,
+                &mut gpu_guard,
+                take_count,
+            ) {
+                Ok(chosen) => allocated_gpus.extend(chosen),
+                Err(avail) => {
+                    return Err(GVisorRuntimeError::GpuUnavailable {
+                        requested_gpus,
+                        available_gpus: u32::try_from(avail).unwrap_or(u32::MAX),
+                        reason: "insufficient unallocated NVIDIA GPU slots on this host".to_owned(),
+                    });
+                }
             }
         }
 

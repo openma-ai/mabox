@@ -18,6 +18,10 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use http_body::{Body, Frame};
 use http_body_util::combinators::BoxBody;
+use mabox_core::fsm::service::relay::{
+    DirectExecPhase, LiveExecStreamBudgetState, RelaySlotEffect, RelaySlotEvent, RelaySlotFsm,
+    RelaySlotPhase, compute_relay_eviction_batch,
+};
 use mabox_protocol::{DirEntry, ExecSignal, OutputStream};
 use papaya::{Compute, HashMap as LockFreeMap, Operation};
 use serde::{Deserialize, Serialize};
@@ -83,6 +87,8 @@ pub struct ExecStreamChunk {
 /// Mutable state of one in-flight or recently completed exec stream.
 #[derive(Debug)]
 pub struct LiveExecStreamState {
+    /// Authoritative pure Sans-I/O bounded stream budget & terminal FSM (`LiveExecStreamFsm`).
+    budget: LiveExecStreamBudgetState,
     pub chunks: Vec<ExecStreamChunk>,
     pub total_buffered_bytes: usize,
     pub completed: bool,
@@ -94,6 +100,7 @@ pub struct LiveExecStreamState {
 impl Default for LiveExecStreamState {
     fn default() -> Self {
         Self {
+            budget: LiveExecStreamBudgetState::new(MAX_BUFFERED_STREAM_BYTES),
             chunks: Vec::new(),
             total_buffered_bytes: 0,
             completed: false,
@@ -119,11 +126,16 @@ impl LiveExecStreamHub {
             return Arc::clone(existing);
         }
         // Opportunistic bounded cleanup of completed entries if table grows large.
-        if guard.len() >= MAX_TRACKED_EXEC_STREAMS {
+        let evict_count = compute_relay_eviction_batch(guard.len(), MAX_TRACKED_EXEC_STREAMS);
+        if evict_count > 0 {
             let stale: Vec<String> = guard
                 .iter()
-                .filter_map(|(k, v)| v.lock().ok().and_then(|s| s.completed.then(|| k.clone())))
-                .take(MAX_TRACKED_EXEC_STREAMS / 2)
+                .filter_map(|(k, v)| {
+                    v.lock()
+                        .ok()
+                        .and_then(|s| s.budget.is_completed().then(|| k.clone()))
+                })
+                .take(evict_count)
                 .collect();
             for key in stale {
                 guard.remove(&key);
@@ -144,15 +156,13 @@ impl LiveExecStreamHub {
         let state = self.get_or_create(operation_id);
         let notify = {
             let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
-            if guard.completed {
+            if guard.budget.is_completed() {
                 return;
             }
-            let remaining = MAX_BUFFERED_STREAM_BYTES.saturating_sub(guard.total_buffered_bytes);
-            if remaining > 0 {
-                if data.len() > remaining {
-                    data.truncate(remaining);
-                }
-                guard.total_buffered_bytes = guard.total_buffered_bytes.saturating_add(data.len());
+            let accepted = guard.budget.admit_chunk(data.len());
+            if accepted > 0 {
+                data.truncate(accepted);
+                guard.total_buffered_bytes = guard.budget.total_buffered_bytes;
                 guard.chunks.push(ExecStreamChunk { stream, data });
             }
             Arc::clone(&guard.notify)
@@ -173,10 +183,10 @@ impl LiveExecStreamHub {
         let state = self.get_or_create(operation_id);
         let notify = {
             let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
-            if guard.completed {
+            let Some(seed_fallback) = guard.budget.mark_finished() else {
                 return;
-            }
-            if guard.chunks.is_empty() {
+            };
+            if seed_fallback {
                 if !fallback_stdout.is_empty() {
                     guard.chunks.push(ExecStreamChunk {
                         stream: OutputStream::Stdout,
@@ -222,12 +232,17 @@ pub struct ExecSignalEvent {
     pub error: Option<String>,
 }
 
+struct SignalWaiterSlot {
+    phase: RelaySlotPhase,
+    tx: Option<oneshot::Sender<ExecSignalEvent>>,
+}
+
 /// In-memory hub queuing POSIX exec signals for worker poll delivery.
 #[derive(Default)]
 pub struct ExecSignalHub {
     pending_by_node: LockFreeMap<String, Arc<StdMutex<Vec<NodeExecSignalDispatch>>>>,
     signal_node: LockFreeMap<String, String>,
-    waiters: LockFreeMap<String, Arc<StdMutex<Option<oneshot::Sender<ExecSignalEvent>>>>>,
+    waiters: LockFreeMap<String, Arc<StdMutex<SignalWaiterSlot>>>,
 }
 
 impl ExecSignalHub {
@@ -244,9 +259,13 @@ impl ExecSignalHub {
     ) -> (String, oneshot::Receiver<ExecSignalEvent>) {
         let signal_id = next_relay_id("sig");
         let (tx, rx) = oneshot::channel();
-        self.waiters
-            .pin()
-            .insert(signal_id.clone(), Arc::new(StdMutex::new(Some(tx))));
+        self.waiters.pin().insert(
+            signal_id.clone(),
+            Arc::new(StdMutex::new(SignalWaiterSlot {
+                phase: RelaySlotPhase::QueuedOnNode,
+                tx: Some(tx),
+            })),
+        );
         self.signal_node
             .pin()
             .insert(signal_id.clone(), node_id.to_owned());
@@ -288,8 +307,15 @@ impl ExecSignalHub {
         };
         if !drained.is_empty() {
             let sn_guard = self.signal_node.pin();
+            let waiters_guard = self.waiters.pin();
             for dispatch in &drained {
                 sn_guard.remove(&dispatch.signal_id);
+                if let Some(slot) = waiters_guard.get(&dispatch.signal_id) {
+                    let mut st = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                    let (next_phase, _) =
+                        RelaySlotFsm::transition(st.phase, RelaySlotEvent::DrainByWorker);
+                    st.phase = next_phase;
+                }
             }
         }
         drained
@@ -302,7 +328,11 @@ impl ExecSignalHub {
             return false;
         };
         let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(tx) = guard.take() {
+        let (next_phase, effect) = RelaySlotFsm::transition(guard.phase, RelaySlotEvent::Complete);
+        guard.phase = next_phase;
+        if effect == Some(RelaySlotEffect::DeliverOutcomeToWaiter)
+            && let Some(tx) = guard.tx.take()
+        {
             let _ = tx.send(event);
             true
         } else {
@@ -313,8 +343,18 @@ impl ExecSignalHub {
     /// Cleans up an expired waiter and purges any undelivered dispatch from the
     /// node's pending queue so a timed-out signal cannot fire later on reconnect.
     pub fn drop_waiter(&self, signal_id: &str) {
-        self.waiters.pin().remove(signal_id);
+        let mut should_purge_queue = true;
+        if let Some(slot) = self.waiters.pin().remove(signal_id).cloned() {
+            let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+            let (next_phase, effect) =
+                RelaySlotFsm::transition(guard.phase, RelaySlotEvent::CancelOrTimeout);
+            guard.phase = next_phase;
+            guard.tx = None;
+            should_purge_queue =
+                effect == Some(RelaySlotEffect::PurgeFromNodeQueueAndDropResources);
+        }
         if let Some(node_id) = self.signal_node.pin().remove(signal_id).cloned()
+            && should_purge_queue
             && let Some(queue) = self.pending_by_node.pin().get(&node_id)
         {
             let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
@@ -470,6 +510,11 @@ pub struct PendingDataRpc {
     pub download_rx: Option<mpsc::Receiver<Bytes>>,
 }
 
+struct DataRpcWaiterSlot {
+    phase: RelaySlotPhase,
+    tx: Option<oneshot::Sender<DataRpcResultPayload>>,
+}
+
 /// In-memory zero-DB relay for control-plane binary `fs` and streaming tar `archive` RPCs.
 #[derive(Default)]
 pub struct DataRpcHub {
@@ -477,8 +522,7 @@ pub struct DataRpcHub {
     rpc_node: LockFreeMap<String, String>,
     upload_bodies: LockFreeMap<String, Arc<StdMutex<Option<Bytes>>>>,
     download_senders: LockFreeMap<String, Arc<StdMutex<Option<mpsc::Sender<Bytes>>>>>,
-    result_waiters:
-        LockFreeMap<String, Arc<StdMutex<Option<oneshot::Sender<DataRpcResultPayload>>>>>,
+    result_waiters: LockFreeMap<String, Arc<StdMutex<DataRpcWaiterSlot>>>,
 }
 
 impl DataRpcHub {
@@ -541,9 +585,13 @@ impl DataRpcHub {
         };
 
         let (result_tx, result_rx) = oneshot::channel();
-        self.result_waiters
-            .pin()
-            .insert(rpc_id.clone(), Arc::new(StdMutex::new(Some(result_tx))));
+        self.result_waiters.pin().insert(
+            rpc_id.clone(),
+            Arc::new(StdMutex::new(DataRpcWaiterSlot {
+                phase: RelaySlotPhase::QueuedOnNode,
+                tx: Some(result_tx),
+            })),
+        );
         self.rpc_node
             .pin()
             .insert(rpc_id.clone(), node_id.to_owned());
@@ -589,8 +637,15 @@ impl DataRpcHub {
         };
         if !drained.is_empty() {
             let rn_guard = self.rpc_node.pin();
+            let waiters_guard = self.result_waiters.pin();
             for dispatch in &drained {
                 rn_guard.remove(&dispatch.rpc_id);
+                if let Some(slot) = waiters_guard.get(&dispatch.rpc_id) {
+                    let mut st = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                    let (next_phase, _) =
+                        RelaySlotFsm::transition(st.phase, RelaySlotEvent::DrainByWorker);
+                    st.phase = next_phase;
+                }
             }
         }
         drained
@@ -641,7 +696,11 @@ impl DataRpcHub {
             return false;
         };
         let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(tx) = guard.take() {
+        let (next_phase, effect) = RelaySlotFsm::transition(guard.phase, RelaySlotEvent::Complete);
+        guard.phase = next_phase;
+        if effect == Some(RelaySlotEffect::DeliverOutcomeToWaiter)
+            && let Some(tx) = guard.tx.take()
+        {
             let _ = tx.send(payload);
             true
         } else {
@@ -653,7 +712,18 @@ impl DataRpcHub {
     /// senders synchronously and purging any undelivered dispatch from the
     /// node's pending queue so timed-out mutating RPCs do not execute later.
     pub fn cleanup(&self, rpc_id: &str) {
+        let mut should_purge_queue = true;
+        if let Some(res_slot) = self.result_waiters.pin().remove(rpc_id).cloned() {
+            let mut guard = res_slot.lock().unwrap_or_else(PoisonError::into_inner);
+            let (next_phase, effect) =
+                RelaySlotFsm::transition(guard.phase, RelaySlotEvent::CancelOrTimeout);
+            guard.phase = next_phase;
+            guard.tx = None;
+            should_purge_queue =
+                effect == Some(RelaySlotEffect::PurgeFromNodeQueueAndDropResources);
+        }
         if let Some(node_id) = self.rpc_node.pin().remove(rpc_id).cloned()
+            && should_purge_queue
             && let Some(queue) = self.pending_by_node.pin().get(&node_id)
         {
             let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
@@ -667,12 +737,6 @@ impl DataRpcHub {
         }
         if let Some(tx_slot) = self.download_senders.pin().remove(rpc_id).cloned() {
             let _ = tx_slot
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
-        }
-        if let Some(res_slot) = self.result_waiters.pin().remove(rpc_id).cloned() {
-            let _ = res_slot
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .take();
@@ -805,6 +869,22 @@ pub struct DirectExecSnapshot {
     pub result: Option<PersistedExecResult>,
 }
 
+const fn to_direct_exec_phase(phase: OperationPhase) -> DirectExecPhase {
+    match phase {
+        OperationPhase::Succeeded => DirectExecPhase::Succeeded,
+        OperationPhase::Failed => DirectExecPhase::Failed,
+        OperationPhase::Pending | OperationPhase::Running => DirectExecPhase::Running,
+    }
+}
+
+const fn from_direct_exec_phase(phase: DirectExecPhase) -> OperationPhase {
+    match phase {
+        DirectExecPhase::Running => OperationPhase::Running,
+        DirectExecPhase::Succeeded => OperationPhase::Succeeded,
+        DirectExecPhase::Failed => OperationPhase::Failed,
+    }
+}
+
 #[derive(Debug)]
 struct DirectExecState {
     operation_id: String,
@@ -885,23 +965,22 @@ impl DirectExecHub {
         let op_id = next_relay_id("dexec");
         let guard = self.entries.pin();
         let idem_guard = self.idempotency.pin();
-        if guard.len() >= MAX_TRACKED_DIRECT_EXECS {
+        let evict_count = compute_relay_eviction_batch(guard.len(), MAX_TRACKED_DIRECT_EXECS);
+        if evict_count > 0 {
             let stale: Vec<(String, Option<(String, String)>)> = guard
                 .iter()
                 .filter_map(|(k, v)| {
                     v.lock().ok().and_then(|s| {
-                        matches!(s.phase, OperationPhase::Succeeded | OperationPhase::Failed).then(
-                            || {
-                                let idem = s
-                                    .idempotency_key
-                                    .as_ref()
-                                    .map(|ik| (s.tenant.clone(), ik.clone()));
-                                (k.clone(), idem)
-                            },
-                        )
+                        to_direct_exec_phase(s.phase).is_terminal().then(|| {
+                            let idem = s
+                                .idempotency_key
+                                .as_ref()
+                                .map(|ik| (s.tenant.clone(), ik.clone()));
+                            (k.clone(), idem)
+                        })
                     })
                 })
-                .take(MAX_TRACKED_DIRECT_EXECS / 2)
+                .take(evict_count)
                 .collect();
             for (key, idem) in stale {
                 guard.remove(&key);
@@ -1003,17 +1082,10 @@ impl DirectExecHub {
         let entry = self.entries.pin().get(operation_id).cloned()?;
         let (snap, notify) = {
             let mut guard = entry.lock().unwrap_or_else(PoisonError::into_inner);
-            if matches!(
-                guard.phase,
-                OperationPhase::Succeeded | OperationPhase::Failed
-            ) {
+            let Some(next_phase) = to_direct_exec_phase(guard.phase).finish(error.is_some()) else {
                 return Some(guard.snapshot());
-            }
-            guard.phase = if error.is_some() {
-                OperationPhase::Failed
-            } else {
-                OperationPhase::Succeeded
             };
+            guard.phase = from_direct_exec_phase(next_phase);
             guard.error.clone_from(&error);
             guard.result = Some(PersistedExecResult {
                 operation_id: guard.operation_id.clone(),
@@ -1035,13 +1107,10 @@ impl DirectExecHub {
         let entry = self.entries.pin().get(operation_id).cloned()?;
         let (snap, notify) = {
             let mut guard = entry.lock().unwrap_or_else(PoisonError::into_inner);
-            if matches!(
-                guard.phase,
-                OperationPhase::Succeeded | OperationPhase::Failed
-            ) {
+            let Some(next_phase) = to_direct_exec_phase(guard.phase).finish(true) else {
                 return Some(guard.snapshot());
-            }
-            guard.phase = OperationPhase::Failed;
+            };
+            guard.phase = from_direct_exec_phase(next_phase);
             guard.error = Some(error);
             (guard.snapshot(), Arc::clone(&guard.notify))
         };

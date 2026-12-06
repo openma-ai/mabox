@@ -860,6 +860,48 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
         "[{backend}] pending_checkpoint_deletes must contain cp-hist-2"
     );
 
+    // Stale/forged delete-failure events targeting an Active checkpoint MUST be rejected
+    // by `mabox_core::fsm::checkpoint::evaluate_checkpoint_delete_event`.
+    assert!(
+        matches!(
+            repo.apply_checkpoint_delete_event(&CheckpointDeleteEvent {
+                tenant: "tenant-tck".to_owned(),
+                source_sandbox: "sb-snap-history".to_owned(),
+                checkpoint_id: "cp-hist-1".to_owned(),
+                node_id: node_b.as_str().to_owned(),
+                deleted: false,
+                gc_deleted_blobs: None,
+                error: Some("stale delete failure".to_owned()),
+                at_unix_ms: 8_750,
+            })
+            .await,
+            Err(ControlError::InvalidNodeState(_))
+        ),
+        "[{backend}] deleted=false on Active checkpoint must be rejected"
+    );
+
+    // Transient delete failure on a Deleting checkpoint records the error while keeping
+    // the monotonic Deleting tombstone so deletion can retry safely.
+    let retryable = repo
+        .apply_checkpoint_delete_event(&CheckpointDeleteEvent {
+            tenant: "tenant-tck".to_owned(),
+            source_sandbox: "sb-snap-history".to_owned(),
+            checkpoint_id: "cp-hist-2".to_owned(),
+            node_id: node_b.as_str().to_owned(),
+            deleted: false,
+            gc_deleted_blobs: None,
+            error: Some("transient object store 503".to_owned()),
+            at_unix_ms: 8_780,
+        })
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] transient delete failure: {e}"))
+        .expect("deleting record still present");
+    assert_eq!(retryable.status, CheckpointStatus::Deleting);
+    assert_eq!(
+        retryable.error.as_deref(),
+        Some("transient object store 503")
+    );
+
     let finalized = repo
         .apply_checkpoint_delete_event(&CheckpointDeleteEvent {
             tenant: "tenant-tck".to_owned(),

@@ -313,17 +313,31 @@ struct InFlightLeaderGuard<'a> {
     in_flight_blobs: &'a Mutex<HashMap<Digest, Arc<InFlightBlob>>>,
     digest: Digest,
     entry: Arc<InFlightBlob>,
+    fsm: mabox_core::fsm::checkpoint::InFlightFetchPhase,
     outcome: Option<InFlightBlobState>,
 }
 
 impl InFlightLeaderGuard<'_> {
     fn set_ready(&mut self, file: Arc<File>, blob: BlobRef) {
+        let (next, _) = mabox_core::fsm::checkpoint::InFlightFetchFsm::transition(
+            self.fsm,
+            mabox_core::fsm::checkpoint::InFlightFetchEvent::SetReady,
+        );
+        self.fsm = next;
         self.outcome = Some(InFlightBlobState::Ready { file, blob });
     }
 }
 
 impl Drop for InFlightLeaderGuard<'_> {
     fn drop(&mut self) {
+        let (next, effect) = mabox_core::fsm::checkpoint::InFlightFetchFsm::transition(
+            self.fsm,
+            mabox_core::fsm::checkpoint::InFlightFetchEvent::DropLeader,
+        );
+        self.fsm = next;
+        let Some(effect) = effect else {
+            return;
+        };
         {
             let mut map = self
                 .in_flight_blobs
@@ -341,7 +355,14 @@ impl Drop for InFlightLeaderGuard<'_> {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = self.outcome.take().unwrap_or(InFlightBlobState::Failed);
+        *guard = match effect {
+            mabox_core::fsm::checkpoint::InFlightFetchEffect::RemoveAndPublishReady => {
+                self.outcome.take().unwrap_or(InFlightBlobState::Failed)
+            }
+            mabox_core::fsm::checkpoint::InFlightFetchEffect::RemoveAndPublishFailed => {
+                InFlightBlobState::Failed
+            }
+        };
         self.entry.cv.notify_all();
     }
 }
@@ -654,6 +675,7 @@ impl ArtifactBackend for PeerFallbackBackend {
             in_flight_blobs: &self.in_flight_blobs,
             digest: digest.clone(),
             entry,
+            fsm: mabox_core::fsm::checkpoint::InFlightFetchPhase::Pending,
             outcome: None,
         };
         let result = self.fetch_blob_uncached(digest, destination);
@@ -1492,6 +1514,7 @@ mod tests {
                 in_flight_blobs: &map,
                 digest: digest.clone(),
                 entry: Arc::clone(&entry),
+                fsm: mabox_core::fsm::checkpoint::InFlightFetchPhase::Pending,
                 outcome: None,
             };
             panic!("simulated backend panic");

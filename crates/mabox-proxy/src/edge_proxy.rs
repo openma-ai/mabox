@@ -2137,9 +2137,9 @@ fn verify_service_request_auth(
     route: &ServiceRouteInfo,
     ctx: &ServiceHttpRequestContext<'_>,
 ) -> Result<(), (u16, &'static str, &'static str)> {
-    match route.auth_mode.trim().to_ascii_lowercase().as_str() {
-        "public" => Ok(()),
-        "bearer_token" => {
+    match mabox_core::fsm::service::parse_service_auth_mode(&route.auth_mode) {
+        Some(mabox_core::fsm::service::PureServiceAuthMode::Public) => Ok(()),
+        Some(mabox_core::fsm::service::PureServiceAuthMode::BearerToken) => {
             let expected_api = state
                 .config
                 .control_api_token
@@ -2179,10 +2179,10 @@ fn verify_service_request_auth(
                     unix_now_s(),
                 )
             {
-                if !claims.tenant.is_empty()
-                    && !route.tenant.is_empty()
-                    && claims.tenant != route.tenant
-                {
+                if !mabox_core::fsm::service::service_claim_tenant_matches(
+                    &claims.tenant,
+                    &route.tenant,
+                ) {
                     return Err((
                         403,
                         "Forbidden",
@@ -2197,7 +2197,7 @@ fn verify_service_request_auth(
                 "invalid bearer token for protected service",
             ))
         }
-        "hmac_preview" => {
+        Some(mabox_core::fsm::service::PureServiceAuthMode::HmacPreview) => {
             let Some(secret) = state
                 .config
                 .preview_signing_secret
@@ -2235,10 +2235,10 @@ fn verify_service_request_auth(
                 unix_now_s(),
             ) {
                 Ok(claims) => {
-                    if !claims.tenant.is_empty()
-                        && !route.tenant.is_empty()
-                        && claims.tenant != route.tenant
-                    {
+                    if !mabox_core::fsm::service::service_claim_tenant_matches(
+                        &claims.tenant,
+                        &route.tenant,
+                    ) {
                         return Err((
                             403,
                             "Forbidden",
@@ -2251,7 +2251,7 @@ fn verify_service_request_auth(
                 Err(_) => Err((403, "Forbidden", "invalid or mismatched preview token")),
             }
         }
-        _ => Err((403, "Forbidden", "unsupported service auth_mode")),
+        None => Err((403, "Forbidden", "unsupported service auth_mode")),
     }
 }
 

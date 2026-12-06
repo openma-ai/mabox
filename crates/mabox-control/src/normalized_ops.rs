@@ -1480,17 +1480,24 @@ pub(crate) async fn op_apply_node_event_at(
     let sandbox = fetch_sandbox(client, key)
         .await?
         .ok_or_else(|| ControlError::NotFound(key.clone()))?;
-    if sandbox.runtime_generation != event.generation
-        || sandbox.fence_token != event.fence_token
-        || operation.generation != event.generation
-        || operation.fence_token != event.fence_token
+    if mabox_core::fsm::sandbox::validate_node_event_fences(
+        mabox_core::fsm::FenceStamp::new(sandbox.runtime_generation, sandbox.fence_token),
+        mabox_core::fsm::FenceStamp::new(operation.generation, operation.fence_token),
+        mabox_core::fsm::FenceStamp::new(event.generation, event.fence_token),
+    )
+    .is_err()
     {
         return Err(ControlError::StaleFence {
             expected_generation: sandbox.runtime_generation,
             expected_fence: sandbox.fence_token,
         });
     }
-    if operation.phase == OperationPhase::Succeeded || operation.phase == OperationPhase::Failed {
+    if mabox_core::fsm::sandbox::validate_exec_completion(matches!(
+        operation.phase,
+        OperationPhase::Succeeded | OperationPhase::Failed
+    ))
+    .is_err()
+    {
         let public = sandbox.to_public()?;
         bump_revision(client).await?;
         return Ok(public);
@@ -2177,7 +2184,12 @@ pub(crate) async fn resolve_pg_checkpoint(
             .map_err(backend_err)?
         {
             let status: String = row.try_get(0).map_err(backend_err)?;
-            if status == "deleting" {
+            let fsm_status = if status == "deleting" {
+                mabox_core::fsm::checkpoint::CheckpointLifecycleStatus::Deleting
+            } else {
+                mabox_core::fsm::checkpoint::CheckpointLifecycleStatus::Active
+            };
+            if mabox_core::fsm::checkpoint::evaluate_checkpoint_resolvable(fsm_status).is_err() {
                 return Err(ControlError::InvalidNodeState(format!(
                     "checkpoint {}/{req_id} is being deleted",
                     key.sandbox

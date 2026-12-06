@@ -3702,70 +3702,68 @@ impl ControlServer {
             return report;
         };
 
-        // Pass 1: synchronize tracked replica health against live SandboxRecords.
+        // Pass 1: synchronize tracked replica health against live SandboxRecords
+        // via the pure FVDD `mabox_core::fsm::service::evaluate_replica_health_sync` kernel.
         for replica in self.runtime.services.all_replicas() {
-            if replica.health_state == crate::ReplicaHealthState::Draining {
-                continue;
-            }
             let sb = state
                 .sandboxes
                 .iter()
                 .find(|s| s.tenant == replica.tenant && s.sandbox == replica.sandbox_id);
-            match sb {
-                Some(persisted) if persisted.observed == SandboxStateWire::Running => {
-                    let node_id = persisted.assigned_node.clone();
+            let observed = match sb.map(|p| p.observed) {
+                Some(SandboxStateWire::Running) => {
+                    mabox_core::fsm::service::ObservedReplicaSandbox::Running
+                }
+                Some(SandboxStateWire::Creating) => {
+                    mabox_core::fsm::service::ObservedReplicaSandbox::Creating
+                }
+                Some(SandboxStateWire::Paused) => {
+                    mabox_core::fsm::service::ObservedReplicaSandbox::Paused
+                }
+                Some(SandboxStateWire::Dormant) => {
+                    mabox_core::fsm::service::ObservedReplicaSandbox::Dormant
+                }
+                Some(SandboxStateWire::Stopping) => {
+                    mabox_core::fsm::service::ObservedReplicaSandbox::Stopping
+                }
+                Some(SandboxStateWire::Stopped) => {
+                    mabox_core::fsm::service::ObservedReplicaSandbox::Stopped
+                }
+                Some(SandboxStateWire::Failed) => {
+                    mabox_core::fsm::service::ObservedReplicaSandbox::Failed
+                }
+                None => mabox_core::fsm::service::ObservedReplicaSandbox::Missing,
+            };
+            let node_id = sb.and_then(|p| p.assigned_node.clone());
+            let node_changed = replica.node_id != node_id;
+            match mabox_core::fsm::service::evaluate_replica_health_sync(
+                replica.health_state.as_fsm_health(),
+                observed,
+                node_changed,
+                now_unix_ms.saturating_sub(replica.created_unix_ms),
+                unhealthy_gc_ms,
+            ) {
+                mabox_core::fsm::service::ReplicaHealthSyncDecision::PromoteReady {
+                    newly_ready,
+                } => {
                     let iso = node_id
                         .as_deref()
                         .and_then(|nid| state.nodes.iter().find(|n| n.id == nid))
                         .and_then(|n| n.isolation_classes.iter().max().copied())
                         .or(Some(replica.isolation_class));
-                    if replica.health_state != crate::ReplicaHealthState::Ready
-                        || replica.node_id != node_id
-                    {
-                        self.runtime.services.update_replica_health(
-                            &replica.tenant,
-                            &replica.sandbox_id,
-                            crate::ReplicaHealthState::Ready,
-                            node_id,
-                            iso,
-                            now_unix_ms,
-                        );
-                        if replica.health_state != crate::ReplicaHealthState::Ready {
-                            report.replicas_promoted_ready =
-                                report.replicas_promoted_ready.saturating_add(1);
-                        }
+                    self.runtime.services.update_replica_health(
+                        &replica.tenant,
+                        &replica.sandbox_id,
+                        crate::ReplicaHealthState::Ready,
+                        node_id,
+                        iso,
+                        now_unix_ms,
+                    );
+                    if newly_ready {
+                        report.replicas_promoted_ready =
+                            report.replicas_promoted_ready.saturating_add(1);
                     }
                 }
-                Some(persisted)
-                    if matches!(
-                        persisted.observed,
-                        SandboxStateWire::Failed
-                            | SandboxStateWire::Stopped
-                            | SandboxStateWire::Stopping
-                    ) || (replica.health_state == crate::ReplicaHealthState::Ready
-                        && matches!(
-                            persisted.observed,
-                            SandboxStateWire::Paused | SandboxStateWire::Dormant
-                        )) =>
-                {
-                    if replica.health_state != crate::ReplicaHealthState::Unhealthy {
-                        self.runtime.services.update_replica_health(
-                            &replica.tenant,
-                            &replica.sandbox_id,
-                            crate::ReplicaHealthState::Unhealthy,
-                            None,
-                            None,
-                            now_unix_ms,
-                        );
-                        report.replicas_marked_unhealthy =
-                            report.replicas_marked_unhealthy.saturating_add(1);
-                    }
-                }
-                None if replica.health_state == crate::ReplicaHealthState::Ready
-                    || (replica.health_state == crate::ReplicaHealthState::Starting
-                        && now_unix_ms.saturating_sub(replica.created_unix_ms)
-                            >= unhealthy_gc_ms) =>
-                {
+                mabox_core::fsm::service::ReplicaHealthSyncDecision::MarkUnhealthy => {
                     self.runtime.services.update_replica_health(
                         &replica.tenant,
                         &replica.sandbox_id,
@@ -3777,7 +3775,7 @@ impl ControlServer {
                     report.replicas_marked_unhealthy =
                         report.replicas_marked_unhealthy.saturating_add(1);
                 }
-                _ => {}
+                mabox_core::fsm::service::ReplicaHealthSyncDecision::NoChange => {}
             }
         }
 

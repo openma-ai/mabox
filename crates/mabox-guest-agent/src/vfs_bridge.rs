@@ -21,6 +21,11 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use mabox_core::fsm::PureStateMachine;
+use mabox_core::fsm::guest_vfs::{
+    GuestVfsBridgeEffect, GuestVfsBridgeError, GuestVfsBridgeEvent, GuestVfsBridgeFsm,
+    GuestVfsBridgeState,
+};
 use mabox_protocol::{
     VFS_VSOCK_DISCONNECT_ABORT_SECS, VFS_VSOCK_MAX_IN_FLIGHT, VfsVsockFrame,
     read_vfs_vsock_frame_opt, write_vfs_vsock_frame,
@@ -200,20 +205,51 @@ struct ActiveGuestMount {
     stop: Arc<AtomicBool>,
 }
 
-#[derive(Clone, Copy)]
-struct PendingQuiesce {
-    initial_in_flight: u32,
-    deadline: Instant,
+struct BridgeState {
+    fsm: GuestVfsBridgeState,
+    /// Shell-only wall-clock deadline paired with `fsm.pending_quiesce_initial_in_flight`.
+    quiesce_deadline: Option<Instant>,
 }
 
-struct BridgeState {
-    quiesced: bool,
-    connected: bool,
-    in_flight: u32,
-    disconnect_epoch: u64,
-    generation: u64,
-    fence_token: u64,
-    pending_quiesce: Option<PendingQuiesce>,
+impl BridgeState {
+    fn new(max_in_flight: u32) -> Self {
+        Self {
+            fsm: GuestVfsBridgeState::new(max_in_flight),
+            quiesce_deadline: None,
+        }
+    }
+
+    fn step(
+        &mut self,
+        event: GuestVfsBridgeEvent,
+    ) -> Result<Vec<GuestVfsBridgeEffect>, GuestVfsBridgeError> {
+        let outcome = GuestVfsBridgeFsm::step(&self.fsm, &event)?;
+        mabox_core::invariant!(
+            GuestVfsBridgeFsm::check_invariants(&outcome.state).is_ok(),
+            "GuestVfsBridgeFsm violated invariant after {event:?}"
+        );
+        self.fsm = outcome.state;
+        if self.fsm.pending_quiesce_initial_in_flight.is_none() {
+            self.quiesce_deadline = None;
+        }
+        if outcome
+            .effects
+            .iter()
+            .any(|e| matches!(e, GuestVfsBridgeEffect::ArmQuiesceDrainDeadline))
+        {
+            self.quiesce_deadline = Some(Instant::now() + QUIESCE_DRAIN_TIMEOUT);
+        }
+        Ok(outcome.effects)
+    }
+
+    fn drain_expired_quiesce_deadline(&mut self) -> Vec<GuestVfsBridgeEffect> {
+        if self.quiesce_deadline.is_some_and(|d| Instant::now() >= d) {
+            self.step(GuestVfsBridgeEvent::QuiesceDrainDeadlineExpired)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 /// Stateless guest-side `FUSE-over-vsock` bridge surviving host reconnects and
@@ -223,7 +259,6 @@ pub struct GuestVfsBridge {
     mounts: Arc<Mutex<HashMap<u32, ActiveGuestMount>>>,
     writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
     state: Arc<(Mutex<BridgeState>, Condvar)>,
-    max_in_flight: u32,
     disconnect_abort_timeout: Duration,
     aborted_count: Arc<AtomicU32>,
 }
@@ -253,18 +288,9 @@ impl GuestVfsBridge {
             mounts: Arc::new(Mutex::new(HashMap::new())),
             writer: Arc::new(Mutex::new(None)),
             state: Arc::new((
-                Mutex::new(BridgeState {
-                    quiesced: false,
-                    connected: false,
-                    in_flight: 0,
-                    disconnect_epoch: 0,
-                    generation: 0,
-                    fence_token: 0,
-                    pending_quiesce: None,
-                }),
+                Mutex::new(BridgeState::new(max_in_flight.max(1))),
                 Condvar::new(),
             )),
-            max_in_flight: max_in_flight.max(1),
             disconnect_abort_timeout,
             aborted_count: Arc::new(AtomicU32::new(0)),
         }
@@ -273,15 +299,9 @@ impl GuestVfsBridge {
     /// Returns the list of currently active guest `mount_id`s.
     #[must_use]
     pub fn active_mount_ids(&self) -> Vec<u32> {
-        let mut ids: Vec<u32> = self
-            .mounts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .keys()
-            .copied()
-            .collect();
-        ids.sort_unstable();
-        ids
+        let (lock, _) = &*self.state;
+        let st = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        st.fsm.active_mounts.iter().copied().collect()
     }
 
     /// Returns how many times the unplanned-disconnect watchdog aborted mounts.
@@ -312,8 +332,7 @@ impl GuestVfsBridge {
         {
             let (lock, cvar) = &*self.state;
             let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            st.connected = true;
-            st.disconnect_epoch = st.disconnect_epoch.wrapping_add(1);
+            let _ = st.step(GuestVfsBridgeEvent::HostTransportConnected);
             cvar.notify_all();
         }
 
@@ -334,22 +353,24 @@ impl GuestVfsBridge {
             }
         }
 
-        // Clear active writer and schedule unplanned-disconnect watchdog unless quiesced.
+        // Clear active writer and execute any disconnect effects emitted by the FSM.
         {
             let mut w_guard = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
             *w_guard = None;
         }
-        let (should_arm_watchdog, epoch) = {
+        let effects = {
             let (lock, cvar) = &*self.state;
             let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            st.connected = false;
-            st.pending_quiesce = None;
-            st.disconnect_epoch = st.disconnect_epoch.wrapping_add(1);
+            let effects = st
+                .step(GuestVfsBridgeEvent::HostDisconnect)
+                .unwrap_or_default();
             cvar.notify_all();
-            (!st.quiesced, st.disconnect_epoch)
+            effects
         };
-        if should_arm_watchdog && !self.active_mount_ids().is_empty() {
-            self.spawn_disconnect_watchdog(epoch);
+        for effect in effects {
+            if let GuestVfsBridgeEffect::ArmDisconnectWatchdog { disconnect_epoch } = effect {
+                self.spawn_disconnect_watchdog(disconnect_epoch);
+            }
         }
 
         loop_result
@@ -366,25 +387,15 @@ impl GuestVfsBridge {
         write_vfs_vsock_frame(writer, frame)
     }
 
-    fn maybe_flush_pending_quiesce_ack(&self) -> io::Result<()> {
-        let to_send = {
-            let (lock, _) = &*self.state;
-            let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(pending) = st.pending_quiesce
-                && (st.in_flight == 0 || Instant::now() >= pending.deadline)
-            {
-                st.pending_quiesce = None;
-                Some(pending.initial_in_flight)
-            } else {
-                None
+    fn emit_quiesce_effects(&self, effects: &[GuestVfsBridgeEffect]) -> io::Result<()> {
+        for effect in effects {
+            if let GuestVfsBridgeEffect::EmitQuiesceAck { drained_in_flight } = *effect {
+                let active_mounts = self.active_mount_ids();
+                self.send_frame(&VfsVsockFrame::QuiesceAck {
+                    drained_in_flight,
+                    active_mounts,
+                })?;
             }
-        };
-        if let Some(drained_in_flight) = to_send {
-            let active_mounts = self.active_mount_ids();
-            return self.send_frame(&VfsVsockFrame::QuiesceAck {
-                drained_in_flight,
-                active_mounts,
-            });
         }
         Ok(())
     }
@@ -436,46 +447,44 @@ impl GuestVfsBridge {
                 if let Some(dev) = device {
                     let _ = dev.write_response(&raw_fuse);
                 }
-                {
+                let effects = {
                     let (lock, cvar) = &*self.state;
                     let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    st.in_flight = st.in_flight.saturating_sub(1);
+                    let mut effects = st
+                        .step(GuestVfsBridgeEvent::CompleteFuseRequest)
+                        .unwrap_or_default();
+                    effects.extend(st.drain_expired_quiesce_deadline());
                     cvar.notify_all();
-                }
-                self.maybe_flush_pending_quiesce_ack()
+                    effects
+                };
+                self.emit_quiesce_effects(&effects)
             }
             VfsVsockFrame::QuiesceReq { fence_token } => {
-                {
+                let effects = {
                     let (lock, cvar) = &*self.state;
                     let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    if mabox_core::fsm::guest_vfs::evaluate_guest_vfs_fence(
-                        st.generation,
-                        st.fence_token,
-                        st.generation,
-                        fence_token,
-                    ) == mabox_core::fsm::guest_vfs::GuestVfsFenceDecision::RejectStaleFence
-                    {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            format!(
-                                "stale QuiesceReq fence_token {fence_token} < current {}",
-                                st.fence_token
-                            ),
-                        ));
-                    }
-                    st.fence_token = fence_token;
-                    st.quiesced = true;
-                    let initial_in_flight = st.in_flight;
-                    st.pending_quiesce = Some(PendingQuiesce {
-                        initial_in_flight,
-                        deadline: Instant::now() + QUIESCE_DRAIN_TIMEOUT,
-                    });
+                    let effects = match st.step(GuestVfsBridgeEvent::QuiesceReq { fence_token }) {
+                        Ok(effects) => effects,
+                        Err(GuestVfsBridgeError::StaleFence) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                format!(
+                                    "stale QuiesceReq fence_token {fence_token} < current {}",
+                                    st.fsm.fence.fence_token
+                                ),
+                            ));
+                        }
+                        Err(err) => {
+                            return Err(io::Error::other(format!("QuiesceReq rejected: {err:?}")));
+                        }
+                    };
                     cvar.notify_all();
-                }
-                // Non-blocking: sends QuiesceAck immediately if in_flight == 0,
+                    effects
+                };
+                // Non-blocking: sends QuiesceAck immediately if FSM emitted it,
                 // otherwise keeps the serve_connection reader loop running so
-                // pending FuseResponse frames drain and trigger QuiesceAck.
-                self.maybe_flush_pending_quiesce_ack()
+                // pending FuseResponse frames drain and trigger EmitQuiesceAck.
+                self.emit_quiesce_effects(&effects)
             }
             VfsVsockFrame::PostRestoreHandshake {
                 generation,
@@ -495,27 +504,26 @@ impl GuestVfsBridge {
                 {
                     let (lock, cvar) = &*self.state;
                     let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    if mabox_core::fsm::guest_vfs::evaluate_guest_vfs_fence(
-                        st.generation,
-                        st.fence_token,
+                    match st.step(GuestVfsBridgeEvent::ResumeAfterRestore {
                         generation,
                         fence_token,
-                    ) == mabox_core::fsm::guest_vfs::GuestVfsFenceDecision::RejectStaleFence
-                    {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            format!(
-                                "stale PostRestoreHandshake ({generation}, {fence_token}) < current ({}, {})",
-                                st.generation, st.fence_token
-                            ),
-                        ));
+                    }) {
+                        Ok(_) => {}
+                        Err(GuestVfsBridgeError::StaleFence) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                format!(
+                                    "stale PostRestoreHandshake ({generation}, {fence_token}) < current ({}, {})",
+                                    st.fsm.fence.generation, st.fsm.fence.fence_token
+                                ),
+                            ));
+                        }
+                        Err(err) => {
+                            return Err(io::Error::other(format!(
+                                "PostRestoreHandshake rejected: {err:?}"
+                            )));
+                        }
                     }
-                    st.generation = generation;
-                    st.fence_token = fence_token;
-                    st.quiesced = false;
-                    st.pending_quiesce = None;
-                    // Reset any orphaned in-flight count from pre-restore snapshot.
-                    st.in_flight = 0;
                     cvar.notify_all();
                 }
                 self.send_frame(&VfsVsockFrame::PostRestoreAck {
@@ -553,25 +561,27 @@ impl GuestVfsBridge {
                 },
             );
         }
+        {
+            let (lock, cvar) = &*self.state;
+            let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = st.step(GuestVfsBridgeEvent::MountAttach { mount_id });
+            cvar.notify_all();
+        }
 
         // Spawn reader pump forwarding `/dev/fuse` requests to the active host vsock writer.
         let writer = Arc::clone(&self.writer);
         let state = Arc::clone(&self.state);
-        let mounts = Arc::clone(&self.mounts);
-        let max_in_flight = self.max_in_flight;
         thread::spawn(move || {
             while !stop.load(Ordering::Acquire) {
                 let Ok(Some(raw_fuse)) = device.read_request() else {
                     break;
                 };
                 let eio_reply = encode_fuse_eio_reply(&raw_fuse);
-                // Wait until connected, not quiesced, and below max_in_flight ceiling.
+                // Wait until FSM permits BeginFuseRequest (connected, mounted, !quiesced, < max_in_flight).
                 let proceed = {
                     let (lock, cvar) = &*state;
                     let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    while !stop.load(Ordering::Acquire)
-                        && (!st.connected || st.quiesced || st.in_flight >= max_in_flight)
-                    {
+                    while !stop.load(Ordering::Acquire) && !st.fsm.can_begin_fuse_request() {
                         let (next, _) = cvar
                             .wait_timeout(st, Duration::from_millis(25))
                             .unwrap_or_else(PoisonError::into_inner);
@@ -580,8 +590,7 @@ impl GuestVfsBridge {
                     if stop.load(Ordering::Acquire) {
                         false
                     } else {
-                        st.in_flight = st.in_flight.saturating_add(1);
-                        true
+                        st.step(GuestVfsBridgeEvent::BeginFuseRequest).is_ok()
                     }
                 };
                 if !proceed {
@@ -601,35 +610,28 @@ impl GuestVfsBridge {
                     if let Some(eio) = eio_reply {
                         let _ = device.write_response(&eio);
                     }
-                    let flush_quiesce = {
+                    let (effects, active_mounts) = {
                         let (lock, cvar) = &*state;
                         let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                        st.in_flight = st.in_flight.saturating_sub(1);
+                        let mut effects = st
+                            .step(GuestVfsBridgeEvent::CompleteFuseRequest)
+                            .unwrap_or_default();
+                        effects.extend(st.drain_expired_quiesce_deadline());
+                        let active_mounts: Vec<u32> =
+                            st.fsm.active_mounts.iter().copied().collect();
                         cvar.notify_all();
-                        if let Some(pending) = st.pending_quiesce
-                            && (st.in_flight == 0 || Instant::now() >= pending.deadline)
-                        {
-                            st.pending_quiesce = None;
-                            Some(pending.initial_in_flight)
-                        } else {
-                            None
-                        }
+                        (effects, active_mounts)
                     };
-                    if let Some(drained_in_flight) = flush_quiesce {
-                        let mut active_mounts: Vec<u32> = mounts
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .keys()
-                            .copied()
-                            .collect();
-                        active_mounts.sort_unstable();
-                        let ack = VfsVsockFrame::QuiesceAck {
-                            drained_in_flight,
-                            active_mounts,
-                        };
-                        let mut w_guard = writer.lock().unwrap_or_else(PoisonError::into_inner);
-                        if let Some(w) = w_guard.as_mut() {
-                            let _ = write_vfs_vsock_frame(w, &ack);
+                    for effect in effects {
+                        if let GuestVfsBridgeEffect::EmitQuiesceAck { drained_in_flight } = effect {
+                            let ack = VfsVsockFrame::QuiesceAck {
+                                drained_in_flight,
+                                active_mounts: active_mounts.clone(),
+                            };
+                            let mut w_guard = writer.lock().unwrap_or_else(PoisonError::into_inner);
+                            if let Some(w) = w_guard.as_mut() {
+                                let _ = write_vfs_vsock_frame(w, &ack);
+                            }
                         }
                     }
                 }
@@ -647,9 +649,16 @@ impl GuestVfsBridge {
         if let Some(active) = removed {
             active.stop.store(true, Ordering::Release);
             active.device.close();
-            let (lock, cvar) = &*self.state;
-            let _st = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            cvar.notify_all();
+            let effects = {
+                let (lock, cvar) = &*self.state;
+                let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                let effects = st
+                    .step(GuestVfsBridgeEvent::MountDetach { mount_id })
+                    .unwrap_or_default();
+                cvar.notify_all();
+                effects
+            };
+            let _ = self.emit_quiesce_effects(&effects);
             self.mounter.detach(&active.mount_path)?;
         }
         Ok(())
@@ -666,7 +675,7 @@ impl GuestVfsBridge {
             let deadline = Instant::now() + timeout;
             let (lock, cvar) = &*state;
             let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            while !st.connected && !st.quiesced && st.disconnect_epoch == expected_epoch {
+            while st.fsm.should_wait_watchdog(expected_epoch) {
                 let now = Instant::now();
                 if now >= deadline {
                     break;
@@ -676,11 +685,16 @@ impl GuestVfsBridge {
                     .unwrap_or_else(PoisonError::into_inner);
                 st = next;
             }
-            let should_abort =
-                !st.connected && !st.quiesced && st.disconnect_epoch == expected_epoch;
+            let effects = st
+                .step(GuestVfsBridgeEvent::WatchdogExpired { expected_epoch })
+                .unwrap_or_default();
+            cvar.notify_all();
             drop(st);
 
-            if should_abort {
+            if effects
+                .iter()
+                .any(|e| matches!(e, GuestVfsBridgeEffect::AbortAllMountedFuseConns))
+            {
                 let drained: Vec<ActiveGuestMount> = {
                     let mut guard = mounts.lock().unwrap_or_else(PoisonError::into_inner);
                     guard.drain().map(|(_, m)| m).collect()

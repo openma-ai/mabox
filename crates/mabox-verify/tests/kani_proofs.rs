@@ -114,6 +114,12 @@ fn verify_tunnel_open_safety_for(
         !(phase == ReplicaTunnelPhase::Closed && dec == TunnelOpenDecision::Admit),
         "closed replica must never admit new streams"
     );
+    if dormant && port != RESERVED_GUEST_AGENT_MUX_PORT {
+        assert_ne!(dec, TunnelOpenDecision::Admit);
+    }
+    if dormant && obs_fence > 0 && exp_fence != Some(obs_fence) {
+        assert_ne!(dec, TunnelOpenDecision::Admit);
+    }
     if let Some(limit) = cap
         && active >= limit
     {

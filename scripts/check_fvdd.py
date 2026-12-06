@@ -22,9 +22,11 @@ Checks all 5 FVDD rings and 6 orthogonal verification slots (ADR-018):
 6. Ring 4 verification crate (`crates/mabox-verify/`):
    Verifies `publish = false` and all 6 verification slot test suites exist.
 7. Production delegation:
-   Verifies production shells across `mabox-core`, `mabox-control`, `mabox-proxy`,
-   `mabox-guest-agent`, and `mabox-vfs` actively delegate to the pure `fsm` kernel
-   so verified transitions remain the single source of truth.
+   Verifies production shells across all 11 stateful crates (`mabox-core`,
+   `mabox-control`, `mabox-storage`, `mabox-proxy`, `mabox-guest-agent`,
+   `mabox-vfs`, `mabox-vm-shim`, `mabox-ublk`, `mabox-uffd`, `mabox-workspace`,
+   `mabox-node`) actively delegate to the pure `fsm` kernel so verified
+   transitions remain the single source of truth.
 """
 
 from __future__ import annotations
@@ -237,6 +239,7 @@ def check_verify_crate(errors: list[str]) -> int:
         "crash_fs.rs",
         "db_isolation_elle.rs",
         "cancel_safety_and_trace.rs",
+        "dst_swarm.rs",
         "esr_liveness.rs",
         "kernel_escape_contracts.rs",
     )
@@ -244,27 +247,112 @@ def check_verify_crate(errors: list[str]) -> int:
         path = VERIFY_CRATE / "tests" / suite
         if not path.is_file():
             errors.append(f"missing Ring 4 verification suite: {path.relative_to(ROOT)}")
+
+    deep_wf = ROOT / ".github" / "workflows" / "fvdd-deep.yml"
+    bolero_src = VERIFY_CRATE / "tests" / "bolero_parsers.rs"
+    if deep_wf.is_file() and bolero_src.is_file():
+        wf_text = deep_wf.read_text(encoding="utf-8")
+        bolero_text = bolero_src.read_text(encoding="utf-8")
+        for target in re.findall(r"\b(bolero_[a-z0-9_]+)\b", wf_text):
+            if target == "bolero_parsers":
+                continue
+            if f"fn {target}(" not in bolero_text:
+                errors.append(
+                    f".github/workflows/fvdd-deep.yml: Bolero target `{target}` not found in crates/mabox-verify/tests/bolero_parsers.rs"
+                )
     return len(required_suites)
 
 
-def check_production_delegation(errors: list[str]) -> None:
+def check_production_delegation(errors: list[str]) -> int:
     expected_refs = (
         ("crates/mabox-core/src/isolation.rs", "fsm::policy::"),
-        ("crates/mabox-control/src/lib.rs", "mabox_core::fsm::"),
+        ("crates/mabox-control/src/lib.rs", "evaluate_node_event_transition"),
+        ("crates/mabox-control/src/lib.rs", "validate_node_event_fences"),
+        ("crates/mabox-control/src/lib.rs", "validate_exec_running_for_completion"),
+        ("crates/mabox-control/src/lib.rs", "can_acquire_autoscaler_lease"),
+        ("crates/mabox-control/src/lib.rs", "can_commit_autoscaler_state"),
+        ("crates/mabox-control/src/lib.rs", "can_create_rollout_on_pool"),
+        ("crates/mabox-control/src/lib.rs", "evaluate_checkpoint_delete_event"),
+        ("crates/mabox-control/src/checkpoints.rs", "evaluate_checkpoint_delete_pins"),
+        ("crates/mabox-control/src/checkpoints.rs", "evaluate_checkpoint_resolvable"),
         ("crates/mabox-control/src/auth.rs", "mabox_core::fsm::policy::"),
-        ("crates/mabox-control/src/lsm_store.rs", "mabox_core::fsm::"),
-        ("crates/mabox-control/src/normalized_postgres.rs", "mabox_core::fsm::"),
-        ("crates/mabox-control/src/releases.rs", "mabox_core::fsm::rollout::"),
-        ("crates/mabox-control/src/k8s_rollout.rs", "mabox_core::fsm::rollout::"),
+        ("crates/mabox-control/src/lsm_store.rs", "evaluate_node_event_transition"),
+        ("crates/mabox-control/src/lsm_store.rs", "validate_node_event_fences"),
+        ("crates/mabox-control/src/lsm_store.rs", "validate_exec_running_for_completion"),
+        ("crates/mabox-control/src/lsm_store.rs", "can_acquire_autoscaler_lease"),
+        ("crates/mabox-control/src/lsm_store.rs", "can_commit_autoscaler_state"),
+        ("crates/mabox-control/src/lsm_store.rs", "evaluate_checkpoint_delete_event"),
+        ("crates/mabox-control/src/lsm_store.rs", "evaluate_checkpoint_delete_pins"),
+        ("crates/mabox-control/src/lsm_store.rs", "IdemSlotFsm::transition"),
+        ("crates/mabox-control/src/normalized_postgres.rs", "compute_autoscaler_lease_expiry"),
+        (
+            "crates/mabox-control/src/normalized_postgres.rs",
+            "evaluate_checkpoint_delete_event",
+        ),
+        ("crates/mabox-control/src/normalized_ops.rs", "validate_node_event_fences"),
+        ("crates/mabox-control/src/normalized_ops.rs", "evaluate_checkpoint_resolvable"),
+        ("crates/mabox-control/src/releases.rs", "evaluate_node_rollback_action"),
+        ("crates/mabox-control/src/releases.rs", "compute_remaining_wave_drain_budget"),
+        ("crates/mabox-control/src/k8s_rollout.rs", "allows_k8s_sync_mutation"),
+        ("crates/mabox-control/src/k8s_rollout.rs", "is_sandbox_blocking_node_delete"),
+        ("crates/mabox-control/src/autoscaler.rs", "evaluate_booting_vm_grace"),
+        ("crates/mabox-control/src/autoscaler.rs", "evaluate_node_scale_down"),
+        ("crates/mabox-control/src/services.rs", "clamp_observed_timestamp"),
+        ("crates/mabox-control/src/services.rs", "evaluate_service_demand_scaling"),
+        ("crates/mabox-control/src/services.rs", "should_destroy_replica"),
+        ("crates/mabox-control/src/http_server.rs", "evaluate_replica_health_sync"),
+        ("crates/mabox-control/src/templates.rs", "validate_template_build_event"),
+        ("crates/mabox-storage/src/lib.rs", "can_evict_local_blob"),
+        ("crates/mabox-storage/src/upload_queue.rs", "evaluate_upload_admission"),
+        ("crates/mabox-storage/src/upload_queue.rs", "evaluate_upload_attempt"),
+        ("crates/mabox-storage/src/upload_queue.rs", "evaluate_upload_wait_barrier"),
+        ("crates/mabox-storage/src/peer.rs", "InFlightFetchFsm::transition"),
         ("crates/mabox-proxy/src/lib.rs", "mabox_core::fsm::policy::"),
-        ("crates/mabox-proxy/src/ingress_tunnel.rs", "mabox_core::fsm::tunnel::"),
-        ("crates/mabox-guest-agent/src/vfs_bridge.rs", "mabox_core::fsm::guest_vfs::"),
-        ("crates/mabox-vfs/src/engine.rs", "mabox_control::fsm::vfs::"),
+        ("crates/mabox-proxy/src/ingress_tunnel.rs", "EdgeStreamOpenFsm::step"),
+        ("crates/mabox-proxy/src/ingress_tunnel.rs", "evaluate_tunnel_stream_open"),
+        ("crates/mabox-proxy/src/service_router.rs", "select_weighted_revision_index"),
+        ("crates/mabox-proxy/src/service_router.rs", "compute_local_soft_cap"),
+        ("crates/mabox-proxy/src/edge_proxy.rs", "parse_service_auth_mode"),
+        ("crates/mabox-proxy/src/edge_proxy.rs", "service_claim_tenant_matches"),
+        ("crates/mabox-guest-agent/src/vfs_bridge.rs", "GuestVfsBridgeFsm::step"),
+        ("crates/mabox-vm-shim/src/supervisor.rs", "NodeSupervisorFsm::step"),
+        ("crates/mabox-vfs/src/engine.rs", "VfsFenceFsm"),
+        ("crates/mabox-vfs/src/engine.rs", "should_clear_staged_entry_after_flush"),
+        ("crates/mabox-vfs/src/cache.rs", "TenantScopeAuthTable"),
+        ("crates/mabox-vfs/src/cache.rs", "TenantChunkLruState"),
+        ("crates/mabox-vfs/src/cache.rs", "is_metadata_cache_fresh"),
+        ("crates/mabox-ublk/src/lease.rs", "UblkGraphLeaseFsm::step"),
+        ("crates/mabox-ublk/src/linux_ublk.rs", "UblkDeviceLifecycle"),
+        ("crates/mabox-uffd/src/lib.rs", "UffdFaultFsm::step"),
+        ("crates/mabox-uffd/src/lib.rs", "evaluate_partial_op_pages"),
+        ("crates/mabox-workspace/src/patch.rs", "PatchHunkFsm::transition"),
+        ("crates/mabox-workspace/src/engine.rs", "resolve_worktree_rollback_target"),
+        ("crates/mabox-workspace/src/engine.rs", "evaluate_merge_apply_outcome"),
+        ("crates/mabox-workspace/src/engine.rs", "evaluate_sync_commit_advance"),
+        ("crates/mabox-workspace/src/engine.rs", "evaluate_worktree_remove_guard"),
+        ("crates/mabox-oci/src/unpack.rs", "OciPathContainmentFsm::step"),
+        ("crates/mabox-oci/src/registry.rs", "validate_oci_sha256_digest"),
+        ("crates/mabox-oci/src/registry.rs", "verify_oci_digest_match"),
+        ("crates/mabox-node/src/lib.rs", "validate_node_command_fence"),
+        ("crates/mabox-node/src/lib.rs", "advance_recorded_fence"),
+        ("crates/mabox-node/src/lib.rs", "evaluate_lease_phase"),
+        ("crates/mabox-node/src/vz.rs", "VzSlotTableState"),
+        ("crates/mabox-node/src/worker.rs", "evaluate_worker_poll_capacity"),
+        ("crates/mabox-node/src/worker.rs", "evaluate_worker_active_fence"),
+        ("crates/mabox-node/src/worker.rs", "CompletedOpCacheState"),
+        ("crates/mabox-node/src/worker.rs", "should_prepare_worker_upgrade_on_shutdown"),
+        ("crates/mabox-node/src/worker.rs", "evaluate_adaptive_poll_wait_ms"),
+        (
+            "crates/mabox-node/src/worker.rs",
+            "should_destroy_paused_sandbox_for_local_checkpoint_delete",
+        ),
+        ("crates/mabox-node/src/worker.rs", "evaluate_drain_sandbox_action"),
     )
     for rel_path, token in expected_refs:
         full = ROOT / rel_path
         if not full.is_file() or token not in full.read_text(encoding="utf-8"):
             errors.append(f"{rel_path}: expected production delegation to `{token}`")
+    return len(expected_refs)
 
 
 def main() -> int:
@@ -274,7 +362,7 @@ def main() -> int:
     tla_count = check_tla_pairs(errors)
     lean_count = check_lean_proofs(errors)
     suite_count = check_verify_crate(errors)
-    check_production_delegation(errors)
+    delegation_count = check_production_delegation(errors)
     if errors:
         for err in errors:
             print(f"error: {err}", file=sys.stderr)
@@ -283,7 +371,7 @@ def main() -> int:
         f"FVDD structural check passed: {fsm_count} pure Sans-I/O FSM modules, "
         f"{inv_count} numbered invariants, {tla_count} paired TLA+ models, "
         f"{lean_count} Lean 4 proof modules, {suite_count} Ring-4 verify suites, "
-        f"11 production delegations verified"
+        f"{delegation_count} production delegations verified"
     )
     return 0
 

@@ -2540,7 +2540,7 @@ impl NormalizedPostgresStore {
         let client = self.get_client().await?;
         let now = u64_to_i64(now_unix_ms, "autoscaler.now_unix_ms")?;
         let expires = u64_to_i64(
-            now_unix_ms.saturating_add(lease_ttl_ms.max(1_000)),
+            mabox_core::fsm::rollout::compute_autoscaler_lease_expiry(now_unix_ms, lease_ttl_ms),
             "autoscaler.lease_expires_at_unix_ms",
         )?;
         let stmt = client
@@ -3571,6 +3571,11 @@ impl NormalizedPostgresStore {
                         &event.checkpoint_id,
                     )
                     .await?
+                    && mabox_core::fsm::checkpoint::evaluate_checkpoint_delete_event(
+                        existing.status.as_fsm_status(),
+                        true,
+                    )
+                    .is_err()
                 {
                     return Err(ControlError::InvalidNodeState(format!(
                         "cannot finalize delete for checkpoint {}/{}/{} in status {:?}",
@@ -3608,8 +3613,20 @@ impl NormalizedPostgresStore {
             else {
                 return Ok(None);
             };
-            rec.error.clone_from(&event.error);
-            Ok(Some(self.upsert_checkpoint_async(&rec).await?))
+            match mabox_core::fsm::checkpoint::evaluate_checkpoint_delete_event(
+                rec.status.as_fsm_status(),
+                false,
+            ) {
+                Ok(mabox_core::fsm::checkpoint::CheckpointDeleteOutcome::KeepDeletingWithError) => {
+                    rec.error.clone_from(&event.error);
+                    Ok(Some(self.upsert_checkpoint_async(&rec).await?))
+                }
+                Ok(mabox_core::fsm::checkpoint::CheckpointDeleteOutcome::FinalizeDeleted)
+                | Err(_) => Err(ControlError::InvalidNodeState(format!(
+                    "cannot finalize delete for checkpoint {}/{}/{} in status {:?}",
+                    event.tenant, event.source_sandbox, event.checkpoint_id, rec.status
+                ))),
+            }
         }
     }
 

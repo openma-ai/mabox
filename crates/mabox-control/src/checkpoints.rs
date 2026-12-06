@@ -370,9 +370,9 @@ fn check_checkpoint_delete_safety_scoped(
     source_sandbox: &str,
     checkpoint_id: &str,
 ) -> Result<(), ControlError> {
-    for tmpl in &state.templates {
+    let template_pin = state.templates.iter().find_map(|tmpl| {
         if tenant.is_some_and(|t| tmpl.tenant != t) || tmpl.status == TemplateStatus::Deleting {
-            continue;
+            return None;
         }
         let pinned_primary = tmpl.golden_snapshot.as_ref().is_some_and(|golden| {
             golden.source_sandbox == source_sandbox && golden.checkpoint_id == checkpoint_id
@@ -380,55 +380,80 @@ fn check_checkpoint_delete_safety_scoped(
         let pinned_compat = tmpl.golden_snapshots_by_compat.values().any(|golden| {
             golden.source_sandbox == source_sandbox && golden.checkpoint_id == checkpoint_id
         });
-        if pinned_primary || pinned_compat {
-            return Err(ControlError::InvalidNodeState(format!(
-                "checkpoint {source_sandbox}/{checkpoint_id} is pinned by template {}",
-                tmpl.template_id
-            )));
-        }
-    }
+        (pinned_primary || pinned_compat).then_some(tmpl.template_id.as_str())
+    });
 
-    for sb in &state.sandboxes {
+    let active_sandbox_pin = state.sandboxes.iter().find_map(|sb| {
         if tenant.is_some_and(|t| sb.tenant != t) || sb.observed == SandboxStateWire::Stopped {
-            continue;
+            return None;
         }
-        if let Some(cp) = &sb.checkpoint
-            && cp.source_sandbox == source_sandbox
-            && cp.checkpoint_id == checkpoint_id
-        {
-            return Err(ControlError::InvalidNodeState(format!(
-                "checkpoint {source_sandbox}/{checkpoint_id} is pinned by active sandbox {}",
-                sb.sandbox
-            )));
-        }
-        if let Some(golden) = &sb.policy.template_snapshot
-            && golden.source_sandbox == source_sandbox
-            && golden.checkpoint_id == checkpoint_id
-        {
-            return Err(ControlError::InvalidNodeState(format!(
-                "checkpoint {source_sandbox}/{checkpoint_id} is pinned by active sandbox {} template snapshot",
-                sb.sandbox
-            )));
-        }
-    }
+        sb.checkpoint
+            .as_ref()
+            .is_some_and(|cp| {
+                cp.source_sandbox == source_sandbox && cp.checkpoint_id == checkpoint_id
+            })
+            .then_some(sb.sandbox.as_str())
+    });
 
-    for op in &state.operations {
+    let active_sandbox_template_pin = state.sandboxes.iter().find_map(|sb| {
+        if tenant.is_some_and(|t| sb.tenant != t) || sb.observed == SandboxStateWire::Stopped {
+            return None;
+        }
+        sb.policy
+            .template_snapshot
+            .as_ref()
+            .is_some_and(|golden| {
+                golden.source_sandbox == source_sandbox && golden.checkpoint_id == checkpoint_id
+            })
+            .then_some(sb.sandbox.as_str())
+    });
+
+    let in_flight_restore_pin = state.operations.iter().find_map(|op| {
         if tenant.is_some_and(|t| op.tenant != t) {
-            continue;
+            return None;
         }
-        if matches!(op.phase, OperationPhase::Pending | OperationPhase::Running)
-            && let Some(NodeCommandKind::Restore { checkpoint }) = &op.command
-            && checkpoint.source_sandbox == source_sandbox
-            && checkpoint.checkpoint_id == checkpoint_id
-        {
-            return Err(ControlError::InvalidNodeState(format!(
+        (matches!(op.phase, OperationPhase::Pending | OperationPhase::Running)
+            && matches!(
+                &op.command,
+                Some(NodeCommandKind::Restore { checkpoint })
+                    if checkpoint.source_sandbox == source_sandbox
+                        && checkpoint.checkpoint_id == checkpoint_id
+            ))
+        .then_some(op.id.as_str())
+    });
+
+    match mabox_core::fsm::checkpoint::evaluate_checkpoint_delete_pins(
+        template_pin.is_some(),
+        active_sandbox_pin.is_some(),
+        active_sandbox_template_pin.is_some(),
+        in_flight_restore_pin.is_some(),
+    ) {
+        Ok(()) => Ok(()),
+        Err(mabox_core::fsm::checkpoint::CheckpointPinKind::Template) => {
+            Err(ControlError::InvalidNodeState(format!(
+                "checkpoint {source_sandbox}/{checkpoint_id} is pinned by template {}",
+                template_pin.unwrap_or_default()
+            )))
+        }
+        Err(mabox_core::fsm::checkpoint::CheckpointPinKind::ActiveSandbox) => {
+            Err(ControlError::InvalidNodeState(format!(
+                "checkpoint {source_sandbox}/{checkpoint_id} is pinned by active sandbox {}",
+                active_sandbox_pin.unwrap_or_default()
+            )))
+        }
+        Err(mabox_core::fsm::checkpoint::CheckpointPinKind::ActiveSandboxTemplate) => {
+            Err(ControlError::InvalidNodeState(format!(
+                "checkpoint {source_sandbox}/{checkpoint_id} is pinned by active sandbox {} template snapshot",
+                active_sandbox_template_pin.unwrap_or_default()
+            )))
+        }
+        Err(mabox_core::fsm::checkpoint::CheckpointPinKind::InFlightRestore) => {
+            Err(ControlError::InvalidNodeState(format!(
                 "checkpoint {source_sandbox}/{checkpoint_id} is referenced by in-flight restore operation {}",
-                op.id
-            )));
+                in_flight_restore_pin.unwrap_or_default()
+            )))
         }
     }
-
-    Ok(())
 }
 
 /// Resolves a requested `checkpoint_id` against the sandbox's tracked history
@@ -451,7 +476,11 @@ pub fn resolve_sandbox_checkpoint_in_state(
         if let Some(rec) = state.checkpoints.iter().find(|cp| {
             cp.tenant == tenant && cp.sandbox == sandbox_id && cp.checkpoint_id == req_id
         }) {
-            if rec.status == CheckpointStatus::Deleting {
+            if mabox_core::fsm::checkpoint::evaluate_checkpoint_resolvable(
+                rec.status.as_fsm_status(),
+            )
+            .is_err()
+            {
                 return Err(ControlError::InvalidNodeState(format!(
                     "checkpoint {sandbox_id}/{req_id} is being deleted"
                 )));
@@ -471,7 +500,10 @@ pub fn resolve_sandbox_checkpoint_in_state(
                 cp.tenant == tenant
                     && cp.sandbox == cur.source_sandbox
                     && cp.checkpoint_id == cur.checkpoint_id
-                    && cp.status == CheckpointStatus::Deleting
+                    && mabox_core::fsm::checkpoint::evaluate_checkpoint_resolvable(
+                        cp.status.as_fsm_status(),
+                    )
+                    .is_err()
             }) {
                 return Err(ControlError::InvalidNodeState(format!(
                     "checkpoint {}/{} is being deleted",
@@ -500,7 +532,10 @@ pub fn resolve_sandbox_checkpoint_in_state(
         cp.tenant == tenant
             && cp.sandbox == cur.source_sandbox
             && cp.checkpoint_id == cur.checkpoint_id
-            && cp.status == CheckpointStatus::Deleting
+            && mabox_core::fsm::checkpoint::evaluate_checkpoint_resolvable(
+                cp.status.as_fsm_status(),
+            )
+            .is_err()
     }) {
         return Err(ControlError::InvalidNodeState(format!(
             "checkpoint {}/{} is being deleted",

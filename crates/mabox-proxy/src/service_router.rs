@@ -124,40 +124,16 @@ impl ServiceRouteInfo {
 /// sample `bucket` in `0..100` (modulo 100).
 #[must_use]
 pub fn select_revision_by_weight(targets: &[ServiceTrafficTarget], bucket: u8) -> Option<&str> {
-    if targets.is_empty() {
-        return None;
-    }
-    let roll = u16::from(bucket % 100);
-    let mut cumulative = 0_u16;
-    let mut last_nonzero: Option<&str> = None;
-    for target in targets {
-        if target.weight == 0 {
-            continue;
-        }
-        last_nonzero = Some(target.revision_id.as_str());
-        cumulative = cumulative.saturating_add(u16::from(target.weight));
-        if roll < cumulative {
-            return Some(target.revision_id.as_str());
-        }
-    }
-    last_nonzero
+    let weights: Vec<u8> = targets.iter().map(|t| t.weight).collect();
+    mabox_core::fsm::service::select_weighted_revision_index(&weights, bucket)
+        .map(|idx| targets[idx].revision_id.as_str())
 }
 
 /// Computes this Edge's soft per-replica concurrency cap when `active_edge_count`
 /// stateless Edges share traffic without Redis (`ceil(target / edges)`).
 #[must_use]
 pub const fn compute_local_soft_cap(target_concurrency: u32, active_edge_count: u32) -> u32 {
-    let target = if target_concurrency == 0 {
-        1
-    } else {
-        target_concurrency
-    };
-    let edges = if active_edge_count == 0 {
-        1
-    } else {
-        active_edge_count
-    };
-    target.div_ceil(edges)
+    mabox_core::fsm::service::compute_local_soft_cap(target_concurrency, active_edge_count)
 }
 
 /// RAII lease decrementing a replica's local in-flight request counter on drop.

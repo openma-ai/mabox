@@ -125,6 +125,154 @@ pub const fn validate_exec_completion(already_terminal: bool) -> Result<(), Sand
     Ok(())
 }
 
+/// Validates that an exec operation is still in `Running` phase before
+/// committing its terminal [`ExecRecord`] (`lib.rs`, `lsm_store.rs`).
+///
+/// # Errors
+///
+/// Returns [`SandboxFsmError::TerminalState`] if the operation is not `Running`.
+pub const fn validate_exec_running_for_completion(is_running: bool) -> Result<(), SandboxFsmError> {
+    validate_exec_completion(!is_running)
+}
+
+/// Returns `true` iff a sandbox in `observed` state may be assigned to a worker node.
+#[must_use]
+pub const fn is_assignable_sandbox_state(observed: SandboxState) -> bool {
+    !matches!(
+        observed,
+        SandboxState::Running | SandboxState::Stopping | SandboxState::Stopped
+    )
+}
+
+/// Validates that an incoming `NodeEvent` matches BOTH the sandbox's active
+/// fence stamp AND the target operation's recorded fence stamp (`INV-S1`).
+///
+/// # Errors
+///
+/// Returns [`SandboxFsmError::StaleFence`] carrying the sandbox's expected stamp.
+pub const fn validate_node_event_fences(
+    sandbox_fence: FenceStamp,
+    operation_fence: FenceStamp,
+    incoming_fence: FenceStamp,
+) -> Result<(), SandboxFsmError> {
+    if let Err(err) = validate_fence_exact(sandbox_fence, incoming_fence) {
+        return Err(err);
+    }
+    if validate_fence_exact(operation_fence, incoming_fence).is_err() {
+        return Err(SandboxFsmError::StaleFence {
+            expected: sandbox_fence,
+            actual: incoming_fence,
+        });
+    }
+    Ok(())
+}
+
+/// Validates an observed lifecycle transition reported by a worker `NodeEvent` (`INV-S2`).
+///
+/// Enforces:
+/// - `Paused -> Dormant` is forbidden (live guest RAM must be resumed or discarded first).
+/// - Terminal `Stopped` may never transition to any non-`Stopped` state.
+/// - `Failed` may only converge toward `Stopping`, `Stopped`, or `Failed` (never directly
+///   back to `Running`/`Paused`/`Dormant` without an explicit assign/restore).
+///
+/// # Errors
+///
+/// Returns [`SandboxFsmError::CannotDormantWithDirtyRam`] or
+/// [`SandboxFsmError::IllegalTransition`].
+pub const fn validate_node_event_transition(
+    prev: SandboxState,
+    next: SandboxState,
+) -> Result<(), SandboxFsmError> {
+    match (prev, next) {
+        (SandboxState::Paused, SandboxState::Dormant) => {
+            Err(SandboxFsmError::CannotDormantWithDirtyRam)
+        }
+        (SandboxState::Stopped, other) if !matches!(other, SandboxState::Stopped) => {
+            Err(SandboxFsmError::IllegalTransition {
+                from: prev,
+                to: next,
+            })
+        }
+        (SandboxState::Failed, other)
+            if !matches!(
+                other,
+                SandboxState::Stopping | SandboxState::Stopped | SandboxState::Failed
+            ) =>
+        {
+            Err(SandboxFsmError::IllegalTransition {
+                from: prev,
+                to: next,
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Pure declarative post-transition effects computed by
+/// [`evaluate_node_event_transition`] and executed uniformly across all
+/// control-plane persistence backends (`lib.rs`, `lsm_store.rs`, `normalized_ops.rs`).
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct NodeEventTransitionEffects {
+    /// On a failed transition leaving the VM in a steady state (`Running`,
+    /// `Paused`, or `Stopped`), revert `desired` to match `observed` so
+    /// reconcilers never wedge in permanent `desired != observed`.
+    pub revert_desired_to: Option<SandboxState>,
+    /// Refresh `last_activity_unix_ms` when `Resume` or `Restore` lands in `Running`.
+    pub refresh_activity: bool,
+    /// Release `assigned_node` when the sandbox reaches terminal `Stopped`.
+    pub clear_assigned_node: bool,
+    /// Upsert active checkpoint metadata when a clean `Paused` transition arrives.
+    pub record_active_checkpoint: bool,
+    /// Emit a metering state-transition audit event when `observed` changed.
+    pub emit_metering_transition: bool,
+}
+
+/// Authoritative pure `NodeEvent` transition evaluator shared across all
+/// control-plane persistence backends (`INV-S1`, `INV-S2`, `INV-S12`).
+///
+/// # Errors
+///
+/// Returns [`SandboxFsmError::CannotDormantWithDirtyRam`] or
+/// [`SandboxFsmError::IllegalTransition`].
+pub const fn evaluate_node_event_transition(
+    prev: SandboxState,
+    next: SandboxState,
+    has_error: bool,
+    is_wake_op: bool,
+) -> Result<NodeEventTransitionEffects, SandboxFsmError> {
+    if let Err(err) = validate_node_event_transition(prev, next) {
+        return Err(err);
+    }
+    let revert_desired_to = if has_error {
+        match next {
+            SandboxState::Running | SandboxState::Paused | SandboxState::Stopped => Some(next),
+            SandboxState::Creating
+            | SandboxState::Dormant
+            | SandboxState::Stopping
+            | SandboxState::Failed => None,
+        }
+    } else {
+        None
+    };
+    Ok(NodeEventTransitionEffects {
+        revert_desired_to,
+        refresh_activity: matches!(next, SandboxState::Running) && is_wake_op,
+        clear_assigned_node: matches!(next, SandboxState::Stopped),
+        record_active_checkpoint: matches!(next, SandboxState::Paused) && !has_error,
+        emit_metering_transition: !matches!(
+            (prev, next),
+            (SandboxState::Creating, SandboxState::Creating)
+                | (SandboxState::Running, SandboxState::Running)
+                | (SandboxState::Paused, SandboxState::Paused)
+                | (SandboxState::Dormant, SandboxState::Dormant)
+                | (SandboxState::Stopping, SandboxState::Stopping)
+                | (SandboxState::Stopped, SandboxState::Stopped)
+                | (SandboxState::Failed, SandboxState::Failed)
+        ),
+    })
+}
+
 /// Pure sandbox record tracked inside [`SandboxClusterState`].
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub struct PureSandboxRecord {
@@ -568,10 +716,11 @@ impl PureStateMachine for SandboxFsm {
     }
 
     fn check_invariants(state: &Self::State) -> Result<(), &'static str> {
-        // 1. NoSplitBrain: every sandbox has at most one live VM across all nodes.
-        let mut live_counts: BTreeMap<u8, usize> = BTreeMap::new();
+        // 1. NoSplitBrain & LiveVmMatchesOwner: every live VM `(node_id, sb_id)`
+        //    must match `sb.assigned_node == Some(node_id)` (which structurally
+        //    guarantees at most one live VM per sandbox across all nodes),
+        //    match `sb.fence`, and never belong to a terminal sandbox.
         for (&(node_id, sb_id), &vm_fence) in &state.live_vms {
-            *live_counts.entry(sb_id).or_insert(0) += 1;
             let Some(sb) = state.sandboxes.get(&sb_id) else {
                 return Err("NoOrphanLiveVm");
             };
@@ -584,9 +733,6 @@ impl PureStateMachine for SandboxFsm {
             if sb.fence != vm_fence {
                 return Err("LiveVmMatchesCurrentFence");
             }
-        }
-        if live_counts.values().any(|&c| c > 1) {
-            return Err("NoSplitBrain");
         }
 
         // 2. NoDormantDataLoss & Terminal volume cleanup & Tenant non-interference.
@@ -616,12 +762,12 @@ impl PureStateMachine for SandboxFsm {
         }
 
         // 3. Volume reverse bijection: no volume points to a non-existent or unattached sandbox.
-        for (&vol_id, &(vol_tenant, owner)) in &state.volumes {
+        for (&vol_id, &(_vol_tenant, owner)) in &state.volumes {
             if let Some(sb_id) = owner {
                 let Some(sb) = state.sandboxes.get(&sb_id) else {
                     return Err("VolumeOwnerExists");
                 };
-                if sb.tenant != vol_tenant || sb.attached_rw_volume != Some(vol_id) {
+                if sb.attached_rw_volume != Some(vol_id) {
                     return Err("VolumeExclusiveAndTenantScoped");
                 }
             }
@@ -632,13 +778,118 @@ impl PureStateMachine for SandboxFsm {
     }
 }
 
+/// Pure lock-free idempotency slot state (`StorageLsmIdemTransaction.tla`
+/// `NoIdemSlotLivelock`, `INV-S9`), serialized as a single `u8` in `LsmStore`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum IdemSlotState {
+    #[default]
+    Pending = 0,
+    Committed = 1,
+    Aborted = 2,
+}
+
+impl IdemSlotState {
+    /// Encodes the state into its canonical `AtomicU8` representation.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decodes a stored `AtomicU8` value, failing closed to [`Self::Aborted`] on
+    /// any unexpected wire byte so waiters never spin-livelock forever.
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => Self::Pending,
+            1 => Self::Committed,
+            _ => Self::Aborted,
+        }
+    }
+
+    /// Returns `true` once the slot is settled (`Committed` or `Aborted`).
+    #[must_use]
+    pub const fn is_settled(self) -> bool {
+        !matches!(self, Self::Pending)
+    }
+}
+
+/// Input event driving an in-flight idempotency slot guard.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum IdemSlotEvent {
+    /// Durable commit succeeded; publish `Committed` and disarm drop abort.
+    Commit,
+    /// RAII guard dropped (normal exit after commit, or early `?` / panic abort).
+    DropGuard,
+}
+
+/// Side-effect emitted by [`IdemSlotFsm`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IdemSlotEffect {
+    /// Store `Committed` (`Release`) so waiting callers replay the committed op.
+    PublishCommitted,
+    /// Remove the pending map entry and store `Aborted` (`Release`) so waiting
+    /// callers retry immediately without spin-livelock.
+    RemoveAndPublishAborted,
+}
+
+/// Pure Sans-I/O idempotency slot guard state machine (`StorageLsmIdemTransaction.tla`).
+pub struct IdemSlotFsm;
+
+impl IdemSlotFsm {
+    /// Zero-allocation `const fn` transition used directly on `LsmStore`'s
+    /// lock-free hot path.
+    #[must_use]
+    pub const fn transition(
+        state: IdemSlotState,
+        event: IdemSlotEvent,
+    ) -> (IdemSlotState, Option<IdemSlotEffect>) {
+        match (state, event) {
+            (IdemSlotState::Pending, IdemSlotEvent::Commit) => (
+                IdemSlotState::Committed,
+                Some(IdemSlotEffect::PublishCommitted),
+            ),
+            (IdemSlotState::Pending, IdemSlotEvent::DropGuard) => (
+                IdemSlotState::Aborted,
+                Some(IdemSlotEffect::RemoveAndPublishAborted),
+            ),
+            (settled, IdemSlotEvent::Commit | IdemSlotEvent::DropGuard) => (settled, None),
+        }
+    }
+}
+
+impl PureStateMachine for IdemSlotFsm {
+    type State = IdemSlotState;
+    type Event = IdemSlotEvent;
+    type Effect = IdemSlotEffect;
+    type Error = &'static str;
+
+    fn step(
+        state: &Self::State,
+        event: &Self::Event,
+    ) -> Result<StepOutcome<Self::State, Self::Effect>, Self::Error> {
+        let (next, effect) = Self::transition(*state, *event);
+        Ok(StepOutcome {
+            state: next,
+            effects: effect.into_iter().collect(),
+        })
+    }
+
+    fn check_invariants(_state: &Self::State) -> Result<(), &'static str> {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
     use super::{
-        FenceStamp, SandboxClusterState, SandboxEvent, SandboxFsm, SandboxFsmError,
-        validate_emergency_checkpoint, validate_volume_attach,
+        FenceStamp, IdemSlotEffect, IdemSlotEvent, IdemSlotFsm, IdemSlotState,
+        NodeEventTransitionEffects, SandboxClusterState, SandboxEvent, SandboxFsm, SandboxFsmError,
+        evaluate_node_event_transition, is_assignable_sandbox_state, validate_emergency_checkpoint,
+        validate_exec_completion, validate_exec_running_for_completion, validate_node_event_fences,
+        validate_node_event_transition, validate_volume_attach,
     };
     use crate::SandboxState;
     use crate::fsm::bfs_verify;
@@ -734,6 +985,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn direct_validators_enforce_emergency_checkpoint_and_rw_volume_exclusivity() {
         let bumped = validate_emergency_checkpoint(
             SandboxState::Running,
@@ -776,13 +1028,545 @@ mod tests {
             Err(SandboxFsmError::VolumeConflict)
         );
         assert_eq!(
+            validate_volume_attach(false, &existing, "sb-2", false, true),
+            Err(SandboxFsmError::VolumeConflict)
+        );
+        assert_eq!(
             validate_volume_attach(false, &existing, "sb-1", false, false),
+            Ok(())
+        );
+        // Empty attachments allow RW; existing RO/ephemeral allows another RO/ephemeral, rejects RW.
+        assert_eq!(
+            validate_volume_attach(false, &[], "sb-1", false, false),
+            Ok(())
+        );
+        let existing_ro = vec![("sb-1".to_owned(), true, false)];
+        assert_eq!(
+            validate_volume_attach(false, &existing_ro, "sb-2", true, false),
+            Ok(())
+        );
+        assert_eq!(
+            validate_volume_attach(false, &existing_ro, "sb-2", false, true),
+            Ok(())
+        );
+        assert_eq!(
+            validate_volume_attach(false, &existing_ro, "sb-2", false, false),
+            Err(SandboxFsmError::VolumeConflict)
+        );
+        let existing_eph = vec![("sb-1".to_owned(), false, true)];
+        assert_eq!(
+            validate_volume_attach(false, &existing_eph, "sb-2", true, false),
             Ok(())
         );
         assert_eq!(
             validate_volume_attach(true, &[], "sb-2", true, false),
             Err(SandboxFsmError::VolumeDeleting)
         );
+
+        // Exec completion, assignability, node-event fences, and transition effects.
+        assert_eq!(validate_exec_completion(false), Ok(()));
+        assert_eq!(
+            validate_exec_completion(true),
+            Err(SandboxFsmError::TerminalState)
+        );
+        assert_eq!(validate_exec_running_for_completion(true), Ok(()));
+        assert_eq!(
+            validate_exec_running_for_completion(false),
+            Err(SandboxFsmError::TerminalState)
+        );
+
+        assert!(is_assignable_sandbox_state(SandboxState::Creating));
+        assert!(is_assignable_sandbox_state(SandboxState::Paused));
+        assert!(is_assignable_sandbox_state(SandboxState::Dormant));
+        assert!(is_assignable_sandbox_state(SandboxState::Failed));
+        assert!(!is_assignable_sandbox_state(SandboxState::Running));
+        assert!(!is_assignable_sandbox_state(SandboxState::Stopping));
+        assert!(!is_assignable_sandbox_state(SandboxState::Stopped));
+
+        let f_ok = FenceStamp::new(2, 5);
+        assert_eq!(validate_node_event_fences(f_ok, f_ok, f_ok), Ok(()));
+        assert_eq!(
+            validate_node_event_fences(f_ok, f_ok, FenceStamp::new(2, 4)),
+            Err(SandboxFsmError::StaleFence {
+                expected: f_ok,
+                actual: FenceStamp::new(2, 4),
+            })
+        );
+        assert_eq!(
+            validate_node_event_fences(f_ok, FenceStamp::new(2, 4), f_ok),
+            Err(SandboxFsmError::StaleFence {
+                expected: f_ok,
+                actual: f_ok,
+            })
+        );
+
+        assert_eq!(
+            validate_node_event_transition(SandboxState::Paused, SandboxState::Dormant),
+            Err(SandboxFsmError::CannotDormantWithDirtyRam)
+        );
+        assert_eq!(
+            validate_node_event_transition(SandboxState::Stopped, SandboxState::Running),
+            Err(SandboxFsmError::IllegalTransition {
+                from: SandboxState::Stopped,
+                to: SandboxState::Running,
+            })
+        );
+        assert_eq!(
+            validate_node_event_transition(SandboxState::Stopped, SandboxState::Stopped),
+            Ok(())
+        );
+        assert_eq!(
+            validate_node_event_transition(SandboxState::Failed, SandboxState::Running),
+            Err(SandboxFsmError::IllegalTransition {
+                from: SandboxState::Failed,
+                to: SandboxState::Running,
+            })
+        );
+        assert_eq!(
+            validate_node_event_transition(SandboxState::Failed, SandboxState::Stopped),
+            Ok(())
+        );
+        assert_eq!(
+            validate_node_event_transition(SandboxState::Failed, SandboxState::Stopping),
+            Ok(())
+        );
+        assert_eq!(
+            validate_node_event_transition(SandboxState::Failed, SandboxState::Failed),
+            Ok(())
+        );
+
+        assert_eq!(
+            evaluate_node_event_transition(
+                SandboxState::Running,
+                SandboxState::Paused,
+                false,
+                false
+            ),
+            Ok(NodeEventTransitionEffects {
+                revert_desired_to: None,
+                refresh_activity: false,
+                clear_assigned_node: false,
+                record_active_checkpoint: true,
+                emit_metering_transition: true,
+            })
+        );
+        assert_eq!(
+            evaluate_node_event_transition(
+                SandboxState::Running,
+                SandboxState::Running,
+                true,
+                false
+            ),
+            Ok(NodeEventTransitionEffects {
+                revert_desired_to: Some(SandboxState::Running),
+                refresh_activity: false,
+                clear_assigned_node: false,
+                record_active_checkpoint: false,
+                emit_metering_transition: false,
+            })
+        );
+        assert_eq!(
+            evaluate_node_event_transition(
+                SandboxState::Paused,
+                SandboxState::Running,
+                false,
+                true
+            ),
+            Ok(NodeEventTransitionEffects {
+                revert_desired_to: None,
+                refresh_activity: true,
+                clear_assigned_node: false,
+                record_active_checkpoint: false,
+                emit_metering_transition: true,
+            })
+        );
+        assert_eq!(
+            evaluate_node_event_transition(
+                SandboxState::Running,
+                SandboxState::Stopped,
+                true,
+                false
+            ),
+            Ok(NodeEventTransitionEffects {
+                revert_desired_to: Some(SandboxState::Stopped),
+                refresh_activity: false,
+                clear_assigned_node: true,
+                record_active_checkpoint: false,
+                emit_metering_transition: true,
+            })
+        );
+        assert_eq!(
+            evaluate_node_event_transition(
+                SandboxState::Running,
+                SandboxState::Failed,
+                true,
+                false
+            ),
+            Ok(NodeEventTransitionEffects {
+                revert_desired_to: None,
+                refresh_activity: false,
+                clear_assigned_node: false,
+                record_active_checkpoint: false,
+                emit_metering_transition: true,
+            })
+        );
         let _ = BTreeMap::<u8, u8>::new();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn sandbox_fsm_lifecycle_fencing_and_anti_vacuity_invariants() {
+        use crate::fsm::PureStateMachine;
+
+        let mut st = SandboxClusterState::default();
+        st.volumes.insert(1, (1, None));
+        st.volumes.insert(2, (2, None));
+
+        // Create two sandboxes (sb 1 on tenant 1, sb 2 on tenant 2) so retain() checks
+        // verify sibling sandboxes' live VMs are preserved.
+        st = SandboxFsm::step(
+            &st,
+            &SandboxEvent::Create {
+                caller_tenant: 1,
+                sandbox_id: 1,
+                volume_id: Some(1),
+            },
+        )
+        .unwrap()
+        .state;
+        st = SandboxFsm::step(
+            &st,
+            &SandboxEvent::Create {
+                caller_tenant: 2,
+                sandbox_id: 2,
+                volume_id: Some(2),
+            },
+        )
+        .unwrap()
+        .state;
+
+        // Cross-tenant assign rejected; owner assign succeeds.
+        assert_eq!(
+            SandboxFsm::step(
+                &st,
+                &SandboxEvent::Assign {
+                    caller_tenant: 2,
+                    sandbox_id: 1,
+                    node_id: 1,
+                },
+            ),
+            Err(SandboxFsmError::CrossTenantAccess)
+        );
+        st = SandboxFsm::step(
+            &st,
+            &SandboxEvent::Assign {
+                caller_tenant: 1,
+                sandbox_id: 1,
+                node_id: 1,
+            },
+        )
+        .unwrap()
+        .state;
+        st = SandboxFsm::step(
+            &st,
+            &SandboxEvent::Assign {
+                caller_tenant: 2,
+                sandbox_id: 2,
+                node_id: 2,
+            },
+        )
+        .unwrap()
+        .state;
+        let f1 = st.sandboxes[&1].fence;
+        let f2 = st.sandboxes[&2].fence;
+
+        // Pause rejected while still Creating; EnterDormant rejected from Failed.
+        assert_eq!(
+            SandboxFsm::step(
+                &st,
+                &SandboxEvent::Pause {
+                    caller_tenant: 1,
+                    sandbox_id: 1,
+                    node_id: 1,
+                    fence: f1,
+                },
+            ),
+            Err(SandboxFsmError::IllegalTransition {
+                from: SandboxState::Creating,
+                to: SandboxState::Paused,
+            })
+        );
+        let mut failed_with_node = st.clone();
+        failed_with_node.sandboxes.get_mut(&1).unwrap().observed = SandboxState::Failed;
+        assert_eq!(
+            SandboxFsm::step(
+                &failed_with_node,
+                &SandboxEvent::EnterDormant {
+                    caller_tenant: 1,
+                    sandbox_id: 1,
+                    node_id: 1,
+                    fence: f1,
+                },
+            ),
+            Err(SandboxFsmError::IllegalTransition {
+                from: SandboxState::Failed,
+                to: SandboxState::Dormant,
+            })
+        );
+
+        // Start sb 2 then sb 1; starting sb 1 must keep sb 2's live VM intact!
+        st = SandboxFsm::step(
+            &st,
+            &SandboxEvent::NodeStarted {
+                sandbox_id: 2,
+                node_id: 2,
+                fence: f2,
+            },
+        )
+        .unwrap()
+        .state;
+        st = SandboxFsm::step(
+            &st,
+            &SandboxEvent::NodeStarted {
+                sandbox_id: 1,
+                node_id: 1,
+                fence: f1,
+            },
+        )
+        .unwrap()
+        .state;
+        assert!(st.live_vms.contains_key(&(1, 1)));
+        assert!(st.live_vms.contains_key(&(2, 2)));
+        assert!(SandboxFsm::check_invariants(&st).is_ok());
+
+        // Duplicate NodeStarted while already Running rejected; worker HWM replay rejected.
+        assert_eq!(
+            SandboxFsm::step(
+                &st,
+                &SandboxEvent::NodeStarted {
+                    sandbox_id: 1,
+                    node_id: 1,
+                    fence: f1,
+                },
+            ),
+            Err(SandboxFsmError::IllegalTransition {
+                from: SandboxState::Running,
+                to: SandboxState::Running,
+            })
+        );
+        let mut hwm_replay = st.clone();
+        hwm_replay.sandboxes.get_mut(&1).unwrap().observed = SandboxState::Creating;
+        assert_eq!(
+            SandboxFsm::step(
+                &hwm_replay,
+                &SandboxEvent::NodeStarted {
+                    sandbox_id: 1,
+                    node_id: 1,
+                    fence: f1,
+                },
+            ),
+            Err(SandboxFsmError::StaleFence {
+                expected: f1,
+                actual: f1,
+            })
+        );
+
+        // DormantFlushAndWake rejected while Running.
+        assert_eq!(
+            SandboxFsm::step(
+                &st,
+                &SandboxEvent::DormantFlushAndWake {
+                    caller_tenant: 1,
+                    sandbox_id: 1,
+                    node_id: 1,
+                    flush_succeeded: true,
+                },
+            ),
+            Err(SandboxFsmError::IllegalTransition {
+                from: SandboxState::Running,
+                to: SandboxState::Running,
+            })
+        );
+
+        // Pause -> EnterDormant rejected with CannotDormantWithDirtyRam.
+        let paused = SandboxFsm::step(
+            &st,
+            &SandboxEvent::Pause {
+                caller_tenant: 1,
+                sandbox_id: 1,
+                node_id: 1,
+                fence: f1,
+            },
+        )
+        .unwrap()
+        .state;
+        assert_eq!(
+            SandboxFsm::step(
+                &paused,
+                &SandboxEvent::EnterDormant {
+                    caller_tenant: 1,
+                    sandbox_id: 1,
+                    node_id: 1,
+                    fence: paused.sandboxes[&1].fence,
+                },
+            ),
+            Err(SandboxFsmError::CannotDormantWithDirtyRam)
+        );
+
+        // NodeRestart on node 1 fails Running sb 1 (and detaches vol 1), while leaving Paused sb untouched.
+        let restarted_running = SandboxFsm::step(&st, &SandboxEvent::NodeRestart { node_id: 1 })
+            .unwrap()
+            .state;
+        assert_eq!(
+            restarted_running.sandboxes[&1].observed,
+            SandboxState::Failed
+        );
+        assert_eq!(restarted_running.sandboxes[&1].attached_rw_volume, None);
+        assert_eq!(restarted_running.volumes[&1].1, None);
+        let mut paused_assigned = paused;
+        paused_assigned.sandboxes.get_mut(&1).unwrap().assigned_node = Some(1);
+        let restarted_paused =
+            SandboxFsm::step(&paused_assigned, &SandboxEvent::NodeRestart { node_id: 1 })
+                .unwrap()
+                .state;
+        assert_eq!(
+            restarted_paused.sandboxes[&1].observed,
+            SandboxState::Paused
+        );
+
+        // EnterDormant -> failed flush rejected -> successful flush wakes & keeps sb 2's live VM!
+        let dormant = SandboxFsm::step(
+            &st,
+            &SandboxEvent::EnterDormant {
+                caller_tenant: 1,
+                sandbox_id: 1,
+                node_id: 1,
+                fence: f1,
+            },
+        )
+        .unwrap()
+        .state;
+        assert_eq!(
+            SandboxFsm::step(
+                &dormant,
+                &SandboxEvent::DormantFlushAndWake {
+                    caller_tenant: 1,
+                    sandbox_id: 1,
+                    node_id: 1,
+                    flush_succeeded: false,
+                },
+            ),
+            Err(SandboxFsmError::DormantFlushRequired)
+        );
+        let woken = SandboxFsm::step(
+            &dormant,
+            &SandboxEvent::DormantFlushAndWake {
+                caller_tenant: 1,
+                sandbox_id: 1,
+                node_id: 1,
+                flush_succeeded: true,
+            },
+        )
+        .unwrap()
+        .state;
+        assert_eq!(woken.sandboxes[&1].observed, SandboxState::Running);
+        assert!(woken.live_vms.contains_key(&(1, 1)));
+        assert!(woken.live_vms.contains_key(&(2, 2)));
+
+        // Destroy succeeds once and rejects second Destroy with TerminalState.
+        let destroyed = SandboxFsm::step(
+            &woken,
+            &SandboxEvent::Destroy {
+                caller_tenant: 1,
+                sandbox_id: 1,
+            },
+        )
+        .unwrap()
+        .state;
+        assert_eq!(destroyed.sandboxes[&1].observed, SandboxState::Stopped);
+        assert_eq!(
+            SandboxFsm::step(
+                &destroyed,
+                &SandboxEvent::Destroy {
+                    caller_tenant: 1,
+                    sandbox_id: 1,
+                },
+            ),
+            Err(SandboxFsmError::TerminalState)
+        );
+
+        // Anti-vacuity checks on SandboxFsm::check_invariants.
+        let mut bad_stopped_vm = st.clone();
+        bad_stopped_vm.sandboxes.get_mut(&1).unwrap().observed = SandboxState::Stopped;
+        assert_eq!(
+            SandboxFsm::check_invariants(&bad_stopped_vm),
+            Err("NoLeakedVmOnTerminalSandbox")
+        );
+
+        let mut bad_failed_vm = st.clone();
+        bad_failed_vm.sandboxes.get_mut(&1).unwrap().observed = SandboxState::Failed;
+        assert_eq!(
+            SandboxFsm::check_invariants(&bad_failed_vm),
+            Err("NoLeakedVmOnTerminalSandbox")
+        );
+
+        let mut bad_vol_tenant = st.clone();
+        bad_vol_tenant.volumes.insert(1, (2, Some(1)));
+        assert!(SandboxFsm::check_invariants(&bad_vol_tenant).is_err());
+
+        let mut bad_vol_unattached = st;
+        bad_vol_unattached
+            .sandboxes
+            .get_mut(&1)
+            .unwrap()
+            .attached_rw_volume = None;
+        assert!(SandboxFsm::check_invariants(&bad_vol_unattached).is_err());
+    }
+
+    #[test]
+    fn exhaustive_bfs_idem_slot_fsm_prevents_livelock() {
+        use crate::fsm::PureStateMachine;
+
+        let report = bfs_verify::<IdemSlotFsm, _>(
+            IdemSlotState::Pending,
+            |_s| vec![IdemSlotEvent::Commit, IdemSlotEvent::DropGuard],
+            64,
+        )
+        .expect("IdemSlotFsm must satisfy all invariants");
+        assert!(!report.truncated);
+        assert_eq!(report.states_explored, 3);
+
+        // Wire encoding & fail-closed decoding.
+        assert_eq!(IdemSlotState::Pending.as_u8(), 0);
+        assert_eq!(IdemSlotState::Committed.as_u8(), 1);
+        assert_eq!(IdemSlotState::Aborted.as_u8(), 2);
+        assert_eq!(IdemSlotState::from_u8(0), IdemSlotState::Pending);
+        assert_eq!(IdemSlotState::from_u8(1), IdemSlotState::Committed);
+        assert_eq!(IdemSlotState::from_u8(2), IdemSlotState::Aborted);
+        assert_eq!(IdemSlotState::from_u8(99), IdemSlotState::Aborted);
+        assert!(!IdemSlotState::Pending.is_settled());
+        assert!(IdemSlotState::Committed.is_settled());
+        assert!(IdemSlotState::Aborted.is_settled());
+
+        // Commit path -> subsequent DropGuard is a no-op.
+        let committed = IdemSlotFsm::step(&IdemSlotState::Pending, &IdemSlotEvent::Commit).unwrap();
+        assert_eq!(committed.state, IdemSlotState::Committed);
+        assert_eq!(committed.effects, vec![IdemSlotEffect::PublishCommitted]);
+        let drop_after_commit =
+            IdemSlotFsm::step(&committed.state, &IdemSlotEvent::DropGuard).unwrap();
+        assert_eq!(drop_after_commit.state, IdemSlotState::Committed);
+        assert_eq!(drop_after_commit.effects, Vec::new());
+
+        // Early return / drop path -> publishes Aborted; repeated Commit/DropGuard stays Aborted.
+        let aborted =
+            IdemSlotFsm::step(&IdemSlotState::Pending, &IdemSlotEvent::DropGuard).unwrap();
+        assert_eq!(aborted.state, IdemSlotState::Aborted);
+        assert_eq!(
+            aborted.effects,
+            vec![IdemSlotEffect::RemoveAndPublishAborted]
+        );
+        let commit_after_abort = IdemSlotFsm::step(&aborted.state, &IdemSlotEvent::Commit).unwrap();
+        assert_eq!(commit_after_abort.state, IdemSlotState::Aborted);
+        assert_eq!(commit_after_abort.effects, Vec::new());
     }
 }

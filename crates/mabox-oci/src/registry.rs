@@ -10,6 +10,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use mabox_core::fsm::workspace::{
+    OciDigestError, validate_oci_sha256_digest, verify_oci_digest_match,
+};
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue, WWW_AUTHENTICATE};
 use reqwest::{Client, Response, StatusCode};
 use serde::Deserialize;
@@ -446,7 +449,7 @@ impl OciRegistryClient {
         })?;
         let computed = format!("sha256:{}", hex_encode(&Sha256::digest(&bytes)));
         if let Some(expected) = header_digest.as_deref()
-            && !expected.eq_ignore_ascii_case(&computed)
+            && verify_oci_digest_match(expected, &computed).is_err()
         {
             return Err(OciError::DigestMismatch {
                 expected: expected.to_owned(),
@@ -512,7 +515,7 @@ impl OciRegistryClient {
         drop(file);
 
         let actual = format!("sha256:{}", hex_encode(&hasher.finalize()));
-        if !actual.eq_ignore_ascii_case(digest) {
+        if verify_oci_digest_match(digest, &actual).is_err() {
             let _ = fs::remove_file(&temp_path);
             return Err(OciError::DigestMismatch {
                 expected: digest.to_owned(),
@@ -565,7 +568,7 @@ impl OciRegistryClient {
             .filter(|s| !s.is_empty())
         {
             if let crate::OciReferenceKind::Digest(pinned) = &image_ref.reference
-                && !digest.eq_ignore_ascii_case(pinned)
+                && verify_oci_digest_match(pinned, digest).is_err()
             {
                 return Err(OciError::DigestMismatch {
                     expected: pinned.clone(),
@@ -1114,20 +1117,19 @@ fn read_layout_blob(layout_dir: &Path, digest: &str) -> Result<Vec<u8>, OciError
 }
 
 fn parse_sha256_hex(digest: &str) -> Result<&str, OciError> {
-    let hex = digest.strip_prefix("sha256:").ok_or_else(|| {
-        OciError::InvalidReference(format!("expected sha256 digest, got {digest:?}"))
-    })?;
-    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(OciError::InvalidReference(format!(
-            "invalid sha256 digest {digest:?}"
-        )));
-    }
-    Ok(hex)
+    validate_oci_sha256_digest(digest).map_err(|err| match err {
+        OciDigestError::MissingSha256Prefix => {
+            OciError::InvalidReference(format!("expected sha256 digest, got {digest:?}"))
+        }
+        OciDigestError::InvalidSha256Hex | OciDigestError::DigestMismatch => {
+            OciError::InvalidReference(format!("invalid sha256 digest {digest:?}"))
+        }
+    })
 }
 
 fn verify_bytes_sha256(bytes: &[u8], expected: &str) -> Result<(), OciError> {
     let actual = format!("sha256:{}", hex_encode(&Sha256::digest(bytes)));
-    if !actual.eq_ignore_ascii_case(expected) {
+    if verify_oci_digest_match(expected, &actual).is_err() {
         return Err(OciError::DigestMismatch {
             expected: expected.to_owned(),
             actual,
@@ -1150,7 +1152,7 @@ fn verify_file_sha256(path: &Path, expected: &str) -> Result<u64, OciError> {
         total = total.saturating_add(n as u64);
     }
     let actual = format!("sha256:{}", hex_encode(&hasher.finalize()));
-    if !actual.eq_ignore_ascii_case(expected) {
+    if verify_oci_digest_match(expected, &actual).is_err() {
         return Err(OciError::DigestMismatch {
             expected: expected.to_owned(),
             actual,

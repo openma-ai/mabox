@@ -498,16 +498,30 @@ pub enum ReplicaHealthState {
 }
 
 impl ReplicaHealthState {
+    /// Projects this control-plane health state onto the pure Sans-I/O FVDD
+    /// [`mabox_core::fsm::service::PureReplicaHealth`].
+    #[must_use]
+    pub const fn as_fsm_health(self) -> mabox_core::fsm::service::PureReplicaHealth {
+        match self {
+            Self::Starting => mabox_core::fsm::service::PureReplicaHealth::Starting,
+            Self::Ready => mabox_core::fsm::service::PureReplicaHealth::Ready,
+            Self::Draining => mabox_core::fsm::service::PureReplicaHealth::Draining,
+            Self::Unhealthy => mabox_core::fsm::service::PureReplicaHealth::Unhealthy,
+            Self::Paused => mabox_core::fsm::service::PureReplicaHealth::Paused,
+            Self::Stopped => mabox_core::fsm::service::PureReplicaHealth::Stopped,
+        }
+    }
+
     /// Returns `true` when `mabox-edge-proxy` may route live requests to this replica.
     #[must_use]
     pub const fn is_routable(self) -> bool {
-        matches!(self, Self::Ready)
+        self.as_fsm_health().is_routable()
     }
 
     /// Returns `true` when the replica counts toward active/provisioning capacity.
     #[must_use]
     pub const fn is_active_capacity(self) -> bool {
-        matches!(self, Self::Starting | Self::Ready)
+        self.as_fsm_health().is_active_capacity()
     }
 }
 
@@ -647,7 +661,10 @@ impl ServiceDemandAggregator {
         let window = self.windows.entry(key).or_default();
         // Never allow client-supplied future timestamps to poison demand TTL or
         // stabilization history beyond authoritative server `now_unix_ms`.
-        report.observed_unix_ms = report.observed_unix_ms.min(now_unix_ms);
+        report.observed_unix_ms = mabox_core::fsm::service::clamp_observed_timestamp(
+            report.observed_unix_ms,
+            now_unix_ms,
+        );
         let entry_ts = now_unix_ms;
         window.by_edge.insert(report.edge_id.clone(), report);
 
@@ -665,33 +682,31 @@ impl ServiceDemandAggregator {
             total_queued = total_queued.saturating_add(u64::from(sample.queued));
         }
         let total_demand = total_inflight.saturating_add(total_queued);
-        let target_c = u64::from(scaling.target_concurrency.max(1));
-        let needed = if total_demand == 0 {
-            0
-        } else {
-            total_demand.div_ceil(target_c)
-        };
-        let raw_desired = u32::try_from(needed)
-            .unwrap_or(u32::MAX)
-            .clamp(scaling.min_replicas, scaling.max_replicas);
+        let raw_eval = mabox_core::fsm::service::evaluate_service_demand_scaling(
+            total_demand,
+            scaling.target_concurrency,
+            scaling.min_replicas,
+            scaling.max_replicas,
+            None,
+            current_active_replicas,
+        );
 
         // Record into sliding stabilization window and prune older samples.
-        window.history.push((entry_ts, raw_desired));
+        window
+            .history
+            .push((entry_ts, raw_eval.raw_desired_replicas));
         let stab_cutoff = now_unix_ms.saturating_sub(scaling.scale_down_stabilization_window_ms);
         window.history.retain(|(ts, _)| *ts >= stab_cutoff);
 
-        let window_max = window
-            .history
-            .iter()
-            .map(|(_, desired)| *desired)
-            .max()
-            .unwrap_or(raw_desired);
-        let stabilized_desired = raw_desired
-            .max(window_max)
-            .clamp(scaling.min_replicas, scaling.max_replicas);
-
-        let scale_up_delta = stabilized_desired.saturating_sub(current_active_replicas);
-        let drain_delta = current_active_replicas.saturating_sub(stabilized_desired);
+        let window_max = window.history.iter().map(|(_, desired)| *desired).max();
+        let outcome = mabox_core::fsm::service::evaluate_service_demand_scaling(
+            total_demand,
+            scaling.target_concurrency,
+            scaling.min_replicas,
+            scaling.max_replicas,
+            window_max,
+            current_active_replicas,
+        );
 
         ScaleReconcileDecision {
             revision_id,
@@ -699,12 +714,12 @@ impl ServiceDemandAggregator {
             total_inflight,
             total_queued,
             total_demand,
-            raw_desired_replicas: raw_desired,
-            stabilized_desired_replicas: stabilized_desired,
+            raw_desired_replicas: outcome.raw_desired_replicas,
+            stabilized_desired_replicas: outcome.stabilized_desired_replicas,
             current_ready_replicas,
             current_active_replicas,
-            scale_up_delta,
-            drain_delta,
+            scale_up_delta: outcome.scale_up_delta,
+            drain_delta: outcome.drain_delta,
         }
     }
 
@@ -743,31 +758,17 @@ impl ServiceDemandAggregator {
             total_queued = total_queued.saturating_add(u64::from(sample.queued));
         }
         let total_demand = total_inflight.saturating_add(total_queued);
-        let target_c = u64::from(scaling.target_concurrency.max(1));
-        let needed = if total_demand == 0 {
-            0
-        } else {
-            total_demand.div_ceil(target_c)
-        };
-        let min_r = effective_min_replicas.min(scaling.max_replicas);
-        let raw_desired = u32::try_from(needed)
-            .unwrap_or(u32::MAX)
-            .clamp(min_r, scaling.max_replicas);
-
         let stab_cutoff = now_unix_ms.saturating_sub(scaling.scale_down_stabilization_window_ms);
         window.history.retain(|(ts, _)| *ts >= stab_cutoff);
-        let window_max = window
-            .history
-            .iter()
-            .map(|(_, desired)| *desired)
-            .max()
-            .unwrap_or(raw_desired);
-        let stabilized_desired = raw_desired
-            .max(window_max)
-            .clamp(min_r, scaling.max_replicas);
-
-        let scale_up_delta = stabilized_desired.saturating_sub(current_active_replicas);
-        let drain_delta = current_active_replicas.saturating_sub(stabilized_desired);
+        let window_max = window.history.iter().map(|(_, desired)| *desired).max();
+        let outcome = mabox_core::fsm::service::evaluate_service_demand_scaling(
+            total_demand,
+            scaling.target_concurrency,
+            effective_min_replicas,
+            scaling.max_replicas,
+            window_max,
+            current_active_replicas,
+        );
 
         ScaleReconcileDecision {
             revision_id: revision_id.to_owned(),
@@ -775,12 +776,12 @@ impl ServiceDemandAggregator {
             total_inflight,
             total_queued,
             total_demand,
-            raw_desired_replicas: raw_desired,
-            stabilized_desired_replicas: stabilized_desired,
+            raw_desired_replicas: outcome.raw_desired_replicas,
+            stabilized_desired_replicas: outcome.stabilized_desired_replicas,
             current_ready_replicas,
             current_active_replicas,
-            scale_up_delta,
-            drain_delta,
+            scale_up_delta: outcome.scale_up_delta,
+            drain_delta: outcome.drain_delta,
         }
     }
 
@@ -1549,10 +1550,12 @@ impl ServiceRegistryHub {
                 if rep.health_state.is_active_capacity() {
                     active_count = active_count.saturating_add(1);
                 }
-                let should_destroy = (rep.health_state == ReplicaHealthState::Draining
-                    && now_unix_ms.saturating_sub(rep.last_active_unix_ms) >= drain_grace_ms)
-                    || (rep.health_state == ReplicaHealthState::Unhealthy
-                        && now_unix_ms.saturating_sub(rep.last_active_unix_ms) >= unhealthy_gc_ms);
+                let should_destroy = mabox_core::fsm::service::should_destroy_replica(
+                    rep.health_state.as_fsm_health(),
+                    now_unix_ms.saturating_sub(rep.last_active_unix_ms),
+                    drain_grace_ms,
+                    unhealthy_gc_ms,
+                );
                 if should_destroy {
                     plan.destroy.push(ReplicaDestroyAction {
                         tenant: rep.tenant.clone(),

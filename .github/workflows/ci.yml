@@ -37,6 +37,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@1.100.0
         with:
           components: clippy
@@ -46,6 +48,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y shellcheck
           shellcheck scripts/*.sh deploy/production/*.sh
+      - name: Run FVDD PR implicit-state radar
+        run: |
+          if [[ "${{ github.event_name }}" == "pull_request" && -n "${{ github.event.pull_request.base.sha }}" ]]; then
+            python3 scripts/fvdd_pr_radar.py --base "${{ github.event.pull_request.base.sha }}"
+          else
+            python3 scripts/fvdd_pr_radar.py
+          fi
       - run: scripts/ci.sh lint
 
   docs:

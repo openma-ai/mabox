@@ -9,6 +9,10 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mabox_control::observability::{LatencyHistogram, escape_prom_label};
+use mabox_core::fsm::PureStateMachine;
+use mabox_core::fsm::ublk_uffd::{
+    UblkGraphLeaseEffect, UblkGraphLeaseEvent, UblkGraphLeaseFsm, UblkGraphLeaseState,
+};
 use mabox_storage::{CheckpointManifest, Digest, LayerStore};
 
 use crate::UblkError;
@@ -319,6 +323,7 @@ struct GraphEntry {
     backend: Box<dyn SharedMemoryBackend>,
     cache: Arc<SharedPageCache>,
     leases: HashSet<String>,
+    fsm: UblkGraphLeaseState,
     created_unix_ms: u64,
 }
 
@@ -448,10 +453,30 @@ impl LeaseManager {
             let next_seq = guard.next_seq;
             let lease_id = format!("lease-{next_seq}-{}", &graph_digest[..12]);
             if let Some(entry) = guard.graphs.get_mut(&graph_digest) {
+                let outcome =
+                    UblkGraphLeaseFsm::step(&entry.fsm, &UblkGraphLeaseEvent::AcquireReuse)
+                        .map_err(|err| {
+                            UblkError::Backend(format!(
+                                "ublk graph lease fsm rejected reuse: {err:?}"
+                            ))
+                        })?;
+                mabox_core::invariant!(
+                    UblkGraphLeaseFsm::check_invariants(&outcome.state).is_ok(),
+                    "ublk graph lease invariant violated on reuse"
+                );
+                mabox_core::invariant!(
+                    outcome.effects == [UblkGraphLeaseEffect::ReuseExistingBackend],
+                    "ublk graph lease reuse must emit ReuseExistingBackend"
+                );
+                entry.fsm = outcome.state;
                 entry.leases.insert(lease_id.clone());
                 let backend_path = entry.backend.backend_path().to_path_buf();
                 let backend_kind = entry.backend.backend_kind().to_owned();
                 let refcount = entry.leases.len();
+                mabox_core::invariant!(
+                    usize::try_from(entry.fsm.active_leases) == Ok(refcount),
+                    "ublk graph lease refcount diverged from FSM state"
+                );
                 guard.next_seq = next_seq.saturating_add(1);
                 guard.leases.insert(
                     lease_id.clone(),
@@ -540,18 +565,43 @@ impl LeaseManager {
         let lease_id = format!("lease-{seq}-{}", &graph_digest[..12]);
 
         // Handle concurrent race where another thread registered the same `graph_digest`
-        // while we were initializing: drop our duplicate backend cleanly and reuse theirs!
-        let (backend_path, backend_kind, refcount, reused) =
-            if let Some(existing) = guard.graphs.get_mut(&graph_digest) {
+        // while we were initializing: drive state & teardown intent through `UblkGraphLeaseFsm`
+        // so duplicate backends shut down cleanly without ever unpinning live CAS pins.
+        let prev_fsm = guard
+            .graphs
+            .get(&graph_digest)
+            .map_or_else(UblkGraphLeaseState::idle, |existing| existing.fsm);
+        let outcome = UblkGraphLeaseFsm::step(&prev_fsm, &UblkGraphLeaseEvent::AcquireCommitted)
+            .map_err(|err| {
+                UblkError::Backend(format!("ublk graph lease fsm rejected acquire: {err:?}"))
+            })?;
+        mabox_core::invariant!(
+            UblkGraphLeaseFsm::check_invariants(&outcome.state).is_ok(),
+            "ublk graph lease invariant violated on acquire commit"
+        );
+        let (backend_path, backend_kind, refcount, reused) = match outcome.effects.as_slice() {
+            [UblkGraphLeaseEffect::ShutdownDuplicateBackendKeepPins] => {
                 backend.shutdown();
+                let existing = guard.graphs.get_mut(&graph_digest).ok_or_else(|| {
+                    UblkError::Backend(
+                        "active ublk graph entry missing after FSM commit".to_owned(),
+                    )
+                })?;
+                existing.fsm = outcome.state;
                 existing.leases.insert(lease_id.clone());
+                let refcount = existing.leases.len();
+                mabox_core::invariant!(
+                    usize::try_from(existing.fsm.active_leases) == Ok(refcount),
+                    "ublk graph lease refcount diverged from FSM state"
+                );
                 (
                     existing.backend.backend_path().to_path_buf(),
                     existing.backend.backend_kind().to_owned(),
-                    existing.leases.len(),
+                    refcount,
                     true,
                 )
-            } else {
+            }
+            [UblkGraphLeaseEffect::RegisterNewGraph] => {
                 let path = backend.backend_path().to_path_buf();
                 let kind = backend.backend_kind().to_owned();
                 let mut leases = HashSet::new();
@@ -563,11 +613,18 @@ impl LeaseManager {
                         backend,
                         cache,
                         leases,
+                        fsm: outcome.state,
                         created_unix_ms: now_ms,
                     },
                 );
                 (path, kind, 1, false)
-            };
+            }
+            other => {
+                return Err(UblkError::Backend(format!(
+                    "unexpected ublk graph lease acquire effects: {other:?}"
+                )));
+            }
+        };
 
         guard.leases.insert(
             lease_id.clone(),
@@ -637,15 +694,34 @@ impl LeaseManager {
             let Some(lease) = guard.leases.remove(lease_id) else {
                 return Err(UblkError::UnknownLease(lease_id.to_owned()));
             };
-            let remaining = if let Some(entry) = guard.graphs.get_mut(&lease.graph_digest) {
-                entry.leases.remove(lease_id);
-                entry.leases.len()
-            } else {
-                0
-            };
-            if remaining == 0
-                && let Some(entry) = guard.graphs.remove(&lease.graph_digest)
-            {
+            let (remaining, should_evict) =
+                if let Some(entry) = guard.graphs.get_mut(&lease.graph_digest) {
+                    let outcome =
+                        UblkGraphLeaseFsm::step(&entry.fsm, &UblkGraphLeaseEvent::ReleaseLease)
+                            .map_err(|err| {
+                                UblkError::Backend(format!(
+                                    "ublk graph lease fsm rejected release: {err:?}"
+                                ))
+                            })?;
+                    mabox_core::invariant!(
+                        UblkGraphLeaseFsm::check_invariants(&outcome.state).is_ok(),
+                        "ublk graph lease invariant violated on release"
+                    );
+                    entry.fsm = outcome.state;
+                    entry.leases.remove(lease_id);
+                    let remaining = entry.leases.len();
+                    mabox_core::invariant!(
+                        usize::try_from(entry.fsm.active_leases) == Ok(remaining),
+                        "ublk graph lease refcount diverged from FSM state"
+                    );
+                    let evict = outcome
+                        .effects
+                        .contains(&UblkGraphLeaseEffect::ShutdownBackendAndUnpinCas);
+                    (remaining, evict)
+                } else {
+                    (0, false)
+                };
+            if should_evict && let Some(entry) = guard.graphs.remove(&lease.graph_digest) {
                 evicted_backend = Some((entry.graph_digest, entry.backend));
             }
             remaining
@@ -776,7 +852,19 @@ impl LeaseManager {
             guard
                 .graphs
                 .drain()
-                .map(|(digest, entry)| (digest, entry.backend))
+                .filter_map(|(digest, entry)| {
+                    let outcome =
+                        UblkGraphLeaseFsm::step(&entry.fsm, &UblkGraphLeaseEvent::ForceShutdownAll)
+                            .ok()?;
+                    mabox_core::invariant!(
+                        UblkGraphLeaseFsm::check_invariants(&outcome.state).is_ok(),
+                        "ublk graph lease invariant violated on shutdown_all"
+                    );
+                    outcome
+                        .effects
+                        .contains(&UblkGraphLeaseEffect::ShutdownBackendAndUnpinCas)
+                        .then_some((digest, entry.backend))
+                })
                 .collect()
         };
         for (digest, mut backend) in drained {

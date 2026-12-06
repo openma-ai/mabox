@@ -847,7 +847,7 @@ impl AutoscalerState {
         let mut stuck_booting_nodes: HashSet<&str> = HashSet::new();
         for inst in &pool_instances {
             if !node_map.contains_key(inst.name.as_str()) {
-                let boot_started_ms = if inst.created_unix_ms > 0 {
+                let first_seen_ms = if inst.created_unix_ms > 0 {
                     inst.created_unix_ms
                 } else {
                     *self
@@ -855,7 +855,13 @@ impl AutoscalerState {
                         .entry(inst.name.clone())
                         .or_insert(now_unix_ms)
                 };
-                if now_unix_ms.saturating_sub(boot_started_ms) >= BOOT_GRACE_MS {
+                if mabox_core::fsm::rollout::evaluate_booting_vm_grace(
+                    inst.created_unix_ms,
+                    first_seen_ms,
+                    now_unix_ms,
+                    BOOT_GRACE_MS,
+                ) == mabox_core::fsm::rollout::BootingVmGrace::StuckPastGrace
+                {
                     // Broken booting VM exceeded boot grace without ever registering a
                     // heartbeat: stop counting it as phantom spare capacity so autoscaling
                     // can replace and terminate it instead of deadlocking.
@@ -1128,30 +1134,10 @@ impl AutoscalerState {
         for inst in &pool_instances {
             let node_view = node_map.get(inst.name.as_str()).copied();
             let is_booting = node_view.is_none();
-            if let Some(node) = node_view
-                && node.lifecycle_state == crate::NodeLifecycleState::Drained
-                && node.active_sandboxes == 0
-                && !protected_nodes.contains(inst.name.as_str())
-            {
-                immediately_drained.push(inst.name.clone());
-                self.idle_since_ms.remove(&inst.name);
-                continue;
-            }
-            if is_booting && stuck_booting_nodes.contains(inst.name.as_str()) {
-                let since = *self
-                    .idle_since_ms
-                    .entry(inst.name.clone())
-                    .or_insert(now_unix_ms);
-                let required_cooldown = policy.cooldown_ms_for_instance(&inst.name);
-                if !protected_nodes.contains(inst.name.as_str())
-                    && (pending_count > 0
-                        || scale_up_count > 0
-                        || now_unix_ms.saturating_sub(since) >= required_cooldown)
-                {
-                    stuck_booting_to_terminate.push(inst.name.clone());
-                }
-                continue;
-            }
+            let is_drained_and_empty = node_view.is_some_and(|node| {
+                node.lifecycle_state == crate::NodeLifecycleState::Drained
+                    && node.active_sandboxes == 0
+            });
             let (active_sandboxes, avail_cpu, avail_mem, avail_gpus, is_preempting) = node_view
                 .map_or_else(
                     || {
@@ -1186,27 +1172,58 @@ impl AutoscalerState {
                     },
                 );
 
-            if active_sandboxes == 0
-                && !protected_nodes.contains(inst.name.as_str())
-                && pending_count == 0
-                && scale_up_count == 0
-                && !trigger_rebalance
-                && !blocks_consolidation
-                && !is_preempting
-            {
-                let since = *self
+            let since_preview = self
+                .idle_since_ms
+                .get(&inst.name)
+                .copied()
+                .unwrap_or(now_unix_ms);
+            let required_cooldown = policy.cooldown_ms_for_instance(&inst.name);
+            let boot_grace_satisfied = !is_booting
+                || mabox_core::fsm::rollout::evaluate_booting_vm_grace(
+                    inst.created_unix_ms,
+                    since_preview,
+                    now_unix_ms,
+                    BOOT_GRACE_MS,
+                ) == mabox_core::fsm::rollout::BootingVmGrace::StuckPastGrace;
+
+            let eval = mabox_core::fsm::rollout::evaluate_node_scale_down(
+                mabox_core::fsm::rollout::AutoscalerNodeScaleDownInput {
+                    is_booting,
+                    is_stuck_booting: stuck_booting_nodes.contains(inst.name.as_str()),
+                    is_drained_and_empty,
+                    is_protected: protected_nodes.contains(inst.name.as_str()),
+                    active_sandboxes,
+                    pending_demand: pending_count > 0,
+                    scaling_up: scale_up_count > 0,
+                    trigger_rebalance,
+                    blocks_consolidation,
+                    is_preempting,
+                    idle_elapsed_ms: now_unix_ms.saturating_sub(since_preview),
+                    required_cooldown_ms: required_cooldown,
+                    boot_grace_satisfied,
+                },
+            );
+
+            let since = match eval.timer {
+                mabox_core::fsm::rollout::IdleTimerAction::StartOrKeep => *self
                     .idle_since_ms
                     .entry(inst.name.clone())
-                    .or_insert(now_unix_ms);
-                let required_cooldown = policy.cooldown_ms_for_instance(&inst.name);
-                let boot_grace_satisfied = if !is_booting {
-                    true
-                } else if inst.created_unix_ms > 0 {
-                    now_unix_ms.saturating_sub(inst.created_unix_ms) >= BOOT_GRACE_MS
-                } else {
-                    now_unix_ms.saturating_sub(since) >= BOOT_GRACE_MS
-                };
-                if boot_grace_satisfied && now_unix_ms.saturating_sub(since) >= required_cooldown {
+                    .or_insert(now_unix_ms),
+                mabox_core::fsm::rollout::IdleTimerAction::KeepExistingOnly => since_preview,
+                mabox_core::fsm::rollout::IdleTimerAction::Clear => {
+                    self.idle_since_ms.remove(&inst.name);
+                    now_unix_ms
+                }
+            };
+
+            match eval.decision {
+                mabox_core::fsm::rollout::AutoscalerNodeScaleDownDecision::ImmediatelyDrained => {
+                    immediately_drained.push(inst.name.clone());
+                }
+                mabox_core::fsm::rollout::AutoscalerNodeScaleDownDecision::StuckBootingReap => {
+                    stuck_booting_to_terminate.push(inst.name.clone());
+                }
+                mabox_core::fsm::rollout::AutoscalerNodeScaleDownDecision::IdleCooldownReady => {
                     // Prefer terminating burst/larger nodes before seed nodes when consolidating.
                     let is_seed_like = inst.name.contains("-seed-");
                     eligible_idle.push((
@@ -1218,11 +1235,7 @@ impl AutoscalerState {
                         avail_gpus,
                     ));
                 }
-            } else if !is_booting {
-                // Keep unregistered booting VMs' first-seen timestamp intact across
-                // `pending_count > 0` / `scale_up_count > 0` ticks so a broken VM cannot
-                // reset its own boot-grace clock and deadlock the cluster.
-                self.idle_since_ms.remove(&inst.name);
+                mabox_core::fsm::rollout::AutoscalerNodeScaleDownDecision::NotEligible => {}
             }
         }
 
@@ -1662,13 +1675,13 @@ impl AutoscalerState {
                     .entry(inst.name.clone())
                     .or_insert(now_unix_ms);
                 let required_cooldown = policy.cooldown_ms_for_instance(&inst.name);
-                let boot_grace_satisfied = if !is_booting {
-                    true
-                } else if inst.created_unix_ms > 0 {
-                    now_unix_ms.saturating_sub(inst.created_unix_ms) >= boot_grace_ms
-                } else {
-                    now_unix_ms.saturating_sub(since) >= boot_grace_ms
-                };
+                let boot_grace_satisfied = !is_booting
+                    || mabox_core::fsm::rollout::evaluate_booting_vm_grace(
+                        inst.created_unix_ms,
+                        since,
+                        now_unix_ms,
+                        boot_grace_ms,
+                    ) == mabox_core::fsm::rollout::BootingVmGrace::StuckPastGrace;
                 if boot_grace_satisfied && now_unix_ms.saturating_sub(since) >= required_cooldown {
                     eligible_idle.push((since, inst.name.clone()));
                 }

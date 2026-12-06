@@ -47,22 +47,21 @@ use crate::{
     ControlStoreRepository, CreateRequest, CreatedApiKey, DEFAULT_EGRESS_QUOTA_WINDOW_MS,
     DefragConfig, DefragExecutionReport, DesiredState, DirEntry, DisabledAuditStore,
     DisabledTenantStore, ExecRequest, ExecSignal, FileStore, GoldenSnapshotRef, IdempotencyKey,
-    JwtConfig, LsmStore, METERING_TELEMETRY_ACTION, MountKind, MountWriteMode, NetworkPolicy,
-    NodeCheckpointDeleteDispatch, NodeCommandKind, NodeEvent, NodeExecResult, NodeHeartbeatMetrics,
-    NodeId, NodeSpec, NodeTemplateBuildDispatch, NodeVolumeDeleteDispatch, NormalizedPostgresStore,
-    OperationKind, OperationListFilter, OperationLookup, OperationPhase, OutputStream,
-    PeerTlsIdentity, PersistedEdge, PostgresAuditStore, PostgresStore, PostgresTenantStore,
-    ProfileCatalog, RebalanceConfig, RebalanceExecutionReport, Role, RuntimeProfile, SandboxKey,
-    SandboxListFilter, SandboxPolicy, SandboxStateWire, SchedulerStrategy, SqliteAuditStore,
-    SqliteStore, SqliteTenantStore, TemplateBuildEvent, TemplateOciMetadata, TemplateRecord,
-    TemplateSpec, TemplateStatus, TenantQuotaLimits, TenantQuotaView, TenantRateLimiter,
-    TenantStore, TenantStoreMode, TlsServerOptions, VolumeAttachment, VolumeRecord, VolumeStatus,
-    VolumeSyncEvent, authorize_route, build_rustls_server_config, compute_tenant_quota_usage,
+    JwtConfig, LsmStore, METERING_TELEMETRY_ACTION, NetworkPolicy, NodeCheckpointDeleteDispatch,
+    NodeCommandKind, NodeEvent, NodeExecResult, NodeHeartbeatMetrics, NodeId, NodeSpec,
+    NodeTemplateBuildDispatch, NormalizedPostgresStore, OperationKind, OperationListFilter,
+    OperationLookup, OperationPhase, OutputStream, PeerTlsIdentity, PersistedEdge,
+    PostgresAuditStore, PostgresStore, PostgresTenantStore, ProfileCatalog, RebalanceConfig,
+    RebalanceExecutionReport, Role, RuntimeProfile, SandboxKey, SandboxListFilter, SandboxPolicy,
+    SandboxStateWire, SchedulerStrategy, SqliteAuditStore, SqliteStore, SqliteTenantStore,
+    TemplateBuildEvent, TemplateOciMetadata, TemplateRecord, TemplateSpec, TemplateStatus,
+    TenantQuotaLimits, TenantQuotaView, TenantRateLimiter, TenantStore, TenantStoreMode,
+    TlsServerOptions, authorize_route, build_rustls_server_config, compute_tenant_quota_usage,
     constant_time_eq, extract_peer_identity, generate_api_key, generate_sandbox_id,
     is_default_pool_id, normalize_pool_id, parse_bootstrap_api_keys, parse_operation_kind,
     parse_operation_phase, parse_sandbox_state_wire, resolve_checkpoint_remote_state,
     tenant_allocated_disk_mib, validate_checkpoint_id, validate_disk_size_mib,
-    validate_template_id, validate_volume_id, verify_api_key_against_records, verify_jwt_hs256,
+    validate_template_id, verify_api_key_against_records, verify_jwt_hs256,
 };
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
@@ -153,8 +152,6 @@ struct PollView<'a> {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     checkpoint_deletes: Vec<NodeCheckpointDeleteDispatch>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    volume_deletes: Vec<NodeVolumeDeleteDispatch>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     exec_signals: Vec<NodeExecSignalDispatch>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     data_rpcs: Vec<NodeDataRpcDispatch>,
@@ -169,7 +166,6 @@ pub struct TypedPollOutcome {
     pub execs: Vec<crate::NodeExecDispatch>,
     pub template_builds: Vec<NodeTemplateBuildDispatch>,
     pub checkpoint_deletes: Vec<NodeCheckpointDeleteDispatch>,
-    pub volume_deletes: Vec<NodeVolumeDeleteDispatch>,
     pub exec_signals: Vec<NodeExecSignalDispatch>,
     pub data_rpcs: Vec<NodeDataRpcDispatch>,
     pub artifact_prewarms: Vec<crate::NodeArtifactPrewarmDispatch>,
@@ -244,11 +240,6 @@ struct ArchiveTransferResponse {
     entries: u64,
 }
 
-#[derive(Serialize)]
-struct VolumesView {
-    volumes: Vec<VolumeRecord>,
-}
-
 #[derive(Debug, Deserialize)]
 struct CreateApiKeyRequest {
     #[serde(default)]
@@ -273,54 +264,6 @@ struct ApiKeysView {
 struct RevokeApiKeyResponse {
     revoked: bool,
     key: ApiKeyPublicView,
-}
-
-#[derive(Debug, Deserialize)]
-struct CreateVolumeRequest {
-    #[serde(default)]
-    tenant: Option<String>,
-    volume_id: String,
-    size_mib: u32,
-    #[serde(default = "crate::default_pool_id")]
-    pool: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct VolumeAttachRequest {
-    #[serde(default)]
-    tenant: Option<String>,
-    sandbox: String,
-    mount_path: String,
-    #[serde(default)]
-    read_only: bool,
-    #[serde(default)]
-    ephemeral: bool,
-    #[serde(default = "crate::default_pool_id")]
-    pool: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct VolumeDetachRequest {
-    #[serde(default)]
-    tenant: Option<String>,
-    sandbox: String,
-    #[serde(default)]
-    storage_digest: Option<String>,
-}
-
-#[derive(Serialize)]
-struct VolumeDeleteResponse {
-    deleted: bool,
-    status: &'static str,
-    volume: VolumeRecord,
-}
-
-#[derive(Debug, Deserialize)]
-struct VolumeEventEnvelope {
-    #[serde(flatten)]
-    event: VolumeSyncEvent,
-    #[serde(default)]
-    registration_token: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1393,7 +1336,6 @@ struct ServerRuntime {
     op_notifiers: LockFreeMap<String, Arc<Notify>>,
     template_notifiers: LockFreeMap<(String, String), Arc<Notify>>,
     checkpoint_notifiers: LockFreeMap<(String, String, String), Arc<Notify>>,
-    volume_notifiers: LockFreeMap<(String, String), Arc<Notify>>,
     edges: LockFreeMap<String, PersistedEdge>,
     autoscaler_inflight: tokio::sync::Mutex<()>,
     rate_limiter: TenantRateLimiter,
@@ -1430,7 +1372,6 @@ impl Default for ServerRuntime {
             op_notifiers: LockFreeMap::new(),
             template_notifiers: LockFreeMap::new(),
             checkpoint_notifiers: LockFreeMap::new(),
-            volume_notifiers: LockFreeMap::new(),
             edges: LockFreeMap::new(),
             autoscaler_inflight: tokio::sync::Mutex::new(()),
             rate_limiter: TenantRateLimiter::new(0, None),
@@ -1613,25 +1554,6 @@ impl ServerRuntime {
         }
     }
 
-    fn volume_notifier(&self, tenant: &str, volume_id: &str) -> Arc<Notify> {
-        let key = (tenant.to_owned(), volume_id.to_owned());
-        let guard = self.volume_notifiers.pin();
-        if let Some(existing) = guard.get(&key) {
-            return Arc::clone(existing);
-        }
-        let fresh = Arc::new(Notify::new());
-        match guard.try_insert(key, Arc::clone(&fresh)) {
-            Ok(_) => fresh,
-            Err(occupied) => Arc::clone(occupied.current),
-        }
-    }
-
-    fn notify_volume(&self, tenant: &str, volume_id: &str) {
-        let key = (tenant.to_owned(), volume_id.to_owned());
-        if let Some(notify) = self.volume_notifiers.pin().remove(&key) {
-            notify.notify_waiters();
-        }
-    }
     fn should_persist_heartbeat(
         &self,
         node_id: &str,
@@ -1883,9 +1805,6 @@ impl ServerRuntime {
             notify.notify_waiters();
         }
         for notify in self.checkpoint_notifiers.pin().values() {
-            notify.notify_waiters();
-        }
-        for notify in self.volume_notifiers.pin().values() {
             notify.notify_waiters();
         }
     }
@@ -2863,8 +2782,8 @@ impl ControlServer {
     }
 
     /// Executes a typed in-process node poll returning pending lifecycle
-    /// commands, guest exec dispatches, claimed template builds, checkpoint
-    /// deletions, and volume deletions for GC reclaim.
+    /// commands, guest exec dispatches, claimed template builds, and checkpoint
+    /// deletions for GC reclaim.
     ///
     /// # Errors
     ///
@@ -2947,21 +2866,6 @@ impl ControlServer {
     ) -> Result<crate::SandboxRecord, ControlError> {
         let key = make_key(tenant, sandbox)?;
         self.repo.get_public_sandbox(&key).await
-    }
-
-    /// Commits a worker [`VolumeSyncEvent`] directly in-process and wakes
-    /// any `?wait_ms=` waiters on `/v1/volumes/{volume_id}`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ControlError`] if persistence fails.
-    pub async fn apply_volume_event_typed(
-        &self,
-        event: &VolumeSyncEvent,
-    ) -> Result<Option<VolumeRecord>, ControlError> {
-        let updated = self.repo.apply_volume_event(event).await?;
-        self.runtime.notify_volume(&event.tenant, &event.volume_id);
-        Ok(updated)
     }
 
     /// Commits a worker [`CheckpointDeleteEvent`] directly in-process and wakes
@@ -5580,62 +5484,6 @@ impl ControlServer {
                 };
             }
         }
-        if method == "GET" && route_path == "/v1/volumes" {
-            let tenant = match principal
-                .resolve_list_tenant(parse_query_string(query, "tenant").as_deref())
-            {
-                Ok(t) => t,
-                Err(err) => return HttpResponse::error(err.status_code(), err.message()),
-            };
-            return match self.repo.list_volumes(tenant.as_deref()).await {
-                Ok(volumes) => HttpResponse::json(200, VolumesView { volumes }),
-                Err(error) => error_response(error),
-            };
-        }
-        if method == "POST" && route_path == "/v1/volumes" {
-            return self.handle_create_volume_async(body, &principal).await;
-        }
-        if method == "POST" && route_path == "/v1/volumes/event" {
-            return self.handle_volume_event_async(body, peer_tls).await;
-        }
-        if let Some(rest) = route_path.strip_prefix("/v1/volumes/") {
-            if let Some(volume_id) = rest.strip_suffix("/attach")
-                && !volume_id.is_empty()
-                && !volume_id.contains('/')
-                && method == "POST"
-            {
-                return self
-                    .handle_attach_volume_async(volume_id, body, &principal)
-                    .await;
-            }
-            if let Some(volume_id) = rest.strip_suffix("/detach")
-                && !volume_id.is_empty()
-                && !volume_id.contains('/')
-                && method == "POST"
-            {
-                return self
-                    .handle_detach_volume_async(volume_id, body, &principal)
-                    .await;
-            }
-            if !rest.is_empty() && !rest.contains('/') {
-                let tenant = match principal
-                    .resolve_tenant(parse_query_string(query, "tenant").as_deref())
-                {
-                    Ok(t) => t,
-                    Err(err) => return HttpResponse::error(err.status_code(), err.message()),
-                };
-                if method == "GET" {
-                    return self
-                        .handle_get_volume_async(&tenant, rest, parse_wait_ms(query))
-                        .await;
-                }
-                if method == "DELETE" {
-                    return self
-                        .handle_delete_volume_async(&tenant, rest, parse_wait_ms(query))
-                        .await;
-                }
-            }
-        }
         if method == "GET" && route_path == "/v1/ingress/service-route" {
             return self.handle_get_service_route(query, &principal);
         }
@@ -7421,345 +7269,6 @@ impl ControlServer {
         }
     }
 
-    async fn handle_create_volume_async(
-        &self,
-        body: &[u8],
-        principal: &AuthPrincipal,
-    ) -> HttpResponse {
-        let req = match serde_json::from_slice::<CreateVolumeRequest>(body) {
-            Ok(req) => req,
-            Err(error) => {
-                return HttpResponse::error(400, format!("invalid volume request: {error}"));
-            }
-        };
-        let tenant = match principal.resolve_tenant(req.tenant.as_deref()) {
-            Ok(t) => t,
-            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
-        };
-        if let Err(error) = validate_volume_id(&req.volume_id) {
-            return error_response(error);
-        }
-        if let Err(error) = validate_disk_size_mib(req.size_mib) {
-            return error_response(error);
-        }
-        if let Some(max_disk) = self.config.max_disk_size_mib
-            && req.size_mib > max_disk
-        {
-            return HttpResponse::error(
-                400,
-                format!(
-                    "requested volume size_mib {} exceeds configured ceiling {max_disk}",
-                    req.size_mib
-                ),
-            );
-        }
-        if self.config.max_tenant_disk_mib.is_some()
-            || self.config.max_storage_bytes_per_tenant.is_some()
-        {
-            let state = match self.repo.load_state().await {
-                Ok(state) => state,
-                Err(error) => return error_response(ControlError::Store(error)),
-            };
-            if self.config.max_tenant_disk_mib.is_some() {
-                let allocated = tenant_allocated_disk_mib(&state, &tenant);
-                if let Err(error) =
-                    self.config
-                        .check_tenant_disk_quota(&tenant, allocated, u64::from(req.size_mib))
-                {
-                    return error_response(error);
-                }
-            }
-            if let Some(limit) = self.config.max_storage_bytes_per_tenant {
-                let usage = compute_tenant_quota_usage(
-                    &state,
-                    &tenant,
-                    unix_now_ms(),
-                    self.config.egress_quota_window_ms,
-                );
-                let requested_bytes = u64::from(req.size_mib).saturating_mul(1024 * 1024);
-                if usage.storage_bytes.saturating_add(requested_bytes) > limit {
-                    return HttpResponse::error(
-                        429,
-                        format!(
-                            "tenant {tenant} storage quota exceeded: used {} bytes + requested {requested_bytes} bytes exceeds limit {limit} bytes",
-                            usage.storage_bytes
-                        ),
-                    );
-                }
-            }
-        }
-        let now_unix_ms = unix_now_ms();
-        let record = VolumeRecord {
-            tenant,
-            volume_id: req.volume_id,
-            size_mib: req.size_mib,
-            pool: normalize_pool_id(&req.pool).to_owned(),
-            status: VolumeStatus::Available,
-            storage_digest: None,
-            attachments: Vec::new(),
-            created_unix_ms: now_unix_ms,
-            updated_unix_ms: now_unix_ms,
-            error: None,
-        };
-        match self.repo.create_volume(&record).await {
-            Ok(created) => HttpResponse::json(201, &created),
-            Err(error) => error_response(error),
-        }
-    }
-
-    async fn handle_get_volume_async(
-        &self,
-        tenant: &str,
-        volume_id: &str,
-        wait_ms: u64,
-    ) -> HttpResponse {
-        if let Err(error) = validate_volume_id(volume_id) {
-            return error_response(error);
-        }
-        let initial = match self.repo.get_volume(tenant, volume_id).await {
-            Ok(Some(record)) => record,
-            Ok(None) => return HttpResponse::error(404, "volume not found"),
-            Err(error) => return error_response(error),
-        };
-        if wait_ms == 0 || initial.status != VolumeStatus::Deleting {
-            return HttpResponse::json(200, &initial);
-        }
-        let deadline =
-            tokio::time::Instant::now() + Duration::from_millis(wait_ms.min(MAX_LONG_POLL_WAIT_MS));
-        let notify = self.runtime.volume_notifier(tenant, volume_id);
-        loop {
-            let notified = notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            match self.repo.get_volume(tenant, volume_id).await {
-                Ok(None) => {
-                    return HttpResponse::json(
-                        200,
-                        VolumeDeleteResponse {
-                            deleted: true,
-                            status: "deleted",
-                            volume: initial,
-                        },
-                    );
-                }
-                Ok(Some(current)) if current.status != VolumeStatus::Deleting => {
-                    return HttpResponse::json(200, &current);
-                }
-                Ok(Some(current)) => {
-                    if tokio::time::Instant::now() >= deadline {
-                        return HttpResponse::json(200, &current);
-                    }
-                    tokio::select! {
-                        () = notified => {}
-                        () = tokio::time::sleep_until(deadline) => {
-                            return match self.repo.get_volume(tenant, volume_id).await {
-                                Ok(None) => HttpResponse::json(
-                                    200,
-                                    VolumeDeleteResponse {
-                                        deleted: true,
-                                        status: "deleted",
-                                        volume: initial,
-                                    },
-                                ),
-                                Ok(Some(final_vol)) => HttpResponse::json(200, &final_vol),
-                                Err(error) => error_response(error),
-                            };
-                        }
-                    }
-                }
-                Err(error) => return error_response(error),
-            }
-        }
-    }
-
-    async fn handle_attach_volume_async(
-        &self,
-        volume_id: &str,
-        body: &[u8],
-        principal: &AuthPrincipal,
-    ) -> HttpResponse {
-        let req = match serde_json::from_slice::<VolumeAttachRequest>(body) {
-            Ok(req) => req,
-            Err(error) => {
-                return HttpResponse::error(400, format!("invalid volume attach request: {error}"));
-            }
-        };
-        let tenant = match principal.resolve_tenant(req.tenant.as_deref()) {
-            Ok(t) => t,
-            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
-        };
-        let now_unix_ms = unix_now_ms();
-        let attachment = VolumeAttachment {
-            sandbox: req.sandbox,
-            mount_path: req.mount_path,
-            read_only: req.read_only,
-            ephemeral: req.ephemeral,
-            attached_unix_ms: now_unix_ms,
-        };
-        match self
-            .repo
-            .attach_volume(&tenant, volume_id, &attachment, &req.pool, now_unix_ms)
-            .await
-        {
-            Ok(updated) => HttpResponse::json(200, &updated),
-            Err(error) => error_response(error),
-        }
-    }
-
-    async fn handle_detach_volume_async(
-        &self,
-        volume_id: &str,
-        body: &[u8],
-        principal: &AuthPrincipal,
-    ) -> HttpResponse {
-        let req = match serde_json::from_slice::<VolumeDetachRequest>(body) {
-            Ok(req) => req,
-            Err(error) => {
-                return HttpResponse::error(400, format!("invalid volume detach request: {error}"));
-            }
-        };
-        let tenant = match principal.resolve_tenant(req.tenant.as_deref()) {
-            Ok(t) => t,
-            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
-        };
-        match self
-            .repo
-            .detach_volume(
-                &tenant,
-                volume_id,
-                &req.sandbox,
-                req.storage_digest.as_deref(),
-                unix_now_ms(),
-            )
-            .await
-        {
-            Ok(updated) => HttpResponse::json(200, &updated),
-            Err(error) => error_response(error),
-        }
-    }
-
-    async fn handle_delete_volume_async(
-        &self,
-        tenant: &str,
-        volume_id: &str,
-        wait_ms: u64,
-    ) -> HttpResponse {
-        if let Err(error) = validate_volume_id(volume_id) {
-            return error_response(error);
-        }
-        let marking = match self
-            .repo
-            .request_delete_volume(tenant, volume_id, unix_now_ms())
-            .await
-        {
-            Ok(record) => record,
-            Err(error) => return error_response(error),
-        };
-        self.runtime.notify_all_nodes();
-        if wait_ms > 0 {
-            let deadline = tokio::time::Instant::now()
-                + Duration::from_millis(wait_ms.min(MAX_LONG_POLL_WAIT_MS));
-            let notify = self.runtime.volume_notifier(tenant, volume_id);
-            loop {
-                let notified = notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                match self.repo.get_volume(tenant, volume_id).await {
-                    Ok(None) => {
-                        return HttpResponse::json(
-                            200,
-                            VolumeDeleteResponse {
-                                deleted: true,
-                                status: "deleted",
-                                volume: marking,
-                            },
-                        );
-                    }
-                    Ok(Some(current)) => {
-                        if tokio::time::Instant::now() >= deadline {
-                            return HttpResponse::json(
-                                202,
-                                VolumeDeleteResponse {
-                                    deleted: false,
-                                    status: "deleting",
-                                    volume: current,
-                                },
-                            );
-                        }
-                        tokio::select! {
-                            () = notified => {}
-                            () = tokio::time::sleep_until(deadline) => {
-                                return match self.repo.get_volume(tenant, volume_id).await {
-                                    Ok(None) => HttpResponse::json(
-                                        200,
-                                        VolumeDeleteResponse {
-                                            deleted: true,
-                                            status: "deleted",
-                                            volume: marking,
-                                        },
-                                    ),
-                                    Ok(Some(current)) => HttpResponse::json(
-                                        202,
-                                        VolumeDeleteResponse {
-                                            deleted: false,
-                                            status: "deleting",
-                                            volume: current,
-                                        },
-                                    ),
-                                    Err(error) => error_response(error),
-                                };
-                            }
-                        }
-                    }
-                    Err(error) => return error_response(error),
-                }
-            }
-        }
-        HttpResponse::json(
-            202,
-            VolumeDeleteResponse {
-                deleted: false,
-                status: "deleting",
-                volume: marking,
-            },
-        )
-    }
-
-    async fn handle_volume_event_async(
-        &self,
-        body: &[u8],
-        peer_tls: Option<&PeerTlsIdentity>,
-    ) -> HttpResponse {
-        let envelope = match serde_json::from_slice::<VolumeEventEnvelope>(body) {
-            Ok(env) => env,
-            Err(error) => {
-                return HttpResponse::error(400, format!("invalid volume event: {error}"));
-            }
-        };
-        if let Err((status, msg)) = self.config.node_auth_valid(
-            envelope.registration_token.as_deref(),
-            peer_tls,
-            Some(envelope.event.node_id.as_str()),
-        ) {
-            return HttpResponse::error(status, msg);
-        }
-        match self.repo.apply_volume_event(&envelope.event).await {
-            Ok(updated) => {
-                self.runtime
-                    .notify_volume(&envelope.event.tenant, &envelope.event.volume_id);
-                HttpResponse::json(
-                    200,
-                    serde_json::json!({
-                        "accepted": true,
-                        "deleted": envelope.event.deleted,
-                        "volume": updated,
-                    }),
-                )
-            }
-            Err(error) => error_response(error),
-        }
-    }
-
     async fn handle_agent_token_async(
         &self,
         body: &[u8],
@@ -8695,7 +8204,6 @@ fn is_worker_route(method: &str, route_path: &str) -> bool {
                 | "/v1/templates/event"
                 | "/v1/checkpoints/event"
                 | "/v1/checkpoints/durability"
-                | "/v1/volumes/event"
                 | "/v1/edge/heartbeat"
         ))
         || (method == "POST"
@@ -10568,7 +10076,6 @@ async fn dispatch_repository_async(
                                 edge_tunnel_addrs,
                                 template_builds: out.template_builds,
                                 checkpoint_deletes: out.checkpoint_deletes,
-                                volume_deletes: out.volume_deletes,
                                 exec_signals: out.exec_signals,
                                 data_rpcs: out.data_rpcs,
                                 artifact_prewarms: out.artifact_prewarms,
@@ -10861,87 +10368,29 @@ async fn command_repository_async(
                     u64::from(requested_disk_mib),
                 )?;
             }
-            // Hydrate and attach any persistent volumes referenced by the sandbox
-            // policy before persisting the sandbox record. Roll back attachments on
-            // failure so no dangling volume lock is left behind.
-            let mut attached_volumes: Vec<String> = Vec::new();
-            for mount in &mut policy.mounts {
-                if mount.kind != MountKind::Volume {
-                    continue;
-                }
-                let Some(volume) = repo.get_volume(&tenant, &mount.source).await? else {
-                    for vol_id in &attached_volumes {
-                        let _ = repo
-                            .detach_volume(&tenant, vol_id, &sandbox, None, now_unix_ms)
-                            .await;
-                    }
-                    return Err(ControlError::InvalidSpec(format!(
-                        "volume {} not found",
-                        mount.source
-                    )));
-                };
-                mount.volume_size_mib = Some(volume.size_mib);
-                mount.volume_digest.clone_from(&volume.storage_digest);
-                let attachment = VolumeAttachment {
-                    sandbox: sandbox.clone(),
-                    mount_path: mount.mount_path.clone(),
-                    read_only: mount.read_only || mount.write_mode == MountWriteMode::ReadOnly,
-                    ephemeral: !mount.read_only && mount.write_mode == MountWriteMode::Ephemeral,
-                    attached_unix_ms: now_unix_ms,
-                };
-                if let Err(error) = repo
-                    .attach_volume(
-                        &tenant,
-                        &mount.source,
-                        &attachment,
-                        &policy.pool,
-                        now_unix_ms,
-                    )
-                    .await
-                {
-                    for vol_id in &attached_volumes {
-                        let _ = repo
-                            .detach_volume(&tenant, vol_id, &sandbox, None, now_unix_ms)
-                            .await;
-                    }
-                    return Err(error);
-                }
-                attached_volumes.push(mount.source.clone());
-            }
             let request = CreateRequest {
                 key: make_key(&tenant, &sandbox)?,
                 spec: spec.to_spec()?,
                 idempotency_key: IdempotencyKey::new(idempotency_key)?,
                 now_unix_ms,
             };
-            match repo.create_with_policy(&request, &policy).await {
-                Ok(op) => {
-                    if let Some(tmpl) = resolved_template.as_ref() {
-                        let _ = runtime.template_heat.record_launch(
-                            &tmpl.tenant,
-                            &tmpl.template_id,
-                            now_unix_ms,
-                        );
-                        maybe_auto_prewarm_template_async(
-                            repo,
-                            runtime,
-                            tmpl,
-                            now_unix_ms,
-                            "auto_hot_heat",
-                        )
-                        .await;
-                    }
-                    Ok(HttpResponse::json(200, OperationView::from_operation(&op)))
-                }
-                Err(error) => {
-                    for vol_id in &attached_volumes {
-                        let _ = repo
-                            .detach_volume(&tenant, vol_id, &sandbox, None, now_unix_ms)
-                            .await;
-                    }
-                    Err(error)
-                }
+            let op = repo.create_with_policy(&request, &policy).await?;
+            if let Some(tmpl) = resolved_template.as_ref() {
+                let _ = runtime.template_heat.record_launch(
+                    &tmpl.tenant,
+                    &tmpl.template_id,
+                    now_unix_ms,
+                );
+                maybe_auto_prewarm_template_async(
+                    repo,
+                    runtime,
+                    tmpl,
+                    now_unix_ms,
+                    "auto_hot_heat",
+                )
+                .await;
             }
+            Ok(HttpResponse::json(200, OperationView::from_operation(&op)))
         }
         CommandRequest::Heartbeat {
             node_id,
@@ -11977,7 +11426,6 @@ async fn poll_repository_async(
                 .local_checkpoint_cleanups
                 .drain_for_node(node.as_str()),
         );
-        let volume_deletes = repo.pending_volume_deletes(&pool, 8).await?;
         runtime.record_db_poll_completed(node.as_str());
         let exec_signals = runtime.exec_signals.drain_for_node(node.as_str());
         let data_rpcs = runtime.data_rpcs.drain_for_node(node.as_str());
@@ -11987,7 +11435,6 @@ async fn poll_repository_async(
             execs,
             template_builds,
             checkpoint_deletes,
-            volume_deletes,
             exec_signals,
             data_rpcs,
             artifact_prewarms,
@@ -12042,7 +11489,6 @@ async fn poll_repository_async(
                 .local_checkpoint_cleanups
                 .drain_for_node(node.as_str()),
         );
-        let volume_deletes = repo.pending_volume_deletes(&pool, 8).await?;
         runtime.record_db_poll_completed(node.as_str());
         let exec_signals = runtime.exec_signals.drain_for_node(node.as_str());
         let data_rpcs = runtime.data_rpcs.drain_for_node(node.as_str());
@@ -12051,7 +11497,6 @@ async fn poll_repository_async(
             || !execs.is_empty()
             || !template_builds.is_empty()
             || !checkpoint_deletes.is_empty()
-            || !volume_deletes.is_empty()
             || !exec_signals.is_empty()
             || !data_rpcs.is_empty()
             || !artifact_prewarms.is_empty()
@@ -12061,7 +11506,6 @@ async fn poll_repository_async(
                 execs,
                 template_builds,
                 checkpoint_deletes,
-                volume_deletes,
                 exec_signals,
                 data_rpcs,
                 artifact_prewarms,
@@ -12106,7 +11550,6 @@ async fn poll_repository_async(
         .claim_pending_template_builds(node.as_str(), &pool, 1, unix_now_ms())
         .await?;
     let checkpoint_deletes = repo.pending_checkpoint_deletes(&pool, 8).await?;
-    let volume_deletes = repo.pending_volume_deletes(&pool, 8).await?;
     runtime.record_db_poll_completed(node.as_str());
     let exec_signals = runtime.exec_signals.drain_for_node(node.as_str());
     let data_rpcs = runtime.data_rpcs.drain_for_node(node.as_str());
@@ -12116,7 +11559,6 @@ async fn poll_repository_async(
         execs,
         template_builds,
         checkpoint_deletes,
-        volume_deletes,
         exec_signals,
         data_rpcs,
         artifact_prewarms,
@@ -12344,9 +11786,7 @@ fn error_response(error: impl std::fmt::Display) -> HttpResponse {
         || message.contains("does not support required runtime compatibility class")
     {
         409
-    } else if (message.starts_with("node ") && message.ends_with(" was not found"))
-        || (message.contains("volume ") && message.ends_with(" not found"))
-    {
+    } else if message.starts_with("node ") && message.ends_with(" was not found") {
         404
     } else if message.contains("control store") {
         500
@@ -16155,13 +15595,13 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::too_many_lines)]
-    async fn persistent_volumes_http_api_disk_quotas_exclusivity_and_gc_wakeup() {
+    async fn sandbox_disk_sizing_and_tenant_disk_quota() {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
         let store_path = std::env::temp_dir().join(format!(
-            "mabox-volumes-http-{}-{stamp}.db",
+            "mabox-disk-quota-http-{}-{stamp}.db",
             std::process::id()
         ));
         let mut config = super::ServerConfig::from_mode(false, None);
@@ -16180,57 +15620,35 @@ mod tests {
             .expect("sqlite server"),
         );
 
-        // Register a worker node so polling works.
-        let poll_reg = serde_json::to_vec(&serde_json::json!({
-            "node_id": "node-vol-1",
-            "capacity_cpu": 4,
-            "capacity_memory_mib": 4096,
-            "now_unix_ms": 200_000
-        }))
-        .expect("poll json");
-        assert_eq!(
-            server
-                .dispatch_async("POST", "/v1/node/poll", None, &poll_reg)
-                .await
-                .status,
-            200
-        );
-
-        // 1. Provision a 512 MiB persistent volume; ceiling > 2048 MiB rejected.
+        // 1. Sandbox exceeding max_disk_size_mib (2048 MiB) -> 400.
         let over_ceiling = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
             "tenant": "acme",
-            "volume_id": "vol-huge",
-            "size_mib": 4096
+            "sandbox": "sb-huge",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "disk_size_mib": 4096,
+                "renewal_window_ms": 30_000
+            },
+            "idempotency_key": "disk-sb-huge",
+            "now_unix_ms": 200_050
         }))
         .expect("json");
         assert_eq!(
             server
-                .dispatch_async("POST", "/v1/volumes", None, &over_ceiling)
+                .dispatch_async("POST", "/v1/command", None, &over_ceiling)
                 .await
                 .status,
             400
         );
 
-        let create_vol = serde_json::to_vec(&serde_json::json!({
-            "tenant": "acme",
-            "volume_id": "vol-shared",
-            "size_mib": 512
-        }))
-        .expect("json");
-        let vol_resp = server
-            .dispatch_async("POST", "/v1/volumes", None, &create_vol)
-            .await;
-        assert_eq!(vol_resp.status, 201);
-        let vol_json: serde_json::Value = serde_json::from_slice(&vol_resp.body).expect("vol json");
-        assert_eq!(vol_json["status"], "available");
-        assert_eq!(vol_json["size_mib"], 512);
-
-        // 2. Create sandbox requesting 1024 MiB disk + RW mount of vol-shared ->
-        // total tenant disk = 512 (vol) + 1024 (sb) = 1536 == quota limit -> succeeds!
+        // 2. Sandbox requesting 1024 MiB disk succeeds within 1536 MiB tenant quota.
         let create_sb1 = serde_json::to_vec(&serde_json::json!({
             "op": "create",
             "tenant": "acme",
-            "sandbox": "sb-vol-1",
+            "sandbox": "sb-disk-1",
             "spec": {
                 "image_ref": "/rootfs.ext4",
                 "vcpu_count": 1,
@@ -16238,16 +15656,7 @@ mod tests {
                 "disk_size_mib": 1024,
                 "renewal_window_ms": 30_000
             },
-            "policy": {
-                "mounts": [{
-                    "name": "data",
-                    "source": "vol-shared",
-                    "mount_path": "/data",
-                    "read_only": false,
-                    "kind": "volume"
-                }]
-            },
-            "idempotency_key": "vol-sb1-create",
+            "idempotency_key": "disk-sb1-create",
             "now_unix_ms": 200_100
         }))
         .expect("json");
@@ -16257,12 +15666,31 @@ mod tests {
         assert_eq!(sb1_resp.status, 200);
         let sb1_json: serde_json::Value = serde_json::from_slice(&sb1_resp.body).expect("sb1");
         assert_eq!(sb1_json["sandbox"]["policy"]["disk_size_mib"], 1024);
+
+        // 3. Second sandbox using default 512 MiB fits exactly (1024 + 512 == 1536),
+        //    third sandbox exceeds 1536 MiB quota -> 400!
+        let create_sb2 = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "acme",
+            "sandbox": "sb-disk-2",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "renewal_window_ms": 30_000
+            },
+            "idempotency_key": "disk-sb2-create",
+            "now_unix_ms": 200_120
+        }))
+        .expect("json");
         assert_eq!(
-            sb1_json["sandbox"]["policy"]["mounts"][0]["volume_size_mib"],
-            512
+            server
+                .dispatch_async("POST", "/v1/command", None, &create_sb2)
+                .await
+                .status,
+            200
         );
 
-        // 3. Another sandbox exceeding tenant disk quota (512 default) -> 400!
         let create_quota_fail = serde_json::to_vec(&serde_json::json!({
             "op": "create",
             "tenant": "acme",
@@ -16273,7 +15701,7 @@ mod tests {
                 "memory_mib": 256,
                 "renewal_window_ms": 30_000
             },
-            "idempotency_key": "vol-quota-fail",
+            "idempotency_key": "disk-quota-fail",
             "now_unix_ms": 200_150
         }))
         .expect("json");
@@ -16282,186 +15710,6 @@ mod tests {
             .await;
         assert_eq!(quota_resp.status, 400);
         assert!(String::from_utf8_lossy(&quota_resp.body).contains("disk quota exceeded"));
-
-        // 4. Deleting attached volume -> 409 Conflict!
-        assert_eq!(
-            server
-                .dispatch_async("DELETE", "/v1/volumes/vol-shared?tenant=acme", None, b"")
-                .await
-                .status,
-            409
-        );
-
-        // 5. Explicit second attach on vol-shared while sb-vol-1 holds RW -> 409 Conflict!
-        let attach_conflict = serde_json::to_vec(&serde_json::json!({
-            "tenant": "acme",
-            "sandbox": "sb-other",
-            "mount_path": "/data",
-            "read_only": true
-        }))
-        .expect("json");
-        assert_eq!(
-            server
-                .dispatch_async(
-                    "POST",
-                    "/v1/volumes/vol-shared/attach",
-                    None,
-                    &attach_conflict
-                )
-                .await
-                .status,
-            409
-        );
-
-        // 6. Worker reports synced digest, then sandbox stops -> auto-detach!
-        let sync_ev = serde_json::to_vec(&serde_json::json!({
-            "tenant": "acme",
-            "volume_id": "vol-shared",
-            "node_id": "node-vol-1",
-            "storage_digest": "d".repeat(64),
-            "deleted": false,
-            "at_unix_ms": 200_200
-        }))
-        .expect("json");
-        assert_eq!(
-            server
-                .dispatch_async("POST", "/v1/volumes/event", None, &sync_ev)
-                .await
-                .status,
-            200
-        );
-        let detach_body = serde_json::to_vec(&serde_json::json!({
-            "tenant": "acme",
-            "sandbox": "sb-vol-1"
-        }))
-        .expect("json");
-        let detach_resp = server
-            .dispatch_async("POST", "/v1/volumes/vol-shared/detach", None, &detach_body)
-            .await;
-        assert_eq!(detach_resp.status, 200);
-        // Stop sb-vol-1 via assign + destroy so sb-vol-1 no longer pins vol-shared.
-        let assign_sb1 = serde_json::to_vec(&serde_json::json!({
-            "op": "assign",
-            "tenant": "acme",
-            "sandbox": "sb-vol-1",
-            "node_id": "node-vol-1",
-            "expected_revision": 1,
-            "idempotency_key": "vol-sb1-assign"
-        }))
-        .expect("json");
-        let assign_resp = server
-            .dispatch_async("POST", "/v1/command", None, &assign_sb1)
-            .await;
-        assert_eq!(assign_resp.status, 200);
-        let assign_json: serde_json::Value =
-            serde_json::from_slice(&assign_resp.body).expect("assign json");
-        let running_ev = serde_json::to_vec(&serde_json::json!({
-            "tenant": "acme",
-            "sandbox": "sb-vol-1",
-            "event": {
-                "operation_id": assign_json["operation_id"],
-                "sandbox": "sb-vol-1",
-                "observed": "Running",
-                "generation": assign_json["generation"],
-                "fence_token": assign_json["fence_token"]
-            }
-        }))
-        .expect("json");
-        assert_eq!(
-            server
-                .dispatch_async("POST", "/v1/event", None, &running_ev)
-                .await
-                .status,
-            200
-        );
-        let destroy_sb1 = serde_json::to_vec(&serde_json::json!({
-            "op": "destroy",
-            "tenant": "acme",
-            "sandbox": "sb-vol-1",
-            "expected_revision": 3,
-            "idempotency_key": "vol-sb1-destroy"
-        }))
-        .expect("json");
-        let destroy_resp = server
-            .dispatch_async("POST", "/v1/command", None, &destroy_sb1)
-            .await;
-        assert_eq!(destroy_resp.status, 200);
-        let destroy_json: serde_json::Value =
-            serde_json::from_slice(&destroy_resp.body).expect("destroy json");
-        let stopped_ev = serde_json::to_vec(&serde_json::json!({
-            "tenant": "acme",
-            "sandbox": "sb-vol-1",
-            "event": {
-                "operation_id": destroy_json["operation_id"],
-                "sandbox": "sb-vol-1",
-                "observed": "Stopped",
-                "generation": destroy_json["sandbox"]["runtime_generation"],
-                "fence_token": destroy_json["sandbox"]["fence_token"]
-            }
-        }))
-        .expect("json");
-        assert_eq!(
-            server
-                .dispatch_async("POST", "/v1/event", None, &stopped_ev)
-                .await
-                .status,
-            200
-        );
-
-        // 7. Now DELETE /v1/volumes/vol-shared -> 202 Deleting, poll returns volume_deletes,
-        // and POST /v1/volumes/event wakes ?wait_ms= waiters!
-        let del_resp = server
-            .dispatch_async("DELETE", "/v1/volumes/vol-shared?tenant=acme", None, b"")
-            .await;
-        assert_eq!(del_resp.status, 202);
-        let poll_after = server
-            .dispatch_async("POST", "/v1/node/poll", None, &poll_reg)
-            .await;
-        assert_eq!(poll_after.status, 200);
-        let poll_json: serde_json::Value =
-            serde_json::from_slice(&poll_after.body).expect("poll json");
-        assert_eq!(poll_json["volume_deletes"][0]["volume_id"], "vol-shared");
-
-        let server_bg = Arc::clone(&server);
-        let waiter = tokio::spawn(async move {
-            server_bg
-                .dispatch_async(
-                    "GET",
-                    "/v1/volumes/vol-shared?tenant=acme&wait_ms=3000",
-                    None,
-                    b"",
-                )
-                .await
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-        let del_ev = serde_json::to_vec(&serde_json::json!({
-            "tenant": "acme",
-            "volume_id": "vol-shared",
-            "node_id": "node-vol-1",
-            "deleted": true,
-            "at_unix_ms": 200_500
-        }))
-        .expect("json");
-        assert_eq!(
-            server
-                .dispatch_async("POST", "/v1/volumes/event", None, &del_ev)
-                .await
-                .status,
-            200
-        );
-        let wait_resp = waiter.await.expect("waiter");
-        assert_eq!(wait_resp.status, 200);
-        let wait_json: serde_json::Value =
-            serde_json::from_slice(&wait_resp.body).expect("wait json");
-        assert_eq!(wait_json["deleted"], true);
-
-        assert_eq!(
-            server
-                .dispatch_async("GET", "/v1/volumes/vol-shared?tenant=acme", None, b"")
-                .await
-                .status,
-            404
-        );
 
         drop(server);
         let _ = std::fs::remove_file(&store_path);
@@ -16666,35 +15914,51 @@ mod tests {
         assert!(!list_keys_text.contains("key_hash"));
         assert!(!list_keys_text.contains("plaintext_token"));
 
-        // 3. Tenant role: can create sandbox/volume in own tenant, auto-binds omitted tenant,
+        // 3. Tenant role: can create sandbox in own tenant, auto-binds omitted tenant,
         //    and fails closed with 403 on cross-tenant or admin routes.
-        let vol_omitted_tenant = serde_json::to_vec(&serde_json::json!({
-            "volume_id": "vol-acme-1",
-            "size_mib": 128
+        let sb_omitted_tenant = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "sandbox": "sb-acme-1",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "renewal_window_ms": 1000
+            },
+            "idempotency_key": "acme-create-1",
+            "now_unix_ms": 1_000
         }))
         .expect("json");
-        let vol_resp = server
+        let sb_resp = server
             .dispatch_async(
                 "POST",
-                "/v1/volumes",
+                "/v1/command",
                 Some(&acme_tenant_tok),
-                &vol_omitted_tenant,
+                &sb_omitted_tenant,
             )
             .await;
-        assert_eq!(vol_resp.status, 201);
-        let vol_json: serde_json::Value = serde_json::from_slice(&vol_resp.body).expect("json");
-        assert_eq!(vol_json["tenant"], "acme");
+        assert_eq!(sb_resp.status, 200);
+        let sb_json: serde_json::Value = serde_json::from_slice(&sb_resp.body).expect("json");
+        assert_eq!(sb_json["sandbox"]["tenant"], "acme");
 
-        // Cross-tenant volume creation -> 403 Forbidden.
-        let vol_cross = serde_json::to_vec(&serde_json::json!({
+        // Cross-tenant sandbox creation -> 403 Forbidden.
+        let sb_cross = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
             "tenant": "beta",
-            "volume_id": "vol-evil",
-            "size_mib": 128
+            "sandbox": "sb-evil",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "renewal_window_ms": 1000
+            },
+            "idempotency_key": "evil-create-1",
+            "now_unix_ms": 1_000
         }))
         .expect("json");
         assert_eq!(
             server
-                .dispatch_async("POST", "/v1/volumes", Some(&acme_tenant_tok), &vol_cross)
+                .dispatch_async("POST", "/v1/command", Some(&acme_tenant_tok), &sb_cross)
                 .await
                 .status,
             403
@@ -16776,7 +16040,7 @@ mod tests {
             200
         );
 
-        // 4. Builder role: templates allowed in acme, sandbox/volume mutations rejected (403).
+        // 4. Builder role: templates allowed in acme, sandbox mutations rejected (403).
         let tmpl_req = serde_json::to_vec(&serde_json::json!({
             "template_id": "py-builder-1",
             "build": false,
@@ -16792,9 +16056,9 @@ mod tests {
             server
                 .dispatch_async(
                     "POST",
-                    "/v1/volumes",
+                    "/v1/command",
                     Some(&acme_builder_tok),
-                    &vol_omitted_tenant
+                    &sb_omitted_tenant
                 )
                 .await
                 .status,
@@ -16811,14 +16075,19 @@ mod tests {
         // 5. ReadOnly role: GET and op="get" succeed; mutations fail with 403.
         assert_eq!(
             server
-                .dispatch_async("GET", "/v1/volumes", Some(&acme_ro_tok), b"")
+                .dispatch_async("GET", "/v1/checkpoints", Some(&acme_ro_tok), b"")
                 .await
                 .status,
             200
         );
         assert_eq!(
             server
-                .dispatch_async("GET", "/v1/volumes?tenant=beta", Some(&acme_ro_tok), b"")
+                .dispatch_async(
+                    "GET",
+                    "/v1/checkpoints?tenant=beta",
+                    Some(&acme_ro_tok),
+                    b""
+                )
                 .await
                 .status,
             403
@@ -16827,9 +16096,9 @@ mod tests {
             server
                 .dispatch_async(
                     "POST",
-                    "/v1/volumes",
+                    "/v1/command",
                     Some(&acme_ro_tok),
-                    &vol_omitted_tenant
+                    &sb_omitted_tenant
                 )
                 .await
                 .status,
@@ -16874,7 +16143,7 @@ mod tests {
         assert_eq!(revoke.status, 200);
         assert_eq!(
             server
-                .dispatch_async("GET", "/v1/volumes", Some(&acme_tenant_tok), b"")
+                .dispatch_async("GET", "/v1/checkpoints", Some(&acme_tenant_tok), b"")
                 .await
                 .status,
             401
@@ -16934,35 +16203,7 @@ mod tests {
             202
         );
 
-        // 2. Storage bytes quota: 64 MiB succeeds (201); +128 MiB exceeds 128 MiB ceiling (429).
-        let vol1 = serde_json::to_vec(&serde_json::json!({
-            "tenant": "acme",
-            "volume_id": "v1",
-            "size_mib": 64
-        }))
-        .expect("json");
-        assert_eq!(
-            server
-                .dispatch_async("POST", "/v1/volumes", None, &vol1)
-                .await
-                .status,
-            201
-        );
-        let vol2 = serde_json::to_vec(&serde_json::json!({
-            "tenant": "acme",
-            "volume_id": "v2",
-            "size_mib": 128
-        }))
-        .expect("json");
-        assert_eq!(
-            server
-                .dispatch_async("POST", "/v1/volumes", None, &vol2)
-                .await
-                .status,
-            429
-        );
-
-        // 3. GET /v1/quotas reports live usage + configured limits.
+        // 2. GET /v1/quotas reports live usage + configured limits.
         let quotas_resp = server
             .dispatch_async("GET", "/v1/quotas?tenant=acme", None, b"")
             .await;
@@ -16971,7 +16212,7 @@ mod tests {
             serde_json::from_slice(&quotas_resp.body).expect("quotas json");
         assert_eq!(quotas_json["tenant"], "acme");
         assert_eq!(quotas_json["usage"]["concurrent_builds"], 1);
-        assert_eq!(quotas_json["usage"]["storage_bytes"], 64 * 1024 * 1024);
+        assert_eq!(quotas_json["usage"]["storage_bytes"], 0);
         assert_eq!(quotas_json["limits"]["max_concurrent_builds"], 1);
         assert_eq!(
             quotas_json["limits"]["max_storage_bytes"],

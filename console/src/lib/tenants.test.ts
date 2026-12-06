@@ -20,7 +20,7 @@ describe("optional multi-tenant visibility", () => {
     expect(isMultiTenantVisible("off", "acme-ai", ["default", "acme-ai"])).toBe(false);
   });
 
-  it("collects distinct sorted tenants across sandboxes, templates, volumes, checkpoints, and audits", () => {
+  it("collects distinct sorted tenants across sandboxes, templates, checkpoints, and audits", () => {
     const state = {
       version: 1,
       revision: 1,
@@ -29,7 +29,6 @@ describe("optional multi-tenant visibility", () => {
       nodes: [],
       audit_events: [{ tenant: "team-a" }],
       templates: [{ tenant: "team-b" }],
-      volumes: [{ tenant: "default" }],
       checkpoints: [{ tenant: "team-c" }],
     } as unknown as ControlState;
 

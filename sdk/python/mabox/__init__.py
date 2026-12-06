@@ -51,11 +51,9 @@ from .sandbox import (
     AsyncCheckpoint,
     AsyncMaboxClient,
     AsyncSandbox,
-    AsyncVolume,
     Checkpoint,
     MaboxClient,
     Sandbox,
-    Volume,
 )
 from .template import Template
 from .tools import AgentTool, to_anthropic_tools, to_mcp_tools, to_openai_tools
@@ -77,7 +75,6 @@ __all__ = [
     "AsyncSandbox",
     "AsyncSandboxFS",
     "AsyncServicesClient",
-    "AsyncVolume",
     "Checkpoint",
     "CommandProfile",
     "DEFAULT_FORWARD_ENV_KEYS",
@@ -105,7 +102,6 @@ __all__ = [
     "ServicesClient",
     "ShimRequest",
     "Template",
-    "Volume",
     "XCRUN_SUBTOOLS",
     "allow_all_network",
     "allow_hosts",

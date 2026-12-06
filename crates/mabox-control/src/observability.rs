@@ -1197,9 +1197,6 @@ pub fn normalize_http_route(raw_path: &str) -> String {
         ["v1", "snapshots"] => "/v1/snapshots".to_owned(),
         ["v1", "snapshots", _] => "/v1/snapshots/:id".to_owned(),
         ["v1", "snapshots", _, sub] => format!("/v1/snapshots/:id/{sub}"),
-        ["v1", "volumes"] => "/v1/volumes".to_owned(),
-        ["v1", "volumes", _] => "/v1/volumes/:id".to_owned(),
-        ["v1", "volumes", _, sub] => format!("/v1/volumes/:id/{sub}"),
         ["v1", "templates"] => "/v1/templates".to_owned(),
         ["v1", "templates", _] => "/v1/templates/:id".to_owned(),
         ["v1", "templates", _, sub] => format!("/v1/templates/:id/{sub}"),
@@ -1220,7 +1217,6 @@ pub struct ControlStateMetricsSnapshot {
     pub operations_by_phase: BTreeMap<String, u64>,
     pub templates_total: u64,
     pub checkpoints_total: u64,
-    pub volumes_total: u64,
 }
 
 impl ControlStateMetricsSnapshot {
@@ -1230,7 +1226,6 @@ impl ControlStateMetricsSnapshot {
         let mut out = Self {
             templates_total: u64::try_from(state.templates.len()).unwrap_or(0),
             checkpoints_total: u64::try_from(state.checkpoints.len()).unwrap_or(0),
-            volumes_total: u64::try_from(state.volumes.len()).unwrap_or(0),
             ..Self::default()
         };
         for sb in &state.sandboxes {
@@ -1602,13 +1597,6 @@ impl ControlMetrics {
                 "mabox_control_checkpoints_total {}",
                 snap.checkpoints_total
             );
-
-            let _ = writeln!(
-                out,
-                "# HELP mabox_control_volumes_total Current number of registered volumes."
-            );
-            let _ = writeln!(out, "# TYPE mabox_control_volumes_total gauge");
-            let _ = writeln!(out, "mabox_control_volumes_total {}", snap.volumes_total);
         }
 
         let _ = writeln!(

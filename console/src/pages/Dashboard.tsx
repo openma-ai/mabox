@@ -51,12 +51,6 @@ export function Dashboard() {
     refetchInterval: poll,
   });
 
-  const volumesQuery = useQuery({
-    queryKey: ["volumes", settings.endpoint, settings.token, settings.tenant],
-    queryFn: ({ signal }) => maboxApi.listVolumes(settings.tenant || undefined, signal),
-    refetchInterval: poll,
-  });
-
   const checkpointsQuery = useQuery({
     queryKey: ["checkpoints", settings.endpoint, settings.token, settings.tenant],
     queryFn: ({ signal }) =>
@@ -87,9 +81,8 @@ export function Dashboard() {
   const schedulableNodes = nodes.filter((n) => n.schedulable);
   const templates = templatesQuery.data ?? [];
   const readyTemplates = templates.filter((t) => t.status === "ready");
-  const volumes = volumesQuery.data ?? [];
-  const attachedVolumes = volumes.filter((v) => v.status === "attached");
   const checkpoints = checkpointsQuery.data ?? [];
+  const activeCheckpoints = checkpoints.filter((c) => c.status === "active");
 
   const totalCapCpu = nodes.reduce((sum, n) => sum + n.capacity_cpu, 0);
   const totalAllocCpu = nodes.reduce((sum, n) => sum + n.allocated_cpu, 0);
@@ -173,10 +166,10 @@ export function Dashboard() {
               onClick={() => navigate("/templates")}
             />
             <KpiCard
-              label="Persistent volumes"
-              value={volumesQuery.isLoading ? undefined : volumes.length}
-              sub={volumesQuery.data ? `${attachedVolumes.length} attached` : undefined}
-              onClick={() => navigate("/volumes")}
+              label="Checkpoints"
+              value={checkpointsQuery.isLoading ? undefined : checkpoints.length}
+              sub={checkpointsQuery.data ? `${activeCheckpoints.length} active` : undefined}
+              onClick={() => navigate("/checkpoints")}
             />
           </>
         }
@@ -201,14 +194,6 @@ export function Dashboard() {
               <strong>
                 {formatMiB(totalAllocMem)} / {totalCapMem ? formatMiB(totalCapMem) : "–"}
               </strong>
-            </button>
-            <button
-              type="button"
-              className="console-secondary-stat cursor-pointer"
-              onClick={() => navigate("/checkpoints")}
-            >
-              <span>Checkpoints</span>
-              <strong>{checkpoints.length}</strong>
             </button>
             <button
               type="button"

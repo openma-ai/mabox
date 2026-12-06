@@ -202,7 +202,7 @@ pub enum RuntimeCapability {
    - 三者共享同一份 OCI 镜像、完整 Linux POSIX ABI、`mabox-edge-proxy` 与 `mabox-proxy` 安全模型，向上升档语义 100% 兼容：
      - **创建/调度期**：按能力需求（如请求 `fork` / `MemoryCheckpoint` 自动升 `MicroVm`）、租户风控门禁（无内网授权的 `Container` 请求自动升 `UserKernel`/`MicroVm`）与池容量溢出（`fallback_pools`）自动选档；
      - **Service 运行期**：通过发布更高隔离等级的新副本 + `mabox-edge-proxy` 平滑切流与旧副本排空，实现零停机在线升档；
-     - **物理边界**：运行中的活进程不可跨异构引擎热迁内存（仅同引擎之间如 `Firecracker ↔ Firecracker`、`gVisor ↔ gVisor` 可带内存热迁）；带持久卷的工作负载可通过挂载同一 `Volume` 实现“保数据、重拉进程”的跨级升级。
+     - **物理边界**：运行中的活进程不可跨异构引擎热迁内存（仅同引擎之间如 `Firecracker ↔ Firecracker`、`gVisor ↔ gVisor` 可带内存热迁）；需要跨级保留磁盘状态的工作负载可通过 `Checkpoint`（`RestoreMode::Disk`）或外置 `ObjectStore` 实现“保数据、重拉进程”的跨级升级。
 2. **Isolate 函数跑道（Wasm / JS）— 仅做同制品嵌套安全加固，不混升为通用 Linux**：
    - `Isolate` 与 Linux OCI 制品契约不同，**不做**“半路把 `Isolate` 变身成完整 Linux”的隐式切换（避免引入 `just-bash` 假 shell 或 FUSE 同步语义割裂）；
    - 当 `Isolate` 工作负载触发高安全/防侧信道策略时，仅支持**同制品嵌套加固升档**：将同一份 `.wasm` / JS bundle 自动调度到运行在 `MicroVm`（或 `UserKernel`）内部的托管 `wasmtime` / `workerd` 运行时，用户代码与 HTTP 契约零改动、跨租户获得硬件级隔离。
@@ -450,4 +450,4 @@ pub enum RuntimeCapability {
 - 不引入 `just-bash` 伪 shell 或基于用户态 FUSE 的跨层同步“Computer”抽象；
 - 不支持在公网不可信多租户之间共享裸容器内核或共享单一 V8 进程；
 - 不在生产工作节点引入 `dockerd`、`containerd` 或 `BuildKit` 守护进程；
-- 不在本 ADR 阶段内自研分布式边缘数据库（类似 D1/KV），业务状态通过标准外置数据库、对象存储或现有 `mabox` Durable Volumes 承载。
+- 不在本 ADR 阶段内自研分布式边缘数据库（类似 D1/KV），业务状态通过标准外置数据库、对象存储或沙箱本地 rootfs `Checkpoint` 承载。

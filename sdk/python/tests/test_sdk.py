@@ -14,7 +14,6 @@ from urllib.parse import parse_qs, urlsplit
 from mabox import (
     AsyncMaboxClient,
     AsyncSandbox,
-    AsyncVolume,
     ExecError,
     MaboxApiError,
     MaboxClient,
@@ -22,7 +21,6 @@ from mabox import (
     Sandbox,
     Secret,
     Template,
-    Volume,
     allow_all_network,
     allow_hosts,
     build_policy_wire,
@@ -42,7 +40,6 @@ class MockState:
         self.recorded: List[Tuple[str, str, Any]] = []
         self.sandboxes: Dict[str, Dict[str, Any]] = {}
         self.templates: Dict[str, Dict[str, Any]] = {}
-        self.volumes: Dict[str, Dict[str, Any]] = {}
         self.checkpoints: Dict[str, Dict[str, Any]] = {}
         self.api_keys: Dict[str, Dict[str, Any]] = {}
         self.fs_store: Dict[str, bytes] = {}
@@ -448,43 +445,6 @@ def start_mock_server(state: MockState) -> Tuple[ThreadingHTTPServer, str]:
                 self._send_json(200, cp)
                 return
 
-            # Volumes CRUD
-            if path == "/v1/volumes" and method == "POST":
-                vid = str(body_json["volume_id"])
-                rec = {
-                    "tenant": body_json["tenant"],
-                    "volume_id": vid,
-                    "size_mib": body_json["size_mib"],
-                    "pool": body_json.get("pool", "default"),
-                    "status": "available",
-                    "attachments": [],
-                    "created_unix_ms": 1_700_000_000_000,
-                    "updated_unix_ms": 1_700_000_000_000,
-                }
-                with state.lock:
-                    state.volumes[vid] = rec
-                self._send_json(200, rec)
-                return
-
-            if path == "/v1/volumes" and method == "GET":
-                with state.lock:
-                    self._send_json(200, {"volumes": list(state.volumes.values())})
-                return
-
-            if path.startswith("/v1/volumes/"):
-                vid = path[len("/v1/volumes/") :]
-                with state.lock:
-                    vol = state.volumes.get(vid)
-                    if not vol:
-                        self._send_json(404, {"error": "volume not found"})
-                        return
-                    if method == "DELETE":
-                        state.volumes.pop(vid, None)
-                        self._send_json(200, {"deleted": True, "status": "deleted", "volume": vol})
-                        return
-                self._send_json(200, vol)
-                return
-
             # Multi-tenant API keys & Quotas
             if path == "/v1/keys" and method == "POST":
                 kid = body_json.get("key_id") or "key-py-1"
@@ -858,7 +818,6 @@ class TestPythonSdk(unittest.TestCase):
             mounts={
                 "/workspace": Mount.memory(),
                 "/repo": Mount.shadow("/artifacts/repo.ext4", hide=[".env", ".git/hooks"]),
-                "/data": Mount.volume("vol-1"),
             },
             labels={"env": "prod", "team": "agents"},
         )
@@ -868,10 +827,9 @@ class TestPythonSdk(unittest.TestCase):
         self.assertEqual(wire["network"]["default_egress"], "Deny")
         self.assertEqual(wire["network"]["allowed_hosts"], ["api.github.com", "*.pypi.org"])
         self.assertEqual(wire["labels"], {"env": "prod", "team": "agents"})
-        self.assertEqual(len(wire["mounts"]), 3)
+        self.assertEqual(len(wire["mounts"]), 2)
         self.assertEqual(wire["mounts"][1]["kind"], "shadow")
         self.assertEqual(wire["mounts"][1]["hide_paths"], [".env", ".git/hooks"])
-        self.assertEqual(wire["mounts"][2]["kind"], "volume")
 
         tap = tap_network(
             rules=[net_rule(cidr="140.82.112.0/20", protocol="tcp", port=22)],
@@ -989,7 +947,7 @@ class TestPythonSdk(unittest.TestCase):
                 self.assertEqual(len(ops_page["operations"]), 1)
                 self.assertIsNotNone(ops_page["next_cursor"])
 
-                # 9) Templates, Volumes, API Keys, Quotas, Preview URLs
+                # 9) Templates, API Keys, Quotas, Preview URLs
                 built = (
                     Template.from_image("python:3.12-slim")
                     .run_cmd("pip install httpx")
@@ -1006,11 +964,6 @@ class TestPythonSdk(unittest.TestCase):
                     "py-tmpl",
                 )
                 Template.delete("py-tmpl", endpoint=endpoint, token="test-tok", tenant="acme")
-
-                vol = Volume.create("vol-py", size_mib=2048, endpoint=endpoint, token="test-tok", tenant="acme")
-                self.assertEqual(vol.mount().kind, "volume")
-                self.assertEqual(len(Volume.list(endpoint=endpoint, token="test-tok", tenant="acme")), 1)
-                self.assertTrue(vol.delete()["deleted"])
 
                 created_key = sb.client.create_api_key(tenant="acme", role="tenant", key_id="k-py")
                 self.assertEqual(created_key["key"]["key_id"], "k-py")
@@ -1114,12 +1067,6 @@ class TestPythonSdk(unittest.TestCase):
                         1,
                     )
                     await Template.adelete("alpine-async", endpoint=endpoint, token="test-tok", tenant="acme")
-
-                    vol = await AsyncVolume.create(
-                        "vol-async", size_mib=512, endpoint=endpoint, token="test-tok", tenant="acme"
-                    )
-                    self.assertEqual(vol.id, "vol-async")
-                    self.assertTrue((await vol.delete())["deleted"])
 
                     page = await sb.client.list_sandboxes(tenant="acme", labels={"env": "staging"})
                     self.assertEqual(page["sandboxes"][0]["sandbox"], "sb-async")

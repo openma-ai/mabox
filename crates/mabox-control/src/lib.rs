@@ -48,7 +48,6 @@ pub mod templates;
 pub mod tenant_store;
 pub mod tls;
 pub mod vfs;
-pub mod volumes;
 pub use audit_store::{
     AuditStore, AuditStoreMode, ControlRepoAuditAdapter, DisabledAuditStore, PostgresAuditStore,
     SqliteAuditStore,
@@ -136,12 +135,37 @@ pub use vfs::{
     normalize_posix_mount_path, validate_object_store_mount_config,
     validate_oci_image_mount_config, validate_vfs_mount_path, validate_virtual_fs_mount_config,
 };
-pub use volumes::{
-    MAX_DISK_SIZE_MIB, MIN_DISK_SIZE_MIB, NodeVolumeDeleteDispatch, VolumeAttachment, VolumeRecord,
-    VolumeStatus, VolumeSyncEvent, check_volume_attach_allowed, check_volume_attachment_allowed,
-    check_volume_delete_safety, tenant_allocated_disk_mib, validate_disk_size_mib,
-    validate_volume_id,
-};
+
+/// Minimum configurable sandbox rootfs size in MiB.
+pub const MIN_DISK_SIZE_MIB: u32 = 64;
+/// Maximum configurable sandbox rootfs size in MiB (1 TiB).
+pub const MAX_DISK_SIZE_MIB: u32 = 1_048_576;
+
+/// Validates a requested per-sandbox writable rootfs size in MiB (`64..=1_048_576`).
+///
+/// # Errors
+///
+/// Returns [`ControlError::InvalidSpec`] when `size_mib` is out of bounds.
+pub fn validate_disk_size_mib(size_mib: u32) -> Result<(), ControlError> {
+    if !(MIN_DISK_SIZE_MIB..=MAX_DISK_SIZE_MIB).contains(&size_mib) {
+        return Err(ControlError::InvalidSpec(format!(
+            "disk_size_mib {size_mib} must be between {MIN_DISK_SIZE_MIB} and {MAX_DISK_SIZE_MIB}"
+        )));
+    }
+    Ok(())
+}
+
+/// Computes total allocated sandbox rootfs disk MiB for `tenant` across all
+/// non-`Stopped` sandboxes (using `policy.disk_size_mib`).
+#[must_use]
+pub fn tenant_allocated_disk_mib(state: &ControlState, tenant: &str) -> u64 {
+    state
+        .sandboxes
+        .iter()
+        .filter(|sb| sb.tenant == tenant && sb.observed != SandboxStateWire::Stopped)
+        .map(|sb| u64::from(sb.policy.disk_size_mib.unwrap_or(0)))
+        .sum()
+}
 
 pub const METERING_STATE_TRANSITION_ACTION: &str = "metering.state_transition";
 pub const METERING_TELEMETRY_ACTION: &str = "metering.telemetry";
@@ -1650,14 +1674,11 @@ pub fn validate_mount_specs(mounts: &[MountSpec]) -> Result<(), ControlError> {
                 })?;
                 validate_virtual_fs_mount_config(cfg)?;
             }
-            MountKind::HostPath | MountKind::Shadow | MountKind::Volume | MountKind::Block => {
+            MountKind::HostPath | MountKind::Shadow | MountKind::Block => {
                 if mount.source.trim().is_empty() {
                     return Err(ControlError::InvalidSpec(
                         "mount source must not be empty".into(),
                     ));
-                }
-                if mount.kind == MountKind::Volume {
-                    validate_volume_id(&mount.source)?;
                 }
             }
         }
@@ -1874,7 +1895,6 @@ pub enum MountKind {
     HostPath,
     Memory,
     Shadow,
-    Volume,
     /// Raw ext4 block disk image attached as an extra `virtio-blk` device
     /// (`/dev/vdb`) for O(1) `CoW` cloning and native Linux block I/O.
     Block,
@@ -1913,12 +1933,6 @@ pub struct MountSpec {
     pub write_mode: MountWriteMode,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hide_paths: Vec<String>,
-    /// Hydrated by the control plane for `MountKind::Volume`: provisioned size in MiB.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub volume_size_mib: Option<u32>,
-    /// Hydrated by the control plane for `MountKind::Volume`: latest committed CAS digest.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub volume_digest: Option<String>,
     /// Configuration for `MountKind::ObjectStore` (ADR-015).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object_store: Option<ObjectStoreMountConfig>,
@@ -1963,9 +1977,6 @@ pub enum ProfileDriveIoEngine {
 
 /// Firecracker `virtio-blk` host cache flushing policy for ephemeral rootfs and
 /// ephemeral `CoW` cache drives selected by a [`RuntimeProfile`].
-///
-/// Durable `ReadWrite` persistent volumes always remain `Writeback` regardless
-/// of this setting so host crashes cannot corrupt durable tenant state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProfileDriveCacheType {
@@ -2065,13 +2076,6 @@ pub struct RuntimeProfile {
     /// Optional per-drive disk IOPS cap (noisy-neighbor `NVMe` guardrail).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_iops_limit: Option<u32>,
-    /// Optional asynchronous `CAS` upload for durable `ReadWrite` persistent
-    /// volumes on `pause`/`destroy`. Local `volumes/<id>.ext4` is still
-    /// atomically replaced via O(1) `CoW` clone + rename synchronously before
-    /// returning; SHA-256 hashing and `CAS`/remote publish run in the
-    /// background against an immutable `CoW` snapshot.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub async_volume_sync: Option<bool>,
     /// Optional host physical-core CPU pinning (`tpc=1`). When `true`, each
     /// guest vCPU is pinned to a distinct physical host CPU core (eliminating
     /// `SMT` sibling contention) and guest `smt` is forced to `false`.
@@ -2282,7 +2286,6 @@ impl ProfileCatalog {
                 huge_pages: None,
                 disk_bandwidth_mib_s: None,
                 disk_iops_limit: None,
-                async_volume_sync: None,
                 pin_physical_cores: None,
                 required_capabilities: vec![
                     "vsock".to_owned(),
@@ -2319,7 +2322,6 @@ impl ProfileCatalog {
                 huge_pages: None,
                 disk_bandwidth_mib_s: None,
                 disk_iops_limit: None,
-                async_volume_sync: None,
                 pin_physical_cores: None,
                 required_capabilities: vec![
                     "vsock".to_owned(),
@@ -2355,7 +2357,6 @@ impl ProfileCatalog {
                 huge_pages: None,
                 disk_bandwidth_mib_s: None,
                 disk_iops_limit: None,
-                async_volume_sync: None,
                 pin_physical_cores: None,
                 required_capabilities: vec![
                     "vsock".to_owned(),
@@ -2395,7 +2396,6 @@ impl ProfileCatalog {
                 huge_pages: None,
                 disk_bandwidth_mib_s: None,
                 disk_iops_limit: None,
-                async_volume_sync: None,
                 pin_physical_cores: None,
                 required_capabilities: vec![
                     "vsock".to_owned(),
@@ -2434,7 +2434,6 @@ impl ProfileCatalog {
                 huge_pages: None,
                 disk_bandwidth_mib_s: None,
                 disk_iops_limit: None,
-                async_volume_sync: None,
                 pin_physical_cores: None,
                 required_capabilities: vec![
                     "vsock".to_owned(),
@@ -2472,7 +2471,6 @@ impl ProfileCatalog {
                 huge_pages: None,
                 disk_bandwidth_mib_s: None,
                 disk_iops_limit: None,
-                async_volume_sync: Some(true),
                 pin_physical_cores: None,
                 required_capabilities: vec![
                     "vsock".to_owned(),
@@ -2513,7 +2511,6 @@ impl ProfileCatalog {
                 huge_pages: None,
                 disk_bandwidth_mib_s: None,
                 disk_iops_limit: None,
-                async_volume_sync: None,
                 pin_physical_cores: None,
                 required_capabilities: vec![
                     "vsock".to_owned(),
@@ -4472,8 +4469,6 @@ pub struct ControlState {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checkpoints: Vec<CheckpointRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub volumes: Vec<VolumeRecord>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub api_keys: Vec<ApiKeyRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub releases: Vec<ReleaseManifest>,
@@ -4822,15 +4817,6 @@ pub fn sandbox_preferred_artifacts(
         && !tmpl_name.trim().is_empty()
     {
         push_unique(format!("tmpl:{}", tmpl_name.trim()));
-    }
-
-    for mount in &sandbox.policy.mounts {
-        if mount.kind == MountKind::Volume
-            && let Some(digest) = mount.volume_digest.as_deref()
-            && let Some(cas_key) = format_cas_affinity_key(digest)
-        {
-            push_unique(cas_key);
-        }
     }
 
     keys
@@ -6099,14 +6085,6 @@ impl ControlState {
             }
             if let Some(cas_key) = format_cas_affinity_key(&dispatch.request.spec.image_ref) {
                 push_key(cas_key);
-            }
-            for mount in &dispatch.request.spec.policy.mounts {
-                if mount.kind == MountKind::Volume
-                    && let Some(digest) = mount.volume_digest.as_deref()
-                    && let Some(cas_key) = format_cas_affinity_key(digest)
-                {
-                    push_key(cas_key);
-                }
             }
         }
 
@@ -10284,27 +10262,6 @@ impl<S: ControlStore> ControlPlane<S> {
             if observed == SandboxStateWire::Stopped && operation.kind == OperationKind::Destroy {
                 updated_sandbox.assigned_node = None;
             }
-            if matches!(
-                observed,
-                SandboxStateWire::Stopped | SandboxStateWire::Failed
-            ) {
-                for volume in &mut state.volumes {
-                    if volume.tenant == key.tenant {
-                        let before = volume.attachments.len();
-                        volume
-                            .attachments
-                            .retain(|att| att.sandbox != key.sandbox.as_str());
-                        if volume.attachments.len() != before {
-                            volume.updated_unix_ms = at_unix_ms;
-                            if volume.attachments.is_empty()
-                                && volume.status == VolumeStatus::Attached
-                            {
-                                volume.status = VolumeStatus::Available;
-                            }
-                        }
-                    }
-                }
-            }
             updated_sandbox.revision = updated_sandbox.revision.saturating_add(1);
             let vcpu_count = updated_sandbox.spec.vcpu_count;
             let memory_mib = updated_sandbox.spec.memory_mib;
@@ -11174,276 +11131,6 @@ impl<S: ControlStore> ControlPlane<S> {
                 });
             }
             Ok(Some(updated))
-        })
-    }
-
-    /// Creates a new durable persistent volume for `(tenant, volume_id)`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ControlError::InvalidSpec`] when the identifier or size is
-    /// invalid, or [`ControlError::InvalidNodeState`] when a volume with the
-    /// same `(tenant, volume_id)` already exists.
-    pub fn create_volume(&mut self, record: VolumeRecord) -> Result<VolumeRecord, ControlError> {
-        validate_volume_id(&record.volume_id)?;
-        validate_disk_size_mib(record.size_mib)?;
-        if !record.pool.trim().is_empty() {
-            validate_pool_name(&record.pool)?;
-        }
-        self.mutate(|state| {
-            if state
-                .volumes
-                .iter()
-                .any(|v| v.tenant == record.tenant && v.volume_id == record.volume_id)
-            {
-                return Err(ControlError::InvalidNodeState(format!(
-                    "volume {} already exists",
-                    record.volume_id
-                )));
-            }
-            state.volumes.push(record.clone());
-            state.next_sequence = state.next_sequence.saturating_add(1);
-            state.audit_events.push(AuditEvent {
-                event_id: format!("audit-{}", state.next_sequence),
-                at_unix_ms: record.created_unix_ms,
-                tenant: record.tenant.clone(),
-                sandbox: record.volume_id.clone(),
-                action: "volume.created".to_owned(),
-                actor: "control-plane".to_owned(),
-                operation_id: None,
-                details: json!({
-                    "volume_id": record.volume_id,
-                    "size_mib": record.size_mib,
-                    "pool": normalize_pool_id(&record.pool),
-                }),
-            });
-            Ok(record)
-        })
-    }
-
-    /// Fetches one durable volume by `(tenant, volume_id)`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ControlError::Store`] on persistence failure.
-    pub fn get_volume(
-        &self,
-        tenant: &str,
-        volume_id: &str,
-    ) -> Result<Option<VolumeRecord>, ControlError> {
-        let state = self.store.load()?;
-        Ok(state
-            .volumes
-            .into_iter()
-            .find(|v| v.tenant == tenant && v.volume_id == volume_id))
-    }
-
-    /// Lists durable volumes, optionally filtered to one tenant.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ControlError::Store`] on persistence failure.
-    pub fn list_volumes(&self, tenant: Option<&str>) -> Result<Vec<VolumeRecord>, ControlError> {
-        let state = self.store.load()?;
-        let mut out: Vec<VolumeRecord> = state
-            .volumes
-            .into_iter()
-            .filter(|v| tenant.is_none_or(|t| v.tenant == t))
-            .collect();
-        out.sort_by(|a, b| {
-            b.created_unix_ms
-                .cmp(&a.created_unix_ms)
-                .then_with(|| a.volume_id.cmp(&b.volume_id))
-        });
-        Ok(out)
-    }
-
-    /// Attaches a volume to a sandbox while enforcing pool alignment and
-    /// single-writer exclusivity.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ControlError::InvalidNodeState`] when the volume is missing,
-    /// deleting, in another pool, or has a conflicting attachment.
-    pub fn attach_volume(
-        &mut self,
-        tenant: &str,
-        volume_id: &str,
-        attachment: VolumeAttachment,
-        sandbox_pool: &str,
-        now_unix_ms: u64,
-    ) -> Result<VolumeRecord, ControlError> {
-        validate_volume_id(volume_id)?;
-        self.mutate(|state| {
-            let Some(vol) = state
-                .volumes
-                .iter_mut()
-                .find(|v| v.tenant == tenant && v.volume_id == volume_id)
-            else {
-                return Err(ControlError::InvalidNodeState(format!(
-                    "volume {volume_id} not found"
-                )));
-            };
-            check_volume_attachment_allowed(vol, &attachment, sandbox_pool)?;
-            if let Some(existing) = vol
-                .attachments
-                .iter_mut()
-                .find(|a| a.sandbox == attachment.sandbox)
-            {
-                *existing = attachment;
-            } else {
-                vol.attachments.push(attachment);
-            }
-            vol.status = VolumeStatus::Attached;
-            vol.updated_unix_ms = now_unix_ms;
-            Ok(vol.clone())
-        })
-    }
-
-    /// Detaches a sandbox from a volume and optionally records an updated
-    /// durable CAS `storage_digest`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ControlError::Store`] on persistence failure.
-    pub fn detach_volume(
-        &mut self,
-        tenant: &str,
-        volume_id: &str,
-        sandbox: &str,
-        storage_digest: Option<&str>,
-        now_unix_ms: u64,
-    ) -> Result<Option<VolumeRecord>, ControlError> {
-        self.mutate(|state| {
-            let Some(vol) = state
-                .volumes
-                .iter_mut()
-                .find(|v| v.tenant == tenant && v.volume_id == volume_id)
-            else {
-                return Ok(None);
-            };
-            vol.attachments.retain(|a| a.sandbox != sandbox);
-            if let Some(digest) = storage_digest {
-                vol.storage_digest = Some(digest.to_owned());
-            }
-            if vol.attachments.is_empty() && vol.status == VolumeStatus::Attached {
-                vol.status = VolumeStatus::Available;
-            }
-            vol.updated_unix_ms = now_unix_ms;
-            Ok(Some(vol.clone()))
-        })
-    }
-
-    /// Requests deletion of an unattached volume. Fails closed if any active
-    /// sandbox or attachment still pins the volume.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ControlError::InvalidNodeState`] when missing or still attached.
-    pub fn request_delete_volume(
-        &mut self,
-        tenant: &str,
-        volume_id: &str,
-        now_unix_ms: u64,
-    ) -> Result<VolumeRecord, ControlError> {
-        validate_volume_id(volume_id)?;
-        self.mutate(|state| {
-            let Some(pos) = state
-                .volumes
-                .iter()
-                .position(|v| v.tenant == tenant && v.volume_id == volume_id)
-            else {
-                return Err(ControlError::InvalidNodeState(format!(
-                    "volume {volume_id} not found"
-                )));
-            };
-            let candidate = state.volumes[pos].clone();
-            check_volume_delete_safety(&candidate, state)?;
-            let vol = &mut state.volumes[pos];
-            vol.status = VolumeStatus::Deleting;
-            vol.updated_unix_ms = now_unix_ms;
-            vol.error = None;
-            Ok(vol.clone())
-        })
-    }
-
-    /// Lists `Deleting` volumes matching `pool` for worker cleanup dispatch.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ControlError::Store`] on persistence failure.
-    pub fn pending_volume_deletes(
-        &self,
-        pool: &str,
-        max_items: usize,
-    ) -> Result<Vec<NodeVolumeDeleteDispatch>, ControlError> {
-        let target_pool = normalize_pool_id(pool);
-        let state = self.store.load()?;
-        Ok(state
-            .volumes
-            .into_iter()
-            .filter(|v| {
-                v.status == VolumeStatus::Deleting && normalize_pool_id(&v.pool) == target_pool
-            })
-            .take(max_items)
-            .map(|v| NodeVolumeDeleteDispatch {
-                tenant: v.tenant,
-                volume_id: v.volume_id,
-                pool: v.pool,
-                storage_digest: v.storage_digest,
-            })
-            .collect())
-    }
-
-    /// Commits a worker [`VolumeSyncEvent`]: updates `storage_digest` on volume
-    /// sync, or removes the `Deleting` volume record when `event.deleted` is true.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ControlError::Store`] on persistence failure.
-    pub fn apply_volume_event(
-        &mut self,
-        event: &VolumeSyncEvent,
-    ) -> Result<Option<VolumeRecord>, ControlError> {
-        self.mutate(|state| {
-            let Some(pos) = state
-                .volumes
-                .iter()
-                .position(|v| v.tenant == event.tenant && v.volume_id == event.volume_id)
-            else {
-                return Ok(None);
-            };
-            if event.deleted {
-                let mut removed = state.volumes.remove(pos);
-                removed.updated_unix_ms = event.at_unix_ms;
-                removed.error = None;
-                state.next_sequence = state.next_sequence.saturating_add(1);
-                state.audit_events.push(AuditEvent {
-                    event_id: format!("audit-{}", state.next_sequence),
-                    at_unix_ms: event.at_unix_ms,
-                    tenant: event.tenant.clone(),
-                    sandbox: event.volume_id.clone(),
-                    action: "volume.deleted".to_owned(),
-                    actor: event.node_id.clone(),
-                    operation_id: None,
-                    details: json!({
-                        "volume_id": event.volume_id,
-                    }),
-                });
-                Ok(Some(removed))
-            } else {
-                let vol = &mut state.volumes[pos];
-                if let Some(digest) = &event.storage_digest {
-                    vol.storage_digest = Some(digest.clone());
-                }
-                if let Some(err) = &event.error {
-                    vol.error = Some(err.clone());
-                } else {
-                    vol.error = None;
-                }
-                vol.updated_unix_ms = event.at_unix_ms;
-                Ok(Some(vol.clone()))
-            }
         })
     }
 
@@ -15797,60 +15484,6 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_preferred_artifacts_includes_hydrated_volume_digests_for_ci_cache_affinity() {
-        let vol_digest = "e".repeat(64);
-        let rootfs_digest = "f".repeat(64);
-        let sandbox = PersistedSandbox {
-            tenant: "ci-org".to_owned(),
-            sandbox: "ci-pr-42".to_owned(),
-            spec: PersistedSpec {
-                image_ref: format!("cas://{rootfs_digest}"),
-                vcpu_count: 8,
-                memory_mib: 16_384,
-                hard_ttl_ms: Some(21_600_000),
-                lease_ttl_ms: None,
-                renewal_window_ms: 30_000,
-            },
-            desired: DesiredState::Running,
-            observed: SandboxStateWire::Creating,
-            runtime_generation: 1,
-            fence_token: 1,
-            assigned_node: None,
-            checkpoint: None,
-            revision: 1,
-            last_activity_unix_ms: 1_000,
-            pending_assignment: false,
-            restore_outcome: None,
-            lease: LeaseRecord {
-                expires_at_unix_ms: Some(2_000),
-                hard_deadline_unix_ms: Some(21_601_000),
-                renewal_window_ms: 30_000,
-            },
-            policy: SandboxPolicy {
-                profile: Some("ci-runner".to_owned()),
-                mounts: vec![MountSpec {
-                    name: "cargo-cache".to_owned(),
-                    source: "repo-cargo-cache".to_owned(),
-                    mount_path: "/cache/cargo".to_owned(),
-                    read_only: false,
-                    kind: MountKind::Volume,
-                    write_mode: MountWriteMode::Ephemeral,
-                    hide_paths: Vec::new(),
-                    volume_size_mib: Some(20_480),
-                    volume_digest: Some(vol_digest.clone()),
-                    ..MountSpec::default()
-                }],
-                ..SandboxPolicy::default()
-            },
-        };
-        let keys = sandbox_preferred_artifacts(&sandbox, None, Some(&ProfileCatalog::builtin()));
-        assert_eq!(
-            keys,
-            vec![format!("cas:{rootfs_digest}"), format!("cas:{vol_digest}")]
-        );
-    }
-
-    #[test]
     fn ci_runner_profile_vmm_tuning_and_validation() {
         let catalog = ProfileCatalog::builtin();
         let ci = catalog.get("ci-runner").expect("ci-runner preset");
@@ -15867,11 +15500,9 @@ mod tests {
         assert_eq!(ci.drive_io_engine, Some(ProfileDriveIoEngine::Async));
         assert_eq!(ci.rootfs_cache_type, Some(ProfileDriveCacheType::Unsafe));
         assert_eq!(ci.huge_pages, None);
-        assert_eq!(ci.async_volume_sync, Some(true));
         assert_eq!(ci.pin_physical_cores, None);
         ci.validate().expect("built-in ci-runner must be valid");
         let agent = catalog.get("coding-agent").expect("coding-agent preset");
-        assert_eq!(agent.async_volume_sync, None);
         assert_eq!(agent.pin_physical_cores, None);
 
         let ci_overlay = ProfileCatalog::from_json_overlay(
@@ -15890,7 +15521,7 @@ mod tests {
                 "disk_iops_limit": 50000
             },{
                 "name": "ci-c4-phys",
-                "description": "Physical-core pinned tpc=1 CI runner with async volume CAS publish",
+                "description": "Physical-core pinned tpc=1 CI runner",
                 "default_vcpu_count": 8,
                 "default_memory_mib": 16384,
                 "track_dirty_pages": false,
@@ -15898,7 +15529,6 @@ mod tests {
                 "drive_io_engine": "async",
                 "rootfs_cache_type": "unsafe",
                 "huge_pages": "2m",
-                "async_volume_sync": true,
                 "pin_physical_cores": true
             }]"#,
         )
@@ -15909,7 +15539,6 @@ mod tests {
         assert_eq!(bm.disk_bandwidth_mib_s, Some(1000));
         assert_eq!(bm.disk_iops_limit, Some(50_000));
         let phys = ci_overlay.get("ci-c4-phys").expect("ci-c4-phys");
-        assert_eq!(phys.async_volume_sync, Some(true));
         assert_eq!(phys.pin_physical_cores, Some(true));
 
         assert!(

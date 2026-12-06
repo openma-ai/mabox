@@ -70,7 +70,6 @@ export interface RuntimeProfileView {
   huge_pages?: ProfileHugePages;
   disk_bandwidth_mib_s?: number;
   disk_iops_limit?: number;
-  async_volume_sync?: boolean;
   pin_physical_cores?: boolean;
   required_capabilities: string[];
 }
@@ -181,35 +180,6 @@ export interface DeleteCheckpointResult {
   deleted: boolean;
   status: "deleted" | "deleting";
   checkpoint: CheckpointRecordView;
-}
-
-export type VolumeStatus = "available" | "attached" | "deleting";
-
-export interface VolumeAttachmentView {
-  sandbox: string;
-  mount_path: string;
-  read_only: boolean;
-  ephemeral?: boolean;
-  attached_unix_ms: number;
-}
-
-export interface VolumeRecordView {
-  tenant: string;
-  volume_id: string;
-  size_mib: number;
-  pool?: string;
-  status: VolumeStatus;
-  storage_digest?: string | null;
-  attachments?: VolumeAttachmentView[];
-  created_unix_ms: number;
-  updated_unix_ms: number;
-  error?: string | null;
-}
-
-export interface DeleteVolumeResult {
-  deleted: boolean;
-  status: "deleted" | "deleting";
-  volume: VolumeRecordView;
 }
 
 export type ApiKeyRole = "admin" | "tenant" | "builder" | "read_only";
@@ -1411,109 +1381,6 @@ export class MaboxClient {
     );
   }
 
-  /** Provisions a durable persistent volume (`POST /v1/volumes`). */
-  async createVolume(
-    volumeId: string,
-    sizeMib: number,
-    options?: { tenant?: string; pool?: string },
-  ): Promise<VolumeRecordView> {
-    const payload: Record<string, unknown> = {
-      tenant: options?.tenant ?? this.tenant,
-      volume_id: volumeId,
-      size_mib: sizeMib,
-    };
-    if (options?.pool) {
-      payload.pool = options.pool;
-    }
-    return this.request<VolumeRecordView>("POST", "/v1/volumes", payload);
-  }
-
-  /** Lists persistent volumes for a tenant (`GET /v1/volumes`). */
-  async listVolumes(options?: { tenant?: string }): Promise<VolumeRecordView[]> {
-    const params = new URLSearchParams({ tenant: options?.tenant ?? this.tenant });
-    const res = await this.request<{ volumes: VolumeRecordView[] }>(
-      "GET",
-      `/v1/volumes?${params.toString()}`,
-    );
-    return res.volumes;
-  }
-
-  /** Inspects one persistent volume (`GET /v1/volumes/{volumeId}`). */
-  async getVolume(
-    volumeId: string,
-    options?: { tenant?: string; waitMs?: number },
-  ): Promise<VolumeRecordView> {
-    const params = new URLSearchParams({ tenant: options?.tenant ?? this.tenant });
-    if (options?.waitMs !== undefined && options.waitMs > 0) {
-      params.set("wait_ms", String(options.waitMs));
-    }
-    return this.request<VolumeRecordView>(
-      "GET",
-      `/v1/volumes/${encodeURIComponent(volumeId)}?${params.toString()}`,
-    );
-  }
-
-  /** Attaches a persistent volume to a sandbox (`POST /v1/volumes/{volumeId}/attach`). */
-  async attachVolume(
-    volumeId: string,
-    sandboxId: string,
-    mountPath: string,
-    options?: { tenant?: string; readOnly?: boolean; pool?: string },
-  ): Promise<VolumeRecordView> {
-    const payload: Record<string, unknown> = {
-      tenant: options?.tenant ?? this.tenant,
-      sandbox: sandboxId,
-      mount_path: mountPath,
-      read_only: options?.readOnly ?? false,
-    };
-    if (options?.pool) {
-      payload.pool = options.pool;
-    }
-    return this.request<VolumeRecordView>(
-      "POST",
-      `/v1/volumes/${encodeURIComponent(volumeId)}/attach`,
-      payload,
-    );
-  }
-
-  /** Detaches a persistent volume from a sandbox (`POST /v1/volumes/{volumeId}/detach`). */
-  async detachVolume(
-    volumeId: string,
-    sandboxId: string,
-    options?: { tenant?: string; storageDigest?: string },
-  ): Promise<VolumeRecordView> {
-    const payload: Record<string, unknown> = {
-      tenant: options?.tenant ?? this.tenant,
-      sandbox: sandboxId,
-    };
-    if (options?.storageDigest) {
-      payload.storage_digest = options.storageDigest;
-    }
-    return this.request<VolumeRecordView>(
-      "POST",
-      `/v1/volumes/${encodeURIComponent(volumeId)}/detach`,
-      payload,
-    );
-  }
-
-  /**
-   * Deletes an unattached persistent volume and triggers worker storage GC.
-   * Rejects with `MaboxApiError(409)` if still attached or pinned by an active sandbox.
-   */
-  async deleteVolume(
-    volumeId: string,
-    options?: { tenant?: string; waitMs?: number },
-  ): Promise<DeleteVolumeResult> {
-    const params = new URLSearchParams({ tenant: options?.tenant ?? this.tenant });
-    if (options?.waitMs !== undefined && options.waitMs > 0) {
-      params.set("wait_ms", String(options.waitMs));
-    }
-    return this.request<DeleteVolumeResult>(
-      "DELETE",
-      `/v1/volumes/${encodeURIComponent(volumeId)}?${params.toString()}`,
-    );
-  }
-
   /**
    * Mints a scoped multi-tenant RBAC API key (`POST /v1/keys`, admin only).
    * The `plaintext_token` (`mbx_<key_id>.<secret>`) is returned once and never stored in plaintext.
@@ -1567,76 +1434,6 @@ export class MaboxClient {
     const tenant = options?.tenant ?? this.tenant;
     const params = new URLSearchParams({ tenant });
     return this.request<TenantQuotaView>("GET", `/v1/quotas?${params.toString()}`);
-  }
-}
-
-/** High-level handle for a durable persistent volume managed by the control plane. */
-export class Volume {
-  readonly id: string;
-  readonly tenant: string;
-  readonly client: MaboxClient;
-  #record: VolumeRecordView;
-
-  private constructor(client: MaboxClient, record: VolumeRecordView) {
-    this.client = client;
-    this.id = record.volume_id;
-    this.tenant = record.tenant;
-    this.#record = record;
-  }
-
-  get record(): VolumeRecordView {
-    return this.#record;
-  }
-
-  get sizeMib(): number {
-    return this.#record.size_mib;
-  }
-
-  get status(): VolumeStatus {
-    return this.#record.status;
-  }
-
-  static async create(
-    volumeId: string,
-    sizeMib: number,
-    options?: MaboxClientOptions & { pool?: string },
-  ): Promise<Volume> {
-    const client = new MaboxClient(options);
-    const record = await client.createVolume(volumeId, sizeMib, {
-      tenant: client.tenant,
-      pool: options?.pool,
-    });
-    return new Volume(client, record);
-  }
-
-  static async get(volumeId: string, options?: MaboxClientOptions): Promise<Volume> {
-    const client = new MaboxClient(options);
-    const record = await client.getVolume(volumeId, { tenant: client.tenant });
-    return new Volume(client, record);
-  }
-
-  static async list(options?: MaboxClientOptions): Promise<VolumeRecordView[]> {
-    const client = new MaboxClient(options);
-    return client.listVolumes({ tenant: client.tenant });
-  }
-
-  /** Builds a `MountConfig` attaching this volume to a sandbox (`mounts: { "/data": vol.mount() }`). */
-  mount(options?: { readOnly?: boolean }): MountConfig {
-    return Mount.volume(this.id, options);
-  }
-
-  /** Refreshes the volume record from the control plane. */
-  async refresh(): Promise<VolumeRecordView> {
-    this.#record = await this.client.getVolume(this.id, { tenant: this.tenant });
-    return this.#record;
-  }
-
-  /** Deletes this volume (fails with 409 if still attached) and triggers storage GC. */
-  async delete(options?: { waitMs?: number }): Promise<DeleteVolumeResult> {
-    return this.client.deleteVolume(this.id, {
-      tenant: this.tenant,
-      waitMs: options?.waitMs,
-    });
   }
 }
 

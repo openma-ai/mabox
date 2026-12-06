@@ -548,8 +548,6 @@ mod tests {
             read_only: false,
             write_mode: MountWriteMode::ReadWrite,
             hide_paths: Vec::new(),
-            volume_size_mib: None,
-            volume_digest: None,
             object_store: None,
             oci_image: None,
             virtual_fs: Some(VirtualFsMountConfig {

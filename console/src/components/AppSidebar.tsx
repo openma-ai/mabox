@@ -6,7 +6,6 @@ import {
   ChevronDownIcon,
   CpuIcon,
   GaugeIcon,
-  HardDriveIcon,
   KeyRoundIcon,
   LanguagesIcon,
   LayersIcon,
@@ -95,7 +94,6 @@ export function AppSidebar() {
       label: t.nav.storage,
       items: [
         { to: "/checkpoints", label: t.nav.checkpoints, icon: CameraIcon, chord: "g c" },
-        { to: "/volumes", label: t.nav.volumes, icon: HardDriveIcon, chord: "g v" },
       ],
     },
     {

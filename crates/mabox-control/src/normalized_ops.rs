@@ -31,9 +31,8 @@ use crate::{
     NodeCommand, NodeCommandKind, NodeEvent, NodeExecRequest, NodeExecResult, NodeHeartbeatMetrics,
     NodeId, NodeRestartReconcileReport, Operation, OperationKind, OperationPhase, OperationRef,
     PersistedOperation, PersistedSandbox, PersistedSpec, PruneStats, SandboxKey, SandboxPolicy,
-    SandboxRecord, SandboxStateWire, StoreError, VolumeRecord, VolumeStatus,
-    command_is_valid_for_state, is_default_pool_id, requested_audit_action, unix_now_ms,
-    validate_checkpoint_id,
+    SandboxRecord, SandboxStateWire, StoreError, command_is_valid_for_state, is_default_pool_id,
+    requested_audit_action, unix_now_ms, validate_checkpoint_id,
 };
 
 fn is_unique_violation(error: &tokio_postgres::Error, constraint: &str) -> bool {
@@ -1394,54 +1393,6 @@ pub(crate) async fn op_apply_node_event_at(
                     )
                     .await
                     .map_err(backend_err)?;
-            }
-            if matches!(
-                event.observed,
-                SandboxStateWire::Stopped | SandboxStateWire::Failed
-            ) {
-                let vol_sel = client
-                    .prepare_cached(
-                        "SELECT volume_id, payload FROM mabox_volumes \
-                         WHERE tenant_id = $1 AND status = 'attached'",
-                    )
-                    .await
-                    .map_err(backend_err)?;
-                let vol_rows = client
-                    .query(&vol_sel, &[&persisted.tenant])
-                    .await
-                    .map_err(backend_err)?;
-                let vol_upd = client
-                    .prepare_cached(
-                        "UPDATE mabox_volumes SET status = $3, updated_unix_ms = $4, payload = $5 \
-                         WHERE tenant_id = $1 AND volume_id = $2",
-                    )
-                    .await
-                    .map_err(backend_err)?;
-                let upd_i64 = u64_to_i64(at_unix_ms, "volume.updated_unix_ms")?;
-                for vrow in vol_rows {
-                    let vid: String = vrow.try_get(0).map_err(backend_err)?;
-                    let mut vrec: VolumeRecord = vrow
-                        .try_get::<_, Json<VolumeRecord>>(1)
-                        .map_err(backend_err)?
-                        .0;
-                    let before = vrec.attachments.len();
-                    vrec.attachments
-                        .retain(|att| att.sandbox != persisted.sandbox);
-                    if vrec.attachments.len() != before {
-                        if vrec.attachments.is_empty() && vrec.status == VolumeStatus::Attached {
-                            vrec.status = VolumeStatus::Available;
-                        }
-                        vrec.updated_unix_ms = at_unix_ms;
-                        let status_s = vrec.status.as_str();
-                        client
-                            .execute(
-                                &vol_upd,
-                                &[&persisted.tenant, &vid, &status_s, &upd_i64, &Json(&vrec)],
-                            )
-                            .await
-                            .map_err(backend_err)?;
-                    }
-                }
             }
             return persisted.to_public();
         }

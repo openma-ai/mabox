@@ -1,4 +1,4 @@
-"""Sync and asyncio clients, `Sandbox`, `AsyncSandbox`, `Checkpoint`, and `Volume`
+"""Sync and asyncio clients, `Sandbox`, `AsyncSandbox`, and `Checkpoint`
 handles with full feature parity to `@mabox/sdk`."""
 
 from __future__ import annotations
@@ -503,45 +503,6 @@ class MaboxClient(_BaseClientConfig):
             f"/v1/checkpoints/{quote(checkpoint_id, safe='')}?{_build_query(params)}",
         )
 
-    def create_volume(
-        self,
-        volume_id: str,
-        *,
-        size_mib: int = 1024,
-        pool: Optional[str] = None,
-        tenant: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        payload: Dict[str, Any] = {
-            "tenant": tenant or self.tenant,
-            "volume_id": volume_id,
-            "size_mib": size_mib,
-        }
-        if pool:
-            payload["pool"] = pool
-        return self.request("POST", "/v1/volumes", payload)
-
-    def list_volumes(self, *, tenant: Optional[str] = None) -> List[Dict[str, Any]]:
-        params = _build_query([("tenant", tenant or self.tenant)])
-        return list(self.request("GET", f"/v1/volumes?{params}").get("volumes", []))
-
-    def get_volume(self, volume_id: str, *, tenant: Optional[str] = None) -> Dict[str, Any]:
-        params = _build_query([("tenant", tenant or self.tenant)])
-        return self.request("GET", f"/v1/volumes/{quote(volume_id, safe='')}?{params}")
-
-    def delete_volume(
-        self,
-        volume_id: str,
-        *,
-        tenant: Optional[str] = None,
-        wait_ms: Optional[int] = None,
-    ) -> Dict[str, Any]:
-        params: List[Tuple[str, str]] = [("tenant", tenant or self.tenant)]
-        if wait_ms is not None:
-            params.append(("wait_ms", str(wait_ms)))
-        return self.request(
-            "DELETE", f"/v1/volumes/{quote(volume_id, safe='')}?{_build_query(params)}"
-        )
-
     def create_api_key(
         self,
         *,
@@ -1013,74 +974,6 @@ class Checkpoint:
         return self.sandbox.client.delete_checkpoint(
             self.sandbox.id, self.id, tenant=self.sandbox.tenant, wait_ms=wait_ms
         )
-
-
-class Volume:
-    """Synchronous handle to a durable persistent ext4 volume (`/v1/volumes`)."""
-
-    def __init__(self, client: MaboxClient, record: Dict[str, Any]) -> None:
-        self.client = client
-        self._record = record
-
-    @property
-    def id(self) -> str:
-        return str(self._record["volume_id"])
-
-    @property
-    def tenant(self) -> str:
-        return str(self._record["tenant"])
-
-    @property
-    def record(self) -> Dict[str, Any]:
-        return self._record
-
-    @classmethod
-    def create(
-        cls,
-        volume_id: str,
-        *,
-        size_mib: int = 1024,
-        pool: Optional[str] = None,
-        endpoint: Optional[str] = None,
-        token: Optional[str] = None,
-        tenant: Optional[str] = None,
-    ) -> Volume:
-        client = MaboxClient(endpoint=endpoint, token=token, tenant=tenant)
-        record = client.create_volume(volume_id, size_mib=size_mib, pool=pool, tenant=client.tenant)
-        return cls(client, record)
-
-    @classmethod
-    def get(
-        cls,
-        volume_id: str,
-        *,
-        endpoint: Optional[str] = None,
-        token: Optional[str] = None,
-        tenant: Optional[str] = None,
-    ) -> Volume:
-        client = MaboxClient(endpoint=endpoint, token=token, tenant=tenant)
-        record = client.get_volume(volume_id, tenant=client.tenant)
-        return cls(client, record)
-
-    @staticmethod
-    def list(
-        *,
-        endpoint: Optional[str] = None,
-        token: Optional[str] = None,
-        tenant: Optional[str] = None,
-    ) -> List[Dict[str, Any]]:
-        client = MaboxClient(endpoint=endpoint, token=token, tenant=tenant)
-        return client.list_volumes(tenant=client.tenant)
-
-    def refresh(self) -> Dict[str, Any]:
-        self._record = self.client.get_volume(self.id, tenant=self.tenant)
-        return self._record
-
-    def delete(self, *, wait_ms: Optional[int] = None) -> Dict[str, Any]:
-        return self.client.delete_volume(self.id, tenant=self.tenant, wait_ms=wait_ms)
-
-    def mount(self, *, read_only: bool = False) -> MountConfig:
-        return Mount.volume(self.id, read_only=read_only)
 
 
 class Sandbox:
@@ -1942,45 +1835,6 @@ class AsyncMaboxClient(_BaseClientConfig):
             f"/v1/checkpoints/{quote(checkpoint_id, safe='')}?{_build_query(params)}",
         )
 
-    async def create_volume(
-        self,
-        volume_id: str,
-        *,
-        size_mib: int = 1024,
-        pool: Optional[str] = None,
-        tenant: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        payload: Dict[str, Any] = {
-            "tenant": tenant or self.tenant,
-            "volume_id": volume_id,
-            "size_mib": size_mib,
-        }
-        if pool:
-            payload["pool"] = pool
-        return await self.request("POST", "/v1/volumes", payload)
-
-    async def list_volumes(self, *, tenant: Optional[str] = None) -> List[Dict[str, Any]]:
-        params = _build_query([("tenant", tenant or self.tenant)])
-        return list((await self.request("GET", f"/v1/volumes?{params}")).get("volumes", []))
-
-    async def get_volume(self, volume_id: str, *, tenant: Optional[str] = None) -> Dict[str, Any]:
-        params = _build_query([("tenant", tenant or self.tenant)])
-        return await self.request("GET", f"/v1/volumes/{quote(volume_id, safe='')}?{params}")
-
-    async def delete_volume(
-        self,
-        volume_id: str,
-        *,
-        tenant: Optional[str] = None,
-        wait_ms: Optional[int] = None,
-    ) -> Dict[str, Any]:
-        params: List[Tuple[str, str]] = [("tenant", tenant or self.tenant)]
-        if wait_ms is not None:
-            params.append(("wait_ms", str(wait_ms)))
-        return await self.request(
-            "DELETE", f"/v1/volumes/{quote(volume_id, safe='')}?{_build_query(params)}"
-        )
-
     async def create_api_key(
         self,
         *,
@@ -2452,76 +2306,6 @@ class AsyncCheckpoint:
         return await self.sandbox.client.delete_checkpoint(
             self.sandbox.id, self.id, tenant=self.sandbox.tenant, wait_ms=wait_ms
         )
-
-
-class AsyncVolume:
-    """Asyncio handle to a durable persistent ext4 volume (`/v1/volumes`)."""
-
-    def __init__(self, client: AsyncMaboxClient, record: Dict[str, Any]) -> None:
-        self.client = client
-        self._record = record
-
-    @property
-    def id(self) -> str:
-        return str(self._record["volume_id"])
-
-    @property
-    def tenant(self) -> str:
-        return str(self._record["tenant"])
-
-    @property
-    def record(self) -> Dict[str, Any]:
-        return self._record
-
-    @classmethod
-    async def create(
-        cls,
-        volume_id: str,
-        *,
-        size_mib: int = 1024,
-        pool: Optional[str] = None,
-        endpoint: Optional[str] = None,
-        token: Optional[str] = None,
-        tenant: Optional[str] = None,
-    ) -> AsyncVolume:
-        client = AsyncMaboxClient(endpoint=endpoint, token=token, tenant=tenant)
-        record = await client.create_volume(
-            volume_id, size_mib=size_mib, pool=pool, tenant=client.tenant
-        )
-        return cls(client, record)
-
-    @classmethod
-    async def get(
-        cls,
-        volume_id: str,
-        *,
-        endpoint: Optional[str] = None,
-        token: Optional[str] = None,
-        tenant: Optional[str] = None,
-    ) -> AsyncVolume:
-        client = AsyncMaboxClient(endpoint=endpoint, token=token, tenant=tenant)
-        record = await client.get_volume(volume_id, tenant=client.tenant)
-        return cls(client, record)
-
-    @staticmethod
-    async def list(
-        *,
-        endpoint: Optional[str] = None,
-        token: Optional[str] = None,
-        tenant: Optional[str] = None,
-    ) -> List[Dict[str, Any]]:
-        client = AsyncMaboxClient(endpoint=endpoint, token=token, tenant=tenant)
-        return await client.list_volumes(tenant=client.tenant)
-
-    async def refresh(self) -> Dict[str, Any]:
-        self._record = await self.client.get_volume(self.id, tenant=self.tenant)
-        return self._record
-
-    async def delete(self, *, wait_ms: Optional[int] = None) -> Dict[str, Any]:
-        return await self.client.delete_volume(self.id, tenant=self.tenant, wait_ms=wait_ms)
-
-    def mount(self, *, read_only: bool = False) -> MountConfig:
-        return Mount.volume(self.id, read_only=read_only)
 
 
 class AsyncSandbox:

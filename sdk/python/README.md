@@ -6,13 +6,13 @@ Mabox Firecracker microVM sandboxes, with full parity to `@mabox/sdk`.
 ## Features
 
 - **Sync & native `asyncio` clients**: `MaboxClient` / `Sandbox` and `AsyncMaboxClient` / `AsyncSandbox` with deterministic `with` / `async with` cleanup.
-- **Declarative policies**: `allow_hosts`, `deny_all_network`, `tap_network`, `net_rule`, `Secret.from_ref`, `Mount.{memory,readonly,host_path,shadow,volume}`, and metadata `labels`.
+- **Declarative policies**: `allow_hosts`, `deny_all_network`, `tap_network`, `net_rule`, `Secret.from_ref`, `Mount.{memory,readonly,host_path,shadow}`, and metadata `labels`.
 - **Fluent OCI `Template` builder**: `Template.from_image(...).run_cmd(...).copy(...).build(...)` / `.abuild(...)`.
 - **Live chunked NDJSON streaming exec & signals**: `proc.lines()`, `proc.stdout()`, `proc.signal("SIGTERM")`, `proc.cancel()`, `proc.kill("SIGKILL")`.
 - **Direct binary FS & streaming tar archives**: `sb.fs.read_file`, `write_file`, `stat`, `list_dir`, `upload_archive`, `download_archive` with automatic `/bin/sh` fallback for legacy servers.
 - **Checkpoints, CoW Forks & Transactions**: `sb.checkpoint()`, `cp.fork()`, `with sb.transaction():` / `async with sb.transaction():`.
 - **AI Agent & MCP Tool Helpers**: `sb.as_tools()`, `to_mcp_tools`, `to_openai_tools`, `to_anthropic_tools`.
-- **Paginated list & multi-tenant APIs**: `list_sandboxes`, `list_operations`, `Volume`, API keys, quotas, and zero-DB `edge_endpoint` routing.
+- **Paginated list & multi-tenant APIs**: `list_sandboxes`, `list_operations`, API keys, quotas, and zero-DB `edge_endpoint` routing.
 - **Automatic Linux-primary / macOS-offload Apple Routing**: `AppleRouter` & `AsyncAppleRouter` keep normal agent/CI work on `pool="default"` Linux microVMs and transparently offload direct or nested Apple tool calls (`xcodebuild`, `xcrun`, `simctl`, `codesign`, `notarytool`, `productbuild`, `pod`, etc.) to `pool="macos-arm64"` with workspace tar sync and 2-slot LRU pause/resume lifecycle control.
 
 ## Automatic Linux / macOS Apple Routing

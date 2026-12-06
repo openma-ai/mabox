@@ -1,11 +1,11 @@
 //! Pure Sans-I/O Host Runtime Sandbox Instance Lifecycle & Egress-Fencing FSM
-//! (`crates/mabox-node/src/{lib,crun,gvisor,vz,isolate,linux_ns}.rs`, `INV-S2`, `INV-SEC1`, `INV-SEC4`).
+//! (`crates/mabox-node/src/{lib,crun,gvisor,vz,isolate,linux_ns,wsl}.rs`, `INV-S2`, `INV-SEC1`, `INV-SEC4`).
 //!
-//! Directly embedded by all six host runtime registries (`FirecrackerRecord`,
-//! `CrunSandboxEntry`, `GVisorRecord`, `ManagedVzSandbox`, `IsolateEntry`, and
-//! `ManagedNsSandbox`) as their single source of truth, replacing ad-hoc
-//! `(paused: bool, egress_fenced: bool, state: SandboxStateWire)` combinations
-//! with a 1-byte total sum type that guarantees by construction:
+//! Directly embedded by all seven host runtime registries (`FirecrackerRecord`,
+//! `CrunSandboxEntry`, `GVisorRecord`, `ManagedVzSandbox`, `IsolateEntry`,
+//! `ManagedNsSandbox`, and `ManagedWslSandbox`) as their single source of truth,
+//! replacing ad-hoc `(paused: bool, egress_fenced: bool, state: SandboxStateWire)`
+//! combinations with a 1-byte total sum type that guarantees by construction:
 //! 1. Every `Paused` instance is strictly egress-fenced (`PausedFenced`); an
 //!    unfenced paused sandbox is unrepresentable.
 //! 2. Two-phase host fencing (`plan_fence` -> kernel I/O -> `commit_quarantine_fence`)

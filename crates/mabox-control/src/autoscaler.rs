@@ -131,6 +131,7 @@ impl OversubscriptionMode {
 }
 
 /// Scaling policy for the K8s-free worker fleet autoscaler.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AutoscalerPolicy {
     /// Minimum worker node count (`0` for scale-to-zero, `1` for warm seed).
@@ -141,6 +142,9 @@ pub struct AutoscalerPolicy {
     pub node_vcpu: u32,
     /// Effective schedulable 1:1 physical RAM in MiB per burst worker VM.
     pub node_memory_mib: u64,
+    /// Schedulable NVIDIA GPU slots per burst worker VM (`0` = CPU-only pool).
+    #[serde(default)]
+    pub node_gpus: u32,
     /// Continuous idle window required before terminating an empty worker node.
     pub idle_cooldown_ms: u64,
     /// Optional shorter continuous idle window for non-seed burst worker nodes
@@ -151,6 +155,9 @@ pub struct AutoscalerPolicy {
     pub headroom_vcpu: u32,
     /// Desired spare memory headroom (MiB) while active sandboxes or pending demand exist.
     pub headroom_memory_mib: u64,
+    /// Desired spare GPU slot headroom while active sandboxes or pending demand exist.
+    #[serde(default)]
+    pub headroom_gpus: u32,
     /// Whether to trigger low-utilization defragmentation to consolidate sparse nodes.
     pub enable_defrag: bool,
     /// Proactive utilization watermark (`0..=100`, `0` disables) that scales up
@@ -191,6 +198,18 @@ pub struct AutoscalerPolicy {
     /// on matching worker pools.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub disable_defrag_pools: BTreeSet<String>,
+    /// Enables per-tenant dedicated Cloud VM provisioning (ADR-016): pending
+    /// sandboxes are binned strictly by tenant, each tenant receives dedicated
+    /// VMs pinned via `trusted_tenant_scope = Some(tenant)`, and idle tenant VMs
+    /// are strictly destroyed on cooldown (never reassigned across tenants).
+    #[serde(default)]
+    pub per_tenant_dedicated_vms: bool,
+    /// Optional target [`mabox_core::IsolationClass`] propagated on outbound
+    /// [`ProvisionRequest::isolation_class`] calls (configured via
+    /// `MABOX_AUTOSCALER_ISOLATION_CLASS` or inferred from single-class
+    /// `MABOX_GCE_ALLOWED_CLOUD_ISOLATION_CLASSES`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_isolation_class: Option<mabox_core::IsolationClass>,
 }
 
 impl AutoscalerPolicy {
@@ -249,6 +268,25 @@ impl AutoscalerPolicy {
             self.burst_idle_cooldown_ms.unwrap_or(self.idle_cooldown_ms)
         }
     }
+
+    /// Resolves the target [`mabox_core::IsolationClass`] propagated on
+    /// [`ProvisionRequest::isolation_class`] for cloud/webhook worker drivers.
+    #[must_use]
+    pub const fn resolved_provision_isolation_class(
+        &self,
+        has_tenant_scope: bool,
+    ) -> Option<mabox_core::IsolationClass> {
+        if let Some(explicit) = self.target_isolation_class {
+            return Some(explicit);
+        }
+        if has_tenant_scope || self.per_tenant_dedicated_vms {
+            return Some(mabox_core::IsolationClass::Container);
+        }
+        if self.node_gpus > 0 {
+            return Some(mabox_core::IsolationClass::UserKernel);
+        }
+        None
+    }
 }
 
 impl Default for AutoscalerPolicy {
@@ -258,10 +296,12 @@ impl Default for AutoscalerPolicy {
             max_nodes: 16,
             node_vcpu: DEFAULT_NODE_VCPU,
             node_memory_mib: DEFAULT_NODE_MEMORY_MIB,
+            node_gpus: 0,
             idle_cooldown_ms: DEFAULT_IDLE_COOLDOWN_MS,
             burst_idle_cooldown_ms: None,
             headroom_vcpu: 0,
             headroom_memory_mib: 0,
+            headroom_gpus: 0,
             enable_defrag: true,
             scale_up_utilization_pct: DEFAULT_SCALE_UP_UTILIZATION_PCT,
             oversubscription_mode: OversubscriptionMode::MildSponge,
@@ -272,6 +312,8 @@ impl Default for AutoscalerPolicy {
             pool: None,
             disable_rebalance_pools: BTreeSet::new(),
             disable_defrag_pools: BTreeSet::new(),
+            per_tenant_dedicated_vms: false,
+            target_isolation_class: None,
         }
     }
 }
@@ -284,6 +326,92 @@ pub struct CloudWorkerInstance {
     pub machine_type: String,
     pub spot: bool,
     pub created_unix_ms: u64,
+    /// Optional single-tenant exclusive lock pinned to this VM (ADR-016).
+    /// Decoded from GCE labels/metadata or HTTP driver JSON so booting VMs are
+    /// accounted strictly to their owner tenant before their first heartbeat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted_tenant_scope: Option<String>,
+}
+
+/// Concrete worker VM provisioning request emitted by the autoscaler.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ProvisionRequest {
+    pub name: String,
+    #[serde(default)]
+    pub role: ScaleUpRole,
+    /// Optional single-tenant exclusive lock (`MABOX_TRUSTED_TENANT_SCOPE=<tenant>`)
+    /// for per-tenant dedicated Cloud VM + L1 `crun` pools (ADR-016).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted_tenant_scope: Option<String>,
+    /// Optional target isolation tier hint (`micro_vm`, `user_kernel`, `container`, `isolate`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation_class: Option<mabox_core::IsolationClass>,
+}
+
+/// Formats a GCE/DNS-safe worker instance name (<= 63 chars) incorporating the
+/// tenant slug when provisioning a dedicated single-tenant VM (ADR-016).
+#[must_use]
+pub fn format_provision_instance_name(
+    prefix: &str,
+    role: ScaleUpRole,
+    trusted_tenant_scope: Option<&str>,
+    timestamp_secs: u64,
+    idx: usize,
+) -> String {
+    let raw = if let Some(tenant) = trusted_tenant_scope
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        let slug = sanitize_gce_dns_label(tenant, 18);
+        format!("{prefix}-t-{slug}-{timestamp_secs}-{idx}")
+    } else {
+        format!("{prefix}-{}-{timestamp_secs}-{idx}", role.as_str())
+    };
+    sanitize_gce_dns_label(&raw, 63)
+}
+
+fn sanitize_gce_dns_label(raw: &str, max_len: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_len));
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if out.len() >= max_len {
+            break;
+        }
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() {
+            out.push(lower);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() || !out.as_bytes()[0].is_ascii_lowercase() {
+        out.insert(0, 'w');
+        out.truncate(max_len);
+    }
+    out
+}
+
+fn sanitize_gce_label_value(raw: &str) -> String {
+    let mut out: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .take(63)
+        .collect();
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
 }
 
 /// Backend-neutral cloud VM driver used by the worker autoscaler.
@@ -348,6 +476,41 @@ pub trait CloudWorkerDriver: Send + Sync {
         default_create_instances_batch(self, requests)
     }
 
+    /// Creates one worker VM for a rich [`ProvisionRequest`] (including optional
+    /// per-tenant exclusive lock `trusted_tenant_scope` and `isolation_class`).
+    ///
+    /// Defaults to [`Self::create_instance_with_role`] for drivers that do not
+    /// require per-instance tenant metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error when creation fails or config is invalid.
+    fn create_instance_for_request(
+        &self,
+        request: &ProvisionRequest,
+    ) -> Result<CloudWorkerInstance, String> {
+        let mut created = self.create_instance_with_role(&request.name, request.role)?;
+        if created.trusted_tenant_scope.is_none() {
+            created
+                .trusted_tenant_scope
+                .clone_from(&request.trusted_tenant_scope);
+        }
+        Ok(created)
+    }
+
+    /// Object-safe dynamic dispatch batch creation helper for [`ProvisionRequest`]s
+    /// (supporting per-tenant dedicated Cloud VMs with `trusted_tenant_scope`).
+    ///
+    /// # Errors
+    ///
+    /// Returns the first creation error encountered across the batch.
+    fn create_instances_for_requests_dyn(
+        &self,
+        requests: &[ProvisionRequest],
+    ) -> Result<Vec<CloudWorkerInstance>, String> {
+        default_create_instances_for_requests(self, requests)
+    }
+
     /// Deletes one idle worker VM by name.
     ///
     /// # Errors
@@ -362,6 +525,10 @@ pub struct AutoscalerDecision {
     pub scale_up_count: usize,
     #[serde(default)]
     pub scale_up_roles: Vec<ScaleUpRole>,
+    /// Optional per-instance tenant scope locks parallel to `scale_up_roles`
+    /// when `AutoscalerPolicy::per_tenant_dedicated_vms` is active (ADR-016).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scale_up_tenants: Vec<Option<String>>,
     pub scale_down_nodes: Vec<String>,
     /// Trigger smooth rebalance evacuation (`/v1/nodes/rebalance`) whenever
     /// any node is overcommitted, pressured, preempting, or draining back from
@@ -449,6 +616,10 @@ impl AutoscalerState {
         instances: &[CloudWorkerInstance],
         now_unix_ms: u64,
     ) -> AutoscalerDecision {
+        if policy.per_tenant_dedicated_vms {
+            return self.reconcile_per_tenant(policy, control_state, instances, now_unix_ms);
+        }
+
         let target_pool = policy.pool.as_deref().map(crate::normalize_pool_id);
         let all_node_pools: HashMap<&str, &str> = control_state
             .nodes
@@ -505,7 +676,7 @@ impl AutoscalerState {
             .collect();
 
         // Pending unassigned sandboxes awaiting node placement (filtered to target pool).
-        let pending_sandboxes: Vec<(u32, u64)> = control_state
+        let pending_sandboxes: Vec<(u32, u64, u32)> = control_state
             .sandboxes
             .iter()
             .filter(|sb| {
@@ -513,43 +684,63 @@ impl AutoscalerState {
                     && sb.assigned_node.is_none()
                     && target_pool.is_none_or(|p| sb.pool_id() == p)
             })
-            .map(|sb| (u32::from(sb.spec.vcpu_count), u64::from(sb.spec.memory_mib)))
+            .map(|sb| {
+                (
+                    u32::from(sb.spec.vcpu_count),
+                    u64::from(sb.spec.memory_mib),
+                    u32::from(sb.policy.gpu_count),
+                )
+            })
             .collect();
         let pending_count = pending_sandboxes.len();
-        let pending_cpu: u64 = pending_sandboxes.iter().map(|(c, _)| u64::from(*c)).sum();
-        let pending_mem: u64 = pending_sandboxes.iter().map(|(_, m)| *m).sum();
+        let pending_cpu: u64 = pending_sandboxes
+            .iter()
+            .map(|(c, _, _)| u64::from(*c))
+            .sum();
+        let pending_mem: u64 = pending_sandboxes.iter().map(|(_, m, _)| *m).sum();
+        let pending_gpus: u64 = pending_sandboxes
+            .iter()
+            .map(|(_, _, g)| u64::from(*g))
+            .sum();
 
         let mut spare_cpu: u64 = 0;
         let mut spare_mem: u64 = 0;
+        let mut spare_gpus: u64 = 0;
         let mut comfort_spare_cpu: u64 = 0;
         let mut comfort_spare_mem: u64 = 0;
         let mut total_physical_cpu: u64 = 0;
         let mut total_physical_mem: u64 = 0;
         let mut total_effective_cpu: u64 = 0;
         let mut total_effective_mem: u64 = 0;
+        let mut total_capacity_gpus: u64 = 0;
         let mut total_allocated_cpu: u64 = 0;
         let mut total_allocated_mem: u64 = 0;
+        let mut total_allocated_gpus: u64 = 0;
         let mut overflow_cpu: u64 = 0;
         let mut overflow_mem: u64 = 0;
         let mut preempting_cpu: u64 = 0;
         let mut preempting_mem: u64 = 0;
+        let mut preempting_gpus: u64 = 0;
         let mut preempting_count: usize = 0;
         let mut overcommitted_count: usize = 0;
         let mut pressure_count: usize = 0;
         let mut empty_cool_nodes: usize = 0;
         let mut booting_count: usize = 0;
         let mut total_active_sandboxes: u64 = 0;
-        let mut sim_slots: Vec<(u32, u64)> = Vec::new();
+        let mut sim_slots: Vec<(u32, u64, u32)> = Vec::new();
 
         for node in &capacities {
             total_active_sandboxes = total_active_sandboxes.saturating_add(node.active_sandboxes);
             total_allocated_cpu = total_allocated_cpu.saturating_add(u64::from(node.allocated_cpu));
             total_allocated_mem = total_allocated_mem.saturating_add(node.allocated_memory_mib);
+            total_allocated_gpus =
+                total_allocated_gpus.saturating_add(u64::from(node.allocated_gpus));
 
             if node.preempting {
                 preempting_count += 1;
                 preempting_cpu = preempting_cpu.saturating_add(u64::from(node.allocated_cpu));
                 preempting_mem = preempting_mem.saturating_add(node.allocated_memory_mib);
+                preempting_gpus = preempting_gpus.saturating_add(u64::from(node.allocated_gpus));
                 continue;
             }
             if node.overcommitted {
@@ -574,19 +765,26 @@ impl AutoscalerState {
             if node.schedulable {
                 spare_cpu = spare_cpu.saturating_add(u64::from(node.available_cpu));
                 spare_mem = spare_mem.saturating_add(node.available_memory_mib);
+                spare_gpus = spare_gpus.saturating_add(u64::from(node.available_gpus));
                 total_physical_cpu =
                     total_physical_cpu.saturating_add(u64::from(node.physical_cpu));
                 total_physical_mem = total_physical_mem.saturating_add(node.physical_memory_mib);
                 total_effective_cpu =
                     total_effective_cpu.saturating_add(u64::from(node.capacity_cpu));
                 total_effective_mem = total_effective_mem.saturating_add(node.capacity_memory_mib);
+                total_capacity_gpus =
+                    total_capacity_gpus.saturating_add(u64::from(node.capacity_gpus));
                 let node_comfort_cpu = node.physical_cpu.saturating_sub(node.allocated_cpu);
                 let node_comfort_mem = node
                     .physical_memory_mib
                     .saturating_sub(node.allocated_memory_mib);
                 comfort_spare_cpu = comfort_spare_cpu.saturating_add(u64::from(node_comfort_cpu));
                 comfort_spare_mem = comfort_spare_mem.saturating_add(node_comfort_mem);
-                sim_slots.push((node.available_cpu, node.available_memory_mib));
+                sim_slots.push((
+                    node.available_cpu,
+                    node.available_memory_mib,
+                    node.available_gpus,
+                ));
             }
         }
         for inst in &pool_instances {
@@ -594,38 +792,46 @@ impl AutoscalerState {
                 booting_count += 1;
                 spare_cpu = spare_cpu.saturating_add(u64::from(policy.node_vcpu));
                 spare_mem = spare_mem.saturating_add(policy.node_memory_mib);
+                spare_gpus = spare_gpus.saturating_add(u64::from(policy.node_gpus));
                 total_physical_cpu = total_physical_cpu.saturating_add(u64::from(policy.node_vcpu));
                 total_physical_mem = total_physical_mem.saturating_add(policy.node_memory_mib);
                 total_effective_cpu =
                     total_effective_cpu.saturating_add(u64::from(policy.node_vcpu));
                 total_effective_mem = total_effective_mem.saturating_add(policy.node_memory_mib);
+                total_capacity_gpus =
+                    total_capacity_gpus.saturating_add(u64::from(policy.node_gpus));
                 comfort_spare_cpu = comfort_spare_cpu.saturating_add(u64::from(policy.node_vcpu));
                 comfort_spare_mem = comfort_spare_mem.saturating_add(policy.node_memory_mib);
-                sim_slots.push((policy.node_vcpu, policy.node_memory_mib));
+                sim_slots.push((policy.node_vcpu, policy.node_memory_mib, policy.node_gpus));
             }
         }
 
         // Simulate bin-packing pending sandboxes onto existing slots to catch
-        // fragmentation where aggregate headroom is sufficient but no single
-        // worker has contiguous capacity for a pending sandbox.
+        // fragmentation and GPU slot exhaustion where CPU/RAM headroom exists
+        // but no single worker has contiguous CPU/RAM/GPU capacity.
         let mut unfit_count: usize = 0;
         let mut unfit_cpu: u64 = 0;
         let mut unfit_mem: u64 = 0;
-        for &(need_cpu, need_mem) in &pending_sandboxes {
+        let mut unfit_gpus: u64 = 0;
+        for &(need_cpu, need_mem, need_gpu) in &pending_sandboxes {
             if let Some((slot_idx, _)) = sim_slots
                 .iter()
                 .enumerate()
-                .filter(|(_, (avail_cpu, avail_mem))| {
-                    *avail_cpu >= need_cpu && *avail_mem >= need_mem
+                .filter(|(_, (avail_cpu, avail_mem, avail_gpu))| {
+                    *avail_cpu >= need_cpu && *avail_mem >= need_mem && *avail_gpu >= need_gpu
                 })
-                .min_by_key(|(_, (avail_cpu, avail_mem))| (*avail_mem, *avail_cpu))
+                .min_by_key(|(_, (avail_cpu, avail_mem, avail_gpu))| {
+                    (*avail_gpu, *avail_mem, *avail_cpu)
+                })
             {
                 sim_slots[slot_idx].0 = sim_slots[slot_idx].0.saturating_sub(need_cpu);
                 sim_slots[slot_idx].1 = sim_slots[slot_idx].1.saturating_sub(need_mem);
+                sim_slots[slot_idx].2 = sim_slots[slot_idx].2.saturating_sub(need_gpu);
             } else {
                 unfit_count += 1;
                 unfit_cpu = unfit_cpu.saturating_add(u64::from(need_cpu));
                 unfit_mem = unfit_mem.saturating_add(need_mem);
+                unfit_gpus = unfit_gpus.saturating_add(u64::from(need_gpu));
             }
         }
 
@@ -678,9 +884,15 @@ impl AutoscalerState {
         } else {
             0
         };
+        let required_gpus = if has_active_demand {
+            pending_gpus.saturating_add(u64::from(policy.headroom_gpus))
+        } else {
+            0
+        };
 
         let mut deficit_cpu = required_cpu.saturating_sub(spare_cpu).max(unfit_cpu);
         let mut deficit_mem = required_mem.saturating_sub(spare_mem).max(unfit_mem);
+        let mut deficit_gpus = required_gpus.saturating_sub(spare_gpus).max(unfit_gpus);
 
         let high_density = policy.is_high_density();
 
@@ -714,23 +926,31 @@ impl AutoscalerState {
         };
         let preempt_cpu_deficit = preempting_cpu.saturating_sub(preempt_target_cpu);
         let preempt_mem_deficit = preempting_mem.saturating_sub(preempt_target_mem);
+        let preempt_accel_deficit = preempting_gpus.saturating_sub(spare_gpus);
 
         deficit_cpu = deficit_cpu.max(sponge_cpu_deficit).max(preempt_cpu_deficit);
         deficit_mem = deficit_mem.max(sponge_mem_deficit).max(preempt_mem_deficit);
+        deficit_gpus = deficit_gpus.max(preempt_accel_deficit);
 
         let node_vcpu = u64::from(policy.node_vcpu.max(1));
         let node_mem = policy.node_memory_mib.max(1);
         let cpu_nodes = usize::try_from(deficit_cpu.div_ceil(node_vcpu)).unwrap_or(usize::MAX);
         let mem_nodes = usize::try_from(deficit_mem.div_ceil(node_mem)).unwrap_or(usize::MAX);
-        let mut demand_nodes = if unfit_count > 0 {
-            cpu_nodes.max(mem_nodes).max(1)
+        let gpu_nodes = if deficit_gpus > 0 {
+            let per_node = u64::from(policy.node_gpus.max(1));
+            usize::try_from(deficit_gpus.div_ceil(per_node)).unwrap_or(usize::MAX)
         } else {
-            cpu_nodes.max(mem_nodes)
+            0
+        };
+        let mut demand_nodes = if unfit_count > 0 {
+            cpu_nodes.max(mem_nodes).max(gpu_nodes).max(1)
+        } else {
+            cpu_nodes.max(mem_nodes).max(gpu_nodes)
         };
 
         // Proactive watermark scaling: evaluate against effective advertised capacity in
         // HighDensity mode (plus live physical RAM pressure) or physical capacity in
-        // Strict/MildSponge modes.
+        // Strict/MildSponge modes, plus GPU slot saturation when GPUs are present.
         let (watermark_denom_cpu, watermark_denom_mem) = if high_density {
             (total_effective_cpu, total_effective_mem)
         } else {
@@ -738,17 +958,22 @@ impl AutoscalerState {
         };
         let mut watermark_triggered = false;
         if demand_nodes == 0 && booting_count == 0 && has_active_demand {
-            let utilization_hit = policy.scale_up_utilization_pct > 0
-                && watermark_denom_cpu > 0
-                && watermark_denom_mem > 0
-                && {
+            let utilization_hit = policy.scale_up_utilization_pct > 0 && {
+                let watermark = u128::from(policy.scale_up_utilization_pct);
+                let cpu_mem_hit = watermark_denom_cpu > 0 && watermark_denom_mem > 0 && {
                     let cpu_pct =
                         (u128::from(total_allocated_cpu) * 100) / u128::from(watermark_denom_cpu);
                     let mem_pct =
                         (u128::from(total_allocated_mem) * 100) / u128::from(watermark_denom_mem);
-                    let watermark = u128::from(policy.scale_up_utilization_pct);
                     cpu_pct >= watermark || mem_pct >= watermark
                 };
+                let gpu_hit = total_capacity_gpus > 0 && {
+                    let gpu_pct =
+                        (u128::from(total_allocated_gpus) * 100) / u128::from(total_capacity_gpus);
+                    gpu_pct >= watermark
+                };
+                cpu_mem_hit || gpu_hit
+            };
             // Evaluate physical host pressure independently of `watermark_denom`
             // (preventing deadlock when all hosts soft-cordon to capacity 0) while
             // capping pressure-only scale-up once surplus empty cool peers already exist
@@ -822,7 +1047,7 @@ impl AutoscalerState {
         // Update idle cooldown timers for every cloud worker instance.
         // Also collect immediately-terminable `Drained` nodes (ADR-012) which
         // bypass idle cooldown once empty so Track B rotation retires v_old fast.
-        let mut eligible_idle: Vec<(bool, u64, String, u32, u64)> = Vec::new();
+        let mut eligible_idle: Vec<(bool, u64, String, u32, u64, u32)> = Vec::new();
         let mut immediately_drained: Vec<String> = Vec::new();
         for inst in &pool_instances {
             let node_view = node_map.get(inst.name.as_str()).copied();
@@ -835,25 +1060,39 @@ impl AutoscalerState {
                 self.idle_since_ms.remove(&inst.name);
                 continue;
             }
-            let (active_sandboxes, avail_cpu, avail_mem, is_preempting) = node_view.map_or_else(
-                || (0, policy.node_vcpu, policy.node_memory_mib, false),
-                |node| {
-                    (
-                        node.active_sandboxes,
-                        if node.schedulable {
-                            node.available_cpu
-                        } else {
-                            0
-                        },
-                        if node.schedulable {
-                            node.available_memory_mib
-                        } else {
-                            0
-                        },
-                        node.preempting,
-                    )
-                },
-            );
+            let (active_sandboxes, avail_cpu, avail_mem, avail_gpus, is_preempting) = node_view
+                .map_or_else(
+                    || {
+                        (
+                            0,
+                            policy.node_vcpu,
+                            policy.node_memory_mib,
+                            policy.node_gpus,
+                            false,
+                        )
+                    },
+                    |node| {
+                        (
+                            node.active_sandboxes,
+                            if node.schedulable {
+                                node.available_cpu
+                            } else {
+                                0
+                            },
+                            if node.schedulable {
+                                node.available_memory_mib
+                            } else {
+                                0
+                            },
+                            if node.schedulable {
+                                node.available_gpus
+                            } else {
+                                0
+                            },
+                            node.preempting,
+                        )
+                    },
+                );
 
             let boot_grace_ms = 60_000_u64;
             if active_sandboxes == 0
@@ -885,6 +1124,7 @@ impl AutoscalerState {
                         inst.name.clone(),
                         avail_cpu,
                         avail_mem,
+                        avail_gpus,
                     ));
                 }
             } else {
@@ -943,21 +1183,26 @@ impl AutoscalerState {
             let max_removable = current_count.saturating_sub(policy.min_nodes);
             let mut remaining_spare_cpu = spare_cpu;
             let mut remaining_spare_mem = spare_mem;
+            let mut remaining_spare_gpus = spare_gpus;
 
-            for (_, _, name, node_avail_cpu, node_avail_mem) in eligible_idle {
+            for (_, _, name, node_avail_cpu, node_avail_mem, node_avail_gpus) in eligible_idle {
                 if scale_down_nodes.len() >= max_removable {
                     break;
                 }
                 let next_spare_cpu = remaining_spare_cpu.saturating_sub(u64::from(node_avail_cpu));
                 let next_spare_mem = remaining_spare_mem.saturating_sub(node_avail_mem);
+                let next_spare_gpus =
+                    remaining_spare_gpus.saturating_sub(u64::from(node_avail_gpus));
                 if total_active_sandboxes > 0
                     && (next_spare_cpu < u64::from(policy.headroom_vcpu)
-                        || next_spare_mem < policy.headroom_memory_mib)
+                        || next_spare_mem < policy.headroom_memory_mib
+                        || next_spare_gpus < u64::from(policy.headroom_gpus))
                 {
                     continue;
                 }
                 remaining_spare_cpu = next_spare_cpu;
                 remaining_spare_mem = next_spare_mem;
+                remaining_spare_gpus = next_spare_gpus;
                 scale_down_nodes.push(name);
             }
         }
@@ -1000,6 +1245,10 @@ impl AutoscalerState {
                     "scale_up={scale_up_count} to satisfy min_nodes={} (healthy={healthy_instance_count})",
                     policy.min_nodes
                 )
+            } else if deficit_gpus > 0 {
+                format!(
+                    "scale_up={scale_up_count} for GPU demand (pending={pending_count}, unfit_gpus={unfit_gpus}, spare_gpus={spare_gpus}, spare_cpu={spare_cpu}, spare_mem={spare_mem})"
+                )
             } else {
                 format!(
                     "scale_up={scale_up_count} (pending={pending_count}, unfit={unfit_count}, spare_cpu={spare_cpu}, spare_mem={spare_mem})"
@@ -1027,11 +1276,336 @@ impl AutoscalerState {
         AutoscalerDecision {
             scale_up_count,
             scale_up_roles,
+            scale_up_tenants: Vec::new(),
             scale_down_nodes,
             trigger_rebalance,
             rebalance_target_pool: None,
             trigger_defrag,
             target_release_id,
+            reason,
+        }
+    }
+
+    /// Per-tenant dedicated Cloud VM reconciliation mode (ADR-016):
+    ///
+    /// Enforces hard single-tenant VM boundaries for L1 `crun` pools:
+    /// 1. Pending sandboxes are strictly binned by `sandbox.tenant`.
+    /// 2. Only live nodes or booting VMs pinned to `trusted_tenant_scope == Some(T)`
+    ///    count toward tenant `T`'s capacity (zero cross-tenant sharing).
+    /// 3. Idle tenant VMs are ALWAYS destroyed on cooldown and NEVER reassigned
+    ///    to another tenant — even while other tenants are scaling up.
+    #[allow(clippy::too_many_lines)]
+    fn reconcile_per_tenant(
+        &mut self,
+        policy: &AutoscalerPolicy,
+        control_state: &ControlState,
+        instances: &[CloudWorkerInstance],
+        now_unix_ms: u64,
+    ) -> AutoscalerDecision {
+        let target_pool = policy.pool.as_deref().map(crate::normalize_pool_id);
+        let all_node_pools: HashMap<&str, &str> = control_state
+            .nodes
+            .iter()
+            .map(|node| (node.id.as_str(), node.pool_id()))
+            .collect();
+        let pool_instances: Vec<&CloudWorkerInstance> = instances
+            .iter()
+            .filter(|inst| {
+                target_pool.is_none_or(|p| {
+                    all_node_pools
+                        .get(inst.name.as_str())
+                        .is_none_or(|node_pool| *node_pool == p)
+                })
+            })
+            .collect();
+        let instance_names: HashSet<&str> = pool_instances
+            .iter()
+            .map(|inst| inst.name.as_str())
+            .collect();
+        let capacities: Vec<NodeCapacityView> = control_state
+            .node_capacities()
+            .into_iter()
+            .filter(|node| {
+                target_pool.is_none_or(|p| node.pool == p)
+                    && instance_names.contains(node.id.as_str())
+            })
+            .collect();
+        let node_map: HashMap<&str, &NodeCapacityView> = capacities
+            .iter()
+            .map(|node| (node.id.as_str(), node))
+            .collect();
+
+        let protected_nodes: HashSet<&str> = control_state
+            .sandboxes
+            .iter()
+            .filter_map(|sb| {
+                let assigned = sb.assigned_node.as_deref()?;
+                let live_or_unbacked = matches!(
+                    sb.observed,
+                    SandboxStateWire::Creating
+                        | SandboxStateWire::Running
+                        | SandboxStateWire::Stopping
+                ) || (sb.observed == SandboxStateWire::Paused
+                    && sb.checkpoint.is_none());
+                live_or_unbacked.then_some(assigned)
+            })
+            .collect();
+
+        // Bin pending unassigned sandboxes strictly by tenant.
+        let mut pending_by_tenant: BTreeMap<String, Vec<(u32, u64, u32)>> = BTreeMap::new();
+        for sb in &control_state.sandboxes {
+            if sb.observed == SandboxStateWire::Creating
+                && sb.assigned_node.is_none()
+                && target_pool.is_none_or(|p| sb.pool_id() == p)
+            {
+                let tenant = sb.tenant.trim();
+                if !tenant.is_empty() {
+                    pending_by_tenant
+                        .entry(tenant.to_owned())
+                        .or_default()
+                        .push((
+                            u32::from(sb.spec.vcpu_count),
+                            u64::from(sb.spec.memory_mib),
+                            u32::from(sb.policy.gpu_count),
+                        ));
+                }
+            }
+        }
+
+        // Map every live or booting VM to its authoritative owner tenant.
+        let mut owner_by_instance: HashMap<&str, Option<&str>> = HashMap::new();
+        let mut slots_by_tenant: BTreeMap<&str, Vec<(u32, u64, u32)>> = BTreeMap::new();
+        let mut preempting_by_tenant: BTreeMap<&str, (u64, u64, u64)> = BTreeMap::new();
+        let mut total_active_sandboxes: u64 = 0;
+
+        for inst in &pool_instances {
+            let node_view = node_map.get(inst.name.as_str()).copied();
+            let owner = node_view
+                .and_then(|n| n.trusted_tenant_scope.as_deref())
+                .or(inst.trusted_tenant_scope.as_deref())
+                .map(str::trim)
+                .filter(|t| !t.is_empty());
+            owner_by_instance.insert(inst.name.as_str(), owner);
+
+            match (node_view, owner) {
+                (Some(node), Some(tenant)) => {
+                    total_active_sandboxes =
+                        total_active_sandboxes.saturating_add(node.active_sandboxes);
+                    if node.preempting {
+                        let entry = preempting_by_tenant.entry(tenant).or_insert((0, 0, 0));
+                        entry.0 = entry.0.saturating_add(u64::from(node.allocated_cpu));
+                        entry.1 = entry.1.saturating_add(node.allocated_memory_mib);
+                        entry.2 = entry.2.saturating_add(u64::from(node.allocated_gpus));
+                    } else if node.schedulable {
+                        slots_by_tenant.entry(tenant).or_default().push((
+                            node.available_cpu,
+                            node.available_memory_mib,
+                            node.available_gpus,
+                        ));
+                    }
+                }
+                (None, Some(tenant)) => {
+                    // Booting VM pinned to `tenant`: count its expected capacity ONLY for `tenant`.
+                    slots_by_tenant.entry(tenant).or_default().push((
+                        policy.node_vcpu,
+                        policy.node_memory_mib,
+                        policy.node_gpus,
+                    ));
+                }
+                (Some(node), None) => {
+                    total_active_sandboxes =
+                        total_active_sandboxes.saturating_add(node.active_sandboxes);
+                }
+                (None, None) => {}
+            }
+        }
+
+        let current_count = pool_instances.len();
+        let max_additional = policy.max_nodes.saturating_sub(current_count);
+        let node_vcpu = u64::from(policy.node_vcpu.max(1));
+        let node_mem = policy.node_memory_mib.max(1);
+
+        let mut candidate_tenants: BTreeSet<String> = pending_by_tenant.keys().cloned().collect();
+        for tenant in preempting_by_tenant.keys() {
+            candidate_tenants.insert((*tenant).to_owned());
+        }
+
+        let mut scale_up_roles = Vec::new();
+        let mut scale_up_tenants: Vec<Option<String>> = Vec::new();
+        let mut tenants_scaled: Vec<String> = Vec::new();
+
+        for tenant in &candidate_tenants {
+            if scale_up_roles.len() >= max_additional {
+                break;
+            }
+            let mut sim_slots = slots_by_tenant
+                .get(tenant.as_str())
+                .cloned()
+                .unwrap_or_default();
+            let pending = pending_by_tenant
+                .get(tenant.as_str())
+                .map_or(&[][..], Vec::as_slice);
+
+            let mut unfit_count: usize = 0;
+            let mut unfit_cpu: u64 = 0;
+            let mut unfit_mem: u64 = 0;
+            let mut unfit_gpus: u64 = 0;
+            for &(need_cpu, need_mem, need_gpu) in pending {
+                if let Some((slot_idx, _)) = sim_slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (avail_cpu, avail_mem, avail_gpu))| {
+                        *avail_cpu >= need_cpu && *avail_mem >= need_mem && *avail_gpu >= need_gpu
+                    })
+                    .min_by_key(|(_, (avail_cpu, avail_mem, avail_gpu))| {
+                        (*avail_gpu, *avail_mem, *avail_cpu)
+                    })
+                {
+                    sim_slots[slot_idx].0 = sim_slots[slot_idx].0.saturating_sub(need_cpu);
+                    sim_slots[slot_idx].1 = sim_slots[slot_idx].1.saturating_sub(need_mem);
+                    sim_slots[slot_idx].2 = sim_slots[slot_idx].2.saturating_sub(need_gpu);
+                } else {
+                    unfit_count += 1;
+                    unfit_cpu = unfit_cpu.saturating_add(u64::from(need_cpu));
+                    unfit_mem = unfit_mem.saturating_add(need_mem);
+                    unfit_gpus = unfit_gpus.saturating_add(u64::from(need_gpu));
+                }
+            }
+
+            let spare_cpu: u64 = sim_slots.iter().map(|(c, _, _)| u64::from(*c)).sum();
+            let spare_mem: u64 = sim_slots.iter().map(|(_, m, _)| *m).sum();
+            let spare_gpus: u64 = sim_slots.iter().map(|(_, _, g)| u64::from(*g)).sum();
+            let (preempt_cpu, preempt_mem, preempt_gpus) = preempting_by_tenant
+                .get(tenant.as_str())
+                .copied()
+                .unwrap_or((0, 0, 0));
+            let deficit_cpu = unfit_cpu.max(preempt_cpu.saturating_sub(spare_cpu));
+            let deficit_mem = unfit_mem.max(preempt_mem.saturating_sub(spare_mem));
+            let deficit_gpus = unfit_gpus.max(preempt_gpus.saturating_sub(spare_gpus));
+
+            let cpu_nodes = usize::try_from(deficit_cpu.div_ceil(node_vcpu)).unwrap_or(usize::MAX);
+            let mem_nodes = usize::try_from(deficit_mem.div_ceil(node_mem)).unwrap_or(usize::MAX);
+            let gpu_nodes = if deficit_gpus > 0 {
+                let per_node = u64::from(policy.node_gpus.max(1));
+                usize::try_from(deficit_gpus.div_ceil(per_node)).unwrap_or(usize::MAX)
+            } else {
+                0
+            };
+            let mut needed = if unfit_count > 0 {
+                cpu_nodes.max(mem_nodes).max(gpu_nodes).max(1)
+            } else {
+                cpu_nodes.max(mem_nodes).max(gpu_nodes)
+            };
+
+            let budget = max_additional.saturating_sub(scale_up_roles.len());
+            needed = needed.min(budget);
+            if needed > 0 {
+                tenants_scaled.push(format!("{tenant}x{needed}"));
+                for _ in 0..needed {
+                    scale_up_roles.push(ScaleUpRole::Burst);
+                    scale_up_tenants.push(Some(tenant.clone()));
+                }
+            }
+        }
+
+        // Strict non-reuse scale-to-zero destruction:
+        // An idle VM owned by tenant T is terminated after cooldown regardless of
+        // whether OTHER tenants have pending sandboxes, because T's VM may NEVER
+        // be reassigned to another tenant.
+        self.idle_since_ms
+            .retain(|name, _| instance_names.contains(name.as_str()));
+
+        let mut eligible_idle: Vec<(u64, String)> = Vec::new();
+        let mut immediately_drained: Vec<String> = Vec::new();
+        for inst in &pool_instances {
+            let node_view = node_map.get(inst.name.as_str()).copied();
+            let is_booting = node_view.is_none();
+            if let Some(node) = node_view
+                && node.lifecycle_state == crate::NodeLifecycleState::Drained
+                && node.active_sandboxes == 0
+            {
+                immediately_drained.push(inst.name.clone());
+                self.idle_since_ms.remove(&inst.name);
+                continue;
+            }
+            let (active_sandboxes, is_preempting) =
+                node_view.map_or((0, false), |node| (node.active_sandboxes, node.preempting));
+            let owner = owner_by_instance.get(inst.name.as_str()).copied().flatten();
+            let owner_has_pending = owner.is_some_and(|t| pending_by_tenant.contains_key(t));
+
+            let boot_grace_ms = 60_000_u64;
+            if active_sandboxes == 0
+                && !protected_nodes.contains(inst.name.as_str())
+                && !owner_has_pending
+                && !is_preempting
+            {
+                let since = *self
+                    .idle_since_ms
+                    .entry(inst.name.clone())
+                    .or_insert(now_unix_ms);
+                let required_cooldown = policy.cooldown_ms_for_instance(&inst.name);
+                let boot_grace_satisfied = if !is_booting {
+                    true
+                } else if inst.created_unix_ms > 0 {
+                    now_unix_ms.saturating_sub(inst.created_unix_ms) >= boot_grace_ms
+                } else {
+                    now_unix_ms.saturating_sub(since) >= boot_grace_ms
+                };
+                if boot_grace_satisfied && now_unix_ms.saturating_sub(since) >= required_cooldown {
+                    eligible_idle.push((since, inst.name.clone()));
+                }
+            } else {
+                self.idle_since_ms.remove(&inst.name);
+            }
+        }
+
+        let mut scale_down_nodes = Vec::new();
+        let max_removable = current_count.saturating_sub(policy.min_nodes);
+        immediately_drained.sort();
+        for name in immediately_drained.into_iter().take(max_removable) {
+            scale_down_nodes.push(name);
+        }
+        eligible_idle.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, name) in eligible_idle {
+            if scale_down_nodes.len() >= max_removable {
+                break;
+            }
+            scale_down_nodes.push(name);
+        }
+
+        let scale_up_count = scale_up_roles.len();
+        let pending_total: usize = pending_by_tenant.values().map(Vec::len).sum();
+        let reason = if scale_up_count > 0 && !scale_down_nodes.is_empty() {
+            format!(
+                "per_tenant_dedicated_vms: scale_up={scale_up_count} ({}) + destroy_idle={}",
+                tenants_scaled.join(","),
+                scale_down_nodes.len()
+            )
+        } else if scale_up_count > 0 {
+            format!(
+                "per_tenant_dedicated_vms: scale_up={scale_up_count} for tenants [{}]",
+                tenants_scaled.join(",")
+            )
+        } else if !scale_down_nodes.is_empty() {
+            format!(
+                "per_tenant_dedicated_vms: destroy {} idle dedicated tenant VM(s) (strict non-reuse)",
+                scale_down_nodes.len()
+            )
+        } else {
+            format!(
+                "per_tenant_dedicated_vms steady (instances={current_count}, active_sandboxes={total_active_sandboxes}, pending={pending_total})"
+            )
+        };
+
+        AutoscalerDecision {
+            scale_up_count,
+            scale_up_roles,
+            scale_up_tenants,
+            scale_down_nodes,
+            trigger_rebalance: !preempting_by_tenant.is_empty(),
+            rebalance_target_pool: None,
+            trigger_defrag: false,
+            target_release_id: None,
             reason,
         }
     }
@@ -1139,9 +1713,29 @@ pub struct GceWorkerConfig {
     pub no_external_ip: bool,
     /// Validate configured machine types against known GCE KVM-capable families
     /// (Intel nested-virt, AMD `n4d`, and `*-metal` bare metal). Set to `false`
-    /// (`MABOX_GCE_VALIDATE_MACHINE_TYPE=false`) to allow newly introduced SKUs.
+    /// (`MABOX_GCE_VALIDATE_MACHINE_TYPE=false`) or disable `enable_nested_virtualization`
+    /// to allow any non-KVM SKU (AMD `c3d`/`t2d`, ARM `t2a`/`c4a`, `e2`).
     #[serde(default = "default_true")]
     pub validate_machine_type: bool,
+    /// Request Intel/AMD nested KVM virtualization (`--enable-nested-virtualization`
+    /// / `advancedMachineFeatures.enableNestedVirtualization`). Defaults to `true`
+    /// for Firecracker L3 VMs; set to `false` for non-KVM L1 `crun` / L2 `gVisor` /
+    /// L0 `isolate` workers so any cheap Spot / AMD / ARM SKU can be provisioned.
+    #[serde(default = "default_true")]
+    pub enable_nested_virtualization: bool,
+    /// Optional default worker runtime passed via GCE metadata `mabox-runtime`
+    /// (e.g. `"crun"`, `"gvisor"`, `"isolate"`, `"firecracker"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+    /// Optional GCE GPU accelerator type attached via `--accelerator` /
+    /// `guestAccelerators` (e.g. `"nvidia-l4"`, `"nvidia-tesla-t4"`,
+    /// `"nvidia-tesla-a100"`). For `g2-*`/`a2-*`/`a3-*` GPU-bundled machine
+    /// types, leave unset and GPUs are inferred automatically from `machine_type`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accelerator_type: Option<String>,
+    /// Number of GCE GPUs to attach with `accelerator_type` (`0` = none / bundled).
+    #[serde(default)]
+    pub accelerator_count: u32,
     /// Transport mode (`auto`, `rest`, `gcloud`).
     #[serde(default)]
     pub transport: GceTransportMode,
@@ -1182,6 +1776,10 @@ impl Default for GceWorkerConfig {
             use_bulk_insert: true,
             no_external_ip: true,
             validate_machine_type: true,
+            enable_nested_virtualization: true,
+            runtime: None,
+            accelerator_type: None,
+            accelerator_count: 0,
             transport: GceTransportMode::Auto,
             compute_api_base: None,
             access_token: None,
@@ -1210,7 +1808,7 @@ pub fn is_gce_stockout_error(stderr: &str) -> bool {
         || upper.contains("NOT AVAILABLE IN ZONE")
 }
 
-/// Infers `(vcpu, memory_mib)` from a standard GCP Intel machine type string
+/// Infers `(vcpu, memory_mib)` from a standard GCP machine type string
 /// (for example `c3-highcpu-4` -> `(4, 8192)`, `n4-highcpu-8` -> `(8, 16384)`).
 #[must_use]
 pub fn infer_machine_vcpu_and_memory(machine_type: &str) -> (u32, u64) {
@@ -1227,6 +1825,30 @@ pub fn infer_machine_vcpu_and_memory(machine_type: &str) -> (u32, u64) {
         4
     };
     (vcpu, u64::from(vcpu) * gib_per_vcpu * 1024)
+}
+
+/// Infers bundled physical NVIDIA GPU count from GCE GPU machine types
+/// (`g2-standard-*` L4, `a2-highgpu-*g` / `a2-ultragpu-*g` A100, `a3-*gpu-*g` H100).
+#[must_use]
+pub fn infer_machine_gpus(machine_type: &str) -> u32 {
+    let lowered = machine_type.trim().to_ascii_lowercase();
+    if let Some(rest) = lowered.strip_prefix("g2-standard-") {
+        return match rest.parse::<u32>().ok() {
+            Some(24) => 2,
+            Some(48) => 4,
+            Some(96) => 8,
+            Some(4 | 8 | 12 | 16 | 32) => 1,
+            _ => 0,
+        };
+    }
+    if (lowered.starts_with("a2-") || lowered.starts_with("a3-"))
+        && let Some(last) = lowered.rsplit('-').next()
+        && let Some(num) = last.strip_suffix('g')
+        && let Ok(count) = num.parse::<u32>()
+    {
+        return count;
+    }
+    0
 }
 
 fn env_non_empty(names: &[&str]) -> Option<String> {
@@ -1305,6 +1927,11 @@ impl AutoscalerPolicy {
                 explicit_scale_up_on_overcommit
             }
         };
+        let inferred_gpus = std::env::var("MABOX_GCE_ACCELERATOR_COUNT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|c| *c > 0)
+            .unwrap_or_else(|| infer_machine_gpus(machine_type));
         Self {
             min_nodes,
             max_nodes: max_nodes.max(min_nodes),
@@ -1316,6 +1943,10 @@ impl AutoscalerPolicy {
                 .ok()
                 .and_then(|v| v.trim().parse::<u64>().ok())
                 .unwrap_or(inferred_mem_mib),
+            node_gpus: std::env::var("MABOX_AUTOSCALER_NODE_GPUS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(inferred_gpus),
             idle_cooldown_ms: idle_cooldown_secs.saturating_mul(1_000),
             burst_idle_cooldown_ms,
             headroom_vcpu: std::env::var("MABOX_AUTOSCALER_HEADROOM_VCPU")
@@ -1325,6 +1956,10 @@ impl AutoscalerPolicy {
             headroom_memory_mib: std::env::var("MABOX_AUTOSCALER_HEADROOM_MEMORY_MIB")
                 .ok()
                 .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(0),
+            headroom_gpus: std::env::var("MABOX_AUTOSCALER_HEADROOM_GPUS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
                 .unwrap_or(0),
             enable_defrag: env_bool("MABOX_AUTOSCALER_ENABLE_DEFRAG", defaults.enable_defrag),
             scale_up_utilization_pct: std::env::var("MABOX_AUTOSCALER_SCALE_UP_UTILIZATION_PCT")
@@ -1348,8 +1983,27 @@ impl AutoscalerPolicy {
             pool: env_non_empty(&["MABOX_AUTOSCALER_POOL"]),
             disable_rebalance_pools: parse_pool_set_env("MABOX_AUTOSCALER_DISABLE_REBALANCE_POOLS"),
             disable_defrag_pools: parse_pool_set_env("MABOX_AUTOSCALER_DISABLE_DEFRAG_POOLS"),
+            per_tenant_dedicated_vms: env_bool("MABOX_AUTOSCALER_PER_TENANT_VMS", false),
+            target_isolation_class: parse_target_isolation_class_env(),
         }
     }
+}
+
+fn parse_target_isolation_class_env() -> Option<mabox_core::IsolationClass> {
+    if let Some(raw) = env_non_empty(&["MABOX_AUTOSCALER_ISOLATION_CLASS"])
+        && let Ok(parsed) = mabox_core::IsolationClass::parse(&raw)
+    {
+        return Some(parsed);
+    }
+    if let Some(raw) = env_non_empty(&["MABOX_GCE_ALLOWED_CLOUD_ISOLATION_CLASSES"]) {
+        let mut items = raw.split(',').map(str::trim).filter(|s| !s.is_empty());
+        if let (Some(first), None) = (items.next(), items.next())
+            && let Ok(parsed) = mabox_core::IsolationClass::parse(first)
+        {
+            return Some(parsed);
+        }
+    }
+    None
 }
 
 fn parse_pool_set_env(name: &str) -> BTreeSet<String> {
@@ -1402,7 +2056,26 @@ impl GceWorkerConfig {
         let boot_disk_type = env_non_empty(&["MABOX_GCE_BOOT_DISK_TYPE"]);
         let use_bulk_insert = env_bool("MABOX_GCE_USE_BULK_INSERT", true);
         let no_external_ip = env_bool("MABOX_GCE_NO_EXTERNAL_IP", true);
-        let validate_machine_type = env_bool("MABOX_GCE_VALIDATE_MACHINE_TYPE", true);
+        let runtime = env_non_empty(&["MABOX_GCE_RUNTIME", "MABOX_WORKER_RUNTIME"]);
+        let accelerator_type = env_non_empty(&["MABOX_GCE_ACCELERATOR_TYPE"]);
+        let accelerator_count = std::env::var("MABOX_GCE_ACCELERATOR_COUNT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(u32::from(accelerator_type.is_some()));
+        let is_non_kvm_runtime = runtime.as_deref().is_some_and(|rt| {
+            matches!(
+                rt.trim().to_ascii_lowercase().as_str(),
+                "crun" | "gvisor" | "isolate" | "wasmtime" | "workerd"
+            )
+        });
+        let enable_nested_virtualization = env_bool(
+            "MABOX_GCE_ENABLE_NESTED_VIRTUALIZATION",
+            !is_non_kvm_runtime,
+        );
+        let validate_machine_type = env_bool(
+            "MABOX_GCE_VALIDATE_MACHINE_TYPE",
+            enable_nested_virtualization,
+        );
         let transport = GceTransportMode::parse(env_non_empty(&["MABOX_GCE_TRANSPORT"]).as_deref())
             .unwrap_or(GceTransportMode::Auto);
         let compute_api_base = env_non_empty(&["MABOX_GCE_API_BASE", "MABOX_GCE_API_BASE_URL"]);
@@ -1469,6 +2142,17 @@ impl GceWorkerConfig {
         {
             metadata.insert("mabox-reattach-enabled".to_owned(), reattach);
         }
+        if let Some(rt) = &runtime {
+            metadata.insert("mabox-runtime".to_owned(), rt.clone());
+            if let Some(allowed_cls) = default_allowed_isolation_for_runtime(rt) {
+                metadata
+                    .entry("mabox-allowed-cloud-isolation-classes".to_owned())
+                    .or_insert_with(|| allowed_cls.to_owned());
+            }
+        }
+        if let Some(allowed) = env_non_empty(&["MABOX_GCE_ALLOWED_CLOUD_ISOLATION_CLASSES"]) {
+            metadata.insert("mabox-allowed-cloud-isolation-classes".to_owned(), allowed);
+        }
 
         Self {
             project,
@@ -1495,10 +2179,24 @@ impl GceWorkerConfig {
             use_bulk_insert,
             no_external_ip,
             validate_machine_type,
+            enable_nested_virtualization,
+            runtime,
+            accelerator_type,
+            accelerator_count,
             transport,
             compute_api_base,
             access_token,
         }
+    }
+}
+
+fn default_allowed_isolation_for_runtime(runtime: &str) -> Option<&'static str> {
+    match runtime.trim().to_ascii_lowercase().as_str() {
+        "crun" => Some("container"),
+        "gvisor" => Some("user_kernel"),
+        "isolate" | "wasmtime" | "workerd" => Some("isolate"),
+        "firecracker" | "apple-vz" => Some("micro_vm"),
+        _ => None,
     }
 }
 
@@ -1579,7 +2277,7 @@ impl GceWorkerDriver {
         if config.instance_prefix.trim().is_empty() {
             return Err("GCE instance_prefix must not be empty".to_owned());
         }
-        if config.validate_machine_type {
+        if config.validate_machine_type && config.enable_nested_virtualization {
             validate_gce_kvm_machine_type(&config.machine_type)?;
             if let Some(seed) = config
                 .seed_machine_type
@@ -1686,17 +2384,32 @@ impl GceWorkerDriver {
     /// # Errors
     ///
     /// Returns an error when `name` is empty or `attempt.machine_type` fails Intel validation.
-    #[allow(clippy::too_many_lines)]
     pub fn build_create_args_for_attempt(
         &self,
         name: &str,
         attempt: &GceProvisionAttempt,
     ) -> Result<Vec<String>, String> {
+        self.build_create_args_for_request_and_attempt(name, attempt, None)
+    }
+
+    /// Builds the `gcloud` CLI argument list for a specific [`GceProvisionAttempt`]
+    /// and optional per-tenant exclusive lock `trusted_tenant_scope` (ADR-016).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `name` is empty or `attempt.machine_type` fails KVM validation.
+    #[allow(clippy::too_many_lines)]
+    pub fn build_create_args_for_request_and_attempt(
+        &self,
+        name: &str,
+        attempt: &GceProvisionAttempt,
+        trusted_tenant_scope: Option<&str>,
+    ) -> Result<Vec<String>, String> {
         let trimmed_name = name.trim();
         if trimmed_name.is_empty() {
             return Err("worker instance name must not be empty".to_owned());
         }
-        if self.config.validate_machine_type {
+        if self.config.validate_machine_type && self.config.enable_nested_virtualization {
             validate_gce_kvm_machine_type(&attempt.machine_type)?;
         }
 
@@ -1712,12 +2425,31 @@ impl GceWorkerDriver {
             "--machine-type".to_owned(),
             attempt.machine_type.clone(),
         ];
-        if !is_gce_bare_metal_machine_type(&attempt.machine_type) {
+        if self.config.enable_nested_virtualization
+            && !is_gce_bare_metal_machine_type(&attempt.machine_type)
+        {
             args.push("--enable-nested-virtualization".to_owned());
+        }
+        let attached_gpus = self.effective_gpu_count(&attempt.machine_type);
+        if self.config.accelerator_count > 0
+            && let Some(accel_type) = self
+                .config
+                .accelerator_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+        {
+            args.push(format!(
+                "--accelerator=type={accel_type},count={}",
+                self.config.accelerator_count
+            ));
         }
         if attempt.spot {
             args.push("--provisioning-model=SPOT".to_owned());
             args.push("--instance-termination-action=DELETE".to_owned());
+        } else if attached_gpus > 0 {
+            // GCE strictly requires TERMINATE host maintenance policy on GPU VMs.
+            args.push("--maintenance-policy=TERMINATE".to_owned());
         }
         if let Some(image) = self
             .config
@@ -1796,13 +2528,16 @@ impl GceWorkerDriver {
         for _ in 0..self.config.local_ssd_count {
             args.push("--local-ssd=interface=NVME".to_owned());
         }
-        if !self.config.metadata.is_empty() {
+        let (eff_metadata, labels) = self.effective_metadata_and_labels(
+            attempt.role,
+            &attempt.machine_type,
+            trusted_tenant_scope,
+        );
+        if !eff_metadata.is_empty() {
             // Use `^@^` custom delimiter when metadata values contain commas (e.g. JSON profiles).
-            let has_comma = self.config.metadata.values().any(|v| v.contains(','));
+            let has_comma = eff_metadata.values().any(|v| v.contains(','));
             let sep = if has_comma { "@" } else { "," };
-            let joined = self
-                .config
-                .metadata
+            let joined = eff_metadata
                 .iter()
                 .map(|(k, v)| format!("{k}={v}"))
                 .collect::<Vec<_>>()
@@ -1818,11 +2553,6 @@ impl GceWorkerDriver {
             args.push("--metadata-from-file".to_owned());
             args.push(format!("startup-script={}", script_path.display()));
         }
-        let mut labels = self.config.labels.clone();
-        labels
-            .entry("managed-by".to_owned())
-            .or_insert_with(|| "mabox-autoscaler".to_owned());
-        labels.insert("mabox-tier".to_owned(), attempt.role.as_str().to_owned());
         let labels_str = labels
             .into_iter()
             .map(|(key, value)| format!("{key}={value}"))
@@ -1834,25 +2564,106 @@ impl GceWorkerDriver {
         Ok(args)
     }
 
+    fn effective_gpu_count(&self, machine_type: &str) -> u32 {
+        let inferred = infer_machine_gpus(machine_type);
+        if self.config.accelerator_count > 0 && self.config.accelerator_type.is_some() {
+            self.config.accelerator_count
+        } else {
+            inferred.max(self.config.accelerator_count)
+        }
+    }
+
+    fn effective_metadata_and_labels(
+        &self,
+        role: ScaleUpRole,
+        machine_type: &str,
+        trusted_tenant_scope: Option<&str>,
+    ) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+        let mut metadata = self.config.metadata.clone();
+        if let Some(rt) = self
+            .config
+            .runtime
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            metadata
+                .entry("mabox-runtime".to_owned())
+                .or_insert_with(|| rt.to_owned());
+            if let Some(allowed) = default_allowed_isolation_for_runtime(rt) {
+                metadata
+                    .entry("mabox-allowed-cloud-isolation-classes".to_owned())
+                    .or_insert_with(|| allowed.to_owned());
+            }
+        }
+        let gpu_count = self.effective_gpu_count(machine_type);
+        if gpu_count > 0 {
+            metadata
+                .entry("mabox-capacity-gpus".to_owned())
+                .or_insert_with(|| gpu_count.to_string());
+            metadata
+                .entry("mabox-gvisor-nvproxy".to_owned())
+                .or_insert_with(|| "true".to_owned());
+        }
+        let mut labels = self.config.labels.clone();
+        labels
+            .entry("managed-by".to_owned())
+            .or_insert_with(|| "mabox-autoscaler".to_owned());
+        labels.insert("mabox-tier".to_owned(), role.as_str().to_owned());
+        if let Some(tenant) = trusted_tenant_scope
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            metadata.insert("mabox-trusted-tenant-scope".to_owned(), tenant.to_owned());
+            metadata
+                .entry("mabox-runtime".to_owned())
+                .or_insert_with(|| "crun".to_owned());
+            metadata
+                .entry("mabox-allowed-cloud-isolation-classes".to_owned())
+                .or_insert_with(|| "container".to_owned());
+            let label_val = sanitize_gce_label_value(tenant);
+            if !label_val.is_empty() {
+                labels.insert("mabox-tenant".to_owned(), label_val);
+            }
+        }
+        (metadata, labels)
+    }
+
     /// Builds a native GCE Compute Engine v1 `instances/bulkInsert` JSON request
-    /// body provisioning `names` in a single atomic API call with Intel nested
-    /// virtualization, optional Spot pricing, private zero-public-IP networking,
-    /// labels, and startup-script metadata.
+    /// body provisioning `names` in a single atomic API call with optional nested
+    /// virtualization, Spot pricing, private zero-public-IP networking, labels,
+    /// and startup-script metadata.
     ///
     /// # Errors
     ///
     /// Returns an error if `names` is empty, any name is blank, `attempt.machine_type`
-    /// fails Intel nested-virt validation, or `startup_script_path` cannot be read.
-    #[allow(clippy::too_many_lines)]
+    /// fails nested-virt validation, or `startup_script_path` cannot be read.
     pub fn build_bulk_insert_payload(
         &self,
         names: &[String],
         attempt: &GceProvisionAttempt,
     ) -> Result<Value, String> {
+        self.build_bulk_insert_payload_for_scope(names, attempt, None)
+    }
+
+    /// Builds a native GCE Compute Engine v1 `instances/bulkInsert` JSON request
+    /// body pinned to optional `trusted_tenant_scope` (ADR-016).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `names` is empty, any name is blank, `attempt.machine_type`
+    /// fails KVM validation, or `startup_script_path` cannot be read.
+    #[allow(clippy::too_many_lines)]
+    pub fn build_bulk_insert_payload_for_scope(
+        &self,
+        names: &[String],
+        attempt: &GceProvisionAttempt,
+        trusted_tenant_scope: Option<&str>,
+    ) -> Result<Value, String> {
         if names.is_empty() {
             return Err("bulkInsert requires at least one worker instance name".to_owned());
         }
-        if self.config.validate_machine_type {
+        if self.config.validate_machine_type && self.config.enable_nested_virtualization {
             validate_gce_kvm_machine_type(&attempt.machine_type)?;
         }
 
@@ -1975,9 +2786,12 @@ impl GceWorkerDriver {
             );
         }
 
-        let mut metadata_items: Vec<Value> = self
-            .config
-            .metadata
+        let (eff_metadata, labels) = self.effective_metadata_and_labels(
+            attempt.role,
+            &attempt.machine_type,
+            trusted_tenant_scope,
+        );
+        let mut metadata_items: Vec<Value> = eff_metadata
             .iter()
             .map(|(k, v)| json!({ "key": k, "value": v }))
             .collect();
@@ -1991,17 +2805,18 @@ impl GceWorkerDriver {
             metadata_items.push(json!({ "key": "startup-script", "value": script }));
         }
 
-        let mut labels = self.config.labels.clone();
-        labels
-            .entry("managed-by".to_owned())
-            .or_insert_with(|| "mabox-autoscaler".to_owned());
-        labels.insert("mabox-tier".to_owned(), attempt.role.as_str().to_owned());
-
+        let attached_gpus = self.effective_gpu_count(&attempt.machine_type);
         let scheduling = if attempt.spot {
             json!({
                 "provisioningModel": "SPOT",
                 "instanceTerminationAction": "DELETE",
                 "automaticRestart": false,
+                "onHostMaintenance": "TERMINATE"
+            })
+        } else if attached_gpus > 0 {
+            json!({
+                "provisioningModel": "STANDARD",
+                "automaticRestart": true,
                 "onHostMaintenance": "TERMINATE"
             })
         } else {
@@ -2013,10 +2828,33 @@ impl GceWorkerDriver {
 
         let mut source_props = serde_json::Map::new();
         source_props.insert("machineType".to_owned(), json!(attempt.machine_type));
-        if !is_gce_bare_metal_machine_type(&attempt.machine_type) {
+        if self.config.enable_nested_virtualization
+            && !is_gce_bare_metal_machine_type(&attempt.machine_type)
+        {
             source_props.insert(
                 "advancedMachineFeatures".to_owned(),
                 json!({ "enableNestedVirtualization": true }),
+            );
+        }
+        if self.config.accelerator_count > 0
+            && let Some(accel_type) = self
+                .config
+                .accelerator_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+        {
+            let accel_ref = if accel_type.contains('/') {
+                accel_type.to_owned()
+            } else {
+                format!("zones/{}/acceleratorTypes/{accel_type}", attempt.zone)
+            };
+            source_props.insert(
+                "guestAccelerators".to_owned(),
+                json!([{
+                    "acceleratorType": accel_ref,
+                    "acceleratorCount": self.config.accelerator_count
+                }]),
             );
         }
         source_props.insert("scheduling".to_owned(), scheduling);
@@ -2095,11 +2933,13 @@ impl GceWorkerDriver {
         token: &str,
         names: &[String],
         role: ScaleUpRole,
+        trusted_tenant_scope: Option<&str>,
     ) -> Result<Vec<CloudWorkerInstance>, String> {
         let attempts = self.provision_attempts(role);
         let mut last_error = String::new();
         for (idx, attempt) in attempts.iter().enumerate() {
-            let payload = self.build_bulk_insert_payload(names, attempt)?;
+            let payload =
+                self.build_bulk_insert_payload_for_scope(names, attempt, trusted_tenant_scope)?;
             let encoded = serde_json::to_vec(&payload)
                 .map_err(|err| format!("encode bulkInsert payload: {err}"))?;
             let path = Self::gce_rest_path(
@@ -2127,6 +2967,7 @@ impl GceWorkerDriver {
                         machine_type: attempt.machine_type.clone(),
                         spot: attempt.spot,
                         created_unix_ms: created_at,
+                        trusted_tenant_scope: trusted_tenant_scope.map(ToOwned::to_owned),
                     })
                     .collect());
             }
@@ -2158,6 +2999,19 @@ impl GceWorkerDriver {
         &self,
         name: &str,
         role: ScaleUpRole,
+        runner: F,
+    ) -> Result<CloudWorkerInstance, String>
+    where
+        F: FnMut(&[String]) -> Result<(), String>,
+    {
+        self.create_instance_for_request_with_runner(name, role, None, runner)
+    }
+
+    fn create_instance_for_request_with_runner<F>(
+        &self,
+        name: &str,
+        role: ScaleUpRole,
+        trusted_tenant_scope: Option<&str>,
         mut runner: F,
     ) -> Result<CloudWorkerInstance, String>
     where
@@ -2166,7 +3020,11 @@ impl GceWorkerDriver {
         let attempts = self.provision_attempts(role);
         let mut last_error = String::new();
         for (idx, attempt) in attempts.iter().enumerate() {
-            let args = self.build_create_args_for_attempt(name, attempt)?;
+            let args = self.build_create_args_for_request_and_attempt(
+                name,
+                attempt,
+                trusted_tenant_scope,
+            )?;
             match runner(&args) {
                 Ok(()) => {
                     return Ok(CloudWorkerInstance {
@@ -2175,6 +3033,7 @@ impl GceWorkerDriver {
                         machine_type: attempt.machine_type.clone(),
                         spot: attempt.spot,
                         created_unix_ms: unix_now_ms(),
+                        trusted_tenant_scope: trusted_tenant_scope.map(ToOwned::to_owned),
                     });
                 }
                 Err(error) => {
@@ -2303,12 +3162,38 @@ impl GceWorkerDriver {
                 .pointer("/scheduling/provisioningModel")
                 .and_then(Value::as_str)
                 .is_some_and(|model| model.eq_ignore_ascii_case("SPOT"));
+            let trusted_tenant_scope = item
+                .pointer("/metadata/items")
+                .and_then(Value::as_array)
+                .and_then(|items| {
+                    items.iter().find_map(|entry| {
+                        let key = entry.get("key").and_then(Value::as_str)?;
+                        if key == "mabox-trusted-tenant-scope" {
+                            entry
+                                .get("value")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|v| !v.is_empty())
+                                .map(ToOwned::to_owned)
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .or_else(|| {
+                    item.pointer("/labels/mabox-tenant")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(ToOwned::to_owned)
+                });
             instances.push(CloudWorkerInstance {
                 name: name.to_owned(),
                 zone,
                 machine_type,
                 spot,
                 created_unix_ms: 0,
+                trusted_tenant_scope,
             });
         }
         instances
@@ -2332,17 +3217,33 @@ impl GceWorkerDriver {
     ///
     /// Returns an error when `name` is empty, machine-type validation fails, or
     /// `startup_script_path` cannot be read.
-    #[allow(clippy::too_many_lines)]
     pub fn build_create_rest_payload_for_attempt(
         &self,
         name: &str,
         attempt: &GceProvisionAttempt,
     ) -> Result<Value, String> {
+        self.build_create_rest_payload_for_request_and_attempt(name, attempt, None)
+    }
+
+    /// Builds the native GCE REST `instances.insert` JSON payload with optional
+    /// per-tenant exclusive lock `trusted_tenant_scope` (ADR-016).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `name` is empty, KVM validation fails, or
+    /// `startup_script_path` cannot be read.
+    #[allow(clippy::too_many_lines)]
+    pub fn build_create_rest_payload_for_request_and_attempt(
+        &self,
+        name: &str,
+        attempt: &GceProvisionAttempt,
+        trusted_tenant_scope: Option<&str>,
+    ) -> Result<Value, String> {
         let trimmed_name = name.trim();
         if trimmed_name.is_empty() {
             return Err("worker instance name must not be empty".to_owned());
         }
-        if self.config.validate_machine_type {
+        if self.config.validate_machine_type && self.config.enable_nested_virtualization {
             validate_gce_kvm_machine_type(&attempt.machine_type)?;
         }
 
@@ -2458,9 +3359,12 @@ impl GceWorkerDriver {
             );
         }
 
-        let mut metadata_items: Vec<Value> = self
-            .config
-            .metadata
+        let (eff_metadata, labels) = self.effective_metadata_and_labels(
+            attempt.role,
+            &attempt.machine_type,
+            trusted_tenant_scope,
+        );
+        let mut metadata_items: Vec<Value> = eff_metadata
             .iter()
             .map(|(k, v)| json!({ "key": k, "value": v }))
             .collect();
@@ -2474,12 +3378,6 @@ impl GceWorkerDriver {
             metadata_items.push(json!({ "key": "startup-script", "value": script_text }));
         }
 
-        let mut labels = self.config.labels.clone();
-        labels
-            .entry("managed-by".to_owned())
-            .or_insert_with(|| "mabox-autoscaler".to_owned());
-        labels.insert("mabox-tier".to_owned(), attempt.role.as_str().to_owned());
-
         let mut payload = serde_json::Map::new();
         payload.insert("name".to_owned(), Value::String(trimmed_name.to_owned()));
         payload.insert(
@@ -2489,10 +3387,34 @@ impl GceWorkerDriver {
                 attempt.zone, attempt.machine_type
             )),
         );
-        if !is_gce_bare_metal_machine_type(&attempt.machine_type) {
+        if self.config.enable_nested_virtualization
+            && !is_gce_bare_metal_machine_type(&attempt.machine_type)
+        {
             payload.insert(
                 "advancedMachineFeatures".to_owned(),
                 json!({ "enableNestedVirtualization": true }),
+            );
+        }
+        let attached_gpus = self.effective_gpu_count(&attempt.machine_type);
+        if self.config.accelerator_count > 0
+            && let Some(accel_type) = self
+                .config
+                .accelerator_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+        {
+            let accel_ref = if accel_type.contains('/') {
+                accel_type.to_owned()
+            } else {
+                format!("zones/{}/acceleratorTypes/{accel_type}", attempt.zone)
+            };
+            payload.insert(
+                "guestAccelerators".to_owned(),
+                json!([{
+                    "acceleratorType": accel_ref,
+                    "acceleratorCount": self.config.accelerator_count
+                }]),
             );
         }
         if attempt.spot {
@@ -2502,6 +3424,15 @@ impl GceWorkerDriver {
                     "provisioningModel": "SPOT",
                     "instanceTerminationAction": "DELETE",
                     "automaticRestart": false,
+                    "onHostMaintenance": "TERMINATE"
+                }),
+            );
+        } else if attached_gpus > 0 {
+            payload.insert(
+                "scheduling".to_owned(),
+                json!({
+                    "provisioningModel": "STANDARD",
+                    "automaticRestart": true,
                     "onHostMaintenance": "TERMINATE"
                 }),
             );
@@ -2636,13 +3567,18 @@ impl GceWorkerDriver {
         &self,
         name: &str,
         role: ScaleUpRole,
+        trusted_tenant_scope: Option<&str>,
         token: &str,
     ) -> Result<CloudWorkerInstance, String> {
         let endpoint = self.resolve_rest_endpoint()?;
         let attempts = self.provision_attempts(role);
         let mut last_error = String::new();
         for (idx, attempt) in attempts.iter().enumerate() {
-            let payload = self.build_create_rest_payload_for_attempt(name, attempt)?;
+            let payload = self.build_create_rest_payload_for_request_and_attempt(
+                name,
+                attempt,
+                trusted_tenant_scope,
+            )?;
             let body = serde_json::to_vec(&payload)
                 .map_err(|error| format!("failed to encode GCE REST create payload: {error}"))?;
             let path = Self::gce_rest_path(
@@ -2667,6 +3603,7 @@ impl GceWorkerDriver {
                     machine_type: attempt.machine_type.clone(),
                     spot: attempt.spot,
                     created_unix_ms: unix_now_ms(),
+                    trusted_tenant_scope: trusted_tenant_scope.map(ToOwned::to_owned),
                 });
             }
             let err_text = format!(
@@ -2745,10 +3682,24 @@ impl CloudWorkerDriver for GceWorkerDriver {
         name: &str,
         role: ScaleUpRole,
     ) -> Result<CloudWorkerInstance, String> {
+        let req = ProvisionRequest {
+            name: name.to_owned(),
+            role,
+            trusted_tenant_scope: None,
+            isolation_class: None,
+        };
+        self.create_instance_for_request(&req)
+    }
+
+    fn create_instance_for_request(
+        &self,
+        request: &ProvisionRequest,
+    ) -> Result<CloudWorkerInstance, String> {
+        let scope = request.trusted_tenant_scope.as_deref();
         if let Some(token) = self.maybe_rest_token()? {
-            return self.create_instance_rest(name, role, &token);
+            return self.create_instance_rest(&request.name, request.role, scope, &token);
         }
-        self.create_instance_with_runner(name, role, |args| {
+        self.create_instance_for_request_with_runner(&request.name, request.role, scope, |args| {
             let output = Command::new("gcloud")
                 .args(args)
                 .output()
@@ -2765,11 +3716,27 @@ impl CloudWorkerDriver for GceWorkerDriver {
         &self,
         requests: &[(String, ScaleUpRole)],
     ) -> Result<Vec<CloudWorkerInstance>, String> {
+        let rich: Vec<ProvisionRequest> = requests
+            .iter()
+            .map(|(name, role)| ProvisionRequest {
+                name: name.clone(),
+                role: *role,
+                trusted_tenant_scope: None,
+                isolation_class: None,
+            })
+            .collect();
+        self.create_instances_for_requests_dyn(&rich)
+    }
+
+    fn create_instances_for_requests_dyn(
+        &self,
+        requests: &[ProvisionRequest],
+    ) -> Result<Vec<CloudWorkerInstance>, String> {
         if requests.is_empty() {
             return Ok(Vec::new());
         }
         if !self.config.use_bulk_insert || self.config.transport == GceTransportMode::Gcloud {
-            return default_create_instances_batch(self, requests);
+            return default_create_instances_for_requests(self, requests);
         }
         let endpoint = self.resolve_rest_endpoint()?;
         let token = match self.config.transport {
@@ -2780,36 +3747,36 @@ impl CloudWorkerDriver for GceWorkerDriver {
                     if self.config.compute_api_base.is_some() {
                         return Err(err);
                     }
-                    // Local dev environment without ADC/metadata: fall back to concurrent gcloud CLI.
-                    return default_create_instances_batch(self, requests);
+                    return default_create_instances_for_requests(self, requests);
                 }
             },
             GceTransportMode::Gcloud => unreachable!(),
         };
 
-        let mut seed_names = Vec::new();
-        let mut burst_names = Vec::new();
-        for (name, role) in requests {
-            match role {
-                ScaleUpRole::Seed => seed_names.push(name.clone()),
-                ScaleUpRole::Burst => burst_names.push(name.clone()),
-            }
+        // Group strictly by (role, trusted_tenant_scope) so atomic bulkInsert
+        // NEVER mixes tenant metadata/labels across tenants.
+        let mut groups: BTreeMap<(u8, Option<String>), (ScaleUpRole, Vec<String>)> =
+            BTreeMap::new();
+        for req in requests {
+            let role_ord = match req.role {
+                ScaleUpRole::Seed => 0_u8,
+                ScaleUpRole::Burst => 1_u8,
+            };
+            let key = (role_ord, req.trusted_tenant_scope.clone());
+            groups
+                .entry(key)
+                .or_insert_with(|| (req.role, Vec::new()))
+                .1
+                .push(req.name.clone());
         }
         let mut created = Vec::with_capacity(requests.len());
-        if !seed_names.is_empty() {
+        for ((_, scope), (role, names)) in groups {
             created.extend(self.bulk_insert_role_group(
                 &endpoint,
                 &token,
-                &seed_names,
-                ScaleUpRole::Seed,
-            )?);
-        }
-        if !burst_names.is_empty() {
-            created.extend(self.bulk_insert_role_group(
-                &endpoint,
-                &token,
-                &burst_names,
-                ScaleUpRole::Burst,
+                &names,
+                role,
+                scope.as_deref(),
             )?);
         }
         Ok(created)
@@ -2856,6 +3823,32 @@ fn default_create_instances_batch<D: CloudWorkerDriver + ?Sized>(
         let mut handles = Vec::with_capacity(requests.len());
         for (name, role) in requests {
             handles.push(scope.spawn(move || driver.create_instance_with_role(name, *role)));
+        }
+        let mut created = Vec::with_capacity(requests.len());
+        for handle in handles {
+            let instance = handle
+                .join()
+                .map_err(|_| "concurrent worker provisioning thread panicked".to_owned())??;
+            created.push(instance);
+        }
+        Ok(created)
+    })
+}
+
+fn default_create_instances_for_requests<D: CloudWorkerDriver + ?Sized>(
+    driver: &D,
+    requests: &[ProvisionRequest],
+) -> Result<Vec<CloudWorkerInstance>, String> {
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+    if requests.len() == 1 {
+        return Ok(vec![driver.create_instance_for_request(&requests[0])?]);
+    }
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(requests.len());
+        for req in requests {
+            handles.push(scope.spawn(move || driver.create_instance_for_request(req)));
         }
         let mut created = Vec::with_capacity(requests.len());
         for handle in handles {
@@ -2992,16 +3985,34 @@ impl CloudWorkerDriver for HttpWorkerDriver {
         name: &str,
         role: ScaleUpRole,
     ) -> Result<CloudWorkerInstance, String> {
-        let trimmed = name.trim();
+        let req = ProvisionRequest {
+            name: name.to_owned(),
+            role,
+            trusted_tenant_scope: None,
+            isolation_class: None,
+        };
+        self.create_instance_for_request(&req)
+    }
+
+    fn create_instance_for_request(
+        &self,
+        request: &ProvisionRequest,
+    ) -> Result<CloudWorkerInstance, String> {
+        let trimmed = request.name.trim();
         if trimmed.is_empty() {
             return Err("worker instance name must not be empty".to_owned());
         }
-        let payload = json!({
-            "name": trimmed,
-            "role": role.as_str(),
-            "pool": self.config.pool,
-        });
-        let body = serde_json::to_vec(&payload)
+        let mut payload = serde_json::Map::new();
+        payload.insert("name".to_owned(), json!(trimmed));
+        payload.insert("role".to_owned(), json!(request.role.as_str()));
+        payload.insert("pool".to_owned(), json!(self.config.pool));
+        if let Some(scope) = &request.trusted_tenant_scope {
+            payload.insert("trusted_tenant_scope".to_owned(), json!(scope));
+        }
+        if let Some(cls) = request.isolation_class {
+            payload.insert("isolation_class".to_owned(), json!(cls.as_str()));
+        }
+        let body = serde_json::to_vec(&Value::Object(payload))
             .map_err(|error| format!("failed to encode http worker create payload: {error}"))?;
         let (status, resp_body) = http_client::request(
             &self.endpoint,
@@ -3028,21 +4039,30 @@ impl CloudWorkerDriver for HttpWorkerDriver {
                 machine_type: "custom".to_owned(),
                 spot: false,
                 created_unix_ms: unix_now_ms(),
+                trusted_tenant_scope: request.trusted_tenant_scope.clone(),
             });
         }
-        serde_json::from_slice::<CloudWorkerInstance>(&resp_body).or_else(|_| {
-            Ok(CloudWorkerInstance {
-                name: trimmed.to_owned(),
-                zone: self
-                    .config
-                    .pool
-                    .clone()
-                    .unwrap_or_else(|| "default".to_owned()),
-                machine_type: "custom".to_owned(),
-                spot: false,
-                created_unix_ms: unix_now_ms(),
-            })
-        })
+        let mut decoded =
+            serde_json::from_slice::<CloudWorkerInstance>(&resp_body).unwrap_or_else(|_| {
+                CloudWorkerInstance {
+                    name: trimmed.to_owned(),
+                    zone: self
+                        .config
+                        .pool
+                        .clone()
+                        .unwrap_or_else(|| "default".to_owned()),
+                    machine_type: "custom".to_owned(),
+                    spot: false,
+                    created_unix_ms: unix_now_ms(),
+                    trusted_tenant_scope: request.trusted_tenant_scope.clone(),
+                }
+            });
+        if decoded.trusted_tenant_scope.is_none() {
+            decoded
+                .trusted_tenant_scope
+                .clone_from(&request.trusted_tenant_scope);
+        }
+        Ok(decoded)
     }
 
     fn delete_instance(&self, name: &str) -> Result<(), String> {
@@ -3184,6 +4204,7 @@ impl StaticPoolDriver {
                 machine_type: machine_type.to_owned(),
                 spot: false,
                 created_unix_ms: 0,
+                trusted_tenant_scope: None,
             })
             .collect();
         Self { instances }
@@ -3631,6 +4652,7 @@ mod tests {
             machine_type: "n4-highcpu-8".to_owned(),
             spot: true,
             created_unix_ms,
+            trusted_tenant_scope: None,
         }
     }
 
@@ -4680,6 +5702,7 @@ mod tests {
             machine_type: "c3-highcpu-4".to_owned(),
             spot: true,
             created_unix_ms: 500,
+            trusted_tenant_scope: None,
         }];
         let d1 = scaler.reconcile(&policy, &state1, &inst1, 2_000);
         assert_eq!(d1.scale_up_count, 1);
@@ -4722,6 +5745,7 @@ mod tests {
                 machine_type: "c3-highcpu-4".to_owned(),
                 spot: true,
                 created_unix_ms: 2_100,
+                trusted_tenant_scope: None,
             },
         ];
         let d2 = scaler.reconcile(&policy, &state2, &inst2, 2_700);
@@ -5137,6 +6161,7 @@ mod tests {
                 machine_type: "m".to_owned(),
                 spot: false,
                 created_unix_ms: 1_000,
+                trusted_tenant_scope: None,
             },
             CloudWorkerInstance {
                 name: "rl-pool-n2".to_owned(),
@@ -5144,6 +6169,7 @@ mod tests {
                 machine_type: "m".to_owned(),
                 spot: false,
                 created_unix_ms: 1_000,
+                trusted_tenant_scope: None,
             },
         ];
         let mut rl_scaler = AutoscalerState::new();
@@ -5203,5 +6229,447 @@ mod tests {
             "rl-pool must NOT trigger rebalance after per-pool disable"
         );
         assert!(!decisions["rl-pool"].trigger_defrag);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn per_tenant_dedicated_vm_binning_dedup_and_strict_non_reuse_scale_down() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        let policy = AutoscalerPolicy {
+            min_nodes: 0,
+            max_nodes: 8,
+            node_vcpu: 4,
+            node_memory_mib: 8_192,
+            idle_cooldown_ms: 300_000,
+            pool: Some("crun-ci".to_owned()),
+            per_tenant_dedicated_vms: true,
+            ..AutoscalerPolicy::default()
+        };
+
+        let mut crun_sb_policy = crate::SandboxPolicy {
+            pool: "crun-ci".to_owned(),
+            ..crate::SandboxPolicy::default()
+        };
+        crun_sb_policy.isolation.min_class = mabox_core::IsolationClass::Container;
+
+        // 1. Tenant "acme" queues 2 CI jobs (2 vCPU each -> fits on 1x 4-vCPU VM)
+        //    and Tenant "beta" queues 1 CI job -> must provision TWO separate
+        //    dedicated VMs (one for acme, one for beta), never sharing!
+        plane
+            .create_with_policy(
+                CreateRequest {
+                    key: test_key("acme", "ci-a1"),
+                    spec: test_spec(2, 2_048),
+                    idempotency_key: IdempotencyKey::new("pt-a1").expect("idem"),
+                    now_unix_ms: 1_000,
+                },
+                crun_sb_policy.clone(),
+            )
+            .expect("queue a1");
+        plane
+            .create_with_policy(
+                CreateRequest {
+                    key: test_key("acme", "ci-a2"),
+                    spec: test_spec(2, 2_048),
+                    idempotency_key: IdempotencyKey::new("pt-a2").expect("idem"),
+                    now_unix_ms: 1_001,
+                },
+                crun_sb_policy.clone(),
+            )
+            .expect("queue a2");
+        plane
+            .create_with_policy(
+                CreateRequest {
+                    key: test_key("beta", "ci-b1"),
+                    spec: test_spec(1, 1_024),
+                    idempotency_key: IdempotencyKey::new("pt-b1").expect("idem"),
+                    now_unix_ms: 1_002,
+                },
+                crun_sb_policy.clone(),
+            )
+            .expect("queue b1");
+
+        let mut scaler = AutoscalerState::new();
+        let state = plane.state().expect("state");
+        let d0 = scaler.reconcile(&policy, &state, &[], 2_000);
+        assert_eq!(d0.scale_up_count, 2);
+        assert_eq!(
+            d0.scale_up_tenants,
+            vec![Some("acme".to_owned()), Some("beta".to_owned())]
+        );
+
+        // 2. While "acme"'s VM is still booting (no heartbeat yet, only CloudWorkerInstance
+        //    carrying trusted_tenant_scope=Some("acme")), re-reconciling MUST NOT duplicate
+        //    acme's VM, while "beta" STILL needs its own dedicated VM!
+        let booting_acme = CloudWorkerInstance {
+            name: format_provision_instance_name(
+                "mabox-crun",
+                ScaleUpRole::Burst,
+                Some("acme"),
+                2,
+                0,
+            ),
+            zone: "us-central1-a".to_owned(),
+            machine_type: "c3d-highcpu-4".to_owned(),
+            spot: true,
+            created_unix_ms: 2_000,
+            trusted_tenant_scope: Some("acme".to_owned()),
+        };
+        assert!(booting_acme.name.contains("-t-acme-"));
+        let d1 = scaler.reconcile(&policy, &state, std::slice::from_ref(&booting_acme), 10_000);
+        assert_eq!(d1.scale_up_count, 1);
+        assert_eq!(d1.scale_up_tenants, vec![Some("beta".to_owned())]);
+
+        // 3. Strict non-reuse scale-to-zero: create a fresh state where acme's VM is
+        //    live & idle while beta has pending sandboxes. After acme's idle cooldown,
+        //    acme's VM MUST be destroyed (never held or reassigned for beta) AND beta
+        //    provisions its own dedicated VM!
+        let mut plane2 = ControlPlane::new(MemoryStore::default());
+        plane2
+            .heartbeat_with_metrics(
+                NodeId::new("crun-acme-vm1").expect("node"),
+                NodeHeartbeatMetrics {
+                    pool: "crun-ci".to_owned(),
+                    capacity_cpu: 4,
+                    capacity_memory_mib: 8_192,
+                    isolation_classes: vec![mabox_core::IsolationClass::Container],
+                    trusted_tenant_scope: Some("acme".to_owned()),
+                    ..NodeHeartbeatMetrics::default()
+                },
+                10_000,
+            )
+            .expect("hb acme");
+        plane2
+            .create_with_policy(
+                CreateRequest {
+                    key: test_key("beta", "ci-b2"),
+                    spec: test_spec(1, 1_024),
+                    idempotency_key: IdempotencyKey::new("pt-b2").expect("idem"),
+                    now_unix_ms: 10_500,
+                },
+                crun_sb_policy,
+            )
+            .expect("queue b2");
+
+        let acme_inst = CloudWorkerInstance {
+            name: "crun-acme-vm1".to_owned(),
+            zone: "us-central1-a".to_owned(),
+            machine_type: "c3d-highcpu-4".to_owned(),
+            spot: true,
+            created_unix_ms: 1_000,
+            trusted_tenant_scope: Some("acme".to_owned()),
+        };
+        let state2 = plane2.state().expect("state2");
+        let mut scaler2 = AutoscalerState::new();
+        // Start acme idle timer at t=20_000 while beta is pending.
+        let d_start_idle =
+            scaler2.reconcile(&policy, &state2, std::slice::from_ref(&acme_inst), 20_000);
+        assert_eq!(d_start_idle.scale_up_tenants, vec![Some("beta".to_owned())]);
+        assert_eq!(d_start_idle.scale_down_nodes, Vec::<String>::new());
+
+        // After 300s cooldown (t=330_000), acme's VM is destroyed even though beta is still pending!
+        let d_destroy_acme =
+            scaler2.reconcile(&policy, &state2, std::slice::from_ref(&acme_inst), 330_000);
+        assert_eq!(
+            d_destroy_acme.scale_down_nodes,
+            vec!["crun-acme-vm1".to_owned()]
+        );
+        assert_eq!(
+            d_destroy_acme.scale_up_tenants,
+            vec![Some("beta".to_owned())]
+        );
+    }
+
+    #[test]
+    fn gce_non_kvm_per_tenant_crun_omits_nested_virt_accepts_amd_arm_skus_and_decodes_scope() {
+        let driver = GceWorkerDriver::new(GceWorkerConfig {
+            project: "demo-proj".to_owned(),
+            zone: "us-central1-a".to_owned(),
+            machine_type: "c3d-highcpu-4".to_owned(),
+            fallback_machine_types: vec!["t2a-standard-4".to_owned(), "e2-standard-4".to_owned()],
+            enable_nested_virtualization: false,
+            validate_machine_type: true,
+            runtime: Some("crun".to_owned()),
+            spot: true,
+            ..GceWorkerConfig::default()
+        })
+        .expect("non-KVM crun driver accepts AMD/ARM/E2 SKUs");
+
+        let attempt = GceProvisionAttempt {
+            zone: "us-central1-a".to_owned(),
+            machine_type: "c3d-highcpu-4".to_owned(),
+            spot: true,
+            role: ScaleUpRole::Burst,
+        };
+
+        // 1. gcloud CLI args omit --enable-nested-virtualization and inject tenant scope.
+        let args = driver
+            .build_create_args_for_request_and_attempt(
+                "mabox-crun-t-acme-1",
+                &attempt,
+                Some("acme"),
+            )
+            .expect("build args");
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.contains("enable-nested-virtualization"))
+        );
+        assert!(
+            args.iter()
+                .any(|a| a.contains("mabox-trusted-tenant-scope=acme"))
+        );
+        assert!(args.iter().any(|a| a.contains("mabox-runtime=crun")));
+        assert!(
+            args.iter()
+                .any(|a| a.contains("mabox-allowed-cloud-isolation-classes=container"))
+        );
+        assert!(args.iter().any(|a| a.contains("mabox-tenant=acme")));
+
+        // 2. REST insert & bulkInsert payloads omit advancedMachineFeatures.enableNestedVirtualization.
+        let rest_payload = driver
+            .build_create_rest_payload_for_request_and_attempt(
+                "mabox-crun-t-acme-1",
+                &attempt,
+                Some("acme"),
+            )
+            .expect("rest payload");
+        assert!(rest_payload.get("advancedMachineFeatures").is_none());
+        assert_eq!(rest_payload["labels"]["mabox-tenant"], "acme");
+        let items = rest_payload["metadata"]["items"].as_array().expect("items");
+        assert!(
+            items
+                .iter()
+                .any(|m| { m["key"] == "mabox-trusted-tenant-scope" && m["value"] == "acme" })
+        );
+
+        let bulk_payload = driver
+            .build_bulk_insert_payload_for_scope(
+                &["mabox-crun-t-beta-1".to_owned()],
+                &attempt,
+                Some("beta"),
+            )
+            .expect("bulk payload");
+        assert!(
+            bulk_payload["instanceProperties"]
+                .get("advancedMachineFeatures")
+                .is_none()
+        );
+        assert_eq!(
+            bulk_payload["instanceProperties"]["labels"]["mabox-tenant"],
+            "beta"
+        );
+
+        // 3. decode_instance_items recovers trusted_tenant_scope from GCE API list response.
+        let decoded = driver.decode_instance_items(
+            &[json!({
+                "name": "mabox-worker-t-acme-1",
+                "status": "PROVISIONING",
+                "zone": "https://www.googleapis.com/compute/v1/projects/demo-proj/zones/us-central1-a",
+                "machineType": "zones/us-central1-a/machineTypes/c3d-highcpu-4",
+                "scheduling": { "provisioningModel": "SPOT" },
+                "labels": { "mabox-tenant": "acme" },
+                "metadata": {
+                    "items": [
+                        { "key": "mabox-trusted-tenant-scope", "value": "acme" }
+                    ]
+                }
+            })],
+            true,
+        );
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].trusted_tenant_scope.as_deref(), Some("acme"));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn gpu_aware_autoscaler_scales_on_gpu_exhaustion_and_gce_attaches_accelerators() {
+        assert_eq!(infer_machine_gpus("g2-standard-4"), 1);
+        assert_eq!(infer_machine_gpus("g2-standard-24"), 2);
+        assert_eq!(infer_machine_gpus("a2-highgpu-4g"), 4);
+        assert_eq!(infer_machine_gpus("c3d-highcpu-8"), 0);
+
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        // Existing GPU node has abundant free CPU/RAM (16 vCPU, 64 GiB) but 1 GPU slot.
+        plane
+            .heartbeat_with_metrics(
+                NodeId::new("gvisor-gpu-1").expect("node id"),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 16,
+                    capacity_memory_mib: 65_536,
+                    physical_cpu: 16,
+                    physical_memory_mib: 65_536,
+                    capacity_gpus: 1,
+                    pool: "gvisor-gpu".to_owned(),
+                    isolation_classes: vec![mabox_core::IsolationClass::UserKernel],
+                    capabilities: vec![
+                        mabox_core::RuntimeCapability::InvokeHttp,
+                        mabox_core::RuntimeCapability::GpuNvidia,
+                    ],
+                    ..NodeHeartbeatMetrics::default()
+                },
+                10_000,
+            )
+            .expect("register gpu node");
+        let gpu_policy = crate::SandboxPolicy {
+            pool: "gvisor-gpu".to_owned(),
+            gpu_count: 1,
+            isolation: mabox_core::IsolationRequirement {
+                min_class: mabox_core::IsolationClass::UserKernel,
+                ..mabox_core::IsolationRequirement::default()
+            },
+            ..crate::SandboxPolicy::default()
+        };
+        let active_key = test_key("acme", "sb-gpu-active");
+        let created_active = plane
+            .create_with_policy(
+                CreateRequest {
+                    idempotency_key: IdempotencyKey::new("req-gpu-active").expect("idem"),
+                    key: active_key.clone(),
+                    spec: test_spec(2, 4096),
+                    now_unix_ms: 10_000,
+                },
+                gpu_policy.clone(),
+            )
+            .expect("create active gpu sandbox");
+        let _ = plane
+            .assign_node(
+                &active_key,
+                &NodeId::new("gvisor-gpu-1").expect("node"),
+                created_active.sandbox.revision,
+                IdempotencyKey::new("op-gpu-active").expect("idem"),
+            )
+            .expect("assign active gpu sandbox");
+        // Queue two more pending GPU sandboxes (each requesting 1 GPU).
+        for idx in 1..=2 {
+            plane
+                .create_with_policy(
+                    CreateRequest {
+                        idempotency_key: IdempotencyKey::new(format!("req-gpu-pending-{idx}"))
+                            .expect("idem"),
+                        key: test_key("acme", &format!("sb-gpu-pending-{idx}")),
+                        spec: test_spec(2, 4096),
+                        now_unix_ms: 10_000,
+                    },
+                    gpu_policy.clone(),
+                )
+                .expect("create pending gpu sandbox");
+        }
+        let state = plane.state().expect("control state");
+
+        let instances = vec![CloudWorkerInstance {
+            name: "gvisor-gpu-1".to_owned(),
+            zone: "us-central1-a".to_owned(),
+            machine_type: "g2-standard-16".to_owned(),
+            spot: false,
+            created_unix_ms: 1_000,
+            trusted_tenant_scope: None,
+        }];
+        let policy = AutoscalerPolicy {
+            min_nodes: 0,
+            max_nodes: 8,
+            node_vcpu: 16,
+            node_memory_mib: 65_536,
+            node_gpus: 1,
+            pool: Some("gvisor-gpu".to_owned()),
+            ..AutoscalerPolicy::default()
+        };
+        let mut scaler = AutoscalerState::new();
+        let decision = scaler.reconcile(&policy, &state, &instances, 20_000);
+        // Must provision 2 new 1-GPU nodes despite 14 free vCPUs on gvisor-gpu-1!
+        assert_eq!(decision.scale_up_count, 2);
+        assert!(decision.reason.contains("GPU demand"));
+
+        // Verify GCE driver emits --accelerator + --maintenance-policy=TERMINATE + guestAccelerators + metadata.
+        let gce = GceWorkerDriver::new(GceWorkerConfig {
+            project: "gpu-proj".to_owned(),
+            zone: "us-central1-a".to_owned(),
+            machine_type: "n1-standard-8".to_owned(),
+            enable_nested_virtualization: false,
+            validate_machine_type: false,
+            runtime: Some("gvisor".to_owned()),
+            accelerator_type: Some("nvidia-tesla-t4".to_owned()),
+            accelerator_count: 2,
+            spot: false,
+            ..GceWorkerConfig::default()
+        })
+        .expect("gpu gce driver");
+        let attempt = GceProvisionAttempt {
+            zone: "us-central1-a".to_owned(),
+            machine_type: "n1-standard-8".to_owned(),
+            spot: false,
+            role: ScaleUpRole::Burst,
+        };
+        let args = gce
+            .build_create_args_for_attempt("mabox-gv-gpu-1", &attempt)
+            .expect("gpu cli args");
+        assert!(
+            args.iter()
+                .any(|a| a == "--accelerator=type=nvidia-tesla-t4,count=2")
+        );
+        assert!(args.iter().any(|a| a == "--maintenance-policy=TERMINATE"));
+        assert!(args.iter().any(|a| a.contains("mabox-capacity-gpus=2")));
+        assert!(args.iter().any(|a| a.contains("mabox-gvisor-nvproxy=true")));
+
+        let rest = gce
+            .build_create_rest_payload_for_attempt("mabox-gv-gpu-1", &attempt)
+            .expect("gpu rest payload");
+        assert_eq!(
+            rest["guestAccelerators"][0]["acceleratorType"],
+            "zones/us-central1-a/acceleratorTypes/nvidia-tesla-t4"
+        );
+        assert_eq!(rest["guestAccelerators"][0]["acceleratorCount"], 2);
+        assert_eq!(rest["scheduling"]["onHostMaintenance"], "TERMINATE");
+
+        let bulk = gce
+            .build_bulk_insert_payload(&["mabox-gv-gpu-1".to_owned()], &attempt)
+            .expect("gpu bulk payload");
+        assert_eq!(
+            bulk["instanceProperties"]["guestAccelerators"][0]["acceleratorCount"],
+            2
+        );
+        assert_eq!(
+            bulk["instanceProperties"]["scheduling"]["onHostMaintenance"],
+            "TERMINATE"
+        );
+    }
+
+    #[test]
+    fn autoscaler_policy_resolves_provision_isolation_class_across_pools() {
+        let mut isolate_policy = AutoscalerPolicy {
+            target_isolation_class: Some(mabox_core::IsolationClass::Isolate),
+            ..AutoscalerPolicy::default()
+        };
+        assert_eq!(
+            isolate_policy.resolved_provision_isolation_class(false),
+            Some(mabox_core::IsolationClass::Isolate)
+        );
+        isolate_policy.target_isolation_class = None;
+        assert_eq!(
+            isolate_policy.resolved_provision_isolation_class(false),
+            None
+        );
+        assert_eq!(
+            isolate_policy.resolved_provision_isolation_class(true),
+            Some(mabox_core::IsolationClass::Container)
+        );
+
+        let gpu_policy = AutoscalerPolicy {
+            node_gpus: 1,
+            ..AutoscalerPolicy::default()
+        };
+        assert_eq!(
+            gpu_policy.resolved_provision_isolation_class(false),
+            Some(mabox_core::IsolationClass::UserKernel)
+        );
+
+        let per_tenant_policy = AutoscalerPolicy {
+            per_tenant_dedicated_vms: true,
+            ..AutoscalerPolicy::default()
+        };
+        assert_eq!(
+            per_tenant_policy.resolved_provision_isolation_class(false),
+            Some(mabox_core::IsolationClass::Container)
+        );
     }
 }

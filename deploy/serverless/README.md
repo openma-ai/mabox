@@ -158,11 +158,12 @@ echo "Control plane URL: ${CONTROL_URL}"
 
 ### 4. Stage Runtime Artifacts & Boot a KVM Worker (or Bake a Worker Image)
 
-Upload `mabox-node-agent`, `firecracker`, `vmlinux`, and `rootfs.ext4` to `gs://${BUCKET}/artifacts/v0.1.0/` (or pre-bake them into a custom GCE image family `mabox-kvm-worker` for faster cold wakes):
+Upload `mabox-node-agent`, static musl `mabox-pause` (`cargo build --release --locked --target x86_64-unknown-linux-musl -p mabox-pause`, for `scratch`/`distroless`/`alpine` OCI images on `crun`/`gVisor`), `firecracker`, `vmlinux`, and `rootfs.ext4` to `gs://${BUCKET}/artifacts/v0.1.0/` (or pre-bake them into a custom GCE image family `mabox-kvm-worker` / `mabox-crun-worker` / `mabox-gvisor-gpu-worker` / `mabox-isolate-worker` for faster cold wakes):
 
 ```bash
 gcloud storage cp \
   target/release/mabox-node-agent \
+  target/x86_64-unknown-linux-musl/release/mabox-pause \
   /path/to/artifacts/firecracker \
   /path/to/artifacts/vmlinux \
   /path/to/artifacts/rootfs.ext4 \

@@ -860,6 +860,259 @@ impl RestoreOptions {
     }
 }
 
+/// Validates whether `image_ref` is a safe **remote** OCI registry reference
+/// permitted in `cloud_only` mode for OCI-capable isolation tiers (`Isolate`,
+/// `Container`, `UserKernel`).
+///
+/// Rejects local filesystem paths (`/…`, `./…`, `../…`, `oci-layout://…`,
+/// `file://…`), CAS refs (`cas://…`), plaintext `http://`, whitespace/control
+/// characters, and loopback/private/link-local/cloud-IMDS registry hosts
+/// (`localhost`, `127.0.0.1`, `169.254.169.254`, `metadata.google.internal`,
+/// `*.local`, `*.internal`, RFC1918/CGNAT/ULA IPs) to prevent worker-side SSRF.
+#[must_use]
+pub fn is_valid_cloud_remote_oci_image_ref(image_ref: &str) -> bool {
+    if image_ref.is_empty() || image_ref.len() > 512 || image_ref != image_ref.trim() {
+        return false;
+    }
+    if image_ref.bytes().any(|b| {
+        b.is_ascii_control() || b.is_ascii_whitespace() || matches!(b, b'\\' | b'?' | b'#' | b'\0')
+    }) {
+        return false;
+    }
+
+    let s = if let Some(rest) = image_ref.strip_prefix("oci://") {
+        rest
+    } else if let Some(rest) = image_ref.strip_prefix("docker://") {
+        rest
+    } else if let Some(rest) = image_ref.strip_prefix("https://") {
+        rest
+    } else if image_ref.contains("://") {
+        // Explicitly reject `http://`, `oci-layout://`, `file://`, `cas://`, `macos://`, etc.
+        return false;
+    } else {
+        image_ref
+    };
+
+    if s.is_empty()
+        || s.starts_with('/')
+        || s.starts_with('.')
+        || s.starts_with('~')
+        || s.contains("..")
+    {
+        return false;
+    }
+
+    // Split optional `@sha256:<64-hex>` digest (at most one `@`).
+    let (before_digest, has_digest) = match s.split_once('@') {
+        Some((left, right)) => {
+            if right.contains('@') {
+                return false;
+            }
+            let Some(hex) = right.strip_prefix("sha256:") else {
+                return false;
+            };
+            if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return false;
+            }
+            (left, true)
+        }
+        None => (s, false),
+    };
+
+    // Split optional `:tag` ONLY after the last `/` so registry `:port` stays intact.
+    let last_slash = before_digest.rfind('/');
+    let tag_split = before_digest
+        .rfind(':')
+        .filter(|&colon| last_slash.is_none_or(|slash| colon > slash));
+    let (name_part, has_tag) = match tag_split {
+        Some(pos) => {
+            let tag = &before_digest[pos + 1..];
+            if !is_valid_oci_tag(tag) {
+                return false;
+            }
+            (&before_digest[..pos], true)
+        }
+        None => (before_digest, false),
+    };
+
+    if name_part.is_empty() || name_part.starts_with('/') || name_part.ends_with('/') {
+        return false;
+    }
+
+    let (registry_opt, repo) = match name_part.split_once('/') {
+        Some((first, rest))
+            if first.contains('.')
+                || first.contains(':')
+                || first.eq_ignore_ascii_case("localhost") =>
+        {
+            (Some(first), rest)
+        }
+        _ => (None, name_part),
+    };
+
+    if let Some(registry) = registry_opt
+        && !is_safe_public_oci_registry(registry)
+    {
+        return false;
+    }
+
+    if repo.is_empty() || repo.contains(':') {
+        return false;
+    }
+
+    // Reject bare local disk-image filenames like `custom.ext4` when neither
+    // a registry/namespace slash nor an explicit tag/digest is present.
+    if registry_opt.is_none()
+        && !repo.contains('/')
+        && !has_tag
+        && !has_digest
+        && Path::new(repo)
+            .extension()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "ext4" | "img" | "raw" | "qcow2" | "wasm" | "cwasm" | "js" | "mjs"
+                )
+            })
+    {
+        return false;
+    }
+
+    is_valid_oci_repo_segments(repo)
+}
+
+fn is_valid_oci_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= 128
+        && tag
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+fn is_valid_oci_repo_segments(repo: &str) -> bool {
+    for seg in repo.split('/') {
+        if seg.is_empty() || seg.len() > 128 || seg.contains("..") {
+            return false;
+        }
+        let bytes = seg.as_bytes();
+        let valid_edge = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+        if !bytes.first().copied().is_some_and(valid_edge)
+            || !bytes.last().copied().is_some_and(valid_edge)
+        {
+            return false;
+        }
+        if !bytes.iter().all(|&b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        }) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_safe_public_oci_registry(registry: &str) -> bool {
+    if registry.is_empty() || registry.len() > 253 {
+        return false;
+    }
+    let (host, port_opt) = if let Some(rest) = registry.strip_prefix('[') {
+        let Some((ipv6_host, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(p) = tail.strip_prefix(':') {
+            Some(p)
+        } else {
+            return false;
+        };
+        (ipv6_host, port)
+    } else if let Some((h, p)) = registry.rsplit_once(':') {
+        (h, Some(p))
+    } else {
+        (registry, None)
+    };
+
+    if let Some(port) = port_opt
+        && (port == "0" || port.parse::<u16>().is_err())
+    {
+        return false;
+    }
+
+    let lower = host.to_ascii_lowercase();
+    if lower.is_empty()
+        || lower == "localhost"
+        || lower.strip_suffix(".localhost").is_some()
+        || lower.strip_suffix(".local").is_some()
+        || lower.strip_suffix(".internal").is_some()
+        || lower == "metadata"
+        || lower == "metadata.goog"
+        || lower.strip_suffix(".metadata.goog").is_some()
+    {
+        return false;
+    }
+
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                let octets = v4.octets();
+                let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+                !(v4.is_private()
+                    || v4.is_loopback()
+                    || v4.is_link_local()
+                    || v4.is_broadcast()
+                    || v4.is_documentation()
+                    || v4.is_unspecified()
+                    || v4.is_multicast()
+                    || octets[0] == 0
+                    || is_cgnat)
+            }
+            std::net::IpAddr::V6(v6) => {
+                let seg0 = v6.segments()[0];
+                let is_ula = (seg0 & 0xfe00) == 0xfc00;
+                let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+                !(v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || is_ula
+                    || is_link_local)
+            }
+        };
+    }
+
+    if !lower.contains('.')
+        || lower.starts_with('.')
+        || lower.ends_with('.')
+        || lower.contains("..")
+    {
+        return false;
+    }
+    lower.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
+}
+
+/// Formats a canonical CHBL placement affinity key (`oci:<image_ref>`) for a
+/// validated remote OCI image reference.
+#[must_use]
+pub fn format_oci_image_affinity_key(image_ref: &str) -> Option<String> {
+    let trimmed = image_ref.trim();
+    if !is_valid_cloud_remote_oci_image_ref(trimmed) {
+        return None;
+    }
+    Some(format!("oci:{trimmed}"))
+}
+
 /// Controller-owned semantic policy attached to a sandbox.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SandboxPolicy {
@@ -17197,6 +17450,67 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cloud_remote_oci_image_ref_validator_allows_public_refs_and_blocks_ssrf_and_paths() {
+        // Valid public remote OCI references across Docker Hub, GHCR, NGC, GAR, digests.
+        assert!(is_valid_cloud_remote_oci_image_ref("python:3.12-slim"));
+        assert!(is_valid_cloud_remote_oci_image_ref("ubuntu"));
+        assert!(is_valid_cloud_remote_oci_image_ref(
+            "docker.io/library/alpine:3.20"
+        ));
+        assert!(is_valid_cloud_remote_oci_image_ref(
+            "nvcr.io/nvidia/pytorch:24.08-py3"
+        ));
+        assert!(is_valid_cloud_remote_oci_image_ref(
+            "us-central1-docker.pkg.dev/my-proj/mabox/worker@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        ));
+        assert!(is_valid_cloud_remote_oci_image_ref(
+            "oci://ghcr.io/org/app:v1.2.3"
+        ));
+        assert!(is_valid_cloud_remote_oci_image_ref(
+            "https://registry.example.com:5000/team/svc:latest"
+        ));
+        assert_eq!(
+            format_oci_image_affinity_key("python:3.12-slim").as_deref(),
+            Some("oci:python:3.12-slim")
+        );
+
+        // Local filesystem paths, local OCI layouts, CAS refs, and raw disk filenames rejected.
+        assert!(!is_valid_cloud_remote_oci_image_ref("/etc/passwd"));
+        assert!(!is_valid_cloud_remote_oci_image_ref("./local.ext4"));
+        assert!(!is_valid_cloud_remote_oci_image_ref("../escape"));
+        assert!(!is_valid_cloud_remote_oci_image_ref("custom.ext4"));
+        assert!(!is_valid_cloud_remote_oci_image_ref("handler.wasm"));
+        assert!(!is_valid_cloud_remote_oci_image_ref(
+            "oci-layout:///tmp/evil-layout"
+        ));
+        assert!(!is_valid_cloud_remote_oci_image_ref(
+            "file:///opt/rootfs.ext4"
+        ));
+        assert!(!is_valid_cloud_remote_oci_image_ref(
+            "cas://0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        ));
+
+        // Anti-SSRF: plaintext http://, loopback, cloud IMDS, private networks rejected.
+        assert!(!is_valid_cloud_remote_oci_image_ref(
+            "http://registry.example.com/app:1"
+        ));
+        assert!(!is_valid_cloud_remote_oci_image_ref("localhost:5000/app:1"));
+        assert!(!is_valid_cloud_remote_oci_image_ref("127.0.0.1:5000/app:1"));
+        assert!(!is_valid_cloud_remote_oci_image_ref(
+            "169.254.169.254/computeMetadata/v1:latest"
+        ));
+        assert!(!is_valid_cloud_remote_oci_image_ref(
+            "metadata.google.internal/v1/token:latest"
+        ));
+        assert!(!is_valid_cloud_remote_oci_image_ref(
+            "10.0.0.5:5000/internal/app:1"
+        ));
+        assert!(!is_valid_cloud_remote_oci_image_ref("192.168.1.10/app:1"));
+        assert!(!is_valid_cloud_remote_oci_image_ref("[::1]:5000/app:1"));
+        assert!(!is_valid_cloud_remote_oci_image_ref("[fe80::1]/app:1"));
     }
 
     #[test]

@@ -2238,13 +2238,35 @@ impl ServerConfig {
                 });
             let allowed_rootfs_dir =
                 crate::is_path_in_allowed_rootfs_dirs(&spec.image_ref, &self.allowed_rootfs_dirs);
+            let effective_isolation = policy.effective_isolation_requirement();
+            let oci_class_requested = matches!(
+                effective_isolation.min_class,
+                mabox_core::IsolationClass::Isolate
+                    | mabox_core::IsolationClass::Container
+                    | mabox_core::IsolationClass::UserKernel
+            );
+            let oci_class_permitted = self.cloud_isolation_policy.as_ref().is_none_or(|cp| {
+                cp.allowed_classes.iter().any(|&cls| {
+                    matches!(
+                        cls,
+                        mabox_core::IsolationClass::Isolate
+                            | mabox_core::IsolationClass::Container
+                            | mabox_core::IsolationClass::UserKernel
+                    ) && cls >= effective_isolation.min_class
+                        && effective_isolation.max_class.is_none_or(|max| cls <= max)
+                })
+            });
+            let allowed_remote_oci = oci_class_requested
+                && oci_class_permitted
+                && crate::is_valid_cloud_remote_oci_image_ref(&spec.image_ref);
             let allowed = spec.image_ref == default_rootfs
                 || profile_rootfs.is_some_and(|allowed_rootfs| spec.image_ref == allowed_rootfs)
                 || allowed_template_cas
-                || allowed_rootfs_dir;
+                || allowed_rootfs_dir
+                || allowed_remote_oci;
             if !allowed {
                 return Err(ControlError::InvalidSpec(format!(
-                    "cloud profile only accepts the controlled artifact rootfs {default_rootfs}, an allowlisted rootfs directory, or a Ready template CAS rootfs"
+                    "cloud profile only accepts the controlled artifact rootfs {default_rootfs}, an allowlisted rootfs directory, a Ready template CAS rootfs, or a public remote OCI image ref for Isolate/Container/UserKernel workloads"
                 )));
             }
         }
@@ -6521,6 +6543,7 @@ impl ControlServer {
                 template_id: tmpl.template_id.clone(),
                 rootfs_digest: tmpl.rootfs_digest.clone(),
                 rootfs_path: None,
+                oci_image_ref: None,
                 affinity_key: initial_plan.primary_affinity_key.clone(),
                 golden_snapshot: tmpl.golden_snapshot.clone(),
                 peer_hints: Vec::new(),
@@ -7501,6 +7524,7 @@ impl ControlServer {
                     machine_type: "local".to_owned(),
                     spot: false,
                     created_unix_ms: node.last_heartbeat_unix_ms,
+                    trusted_tenant_scope: node.trusted_tenant_scope.clone(),
                 })
                 .collect()
         };
@@ -7549,25 +7573,38 @@ impl ControlServer {
 
         if !dry_run && let Some(driver) = cfg.driver.clone() {
             if decision.scale_up_count > 0 {
-                let batch: Vec<(String, ScaleUpRole)> = (0..decision.scale_up_count)
+                let batch: Vec<crate::autoscaler::ProvisionRequest> = (0..decision.scale_up_count)
                     .map(|idx| {
                         let role = decision
                             .scale_up_roles
                             .get(idx)
                             .copied()
                             .unwrap_or(ScaleUpRole::Burst);
-                        let name = format!(
-                            "{}-{}-{}-{idx}",
-                            cfg.instance_prefix,
-                            role.as_str(),
-                            now_ms / 1_000
+                        let tenant_scope =
+                            decision.scale_up_tenants.get(idx).and_then(Clone::clone);
+                        let name = crate::autoscaler::format_provision_instance_name(
+                            &cfg.instance_prefix,
+                            role,
+                            tenant_scope.as_deref(),
+                            now_ms / 1_000,
+                            idx,
                         );
-                        (name, role)
+                        let isolation_class = cfg
+                            .policy
+                            .resolved_provision_isolation_class(tenant_scope.is_some());
+                        crate::autoscaler::ProvisionRequest {
+                            name,
+                            role,
+                            trusted_tenant_scope: tenant_scope,
+                            isolation_class,
+                        }
                     })
                     .collect();
                 let drv = Arc::clone(&driver);
-                match tokio::task::spawn_blocking(move || drv.create_instances_batch_dyn(&batch))
-                    .await
+                match tokio::task::spawn_blocking(move || {
+                    drv.create_instances_for_requests_dyn(&batch)
+                })
+                .await
                 {
                     Ok(Ok(created)) => report.created_instances.extend(created),
                     Ok(Err(error)) => {
@@ -7985,6 +8022,7 @@ async fn handle_nodes_batch_prewarm(
     for item in &req.items {
         let mut rootfs_digest: Option<String> = None;
         let mut rootfs_path: Option<String> = None;
+        let mut oci_image_ref: Option<String> = None;
         let mut golden_snapshot: Option<crate::GoldenSnapshotRef> = None;
         let mut resolved_template_id = String::new();
         let mut affinity_keys: Vec<String> = Vec::new();
@@ -8071,11 +8109,16 @@ async fn handle_nodes_batch_prewarm(
                 {
                     affinity_keys.push(path_key);
                 }
+            } else if let Some(oci_key) = crate::format_oci_image_affinity_key(raw_image) {
+                oci_image_ref = Some(raw_image.to_owned());
+                if !affinity_keys.contains(&oci_key) {
+                    affinity_keys.push(oci_key);
+                }
             } else {
                 return HttpResponse::error(
                     400,
                     format!(
-                        "unsupported prewarm image_ref {raw_image:?}; expected cas://<sha256> or absolute POSIX path"
+                        "unsupported prewarm image_ref {raw_image:?}; expected cas://<sha256>, absolute POSIX path, or public remote OCI image ref"
                     ),
                 );
             }
@@ -8107,6 +8150,7 @@ async fn handle_nodes_batch_prewarm(
                 template_id: resolved_template_id.clone(),
                 rootfs_digest: rootfs_digest.clone(),
                 rootfs_path: rootfs_path.clone(),
+                oci_image_ref: oci_image_ref.clone(),
                 affinity_key: Some(primary_key.clone()),
                 golden_snapshot: golden_snapshot.clone(),
                 peer_hints: peer_hints.clone(),
@@ -11163,6 +11207,7 @@ async fn maybe_auto_prewarm_template_async(
             template_id: template.template_id.clone(),
             rootfs_digest: template.rootfs_digest.clone(),
             rootfs_path: None,
+            oci_image_ref: None,
             affinity_key: plan.primary_affinity_key.clone(),
             golden_snapshot: template.golden_snapshot.clone(),
             peer_hints: Vec::new(),
@@ -11234,6 +11279,7 @@ async fn maybe_auto_prewarm_for_joining_node_async(
                 template_id: tmpl.template_id.clone(),
                 rootfs_digest: tmpl.rootfs_digest.clone(),
                 rootfs_path: None,
+                oci_image_ref: None,
                 affinity_key: plan.primary_affinity_key.clone(),
                 golden_snapshot: tmpl.golden_snapshot.clone(),
                 peer_hints: Vec::new(),
@@ -20124,6 +20170,192 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn cloud_only_create_and_prewarm_admit_remote_oci_for_non_microvm_and_block_ssrf() {
+        use crate::{CloudIsolationPolicy, ControlRepository, ControlStoreRepository};
+        use mabox_core::IsolationClass;
+
+        let repo: Arc<dyn ControlRepository> = Arc::new(
+            ControlStoreRepository::spawn("memory", crate::MemoryStore::default()).expect("repo"),
+        );
+        let mut server = ControlServer::from_repository(repo).expect("cloud server");
+        server.config = super::ServerConfig::from_mode(true, Some(PathBuf::from("/rootfs.ext4")));
+        server.config.cloud_isolation_policy = Some(CloudIsolationPolicy {
+            allowed_classes: vec![
+                IsolationClass::Isolate,
+                IsolationClass::Container,
+                IsolationClass::UserKernel,
+                IsolationClass::MicroVm,
+            ],
+            trusted_internal_cluster: false,
+        });
+
+        // Register a per-tenant crun node so Container scheduling & prewarm succeed.
+        let now = super::unix_now_ms();
+        server
+            .poll_node_all_typed(super::TypedNodePoll {
+                node_id: "crun-acme-1".to_owned(),
+                capacity_cpu: 8,
+                capacity_memory_mib: 16_384,
+                now_unix_ms: now,
+                restarted: true,
+                wait_ms: Some(0),
+                physical_cpu: 8,
+                physical_memory_mib: 16_384,
+                pool: "default".to_owned(),
+                isolation_classes: vec![IsolationClass::Container],
+                capabilities: vec![
+                    mabox_core::RuntimeCapability::InvokeHttp,
+                    mabox_core::RuntimeCapability::PosixExec,
+                    mabox_core::RuntimeCapability::FilesystemRpc,
+                    mabox_core::RuntimeCapability::SubCoreCpu,
+                ],
+                capacity_cpu_millicores: 8_000,
+                trusted_tenant_scope: Some("acme".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .expect("register container node");
+
+        // 1. Direct remote OCI ref admitted for Container (L1 crun) in cloud_only mode.
+        let req_crun = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "acme",
+            "sandbox": "sb-oci-crun",
+            "spec": {
+                "image_ref": "python:3.12-slim",
+                "vcpu_count": 1,
+                "memory_mib": 512,
+                "renewal_window_ms": 5_000,
+                "policy": {
+                    "isolation": { "min_class": "container", "max_class": "container" }
+                }
+            },
+            "idempotency_key": "idem-oci-crun",
+            "now_unix_ms": now,
+        }))
+        .expect("json");
+        let resp_crun = server
+            .dispatch_async("POST", "/v1/command", None, &req_crun)
+            .await;
+        assert_eq!(
+            resp_crun.status,
+            200,
+            "expected remote OCI Container create to succeed: {}",
+            String::from_utf8_lossy(&resp_crun.body)
+        );
+
+        // 2. Same remote OCI ref MUST remain rejected for default MicroVm (Firecracker).
+        let req_microvm = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "acme",
+            "sandbox": "sb-oci-microvm",
+            "spec": {
+                "image_ref": "python:3.12-slim",
+                "vcpu_count": 1,
+                "memory_mib": 512,
+                "renewal_window_ms": 5_000,
+            },
+            "idempotency_key": "idem-oci-microvm",
+            "now_unix_ms": now,
+        }))
+        .expect("json");
+        let resp_microvm = server
+            .dispatch_async("POST", "/v1/command", None, &req_microvm)
+            .await;
+        assert_eq!(resp_microvm.status, 400);
+
+        // 3. SSRF / local layout / plaintext HTTP / bare CAS refs rejected even for Container.
+        for (idx, bad_ref) in [
+            "oci-layout:///tmp/evil",
+            "http://registry.example.com/app:1",
+            "169.254.169.254/computeMetadata/v1:latest",
+            "metadata.google.internal/v1/token:latest",
+            "localhost:5000/app:1",
+            "127.0.0.1:5000/app:1",
+            "cas://0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "/etc/passwd",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let req_bad = serde_json::to_vec(&serde_json::json!({
+                "op": "create",
+                "tenant": "acme",
+                "sandbox": format!("sb-oci-bad-{idx}"),
+                "spec": {
+                    "image_ref": bad_ref,
+                    "vcpu_count": 1,
+                    "memory_mib": 512,
+                    "renewal_window_ms": 5_000,
+                    "policy": {
+                        "isolation": { "min_class": "container", "max_class": "container" }
+                    }
+                },
+                "idempotency_key": format!("idem-oci-bad-{idx}"),
+                "now_unix_ms": now,
+            }))
+            .expect("json");
+            let resp_bad = server
+                .dispatch_async("POST", "/v1/command", None, &req_bad)
+                .await;
+            assert_eq!(
+                resp_bad.status, 400,
+                "expected bad OCI ref {bad_ref:?} to be rejected"
+            );
+        }
+
+        // 4. Batch prewarm accepts public remote OCI ref and delivers oci_image_ref to worker poll.
+        let prewarm_body = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "pool": "default",
+            "items": [
+                { "image_ref": "nvcr.io/nvidia/pytorch:24.08-py3" }
+            ],
+            "now_unix_ms": now + 500,
+        }))
+        .expect("prewarm json");
+        let prewarm_resp = server
+            .dispatch_async("POST", "/v1/nodes/prewarm", None, &prewarm_body)
+            .await;
+        assert_eq!(
+            prewarm_resp.status,
+            200,
+            "expected remote OCI batch prewarm to succeed: {}",
+            String::from_utf8_lossy(&prewarm_resp.body)
+        );
+        let prewarm_json: serde_json::Value =
+            serde_json::from_slice(&prewarm_resp.body).expect("prewarm body json");
+        assert_eq!(prewarm_json["total_dispatched"], 1);
+        assert_eq!(
+            prewarm_json["items"][0]["primary_affinity_key"],
+            "oci:nvcr.io/nvidia/pytorch:24.08-py3"
+        );
+        let polled = server
+            .poll_node_all_typed(super::TypedNodePoll {
+                node_id: "crun-acme-1".to_owned(),
+                capacity_cpu: 8,
+                capacity_memory_mib: 16_384,
+                now_unix_ms: now + 600,
+                wait_ms: Some(0),
+                physical_cpu: 8,
+                physical_memory_mib: 16_384,
+                pool: "default".to_owned(),
+                isolation_classes: vec![IsolationClass::Container],
+                capacity_cpu_millicores: 8_000,
+                trusted_tenant_scope: Some("acme".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .expect("poll prewarm dispatch");
+        assert_eq!(polled.artifact_prewarms.len(), 1);
+        assert_eq!(
+            polled.artifact_prewarms[0].oci_image_ref.as_deref(),
+            Some("nvcr.io/nvidia/pytorch:24.08-py3")
+        );
     }
 
     #[tokio::test]

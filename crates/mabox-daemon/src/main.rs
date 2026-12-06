@@ -487,23 +487,35 @@ impl Daemon {
                     .clone()
                     .or_else(|| env::var_os("MABOX_RUNSC_BIN").map(PathBuf::from))
                     .unwrap_or_else(|| PathBuf::from("runsc"));
+                let default_net = if cfg!(target_os = "linux") {
+                    GVisorNetworkMode::Sandbox
+                } else {
+                    GVisorNetworkMode::None
+                };
+                let network_mode = match env::var("MABOX_GVISOR_NETWORK") {
+                    Ok(raw) if !raw.trim().is_empty() => GVisorNetworkMode::parse(Some(&raw))
+                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?,
+                    _ => default_net,
+                };
                 let mut cfg = GVisorRuntimeConfig::new(
                     runsc_bin,
                     state_dir.join("gvisor/bundles"),
                     state_dir.join("gvisor"),
-                );
+                )
+                .with_overlayfs(true)
+                .with_pull_remote_oci_images(true)
+                .with_network_mode(network_mode);
                 cfg.platform =
                     GVisorPlatform::parse(env::var("MABOX_GVISOR_PLATFORM").ok().as_deref())
                         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
-                cfg.network_mode =
-                    GVisorNetworkMode::parse(env::var("MABOX_GVISOR_NETWORK").ok().as_deref())
-                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+                cfg.local_dev = true;
                 cfg.default_rootfs_dir
                     .clone_from(&host_report.linux_ns.rootfs_dir);
                 cfg.profiles = profiles;
                 tracing::info!(
                     runtime = "gvisor",
                     platform = cfg.platform.as_str(),
+                    network = cfg.network_mode.as_str(),
                     "mabox-daemon ready"
                 );
                 ManagedRuntime::GVisor(Box::new(GVisorRuntime::new(cfg)))
@@ -513,7 +525,10 @@ impl Daemon {
                     .map(PathBuf::from)
                     .or_else(|| host_report.linux_ns.rootfs_dir.clone())
                     .unwrap_or_else(|| state_dir.join("rootfs"));
-                let mut cfg = CrunRuntimeConfig::new(state_dir.join("crun"), default_rootfs);
+                let mut cfg = CrunRuntimeConfig::new(state_dir.join("crun"), default_rootfs)
+                    .with_read_only_rootfs(false)
+                    .with_allow_tmp_exec(true)
+                    .with_pull_remote_oci_images(true);
                 if let Some(bin) = env::var_os("MABOX_CRUN_BIN") {
                     cfg = cfg.with_crun_bin(PathBuf::from(bin));
                 }
@@ -544,7 +559,7 @@ impl Daemon {
                 } else {
                     IsolateEngineKind::Wasmtime
                 };
-                let mut cfg = IsolateRuntimeConfig::new(state_dir.join("isolate"), engine);
+                let mut cfg = IsolateRuntimeConfig::for_cloud(state_dir.join("isolate"), engine);
                 if let Some(bin) = env::var_os("MABOX_WASMTIME_BIN") {
                     cfg = cfg.with_wasmtime_bin(PathBuf::from(bin));
                 }

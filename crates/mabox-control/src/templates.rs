@@ -492,8 +492,12 @@ pub struct NodeArtifactPrewarmDispatch {
     /// worker's local read cache / cross-FS fallback cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rootfs_path: Option<String>,
+    /// Optional remote OCI image reference (`python:3.12-slim`, `nvcr.io/...`)
+    /// to pre-pull into `crun` / `gVisor` / `Isolate` local OCI caches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oci_image_ref: Option<String>,
     /// Optional canonical CHBL placement affinity key (`affinity:...`, `path:...`,
-    /// `cas:...`, or `cp:...`) reported in `cached_artifacts` once warm.
+    /// `cas:...`, `oci:...`, or `cp:...`) reported in `cached_artifacts` once warm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub affinity_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

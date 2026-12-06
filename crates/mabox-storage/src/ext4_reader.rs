@@ -27,8 +27,11 @@ const S_IFREG: u16 = 0x8000;
 const S_IFLNK: u16 = 0xA000;
 
 const MAX_EXTENT_DEPTH: u16 = 5;
+const MAX_EXTENT_TREE_NODES: usize = 4096;
 const MAX_SYMLINK_DEPTH: usize = 40;
+const MAX_SYMLINK_TARGET_BYTES: u64 = 4096;
 const MAX_DIR_BYTES: usize = 32 * 1024 * 1024;
+const MAX_EXT4_READ_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Errors returned while reading an `ext4` image.
 #[derive(Debug)]
@@ -394,6 +397,12 @@ impl Ext4Reader {
     }
 
     fn read_symlink_target(&mut self, inode: &Inode) -> Result<String, Ext4Error> {
+        if inode.size > MAX_SYMLINK_TARGET_BYTES {
+            return Err(Ext4Error::InvalidImage(format!(
+                "symlink target size {} exceeds maximum {} bytes",
+                inode.size, MAX_SYMLINK_TARGET_BYTES
+            )));
+        }
         let len = usize::try_from(inode.size).map_err(|_| {
             Ext4Error::InvalidImage("symlink target size exceeds addressable memory".to_owned())
         })?;
@@ -498,6 +507,11 @@ impl Ext4Reader {
     }
 
     fn read_inode_data(&mut self, inode: &Inode, length: u64) -> Result<Vec<u8>, Ext4Error> {
+        if length > MAX_EXT4_READ_BYTES {
+            return Err(Ext4Error::InvalidImage(format!(
+                "requested ext4 read length {length} exceeds hard limit {MAX_EXT4_READ_BYTES}"
+            )));
+        }
         let target_len = usize::try_from(length).map_err(|_| {
             Ext4Error::InvalidImage("requested read length exceeds addressable memory".to_owned())
         })?;
@@ -506,7 +520,8 @@ impl Ext4Reader {
         }
         let mut out = vec![0_u8; target_len];
         if inode.uses_extents() {
-            self.read_extent_node(&inode.block_data, 0, &mut out)?;
+            let mut visited_nodes = 0_usize;
+            self.read_extent_node(&inode.block_data, None, &mut visited_nodes, &mut out)?;
         } else {
             self.read_legacy_blocks(&inode.block_data, &mut out)?;
         }
@@ -516,10 +531,17 @@ impl Ext4Reader {
     fn read_extent_node(
         &mut self,
         node_bytes: &[u8],
-        depth_guard: u16,
+        expected_depth: Option<u16>,
+        visited_nodes: &mut usize,
         out: &mut [u8],
     ) -> Result<(), Ext4Error> {
-        if depth_guard > MAX_EXTENT_DEPTH || node_bytes.len() < 12 {
+        *visited_nodes = visited_nodes.saturating_add(1);
+        if *visited_nodes > MAX_EXTENT_TREE_NODES {
+            return Err(Ext4Error::InvalidImage(format!(
+                "ext4 extent tree exceeded node budget ({MAX_EXTENT_TREE_NODES})"
+            )));
+        }
+        if node_bytes.len() < 12 {
             return Err(Ext4Error::InvalidImage(
                 "corrupted ext4 extent tree header".to_owned(),
             ));
@@ -532,6 +554,18 @@ impl Ext4Reader {
         }
         let entries = usize::from(read_u16_le(node_bytes, 2));
         let depth = read_u16_le(node_bytes, 6);
+        if depth > MAX_EXTENT_DEPTH {
+            return Err(Ext4Error::InvalidImage(format!(
+                "ext4 extent tree depth {depth} exceeds maximum {MAX_EXTENT_DEPTH}"
+            )));
+        }
+        if let Some(exp) = expected_depth
+            && depth != exp
+        {
+            return Err(Ext4Error::InvalidImage(format!(
+                "ext4 extent tree non-decreasing depth: expected {exp}, got {depth}"
+            )));
+        }
         let max_entries = (node_bytes.len() - 12) / 12;
         if entries > max_entries {
             return Err(Ext4Error::InvalidImage(
@@ -564,7 +598,7 @@ impl Ext4Reader {
                 let child_block = (leaf_hi << 32) | leaf_lo;
                 let child_offset = self.checked_block_offset(child_block)?;
                 self.read_exact_at(child_offset, &mut child_buf)?;
-                self.read_extent_node(&child_buf, depth_guard + 1, out)?;
+                self.read_extent_node(&child_buf, Some(depth - 1), visited_nodes, out)?;
             }
         }
         Ok(())
@@ -915,6 +949,75 @@ mod tests {
         );
 
         assert!(reader.stat("/does/not/exist").expect("stat").is_none());
+        let _ = std::fs::remove_file(&img_path);
+    }
+
+    #[test]
+    fn ext4_reader_rejects_oversized_symlink_sparse_oom_and_malformed_extent_depth() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let img_path = std::env::temp_dir().join(format!(
+            "mabox-ext4-bughunt-{}-{stamp}.ext4",
+            std::process::id()
+        ));
+        test_helpers::write_sample_ext4_image(&img_path);
+
+        let mut img = std::fs::read(&img_path).expect("read sample");
+        let block_size = 4096_usize;
+        let inode_table_off = 3 * block_size;
+        let inode_size = 256_usize;
+
+        // Bug #15a: set inode 16 (`/link_to_readme`) to a 16 MiB sparse extent symlink!
+        // POSIX PATH_MAX is 4096; unfixed code blindly allocated 16 MiB and returned Ok(16 MiB)!
+        let sym_off = inode_table_off + (16 - 1) * inode_size;
+        let sym_size: u32 = 16 * 1024 * 1024;
+        img[sym_off + 0x04..sym_off + 0x08].copy_from_slice(&sym_size.to_le_bytes());
+        img[sym_off + 0x1C..sym_off + 0x20].copy_from_slice(&8_u32.to_le_bytes()); // non-inline
+        img[sym_off + 0x20..sym_off + 0x24].copy_from_slice(&EXT4_EXTENTS_FL.to_le_bytes());
+        img[sym_off + 0x28..sym_off + 0x2A].copy_from_slice(&EXT4_EXTENT_MAGIC.to_le_bytes());
+        img[sym_off + 0x2A..sym_off + 0x2C].copy_from_slice(&0_u16.to_le_bytes()); // 0 extents (sparse)
+        img[sym_off + 0x2C..sym_off + 0x2E].copy_from_slice(&4_u16.to_le_bytes());
+        img[sym_off + 0x2E..sym_off + 0x30].copy_from_slice(&0_u16.to_le_bytes());
+
+        // Bug #15c: craft inode 13 (`/etc/os-release`) with depth=1 pointing to block 12 whose
+        // extent header ALSO claims depth=1 (non-decreasing depth cycle!) with 2 entries back to block 12.
+        let file_off = inode_table_off + (13 - 1) * inode_size;
+        img[file_off + 0x2E..file_off + 0x30].copy_from_slice(&1_u16.to_le_bytes()); // depth=1
+        img[file_off + 0x34..file_off + 0x38].copy_from_slice(&0_u32.to_le_bytes()); // ei_block=0
+        img[file_off + 0x38..file_off + 0x3C].copy_from_slice(&12_u32.to_le_bytes()); // ei_leaf_lo=12
+        img[file_off + 0x3C..file_off + 0x3E].copy_from_slice(&0_u16.to_le_bytes()); // ei_leaf_hi=0
+
+        let blk12 = 12 * block_size;
+        img[blk12..blk12 + 2].copy_from_slice(&EXT4_EXTENT_MAGIC.to_le_bytes());
+        img[blk12 + 2..blk12 + 4].copy_from_slice(&2_u16.to_le_bytes()); // 2 entries
+        img[blk12 + 4..blk12 + 6].copy_from_slice(&4_u16.to_le_bytes());
+        img[blk12 + 6..blk12 + 8].copy_from_slice(&1_u16.to_le_bytes()); // INVALID: child depth == parent depth (1)!
+        for idx in 0..2_usize {
+            let eoff = blk12 + 12 + idx * 12;
+            img[eoff..eoff + 4].copy_from_slice(&0_u32.to_le_bytes());
+            img[eoff + 4..eoff + 8].copy_from_slice(&12_u32.to_le_bytes());
+            img[eoff + 8..eoff + 10].copy_from_slice(&0_u16.to_le_bytes());
+        }
+
+        std::fs::write(&img_path, &img).expect("write mutated ext4");
+        let mut reader = Ext4Reader::open(&img_path).expect("open ext4");
+
+        let sym_res = reader.read_symlink("/link_to_readme");
+        assert!(
+            matches!(sym_res, Err(Ext4Error::InvalidImage(_))),
+            "Bug #15a: 16 MiB ext4 symlink target must be rejected before allocating, got len={:?}",
+            sym_res.as_ref().map(String::len)
+        );
+
+        let ext_res = reader.read_file("/etc/os-release", Some(16));
+        match ext_res {
+            Err(Ext4Error::InvalidImage(msg)) if msg.contains("depth") => {}
+            other => panic!(
+                "Bug #15c: non-decreasing extent tree depth must fail immediately with depth error, got {other:?}"
+            ),
+        }
+
         let _ = std::fs::remove_file(&img_path);
     }
 }

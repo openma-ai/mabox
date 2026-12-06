@@ -2220,7 +2220,15 @@ async fn read_ws_frame<R: AsyncRead + Unpin>(
         _ => {
             let mut ext = [0_u8; 8];
             reader.read_exact(&mut ext).await?;
-            usize::try_from(u64::from_be_bytes(ext)).map_err(|_| {
+            let raw_len = u64::from_be_bytes(ext);
+            // RFC 6455 §5.2: the most significant bit of a 64-bit payload length MUST be 0.
+            if (raw_len & (1_u64 << 63)) != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "websocket 64-bit length has reserved MSB set",
+                ));
+            }
+            usize::try_from(raw_len).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidData, "websocket length overflow")
             })?
         }
@@ -2235,9 +2243,14 @@ async fn read_ws_frame<R: AsyncRead + Unpin>(
     if masked {
         reader.read_exact(&mut mask).await?;
     }
-    let mut payload = vec![0_u8; payload_len];
-    if payload_len > 0 {
-        reader.read_exact(&mut payload).await?;
+    // Grow payload incrementally (64 KiB initial cap) with a heap scratch buffer so
+    // the async future stays tiny and truncated frames cannot amplify OOM upfront.
+    let mut payload = Vec::with_capacity(payload_len.min(64 * 1024));
+    let mut tmp = vec![0_u8; payload_len.min(16 * 1024)];
+    while payload.len() < payload_len {
+        let to_read = (payload_len - payload.len()).min(tmp.len());
+        reader.read_exact(&mut tmp[..to_read]).await?;
+        payload.extend_from_slice(&tmp[..to_read]);
     }
     if masked {
         for (i, byte) in payload.iter_mut().enumerate() {
@@ -2318,8 +2331,13 @@ async fn read_guest_frame_untimed<R: AsyncRead + Unpin>(reader: &mut R) -> io::R
             "guest frame exceeds limit",
         ));
     }
-    let mut buf = vec![0_u8; len];
-    reader.read_exact(&mut buf).await?;
+    let mut buf = Vec::with_capacity(len.min(64 * 1024));
+    let mut tmp = vec![0_u8; len.min(16 * 1024)];
+    while buf.len() < len {
+        let to_read = (len - buf.len()).min(tmp.len());
+        reader.read_exact(&mut tmp[..to_read]).await?;
+        buf.extend_from_slice(&tmp[..to_read]);
+    }
     let frame: GuestFrame = serde_json::from_slice(&buf)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
     if !(GUEST_PROTOCOL_MIN_VERSION..=GUEST_PROTOCOL_MAX_VERSION).contains(&frame.version) {
@@ -2340,6 +2358,14 @@ async fn read_http_body(
     content_length: Option<usize>,
     is_chunked: bool,
 ) -> Result<Vec<u8>, (u16, &'static str, String)> {
+    // Fail closed against CL.TE / TE.CL HTTP request smuggling (RFC 9112 §6.3).
+    if content_length.is_some() && is_chunked {
+        return Err((
+            400,
+            "Bad Request",
+            "conflicting Content-Length and Transfer-Encoding headers".to_owned(),
+        ));
+    }
     if let Some(expected) = content_length {
         if expected > MAX_AGENT_BODY_BYTES {
             return Err((
@@ -2348,7 +2374,7 @@ async fn read_http_body(
                 format!("request body exceeds {MAX_AGENT_BODY_BYTES} bytes"),
             ));
         }
-        let mut body = Vec::with_capacity(expected);
+        let mut body = Vec::with_capacity(expected.min(64 * 1024));
         let take = leftover.len().min(expected);
         body.extend_from_slice(&leftover[..take]);
         while body.len() < expected {
@@ -2431,7 +2457,10 @@ async fn read_chunked_body(
                 "chunked body too large".to_owned(),
             ));
         }
-        while buf.len() - cursor < chunk_size + 2 {
+        let needed = chunk_size
+            .checked_add(2)
+            .ok_or_else(|| (400, "Bad Request", "chunk size overflow".to_owned()))?;
+        while buf.len() - cursor < needed {
             let mut tmp = [0_u8; 8192];
             let n = timeout(BODY_READ_TIMEOUT, stream.read(&mut tmp))
                 .await
@@ -2442,8 +2471,16 @@ async fn read_chunked_body(
             }
             buf.extend_from_slice(&tmp[..n]);
         }
-        out.extend_from_slice(&buf[cursor..cursor + chunk_size]);
-        cursor += chunk_size + 2;
+        let end_data = cursor + chunk_size;
+        if &buf[end_data..end_data + 2] != b"\r\n" {
+            return Err((
+                400,
+                "Bad Request",
+                "missing CRLF after chunk payload".to_owned(),
+            ));
+        }
+        out.extend_from_slice(&buf[cursor..end_data]);
+        cursor = end_data + 2;
         // Compact consumed bytes so large chunk extensions cannot cause unbounded `buf` growth.
         if cursor >= 64 * 1024 {
             buf.drain(..cursor);
@@ -2899,5 +2936,44 @@ mod tests {
         assert_eq!(op_close, 0x8);
 
         bridge_task.await.expect("bridge join");
+    }
+
+    #[tokio::test]
+    async fn read_http_body_and_ws_frame_reject_smuggling_corrupt_crlf_and_invalid_msb() {
+        // Bug #2a: conflicting Content-Length + Transfer-Encoding: chunked must fail closed (400).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client_fut = tokio::net::TcpStream::connect(addr);
+        let (server_res, client_res) = tokio::join!(listener.accept(), client_fut);
+        let (mut server, _) = server_res.expect("accept");
+        let client = client_res.expect("connect");
+        let err = read_http_body(
+            &mut server,
+            b"4\r\nabcd\r\n0\r\n\r\n".to_vec(),
+            Some(4),
+            true,
+        )
+        .await
+        .expect_err("CL+TE must be rejected");
+        assert_eq!(err.0, 400);
+
+        // Bug #2b: corrupt chunk terminator `ZZ` instead of `\r\n` must be rejected (400).
+        let err = read_chunked_body(&mut server, b"4\r\nabcdZZ0\r\n\r\n".to_vec())
+            .await
+            .expect_err("corrupt chunk terminator must be rejected");
+        assert_eq!(err.0, 400);
+        drop(client);
+        drop(server);
+
+        // Bug #2d: RFC 6455 §5.2 forbids MSB bit 63 set on 64-bit extended payload length.
+        let (mut tx, rx) = tokio::io::duplex(64);
+        let mut bad_ws = vec![0x82_u8, 0x7F];
+        bad_ws.extend_from_slice(&(1_u64 << 63).to_be_bytes());
+        tx.write_all(&bad_ws).await.expect("write");
+        drop(tx);
+        let mut reader = PrefixedReader::new(Vec::new(), rx);
+        assert!(read_ws_frame(&mut reader).await.is_err());
     }
 }

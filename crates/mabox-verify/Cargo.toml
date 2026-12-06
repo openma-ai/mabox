@@ -22,7 +22,7 @@ mabox-workspace = { path = "../mabox-workspace", version = "0.1.0" }
 serde_json = "1"
 shuttle = "0.8"
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"

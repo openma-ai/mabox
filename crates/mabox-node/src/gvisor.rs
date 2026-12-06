@@ -257,7 +257,7 @@ impl From<&VethSlotAttachment> for GVisorNetworkAttachment {
 ///
 /// # Errors
 ///
-/// Returns an error if `slot` is zero or exceeds [`MAX_GVISOR_NET_SLOTS`].
+/// Returns an error if `slot` is zero or exceeds `MAX_GVISOR_NET_SLOTS`.
 pub fn allocate_gvisor_slot_ips(slot: u32) -> Result<(Ipv4Addr, Ipv4Addr), String> {
     if slot == 0 || slot > MAX_GVISOR_NET_SLOTS {
         return Err(format!(
@@ -740,7 +740,6 @@ struct GVisorActiveExec {
     started_unix_ms: u64,
 }
 
-#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug)]
 struct GVisorRecord {
     cpu_millicores: u64,
@@ -755,7 +754,9 @@ struct GVisorRecord {
     network: Option<VethSlotAttachment>,
     proxy_handle: Option<ProxyServerHandle>,
     pinned_cpus: Option<PinnedEngineCpus>,
-    egress_fenced: bool,
+    /// Authoritative pure Sans-I/O execution & egress-fencing phase
+    /// (`mabox_core::fsm::node::RuntimeInstanceLifecycleFsm`).
+    lifecycle: mabox_core::fsm::node::RuntimeInstancePhase,
     active_execs: Arc<Mutex<HashMap<String, GVisorActiveExec>>>,
 }
 
@@ -1823,24 +1824,48 @@ impl GVisorExecHandle {
         for entry_res in archive.entries()? {
             let mut entry = entry_res?;
             let rel = entry.path()?.into_owned();
-            if rel.is_absolute()
-                || rel
-                    .components()
-                    .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
-            {
-                return Err(GVisorRuntimeError::Fs(format!(
-                    "archive entry escapes destination: {}",
-                    rel.display()
-                )));
+            let mut rel_parts: Vec<String> = Vec::new();
+            for comp in rel.components() {
+                match comp {
+                    Component::CurDir => {}
+                    Component::Normal(seg) => rel_parts.push(seg.to_string_lossy().into_owned()),
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                        return Err(GVisorRuntimeError::Fs(format!(
+                            "archive entry escapes destination: {}",
+                            rel.display()
+                        )));
+                    }
+                }
             }
-            let target = canonical_dest.join(&rel);
+            if rel_parts.is_empty() {
+                continue;
+            }
+            let rel_abs = format!("/{}", rel_parts.join("/"));
+            // Enforce full symlink confinement under `canonical_dest` on EVERY tar
+            // entry so tenant-created symlinks inside the sandbox rootfs can never
+            // redirect `archive_upload` writes onto the host filesystem.
+            let target = resolve_confined_rootfs_path(&canonical_dest, &rel_abs, true)?;
             if entry.header().entry_type().is_dir() {
+                if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return Err(GVisorRuntimeError::Fs(format!(
+                        "archive entry collides with symlink: {}",
+                        rel.display()
+                    )));
+                }
                 fs::create_dir_all(&target)?;
             } else if entry.header().entry_type().is_file() {
+                if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return Err(GVisorRuntimeError::Fs(format!(
+                        "archive entry collides with symlink: {}",
+                        rel.display()
+                    )));
+                }
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                entry.unpack(&target)?;
+                let mut data = Vec::new();
+                entry.read_to_end(&mut data)?;
+                fs::write(&target, &data)?;
             }
             entries = entries.saturating_add(1);
         }
@@ -2507,6 +2532,14 @@ impl GVisorRuntime {
                 }
             }
 
+            let marker_fenced = rec
+                .bundle_dir
+                .join(crate::engine_kit::EGRESS_FENCED_MARKER_FILENAME)
+                .exists();
+            let lifecycle = mabox_core::fsm::node::RuntimeInstancePhase::from_reattach(
+                state == SandboxState::Paused,
+                marker_fenced,
+            );
             self.sandboxes.insert(
                 sb_id.clone(),
                 GVisorRecord {
@@ -2522,7 +2555,7 @@ impl GVisorRuntime {
                     network,
                     proxy_handle: None,
                     pinned_cpus: None,
-                    egress_fenced: state == SandboxState::Paused,
+                    lifecycle,
                     active_execs: Arc::new(Mutex::new(HashMap::new())),
                 },
             );
@@ -3397,22 +3430,20 @@ impl GVisorRuntime {
                 .allocated_gpu_devices
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let free: Vec<String> = pool
-                .into_iter()
-                .filter(|dev| !gpu_guard.contains(dev))
-                .collect();
-            let available_gpus = u32::try_from(free.len()).unwrap_or(u32::MAX);
-            if available_gpus < requested_gpus {
-                return Err(GVisorRuntimeError::GpuUnavailable {
-                    requested_gpus,
-                    available_gpus,
-                    reason: "insufficient unallocated NVIDIA GPU slots on this host".to_owned(),
-                });
-            }
             let take_count = usize::try_from(requested_gpus).unwrap_or(0);
-            allocated_gpus.extend(free.into_iter().take(take_count));
-            for dev in &allocated_gpus {
-                gpu_guard.insert(dev.clone());
+            match mabox_core::fsm::node::resource_pool::allocate_exclusive_from_pool(
+                &pool,
+                &mut gpu_guard,
+                take_count,
+            ) {
+                Ok(chosen) => allocated_gpus.extend(chosen),
+                Err(avail) => {
+                    return Err(GVisorRuntimeError::GpuUnavailable {
+                        requested_gpus,
+                        available_gpus: u32::try_from(avail).unwrap_or(u32::MAX),
+                        reason: "insufficient unallocated NVIDIA GPU slots on this host".to_owned(),
+                    });
+                }
             }
         }
 
@@ -3603,7 +3634,7 @@ impl RuntimeControl for GVisorRuntime {
                 network: prepared.network,
                 proxy_handle: prepared.proxy_handle,
                 pinned_cpus: prepared.pinned_cpus,
-                egress_fenced: false,
+                lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
                 active_execs: Arc::new(Mutex::new(HashMap::new())),
             },
         );
@@ -3620,18 +3651,64 @@ impl RuntimeControl for GVisorRuntime {
     }
 
     fn pause(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
-        let (effective_network_mode, nvproxy_enabled) = {
+        use mabox_core::fsm::node::InstancePausePlan;
+        let (effective_network_mode, nvproxy_enabled, plan, net_to_fence) = {
             let record = self
                 .sandboxes
                 .get(id)
                 .ok_or_else(|| GVisorRuntimeError::NotFound(id.clone()))?;
-            (record.effective_network_mode, record.nvproxy_enabled)
+            let plan = record
+                .lifecycle
+                .plan_pause()
+                .map_err(|_| GVisorRuntimeError::NotFound(id.clone()))?;
+            if plan == InstancePausePlan::AlreadyPausedNoOp {
+                return Ok(());
+            }
+            if plan.should_fence_before_pause()
+                && let Some(handle) = record.proxy_handle.as_ref()
+            {
+                handle.fence();
+            }
+            let net = if plan.should_fence_before_pause() {
+                record
+                    .network
+                    .clone()
+                    .map(|att| (att, record.bundle_dir.clone()))
+            } else {
+                None
+            };
+            (
+                record.effective_network_mode,
+                record.nvproxy_enabled,
+                plan,
+                net,
+            )
         };
-        // Fail-closed egress fencing before freezing the sandbox (PR #68).
-        self.fence_egress(id)?;
+        // Fail-closed egress fencing before freezing the sandbox (PR #68),
+        // preserving explicit quarantine on pause failure.
+        if let Some((att, bundle_dir)) = &net_to_fence {
+            self.platform
+                .fence_network(att, bundle_dir)
+                .map_err(GVisorRuntimeError::InvalidBundle)?;
+        }
         let mut command = self.command_for(effective_network_mode, nvproxy_enabled);
         command.arg("pause").arg(id.as_str());
-        Self::run_command("pause", command)?;
+        if let Err(err) = Self::run_command("pause", command) {
+            if plan.rollback_unfence_on_failure() {
+                if let Some((att, bundle_dir)) = &net_to_fence {
+                    let _ = self.platform.unfence_network(att, bundle_dir);
+                }
+                if let Some(record) = self.sandboxes.get(id)
+                    && let Some(handle) = record.proxy_handle.as_ref()
+                {
+                    handle.unfence();
+                }
+            }
+            return Err(err);
+        }
+        if let Some(record) = self.sandboxes.get_mut(id) {
+            let _ = record.lifecycle.commit_paused();
+        }
         Ok(())
     }
 
@@ -3709,8 +3786,6 @@ impl RuntimeControl for GVisorRuntime {
         };
         let upload_pending =
             !checkpoint.local_only && self.platform.async_cas().pending_count() > 0;
-        self.last_checkpoint_upload_pending
-            .insert(id.clone(), upload_pending);
 
         let meta = GVisorCheckpointMeta {
             source_sandbox,
@@ -3727,6 +3802,8 @@ impl RuntimeControl for GVisorRuntime {
             GVisorRuntimeError::InvalidBundle(format!("failed to encode checkpoint meta: {err}"))
         })?;
         fs::write(cp_dir.join("metadata.json"), meta_bytes)?;
+        self.last_checkpoint_upload_pending
+            .insert(id.clone(), upload_pending);
         self.last_telemetry.insert(
             id.clone(),
             SandboxTelemetrySnapshot {
@@ -4024,7 +4101,7 @@ impl RuntimeControl for GVisorRuntime {
                 network,
                 proxy_handle,
                 pinned_cpus,
-                egress_fenced: false,
+                lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
                 active_execs: Arc::new(Mutex::new(HashMap::new())),
             },
         );
@@ -4032,34 +4109,48 @@ impl RuntimeControl for GVisorRuntime {
     }
 
     fn resume(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
-        let (effective_network_mode, nvproxy_enabled) = {
+        use mabox_core::fsm::node::InstanceResumePlan;
+        let (effective_network_mode, nvproxy_enabled, net_to_unfence) = {
             let record = self
                 .sandboxes
                 .get(id)
                 .ok_or_else(|| GVisorRuntimeError::NotFound(id.clone()))?;
-            (record.effective_network_mode, record.nvproxy_enabled)
+            let plan = record
+                .lifecycle
+                .plan_resume()
+                .map_err(|_| GVisorRuntimeError::NotFound(id.clone()))?;
+            if plan == InstanceResumePlan::AlreadyRunningNoOp {
+                return Ok(());
+            }
+            (
+                record.effective_network_mode,
+                record.nvproxy_enabled,
+                record
+                    .network
+                    .clone()
+                    .map(|att| (att, record.bundle_dir.clone())),
+            )
         };
         let mut command = self.command_for(effective_network_mode, nvproxy_enabled);
         command.arg("resume").arg(id.as_str());
         Self::run_command("resume", command)?;
-        let net_to_unfence = if let Some(record) = self.sandboxes.get_mut(id) {
-            record.egress_fenced = false;
-            if let Some(handle) = record.proxy_handle.as_ref() {
-                handle.unfence();
-            }
-            record
-                .network
-                .clone()
-                .map(|att| (att, record.bundle_dir.clone()))
-        } else {
-            None
-        };
-        if let Some((att, bundle_dir)) = net_to_unfence {
+        // Unfence host network FIRST so proxy & lifecycle stay fail-closed on failure (Bug #21).
+        let unfence_res = if let Some((att, bundle_dir)) = net_to_unfence {
             self.platform
                 .unfence_network(&att, &bundle_dir)
-                .map_err(GVisorRuntimeError::InvalidBundle)?;
+                .map_err(GVisorRuntimeError::InvalidBundle)
+        } else {
+            Ok(())
+        };
+        if let Some(record) = self.sandboxes.get_mut(id) {
+            if unfence_res.is_ok()
+                && let Some(handle) = record.proxy_handle.as_ref()
+            {
+                handle.unfence();
+            }
+            let _ = record.lifecycle.commit_resumed(unfence_res.is_ok());
         }
-        Ok(())
+        unfence_res
     }
     fn destroy(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
         let (nvproxy_enabled, effective_network_mode) = {
@@ -4081,6 +4172,7 @@ impl RuntimeControl for GVisorRuntime {
             vfs_mgr.teardown_sandbox(id.as_str(), None);
         }
         if let Some(mut record) = self.sandboxes.remove(id) {
+            record.lifecycle.mark_destroyed();
             if let Some(mut handle) = record.proxy_handle.take() {
                 handle.shutdown();
             }
@@ -4105,29 +4197,40 @@ impl RuntimeControl for GVisorRuntime {
     }
 
     fn fence_egress(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
-        let net_to_fence = if let Some(record) = self.sandboxes.get_mut(id) {
-            if let Some(handle) = record.proxy_handle.as_ref() {
-                handle.fence();
+        use mabox_core::fsm::node::InstanceFencePlan;
+        let (should_commit, net_to_fence) = if let Some(record) = self.sandboxes.get(id) {
+            match record.lifecycle.plan_fence() {
+                Ok(InstanceFencePlan::ApplyFence) => {
+                    if let Some(handle) = record.proxy_handle.as_ref() {
+                        handle.fence();
+                    }
+                    (
+                        true,
+                        record
+                            .network
+                            .clone()
+                            .map(|att| (att, record.bundle_dir.clone())),
+                    )
+                }
+                Ok(InstanceFencePlan::AlreadyFencedNoOp) | Err(_) => (false, None),
             }
-            record.egress_fenced = true;
-            record
-                .network
-                .clone()
-                .map(|att| (att, record.bundle_dir.clone()))
         } else {
-            None
+            (false, None)
         };
         if let Some((att, bundle_dir)) = net_to_fence {
             self.platform
                 .fence_network(&att, &bundle_dir)
                 .map_err(GVisorRuntimeError::InvalidBundle)?;
         }
+        if should_commit && let Some(record) = self.sandboxes.get_mut(id) {
+            let _ = record.lifecycle.commit_quarantine_fence();
+        }
         Ok(())
     }
 
     fn is_egress_fenced(&self, id: &SandboxId) -> bool {
         self.sandboxes.get(id).is_some_and(|record| {
-            record.egress_fenced
+            record.lifecycle.is_egress_fenced()
                 || record
                     .proxy_handle
                     .as_ref()
@@ -4160,52 +4263,8 @@ fn write_gvisor_oci_metadata_to_rootfs(
 }
 
 fn unpack_gvisor_tar_safely(tar_path: &Path, dest_dir: &Path) -> Result<(), GVisorRuntimeError> {
-    let file = fs::File::open(tar_path)?;
-    let mut archive = tar::Archive::new(file);
-    for entry_res in archive.entries()? {
-        let mut entry = entry_res?;
-        let rel = entry.path()?.into_owned();
-        if rel.is_absolute()
-            || rel
-                .components()
-                .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
-        {
-            return Err(GVisorRuntimeError::Fs(format!(
-                "CAS tar entry escapes rootfs: {}",
-                rel.display()
-            )));
-        }
-        let target = dest_dir.join(&rel);
-        let entry_type = entry.header().entry_type();
-        if entry_type.is_dir() {
-            fs::create_dir_all(&target)?;
-        } else if entry_type.is_file() {
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let mode = entry.header().mode().ok();
-            let mut data = Vec::new();
-            entry.read_to_end(&mut data)?;
-            fs::write(&target, &data)?;
-            #[cfg(unix)]
-            if let Some(m) = mode {
-                use std::os::unix::fs::PermissionsExt as _;
-                let _ = fs::set_permissions(&target, fs::Permissions::from_mode(m & 0o7777));
-            }
-            #[cfg(not(unix))]
-            let _ = mode;
-        } else if entry_type.is_symlink() {
-            #[cfg(unix)]
-            if let Ok(Some(link_target)) = entry.link_name() {
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                let _ = fs::remove_file(&target);
-                let _ = std::os::unix::fs::symlink(link_target.as_ref(), &target);
-            }
-        }
-    }
-    Ok(())
+    crate::engine_kit::async_cas::unpack_directory_from_tar(tar_path, dest_dir)
+        .map_err(GVisorRuntimeError::Fs)
 }
 
 #[cfg(test)]
@@ -5260,5 +5319,222 @@ esac
         rt_b.destroy(&sb_peer).expect("destroy peer");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gvisor_archive_upload_and_cas_unpack_block_symlink_escape() {
+        let dir = temp_dir("gvisor-symlink-escape-bughunt");
+        let rootfs = dir.join("rootfs");
+        let outside = dir.join("outside");
+        fs::create_dir_all(rootfs.join("workspace")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let outside_victim = outside.join("secret.txt");
+        fs::write(&outside_victim, b"HOST-SECRET").unwrap();
+
+        std::os::unix::fs::symlink(&outside, rootfs.join("workspace/esc")).unwrap();
+        std::os::unix::fs::symlink(&outside_victim, rootfs.join("workspace/evil")).unwrap();
+
+        let handle = GVisorExecHandle {
+            sandbox_id: "sb-gv-escape".to_owned(),
+            runsc_bin: PathBuf::from("/bin/false"),
+            state_dir: dir.join("state"),
+            platform: GVisorPlatform::Ptrace,
+            network_mode: GVisorNetworkMode::None,
+            nvproxy: false,
+            rootfs_dir: rootfs.clone(),
+            active_execs: Arc::new(Mutex::new(HashMap::new())),
+            vfs_manager: None,
+        };
+
+        let mut tar_dir_esc = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar_dir_esc);
+            let mut hdr = tar::Header::new_gnu();
+            let payload = b"PWNED-GVISOR-HOST";
+            hdr.set_size(payload.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            b.append_data(&mut hdr, "esc/pwned.txt", &payload[..])
+                .unwrap();
+            b.finish().unwrap();
+        }
+        let mut cursor = io::Cursor::new(&tar_dir_esc);
+        let res1 = handle.archive_upload("/workspace", false, None, &mut cursor);
+        assert!(
+            res1.is_err(),
+            "gvisor archive_upload must reject tar entry escaping via dir symlink!"
+        );
+        assert!(
+            !outside.join("pwned.txt").exists(),
+            "CRITICAL ESCAPE: gvisor archive_upload created file outside sandbox rootfs!"
+        );
+
+        let mut tar_leaf_esc = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar_leaf_esc);
+            let mut hdr = tar::Header::new_gnu();
+            let payload = b"OVERWRITTEN";
+            hdr.set_size(payload.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            b.append_data(&mut hdr, "evil", &payload[..]).unwrap();
+            b.finish().unwrap();
+        }
+        let mut cursor2 = io::Cursor::new(&tar_leaf_esc);
+        let res2 = handle.archive_upload("/workspace", false, None, &mut cursor2);
+        assert!(
+            res2.is_err(),
+            "gvisor archive_upload must reject tar entry escaping via leaf symlink!"
+        );
+        assert_eq!(
+            fs::read(&outside_victim).unwrap(),
+            b"HOST-SECRET",
+            "CRITICAL ESCAPE: gvisor archive_upload overwrote host file via leaf symlink!"
+        );
+
+        let mut tar_cas = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar_cas);
+            let mut sh = tar::Header::new_gnu();
+            sh.set_entry_type(tar::EntryType::Symlink);
+            sh.set_size(0);
+            sh.set_mode(0o777);
+            sh.set_cksum();
+            b.append_link(&mut sh, "esc", &outside).unwrap();
+
+            let mut fh = tar::Header::new_gnu();
+            let payload = b"CAS-PWN";
+            fh.set_size(payload.len() as u64);
+            fh.set_mode(0o644);
+            fh.set_cksum();
+            b.append_data(&mut fh, "esc/cas_pwn.txt", &payload[..])
+                .unwrap();
+            b.finish().unwrap();
+        }
+        let cas_tar = dir.join("evil.tar");
+        fs::write(&cas_tar, &tar_cas).unwrap();
+        let cas_dest = dir.join("cas-dest");
+        fs::create_dir_all(&cas_dest).unwrap();
+        let res3 = unpack_gvisor_tar_safely(&cas_tar, &cas_dest);
+        assert!(
+            res3.is_err(),
+            "unpack_gvisor_tar_safely must reject symlink escape"
+        );
+        assert!(
+            !outside.join("cas_pwn.txt").exists(),
+            "CRITICAL ESCAPE: unpack_gvisor_tar_safely wrote outside dest_dir!"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gvisor_quarantined_reattach_preserves_fence_and_failed_pause_keeps_quarantine() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("gv-quarantine-reattach");
+        let base_rootfs = dir.join("base-rootfs");
+        fs::create_dir_all(base_rootfs.join("etc")).expect("mkdir etc");
+        let mock_runsc = dir.join("mock-runsc.sh");
+        fs::write(
+            &mock_runsc,
+            r#"#!/bin/sh
+ROOT=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --root=*) ROOT="${1#--root=}"; shift ;;
+    --root) ROOT="$2"; shift 2 ;;
+    --*) shift ;;
+    *) break ;;
+  esac
+done
+CMD="$1"
+shift
+case "$CMD" in
+  run)
+    ID=""
+    for arg in "$@"; do ID="$arg"; done
+    mkdir -p "$ROOT/$ID"
+    echo "running" > "$ROOT/$ID/state"
+    ;;
+  pause)
+    echo "injected pause failure" >&2
+    exit 1
+    ;;
+  state)
+    ID="$1"
+    if [ -f "$ROOT/$ID/state" ]; then
+      ST=$(cat "$ROOT/$ID/state")
+      printf '{"id":"%s","status":"%s","pid":6161}\n' "$ID" "$ST"
+    else
+      exit 1
+    fi
+    ;;
+  delete)
+    ID=""
+    for arg in "$@"; do ID="$arg"; done
+    rm -rf "$ROOT/$ID"
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"#,
+        )
+        .expect("write mock runsc");
+        fs::set_permissions(&mock_runsc, fs::Permissions::from_mode(0o755)).expect("chmod mock");
+
+        let make_cfg = || {
+            let mut cfg = GVisorRuntimeConfig::new(&mock_runsc, &dir, dir.join("state"))
+                .with_network_mode(GVisorNetworkMode::Sandbox)
+                .with_network_backend(GVisorNetworkBackend::DryRun)
+                .with_overlayfs(false);
+            cfg.default_rootfs_dir = Some(base_rootfs.clone());
+            cfg
+        };
+        let spec = SandboxSpec {
+            image_ref: "python:3.12".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 512,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        let mut rt = GVisorRuntime::new(make_cfg());
+        let sb = SandboxId::new("sb-gv-quar").expect("sb");
+        rt.launch_with_policy(&sb, &spec, &SandboxPolicy::default())
+            .expect("launch");
+
+        // Explicit quarantine via fence_egress while Running.
+        rt.fence_egress(&sb).expect("fence_egress");
+        assert!(rt.is_egress_fenced(&sb));
+        let marker = dir
+            .join("state/bundles/sb-gv-quar")
+            .join(crate::engine_kit::EGRESS_FENCED_MARKER_FILENAME);
+        assert!(marker.is_file(), "fence_egress must persist marker");
+
+        // Bug #24 regression: failed pause MUST preserve explicit RunningQuarantined fence!
+        assert!(rt.pause(&sb).is_err(), "mock runsc pause fails");
+        assert!(rt.is_egress_fenced(&sb));
+        assert!(marker.is_file());
+
+        // Bug #23 regression: Track A reattach MUST restore RunningQuarantined from marker!
+        let _ = rt.prepare_for_upgrade();
+        drop(rt);
+        let mut rt2 = GVisorRuntime::new(make_cfg());
+        let report = rt2.reattach_sandboxes_matching(|_| true).expect("reattach");
+        assert_eq!(report.reattached.len(), 1);
+        assert_eq!(report.reattached[0].state, SandboxState::Running);
+        assert!(
+            rt2.is_egress_fenced(&sb),
+            "Track A reattach MUST preserve egress quarantine on Running gVisor container"
+        );
+        rt2.resume(&sb).expect("idempotent resume on running");
+        assert!(rt2.is_egress_fenced(&sb));
+
+        rt2.destroy(&sb).expect("destroy");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

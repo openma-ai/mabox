@@ -17,6 +17,10 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+pub use mabox_core::fsm::node::PreemptionSeverity;
+use mabox_core::fsm::node::{
+    PreemptionLatchState, PreemptionObservationOutcome, PreemptionPollPlan,
+};
 use serde_json::Value;
 
 /// Default network metadata polling interval.
@@ -29,40 +33,6 @@ pub const DEFAULT_PREEMPTION_HTTP_TIMEOUT: Duration = Duration::from_millis(200)
 const AWS_IMDSV2_TOKEN_TTL_SECS: u64 = 21_600;
 /// Refresh cached AWS `IMDSv2` session token this long before TTL expiry.
 const AWS_IMDSV2_REFRESH_MARGIN: Duration = Duration::from_secs(60);
-
-/// Severity of a host preemption or rebalance signal.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
-pub enum PreemptionSeverity {
-    /// Host is healthy and not scheduled for interruption.
-    #[default]
-    None,
-    /// Early rebalance warning (e.g., AWS EC2 Rebalance Recommendation, Azure
-    /// `Redeploy`, or custom soft-drain hint): stop new placements and start
-    /// graceful evacuation ahead of hard termination.
-    RebalanceRecommended,
-    /// Hard termination notice (e.g., GCP Spot 30 s, AWS Spot 120 s
-    /// `instance-action`, Azure `Preempt`/`Terminate`, file/webhook): evacuate
-    /// immediately and never detach live microVMs for local restart.
-    Imminent,
-}
-
-impl PreemptionSeverity {
-    /// Returns `true` for either early rebalance warning or imminent termination.
-    #[must_use]
-    pub const fn is_active(self) -> bool {
-        !matches!(self, Self::None)
-    }
-
-    /// Stable lowercase wire/log representation.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::RebalanceRecommended => "rebalance_recommended",
-            Self::Imminent => "imminent",
-        }
-    }
-}
 
 /// Detected host preemption notice with provenance for structured logging.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -474,7 +444,7 @@ impl PreemptionProbeSource for HttpWebhookPreemptionProbe {
 ///
 /// Local probes (such as [`FilePreemptionProbe`]) are checked on every poll so
 /// operator/test triggers take effect immediately, while network metadata probes
-/// are throttled to [`Self::poll_interval`]. Once [`PreemptionSeverity::Imminent`]
+/// are throttled to `poll_interval`. Once [`PreemptionSeverity::Imminent`]
 /// is observed, the chain latches permanently without issuing further metadata
 /// requests. When [`PreemptionSeverity::RebalanceRecommended`] is observed, the
 /// chain reports active preemption and keeps polling so it can still escalate to
@@ -482,8 +452,10 @@ impl PreemptionProbeSource for HttpWebhookPreemptionProbe {
 #[derive(Debug)]
 pub struct PreemptionProbeChain {
     probes: Vec<Box<dyn PreemptionProbeSource>>,
-    poll_interval: Duration,
-    last_network_check: Option<Instant>,
+    epoch: Instant,
+    /// Authoritative pure Sans-I/O monotonic latching & network-throttle FSM
+    /// (`mabox_core::fsm::node::PreemptionLatchFsm`).
+    latch: PreemptionLatchState,
     latched_notice: Option<PreemptionNotice>,
 }
 
@@ -491,10 +463,16 @@ impl PreemptionProbeChain {
     /// Builds a probe chain from explicit probe sources and network polling interval.
     #[must_use]
     pub fn new(probes: Vec<Box<dyn PreemptionProbeSource>>, poll_interval: Duration) -> Self {
+        let raw_ms = u64::try_from(poll_interval.as_millis()).unwrap_or(u64::MAX);
+        let poll_interval_ms = if poll_interval.is_zero() {
+            0
+        } else {
+            raw_ms.max(1)
+        };
         Self {
             probes,
-            poll_interval,
-            last_network_check: None,
+            epoch: Instant::now(),
+            latch: PreemptionLatchState::new(poll_interval_ms),
             latched_notice: None,
         }
     }
@@ -630,17 +608,13 @@ impl PreemptionProbeChain {
 
     /// Polls configured probes and returns the highest latched [`PreemptionNotice`].
     pub fn poll_notice(&mut self) -> Option<PreemptionNotice> {
-        if self
-            .latched_notice
-            .as_ref()
-            .is_some_and(|notice| notice.severity == PreemptionSeverity::Imminent)
-        {
+        let now_ms = u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let plan = self.latch.plan_poll(now_ms);
+        if plan == PreemptionPollPlan::SkipAllLatchedImminent {
             return self.latched_notice.clone();
         }
 
-        let allow_network = self
-            .last_network_check
-            .is_none_or(|last| last.elapsed() >= self.poll_interval);
+        let allow_network = plan.allows_network();
         let mut polled_network = false;
 
         for probe in &mut self.probes {
@@ -650,25 +624,23 @@ impl PreemptionProbeChain {
                 }
                 polled_network = true;
             }
-            if let Some(notice) = probe.poll()
-                && self
-                    .latched_notice
-                    .as_ref()
-                    .is_none_or(|prev| notice.severity > prev.severity)
-            {
-                self.latched_notice = Some(notice);
-                if self
-                    .latched_notice
-                    .as_ref()
-                    .is_some_and(|n| n.severity == PreemptionSeverity::Imminent)
-                {
-                    break;
+            if let Some(notice) = probe.poll() {
+                match self.latch.observe_signal(notice.severity) {
+                    PreemptionObservationOutcome::Ignored => {}
+                    PreemptionObservationOutcome::EscalatedContinueSweep => {
+                        self.latched_notice = Some(notice);
+                    }
+                    PreemptionObservationOutcome::EscalatedImminentStopSweep => {
+                        self.latched_notice = Some(notice);
+                        break;
+                    }
                 }
             }
         }
 
         if polled_network {
-            self.last_network_check = Some(Instant::now());
+            let done_ms = u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
+            self.latch.complete_network_sweep(done_ms);
         }
 
         self.latched_notice.clone()
@@ -1102,5 +1074,56 @@ mod tests {
             _ => None,
         });
         assert_eq!(auto.probe_names(), vec!["gcp", "aws", "azure"]);
+    }
+
+    #[test]
+    fn probe_chain_ignores_none_severity_notices_and_throttles_network_probes() {
+        #[derive(Debug)]
+        struct ScriptedProbe {
+            local: bool,
+            calls: Arc<AtomicUsize>,
+            severity: PreemptionSeverity,
+        }
+        impl PreemptionProbeSource for ScriptedProbe {
+            fn name(&self) -> &'static str {
+                if self.local { "local-mock" } else { "net-mock" }
+            }
+            fn is_local(&self) -> bool {
+                self.local
+            }
+            fn poll(&mut self) -> Option<super::PreemptionNotice> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Some(super::PreemptionNotice {
+                    severity: self.severity,
+                    provider: self.name(),
+                    detail: "scripted".to_owned(),
+                })
+            }
+        }
+
+        let local_calls = Arc::new(AtomicUsize::new(0));
+        let net_calls = Arc::new(AtomicUsize::new(0));
+        let mut chain = PreemptionProbeChain::new(
+            vec![
+                Box::new(ScriptedProbe {
+                    local: true,
+                    calls: Arc::clone(&local_calls),
+                    severity: PreemptionSeverity::None,
+                }),
+                Box::new(ScriptedProbe {
+                    local: false,
+                    calls: Arc::clone(&net_calls),
+                    severity: PreemptionSeverity::None,
+                }),
+            ],
+            Duration::from_secs(60),
+        );
+
+        // Bug #28 regression: None-severity notices must never be latched by poll_notice().
+        assert_eq!(chain.poll_notice(), None);
+        assert!(!chain.is_preempting());
+        assert_eq!(local_calls.load(Ordering::SeqCst), 2);
+        // Network probe ran once on first poll, then remained throttled on second poll.
+        assert_eq!(net_calls.load(Ordering::SeqCst), 1);
     }
 }

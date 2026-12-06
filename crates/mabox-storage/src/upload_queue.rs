@@ -10,11 +10,15 @@
 //!    backoff retries, disk-admission backpressure, crash-recovery startup
 //!    replay, and graceful shutdown drain.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use mabox_core::fsm::checkpoint::{
+    UploadAdmissionDecision, UploadAttemptOutcome, UploadBarrierStatus, UploadEnqueueDecision,
+    UploadQueueState, UploadRetryDecision, evaluate_upload_attempt,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{CheckpointManifest, Digest, LayerStore, StorageError};
@@ -99,64 +103,31 @@ impl Default for CheckpointUploadConfig {
 type UploadCallback = Arc<dyn Fn(CheckpointUploadOutcome) + Send + Sync>;
 
 struct QueueState {
-    pending: VecDeque<PendingRemoteUpload>,
-    /// Keyed by `(sandbox_id, checkpoint_id)` for every queued or in-flight upload.
-    active: BTreeMap<(String, String), u64>,
-    /// Time-bounded byte reservations granted by `admit_or_wait` until `enqueue`
-    /// transitions them into `pending_bytes` (prevents concurrent overshoot).
-    reservations: VecDeque<(Instant, u64)>,
-    reserved_bytes: u64,
-    /// Recently succeeded durable uploads (bounded to `MAX_TRACKED_OUTCOMES`).
-    completed_durable: BTreeSet<(String, String)>,
-    completed_order: VecDeque<(String, String)>,
-    /// Terminal failures retained without LRU eviction so `wait_for_checkpoint`
-    /// never misreports a failed upload as durable.
-    failed_outcomes: BTreeMap<(String, String), String>,
-    pending_bytes: u64,
-    has_workers: bool,
-    shutdown: bool,
+    /// Authoritative pure Sans-I/O upload queue, backpressure reservation,
+    /// worker claim, and durability barrier state (`UploadQueueFsm`).
+    fsm: UploadQueueState<(String, String)>,
+    /// Upload payloads keyed by `(sandbox_id, checkpoint_id)` for queued items.
+    payloads: BTreeMap<(String, String), PendingRemoteUpload>,
     callback: Option<UploadCallback>,
 }
 
 const MAX_TRACKED_OUTCOMES: usize = 4096;
-const ADMISSION_RESERVATION_TTL: Duration = Duration::from_secs(5);
-
-fn prune_expired_reservations(guard: &mut QueueState, now: Instant) {
-    while let Some(&(expires_at, bytes)) = guard.reservations.front() {
-        if expires_at <= now {
-            guard.reservations.pop_front();
-            guard.reserved_bytes = guard.reserved_bytes.saturating_sub(bytes);
-        } else {
-            break;
-        }
-    }
-}
-
-fn consume_reservation(guard: &mut QueueState, mut bytes: u64) {
-    while bytes > 0 {
-        let Some(front) = guard.reservations.front_mut() else {
-            break;
-        };
-        if front.1 <= bytes {
-            let taken = front.1;
-            bytes -= taken;
-            guard.reserved_bytes = guard.reserved_bytes.saturating_sub(taken);
-            guard.reservations.pop_front();
-        } else {
-            front.1 -= bytes;
-            guard.reserved_bytes = guard.reserved_bytes.saturating_sub(bytes);
-            break;
-        }
-    }
-}
+const ADMISSION_RESERVATION_TTL_MS: u64 = 5_000;
 
 struct UploadQueueInner {
     store: LayerStore,
     config: CheckpointUploadConfig,
+    started_at: Instant,
     state: Mutex<QueueState>,
     work_cv: Condvar,
     space_cv: Condvar,
     done_cv: Condvar,
+}
+
+impl UploadQueueInner {
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
 }
 
 struct ShutdownGuard {
@@ -170,7 +141,7 @@ impl Drop for ShutdownGuard {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.shutdown = true;
+        guard.fsm.request_shutdown();
         self.inner.work_cv.notify_all();
         self.inner.space_cv.notify_all();
         self.inner.done_cv.notify_all();
@@ -207,20 +178,14 @@ impl CheckpointUploadManager {
             .clamp(1, MAX_SNAPSHOT_UPLOAD_CONCURRENCY);
         config.max_attempts = config.max_attempts.max(1);
         let worker_count = config.max_inflight;
+        let max_pending_bytes = config.max_pending_bytes;
         let inner = Arc::new(UploadQueueInner {
             store,
             config,
+            started_at: Instant::now(),
             state: Mutex::new(QueueState {
-                pending: VecDeque::new(),
-                active: BTreeMap::new(),
-                reservations: VecDeque::new(),
-                reserved_bytes: 0,
-                completed_durable: BTreeSet::new(),
-                completed_order: VecDeque::new(),
-                failed_outcomes: BTreeMap::new(),
-                pending_bytes: 0,
-                has_workers: false,
-                shutdown: false,
+                fsm: UploadQueueState::new(max_pending_bytes, MAX_TRACKED_OUTCOMES),
+                payloads: BTreeMap::new(),
                 callback: None,
             }),
             work_cv: Condvar::new(),
@@ -242,7 +207,7 @@ impl CheckpointUploadManager {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.has_workers = !handles.is_empty();
+            guard.fsm.set_workers_alive(!handles.is_empty());
         }
         let shutdown_guard = Arc::new(ShutdownGuard {
             inner: Arc::clone(&inner),
@@ -285,8 +250,8 @@ impl CheckpointUploadManager {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .active
-            .len()
+            .fsm
+            .active_count()
     }
 
     /// Returns total estimated bytes reserved by queued + in-flight uploads.
@@ -296,6 +261,7 @@ impl CheckpointUploadManager {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .fsm
             .pending_bytes
     }
 
@@ -307,8 +273,8 @@ impl CheckpointUploadManager {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .active
-            .contains_key(&key)
+            .fsm
+            .is_active(&key)
     }
 
     /// Enforces pre-pause disk-admission backpressure: if admitting
@@ -336,52 +302,43 @@ impl CheckpointUploadManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
             let now = Instant::now();
-            prune_expired_reservations(&mut guard, now);
-            match mabox_core::fsm::checkpoint::evaluate_upload_admission(
-                guard.shutdown,
-                guard.has_workers,
-                budget,
-                estimated_bytes,
-                guard.active.len(),
-                guard.pending_bytes,
-                guard.reserved_bytes,
-            ) {
-                mabox_core::fsm::checkpoint::UploadAdmissionDecision::RejectShutdown => {
+            let now_ms = self.inner.now_ms();
+            match guard
+                .fsm
+                .admit(now_ms, estimated_bytes, ADMISSION_RESERVATION_TTL_MS)
+            {
+                UploadAdmissionDecision::RejectShutdown => {
                     return Err(StorageError::Backend(
                         "checkpoint upload manager is shut down".into(),
                     ));
                 }
-                mabox_core::fsm::checkpoint::UploadAdmissionDecision::RejectNoWorkers => {
+                UploadAdmissionDecision::RejectNoWorkers => {
                     return Err(StorageError::Backend(
                         "checkpoint upload manager has no live worker threads".into(),
                     ));
                 }
-                mabox_core::fsm::checkpoint::UploadAdmissionDecision::BypassBudget => {
+                UploadAdmissionDecision::BypassBudget
+                | UploadAdmissionDecision::AdmitAndReserve => {
                     return Ok(());
                 }
-                mabox_core::fsm::checkpoint::UploadAdmissionDecision::AdmitAndReserve => {
-                    guard
-                        .reservations
-                        .push_back((now + ADMISSION_RESERVATION_TTL, estimated_bytes));
-                    guard.reserved_bytes = guard.reserved_bytes.saturating_add(estimated_bytes);
-                    return Ok(());
-                }
-                mabox_core::fsm::checkpoint::UploadAdmissionDecision::WaitForSpace => {}
+                UploadAdmissionDecision::WaitForSpace => {}
             }
             if now >= deadline {
                 return Err(StorageError::Backend(format!(
                     "async snapshot upload backpressure timeout after {} ms (pending_bytes={}, reserved_bytes={}, requested_bytes={}, budget_bytes={})",
                     timeout.as_millis(),
-                    guard.pending_bytes,
-                    guard.reserved_bytes,
+                    guard.fsm.pending_bytes,
+                    guard.fsm.reserved_bytes,
                     estimated_bytes,
                     budget
                 )));
             }
             let wake_at = guard
-                .reservations
-                .front()
-                .map_or(deadline, |&(expires_at, _)| deadline.min(expires_at));
+                .fsm
+                .next_reservation_expiry_ms()
+                .map_or(deadline, |exp_ms| {
+                    deadline.min(self.inner.started_at + Duration::from_millis(exp_ms))
+                });
             let wait = wake_at.saturating_duration_since(now);
             let (next_guard, _) = self
                 .inner
@@ -404,36 +361,40 @@ impl CheckpointUploadManager {
     /// or failed to spawn worker threads.
     pub fn try_enqueue(&self, upload: PendingRemoteUpload) -> Result<(), StorageError> {
         let key = (upload.sandbox_id.clone(), upload.checkpoint_id.clone());
-        let now = Instant::now();
+        let now_ms = self.inner.now_ms();
         let mut guard = self
             .inner
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        prune_expired_reservations(&mut guard, now);
-        if guard.shutdown {
-            let reason = "checkpoint upload manager is shut down".to_owned();
-            guard.failed_outcomes.insert(key, reason.clone());
-            self.inner.done_cv.notify_all();
-            return Err(StorageError::Backend(reason));
+        match guard
+            .fsm
+            .enqueue(now_ms, key.clone(), upload.estimated_bytes)
+        {
+            UploadEnqueueDecision::RejectedShutdown => {
+                self.inner.space_cv.notify_all();
+                self.inner.done_cv.notify_all();
+                Err(StorageError::Backend(
+                    "checkpoint upload manager is shut down".to_owned(),
+                ))
+            }
+            UploadEnqueueDecision::RejectedNoWorkers => {
+                self.inner.space_cv.notify_all();
+                self.inner.done_cv.notify_all();
+                Err(StorageError::Backend(
+                    "checkpoint upload manager has no live worker threads".to_owned(),
+                ))
+            }
+            UploadEnqueueDecision::CoalescedDuplicate => {
+                self.inner.space_cv.notify_all();
+                Ok(())
+            }
+            UploadEnqueueDecision::Enqueued => {
+                guard.payloads.insert(key, upload);
+                self.inner.work_cv.notify_one();
+                Ok(())
+            }
         }
-        if !guard.has_workers {
-            let reason = "checkpoint upload manager has no live worker threads".to_owned();
-            guard.failed_outcomes.insert(key, reason.clone());
-            self.inner.done_cv.notify_all();
-            return Err(StorageError::Backend(reason));
-        }
-        if guard.active.contains_key(&key) {
-            return Ok(());
-        }
-        consume_reservation(&mut guard, upload.estimated_bytes);
-        guard.completed_durable.remove(&key);
-        guard.failed_outcomes.remove(&key);
-        guard.pending_bytes = guard.pending_bytes.saturating_add(upload.estimated_bytes);
-        guard.active.insert(key, upload.estimated_bytes);
-        guard.pending.push_back(upload);
-        self.inner.work_cv.notify_one();
-        Ok(())
     }
 
     /// Enqueues one locally committed checkpoint for background remote upload.
@@ -491,12 +452,8 @@ impl CheckpointUploadManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
-            match mabox_core::fsm::checkpoint::evaluate_upload_wait_barrier(
-                guard.active.contains_key(&key),
-                guard.failed_outcomes.contains_key(&key),
-                guard.completed_durable.contains(&key),
-            ) {
-                mabox_core::fsm::checkpoint::UploadBarrierStatus::WaitActive => {
+            match guard.fsm.wait_barrier(&key) {
+                UploadBarrierStatus::WaitActive => {
                     let now = Instant::now();
                     if now >= deadline {
                         return Err(StorageError::Backend(format!(
@@ -512,8 +469,9 @@ impl CheckpointUploadManager {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     guard = next_guard;
                 }
-                mabox_core::fsm::checkpoint::UploadBarrierStatus::Failed => {
+                UploadBarrierStatus::Failed => {
                     let reason = guard
+                        .fsm
                         .failed_outcomes
                         .get(&key)
                         .map_or("unknown error", String::as_str);
@@ -521,8 +479,8 @@ impl CheckpointUploadManager {
                         "remote upload failed for checkpoint {sandbox_id}/{checkpoint_id}: {reason}"
                     )));
                 }
-                mabox_core::fsm::checkpoint::UploadBarrierStatus::Durable => return Ok(()),
-                mabox_core::fsm::checkpoint::UploadBarrierStatus::CheckRemoteStore => break,
+                UploadBarrierStatus::Durable => return Ok(()),
+                UploadBarrierStatus::CheckRemoteStore => break,
             }
         }
         drop(guard);
@@ -551,12 +509,12 @@ impl CheckpointUploadManager {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while !guard.active.is_empty() {
+        while !guard.fsm.is_drained() {
             let now = Instant::now();
             if now >= deadline {
                 return Err(StorageError::Backend(format!(
                     "timed out draining {} pending remote snapshot uploads after {} ms",
-                    guard.active.len(),
+                    guard.fsm.active_count(),
                     timeout.as_millis()
                 )));
             }
@@ -580,7 +538,7 @@ impl CheckpointUploadManager {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.shutdown = true;
+            guard.fsm.request_shutdown();
             self.inner.work_cv.notify_all();
             self.inner.space_cv.notify_all();
             self.inner.done_cv.notify_all();
@@ -606,18 +564,27 @@ fn upload_worker_loop(inner: &UploadQueueInner) {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while guard.pending.is_empty() && !guard.shutdown {
+            while guard.fsm.queued.is_empty() && !guard.fsm.is_shutdown() {
                 guard = inner
                     .work_cv
                     .wait(guard)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
-            if let Some(job) = guard.pending.pop_front() {
-                job
-            } else {
+            let Some(key) = guard.fsm.claim_next() else {
                 // Queue is empty and shutdown was requested.
                 break;
-            }
+            };
+            let Some(job) = guard.payloads.remove(&key) else {
+                let _ = guard.fsm.complete(
+                    &key,
+                    false,
+                    Some("missing queued upload payload".to_owned()),
+                );
+                inner.space_cv.notify_all();
+                inner.done_cv.notify_all();
+                continue;
+            };
+            job
         };
 
         let mut last_error = None;
@@ -629,32 +596,26 @@ fn upload_worker_loop(inner: &UploadQueueInner) {
                 .store
                 .publish_checkpoint_remote(&job.sandbox_id, &job.checkpoint_id)
             {
-                Ok(_) => (
-                    mabox_core::fsm::checkpoint::UploadAttemptOutcome::Published,
-                    None,
-                ),
+                Ok(_) => (UploadAttemptOutcome::Published, None),
                 Err(StorageError::ManifestNotFound { .. }) => (
-                    mabox_core::fsm::checkpoint::UploadAttemptOutcome::ManifestRemoved,
+                    UploadAttemptOutcome::ManifestRemoved,
                     Some("checkpoint manifest removed before upload".to_owned()),
                 ),
-                Err(err) => (
-                    mabox_core::fsm::checkpoint::UploadAttemptOutcome::TransientError,
-                    Some(err.to_string()),
-                ),
+                Err(err) => (UploadAttemptOutcome::TransientError, Some(err.to_string())),
             };
             let current_backoff_ms = u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX);
-            match mabox_core::fsm::checkpoint::evaluate_upload_attempt(
+            match evaluate_upload_attempt(
                 attempt_outcome,
                 attempt,
                 inner.config.max_attempts,
                 current_backoff_ms,
                 max_backoff_ms,
             ) {
-                mabox_core::fsm::checkpoint::UploadRetryDecision::Succeeded => {
+                UploadRetryDecision::Succeeded => {
                     last_error = None;
                     break;
                 }
-                mabox_core::fsm::checkpoint::UploadRetryDecision::RemovedCheckUnpin => {
+                UploadRetryDecision::RemovedCheckUnpin => {
                     // Checkpoint was removed before upload finished; clean up WAL/pins
                     // only if we actually removed the WAL record (preventing double-unpin
                     // of shared base_layer blobs), and report failure instead of Durable.
@@ -668,14 +629,12 @@ fn upload_worker_loop(inner: &UploadQueueInner) {
                     last_error = err_msg;
                     break;
                 }
-                mabox_core::fsm::checkpoint::UploadRetryDecision::RetryWithNextBackoffMs(
-                    next_ms,
-                ) => {
+                UploadRetryDecision::RetryWithNextBackoffMs(next_ms) => {
                     last_error = err_msg;
                     thread::sleep(backoff);
                     backoff = Duration::from_millis(next_ms);
                 }
-                mabox_core::fsm::checkpoint::UploadRetryDecision::TerminalFailure => {
+                UploadRetryDecision::TerminalFailure => {
                     last_error = err_msg;
                     break;
                 }
@@ -717,26 +676,11 @@ fn upload_worker_loop(inner: &UploadQueueInner) {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(reserved) = guard.active.remove(&key) {
-                guard.pending_bytes = guard.pending_bytes.saturating_sub(reserved);
-            }
-            match &outcome {
-                CheckpointUploadOutcome::Durable { .. } => {
-                    guard.failed_outcomes.remove(&key);
-                    if guard.completed_durable.insert(key.clone()) {
-                        guard.completed_order.push_back(key);
-                        while guard.completed_order.len() > MAX_TRACKED_OUTCOMES {
-                            if let Some(oldest) = guard.completed_order.pop_front() {
-                                guard.completed_durable.remove(&oldest);
-                            }
-                        }
-                    }
-                }
-                CheckpointUploadOutcome::Failed { reason, .. } => {
-                    guard.completed_durable.remove(&key);
-                    guard.failed_outcomes.insert(key, reason.clone());
-                }
-            }
+            let (succeeded, failure_reason) = match &outcome {
+                CheckpointUploadOutcome::Durable { .. } => (true, None),
+                CheckpointUploadOutcome::Failed { reason, .. } => (false, Some(reason.clone())),
+            };
+            let _ = guard.fsm.complete(&key, succeeded, failure_reason);
             inner.space_cv.notify_all();
             inner.done_cv.notify_all();
         }
@@ -1170,5 +1114,70 @@ mod tests {
                 .wait_for_checkpoint("sb-after", "cp-after", Duration::from_secs(1))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn duplicate_coalesced_try_enqueue_consumes_admission_reservation() {
+        let dir = TempDir::new("dup-reservation");
+        // Gate the worker so the first upload stays active while a duplicate admission arrives.
+        let remote = Arc::new(GatedFlakyBackend::new(&dir.0, 0, false));
+        let store = LayerStore::with_backend(
+            dir.0.join("local"),
+            LayerStoreConfig::default(),
+            Arc::clone(&remote) as Arc<dyn ArtifactBackend>,
+        );
+        let (base_p, rw_p, snap_p, mem_p) = write_fixture_files(&dir.0, "dup");
+        let base_blob = store.put_file(&base_p).expect("put base");
+        let local = store
+            .commit_checkpoint_local(
+                "sb-dup",
+                "cp-dup",
+                &base_blob.digest,
+                &rw_p,
+                &snap_p,
+                &mem_p,
+            )
+            .expect("commit local");
+        let mut upload = local.pending_upload.expect("pending upload");
+        upload.estimated_bytes = 2000;
+
+        let manager = CheckpointUploadManager::new(
+            store,
+            CheckpointUploadConfig {
+                max_inflight: 1,
+                max_pending_bytes: 5000,
+                retry_base_delay: Duration::from_millis(5),
+                retry_max_delay: Duration::from_millis(20),
+                max_attempts: 2,
+            },
+        );
+
+        manager
+            .admit_or_wait(2000, Duration::from_millis(100))
+            .expect("first admit");
+        manager.try_enqueue(upload.clone()).expect("first enqueue");
+        // Wait until worker is genuinely blocked in `publish_checkpoint` so key stays active.
+        for _ in 0..100 {
+            if remote.entered_publish.load(Ordering::Acquire) > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(manager.is_pending("sb-dup", "cp-dup"));
+
+        // Second caller admits 2000 bytes then coalesces on the already-active key.
+        // Without consuming the reservation on coalesce, `reserved_bytes` stays leaked at 2000,
+        // causing a third admission of 2500 bytes (2000 active + 0 reserved + 2500 <= 5000) to block!
+        manager
+            .admit_or_wait(2000, Duration::from_millis(100))
+            .expect("second admit");
+        manager
+            .try_enqueue(upload)
+            .expect("duplicate coalesce must succeed");
+
+        let admit_third = manager.admit_or_wait(2500, Duration::from_millis(100));
+        remote.open_gate();
+        manager.shutdown();
+        admit_third.expect("coalesced duplicate enqueue must release its admission reservation");
     }
 }

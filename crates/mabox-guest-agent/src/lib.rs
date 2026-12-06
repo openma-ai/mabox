@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use mabox_core::fsm::guest_vfs::{GuestServicePhaseKind, GuestServiceProcessState};
 use mabox_protocol::{
     ActiveExecProcess, DirEntry, ExecSignal, Frame, OutputStream, Payload, ServiceProcessState,
     ServiceProcessStatus, read_frame, read_frame_opt, write_frame,
@@ -174,15 +175,17 @@ impl ServiceLogRing {
 
 #[derive(Debug, Default)]
 struct SupervisedServiceState {
-    state: ServiceProcessState,
-    starting: bool,
-    stop_requested: bool,
-    pid: Option<u32>,
-    exit_code: Option<i32>,
-    oom_killed: bool,
-    started_unix_ms: Option<u64>,
-    exited_unix_ms: Option<u64>,
+    /// Authoritative pure Sans-I/O service process lifecycle FSM (`GuestServiceProcessFsm`).
+    process: GuestServiceProcessState,
     logs: ServiceLogRing,
+}
+
+const fn to_protocol_service_phase(phase: GuestServicePhaseKind) -> ServiceProcessState {
+    match phase {
+        GuestServicePhaseKind::NotStarted => ServiceProcessState::Idle,
+        GuestServicePhaseKind::Running => ServiceProcessState::Running,
+        GuestServicePhaseKind::Exited => ServiceProcessState::Exited,
+    }
 }
 
 struct ServiceStartingGuard {
@@ -200,7 +203,7 @@ impl Drop for ServiceStartingGuard {
     fn drop(&mut self) {
         if self.armed {
             let mut svc = self.service.lock().unwrap_or_else(PoisonError::into_inner);
-            svc.starting = false;
+            svc.process.abort_start();
         }
     }
 }
@@ -807,7 +810,7 @@ impl GuestAgent {
     ) -> io::Result<()> {
         {
             let mut svc = self.service.lock().unwrap_or_else(PoisonError::into_inner);
-            if svc.state == ServiceProcessState::Running || svc.starting {
+            if svc.process.begin_start().is_err() {
                 return write_and_flush(
                     writer,
                     &Frame::new(
@@ -816,13 +819,12 @@ impl GuestAgent {
                             code: "service_already_running".to_owned(),
                             message: format!(
                                 "supervised service process is already running or starting (pid {:?})",
-                                svc.pid
+                                svc.process.pid()
                             ),
                         },
                     ),
                 );
             }
-            svc.starting = true;
         }
         let mut starting_guard = ServiceStartingGuard {
             service: Arc::clone(&self.service),
@@ -899,14 +901,7 @@ impl GuestAgent {
             .unwrap_or(0);
         {
             let mut svc = self.service.lock().unwrap_or_else(PoisonError::into_inner);
-            svc.state = ServiceProcessState::Running;
-            svc.starting = false;
-            svc.stop_requested = false;
-            svc.pid = Some(pid);
-            svc.exit_code = None;
-            svc.oom_killed = false;
-            svc.started_unix_ms = Some(started_unix_ms);
-            svc.exited_unix_ms = None;
+            let _ = svc.process.mark_started(pid, started_unix_ms);
             svc.logs.clear();
             starting_guard.disarm();
         }
@@ -930,12 +925,7 @@ impl GuestAgent {
                 .and_then(|d| u64::try_from(d.as_millis()).ok())
                 .unwrap_or(0);
             let mut svc = svc_wait.lock().unwrap_or_else(PoisonError::into_inner);
-            if svc.pid == Some(pid) {
-                svc.state = ServiceProcessState::Exited;
-                svc.exit_code = exit_code;
-                svc.oom_killed = exit_code == Some(137) && !svc.stop_requested;
-                svc.exited_unix_ms = Some(exited_unix_ms);
-            }
+            let _ = svc.process.record_exit(pid, exit_code, exited_unix_ms);
         });
 
         write_and_flush(
@@ -956,12 +946,12 @@ impl GuestAgent {
         let status = {
             let svc = self.service.lock().unwrap_or_else(PoisonError::into_inner);
             ServiceProcessStatus {
-                state: svc.state,
-                pid: svc.pid,
-                exit_code: svc.exit_code,
-                oom_killed: svc.oom_killed,
-                started_unix_ms: svc.started_unix_ms,
-                exited_unix_ms: svc.exited_unix_ms,
+                state: to_protocol_service_phase(svc.process.phase_kind()),
+                pid: svc.process.pid(),
+                exit_code: svc.process.exit_code(),
+                oom_killed: svc.process.oom_killed(),
+                started_unix_ms: svc.process.started_unix_ms(),
+                exited_unix_ms: svc.process.exited_unix_ms(),
                 recent_logs: svc.logs.tail(max_tail),
             }
         };
@@ -980,12 +970,7 @@ impl GuestAgent {
     ) -> io::Result<()> {
         let running_pid = {
             let mut svc = self.service.lock().unwrap_or_else(PoisonError::into_inner);
-            if svc.state == ServiceProcessState::Running {
-                svc.stop_requested = true;
-                svc.pid
-            } else {
-                None
-            }
+            svc.process.request_stop()
         };
         if let Some(pid) = running_pid {
             let _ = deliver_signal_to_process_group(pid, signal);
@@ -993,7 +978,7 @@ impl GuestAgent {
             loop {
                 {
                     let svc = self.service.lock().unwrap_or_else(PoisonError::into_inner);
-                    if svc.state != ServiceProcessState::Running || svc.pid != Some(pid) {
+                    if !svc.process.is_running_pid(pid) {
                         break;
                     }
                 }
@@ -1002,7 +987,7 @@ impl GuestAgent {
                     let kill_deadline = Instant::now() + Duration::from_millis(500);
                     while Instant::now() < kill_deadline {
                         let svc = self.service.lock().unwrap_or_else(PoisonError::into_inner);
-                        if svc.state != ServiceProcessState::Running || svc.pid != Some(pid) {
+                        if !svc.process.is_running_pid(pid) {
                             break;
                         }
                         drop(svc);
@@ -1015,7 +1000,7 @@ impl GuestAgent {
         }
         let (exit_code, oom_killed) = {
             let svc = self.service.lock().unwrap_or_else(PoisonError::into_inner);
-            (svc.exit_code, svc.oom_killed)
+            (svc.process.exit_code(), svc.process.oom_killed())
         };
         write_and_flush(
             writer,
@@ -4084,7 +4069,7 @@ mod tests {
         let agent = GuestAgent::default();
         {
             let mut svc = agent.service.lock().unwrap();
-            svc.starting = true;
+            svc.process.begin_start().unwrap();
         }
         let mut wire = Vec::new();
         write_frame(

@@ -12,7 +12,7 @@
 //! - Four hard quotas mapped directly to POSIX `statfs` / `df`
 //! - In-process direct file RPCs for zero-compute `Dormant` sandboxes.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -20,6 +20,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use mabox_control::fsm::vfs::{
+    PureStagedEntry, PureVfsDiffKind, VfsStagingError, VfsStagingState, WriteHandleError,
+    WriteHandleFinalizeAction, WriteHandlePhase,
+};
 use mabox_control::{
     MAX_OBJECT_KEY_BYTES, ObjectStoreMountConfig, VfsDiffEntry, VfsDiffKind, VfsDiffReport,
     VfsFlushReport, VfsInvalidateReport, VfsRollbackReport, VfsSyncMode,
@@ -197,27 +201,45 @@ struct InodeRecord {
     is_dir: bool,
 }
 
-#[derive(Debug)]
-enum StagedMutation {
-    Write {
-        kind: VfsDiffKind,
-        staging_file: PathBuf,
-        size_bytes: u64,
-        base_etag: Option<String>,
-        created_in_session: bool,
-        mtime_secs: u64,
-        mutation_seq: u64,
-    },
-    Delete {
-        base_etag: Option<String>,
-        mutation_seq: u64,
-    },
+const fn to_pure_diff_kind(kind: VfsDiffKind) -> PureVfsDiffKind {
+    match kind {
+        VfsDiffKind::Create => PureVfsDiffKind::Create,
+        VfsDiffKind::Overwrite => PureVfsDiffKind::Overwrite,
+        VfsDiffKind::Append => PureVfsDiffKind::Append,
+        VfsDiffKind::Delete => PureVfsDiffKind::Delete,
+    }
 }
 
-impl StagedMutation {
-    const fn mutation_seq(&self) -> u64 {
-        match self {
-            Self::Write { mutation_seq, .. } | Self::Delete { mutation_seq, .. } => *mutation_seq,
+const fn from_pure_diff_kind(kind: PureVfsDiffKind) -> VfsDiffKind {
+    match kind {
+        PureVfsDiffKind::Create => VfsDiffKind::Create,
+        PureVfsDiffKind::Overwrite => VfsDiffKind::Overwrite,
+        PureVfsDiffKind::Append => VfsDiffKind::Append,
+        PureVfsDiffKind::Delete => VfsDiffKind::Delete,
+    }
+}
+
+fn map_staging_error(err: VfsStagingError, src_rel: &str) -> VfsError {
+    match err {
+        VfsStagingError::StagingBytesQuotaExceeded { attempted, limit } => VfsError::NoSpace(
+            format!("max_staging_bytes quota exceeded ({attempted} > {limit} bytes)"),
+        ),
+        VfsStagingError::DirtyFilesQuotaExceeded { limit } => {
+            VfsError::DiskQuota(format!("max_dirty_files quota exceeded ({limit})"))
+        }
+        VfsStagingError::SourceNotFound => VfsError::NotFound(src_rel.to_owned()),
+        VfsStagingError::SourceConcurrentlyModified => VfsError::PreconditionFailed(format!(
+            "source file {src_rel:?} was concurrently modified during rename"
+        )),
+        VfsStagingError::CommitGuardDeletesExceeded { deletes, limit } => {
+            VfsError::CommitGuardTripped(format!(
+                "batch contains {deletes} deletions exceeding max_deletes_per_flush ({limit}); inspect with /diff or discard with /rollback"
+            ))
+        }
+        VfsStagingError::CommitGuardOverwritesExceeded { overwrites, limit } => {
+            VfsError::CommitGuardTripped(format!(
+                "batch contains {overwrites} overwrites exceeding max_overwrites_per_flush ({limit})"
+            ))
         }
     }
 }
@@ -249,28 +271,23 @@ struct ActiveWriteHandle {
     upload_lock: Arc<Mutex<()>>,
     /// In `BarrierSync`: isolated staging file path on local host disk.
     staging_file: Option<PathBuf>,
-    finalized: bool,
-    failed: bool,
+    /// Authoritative pure Sans-I/O handle lifecycle phase (`WriteHandleFsm`).
+    phase: WriteHandlePhase,
 }
 
 #[derive(Debug)]
 struct EngineState {
     next_ino: u64,
     next_fh: u64,
-    next_mutation_seq: u64,
     ino_to_node: HashMap<u64, InodeRecord>,
     path_to_ino: HashMap<String, u64>,
-    /// Paths created by this sandbox session (eligible for agent atomic-save
-    /// `rename(.tmp, dst)` without requiring `allow_delete`).
-    session_created_paths: HashSet<String>,
     /// Local virtual empty directories created via `mkdir`.
     local_dirs: BTreeSet<String>,
     /// Active open file handles (`fh -> OpenHandle`).
     handles: HashMap<u64, OpenHandle>,
-    /// Uncommitted `BarrierSync` mutations (`rel_path -> StagedMutation`).
-    staged: BTreeMap<String, StagedMutation>,
-    /// Total bytes currently held in open write buffers + `BarrierSync` staging.
-    used_staging_bytes: u64,
+    /// Authoritative pure Sans-I/O `BarrierSync` staging, byte/file quota,
+    /// rename, sequence-checked flush ack, and rollback FSM (`VfsStagingFsm`).
+    staging: VfsStagingState<String, PathBuf>,
     /// Recent remote upload completion timestamps for `max_uploads_per_minute`.
     upload_timestamps: VecDeque<Instant>,
     /// Authoritative pure Sans-I/O mount fence state (`VfsFenceFsm`, `INV-S7`).
@@ -394,6 +411,8 @@ impl MaboxVfsEngine {
         path_to_ino.insert(String::new(), ROOT_INO);
 
         let active_fence_token = options.active_fence_token;
+        let max_staging_bytes = options.config.quotas.max_staging_bytes;
+        let max_dirty_files = options.config.quotas.max_dirty_files;
         Ok(Self {
             options,
             endpoint_hash,
@@ -405,14 +424,11 @@ impl MaboxVfsEngine {
             state: Mutex::new(EngineState {
                 next_ino: ROOT_INO + 1,
                 next_fh: 1,
-                next_mutation_seq: 1,
                 ino_to_node,
                 path_to_ino,
-                session_created_paths: HashSet::new(),
                 local_dirs: BTreeSet::new(),
                 handles: HashMap::new(),
-                staged: BTreeMap::new(),
-                used_staging_bytes: 0,
+                staging: VfsStagingState::new(max_staging_bytes, max_dirty_files),
                 upload_timestamps: VecDeque::new(),
                 fence: mabox_control::fsm::vfs::VfsFenceState::new(active_fence_token),
                 auth_verified: false,
@@ -451,7 +467,7 @@ impl MaboxVfsEngine {
                 ino,
                 rel_path: rec.rel_path.clone(),
                 is_dir: rec.is_dir,
-                created_in_session: guard.session_created_paths.contains(&rec.rel_path),
+                created_in_session: guard.staging.session_created_paths.contains(&rec.rel_path),
             })
             .collect();
         inodes.sort_by_key(|e| e.ino);
@@ -492,14 +508,17 @@ impl MaboxVfsEngine {
             let mut guard = engine.state.lock().unwrap_or_else(PoisonError::into_inner);
             guard.ino_to_node.clear();
             guard.path_to_ino.clear();
-            guard.session_created_paths.clear();
+            guard.staging.session_created_paths.clear();
             guard.local_dirs.clear();
             let mut max_entry_ino = ROOT_INO;
             for entry in snapshot.inodes {
                 max_entry_ino = max_entry_ino.max(entry.ino);
                 guard.path_to_ino.insert(entry.rel_path.clone(), entry.ino);
                 if entry.created_in_session {
-                    guard.session_created_paths.insert(entry.rel_path.clone());
+                    guard
+                        .staging
+                        .session_created_paths
+                        .insert(entry.rel_path.clone());
                 }
                 guard.ino_to_node.insert(
                     entry.ino,
@@ -682,12 +701,6 @@ impl MaboxVfsEngine {
         Ok(())
     }
 
-    fn next_mutation_seq_locked(guard: &mut EngineState) -> u64 {
-        let seq = guard.next_mutation_seq;
-        guard.next_mutation_seq = guard.next_mutation_seq.saturating_add(1);
-        seq
-    }
-
     fn ensure_inode_locked(
         &self,
         guard: &mut EngineState,
@@ -794,10 +807,10 @@ impl MaboxVfsEngine {
         // 1) Check in-progress or staged mutations and local virtual directories first.
         {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(staged) = guard.staged.get(&rel_path) {
+            if let Some(staged) = guard.staging.staged.get(&rel_path) {
                 return match staged {
-                    StagedMutation::Delete { .. } => Err(VfsError::NotFound(rel_path)),
-                    StagedMutation::Write {
+                    PureStagedEntry::Delete { .. } => Err(VfsError::NotFound(rel_path)),
+                    PureStagedEntry::Write {
                         size_bytes,
                         mtime_secs,
                         base_etag,
@@ -821,7 +834,9 @@ impl MaboxVfsEngine {
             }
             // If an active write handle is currently open on this path, report its live size.
             if let Some(live_size) = guard.handles.values().find_map(|h| match h {
-                OpenHandle::Write(w) if w.rel_path == rel_path && !w.failed => Some(w.write_pos),
+                OpenHandle::Write(w) if w.rel_path == rel_path && w.phase.reports_live_size() => {
+                    Some(w.write_pos)
+                }
                 _ => None,
             }) {
                 let ino = self.ensure_inode_locked(&mut guard, &rel_path, false)?;
@@ -970,8 +985,8 @@ impl MaboxVfsEngine {
 
     fn has_staged_descendant_locked(guard: &EngineState, dir_rel: &str) -> bool {
         let prefix = format!("{dir_rel}/");
-        guard.staged.iter().any(|(path, mutation)| {
-            path.starts_with(&prefix) && matches!(mutation, StagedMutation::Write { .. })
+        guard.staging.staged.iter().any(|(path, mutation)| {
+            path.starts_with(&prefix) && matches!(mutation, PureStagedEntry::Write { .. })
         }) || guard.local_dirs.iter().any(|d| d.starts_with(&prefix))
     }
 
@@ -1073,7 +1088,7 @@ impl MaboxVfsEngine {
                 }
             }
         }
-        for (staged_path, mutation) in &guard.staged {
+        for (staged_path, mutation) in &guard.staging.staged {
             let Some(rest) = staged_path.strip_prefix(&child_prefix) else {
                 continue;
             };
@@ -1081,16 +1096,16 @@ impl MaboxVfsEngine {
                 continue;
             }
             if let Some((subdir, _)) = rest.split_once('/') {
-                if matches!(mutation, StagedMutation::Write { .. }) {
+                if matches!(mutation, PureStagedEntry::Write { .. }) {
                     entries_map.insert(subdir.to_owned(), (true, 0, None));
                 }
                 continue;
             }
             match mutation {
-                StagedMutation::Write { size_bytes, .. } => {
+                PureStagedEntry::Write { size_bytes, .. } => {
                     entries_map.insert(rest.to_owned(), (false, *size_bytes, None));
                 }
-                StagedMutation::Delete { .. } => {
+                PureStagedEntry::Delete { .. } => {
                     entries_map.remove(rest);
                 }
             }
@@ -1181,17 +1196,17 @@ impl MaboxVfsEngine {
 
         let (existing_session_created, existing_uncommitted_create, staged_delete_etag) = {
             let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let in_session = guard.session_created_paths.contains(&rel_path);
+            let in_session = guard.staging.session_created_paths.contains(&rel_path);
             let uncommitted_create = matches!(
-                guard.staged.get(&rel_path),
-                Some(StagedMutation::Write {
-                    kind: VfsDiffKind::Create,
+                guard.staging.staged.get(&rel_path),
+                Some(PureStagedEntry::Write {
+                    kind: PureVfsDiffKind::Create,
                     created_in_session: true,
                     ..
                 })
             );
-            let del_etag = match guard.staged.get(&rel_path) {
-                Some(StagedMutation::Delete { base_etag, .. }) => Some(base_etag.clone()),
+            let del_etag = match guard.staging.staged.get(&rel_path) {
+                Some(PureStagedEntry::Delete { base_etag, .. }) => Some(base_etag.clone()),
                 _ => None,
             };
             (in_session, uncommitted_create, del_etag)
@@ -1293,7 +1308,7 @@ impl MaboxVfsEngine {
         let active_writers = guard
             .handles
             .values()
-            .filter(|h| matches!(h, OpenHandle::Write(w) if !w.finalized))
+            .filter(|h| matches!(h, OpenHandle::Write(w) if w.phase.counts_as_active_writer()))
             .count();
         if active_writers >= self.options.config.quotas.max_pending_uploads as usize {
             return Err(VfsError::DiskQuota(format!(
@@ -1318,41 +1333,40 @@ impl MaboxVfsEngine {
         }
 
         // Enforce `max_dirty_files` in BarrierSync mode.
-        if self.options.config.sync_mode == VfsSyncMode::BarrierSync
-            && !guard.staged.contains_key(&rel_path)
-            && u64::try_from(guard.staged.len()).unwrap_or(u64::MAX)
-                >= self.options.config.quotas.max_dirty_files
-        {
-            return Err(VfsError::DiskQuota(format!(
-                "max_dirty_files quota exceeded ({} >= {})",
-                guard.staged.len(),
-                self.options.config.quotas.max_dirty_files
-            )));
+        if self.options.config.sync_mode == VfsSyncMode::BarrierSync {
+            guard
+                .staging
+                .check_can_stage_path(&rel_path)
+                .map_err(|err| map_staging_error(err, &rel_path))?;
         }
 
         // Enforce `max_staging_bytes` for preloaded append bytes.
-        if guard.used_staging_bytes.saturating_add(preload_len)
-            > self.options.config.quotas.max_staging_bytes
-        {
-            return Err(VfsError::NoSpace(format!(
-                "max_staging_bytes quota exceeded ({} + {} > {})",
-                guard.used_staging_bytes, preload_len, self.options.config.quotas.max_staging_bytes
-            )));
-        }
+        guard
+            .staging
+            .charge_open_handle_bytes(preload_len)
+            .map_err(|err| map_staging_error(err, &rel_path))?;
 
-        let ino = self.ensure_inode_locked(&mut guard, &rel_path, false)?;
+        let ino = match self.ensure_inode_locked(&mut guard, &rel_path, false) {
+            Ok(ino) => ino,
+            Err(err) => {
+                guard.staging.release_open_handle_bytes(preload_len);
+                return Err(err);
+            }
+        };
         let fh = guard.next_fh;
         guard.next_fh = guard.next_fh.saturating_add(1);
 
         let (staging_file, buffer) = if self.options.config.sync_mode == VfsSyncMode::BarrierSync {
             let seq = self.next_stage_seq.fetch_add(1, Ordering::Relaxed);
             let path = self.options.staging_dir.join(format!("stage-{seq}.bin"));
-            fs::write(&path, &preload_bytes)?;
+            if let Err(err) = fs::write(&path, &preload_bytes) {
+                guard.staging.release_open_handle_bytes(preload_len);
+                return Err(err.into());
+            }
             (Some(path), Vec::new())
         } else {
             (None, preload_bytes)
         };
-        guard.used_staging_bytes = guard.used_staging_bytes.saturating_add(preload_len);
         guard.peak_write_buffer_bytes = guard.peak_write_buffer_bytes.max(buffer.len());
 
         guard.handles.insert(
@@ -1371,8 +1385,7 @@ impl MaboxVfsEngine {
                 uploaded_parts: Vec::new(),
                 upload_lock: Arc::new(Mutex::new(())),
                 staging_file,
-                finalized: false,
-                failed: false,
+                phase: WriteHandlePhase::Open,
             })),
         );
 
@@ -1405,7 +1418,7 @@ impl MaboxVfsEngine {
         }
         {
             let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if guard.staged.contains_key(rel_path) {
+            if guard.staging.staged.contains_key(rel_path) {
                 return None;
             }
         }
@@ -1461,9 +1474,9 @@ impl MaboxVfsEngine {
         // 1) Serve uncommitted BarrierSync staged files directly from staging disk.
         let staged_path = {
             let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            match guard.staged.get(&rel_path) {
-                Some(StagedMutation::Delete { .. }) => return Err(VfsError::NotFound(rel_path)),
-                Some(StagedMutation::Write { staging_file, .. }) => Some(staging_file.clone()),
+            match guard.staging.staged.get(&rel_path) {
+                Some(PureStagedEntry::Delete { .. }) => return Err(VfsError::NotFound(rel_path)),
+                Some(PureStagedEntry::Write { staging_ref, .. }) => Some(staging_ref.clone()),
                 None => None,
             }
         };
@@ -1495,7 +1508,8 @@ impl MaboxVfsEngine {
         let etag = attr.etag.clone().unwrap_or_default();
         let require_auth = self.backend.requires_auth_gate();
 
-        let mut out = Vec::with_capacity(usize::try_from(max_readable).unwrap_or(0));
+        let mut out =
+            Vec::with_capacity(usize::try_from(max_readable).unwrap_or(0).min(256 * 1024));
         let mut cursor = offset;
         while cursor < end_exclusive {
             let chunk_idx = cursor / chunk_size;
@@ -1583,7 +1597,7 @@ impl MaboxVfsEngine {
         {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             guard.ensure_not_fenced()?;
-            let used_before = guard.used_staging_bytes;
+            let used_before = guard.staging.used_staging_bytes();
             let Some(handle) = guard.handles.get_mut(&fh) else {
                 return Err(VfsError::InvalidInput(format!("unknown file handle {fh}")));
             };
@@ -1592,20 +1606,20 @@ impl MaboxVfsEngine {
                     "handle was opened read-only".into(),
                 ));
             };
-            if writer.failed {
-                return Err(VfsError::BackendIo(
-                    "write handle previously failed and cannot accept further writes".into(),
-                ));
-            }
-            if writer.finalized {
-                return Err(VfsError::NotSupported(
-                    "cannot write to an already-finalized handle on an ObjectStore mount; open a new handle instead".into(),
-                ));
+            if let Err(err) = writer.phase.check_writable() {
+                return match err {
+                    WriteHandleError::PreviouslyFailed => Err(VfsError::BackendIo(
+                        "write handle previously failed and cannot accept further writes".into(),
+                    )),
+                    WriteHandleError::AlreadyFinalized => Err(VfsError::NotSupported(
+                        "cannot write to an already-finalized handle on an ObjectStore mount; open a new handle instead".into(),
+                    )),
+                };
             }
             if offset != writer.write_pos {
                 let expected_pos = writer.write_pos;
                 let abort_mpu = writer.multipart.take();
-                writer.failed = true;
+                writer.phase.mark_failed();
                 drop(guard);
                 if let Some(mpu) = abort_mpu {
                     let _ = self.backend.abort_multipart(&mpu);
@@ -1637,7 +1651,10 @@ impl MaboxVfsEngine {
                 writer.write_pos = writer.write_pos.saturating_add(add_bytes);
                 writer.charged_staging_bytes =
                     writer.charged_staging_bytes.saturating_add(add_bytes);
-                guard.used_staging_bytes = guard.used_staging_bytes.saturating_add(add_bytes);
+                guard
+                    .staging
+                    .charge_open_handle_bytes(add_bytes)
+                    .map_err(|err| map_staging_error(err, ""))?;
                 return Ok(data.len());
             }
 
@@ -1661,7 +1678,10 @@ impl MaboxVfsEngine {
                     drained_parts,
                 ));
             }
-            guard.used_staging_bytes = guard.used_staging_bytes.saturating_add(add_bytes);
+            guard
+                .staging
+                .charge_open_handle_bytes(add_bytes)
+                .map_err(|err| map_staging_error(err, ""))?;
             guard.peak_write_buffer_bytes = guard.peak_write_buffer_bytes.max(buf_len);
         }
 
@@ -1700,7 +1720,7 @@ impl MaboxVfsEngine {
                 writer.uploaded_parts.extend(newly_uploaded);
                 let release = writer.charged_staging_bytes.min(uploaded_bytes);
                 writer.charged_staging_bytes = writer.charged_staging_bytes.saturating_sub(release);
-                guard.used_staging_bytes = guard.used_staging_bytes.saturating_sub(release);
+                guard.staging.release_open_handle_bytes(release);
             }
         }
 
@@ -1711,12 +1731,12 @@ impl MaboxVfsEngine {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let mut release = 0_u64;
         if let Some(OpenHandle::Write(writer)) = guard.handles.get_mut(&fh) {
-            writer.failed = true;
+            writer.phase.mark_failed();
             writer.buffer.clear();
             release = writer.charged_staging_bytes;
             writer.charged_staging_bytes = 0;
         }
-        guard.used_staging_bytes = guard.used_staging_bytes.saturating_sub(release);
+        guard.staging.release_open_handle_bytes(release);
     }
 
     /// Flushes and commits an open file handle (idempotent if called by both
@@ -1780,117 +1800,93 @@ impl MaboxVfsEngine {
                     return Ok(());
                 }
                 OpenHandle::Write(writer) => {
-                    if writer.finalized {
-                        if remove_handle {
-                            guard.handles.remove(&fh);
+                    match writer.phase.begin_finalize(is_fenced_out) {
+                        WriteHandleFinalizeAction::AlreadyFinalizedNoOp => {
+                            if remove_handle {
+                                guard.handles.remove(&fh);
+                            }
+                            return Ok(());
                         }
-                        return Ok(());
-                    }
-                    if writer.failed {
-                        let abort_mpu = writer.multipart.take();
-                        let charged = writer.charged_staging_bytes;
-                        writer.charged_staging_bytes = 0;
-                        writer.finalized = true;
-                        let stage_file = writer.staging_file.take();
-                        if remove_handle {
-                            guard.handles.remove(&fh);
+                        WriteHandleFinalizeAction::AbortFailed => {
+                            let abort_mpu = writer.multipart.take();
+                            let charged = writer.charged_staging_bytes;
+                            writer.charged_staging_bytes = 0;
+                            let stage_file = writer.staging_file.take();
+                            if remove_handle {
+                                guard.handles.remove(&fh);
+                            }
+                            guard.staging.release_open_handle_bytes(charged);
+                            drop(guard);
+                            if let Some(mpu) = abort_mpu {
+                                let _ = self.backend.abort_multipart(&mpu);
+                            }
+                            if let Some(path) = stage_file {
+                                let _ = fs::remove_file(path);
+                            }
+                            return Err(VfsError::BackendIo(
+                                "write handle failed prior to close".into(),
+                            ));
                         }
-                        guard.used_staging_bytes = guard.used_staging_bytes.saturating_sub(charged);
-                        drop(guard);
-                        if let Some(mpu) = abort_mpu {
-                            let _ = self.backend.abort_multipart(&mpu);
+                        WriteHandleFinalizeAction::AbortStaleFence => {
+                            let abort_mpu = writer.multipart.take();
+                            let charged = writer.charged_staging_bytes;
+                            let stage_file = writer.staging_file.take();
+                            writer.charged_staging_bytes = 0;
+                            if remove_handle {
+                                guard.handles.remove(&fh);
+                            }
+                            guard.staging.release_open_handle_bytes(charged);
+                            drop(guard);
+                            if let Some(mpu) = abort_mpu {
+                                let _ = self.backend.abort_multipart(&mpu);
+                            }
+                            if let Some(path) = stage_file {
+                                let _ = fs::remove_file(path);
+                            }
+                            return Err(VfsError::StaleFence {
+                                expected: expected_fence,
+                                actual: 0,
+                            });
                         }
-                        if let Some(path) = stage_file {
-                            let _ = fs::remove_file(path);
-                        }
-                        return Err(VfsError::BackendIo(
-                            "write handle failed prior to close".into(),
-                        ));
-                    }
-                    if is_fenced_out {
-                        let abort_mpu = writer.multipart.take();
-                        let charged = writer.charged_staging_bytes;
-                        let stage_file = writer.staging_file.take();
-                        writer.charged_staging_bytes = 0;
-                        writer.finalized = true;
-                        if remove_handle {
-                            guard.handles.remove(&fh);
-                        }
-                        guard.used_staging_bytes = guard.used_staging_bytes.saturating_sub(charged);
-                        drop(guard);
-                        if let Some(mpu) = abort_mpu {
-                            let _ = self.backend.abort_multipart(&mpu);
-                        }
-                        if let Some(path) = stage_file {
-                            let _ = fs::remove_file(path);
-                        }
-                        return Err(VfsError::StaleFence {
-                            expected: expected_fence,
-                            actual: 0,
-                        });
+                        WriteHandleFinalizeAction::Commit => {}
                     }
 
                     // BarrierSync: move completed temp file into staged map (no OSS call yet).
                     if let Some(staging_path) = writer.staging_file.take() {
                         let rel_path = writer.rel_path.clone();
                         let size_bytes = writer.write_pos;
-                        let mut kind = writer.kind;
-                        let mut base_etag = writer.base_etag.clone();
-                        let mut created_in_session = writer.created_in_session;
-                        writer.finalized = true;
+                        let charged = writer.charged_staging_bytes;
+                        let kind = to_pure_diff_kind(writer.kind);
+                        let base_etag = writer.base_etag.clone();
+                        let created_in_session = writer.created_in_session;
                         writer.charged_staging_bytes = 0;
                         if remove_handle {
                             guard.handles.remove(&fh);
                         }
-                        // Reclaim prior staged file or preserve remote delete provenance.
-                        match guard.staged.remove(&rel_path) {
-                            Some(StagedMutation::Write {
-                                staging_file: old_file,
-                                size_bytes: old_size,
-                                created_in_session: old_created,
-                                base_etag: old_etag,
-                                ..
-                            }) => {
-                                let _ = fs::remove_file(old_file);
-                                guard.used_staging_bytes =
-                                    guard.used_staging_bytes.saturating_sub(old_size);
-                                if old_created {
-                                    created_in_session = true;
-                                    kind = VfsDiffKind::Create;
-                                    base_etag = None;
-                                } else if base_etag.is_none() {
-                                    base_etag = old_etag;
+                        let stage_path_for_cleanup = staging_path.clone();
+                        match guard.staging.commit_write_handle(
+                            rel_path.clone(),
+                            kind,
+                            staging_path,
+                            size_bytes,
+                            charged,
+                            base_etag,
+                            created_in_session,
+                            unix_now_secs(),
+                        ) {
+                            Ok(old_file) => {
+                                if let Some(old_path) = old_file {
+                                    let _ = fs::remove_file(old_path);
                                 }
+                                return Ok(());
                             }
-                            Some(StagedMutation::Delete {
-                                base_etag: del_etag,
-                                ..
-                            }) => {
-                                kind = VfsDiffKind::Overwrite;
-                                if base_etag.is_none() {
-                                    base_etag = del_etag;
-                                }
-                                created_in_session = false;
+                            Err(err) => {
+                                guard.staging.release_open_handle_bytes(charged);
+                                drop(guard);
+                                let _ = fs::remove_file(stage_path_for_cleanup);
+                                return Err(map_staging_error(err, &rel_path));
                             }
-                            None => {}
                         }
-                        if created_in_session {
-                            guard.session_created_paths.insert(rel_path.clone());
-                        }
-                        let mutation_seq = Self::next_mutation_seq_locked(&mut guard);
-                        guard.staged.insert(
-                            rel_path,
-                            StagedMutation::Write {
-                                kind,
-                                staging_file: staging_path,
-                                size_bytes,
-                                base_etag,
-                                created_in_session,
-                                mtime_secs: unix_now_secs(),
-                                mutation_seq,
-                            },
-                        );
-                        return Ok(());
                     }
 
                     // WriteThrough: extract payload to upload outside mutex.
@@ -1904,7 +1900,6 @@ impl MaboxVfsEngine {
                     let created_in_session = writer.created_in_session;
                     let charged = writer.charged_staging_bytes;
                     writer.charged_staging_bytes = 0;
-                    writer.finalized = true;
                     let commit = if let Some(mpu) = writer.multipart.take() {
                         PendingCommit::WriteThroughMultipart {
                             rel_path,
@@ -1976,13 +1971,13 @@ impl MaboxVfsEngine {
         };
 
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.used_staging_bytes = guard.used_staging_bytes.saturating_sub(charged);
+        guard.staging.release_open_handle_bytes(charged);
 
         match result {
             Ok(meta) => {
                 guard.upload_timestamps.push_back(Instant::now());
                 if created_in_session {
-                    guard.session_created_paths.insert(rel_path);
+                    guard.staging.session_created_paths.insert(rel_path);
                 }
                 self.cache.put_metadata(
                     &self.options.tenant_id,
@@ -2091,28 +2086,26 @@ impl MaboxVfsEngine {
         {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             guard.ensure_not_fenced()?;
-            if let Some(StagedMutation::Write {
-                kind: VfsDiffKind::Create,
-                staging_file,
-                size_bytes,
-                created_in_session: true,
-                ..
-            }) = guard.staged.get(&rel_path)
-            {
+            let is_local_create = matches!(
+                guard.staging.staged.get(&rel_path),
+                Some(PureStagedEntry::Write {
+                    kind: PureVfsDiffKind::Create,
+                    created_in_session: true,
+                    ..
+                })
+            );
+            if is_local_create {
                 if !self.options.config.permissions.allow_delete {
                     return Err(VfsError::PermissionDenied(format!(
                         "mount {:?} forbids deleting files (allow_delete=false)",
                         self.options.mount_name
                     )));
                 }
-                let path = staging_file.clone();
-                let reclaimed = *size_bytes;
-                guard.staged.remove(&rel_path);
-                guard.session_created_paths.remove(&rel_path);
-                guard.used_staging_bytes = guard.used_staging_bytes.saturating_sub(reclaimed);
-                Self::reclaim_inode_locked(&mut guard, &rel_path);
-                let _ = fs::remove_file(path);
-                return Ok(());
+                if let Some(path) = guard.staging.discard_uncommitted_create(&rel_path) {
+                    Self::reclaim_inode_locked(&mut guard, &rel_path);
+                    let _ = fs::remove_file(path);
+                    return Ok(());
+                }
             }
         }
 
@@ -2131,32 +2124,13 @@ impl MaboxVfsEngine {
         if self.options.config.sync_mode == VfsSyncMode::BarrierSync {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             guard.ensure_not_fenced()?;
-            if !guard.staged.contains_key(&rel_path)
-                && u64::try_from(guard.staged.len()).unwrap_or(u64::MAX)
-                    >= self.options.config.quotas.max_dirty_files
-            {
-                return Err(VfsError::DiskQuota(format!(
-                    "max_dirty_files quota exceeded ({})",
-                    self.options.config.quotas.max_dirty_files
-                )));
-            }
-            if let Some(StagedMutation::Write {
-                staging_file,
-                size_bytes,
-                ..
-            }) = guard.staged.remove(&rel_path)
-            {
+            let replaced = guard
+                .staging
+                .stage_delete(rel_path.clone(), attr.etag)
+                .map_err(|err| map_staging_error(err, &rel_path))?;
+            if let Some(staging_file) = replaced {
                 let _ = fs::remove_file(staging_file);
-                guard.used_staging_bytes = guard.used_staging_bytes.saturating_sub(size_bytes);
             }
-            let mutation_seq = Self::next_mutation_seq_locked(&mut guard);
-            guard.staged.insert(
-                rel_path.clone(),
-                StagedMutation::Delete {
-                    base_etag: attr.etag,
-                    mutation_seq,
-                },
-            );
             Self::reclaim_inode_locked(&mut guard, &rel_path);
             return Ok(());
         }
@@ -2172,7 +2146,7 @@ impl MaboxVfsEngine {
             CachedMetadata::Negative,
         );
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.session_created_paths.remove(&rel_path);
+        guard.staging.session_created_paths.remove(&rel_path);
         Self::reclaim_inode_locked(&mut guard, &rel_path);
         Ok(())
     }
@@ -2278,8 +2252,8 @@ impl MaboxVfsEngine {
         let dst_has_staged_delete = {
             let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             matches!(
-                guard.staged.get(&dst_rel),
-                Some(StagedMutation::Delete { .. })
+                guard.staging.staged.get(&dst_rel),
+                Some(PureStagedEntry::Delete { .. })
             )
         };
 
@@ -2297,10 +2271,10 @@ impl MaboxVfsEngine {
 
         let src_created_in_session = {
             let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.session_created_paths.contains(&src_rel)
+            guard.staging.session_created_paths.contains(&src_rel)
                 || matches!(
-                    guard.staged.get(&src_rel),
-                    Some(StagedMutation::Write {
+                    guard.staging.staged.get(&src_rel),
+                    Some(PureStagedEntry::Write {
                         created_in_session: true,
                         ..
                     })
@@ -2312,33 +2286,28 @@ impl MaboxVfsEngine {
             )));
         }
 
-        // BarrierSync mode: pure local staging swap (zero OSS calls!).
+        // BarrierSync mode: pure local staging swap delegated to `VfsStagingState` (zero OSS calls!).
         if self.options.config.sync_mode == VfsSyncMode::BarrierSync {
+            let dst_remote_exists = dst_existing.is_some();
+            let dst_remote_etag = dst_existing.as_ref().and_then(|d| d.etag.clone());
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             guard.ensure_not_fenced()?;
-            let moved_mutation = if let Some(existing_staged) = guard.staged.remove(&src_rel) {
-                // If `src_rel` was a staged overwrite/append of a pre-existing
-                // remote object (`created_in_session == false`), record a
-                // `StagedMutation::Delete` for `src_rel` so the old remote key
-                // is actually deleted on `flush()`.
-                if let StagedMutation::Write {
-                    created_in_session: false,
-                    ref base_etag,
-                    ..
-                } = existing_staged
-                {
-                    let del_seq = Self::next_mutation_seq_locked(&mut guard);
-                    guard.staged.insert(
-                        src_rel.clone(),
-                        StagedMutation::Delete {
-                            base_etag: base_etag.clone(),
-                            mutation_seq: del_seq,
-                        },
-                    );
-                }
-                existing_staged
+
+            let replaced_dst_file = if guard.staging.staged.contains_key(&src_rel) {
+                guard
+                    .staging
+                    .stage_rename_staged_source(
+                        &src_rel,
+                        dst_rel.clone(),
+                        dst_remote_exists,
+                        dst_remote_etag,
+                    )
+                    .map_err(|err| map_staging_error(err, &src_rel))?
             } else {
-                // Pre-existing remote object moved during BarrierSync: stage bytes at dst + delete src.
+                guard
+                    .staging
+                    .preflight_rename_remote_source(&dst_rel, src_attr.size)
+                    .map_err(|err| map_staging_error(err, &src_rel))?;
                 drop(guard);
                 let bytes = self.read_full_bytes(&src_rel)?;
                 let seq = self.next_stage_seq.fetch_add(1, Ordering::Relaxed);
@@ -2350,80 +2319,26 @@ impl MaboxVfsEngine {
                     let _ = fs::remove_file(&stage_path);
                     return Err(err);
                 }
-                guard.used_staging_bytes = guard.used_staging_bytes.saturating_add(len);
-                let del_seq = Self::next_mutation_seq_locked(&mut guard);
-                guard.staged.insert(
+                let cleanup_path = stage_path.clone();
+                match guard.staging.stage_rename_remote_source(
                     src_rel.clone(),
-                    StagedMutation::Delete {
-                        base_etag: src_attr.etag.clone(),
-                        mutation_seq: del_seq,
-                    },
-                );
-                let write_seq = Self::next_mutation_seq_locked(&mut guard);
-                StagedMutation::Write {
-                    kind: if dst_existing.is_some() {
-                        VfsDiffKind::Overwrite
-                    } else {
-                        VfsDiffKind::Create
-                    },
-                    staging_file: stage_path,
-                    size_bytes: len,
-                    base_etag: dst_existing.as_ref().and_then(|d| d.etag.clone()),
-                    created_in_session: false,
-                    mtime_secs: unix_now_secs(),
-                    mutation_seq: write_seq,
-                }
-            };
-
-            let (dst_had_remote, effective_dst_etag) = match guard.staged.remove(&dst_rel) {
-                Some(StagedMutation::Delete { base_etag, .. }) => (true, base_etag),
-                Some(StagedMutation::Write {
-                    staging_file: old_dst_file,
-                    size_bytes: old_dst_size,
-                    base_etag,
-                    created_in_session: old_dst_created,
-                    ..
-                }) => {
-                    let _ = fs::remove_file(old_dst_file);
-                    guard.used_staging_bytes =
-                        guard.used_staging_bytes.saturating_sub(old_dst_size);
-                    (!old_dst_created, base_etag)
-                }
-                None => {
-                    let etag = dst_existing.as_ref().and_then(|d| d.etag.clone());
-                    (dst_existing.is_some(), etag)
-                }
-            };
-
-            if let StagedMutation::Write {
-                staging_file,
-                size_bytes,
-                created_in_session,
-                mtime_secs,
-                ..
-            } = moved_mutation
-            {
-                let dst_seq = Self::next_mutation_seq_locked(&mut guard);
-                guard.staged.insert(
+                    src_attr.etag.clone(),
                     dst_rel.clone(),
-                    StagedMutation::Write {
-                        kind: if dst_had_remote {
-                            VfsDiffKind::Overwrite
-                        } else {
-                            VfsDiffKind::Create
-                        },
-                        staging_file,
-                        size_bytes,
-                        base_etag: effective_dst_etag,
-                        created_in_session: created_in_session && !dst_had_remote,
-                        mtime_secs,
-                        mutation_seq: dst_seq,
-                    },
-                );
-                guard.session_created_paths.remove(&src_rel);
-                if created_in_session && !dst_had_remote {
-                    guard.session_created_paths.insert(dst_rel.clone());
+                    stage_path,
+                    len,
+                    dst_remote_exists,
+                    dst_remote_etag,
+                    unix_now_secs(),
+                ) {
+                    Ok(old_dst) => old_dst,
+                    Err(err) => {
+                        let _ = fs::remove_file(cleanup_path);
+                        return Err(map_staging_error(err, &src_rel));
+                    }
                 }
+            };
+            if let Some(old_dst_file) = replaced_dst_file {
+                let _ = fs::remove_file(old_dst_file);
             }
             self.update_inodes_on_rename_locked(&mut guard, &src_rel, &dst_rel)?;
             return Ok(());
@@ -2458,9 +2373,9 @@ impl MaboxVfsEngine {
             },
         );
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let was_session = guard.session_created_paths.remove(&src_rel);
+        let was_session = guard.staging.session_created_paths.remove(&src_rel);
         if was_session && dst_existing.is_none() {
-            guard.session_created_paths.insert(dst_rel.clone());
+            guard.staging.session_created_paths.insert(dst_rel.clone());
         }
         self.update_inodes_on_rename_locked(&mut guard, &src_rel, &dst_rel)?;
         Ok(())
@@ -2478,7 +2393,7 @@ impl MaboxVfsEngine {
             .quotas
             .max_staging_bytes
             .div_ceil(bsize_u64);
-        let used_blocks = guard.used_staging_bytes.div_ceil(bsize_u64);
+        let used_blocks = guard.staging.used_staging_bytes().div_ceil(bsize_u64);
         let free_blocks = total_blocks.saturating_sub(used_blocks);
 
         let total_files = self.options.config.quotas.max_inodes;
@@ -2503,18 +2418,19 @@ impl MaboxVfsEngine {
         let mut report = VfsDiffReport {
             mount_name: self.options.mount_name.clone(),
             sync_mode: self.options.config.sync_mode,
-            staged_bytes: guard.used_staging_bytes,
+            staged_bytes: guard.staging.used_staging_bytes(),
             ..VfsDiffReport::default()
         };
-        for (path, mutation) in &guard.staged {
+        for (path, mutation) in &guard.staging.staged {
             match mutation {
-                StagedMutation::Write {
+                PureStagedEntry::Write {
                     kind,
                     size_bytes,
                     base_etag,
                     ..
                 } => {
-                    match kind {
+                    let api_kind = from_pure_diff_kind(*kind);
+                    match api_kind {
                         VfsDiffKind::Create => report.creates += 1,
                         VfsDiffKind::Overwrite => report.overwrites += 1,
                         VfsDiffKind::Append => report.appends += 1,
@@ -2522,12 +2438,12 @@ impl MaboxVfsEngine {
                     }
                     report.entries.push(VfsDiffEntry {
                         path: format!("/{path}"),
-                        kind: *kind,
+                        kind: api_kind,
                         size_bytes: *size_bytes,
                         base_etag: base_etag.clone(),
                     });
                 }
-                StagedMutation::Delete { base_etag, .. } => {
+                PureStagedEntry::Delete { base_etag, .. } => {
                     report.deletes += 1;
                     report.entries.push(VfsDiffEntry {
                         path: format!("/{path}"),
@@ -2545,30 +2461,17 @@ impl MaboxVfsEngine {
     #[must_use]
     pub fn rollback(&self) -> VfsRollbackReport {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let discarded = u64::try_from(guard.staged.len()).unwrap_or(u64::MAX);
-        let mut reclaimed = 0_u64;
-        let drained = std::mem::take(&mut guard.staged);
-        for (path, mutation) in drained {
-            if let StagedMutation::Write {
-                staging_file,
-                size_bytes,
-                created_in_session,
-                ..
-            } = mutation
-            {
-                let _ = fs::remove_file(staging_file);
-                reclaimed = reclaimed.saturating_add(size_bytes);
-                if created_in_session {
-                    guard.session_created_paths.remove(&path);
-                    Self::reclaim_inode_locked(&mut guard, &path);
-                }
-            }
+        let outcome = guard.staging.rollback_all();
+        for staging_file in outcome.removed_files {
+            let _ = fs::remove_file(staging_file);
         }
-        guard.used_staging_bytes = guard.used_staging_bytes.saturating_sub(reclaimed);
+        for path in outcome.reclaimed_session_paths {
+            Self::reclaim_inode_locked(&mut guard, &path);
+        }
         VfsRollbackReport {
             mount_name: self.options.mount_name.clone(),
-            discarded_entries: discarded,
-            reclaimed_bytes: reclaimed,
+            discarded_entries: outcome.discarded_entries,
+            reclaimed_bytes: outcome.reclaimed_bytes,
         }
     }
 
@@ -2613,45 +2516,27 @@ impl MaboxVfsEngine {
         let plan: Vec<PlannedOp> = {
             let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             guard.ensure_fence_token(fence_token)?;
-            if guard.staged.is_empty() {
+            if guard.staging.staged.is_empty() {
                 return Ok(VfsFlushReport {
                     mount_name: self.options.mount_name.clone(),
                     fence_token,
                     ..VfsFlushReport::default()
                 });
             }
-            let mut delete_count = 0_u64;
-            let mut overwrite_count = 0_u64;
-            for mutation in guard.staged.values() {
-                match mutation {
-                    StagedMutation::Delete { .. } => delete_count += 1,
-                    StagedMutation::Write {
-                        kind: VfsDiffKind::Overwrite | VfsDiffKind::Append,
-                        ..
-                    } => overwrite_count += 1,
-                    StagedMutation::Write { .. } => {}
-                }
-            }
-            if delete_count > self.options.config.commit_guard.max_deletes_per_flush {
-                return Err(VfsError::CommitGuardTripped(format!(
-                    "batch contains {delete_count} deletions exceeding max_deletes_per_flush ({}); inspect with /diff or discard with /rollback",
-                    self.options.config.commit_guard.max_deletes_per_flush
-                )));
-            }
-            if let Some(max_ow) = self.options.config.commit_guard.max_overwrites_per_flush
-                && overwrite_count > max_ow
-            {
-                return Err(VfsError::CommitGuardTripped(format!(
-                    "batch contains {overwrite_count} overwrites exceeding max_overwrites_per_flush ({max_ow})"
-                )));
-            }
+            guard
+                .staging
+                .evaluate_commit_guard(
+                    self.options.config.commit_guard.max_deletes_per_flush,
+                    self.options.config.commit_guard.max_overwrites_per_flush,
+                )
+                .map_err(|err| map_staging_error(err, ""))?;
 
-            let mut ops = Vec::with_capacity(guard.staged.len());
-            for (rel_path, mutation) in &guard.staged {
+            let mut ops = Vec::with_capacity(guard.staging.staged.len());
+            for (rel_path, mutation) in &guard.staging.staged {
                 let full_key = self.full_key(rel_path)?;
                 match mutation {
-                    StagedMutation::Write {
-                        staging_file,
+                    PureStagedEntry::Write {
+                        staging_ref,
                         size_bytes,
                         base_etag,
                         mutation_seq,
@@ -2660,7 +2545,7 @@ impl MaboxVfsEngine {
                         ops.push(PlannedOp::Upload {
                             rel_path: rel_path.clone(),
                             full_key,
-                            staging_file: staging_file.clone(),
+                            staging_file: staging_ref.clone(),
                             size_bytes: *size_bytes,
                             if_match: if self.options.config.use_if_match {
                                 base_etag.clone()
@@ -2670,7 +2555,7 @@ impl MaboxVfsEngine {
                             mutation_seq: *mutation_seq,
                         });
                     }
-                    StagedMutation::Delete {
+                    PureStagedEntry::Delete {
                         base_etag,
                         mutation_seq,
                     } => {
@@ -2723,21 +2608,11 @@ impl MaboxVfsEngine {
                         )?
                     };
                     let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    let matches_seq = guard.staged.get(&rel_path).is_some_and(|cur| {
-                        mabox_control::fsm::vfs::should_clear_staged_entry_after_flush(
-                            mutation_seq,
-                            cur.mutation_seq(),
-                        )
-                    });
-                    if matches_seq {
-                        if let Some(StagedMutation::Write {
-                            staging_file: sf,
-                            size_bytes: sb,
-                            ..
-                        }) = guard.staged.remove(&rel_path)
-                        {
+                    if let Some(maybe_file) =
+                        guard.staging.ack_flushed_entry(&rel_path, mutation_seq)
+                    {
+                        if let Some(sf) = maybe_file {
                             let _ = fs::remove_file(sf);
-                            guard.used_staging_bytes = guard.used_staging_bytes.saturating_sub(sb);
                         }
                         self.cache.put_metadata(
                             &self.options.tenant_id,
@@ -2764,15 +2639,11 @@ impl MaboxVfsEngine {
                     let soft =
                         self.delete_remote_with_soft_delete(&full_key, base_etag.as_deref())?;
                     let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    let matches_seq = guard.staged.get(&rel_path).is_some_and(|cur| {
-                        mabox_control::fsm::vfs::should_clear_staged_entry_after_flush(
-                            mutation_seq,
-                            cur.mutation_seq(),
-                        )
-                    });
-                    if matches_seq {
-                        guard.staged.remove(&rel_path);
-                        guard.session_created_paths.remove(&rel_path);
+                    if guard
+                        .staging
+                        .ack_flushed_entry(&rel_path, mutation_seq)
+                        .is_some()
+                    {
                         self.cache.put_metadata(
                             &self.options.tenant_id,
                             &self.endpoint_hash,
@@ -3575,6 +3446,59 @@ mod tests {
             engine.direct_write_file(&name, b"x", false).unwrap();
             engine.unlink(&name).unwrap();
         }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn barrier_sync_rename_enforces_staging_bytes_and_dirty_files_quotas() {
+        let root =
+            std::env::temp_dir().join(format!("mabox-vfs-rename-quota-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let store = Arc::new(InMemoryObjectStore::new("https://oss.example.com", "q"));
+        store.seed_object("big.bin", vec![0xAB_u8; 4096]);
+        store.seed_object("small.bin", b"ok");
+        let cache =
+            Arc::new(TenantReadCache::new(VfsCacheConfig::new(root.join("cache"))).unwrap());
+        let mut cfg = ObjectStoreMountConfig {
+            endpoint: "https://oss.example.com".to_owned(),
+            bucket: "q".to_owned(),
+            sync_mode: VfsSyncMode::BarrierSync,
+            ..ObjectStoreMountConfig::default()
+        };
+        cfg.permissions.allow_create = true;
+        cfg.permissions.allow_overwrite = true;
+        cfg.permissions.allow_delete = true;
+        cfg.quotas.max_staging_bytes = 512;
+        cfg.quotas.max_dirty_files = 1;
+        let engine = MaboxVfsEngine::new(
+            VfsEngineOptions::new("q", "tenant-q", "/mnt/q", root.join("stage"), 1, cfg),
+            store,
+            cache,
+        )
+        .unwrap();
+
+        // Bug #7a: renaming a 4096-byte remote object when max_staging_bytes=512 MUST fail with NoSpace!
+        let err = engine
+            .rename("big.bin", "big-moved.bin")
+            .expect_err("rename exceeding max_staging_bytes must be rejected");
+        assert!(
+            matches!(err, VfsError::NoSpace(_)),
+            "expected NoSpace(-ENOSPC), got {err:?}"
+        );
+        assert_eq!(engine.diff().staged_bytes, 0);
+
+        // Bug #7a (part 2): renaming a remote object creates 2 staged entries (Delete src + Write dst),
+        // which exceeds max_dirty_files=1 and MUST fail with DiskQuota(-EDQUOT)!
+        let err2 = engine
+            .rename("small.bin", "small-moved.bin")
+            .expect_err("rename exceeding max_dirty_files must be rejected");
+        assert!(
+            matches!(err2, VfsError::DiskQuota(_)),
+            "expected DiskQuota(-EDQUOT), got {err2:?}"
+        );
+        assert_eq!(engine.diff().staged_bytes, 0);
+        assert_eq!(engine.diff().entries.len(), 0);
+
         let _ = fs::remove_dir_all(root);
     }
 }

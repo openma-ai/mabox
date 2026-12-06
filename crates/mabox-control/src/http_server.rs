@@ -1345,8 +1345,9 @@ struct ServerRuntime {
     autoscaler_inflight: tokio::sync::Mutex<()>,
     services_reconcile_lock: tokio::sync::Mutex<()>,
     rate_limiter: TenantRateLimiter,
-    draining: AtomicBool,
-    in_flight_requests: AtomicU64,
+    /// Authoritative packed lock-free graceful-drain barrier
+    /// (`mabox_core::fsm::tunnel::DrainBarrierFsm`).
+    drain_barrier: AtomicU64,
     in_flight_zero: Notify,
     exec_streams: LiveExecStreamHub,
     exec_signals: ExecSignalHub,
@@ -1382,8 +1383,9 @@ impl Default for ServerRuntime {
             autoscaler_inflight: tokio::sync::Mutex::new(()),
             services_reconcile_lock: tokio::sync::Mutex::new(()),
             rate_limiter: TenantRateLimiter::new(0, None),
-            draining: AtomicBool::new(false),
-            in_flight_requests: AtomicU64::new(0),
+            drain_barrier: AtomicU64::new(
+                mabox_core::fsm::tunnel::DrainBarrierState::new().to_packed(),
+            ),
             in_flight_zero: Notify::new(),
             exec_streams: LiveExecStreamHub::default(),
             exec_signals: ExecSignalHub::default(),
@@ -1415,7 +1417,7 @@ struct InFlightGuard {
 
 impl InFlightGuard {
     fn enter(runtime: &Arc<ServerRuntime>) -> Self {
-        runtime.in_flight_requests.fetch_add(1, Ordering::AcqRel);
+        let _ = runtime.step_drain_barrier(mabox_core::fsm::tunnel::DrainBarrierEvent::Enter);
         Self {
             runtime: Arc::clone(runtime),
         }
@@ -1424,14 +1426,9 @@ impl InFlightGuard {
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        if self
+        let _ = self
             .runtime
-            .in_flight_requests
-            .fetch_sub(1, Ordering::AcqRel)
-            == 1
-        {
-            self.runtime.in_flight_zero.notify_waiters();
-        }
+            .step_drain_barrier(mabox_core::fsm::tunnel::DrainBarrierEvent::Leave);
     }
 }
 
@@ -1823,12 +1820,45 @@ impl ServerRuntime {
         }
     }
 
+    fn drain_snapshot(&self) -> mabox_core::fsm::tunnel::DrainBarrierState {
+        mabox_core::fsm::tunnel::DrainBarrierState::from_packed(
+            self.drain_barrier.load(Ordering::Acquire),
+        )
+    }
+
+    fn step_drain_barrier(
+        &self,
+        event: mabox_core::fsm::tunnel::DrainBarrierEvent,
+    ) -> mabox_core::fsm::tunnel::DrainBarrierState {
+        let mut raw = self.drain_barrier.load(Ordering::Acquire);
+        loop {
+            let current = mabox_core::fsm::tunnel::DrainBarrierState::from_packed(raw);
+            let (next, effect) =
+                mabox_core::fsm::tunnel::DrainBarrierFsm::transition(current, event);
+            match self.drain_barrier.compare_exchange_weak(
+                raw,
+                next.to_packed(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    if effect == Some(mabox_core::fsm::tunnel::DrainBarrierEffect::NotifyActiveZero)
+                    {
+                        self.in_flight_zero.notify_waiters();
+                    }
+                    return next;
+                }
+                Err(observed) => raw = observed,
+            }
+        }
+    }
+
     fn is_draining(&self) -> bool {
-        self.draining.load(Ordering::Acquire)
+        self.drain_snapshot().draining
     }
 
     fn begin_drain(&self) {
-        self.draining.store(true, Ordering::Release);
+        let _ = self.step_drain_barrier(mabox_core::fsm::tunnel::DrainBarrierEvent::BeginDrain);
         self.notify_all_nodes();
         self.notify_all_operations();
         for notify in self.template_notifiers.pin().values() {
@@ -1840,7 +1870,7 @@ impl ServerRuntime {
     }
 
     fn in_flight(&self) -> u64 {
-        self.in_flight_requests.load(Ordering::Acquire)
+        self.drain_snapshot().active
     }
 }
 

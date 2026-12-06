@@ -399,13 +399,20 @@ impl MacosVmSlotCoordinator {
             })?;
             match evict_res {
                 Ok(()) => {
-                    guard.fsm.finish_eviction(&victim_id, true);
                     guard.io_meta.remove(&victim_id);
+                    let claimed = guard
+                        .fsm
+                        .finish_eviction_and_reserve(&victim_id, sandbox_id.clone());
                     mabox_core::invariant!(
                         guard.fsm.check_invariants().is_ok(),
                         "macOS VZ slot coordinator violated invariants after eviction"
                     );
                     evicted_victim = Some(victim_id);
+                    if claimed {
+                        guard.io_meta.entry(sandbox_id.clone()).or_default();
+                        self.changed.notify_all();
+                        return Ok(evicted_victim);
+                    }
                     self.changed.notify_all();
                 }
                 Err(error) => {
@@ -1249,7 +1256,9 @@ struct ManagedVzSandbox {
     proxy_handle: Option<ProxyServerHandle>,
     proxy_env: BTreeMap<String, String>,
     balloon_target_mib: u64,
-    paused: bool,
+    /// Authoritative pure Sans-I/O execution & egress-fencing phase
+    /// (`mabox_core::fsm::node::RuntimeInstanceLifecycleFsm`).
+    lifecycle: mabox_core::fsm::node::RuntimeInstancePhase,
 }
 
 #[derive(Clone, Debug)]
@@ -1327,7 +1336,7 @@ impl AppleVzRuntime {
                 return Ok(false);
             };
             let needs_swap_in = sandbox.guest_os == VzGuestOs::MacOs
-                && (allow_paused || !sandbox.paused)
+                && (allow_paused || !sandbox.lifecycle.is_paused())
                 && sandbox.slot_evicted.load(Ordering::Acquire);
             if !needs_swap_in {
                 return Ok(false);
@@ -1474,7 +1483,7 @@ impl AppleVzRuntime {
             .sandboxes
             .get(id)
             .ok_or_else(|| AppleVzRuntimeError::NotFound(id.clone()))?;
-        if sandbox.paused {
+        if sandbox.lifecycle.is_paused() {
             return Err(AppleVzRuntimeError::Control(format!(
                 "cannot exec in paused sandbox {id}"
             )));
@@ -1505,7 +1514,7 @@ impl AppleVzRuntime {
         let step_mib = self.config.balloon_step_mib.max(16);
         let mut reclaimed = 0_usize;
         for sandbox in self.sandboxes.values_mut() {
-            if sandbox.paused
+            if sandbox.lifecycle.is_paused()
                 || sandbox.slot_evicted.load(Ordering::Acquire)
                 || sandbox.balloon_target_mib <= floor_mib
             {
@@ -2728,7 +2737,7 @@ impl AppleVzRuntime {
             proxy_handle,
             proxy_env,
             balloon_target_mib,
-            paused: false,
+            lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
         })
     }
 
@@ -3347,6 +3356,7 @@ impl RuntimeControl for AppleVzRuntime {
     }
 
     fn pause(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
+        use mabox_core::fsm::node::InstancePausePlan;
         if self.evicted.contains_key(id) {
             return Ok(());
         }
@@ -3354,22 +3364,31 @@ impl RuntimeControl for AppleVzRuntime {
             .sandboxes
             .get_mut(id)
             .ok_or_else(|| AppleVzRuntimeError::NotFound(id.clone()))?;
-        if sandbox.paused {
+        let plan = sandbox
+            .lifecycle
+            .plan_pause()
+            .map_err(|_| AppleVzRuntimeError::NotFound(id.clone()))?;
+        if plan == InstancePausePlan::AlreadyPausedNoOp {
             return Ok(());
         }
-        if let Some(handle) = sandbox.proxy_handle.as_ref() {
+        if plan.should_fence_before_pause()
+            && let Some(handle) = sandbox.proxy_handle.as_ref()
+        {
             handle.fence();
         }
         sandbox.guest_agent.clear_pool();
         if !sandbox.slot_evicted.load(Ordering::Acquire)
             && let Err(err) = send_ctl_command(&sandbox.ctl_socket, r#"{"cmd":"pause"}"#)
         {
-            if let Some(handle) = sandbox.proxy_handle.as_ref() {
+            // Only roll back the temporary pause fence; NEVER lift an explicit quarantine (Bug #22/#24).
+            if plan.rollback_unfence_on_failure()
+                && let Some(handle) = sandbox.proxy_handle.as_ref()
+            {
                 handle.unfence();
             }
             return Err(err);
         }
-        sandbox.paused = true;
+        let _ = sandbox.lifecycle.commit_paused();
         Ok(())
     }
 
@@ -3379,7 +3398,7 @@ impl RuntimeControl for AppleVzRuntime {
             .sandboxes
             .get(id)
             .ok_or_else(|| AppleVzRuntimeError::NotFound(id.clone()))?;
-        if !sandbox.paused {
+        if !sandbox.lifecycle.is_paused() {
             return Err(AppleVzRuntimeError::Control(format!(
                 "sandbox {id} must be paused before snapshot"
             )));
@@ -3576,7 +3595,7 @@ impl RuntimeControl for AppleVzRuntime {
                 .sandboxes
                 .get(id)
                 .ok_or_else(|| AppleVzRuntimeError::NotFound(id.clone()))?;
-            if !sandbox.paused && !sandbox.slot_evicted.load(Ordering::Acquire) {
+            if !sandbox.lifecycle.is_paused() && !sandbox.slot_evicted.load(Ordering::Acquire) {
                 return Ok(());
             }
             sandbox.slot_evicted.load(Ordering::Acquire)
@@ -3587,7 +3606,7 @@ impl RuntimeControl for AppleVzRuntime {
                 if let Some(handle) = sandbox.proxy_handle.as_ref() {
                     handle.unfence();
                 }
-                sandbox.paused = false;
+                let _ = sandbox.lifecycle.commit_resumed(true);
             }
             return Ok(());
         }
@@ -3599,7 +3618,7 @@ impl RuntimeControl for AppleVzRuntime {
         if let Some(handle) = sandbox.proxy_handle.as_ref() {
             handle.unfence();
         }
-        sandbox.paused = false;
+        let _ = sandbox.lifecycle.commit_resumed(true);
         Ok(())
     }
 
@@ -3612,6 +3631,7 @@ impl RuntimeControl for AppleVzRuntime {
         let Some(mut sandbox) = self.sandboxes.remove(id) else {
             return Ok(());
         };
+        sandbox.lifecycle.mark_destroyed();
         if let Some(handle) = &sandbox.proxy_handle {
             handle.fence();
             let stats = handle.stats();
@@ -3630,19 +3650,23 @@ impl RuntimeControl for AppleVzRuntime {
     }
 
     fn fence_egress(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
-        if let Some(sandbox) = self.sandboxes.get(id)
-            && let Some(handle) = sandbox.proxy_handle.as_ref()
-        {
-            handle.fence();
+        if let Some(sandbox) = self.sandboxes.get_mut(id) {
+            if let Some(handle) = sandbox.proxy_handle.as_ref() {
+                handle.fence();
+            }
+            let _ = sandbox.lifecycle.commit_quarantine_fence();
         }
         Ok(())
     }
 
     fn is_egress_fenced(&self, id: &SandboxId) -> bool {
-        self.sandboxes
-            .get(id)
-            .and_then(|sandbox| sandbox.proxy_handle.as_ref())
-            .is_some_and(ProxyServerHandle::is_fenced)
+        self.sandboxes.get(id).is_some_and(|sandbox| {
+            sandbox.lifecycle.is_egress_fenced()
+                || sandbox
+                    .proxy_handle
+                    .as_ref()
+                    .is_some_and(ProxyServerHandle::is_fenced)
+        })
     }
 }
 
@@ -4696,5 +4720,86 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_slot_coordinator_transfers_evicted_slot_atomically_under_waiter_contention() {
+        use std::io::{BufRead, BufReader, Write as _};
+        use std::os::unix::net::UnixListener;
+
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+            % 1_000_000;
+        let sock_dir =
+            PathBuf::from("/tmp").join(format!("mbx-vz-race-{}-{uniq}", std::process::id()));
+        fs::create_dir_all(&sock_dir).expect("mkdir sock_dir");
+        let ctl_sock = sock_dir.join("victim.ctl");
+        let listener = UnixListener::bind(&ctl_sock).expect("bind mock ctl UDS");
+
+        // Slow UDS `save` reply forces `evictor` to perform eviction I/O while `waiter`
+        // actively contends on the coordinator condvar (non-vacuous Bug #1 repro).
+        let ctl_thread = thread::spawn(move || {
+            for incoming in listener.incoming().take(3) {
+                let Ok(mut stream) = incoming else { break };
+                let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                if line.contains("\"save\"") {
+                    thread::sleep(Duration::from_millis(40));
+                }
+                let _ = stream.write_all(b"{\"ok\":true}\n");
+                let _ = stream.flush();
+                if line.contains("\"stop\"") {
+                    break;
+                }
+            }
+        });
+
+        let coord = Arc::new(
+            MacosVmSlotCoordinator::new(1).with_slot_wait_timeout(Duration::from_millis(250)),
+        );
+        let sb_victim = SandboxId::new("mac-race-victim").expect("victim");
+        let sb_evictor = SandboxId::new("mac-race-evictor").expect("evictor");
+        let sb_waiter = SandboxId::new("mac-race-waiter").expect("waiter");
+
+        assert_eq!(coord.reserve_slot(&sb_victim).expect("slot victim"), None);
+        coord.commit_slot(
+            &sb_victim,
+            ctl_sock,
+            sock_dir.join("victim.vz"),
+            Arc::new(AtomicBool::new(false)),
+            false,
+        );
+
+        let c_evictor = Arc::clone(&coord);
+        let ev_id = sb_evictor.clone();
+        let evictor_handle = thread::spawn(move || c_evictor.reserve_slot(&ev_id));
+
+        // Launch contending waiter while `evictor` is mid-eviction over UDS.
+        thread::sleep(Duration::from_millis(10));
+        let c_waiter = Arc::clone(&coord);
+        let w_id = sb_waiter.clone();
+        let waiter_handle = thread::spawn(move || c_waiter.reserve_slot(&w_id));
+
+        let evicted = evictor_handle
+            .join()
+            .expect("join evictor")
+            .expect("evictor must atomically claim freed slot");
+        let waiter_res = waiter_handle.join().expect("join waiter");
+        let _ = ctl_thread.join();
+        let _ = fs::remove_dir_all(&sock_dir);
+
+        assert_eq!(evicted, Some(sb_victim));
+        assert!(
+            waiter_res.is_err(),
+            "contending waiter must NOT steal evictor's freed slot"
+        );
+        let stats = coord.stats();
+        assert_eq!(stats.active_slots, 1);
+        assert_eq!(stats.evictions_total, 1);
+        assert_eq!(stats.active_sandboxes, vec![sb_evictor.as_str().to_owned()]);
     }
 }

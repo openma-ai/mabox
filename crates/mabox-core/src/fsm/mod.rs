@@ -17,10 +17,12 @@
 pub mod checkpoint;
 pub mod guest_vfs;
 pub mod node;
+pub mod persistence;
 pub mod policy;
 pub mod rollout;
 pub mod sandbox;
 pub mod service;
+pub mod shim;
 pub mod trace;
 pub mod tunnel;
 pub mod ublk_uffd;

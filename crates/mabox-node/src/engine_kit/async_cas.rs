@@ -18,7 +18,8 @@
 //!    left behind by a crash are immediately pinned and re-enqueued so zero
 //!    local commits are lost before reaching object storage.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -27,6 +28,15 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use mabox_core::fsm::PureStateMachine;
+use mabox_core::fsm::checkpoint::{
+    UploadAttemptOutcome, UploadEnqueueDecision, UploadQueueState, UploadRetryDecision,
+    evaluate_upload_attempt,
+};
+use mabox_core::fsm::workspace::{
+    OciContainmentEffect, OciContainmentEvent, OciContainmentState, OciPathContainmentFsm,
+    OciPathStep,
+};
 use mabox_storage::{Digest, LayerStore};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
@@ -56,15 +66,23 @@ pub struct AsyncCasStats {
     pub pending: usize,
 }
 
-#[derive(Default)]
 struct WritebackQueue {
-    queue: VecDeque<PendingEngineUpload>,
-    in_flight: HashSet<String>,
-    active_uploads: usize,
+    /// Authoritative pure Sans-I/O upload queue FSM (`UploadQueueState`).
+    fsm: UploadQueueState<String>,
+    payloads: BTreeMap<String, PendingEngineUpload>,
     committed_local: u64,
-    uploaded_remote: u64,
-    upload_failures: u64,
-    shutdown: bool,
+}
+
+impl Default for WritebackQueue {
+    fn default() -> Self {
+        let mut fsm = UploadQueueState::new(0, 0);
+        fsm.set_workers_alive(true);
+        Self {
+            fsm,
+            payloads: BTreeMap::new(),
+            committed_local: 0,
+        }
+    }
 }
 
 struct WritebackInner {
@@ -120,9 +138,11 @@ impl AsyncCasWriteback {
             let mut guard = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
             for entry in replayed {
                 if let Ok(digest) = Digest::parse(&entry.digest) {
-                    if guard.in_flight.insert(entry.digest.clone()) {
+                    if guard.fsm.enqueue(0, entry.digest.clone(), 0)
+                        == UploadEnqueueDecision::Enqueued
+                    {
                         inner.storage.pin_upload_digests(&[digest]);
-                        guard.queue.push_back(entry);
+                        guard.payloads.insert(entry.digest.clone(), entry);
                     }
                 } else {
                     Self::remove_wal_file(&inner.wal_dir, &entry.digest);
@@ -135,6 +155,10 @@ impl AsyncCasWriteback {
             .name("mabox-engine-cas-wb".to_owned())
             .spawn(move || Self::worker_loop(&worker_inner))
             .ok();
+        if handle.is_none() {
+            let mut guard = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.fsm.set_workers_alive(false);
+        }
 
         Self {
             inner,
@@ -164,9 +188,9 @@ impl AsyncCasWriteback {
             .unwrap_or_else(PoisonError::into_inner);
         AsyncCasStats {
             committed_local: guard.committed_local,
-            uploaded_remote: guard.uploaded_remote,
-            upload_failures: guard.upload_failures,
-            pending: guard.in_flight.len(),
+            uploaded_remote: guard.fsm.uploaded_ok,
+            upload_failures: guard.fsm.uploaded_failed,
+            pending: guard.fsm.active_count(),
         }
     }
 
@@ -178,8 +202,8 @@ impl AsyncCasWriteback {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .in_flight
-            .len()
+            .fsm
+            .active_count()
     }
 
     /// Commits a regular file locally into CAS immediately and schedules remote
@@ -207,21 +231,32 @@ impl AsyncCasWriteback {
 
         if self.inner.storage.has_remote() {
             let digest_hex = digest.as_str().to_owned();
-            if guard.in_flight.insert(digest_hex.clone()) {
+            if !guard.fsm.is_active(&digest_hex) {
+                if guard.fsm.is_shutdown() {
+                    return Err("async CAS writeback is shut down".to_owned());
+                }
                 let entry = PendingEngineUpload {
-                    digest: digest_hex,
+                    digest: digest_hex.clone(),
                     label: label.to_owned(),
                     enqueued_unix_ms: unix_now_ms(),
                 };
-                if let Err(err) = Self::write_wal_file(&self.inner.wal_dir, &entry) {
-                    guard.in_flight.remove(&entry.digest);
-                    return Err(err);
+                Self::write_wal_file(&self.inner.wal_dir, &entry)?;
+                match guard.fsm.enqueue(0, digest_hex.clone(), 0) {
+                    UploadEnqueueDecision::Enqueued => {
+                        self.inner
+                            .storage
+                            .pin_upload_digests(std::slice::from_ref(&digest));
+                        guard.payloads.insert(digest_hex, entry);
+                        self.inner.cv.notify_one();
+                    }
+                    UploadEnqueueDecision::CoalescedDuplicate => {}
+                    UploadEnqueueDecision::RejectedShutdown => {
+                        return Err("async CAS writeback is shut down".to_owned());
+                    }
+                    UploadEnqueueDecision::RejectedNoWorkers => {
+                        return Err("async CAS writeback has no live worker thread".to_owned());
+                    }
                 }
-                self.inner
-                    .storage
-                    .pin_upload_digests(std::slice::from_ref(&digest));
-                guard.queue.push_back(entry);
-                self.inner.cv.notify_one();
             }
         }
         Ok(digest)
@@ -285,7 +320,7 @@ impl AsyncCasWriteback {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        while !guard.in_flight.is_empty() || guard.active_uploads > 0 {
+        while !guard.fsm.is_drained() {
             let now = Instant::now();
             if now >= deadline {
                 return false;
@@ -297,7 +332,7 @@ impl AsyncCasWriteback {
                 .wait_timeout(guard, remaining)
                 .unwrap_or_else(PoisonError::into_inner);
             guard = next_guard;
-            if wait_res.timed_out() && (!guard.in_flight.is_empty() || guard.active_uploads > 0) {
+            if wait_res.timed_out() && !guard.fsm.is_drained() {
                 return false;
             }
         }
@@ -312,7 +347,7 @@ impl AsyncCasWriteback {
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            guard.shutdown = true;
+            guard.fsm.request_shutdown();
             self.inner.cv.notify_all();
         }
         if let Some(handle) = self
@@ -329,34 +364,30 @@ impl AsyncCasWriteback {
         loop {
             let next_entry = {
                 let mut guard = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
-                while guard.queue.is_empty() && !guard.shutdown {
+                while guard.fsm.queued.is_empty() && !guard.fsm.is_shutdown() {
                     guard = inner.cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
                 }
-                if guard.shutdown && guard.queue.is_empty() {
+                if guard.fsm.is_shutdown() && guard.fsm.queued.is_empty() {
                     return;
                 }
-                let entry = guard.queue.pop_front();
-                if entry.is_some() {
-                    guard.active_uploads = guard.active_uploads.saturating_add(1);
-                }
+                let Some(digest) = guard.fsm.claim_next() else {
+                    continue;
+                };
+                let Some(entry) = guard.payloads.remove(&digest) else {
+                    let _ = guard.fsm.complete(&digest, false, None);
+                    if guard.fsm.is_drained() {
+                        inner.cv.notify_all();
+                    }
+                    continue;
+                };
                 entry
             };
 
-            let Some(entry) = next_entry else {
-                continue;
-            };
-
-            let uploaded_ok = Self::process_one(inner, &entry);
+            let uploaded_ok = Self::process_one(inner, &next_entry);
 
             let mut guard = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.active_uploads = guard.active_uploads.saturating_sub(1);
-            guard.in_flight.remove(&entry.digest);
-            if uploaded_ok {
-                guard.uploaded_remote = guard.uploaded_remote.saturating_add(1);
-            } else {
-                guard.upload_failures = guard.upload_failures.saturating_add(1);
-            }
-            if guard.in_flight.is_empty() && guard.active_uploads == 0 {
+            let _ = guard.fsm.complete(&next_entry.digest, uploaded_ok, None);
+            if guard.fsm.is_drained() {
                 inner.cv.notify_all();
             }
         }
@@ -369,6 +400,7 @@ impl AsyncCasWriteback {
         };
 
         let mut backoff = BASE_RETRY_BACKOFF;
+        let max_backoff_ms = u64::try_from(MAX_RETRY_BACKOFF.as_millis()).unwrap_or(u64::MAX);
         for attempt in 1..=inner.max_retries {
             match inner.storage.publish_local_blob_remote(&digest) {
                 Ok(published) => {
@@ -391,17 +423,26 @@ impl AsyncCasWriteback {
                         error = %err,
                         "async engine CAS remote upload failed"
                     );
-                    if attempt < inner.max_retries {
+                    let cur_ms = u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX);
+                    if let UploadRetryDecision::RetryWithNextBackoffMs(next_ms) =
+                        evaluate_upload_attempt(
+                            UploadAttemptOutcome::TransientError,
+                            attempt,
+                            inner.max_retries,
+                            cur_ms,
+                            max_backoff_ms,
+                        )
+                    {
                         let shutdown_now = {
                             let guard = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
-                            if guard.shutdown {
+                            if guard.fsm.is_shutdown() {
                                 true
                             } else {
                                 let (g, _) = inner
                                     .cv
                                     .wait_timeout(guard, backoff)
                                     .unwrap_or_else(PoisonError::into_inner);
-                                g.shutdown
+                                g.fsm.is_shutdown()
                             }
                         };
                         if shutdown_now {
@@ -409,7 +450,7 @@ impl AsyncCasWriteback {
                             inner.storage.unpin_upload_digests(&[digest]);
                             return false;
                         }
-                        backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
+                        backoff = Duration::from_millis(next_ms);
                     }
                 }
             }
@@ -522,6 +563,97 @@ pub(crate) fn pack_directory_to_tar(src_dir: &Path, tar_path: &Path) -> Result<(
 ///
 /// # Errors
 ///
+const MAX_TAR_SYMLINK_DEPTH: usize = 40;
+
+fn verify_tar_ancestors_contained(dest_dir: &Path, clean_rel: &Path) -> Result<(), String> {
+    let components: Vec<_> = clean_rel.components().collect();
+    let end = components.len().saturating_sub(1);
+    if end == 0 {
+        return Ok(());
+    }
+    let mut initial_steps: VecDeque<OciPathStep<OsString>> = VecDeque::with_capacity(end);
+    for comp in &components[..end] {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                initial_steps.push_back(OciPathStep::Normal((*part).to_os_string()));
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "tar entry contains disallowed path component: {}",
+                    clean_rel.display()
+                ));
+            }
+        }
+    }
+    let mut fsm = OciContainmentState::new(initial_steps, MAX_TAR_SYMLINK_DEPTH);
+    while !fsm.finished {
+        let outcome =
+            OciPathContainmentFsm::step(&fsm, &OciContainmentEvent::Advance).map_err(|err| {
+                format!(
+                    "tar symlink containment error for {}: {err:?}",
+                    clean_rel.display()
+                )
+            })?;
+        fsm = outcome.state;
+        if outcome
+            .effects
+            .contains(&OciContainmentEffect::ProbeCurrentPath)
+        {
+            let mut candidate = dest_dir.to_path_buf();
+            for seg in &fsm.current {
+                candidate.push(seg);
+            }
+            if let Ok(meta) = fs::symlink_metadata(&candidate)
+                && meta.file_type().is_symlink()
+            {
+                let target = fs::read_link(&candidate)
+                    .map_err(|err| format!("read symlink {}: {err}", candidate.display()))?;
+                let mut is_absolute = target.is_absolute();
+                let mut target_steps = Vec::new();
+                for comp in target.components() {
+                    match comp {
+                        Component::CurDir => {}
+                        Component::ParentDir => target_steps.push(OciPathStep::Parent),
+                        Component::Normal(p) => {
+                            target_steps.push(OciPathStep::Normal(p.to_os_string()));
+                        }
+                        Component::RootDir | Component::Prefix(_) => {
+                            is_absolute = true;
+                        }
+                    }
+                }
+                let probe_outcome = OciPathContainmentFsm::step(
+                    &fsm,
+                    &OciContainmentEvent::ProbeSymlink {
+                        is_absolute,
+                        target_steps,
+                    },
+                )
+                .map_err(|err| {
+                    format!(
+                        "tar entry {} escapes destination via symlink {}: {err:?}",
+                        clean_rel.display(),
+                        candidate.display()
+                    )
+                })?;
+                fsm = probe_outcome.state;
+            } else {
+                let probe_outcome =
+                    OciPathContainmentFsm::step(&fsm, &OciContainmentEvent::ProbeNotSymlink)
+                        .map_err(|err| {
+                            format!(
+                                "tar symlink containment error for {}: {err:?}",
+                                clean_rel.display()
+                            )
+                        })?;
+                fsm = probe_outcome.state;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Returns a descriptive error on path traversal or I/O failure.
 pub(crate) fn unpack_directory_from_tar(tar_path: &Path, dest_dir: &Path) -> Result<(), String> {
     fs::create_dir_all(dest_dir)
@@ -538,20 +670,39 @@ pub(crate) fn unpack_directory_from_tar(tar_path: &Path, dest_dir: &Path) -> Res
             .path()
             .map_err(|err| format!("tar path error: {err}"))?
             .into_owned();
-        if rel.is_absolute()
-            || rel
-                .components()
-                .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
-        {
-            return Err(format!("tar entry escapes destination: {}", rel.display()));
+        let mut clean_rel = PathBuf::new();
+        for comp in rel.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(seg) => clean_rel.push(seg),
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(format!("tar entry escapes destination: {}", rel.display()));
+                }
+            }
         }
-        let target = dest_dir.join(&rel);
+        if clean_rel.as_os_str().is_empty() {
+            continue;
+        }
+        verify_tar_ancestors_contained(dest_dir, &clean_rel)?;
+        let target = dest_dir.join(&clean_rel);
         let entry_type = entry.header().entry_type();
         if entry_type.is_dir() {
+            if let Ok(meta) = fs::symlink_metadata(&target)
+                && !meta.file_type().is_dir()
+            {
+                let _ = fs::remove_file(&target);
+            }
             fs::create_dir_all(&target).map_err(|err| err.to_string())?;
         } else if entry_type.is_file() {
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+            }
+            if let Ok(meta) = fs::symlink_metadata(&target) {
+                if meta.file_type().is_dir() {
+                    fs::remove_dir_all(&target).map_err(|err| err.to_string())?;
+                } else {
+                    fs::remove_file(&target).map_err(|err| err.to_string())?;
+                }
             }
             let mode = entry.header().mode().ok();
             let mut out = fs::File::create(&target).map_err(|err| err.to_string())?;
@@ -560,7 +711,9 @@ pub(crate) fn unpack_directory_from_tar(tar_path: &Path, dest_dir: &Path) -> Res
             #[cfg(unix)]
             if let Some(m) = mode {
                 use std::os::unix::fs::PermissionsExt as _;
-                let _ = fs::set_permissions(&target, fs::Permissions::from_mode(m & 0o7777));
+                if fs::symlink_metadata(&target).is_ok_and(|meta| !meta.file_type().is_symlink()) {
+                    let _ = fs::set_permissions(&target, fs::Permissions::from_mode(m & 0o7777));
+                }
             }
             #[cfg(not(unix))]
             let _ = mode;
@@ -570,7 +723,13 @@ pub(crate) fn unpack_directory_from_tar(tar_path: &Path, dest_dir: &Path) -> Res
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent).map_err(|err| err.to_string())?;
                 }
-                let _ = fs::remove_file(&target);
+                if let Ok(meta) = fs::symlink_metadata(&target) {
+                    if meta.file_type().is_dir() {
+                        let _ = fs::remove_dir_all(&target);
+                    } else {
+                        let _ = fs::remove_file(&target);
+                    }
+                }
                 let _ = std::os::unix::fs::symlink(link_target.as_ref(), &target);
             }
         }
@@ -743,6 +902,48 @@ mod tests {
         assert_eq!(
             fs::read(peer_path).expect("read replayed"),
             b"crash-surviving-checkpoint-blob"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unpack_directory_from_tar_blocks_symlink_escape() {
+        let dir = temp_dir("async-cas-symlink-escape");
+        let outside = dir.join("outside");
+        let dest = dir.join("dest");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+
+        let mut tar_bytes = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar_bytes);
+            let mut sh = tar::Header::new_gnu();
+            sh.set_entry_type(tar::EntryType::Symlink);
+            sh.set_size(0);
+            sh.set_mode(0o777);
+            sh.set_cksum();
+            b.append_link(&mut sh, "esc", &outside).unwrap();
+
+            let mut fh = tar::Header::new_gnu();
+            let payload = b"ASYNC-CAS-PWN";
+            fh.set_size(payload.len() as u64);
+            fh.set_mode(0o644);
+            fh.set_cksum();
+            b.append_data(&mut fh, "esc/pwn.txt", &payload[..]).unwrap();
+            b.finish().unwrap();
+        }
+        let tar_path = dir.join("evil.tar");
+        fs::write(&tar_path, &tar_bytes).unwrap();
+        let res = unpack_directory_from_tar(&tar_path, &dest);
+        assert!(
+            res.is_err(),
+            "unpack_directory_from_tar must reject symlink escape"
+        );
+        assert!(
+            !outside.join("pwn.txt").exists(),
+            "CRITICAL ESCAPE: unpack_directory_from_tar wrote outside dest_dir!"
         );
 
         let _ = fs::remove_dir_all(&dir);

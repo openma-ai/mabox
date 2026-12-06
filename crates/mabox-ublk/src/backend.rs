@@ -9,6 +9,9 @@ use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use mabox_core::cache::AdmissionCache;
+use mabox_core::fsm::checkpoint::{
+    InFlightFetchEffect, InFlightFetchEvent, InFlightFetchFsm, InFlightFetchPhase,
+};
 use mabox_storage::{MemoryReadKind, MemorySnapshotView};
 
 use crate::UblkError;
@@ -110,9 +113,10 @@ struct ChunkLoad {
     ready: Condvar,
 }
 
-struct ChunkLoadState {
-    complete: bool,
-    value: Option<CachedChunk>,
+enum ChunkLoadState {
+    Pending,
+    Ready(CachedChunk),
+    Failed(String),
 }
 
 /// Thread-safe bounded page-cache over a [`MemorySnapshotView`] shared by all
@@ -246,10 +250,7 @@ impl SharedPageCache {
                 (Arc::clone(flight), false)
             } else {
                 let flight = Arc::new(ChunkLoad {
-                    state: Mutex::new(ChunkLoadState {
-                        complete: false,
-                        value: None,
-                    }),
+                    state: Mutex::new(ChunkLoadState::Pending),
                     ready: Condvar::new(),
                 });
                 flights.insert(chunk_idx, Arc::clone(&flight));
@@ -262,29 +263,34 @@ impl SharedPageCache {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while !state.complete {
+            while matches!(*state, ChunkLoadState::Pending) {
                 state = flight
                     .ready
                     .wait(state)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
-            if let Some(chunk) = state.value.clone() {
-                self.stats.inc_cache_hit();
-                return Ok(chunk);
-            }
-            // The leader failed. One waiter will become the next leader, while
-            // the rest wait on that attempt. This preserves the original typed
-            // storage error for the leader without cloning StorageError.
-            return self.get_or_load_chunk(chunk_idx, chunk_start, chunk_len);
+            return match &*state {
+                ChunkLoadState::Ready(chunk) => {
+                    let chunk = chunk.clone();
+                    drop(state);
+                    self.stats.inc_cache_hit();
+                    Ok(chunk)
+                }
+                ChunkLoadState::Failed(msg) => Err(UblkError::Backend(msg.clone())),
+                ChunkLoadState::Pending => unreachable!("condvar loop exits only when settled"),
+            };
         }
 
-        // Guard guarantees waiters are always woken and `in_flight` is always
-        // cleaned up even if reading from storage fails or unwinds.
+        // Guard driven by pure Sans-I/O `InFlightFetchFsm` guarantees `in_flight`
+        // removal precedes terminal publication and waiters are always woken even
+        // if reading from storage fails or unwinds.
         let mut flight_guard = ChunkLoadGuard {
             cache: self,
             chunk_idx,
             flight,
+            fsm: InFlightFetchPhase::Pending,
             result: None,
+            error: None,
         };
 
         // A prior leader may have completed between our first cache lookup and
@@ -292,17 +298,20 @@ impl SharedPageCache {
         if let Ok(guard) = self.state.lock()
             && let Some(chunk) = guard.entries.peek(&chunk_idx).cloned()
         {
-            flight_guard.result = Some(chunk.clone());
+            flight_guard.set_ready(chunk.clone());
             self.stats.inc_cache_hit();
             return Ok(chunk);
         }
 
         self.stats.inc_cache_miss();
         let mut raw = vec![0_u8; chunk_len];
-        let kind = self
-            .view
-            .read_at(chunk_start, &mut raw)
-            .map_err(UblkError::Storage)?;
+        let kind = match self.view.read_at(chunk_start, &mut raw) {
+            Ok(kind) => kind,
+            Err(err) => {
+                flight_guard.set_error(err.to_string());
+                return Err(UblkError::Storage(err));
+            }
+        };
         let remote_now = self.view.lazy_stats().remote_range_fetches;
         let prev = self.last_remote_fetches.swap(remote_now, Ordering::Relaxed);
         if remote_now > prev {
@@ -328,35 +337,33 @@ impl SharedPageCache {
             }
         }
 
-        flight_guard.result = Some(entry.clone());
+        flight_guard.set_ready(entry.clone());
         Ok(entry)
     }
 
-    fn finish_chunk_load(
-        &self,
-        chunk_idx: u64,
-        flight: &Arc<ChunkLoad>,
-        value: Option<CachedChunk>,
-    ) {
+    fn finish_chunk_load(&self, chunk_idx: u64, flight: &Arc<ChunkLoad>, terminal: ChunkLoadState) {
+        // Remove from `in_flight` BEFORE publishing terminal state and waking
+        // followers so no arriving reader or woken waiter can ever observe a
+        // settled flight still registered in `in_flight`.
+        {
+            let mut flights = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if flights
+                .get(&chunk_idx)
+                .is_some_and(|current| Arc::ptr_eq(current, flight))
+            {
+                flights.remove(&chunk_idx);
+            }
+        }
         {
             let mut state = flight
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.value = value;
-            state.complete = true;
+            *state = terminal;
         }
-        let mut flights = self
-            .in_flight
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if flights
-            .get(&chunk_idx)
-            .is_some_and(|current| Arc::ptr_eq(current, flight))
-        {
-            flights.remove(&chunk_idx);
-        }
-        drop(flights);
         flight.ready.notify_all();
     }
 }
@@ -365,14 +372,43 @@ struct ChunkLoadGuard<'a> {
     cache: &'a SharedPageCache,
     chunk_idx: u64,
     flight: Arc<ChunkLoad>,
+    fsm: InFlightFetchPhase,
     result: Option<CachedChunk>,
+    error: Option<String>,
+}
+
+impl ChunkLoadGuard<'_> {
+    fn set_ready(&mut self, chunk: CachedChunk) {
+        let (next, _) = InFlightFetchFsm::transition(self.fsm, InFlightFetchEvent::SetReady);
+        self.fsm = next;
+        self.result = Some(chunk);
+    }
+
+    fn set_error(&mut self, msg: String) {
+        self.error = Some(msg);
+    }
 }
 
 impl Drop for ChunkLoadGuard<'_> {
     fn drop(&mut self) {
-        let value = self.result.take();
+        let (next, effect) = InFlightFetchFsm::transition(self.fsm, InFlightFetchEvent::DropLeader);
+        self.fsm = next;
+        let Some(effect) = effect else {
+            return;
+        };
+        let terminal = match effect {
+            InFlightFetchEffect::RemoveAndPublishReady => self.result.take().map_or_else(
+                || ChunkLoadState::Failed("shared page cache missing ready chunk".to_owned()),
+                ChunkLoadState::Ready,
+            ),
+            InFlightFetchEffect::RemoveAndPublishFailed => {
+                ChunkLoadState::Failed(self.error.take().unwrap_or_else(|| {
+                    "shared page cache chunk loader aborted before completing".to_owned()
+                }))
+            }
+        };
         self.cache
-            .finish_chunk_load(self.chunk_idx, &self.flight, value);
+            .finish_chunk_load(self.chunk_idx, &self.flight, terminal);
     }
 }
 
@@ -530,5 +566,325 @@ impl MemoryBackendFactory for AutoBackendFactory {
         let backend =
             SharedFileBackend::materialize(&self.cache_dir, graph_digest, dev_id, &cache)?;
         Ok(Box::new(backend))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::thread;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use mabox_core::fsm::checkpoint::InFlightFetchPhase;
+    use mabox_storage::{
+        ArtifactBackend, BlobRef, BlobUpload, CheckpointManifest, Digest, LayerStore,
+        LayerStoreConfig, StorageError,
+    };
+
+    use super::{
+        ChunkLoad, ChunkLoadGuard, ChunkLoadState, DEFAULT_GRAPH_CACHE_BYTES,
+        SHARED_CACHE_CHUNK_BYTES, SharedPageCache,
+    };
+    use crate::UblkError;
+    use crate::lease::UblkProviderStats;
+
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn new(prefix: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let path =
+                std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
+            fs::create_dir_all(&path).expect("mkdir");
+            Self(path)
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[derive(Debug)]
+    struct ControlledRangeBackend {
+        inner: LayerStore,
+        fail_ranges: Arc<AtomicBool>,
+        range_calls: Arc<AtomicUsize>,
+        leader_entered: Arc<(Mutex<bool>, Condvar)>,
+        release_leader: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl ArtifactBackend for ControlledRangeBackend {
+        fn publish_blob(&self, digest: &Digest, source: &Path) -> Result<BlobRef, StorageError> {
+            self.inner.publish_blob(digest, source)
+        }
+        fn publish_manifest(&self, manifest: &CheckpointManifest) -> Result<(), StorageError> {
+            self.inner.publish_manifest(manifest)
+        }
+        fn publish_checkpoint(
+            &self,
+            manifest: &CheckpointManifest,
+            blobs: &[BlobUpload],
+        ) -> Result<(), StorageError> {
+            self.inner.publish_checkpoint(manifest, blobs)
+        }
+        fn fetch_blob(&self, digest: &Digest, destination: &Path) -> Result<BlobRef, StorageError> {
+            self.inner.fetch_blob(digest, destination)
+        }
+        fn fetch_manifest(
+            &self,
+            sandbox_id: &str,
+            checkpoint_id: &str,
+        ) -> Result<CheckpointManifest, StorageError> {
+            self.inner.fetch_manifest(sandbox_id, checkpoint_id)
+        }
+        fn list_manifests(&self) -> Result<Vec<CheckpointManifest>, StorageError> {
+            self.inner.list_manifests()
+        }
+        fn list_blobs(&self) -> Result<Vec<BlobRef>, StorageError> {
+            self.inner.list_blobs()
+        }
+        fn remove_manifest(
+            &self,
+            sandbox_id: &str,
+            checkpoint_id: &str,
+        ) -> Result<(), StorageError> {
+            self.inner.remove_manifest(sandbox_id, checkpoint_id)
+        }
+        fn remove_blob(&self, digest: &Digest) -> Result<(), StorageError> {
+            self.inner.remove_blob(digest)
+        }
+        fn supports_range_fetch(&self) -> bool {
+            true
+        }
+        fn fetch_blob_range(
+            &self,
+            digest: &Digest,
+            offset: u64,
+            length: u64,
+        ) -> Result<Vec<u8>, StorageError> {
+            self.range_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_ranges.load(Ordering::SeqCst) {
+                {
+                    let mut entered = self.leader_entered.0.lock().expect("lock");
+                    *entered = true;
+                    self.leader_entered.1.notify_all();
+                }
+                let mut released = self.release_leader.0.lock().expect("lock");
+                while !*released {
+                    released = self.release_leader.1.wait(released).expect("wait");
+                }
+                return Err(StorageError::Backend(
+                    "injected remote range failure".to_owned(),
+                ));
+            }
+            self.inner.fetch_blob_range(digest, offset, length)
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn single_flight_failure_propagates_to_all_waiters_without_cascading_retries() {
+        let dir = TestDir::new("mabox-ublk-single-flight-fail");
+        let remote_store = LayerStore::new(dir.0.join("remote"));
+        let fail_ranges = Arc::new(AtomicBool::new(false));
+        let range_calls = Arc::new(AtomicUsize::new(0));
+        let leader_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_leader = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let backend: Arc<dyn ArtifactBackend> = Arc::new(ControlledRangeBackend {
+            inner: remote_store,
+            fail_ranges: Arc::clone(&fail_ranges),
+            range_calls: Arc::clone(&range_calls),
+            leader_entered: Arc::clone(&leader_entered),
+            release_leader: Arc::clone(&release_leader),
+        });
+
+        let writer = LayerStore::with_backend(
+            dir.0.join("writer"),
+            LayerStoreConfig::default(),
+            Arc::clone(&backend),
+        )
+        .with_chunked_lazy_memory(true)
+        .with_memory_chunk_bytes(u32::try_from(SHARED_CACHE_CHUNK_BYTES).expect("u32"));
+
+        let base = writer.put_bytes(&vec![0x11_u8; 4096]).expect("base");
+        let writable = writer
+            .create_writable_layer("sb-sf", &base.digest)
+            .expect("writable");
+        let vmstate_path = dir.0.join("vm.state");
+        fs::write(&vmstate_path, b"vmstate").expect("write vmstate");
+        let mem_bytes = vec![0xAB_u8; SHARED_CACHE_CHUNK_BYTES * 2];
+        let mem_path = dir.0.join("guest.mem");
+        fs::write(&mem_path, &mem_bytes).expect("write mem");
+
+        let manifest = writer
+            .commit_checkpoint(
+                "sb-sf",
+                "cp-0",
+                &base.digest,
+                &writable.path,
+                &vmstate_path,
+                &mem_path,
+            )
+            .expect("commit checkpoint");
+        assert!(manifest.memory_chunk_index.is_some());
+
+        // Reader node has no local copy -> chunk reads hit remote `fetch_blob_range`.
+        let reader = LayerStore::with_backend(
+            dir.0.join("reader"),
+            LayerStoreConfig::default(),
+            Arc::clone(&backend),
+        )
+        .with_chunked_lazy_memory(true);
+        let view = Arc::new(
+            reader
+                .open_memory_snapshot_view(&manifest)
+                .expect("open lazy view"),
+        );
+        let stats = Arc::new(UblkProviderStats::new());
+        let cache = Arc::new(SharedPageCache::new(view, stats, DEFAULT_GRAPH_CACHE_BYTES));
+
+        // Enable injected range failure and spawn 1 leader + 7 concurrent followers.
+        fail_ranges.store(true, Ordering::SeqCst);
+        let leader_cache = Arc::clone(&cache);
+        let leader_handle = thread::spawn(move || {
+            let mut buf = vec![0_u8; 4096];
+            leader_cache.read_at(0, &mut buf)
+        });
+
+        // Wait until the leader has entered the remote range fetch and registered `in_flight`.
+        {
+            let mut entered = leader_entered.0.lock().expect("lock");
+            while !*entered {
+                entered = leader_entered.1.wait(entered).expect("wait");
+            }
+        }
+
+        let mut followers = Vec::new();
+        for _ in 0..7 {
+            let c = Arc::clone(&cache);
+            followers.push(thread::spawn(move || {
+                let mut buf = vec![0_u8; 4096];
+                c.read_at(0, &mut buf)
+            }));
+        }
+
+        // Wait briefly so all 7 followers enter the `in_flight` wait queue before leader fails.
+        thread::sleep(Duration::from_millis(40));
+        {
+            let mut released = release_leader.0.lock().expect("lock");
+            *released = true;
+            release_leader.1.notify_all();
+        }
+
+        assert!(leader_handle.join().expect("leader").is_err());
+        for follower in followers {
+            assert!(
+                follower.join().expect("follower").is_err(),
+                "coalesced follower must receive error without cascading retries"
+            );
+        }
+        assert_eq!(
+            range_calls.load(Ordering::SeqCst),
+            1,
+            "Bug #27 regression: N concurrent waiters on a failing chunk must trigger only 1 storage fetch, not O(N) cascading retries"
+        );
+        assert_eq!(
+            cache.in_flight.lock().expect("lock").len(),
+            0,
+            "in_flight map must be empty after failed flight completes"
+        );
+
+        // Once the transient storage outage resolves, a fresh read succeeds cleanly.
+        fail_ranges.store(false, Ordering::SeqCst);
+        let mut recovered = vec![0_u8; 4096];
+        cache
+            .read_at(0, &mut recovered)
+            .expect("read succeeds after recovery");
+        assert_eq!(recovered, vec![0xAB_u8; 4096]);
+    }
+
+    #[test]
+    fn single_flight_leader_drop_removes_inflight_before_waking_followers() {
+        let dir = TestDir::new("mabox-ublk-leader-drop");
+        let store = LayerStore::new(dir.0.join("store"));
+        let base = store.put_bytes(&vec![0x22_u8; 4096]).expect("base");
+        let writable = store
+            .create_writable_layer("sb-drop", &base.digest)
+            .expect("writable");
+        let vmstate_path = dir.0.join("vm.state");
+        fs::write(&vmstate_path, b"vmstate").expect("write vmstate");
+        let mem_path = dir.0.join("guest.mem");
+        fs::write(&mem_path, vec![0xCD_u8; SHARED_CACHE_CHUNK_BYTES]).expect("write mem");
+        let manifest = store
+            .commit_checkpoint(
+                "sb-drop",
+                "cp-0",
+                &base.digest,
+                &writable.path,
+                &vmstate_path,
+                &mem_path,
+            )
+            .expect("commit");
+        let view = Arc::new(
+            store
+                .open_memory_snapshot_view(&manifest)
+                .expect("open view"),
+        );
+        let cache = Arc::new(SharedPageCache::new(
+            view,
+            Arc::new(UblkProviderStats::new()),
+            DEFAULT_GRAPH_CACHE_BYTES,
+        ));
+
+        let flight = Arc::new(ChunkLoad {
+            state: Mutex::new(ChunkLoadState::Pending),
+            ready: Condvar::new(),
+        });
+        cache
+            .in_flight
+            .lock()
+            .expect("lock")
+            .insert(0, Arc::clone(&flight));
+
+        let follower_cache = Arc::clone(&cache);
+        let follower = thread::spawn(move || {
+            let mut buf = vec![0_u8; 4096];
+            let res = follower_cache.read_at(0, &mut buf);
+            let still_present = follower_cache
+                .in_flight
+                .lock()
+                .expect("lock")
+                .contains_key(&0);
+            (res, still_present)
+        });
+
+        thread::sleep(Duration::from_millis(20));
+        {
+            // Dropping guard in Pending state simulates leader panic/unwind.
+            let _guard = ChunkLoadGuard {
+                cache: &cache,
+                chunk_idx: 0,
+                flight,
+                fsm: InFlightFetchPhase::Pending,
+                result: None,
+                error: None,
+            };
+        }
+
+        let (res, still_present) = follower.join().expect("follower join");
+        assert!(
+            matches!(res, Err(UblkError::Backend(_))),
+            "dropped pending leader must wake follower with error: {res:?}"
+        );
+        assert!(
+            !still_present,
+            "Bug #27 regression: settled flight must be removed from in_flight BEFORE waking followers"
+        );
     }
 }

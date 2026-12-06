@@ -21,15 +21,27 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use mabox_control::fsm::vfs::{VfsFenceEvent, VfsFenceState};
 use mabox_control::{
     CheckpointRef, ControlPlane, ControlStore, CreateRequest, IdempotencyKey, LsmStore,
-    MemoryStore, NodeEvent, NodeId, SandboxKey, SandboxStateWire, SqliteStore,
+    MemoryStore, NodeEvent, NodeId, ObjectStoreMountConfig, SandboxKey, SandboxStateWire,
+    SqliteStore, VfsSyncMode,
 };
-use mabox_core::fsm::FenceStamp;
 use mabox_core::fsm::sandbox::{PureSandboxRecord, SandboxClusterState, SandboxEvent, SandboxFsm};
 use mabox_core::fsm::trace::{TraceStep, validate_trace};
+use mabox_core::fsm::vfs::{TenantChunkLruState, TenantScopeAuthTable};
+use mabox_core::fsm::{FenceStamp, PureStateMachine};
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
-use tokio::sync::{Notify, Semaphore};
+use mabox_proxy::ingress_tunnel::{
+    EdgeTunnelRegistry, SandboxIngressTarget, WorkerIngressRegistry, serve_worker_tunnel_connection,
+};
+use mabox_vfs::backend::{InMemoryObjectStore, VfsObjectStore};
+use mabox_vfs::{
+    MaboxVfsEngine, TenantChunkKey, TenantReadCache, VfsCacheConfig, VfsEngineOptions, VfsError,
+    hash_endpoint,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{Notify, Semaphore, watch};
 
 fn test_spec() -> SandboxSpec {
     SandboxSpec {
@@ -435,4 +447,680 @@ async fn exhaustive_async_cancel_safety_drop_at_every_await_point_leaks_zero_per
         completed.load(Ordering::SeqCst) >= 1,
         "at least the full-poll budget run must have completed cleanly"
     );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn real_edge_tunnel_open_stream_cancel_after_every_poll_leaks_zero_slots_or_worker_permits() {
+    // Real TCP backend that responds to every accepted connection.
+    let backend_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind backend");
+    let backend_addr = backend_listener.local_addr().expect("backend addr");
+    let backend_task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = backend_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 64];
+                if let Ok(n) = sock.read(&mut buf).await
+                    && n > 0
+                {
+                    let _ = sock.write_all(&buf[..n]).await;
+                }
+            });
+        }
+    });
+
+    // Real EdgeTunnelRegistry + real TCP worker reverse tunnel.
+    let edge_registry = Arc::new(EdgeTunnelRegistry::new());
+    let edge_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind edge");
+    let edge_addr = edge_listener.local_addr().expect("edge addr");
+    let edge_reg_clone = Arc::clone(&edge_registry);
+    let edge_accept = tokio::spawn(async move {
+        if let Ok((sock, _)) = edge_listener.accept().await {
+            let _ = edge_reg_clone
+                .accept_worker_stream(sock, Some("tok-real-cancel"), Some("default"))
+                .await;
+        }
+    });
+
+    let worker_registry = Arc::new(WorkerIngressRegistry::new());
+    worker_registry.register(
+        "sb-real-cancel".to_owned(),
+        SandboxIngressTarget::FixedTcp { addr: backend_addr },
+    );
+    let worker_sock = tokio::net::TcpStream::connect(edge_addr)
+        .await
+        .expect("connect edge");
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let worker_task = tokio::spawn(async move {
+        let _ = serve_worker_tunnel_connection(
+            worker_sock,
+            "w-real-cancel",
+            "default",
+            "tok-real-cancel",
+            worker_registry,
+            shutdown_rx,
+        )
+        .await;
+    });
+
+    let mut session = None;
+    for _ in 0..100 {
+        if let Some(s) = edge_registry.get("w-real-cancel") {
+            session = Some(s);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let session = session.expect("worker session must register");
+
+    // Drop REAL `EdgeNodeSession::open_stream_with_limit` at every poll budget k = 0..=12
+    // with `max_concurrency = Some(1)` so ANY leaked worker permit immediately fails the probe!
+    for cancel_after in 0..=12_usize {
+        let s = Arc::clone(&session);
+        let outcome = CancelAfterPolls {
+            inner: Box::pin(async move {
+                s.open_stream_with_limit("sb-real-cancel", 8080, Some(1))
+                    .await
+            }),
+            remaining_polls: cancel_after,
+        }
+        .await;
+        // If it happened to complete before the poll cap, drop the MuxStream cleanly.
+        drop(outcome);
+
+        // Allow any in-flight RST frame to reach the worker and release its concurrency permit.
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert_eq!(
+            session.pending_opens_len(),
+            0,
+            "pending_opens leaked after real cancel_after={cancel_after}"
+        );
+        assert_eq!(
+            session.active_streams_len(),
+            0,
+            "active_streams leaked after real cancel_after={cancel_after}"
+        );
+
+        // Verify worker's `max_concurrency = Some(1)` permit was NOT leaked: a real echo must succeed!
+        let mut probe = tokio::time::timeout(
+            Duration::from_secs(2),
+            session.open_stream_with_limit("sb-real-cancel", 8080, Some(1)),
+        )
+        .await
+        .expect("probe open timed out")
+        .unwrap_or_else(|err| {
+            panic!("worker concurrency permit leaked after cancel_after={cancel_after}: {err}")
+        });
+        probe.write_all(b"ok").await.expect("write probe");
+        let mut reply = [0_u8; 2];
+        probe.read_exact(&mut reply).await.expect("read probe");
+        assert_eq!(&reply, b"ok");
+        drop(probe);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), worker_task).await;
+    edge_accept.abort();
+    backend_task.abort();
+}
+
+/// Zero-dependency deterministic `SplitMix64` PRNG for reproducible fault-injection traces.
+struct TraceRng(u64);
+
+impl TraceRng {
+    const fn new(seed: u64) -> Self {
+        Self(seed.wrapping_add(0x9E37_79B9_7F4A_7C15))
+    }
+
+    const fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    const fn usize_range(&mut self, upper: usize) -> usize {
+        if upper == 0 {
+            return 0;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            (self.next_u64() % (upper as u64)) as usize
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_randomized_control_plane_fault_trace<S: ControlStore>(store: S, seed: u64, label: &str) {
+    let mut rng = TraceRng::new(seed);
+    let mut cp = ControlPlane::new(store);
+    let nodes = [
+        NodeId::new("node-rt-1").unwrap(),
+        NodeId::new("node-rt-2").unwrap(),
+    ];
+    for node in &nodes {
+        cp.heartbeat(node.clone(), 4, 4096, 1_000).unwrap();
+    }
+    let key =
+        SandboxKey::new("tenant-a", SandboxId::new(format!("sb-rt-{seed}")).unwrap()).unwrap();
+    let wrong_tenant =
+        SandboxKey::new("tenant-b", SandboxId::new(format!("sb-rt-{seed}")).unwrap()).unwrap();
+
+    let mut now_ms = 1_000_u64;
+    let mut created = false;
+    let mut highest_gen = 0_u64;
+    let mut highest_fence = 0_u64;
+    let mut op_seq = 0_u64;
+
+    for step in 0..32_usize {
+        now_ms += 50;
+        op_seq += 1;
+        match rng.usize_range(8) {
+            0 => {
+                // Create (idempotent or already-exists); cross-tenant must NEVER see it.
+                let res = cp.create(CreateRequest {
+                    key: key.clone(),
+                    spec: test_spec(),
+                    idempotency_key: IdempotencyKey::new(format!("rt-create-{seed}-{op_seq}"))
+                        .unwrap(),
+                    now_unix_ms: now_ms,
+                });
+                if !created {
+                    assert!(
+                        res.is_ok(),
+                        "[{label} seed={seed} step={step}] first create failed"
+                    );
+                    created = true;
+                }
+                assert!(
+                    cp.get(&wrong_tenant).is_err(),
+                    "[{label} seed={seed} step={step}] cross-tenant leak!"
+                );
+            }
+            1 if created => {
+                // Assign to random node and observe monotonic fence advance.
+                let rec = cp.get(&key).unwrap();
+                let target_node = &nodes[rng.usize_range(nodes.len())];
+                if let Ok(cmd) = cp.assign_node(
+                    &key,
+                    target_node,
+                    rec.revision,
+                    IdempotencyKey::new(format!("rt-assign-{seed}-{op_seq}")).unwrap(),
+                ) {
+                    assert!(
+                        (cmd.generation, cmd.fence_token) >= (highest_gen, highest_fence),
+                        "[{label} seed={seed} step={step}] non-monotonic fence on assign"
+                    );
+                    highest_gen = highest_gen.max(cmd.generation);
+                    highest_fence = highest_fence.max(cmd.fence_token);
+                }
+            }
+            2 if created => {
+                // Deliver valid Running observation at current fence.
+                let rec = cp.get(&key).unwrap();
+                if rec.assigned_node.is_some() && !matches!(rec.observed, SandboxState::Stopped) {
+                    let _ = cp.apply_node_event_at(
+                        &key,
+                        NodeEvent {
+                            operation_id: format!("rt-run-{seed}-{op_seq}"),
+                            sandbox: key.sandbox.to_string(),
+                            generation: rec.runtime_generation,
+                            fence_token: rec.fence_token,
+                            observed: SandboxStateWire::Running,
+                            checkpoint: None,
+                            error: None,
+                        },
+                        now_ms,
+                    );
+                }
+            }
+            3 if created => {
+                // Adversarial stale-fence replay MUST be rejected without mutating observed state!
+                let before = cp.get(&key).unwrap();
+                if before.fence_token > 0 {
+                    let stale = cp.apply_node_event_at(
+                        &key,
+                        NodeEvent {
+                            operation_id: format!("rt-stale-{seed}-{op_seq}"),
+                            sandbox: key.sandbox.to_string(),
+                            generation: before.runtime_generation.saturating_sub(1),
+                            fence_token: before.fence_token.saturating_sub(1),
+                            observed: SandboxStateWire::Failed,
+                            checkpoint: None,
+                            error: Some("stale replay".to_owned()),
+                        },
+                        now_ms,
+                    );
+                    assert!(
+                        stale.is_err(),
+                        "[{label} seed={seed} step={step}] stale fence event was NOT rejected!"
+                    );
+                    let after = cp.get(&key).unwrap();
+                    assert_eq!(before.observed, after.observed);
+                    assert_eq!(before.fence_token, after.fence_token);
+                }
+            }
+            4 if created => {
+                // Pause -> Paused with checkpoint.
+                let rec = cp.get(&key).unwrap();
+                let cp_id = format!("cp-{seed}-{op_seq}");
+                if rec.observed == SandboxState::Running
+                    && let Ok(op) = cp.pause(
+                        &key,
+                        rec.revision,
+                        IdempotencyKey::new(format!("rt-pause-{seed}-{op_seq}")).unwrap(),
+                        &cp_id,
+                    )
+                    && let Some(cmd) = op.command
+                {
+                    let _ = cp.apply_node_event_at(
+                        &key,
+                        NodeEvent {
+                            operation_id: cmd.operation_id,
+                            sandbox: key.sandbox.to_string(),
+                            generation: cmd.generation,
+                            fence_token: cmd.fence_token,
+                            observed: SandboxStateWire::Paused,
+                            checkpoint: Some(CheckpointRef {
+                                source_sandbox: key.sandbox.to_string(),
+                                checkpoint_id: cp_id,
+                            }),
+                            error: None,
+                        },
+                        now_ms,
+                    );
+                }
+            }
+            5 if created => {
+                // Cross-tenant destroy MUST fail closed without mutating owner state!
+                let before = cp.get(&key).unwrap();
+                let res = cp.destroy(
+                    &wrong_tenant,
+                    before.revision,
+                    IdempotencyKey::new(format!("rt-evil-destroy-{seed}-{op_seq}")).unwrap(),
+                );
+                assert!(res.is_err(), "[{label}] cross-tenant destroy succeeded!");
+                assert_eq!(cp.get(&key).unwrap().observed, before.observed);
+            }
+            6 if created => {
+                // Destroy -> Stopped; subsequent Stopped -> Running must be impossible.
+                let rec = cp.get(&key).unwrap();
+                if rec.observed != SandboxState::Stopped
+                    && let Ok(op) = cp.destroy(
+                        &key,
+                        rec.revision,
+                        IdempotencyKey::new(format!("rt-destroy-{seed}-{op_seq}")).unwrap(),
+                    )
+                    && let Some(cmd) = op.command
+                {
+                    let _ = cp.apply_node_event_at(
+                        &key,
+                        NodeEvent {
+                            operation_id: cmd.operation_id,
+                            sandbox: key.sandbox.to_string(),
+                            generation: cmd.generation,
+                            fence_token: cmd.fence_token,
+                            observed: SandboxStateWire::Stopped,
+                            checkpoint: None,
+                            error: None,
+                        },
+                        now_ms,
+                    );
+                }
+            }
+            _ => {
+                // Verify monotonic fence & terminal state invariants on every step.
+                if created {
+                    let rec = cp.get(&key).unwrap();
+                    assert!(
+                        (rec.runtime_generation, rec.fence_token) >= (highest_gen, highest_fence)
+                            || rec.assigned_node.is_none(),
+                        "[{label} seed={seed} step={step}] fence regressed"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn randomized_fault_injection_control_plane_trace_validation_zero_refinement_gap() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for seed in 1..=8_u64 {
+        run_randomized_control_plane_fault_trace(MemoryStore::default(), seed, "MemoryStore");
+        run_randomized_control_plane_fault_trace(
+            SqliteStore::open(dir.path().join(format!("rt-{seed}.sqlite"))).unwrap(),
+            seed,
+            "SqliteStore",
+        );
+        run_randomized_control_plane_fault_trace(
+            LsmStore::open(dir.path().join(format!("rt-{seed}.lsm"))).unwrap(),
+            seed,
+            "LsmStore",
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn randomized_fault_injection_vfs_read_cache_matches_pure_auth_and_lru_fsm() {
+    let ep_hash = hash_endpoint("https://s3.example.com");
+    let tenants = ["t1", "t2"];
+    let keys = [
+        "public/a.bin",
+        "public/b.bin",
+        "public2/c.bin",
+        "secret/d.bin",
+    ];
+
+    for seed in 1..=12_u64 {
+        let mut rng = TraceRng::new(seed);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cfg = VfsCacheConfig::new(dir.path());
+        cfg.max_disk_bytes = 16;
+        let cache = TenantReadCache::new(cfg).expect("cache");
+        let mut model_auth = TenantScopeAuthTable::default();
+        let mut model_lru = TenantChunkLruState::<String>::new(16);
+        let mut tracked_paths: BTreeMap<String, (String, String, std::path::PathBuf)> =
+            BTreeMap::new();
+
+        for step in 0..40_usize {
+            let tenant = tenants[rng.usize_range(tenants.len())];
+            let obj_key = keys[rng.usize_range(keys.len())];
+            let chunk_key = TenantChunkKey {
+                tenant_id: tenant.to_owned(),
+                endpoint_hash: ep_hash.clone(),
+                bucket: "bucket-1".to_owned(),
+                object_key: obj_key.to_owned(),
+                etag: "etag-1".to_owned(),
+                chunk_idx: 0,
+            };
+            let digest = chunk_key.digest_hex();
+
+            match rng.usize_range(5) {
+                0 => {
+                    // Authorize prefix or bucket root.
+                    let prefix = match rng.usize_range(3) {
+                        0 => "public",
+                        1 => "secret",
+                        _ => "",
+                    };
+                    cache.mark_prefix_scope_authorized(tenant, &ep_hash, "bucket-1", prefix);
+                    model_auth.authorize_prefix(tenant, &ep_hash, "bucket-1", prefix);
+                }
+                1 | 2 => {
+                    // Put chunk (4..=10 bytes) and check LRU + byte accounting parity.
+                    let len = 4 + rng.usize_range(7);
+                    let payload = vec![u8::try_from((step % 251) + 1).unwrap(); len];
+                    let path = cache.put_chunk(&chunk_key, &payload).expect("put chunk");
+                    tracked_paths.insert(
+                        digest.clone(),
+                        (tenant.to_owned(), obj_key.to_owned(), path),
+                    );
+                    for evicted in model_lru.put(digest, u64::try_from(len).unwrap()) {
+                        tracked_paths.remove(&evicted);
+                    }
+                }
+                3 => {
+                    // Adversarial fault: delete a chunk file out-of-band on NVMe before read!
+                    if let Some((victim_digest, (_, _, path))) = tracked_paths
+                        .iter()
+                        .next()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        && rng.usize_range(3) == 0
+                    {
+                        let _ = std::fs::remove_file(&path);
+                        let (vt, vk, _) = tracked_paths.get(&victim_digest).cloned().unwrap();
+                        let probe_key = TenantChunkKey {
+                            tenant_id: vt.clone(),
+                            endpoint_hash: ep_hash.clone(),
+                            bucket: "bucket-1".to_owned(),
+                            object_key: vk.clone(),
+                            etag: "etag-1".to_owned(),
+                            chunk_idx: 0,
+                        };
+                        assert!(cache.get_chunk(&probe_key, true).is_none());
+                        if model_auth.is_authorized(&vt, &ep_hash, "bucket-1", &vk) {
+                            let _ = model_lru.remove(&victim_digest);
+                            tracked_paths.remove(&victim_digest);
+                        } else {
+                            // Unauthorized read blocked before disk check; put file back so model stays aligned.
+                            let _ = std::fs::write(&path, b"restored");
+                        }
+                    } else {
+                        // Authorized/unauthorized read MUST match pure `TenantScopeAuthTable`!
+                        let expected_auth =
+                            model_auth.is_authorized(tenant, &ep_hash, "bucket-1", obj_key);
+                        assert_eq!(
+                            cache.is_prefix_scope_authorized(tenant, &ep_hash, "bucket-1", obj_key),
+                            expected_auth,
+                            "seed={seed} step={step} auth divergence!"
+                        );
+                        let got = cache.get_chunk(&chunk_key, true);
+                        if !expected_auth {
+                            assert!(
+                                got.is_none(),
+                                "seed={seed} step={step} cross-tenant/prefix cache leak!"
+                            );
+                        } else if model_lru.sizes.contains_key(&digest) {
+                            assert!(got.is_some());
+                            let _ = model_lru.touch(&digest);
+                        } else {
+                            assert!(got.is_none());
+                        }
+                    }
+                }
+                _ => {
+                    // Prefix invalidation.
+                    let prefix = if rng.usize_range(2) == 0 {
+                        Some("public/")
+                    } else {
+                        None
+                    };
+                    let (_, _) = cache.invalidate_prefix(tenant, &ep_hash, "bucket-1", prefix);
+                    let to_drop: Vec<String> = tracked_paths
+                        .iter()
+                        .filter(|(_, (t, k, _))| {
+                            t == tenant && prefix.is_none_or(|p| k.starts_with(p))
+                        })
+                        .map(|(d, _)| d.clone())
+                        .collect();
+                    for d in to_drop {
+                        let _ = model_lru.remove(&d);
+                        tracked_paths.remove(&d);
+                    }
+                }
+            }
+
+            assert!(model_lru.check_invariants().is_ok());
+            assert_eq!(
+                cache.total_disk_bytes(),
+                model_lru.total_disk_bytes,
+                "seed={seed} step={step} disk byte accounting diverged from pure TenantChunkLruFsm"
+            );
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn randomized_fault_injection_vfs_engine_barrier_sync_preserves_quotas_and_fences() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let names = [
+        "r0.bin", "r1.bin", "a.txt", "b.txt", "c.txt", "d.txt", "e.txt",
+    ];
+    let max_staging_bytes = 256_u64;
+    let max_dirty_files = 4_u64;
+
+    for seed in 1_u64..=16 {
+        let mut rng = TraceRng::new(seed ^ 0x5646_535F_4655_5A5A);
+        let store = Arc::new(InMemoryObjectStore::new(
+            "https://oss.example.com",
+            "vfs-fi",
+        ));
+        // Seed pre-existing remote objects (one larger than staging quota to hammer Bug #7!).
+        store.seed_object("r0.bin", vec![0xAA_u8; 512]);
+        store.seed_object("r1.bin", vec![0xBB_u8; 64]);
+
+        let cache = Arc::new(
+            TenantReadCache::new(VfsCacheConfig::new(
+                dir.path().join(format!("vfs-cache-{seed}")),
+            ))
+            .expect("cache"),
+        );
+        let mut cfg = ObjectStoreMountConfig {
+            endpoint: "https://oss.example.com".to_owned(),
+            bucket: "vfs-fi".to_owned(),
+            sync_mode: VfsSyncMode::BarrierSync,
+            ..ObjectStoreMountConfig::default()
+        };
+        cfg.permissions.allow_create = true;
+        cfg.permissions.allow_overwrite = true;
+        cfg.permissions.allow_delete = true;
+        cfg.quotas.max_staging_bytes = max_staging_bytes;
+        cfg.quotas.max_dirty_files = max_dirty_files;
+        cfg.commit_guard.max_deletes_per_flush = 16;
+
+        let backend: Arc<dyn VfsObjectStore> = store.clone();
+        let engine = MaboxVfsEngine::new(
+            VfsEngineOptions::new(
+                "vfs-fi",
+                "tenant-fi",
+                "/mnt/vfs-fi",
+                dir.path().join(format!("vfs-stage-{seed}")),
+                1,
+                cfg,
+            ),
+            backend,
+            cache,
+        )
+        .expect("engine");
+        let mut fence_model = VfsFenceState::new(1);
+
+        for step in 0..40_usize {
+            let op = rng.usize_range(8);
+            match op {
+                0 | 1 => {
+                    let target = names[rng.usize_range(names.len())];
+                    let len = [16_usize, 64, 128, 300][rng.usize_range(4)];
+                    let payload = vec![u8::try_from(step % 251).unwrap_or(1); len];
+                    let res = engine.direct_write_file(target, &payload, false);
+                    if fence_model.fenced_out {
+                        assert!(matches!(res, Err(VfsError::StaleFence { .. })));
+                    }
+                }
+                2 => {
+                    let src = names[rng.usize_range(names.len())];
+                    let dst = names[rng.usize_range(names.len())];
+                    let res = engine.rename(src, dst);
+                    if fence_model.fenced_out && src != dst {
+                        assert!(matches!(res, Err(VfsError::StaleFence { .. })));
+                    }
+                }
+                3 => {
+                    let target = names[rng.usize_range(names.len())];
+                    let res = engine.unlink(target);
+                    if fence_model.fenced_out {
+                        assert!(matches!(res, Err(VfsError::StaleFence { .. })));
+                    }
+                }
+                4 => {
+                    // Fault-injected flush (randomly offline or stale fence token).
+                    let inject_outage = rng.usize_range(2) == 0;
+                    let use_stale = rng.usize_range(3) == 0;
+                    store.set_offline(inject_outage);
+                    let token = if use_stale {
+                        fence_model.active_fence_token.saturating_sub(1)
+                    } else {
+                        fence_model.active_fence_token
+                    };
+                    let before_entries = engine.diff().entries.len();
+                    let res = engine.flush(token);
+                    store.set_offline(false);
+                    if fence_model.fenced_out || use_stale {
+                        assert!(
+                            matches!(res, Err(VfsError::StaleFence { .. })),
+                            "seed={seed} step={step} stale/fenced flush must fail closed"
+                        );
+                    } else if inject_outage && before_entries > 0 {
+                        assert!(
+                            matches!(res, Err(VfsError::BackendIo(_))),
+                            "seed={seed} step={step} offline flush with dirty entries must return BackendIo"
+                        );
+                        // Failed offline flush MUST NOT silently discard uncommitted staged entries!
+                        assert_eq!(
+                            engine.diff().entries.len(),
+                            before_entries,
+                            "seed={seed} step={step} failed offline flush lost staged entries!"
+                        );
+                    }
+                }
+                5 => {
+                    let _ = engine.rollback();
+                    assert_eq!(engine.diff().staged_bytes, 0);
+                    assert_eq!(engine.diff().entries.len(), 0);
+                }
+                6 => {
+                    // Advance or attempt to regress fence token; mirror directly in `VfsFenceFsm`.
+                    let prev = fence_model.active_fence_token;
+                    let candidate = if rng.usize_range(2) == 0 {
+                        prev + 1
+                    } else {
+                        prev.saturating_sub(1)
+                    };
+                    engine.update_fence_token(candidate);
+                    if let Ok(out) = mabox_control::fsm::vfs::VfsFenceFsm::step(
+                        &fence_model,
+                        &VfsFenceEvent::UpdateFence {
+                            new_fence: candidate,
+                        },
+                    ) {
+                        fence_model = out.state;
+                    }
+                    if candidate > prev {
+                        // Stale token MUST still be rejected after monotonic advance!
+                        assert!(matches!(
+                            engine.flush(prev),
+                            Err(VfsError::StaleFence { .. })
+                        ));
+                    }
+                }
+                _ => {
+                    engine.fence_out();
+                    fence_model = mabox_control::fsm::vfs::VfsFenceFsm::step(
+                        &fence_model,
+                        &VfsFenceEvent::FenceOut,
+                    )
+                    .expect("VfsFenceFsm::FenceOut is total")
+                    .state;
+                }
+            }
+
+            // Hard quota conservation invariants MUST hold after EVERY single step!
+            let diff = engine.diff();
+            assert!(
+                diff.staged_bytes <= max_staging_bytes,
+                "seed={seed} step={step} staging bytes {} exceeded quota {max_staging_bytes}!",
+                diff.staged_bytes
+            );
+            assert!(
+                u64::try_from(diff.entries.len()).unwrap_or(u64::MAX) <= max_dirty_files,
+                "seed={seed} step={step} dirty files {} exceeded quota {max_dirty_files}!",
+                diff.entries.len()
+            );
+        }
+
+        // If not fenced out, a final online flush must cleanly drain all staged mutations
+        // and leave remote object store readable!
+        if !fence_model.fenced_out {
+            store.set_offline(false);
+            let _ = engine.flush(fence_model.active_fence_token);
+            assert!(store.head_object("r0.bin").is_ok());
+        }
+    }
 }

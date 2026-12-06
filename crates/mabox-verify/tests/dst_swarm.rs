@@ -13,15 +13,25 @@ use std::collections::{BTreeMap, VecDeque};
 use mabox_core::fsm::checkpoint::{
     CheckpointDurabilityKind, CheckpointEvent, CheckpointFsm, CheckpointGcState,
     CheckpointLifecycleStatus, InFlightFetchEvent, InFlightFetchFsm, InFlightFetchPhase,
-    PureCheckpointEntry,
+    PureCheckpointEntry, UploadQueueEvent, UploadQueueFsm, UploadQueueState,
 };
 use mabox_core::fsm::guest_vfs::{
+    GuestServiceProcessEvent, GuestServiceProcessFsm, GuestServiceProcessState,
     GuestVfsBridgeEvent, GuestVfsBridgeFsm, GuestVfsBridgeState, NodeSupervisorEvent,
     NodeSupervisorFsm, NodeSupervisorState,
 };
 use mabox_core::fsm::node::{
-    CompletedOpCacheFsm, CompletedOpCacheState, CompletedOpEvent, VzSlotCoordinatorFsm,
+    CompletedOpCacheFsm, CompletedOpCacheState, CompletedOpEvent, DormantLifecycleEvent,
+    DormantLifecycleFsm, DormantLifecycleState, GroupedResourcePoolEvent, GroupedResourcePoolFsm,
+    GroupedResourcePoolState, NetworkSlotPoolEvent, NetworkSlotPoolFsm, NetworkSlotPoolState,
+    PreemptionLatchEvent, PreemptionLatchFsm, PreemptionLatchState, PreemptionSeverity,
+    PureDormantBacking, RuntimeInstanceEvent, RuntimeInstanceLifecycleFsm, RuntimeInstancePhase,
+    TapSlotSecurityEvent, TapSlotSecurityFsm, TapSlotSecurityPhase, VzSlotCoordinatorFsm,
     VzSlotEvent, VzSlotTableState,
+};
+use mabox_core::fsm::persistence::{
+    CommitWaiterEvent, CommitWaiterFsm, CommitWaiterPhase, SchemaLedgerEvent, SchemaLedgerFsm,
+    SchemaLedgerState,
 };
 use mabox_core::fsm::rollout::{
     AutoscalerLeaseEvent, AutoscalerLeaseFsm, AutoscalerLeaseState, PureNodeState, PureRolloutNode,
@@ -32,11 +42,18 @@ use mabox_core::fsm::sandbox::{
     IdemSlotEvent, IdemSlotFsm, IdemSlotState, SandboxClusterState, SandboxEvent, SandboxFsm,
 };
 use mabox_core::fsm::service::{
-    ObservedReplicaSandbox, ServiceControlEvent, ServiceControlFsm, ServiceControlState,
+    KeepAlivePoolKey, LiveExecStreamBudgetState, LiveExecStreamEvent, LiveExecStreamFsm,
+    ObservedReplicaSandbox, RelaySlotEvent, RelaySlotFsm, RelaySlotPhase, ServiceControlEvent,
+    ServiceControlFsm, ServiceControlState, TenantKeepAlivePoolEvent, TenantKeepAlivePoolFsm,
+    TenantKeepAlivePoolState, TokenBucketEvent, TokenBucketFsm, TokenBucketState,
+};
+use mabox_core::fsm::shim::{
+    PureShimState, ShimLifecycleEvent, ShimLifecycleFsm, ShimLifecycleState,
 };
 use mabox_core::fsm::tunnel::{
-    EdgeOpenPhase, EdgeStreamOpenEvent, EdgeStreamOpenFsm, EdgeStreamOpenState, TunnelReplicaEvent,
-    TunnelReplicaFsm, TunnelReplicaState,
+    DrainBarrierEvent, DrainBarrierFsm, DrainBarrierState, EdgeOpenPhase, EdgeStreamOpenEvent,
+    EdgeStreamOpenFsm, EdgeStreamOpenState, MuxStreamFlowEvent, MuxStreamFlowFsm,
+    MuxStreamFlowState, TunnelReplicaEvent, TunnelReplicaFsm, TunnelReplicaState,
 };
 use mabox_core::fsm::ublk_uffd::{
     UblkGraphLeaseEvent, UblkGraphLeaseFsm, UblkGraphLeaseState, UffdFaultEvent, UffdFaultFsm,
@@ -44,6 +61,8 @@ use mabox_core::fsm::ublk_uffd::{
 };
 use mabox_core::fsm::vfs::{
     TenantChunkLruEvent, TenantChunkLruFsm, TenantChunkLruState, VfsBarrierState, VfsEvent, VfsFsm,
+    VfsStagingEvent, VfsStagingFsm, VfsStagingState, WriteHandleEvent, WriteHandleFsm,
+    WriteHandlePhase,
 };
 use mabox_core::fsm::workspace::{
     OciContainmentEvent, OciContainmentState, OciPathContainmentFsm, OciPathStep, PatchHunkEvent,
@@ -225,11 +244,37 @@ fn run_swarm_seed(seed: u64, steps_per_seed: usize) {
     let mut idem_state = IdemSlotState::Pending;
     let mut fetch_state = InFlightFetchPhase::Pending;
 
+    // 13. Wave 6 FSMs: UploadQueue, VfsStaging + WriteHandle, Resource/Net/TapSecurity,
+    //     DormantLifecycle, ShimLifecycle, LiveExecStream + RelaySlot, GuestServiceProcess.
+    let mut upload_q_state = UploadQueueState::<u8>::new(12, 3);
+    upload_q_state.set_workers_alive(true);
+    let mut staging_state = VfsStagingState::<u8, u8>::new(16, 3);
+    let mut write_handle_state = WriteHandlePhase::Open;
+    let mut grp_pool_state =
+        GroupedResourcePoolState::from_entries([(0_u8, 0_u8), (1, 0), (2, 1), (3, 1)]);
+    let mut net_pool_state = NetworkSlotPoolState::new(3);
+    let mut tap_sec_state = TapSlotSecurityPhase::CleanReady;
+    let mut dormant_state = DormantLifecycleState::new_dormant(PureDormantBacking::Ext4Image, 1);
+    let mut shim_state = ShimLifecycleState::new(PureShimState::Running, FenceStamp::new(1, 1));
+    let mut live_exec_state = LiveExecStreamBudgetState::new(16);
+    let mut relay_slot_state = RelaySlotPhase::QueuedOnNode;
+    let mut guest_svc_state = GuestServiceProcessState::NotStarted;
+    let mut rt_inst_state = RuntimeInstancePhase::RunningOpen;
+    let mut preempt_state = PreemptionLatchState::new(10);
+    // 14. Wave 9 FSMs: CommitWaiter, SchemaLedger, TokenBucket, TenantKeepAlivePool,
+    //     MuxStreamFlow, DrainBarrier.
+    let mut commit_waiter_state = CommitWaiterPhase::Pending;
+    let mut schema_ledger_state = SchemaLedgerState::new(1, 4);
+    let mut rate_limit_state = TokenBucketState::new(10, Some(3), 0);
+    let mut ka_pool_state = TenantKeepAlivePoolState::<u8, u8>::new(2, 10);
+    let mut mux_flow_state = MuxStreamFlowState::new(8, 16);
+    let mut drain_barrier_state = DrainBarrierState::new();
+
     let mut next_stream_id = 1_u32;
 
     for step in 0..steps_per_seed {
-        // Choose which FSM domain to step on this tick (weighted across all 18 FSMs).
-        match rng.usize_range(18) {
+        // Choose which FSM domain to step on this tick (weighted across all 37 FSMs).
+        match rng.usize_range(34) {
             0 => {
                 // SandboxFsm
                 let tenant = u8::try_from(1 + rng.usize_range(2)).unwrap_or(1);
@@ -804,7 +849,7 @@ fn run_swarm_seed(seed: u64, steps_per_seed: usize) {
                     );
                 }
             }
-            _ => {
+            17 => {
                 // IdemSlotFsm + InFlightFetchFsm
                 let idem_ev = if (rng.next_u64() & 1) == 0 {
                     IdemSlotEvent::Commit
@@ -841,6 +886,546 @@ fn run_swarm_seed(seed: u64, steps_per_seed: usize) {
                     InFlightFetchPhase::SettledReady | InFlightFetchPhase::SettledFailed
                 ) {
                     fetch_state = InFlightFetchPhase::Pending;
+                }
+            }
+            18 => {
+                // UploadQueueFsm
+                let key = u8::try_from(1 + rng.usize_range(3)).unwrap_or(1);
+                let now_ms = u64::try_from(step).unwrap_or(0) * 10;
+                let ev = match rng.usize_range(6) {
+                    0 => UploadQueueEvent::Admit {
+                        now_ms,
+                        bytes: 4,
+                        ttl_ms: 20,
+                    },
+                    1 => UploadQueueEvent::Enqueue {
+                        now_ms,
+                        key,
+                        bytes: 4,
+                    },
+                    2 => UploadQueueEvent::ClaimNext,
+                    3 => UploadQueueEvent::Complete {
+                        key,
+                        succeeded: (rng.next_u64() & 1) == 0,
+                    },
+                    4 => UploadQueueEvent::SetWorkersAlive((rng.next_u64() & 1) == 0),
+                    _ => UploadQueueEvent::RequestShutdown,
+                };
+                drive_step::<UploadQueueFsm>(
+                    "UploadQueueFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut upload_q_state,
+                    &ev,
+                );
+                if upload_q_state.phase == mabox_core::fsm::checkpoint::UploadQueuePhase::ShutDown {
+                    upload_q_state = UploadQueueState::new(12, 3);
+                    upload_q_state.set_workers_alive(true);
+                }
+            }
+            19 => {
+                // VfsStagingFsm + WriteHandleFsm
+                let p1 = u8::try_from(1 + rng.usize_range(3)).unwrap_or(1);
+                let p2 = u8::try_from(1 + rng.usize_range(3)).unwrap_or(2);
+                let ev = match rng.usize_range(6) {
+                    0 => VfsStagingEvent::CommitWrite {
+                        path: p1,
+                        size_bytes: u64::try_from(2 + rng.usize_range(6)).unwrap_or(4),
+                        created_in_session: (rng.next_u64() & 1) == 0,
+                    },
+                    1 => VfsStagingEvent::DiscardOrDelete { path: p1 },
+                    2 => VfsStagingEvent::RenameStaged {
+                        src: p1,
+                        dst: p2,
+                        dst_remote_exists: (rng.next_u64() & 1) == 0,
+                    },
+                    3 => VfsStagingEvent::RenameRemote {
+                        src: p1,
+                        dst: p2,
+                        size_bytes: 4,
+                        dst_remote_exists: (rng.next_u64() & 1) == 0,
+                    },
+                    4 => VfsStagingEvent::AckFlushed {
+                        path: p1,
+                        captured_seq: staging_state.next_mutation_seq.saturating_sub(1),
+                    },
+                    _ => VfsStagingEvent::Rollback,
+                };
+                drive_step::<VfsStagingFsm>(
+                    "VfsStagingFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut staging_state,
+                    &ev,
+                );
+                let wh_ev = match rng.usize_range(4) {
+                    0 => WriteHandleEvent::Write,
+                    1 => WriteHandleEvent::MarkFailed,
+                    2 => WriteHandleEvent::Finalize {
+                        is_fenced_out: false,
+                    },
+                    _ => WriteHandleEvent::Finalize {
+                        is_fenced_out: true,
+                    },
+                };
+                drive_step::<WriteHandleFsm>(
+                    "WriteHandleFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut write_handle_state,
+                    &wh_ev,
+                );
+                if matches!(
+                    write_handle_state,
+                    WriteHandlePhase::Finalized | WriteHandlePhase::Aborted
+                ) {
+                    write_handle_state = WriteHandlePhase::Open;
+                }
+            }
+            20 => {
+                // GroupedResourcePoolFsm
+                let ev = if (rng.next_u64() & 1) == 0 {
+                    GroupedResourcePoolEvent::Allocate(1 + rng.usize_range(3))
+                } else {
+                    GroupedResourcePoolEvent::Release(vec![
+                        u8::try_from(rng.usize_range(4)).unwrap_or(0),
+                    ])
+                };
+                drive_step::<GroupedResourcePoolFsm>(
+                    "GroupedResourcePoolFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut grp_pool_state,
+                    &ev,
+                );
+            }
+            21 => {
+                // NetworkSlotPoolFsm + TapSlotSecurityFsm
+                let slot = u32::try_from(1 + rng.usize_range(3)).unwrap_or(1);
+                let ev = match rng.usize_range(9) {
+                    0 => NetworkSlotPoolEvent::ReserveReattached(slot),
+                    1 => NetworkSlotPoolEvent::PopReady,
+                    2 => NetworkSlotPoolEvent::AllocateCold,
+                    3 => NetworkSlotPoolEvent::ReleaseDirect(slot),
+                    4 => NetworkSlotPoolEvent::ReleaseToRecycle {
+                        slot,
+                        keep_for_pool: (rng.next_u64() & 1) == 0,
+                    },
+                    5 => NetworkSlotPoolEvent::BeginRecycle,
+                    6 => NetworkSlotPoolEvent::FinishRecycle {
+                        slot,
+                        ok: (rng.next_u64() & 1) == 0,
+                        below_target: (rng.next_u64() & 2) == 0,
+                    },
+                    7 => NetworkSlotPoolEvent::BeginPrewarm { target: 2 },
+                    _ => NetworkSlotPoolEvent::FinishPrewarm {
+                        slot,
+                        ok: (rng.next_u64() & 1) == 0,
+                    },
+                };
+                drive_step::<NetworkSlotPoolFsm>(
+                    "NetworkSlotPoolFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut net_pool_state,
+                    &ev,
+                );
+
+                let sec_ev = match rng.usize_range(8) {
+                    0 => TapSlotSecurityEvent::BeginAcquire,
+                    1 => TapSlotSecurityEvent::MarkCustomFirewall,
+                    2 => TapSlotSecurityEvent::MarkFenced {
+                        uses_netns_host_table: (rng.next_u64() & 1) == 0,
+                    },
+                    3 => TapSlotSecurityEvent::MarkUnfenced {
+                        custom_firewall: (rng.next_u64() & 1) == 0,
+                    },
+                    4 => TapSlotSecurityEvent::ReleaseForSanitize,
+                    5 => TapSlotSecurityEvent::CompleteFirewallReset {
+                        ok: (rng.next_u64() & 1) == 0,
+                    },
+                    6 => TapSlotSecurityEvent::CompleteUnfence {
+                        ok: (rng.next_u64() & 1) == 0,
+                    },
+                    _ => TapSlotSecurityEvent::FinishSanitize {
+                        kernel_healthy: (rng.next_u64() & 1) == 0,
+                        can_recycle_into_pool: (rng.next_u64() & 2) == 0,
+                    },
+                };
+                drive_step::<TapSlotSecurityFsm>(
+                    "TapSlotSecurityFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut tap_sec_state,
+                    &sec_ev,
+                );
+                if tap_sec_state == TapSlotSecurityPhase::Destroyed {
+                    tap_sec_state = TapSlotSecurityPhase::CleanReady;
+                }
+            }
+            22 => {
+                // DormantLifecycleFsm
+                let cur = dormant_state.fence_token;
+                let ev = match rng.usize_range(7) {
+                    0 => DormantLifecycleEvent::CheckAccess { fence_token: cur },
+                    1 => DormantLifecycleEvent::BeginWake {
+                        expected_fence_token: cur,
+                    },
+                    2 => DormantLifecycleEvent::FinishWake {
+                        new_fence_token: cur.saturating_add(1),
+                    },
+                    3 => DormantLifecycleEvent::AbortWake,
+                    4 => DormantLifecycleEvent::MarkPaused,
+                    5 => DormantLifecycleEvent::MarkResumed {
+                        new_fence_token: cur.saturating_add(1),
+                    },
+                    _ => DormantLifecycleEvent::EnterDormant {
+                        new_fence_token: cur.saturating_add(u64::from((rng.next_u64() & 1) == 0)),
+                        has_background_processes: (rng.next_u64() & 2) == 0,
+                    },
+                };
+                drive_step::<DormantLifecycleFsm>(
+                    "DormantLifecycleFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut dormant_state,
+                    &ev,
+                );
+            }
+            23 => {
+                // ShimLifecycleFsm
+                let cur = shim_state.fence;
+                let ev = match rng.usize_range(6) {
+                    0 => ShimLifecycleEvent::Handshake {
+                        sandbox_matches: (rng.next_u64() & 1) == 0,
+                        expected_generation: cur.generation,
+                        expected_fence_token: cur.fence_token,
+                    },
+                    1 => ShimLifecycleEvent::UpdateFence {
+                        generation: cur.generation.saturating_add(u64::from(rng.one_in(2))),
+                        fence_token: cur.fence_token.saturating_add(1),
+                        next_phase: if (rng.next_u64() & 1) == 0 {
+                            PureShimState::Running
+                        } else {
+                            PureShimState::Paused
+                        },
+                    },
+                    2 => ShimLifecycleEvent::Pause,
+                    3 => ShimLifecycleEvent::Resume,
+                    4 => ShimLifecycleEvent::Detach,
+                    _ => ShimLifecycleEvent::Destroy,
+                };
+                drive_step::<ShimLifecycleFsm>(
+                    "ShimLifecycleFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut shim_state,
+                    &ev,
+                );
+                if shim_state.phase == PureShimState::Stopped {
+                    shim_state = ShimLifecycleState::new(
+                        PureShimState::Running,
+                        FenceStamp::new(cur.generation.saturating_add(1), 1),
+                    );
+                }
+            }
+            24 => {
+                // LiveExecStreamFsm + RelaySlotFsm
+                let exec_ev = if rng.one_in(4) {
+                    LiveExecStreamEvent::MarkFinished
+                } else {
+                    LiveExecStreamEvent::PushChunk {
+                        len: 1 + rng.usize_range(6),
+                    }
+                };
+                drive_step::<LiveExecStreamFsm>(
+                    "LiveExecStreamFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut live_exec_state,
+                    &exec_ev,
+                );
+                if live_exec_state.is_completed() {
+                    live_exec_state = LiveExecStreamBudgetState::new(16);
+                }
+
+                let relay_ev = match rng.usize_range(3) {
+                    0 => RelaySlotEvent::DrainByWorker,
+                    1 => RelaySlotEvent::Complete,
+                    _ => RelaySlotEvent::CancelOrTimeout,
+                };
+                drive_step::<RelaySlotFsm>(
+                    "RelaySlotFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut relay_slot_state,
+                    &relay_ev,
+                );
+                if matches!(
+                    relay_slot_state,
+                    RelaySlotPhase::Completed | RelaySlotPhase::Cancelled
+                ) {
+                    relay_slot_state = RelaySlotPhase::QueuedOnNode;
+                }
+            }
+            25 => {
+                // GuestServiceProcessFsm
+                let pid = u32::try_from(1 + rng.usize_range(3)).unwrap_or(1);
+                let ev = match rng.usize_range(5) {
+                    0 => GuestServiceProcessEvent::BeginStart,
+                    1 => GuestServiceProcessEvent::AbortStart,
+                    2 => GuestServiceProcessEvent::MarkStarted {
+                        pid,
+                        started_unix_ms: u64::try_from(step).unwrap_or(0),
+                    },
+                    3 => GuestServiceProcessEvent::RequestStop,
+                    _ => GuestServiceProcessEvent::RecordExit {
+                        pid,
+                        exit_code: if (rng.next_u64() & 1) == 0 {
+                            Some(137)
+                        } else {
+                            Some(0)
+                        },
+                        exited_unix_ms: u64::try_from(step).unwrap_or(0) + 1,
+                    },
+                };
+                drive_step::<GuestServiceProcessFsm>(
+                    "GuestServiceProcessFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut guest_svc_state,
+                    &ev,
+                );
+            }
+            26 => {
+                // RuntimeInstanceLifecycleFsm
+                let ev = match rng.usize_range(4) {
+                    0 => RuntimeInstanceEvent::FenceEgress {
+                        host_fence_ok: (rng.next_u64() & 1) == 0,
+                    },
+                    1 => RuntimeInstanceEvent::Pause {
+                        host_fence_ok: (rng.next_u64() & 1) == 0,
+                        runtime_pause_ok: (rng.next_u64() & 2) == 0,
+                    },
+                    2 => RuntimeInstanceEvent::Resume {
+                        runtime_resume_ok: (rng.next_u64() & 1) == 0,
+                        host_unfence_ok: (rng.next_u64() & 2) == 0,
+                    },
+                    _ => RuntimeInstanceEvent::Destroy,
+                };
+                drive_step::<RuntimeInstanceLifecycleFsm>(
+                    "RuntimeInstanceLifecycleFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut rt_inst_state,
+                    &ev,
+                );
+                if rt_inst_state.is_destroyed() {
+                    rt_inst_state = RuntimeInstancePhase::RunningOpen;
+                }
+            }
+            27 => {
+                // PreemptionLatchFsm
+                let prev = preempt_state;
+                let now_ms = u64::try_from(step * 3).unwrap_or(0);
+                let ev = match rng.usize_range(3) {
+                    0 => PreemptionLatchEvent::BeginPoll { now_ms },
+                    1 => PreemptionLatchEvent::ObserveSignal {
+                        severity: match rng.usize_range(3) {
+                            0 => PreemptionSeverity::None,
+                            1 => PreemptionSeverity::RebalanceRecommended,
+                            _ => PreemptionSeverity::Imminent,
+                        },
+                    },
+                    _ => PreemptionLatchEvent::CompleteNetworkSweep { now_ms },
+                };
+                drive_step::<PreemptionLatchFsm>(
+                    "PreemptionLatchFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut preempt_state,
+                    &ev,
+                );
+                assert!(
+                    preempt_state.severity >= prev.severity,
+                    "PreemptionLatchFsm severity regressed at seed={seed} step={step}"
+                );
+                assert!(
+                    preempt_state.last_network_poll_ms >= prev.last_network_poll_ms,
+                    "PreemptionLatchFsm network poll timestamp regressed at seed={seed} step={step}"
+                );
+                if prev.severity == PreemptionSeverity::Imminent {
+                    assert_eq!(
+                        preempt_state, prev,
+                        "PreemptionLatchFsm Imminent must be strictly absorbing"
+                    );
+                    if rng.one_in(4) {
+                        preempt_state = PreemptionLatchState::new(10);
+                    }
+                }
+            }
+            28 => {
+                // CommitWaiterFsm
+                let ev = match rng.usize_range(3) {
+                    0 => CommitWaiterEvent::CompleteOk,
+                    1 => CommitWaiterEvent::CompleteErr,
+                    _ => CommitWaiterEvent::AbortOnShutdownOrDrop,
+                };
+                drive_step::<CommitWaiterFsm>(
+                    "CommitWaiterFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut commit_waiter_state,
+                    &ev,
+                );
+                if commit_waiter_state.is_settled() && rng.one_in(3) {
+                    commit_waiter_state = CommitWaiterPhase::Pending;
+                }
+            }
+            29 => {
+                // SchemaLedgerFsm
+                let version = u32::try_from(rng.usize_range(6)).unwrap_or(0);
+                let ev = if (rng.next_u64() & 1) == 0 {
+                    SchemaLedgerEvent::ObserveApplied {
+                        version,
+                        known_in_catalog: (rng.next_u64() & 2) == 0,
+                        checksum_matches: (rng.next_u64() & 4) == 0,
+                    }
+                } else {
+                    SchemaLedgerEvent::ApplyPending { version }
+                };
+                drive_step::<SchemaLedgerFsm>(
+                    "SchemaLedgerFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut schema_ledger_state,
+                    &ev,
+                );
+                if schema_ledger_state.max_applied == 4 && rng.one_in(4) {
+                    schema_ledger_state = SchemaLedgerState::new(1, 4);
+                }
+            }
+            30 => {
+                // TokenBucketFsm (verify monotonic last_ms across jittered timestamps; Bug #30)
+                let prev = rate_limit_state;
+                let now_ms = u64::try_from(step * 40).unwrap_or(0);
+                let jittered = if rng.one_in(4) {
+                    now_ms.saturating_sub(5)
+                } else {
+                    now_ms
+                };
+                let ev = TokenBucketEvent::Consume { now_ms: jittered };
+                drive_step::<TokenBucketFsm>(
+                    "TokenBucketFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut rate_limit_state,
+                    &ev,
+                );
+                assert!(
+                    rate_limit_state.last_ms >= prev.last_ms,
+                    "TokenBucketFsm last_ms regressed at seed={seed} step={step}"
+                );
+            }
+            31 => {
+                // TenantKeepAlivePoolFsm
+                let tenant = u8::try_from(1 + rng.usize_range(2)).unwrap_or(1);
+                let sb = u8::try_from(1 + rng.usize_range(2)).unwrap_or(1);
+                let key = KeepAlivePoolKey::new(tenant, 1_u8, sb);
+                let now_ms = u64::try_from(step * 3).unwrap_or(0);
+                let conn_id = u8::try_from((step % 250) + 1).unwrap_or(1);
+                let ev = match rng.usize_range(5) {
+                    0 => TenantKeepAlivePoolEvent::Checkin {
+                        key,
+                        conn_id,
+                        now_ms,
+                    },
+                    1 => TenantKeepAlivePoolEvent::Checkout { key, now_ms },
+                    2 => TenantKeepAlivePoolEvent::MarkDraining { sandbox_id: sb },
+                    3 => TenantKeepAlivePoolEvent::ClearDraining { sandbox_id: sb },
+                    _ => TenantKeepAlivePoolEvent::EvictSandbox { sandbox_id: sb },
+                };
+                drive_step::<TenantKeepAlivePoolFsm<u8, u8>>(
+                    "TenantKeepAlivePoolFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut ka_pool_state,
+                    &ev,
+                );
+            }
+            32 => {
+                // MuxStreamFlowFsm
+                let ev = match rng.usize_range(6) {
+                    0 => MuxStreamFlowEvent::InboundData {
+                        len: u32::try_from(1 + rng.usize_range(10)).unwrap_or(1),
+                    },
+                    1 => MuxStreamFlowEvent::InboundDelivered {
+                        len: u32::try_from(rng.usize_range(6)).unwrap_or(0),
+                        threshold: 4,
+                    },
+                    2 => MuxStreamFlowEvent::PeerWindowUpdate {
+                        delta: u32::try_from(rng.usize_range(20)).unwrap_or(0),
+                    },
+                    3 => MuxStreamFlowEvent::TakeSendCredit {
+                        wanted: u32::try_from(1 + rng.usize_range(8)).unwrap_or(1),
+                        max_payload: 4,
+                    },
+                    4 => MuxStreamFlowEvent::MarkClosed,
+                    _ => MuxStreamFlowEvent::CloseHalf,
+                };
+                drive_step::<MuxStreamFlowFsm>(
+                    "MuxStreamFlowFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut mux_flow_state,
+                    &ev,
+                );
+                if mux_flow_state.active_halves == 0 && rng.one_in(2) {
+                    mux_flow_state = MuxStreamFlowState::new(8, 16);
+                }
+            }
+            _ => {
+                // DrainBarrierFsm
+                let prev = drain_barrier_state;
+                let ev = match rng.usize_range(3) {
+                    0 => DrainBarrierEvent::Enter,
+                    1 => DrainBarrierEvent::Leave,
+                    _ => DrainBarrierEvent::BeginDrain,
+                };
+                drive_step::<DrainBarrierFsm>(
+                    "DrainBarrierFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut drain_barrier_state,
+                    &ev,
+                );
+                if prev.draining {
+                    assert!(
+                        drain_barrier_state.draining,
+                        "DrainBarrierFsm draining bit must be monotonic"
+                    );
+                    if drain_barrier_state.is_drained() && rng.one_in(3) {
+                        drain_barrier_state = DrainBarrierState::new();
+                    }
                 }
             }
         }
@@ -905,5 +1490,37 @@ fn dst_swarm_negative_fault_injection_detects_corrupted_state() {
     assert_eq!(
         OciPathContainmentFsm::check_invariants(&bad_oci),
         Err("SymlinkDepthBounded")
+    );
+
+    let mut bad_uq = UploadQueueState::<u8>::new(10, 2);
+    bad_uq.reserved_bytes = 5;
+    assert_eq!(
+        UploadQueueFsm::check_invariants(&bad_uq),
+        Err("ExactReservationAccounting")
+    );
+
+    let mut bad_stage = VfsStagingState::<u8, u8>::new(10, 2);
+    bad_stage.staged_bytes = 7;
+    assert_eq!(
+        VfsStagingFsm::check_invariants(&bad_stage),
+        Err("ExactStagedBytesAccounting")
+    );
+
+    let mut bad_net = NetworkSlotPoolState::new(2);
+    bad_net
+        .slots
+        .insert(9, mabox_core::fsm::node::NetworkSlotPhase::InUse);
+    assert_eq!(
+        NetworkSlotPoolFsm::check_invariants(&bad_net),
+        Err("SlotBoundsRespected")
+    );
+
+    assert_eq!(
+        GuestServiceProcessFsm::check_invariants(&GuestServiceProcessState::Running {
+            pid: 0,
+            started_unix_ms: 1,
+            stop_requested: false,
+        }),
+        Err("NonZeroServicePid")
     );
 }

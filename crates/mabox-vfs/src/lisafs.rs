@@ -104,9 +104,14 @@ pub fn read_lisafs_message_opt<R: Read>(reader: &mut R) -> io::Result<Option<Lis
             format!("lisafs payload {len} exceeds max {MAX_LISAFS_MESSAGE_BYTES}"),
         ));
     }
-    let mut payload = vec![0_u8; len];
-    if !payload.is_empty() {
-        reader.read_exact(&mut payload)?;
+    let mut payload = Vec::with_capacity(len.min(64 * 1024));
+    let mut remaining = len;
+    let mut scratch = [0_u8; 16 * 1024];
+    while remaining > 0 {
+        let want = remaining.min(scratch.len());
+        reader.read_exact(&mut scratch[..want])?;
+        payload.extend_from_slice(&scratch[..want]);
+        remaining -= want;
     }
     Ok(Some(LisafsMessage { msg_id, payload }))
 }
@@ -119,6 +124,10 @@ struct LisafsCursor<'a> {
 impl<'a> LisafsCursor<'a> {
     const fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
+    }
+
+    const fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
     }
 
     fn read_u16(&mut self) -> Result<u16, i32> {
@@ -353,10 +362,20 @@ impl LisafsSession {
         let mut cur = LisafsCursor::new(payload);
         let dir_fd = cur.read_u64()?;
         let count = cur.read_u16()? as usize;
-        let mut current_ino = self.resolve_control_ino(dir_fd)?;
-        let mut walked = Vec::with_capacity(count);
+        // Each wire string has at least a 4-byte length prefix; reject impossible
+        // counts and parse ALL component names before allocating any control FDs
+        // so malformed multi-component WALK frames never leak `control_fds`.
+        if count > cur.remaining() / 4 {
+            return Err(posix_errno::EINVAL);
+        }
+        let mut names = Vec::with_capacity(count.min(256));
         for _ in 0..count {
-            let name = cur.read_str()?;
+            names.push(cur.read_str()?);
+        }
+        let mut current_ino = self.resolve_control_ino(dir_fd)?;
+        let max_entries = MAX_LISAFS_MESSAGE_BYTES.saturating_sub(2) / 40;
+        let mut walked = Vec::with_capacity(names.len().min(max_entries).min(256));
+        for name in names.into_iter().take(max_entries) {
             match self.engine.lookup(current_ino, &name) {
                 Ok(attr) => {
                     current_ino = attr.ino;
@@ -371,7 +390,7 @@ impl LisafsSession {
                 }
             }
         }
-        let mut out = Vec::with_capacity(4 + walked.len() * 40);
+        let mut out = Vec::with_capacity(2 + walked.len() * 40);
         let walked_len = u16::try_from(walked.len()).unwrap_or(u16::MAX);
         out.extend_from_slice(&walked_len.to_le_bytes());
         for (fd, attr) in walked {
@@ -384,10 +403,17 @@ impl LisafsSession {
         let mut cur = LisafsCursor::new(payload);
         let dir_fd = cur.read_u64()?;
         let count = cur.read_u16()? as usize;
-        let mut current_ino = self.resolve_control_ino(dir_fd)?;
-        let mut stats = Vec::with_capacity(count);
+        if count > cur.remaining() / 4 {
+            return Err(posix_errno::EINVAL);
+        }
+        let mut names = Vec::with_capacity(count.min(256));
         for _ in 0..count {
-            let name = cur.read_str()?;
+            names.push(cur.read_str()?);
+        }
+        let mut current_ino = self.resolve_control_ino(dir_fd)?;
+        let max_entries = MAX_LISAFS_MESSAGE_BYTES.saturating_sub(2) / 32;
+        let mut stats = Vec::with_capacity(names.len().min(max_entries).min(256));
+        for name in names.into_iter().take(max_entries) {
             match self.engine.lookup(current_ino, &name) {
                 Ok(attr) => {
                     current_ino = attr.ino;
@@ -401,7 +427,7 @@ impl LisafsSession {
                 }
             }
         }
-        let mut out = Vec::with_capacity(4 + stats.len() * 32);
+        let mut out = Vec::with_capacity(2 + stats.len() * 32);
         let n = u16::try_from(stats.len()).unwrap_or(u16::MAX);
         out.extend_from_slice(&n.to_le_bytes());
         for attr in stats {
@@ -459,8 +485,14 @@ impl LisafsSession {
     fn handle_close(&self, payload: &[u8]) -> Result<Vec<u8>, i32> {
         let mut cur = LisafsCursor::new(payload);
         let count = cur.read_u32()? as usize;
+        if count > cur.remaining() / 8 {
+            return Err(posix_errno::EINVAL);
+        }
+        let mut fds = Vec::with_capacity(count.min(256));
         for _ in 0..count {
-            let fd = cur.read_u64()?;
+            fds.push(cur.read_u64()?);
+        }
+        for fd in fds {
             let open_fh = self
                 .open_fds
                 .lock()
@@ -506,7 +538,10 @@ impl LisafsSession {
         let mut cur = LisafsCursor::new(payload);
         let fd = cur.read_u64()?;
         let offset = cur.read_u64()?;
-        let count = cur.read_u32()? as usize;
+        // Cap reads so the framed PREAD reply (`4 + data.len()`) never exceeds
+        // `MAX_LISAFS_MESSAGE_BYTES` (valid POSIX short read, bounded host RAM).
+        let max_read = MAX_LISAFS_MESSAGE_BYTES.saturating_sub(4);
+        let count = (cur.read_u32()? as usize).min(max_read);
         let fh = self.resolve_open_fh(fd)?;
         let data = self
             .engine
@@ -579,16 +614,22 @@ impl LisafsSession {
         let _count = cur.read_u32()?;
         let dir_ino = self.resolve_control_ino(dir_fd)?;
         let entries = self.engine.readdir(dir_ino).map_err(|err| err.errno())?;
-        let mut out = Vec::with_capacity(4 + entries.len() * 24);
-        let n = u32::try_from(entries.len()).unwrap_or(u32::MAX);
-        out.extend_from_slice(&n.to_le_bytes());
+        let mut out = Vec::with_capacity(4 + entries.len().min(256) * 24);
+        out.extend_from_slice(&0_u32.to_le_bytes());
+        let mut written: u32 = 0;
         for entry in entries {
+            let entry_wire_len = 8 + 1 + 4 + entry.name.len();
+            if out.len().saturating_add(entry_wire_len) > MAX_LISAFS_MESSAGE_BYTES {
+                break;
+            }
             out.extend_from_slice(&entry.ino.to_le_bytes());
             // Linux dirent64 d_type: DT_DIR = 4, DT_REG = 8.
             let d_type: u8 = if entry.is_dir { 4 } else { 8 };
             out.push(d_type);
             push_str(&mut out, &entry.name);
+            written = written.saturating_add(1);
         }
+        out[0..4].copy_from_slice(&written.to_le_bytes());
         Ok(out)
     }
 }
@@ -901,6 +942,107 @@ mod tests {
         drop(client);
         drop(server);
         assert!(!sock_path.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lisafs_malformed_walk_leaks_zero_control_fds_and_pread_caps_reply_size() {
+        let root =
+            std::env::temp_dir().join(format!("mabox-lisafs-bughunt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Arc::new(InMemoryObjectStore::new("https://oss.example.com", "b"));
+        store.seed_object("dir/file.txt", b"hello");
+        // Seed an object larger than MAX_LISAFS_MESSAGE_BYTES (2 MiB + 16 KiB).
+        store.seed_object(
+            "large.bin",
+            vec![0x55_u8; MAX_LISAFS_MESSAGE_BYTES + 16 * 1024],
+        );
+        let cache =
+            Arc::new(TenantReadCache::new(VfsCacheConfig::new(root.join("cache"))).unwrap());
+        let engine = Arc::new(
+            MaboxVfsEngine::new(
+                VfsEngineOptions::new(
+                    "b",
+                    "tenant-1",
+                    "/mnt/b",
+                    root.join("stage"),
+                    1,
+                    ObjectStoreMountConfig {
+                        endpoint: "https://oss.example.com".to_owned(),
+                        bucket: "b".to_owned(),
+                        ..ObjectStoreMountConfig::default()
+                    },
+                ),
+                store,
+                cache,
+            )
+            .unwrap(),
+        );
+        let session = LisafsSession::new(engine);
+        let (mount_id, mount_resp) = session.dispatch(msg_id::MOUNT, &[]);
+        assert_eq!(mount_id, msg_id::MOUNT);
+        let root_fd = u64::from_le_bytes(mount_resp[0..8].try_into().unwrap());
+        let fds_before = session
+            .control_fds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+
+        // Bug #8b: malformed 2-component WALK where component 0 ("dir") succeeds and component 1
+        // is truncated/missing MUST NOT leak the control FD allocated for "dir"!
+        let mut bad_walk = Vec::new();
+        bad_walk.extend_from_slice(&root_fd.to_le_bytes());
+        bad_walk.extend_from_slice(&2_u16.to_le_bytes());
+        bad_walk.extend_from_slice(&3_u32.to_le_bytes());
+        bad_walk.extend_from_slice(b"dir");
+        // Component 1 intentionally omitted -> EINVAL!
+        let (walk_id, _) = session.dispatch(msg_id::WALK, &bad_walk);
+        assert_eq!(walk_id, msg_id::ERROR);
+        let fds_after = session
+            .control_fds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        assert_eq!(
+            fds_after,
+            fds_before,
+            "malformed WALK leaked {} control_fds!",
+            fds_after.saturating_sub(fds_before)
+        );
+
+        // Bug #8c: PREAD requesting u32::MAX bytes on a >2 MiB file MUST return a POSIX short
+        // read <= MAX_LISAFS_MESSAGE_BYTES - 4 so write_lisafs_message always succeeds!
+        let mut walk_large = Vec::new();
+        walk_large.extend_from_slice(&root_fd.to_le_bytes());
+        walk_large.extend_from_slice(&1_u16.to_le_bytes());
+        walk_large.extend_from_slice(&9_u32.to_le_bytes());
+        walk_large.extend_from_slice(b"large.bin");
+        let (wl_id, wl_resp) = session.dispatch(msg_id::WALK, &walk_large);
+        assert_eq!(wl_id, msg_id::WALK);
+        let large_ctrl_fd = u64::from_le_bytes(wl_resp[2..10].try_into().unwrap());
+
+        let mut open_req = Vec::new();
+        open_req.extend_from_slice(&large_ctrl_fd.to_le_bytes());
+        open_req.extend_from_slice(&0_u32.to_le_bytes()); // O_RDONLY
+        let (open_msg_id, open_resp) = session.dispatch(msg_id::OPEN_AT, &open_req);
+        assert_eq!(open_msg_id, msg_id::OPEN_AT);
+        let open_fd = u64::from_le_bytes(open_resp[0..8].try_into().unwrap());
+
+        let mut pread_req = Vec::new();
+        pread_req.extend_from_slice(&open_fd.to_le_bytes());
+        pread_req.extend_from_slice(&0_u64.to_le_bytes());
+        pread_req.extend_from_slice(&u32::MAX.to_le_bytes());
+        let (pread_id, pread_resp) = session.dispatch(msg_id::PREAD, &pread_req);
+        assert_eq!(pread_id, msg_id::PREAD);
+        assert!(
+            pread_resp.len() <= MAX_LISAFS_MESSAGE_BYTES,
+            "PREAD reply {} bytes exceeds MAX_LISAFS_MESSAGE_BYTES ({MAX_LISAFS_MESSAGE_BYTES}) and would break wire framing!",
+            pread_resp.len()
+        );
+        let mut wire = Vec::new();
+        write_lisafs_message(&mut wire, pread_id, &pread_resp)
+            .expect("PREAD reply must always fit in a valid lisafs wire frame");
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

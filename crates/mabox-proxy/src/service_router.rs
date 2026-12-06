@@ -22,7 +22,7 @@
 //!    strictly by `(tenant, revision_id, sandbox_id)` so connections can never
 //!    leak across tenant or revision boundaries.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -46,6 +46,9 @@ pub const DEFAULT_SERVICE_ROUTE_CACHE_CAPACITY: usize = 16_384;
 pub const DEFAULT_MAX_IDLE_PER_REPLICA: usize = 16;
 /// Default maximum idle age for pooled upstream Keep-Alive connections.
 pub const DEFAULT_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Default TTL for per-replica draining tombstones retained in [`ServiceRouter`]
+/// before reaping `draining`, `pool`'s draining set, and zero-count `inflight` entries.
+pub const DEFAULT_DRAINING_TOMBSTONE_TTL: Duration = Duration::from_secs(300);
 
 /// Wire representation of `ServiceTrafficTarget` returned by `mabox-control`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -201,22 +204,33 @@ impl TenantPoolKey {
     }
 }
 
-struct IdlePoolEntry<S> {
-    stream: S,
-    parked_at: Instant,
+struct PoolInner<S> {
+    /// Authoritative pure Sans-I/O tenant-scoped idle pool & drain registry
+    /// (`mabox_core::fsm::service::TenantKeepAlivePoolFsm`).
+    fsm: mabox_core::fsm::service::TenantKeepAlivePoolState<String, u64>,
+    streams: HashMap<u64, S>,
+    next_conn_id: u64,
+    epoch: Instant,
 }
 
-struct PoolInner<S> {
-    buckets: HashMap<TenantPoolKey, VecDeque<IdlePoolEntry<S>>>,
-    draining: HashSet<String>,
+impl<S> PoolInner<S> {
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+}
+
+fn to_fsm_pool_key(key: &TenantPoolKey) -> mabox_core::fsm::service::KeepAlivePoolKey<String> {
+    mabox_core::fsm::service::KeepAlivePoolKey::new(
+        key.tenant.clone(),
+        key.revision_id.clone(),
+        key.sandbox_id.clone(),
+    )
 }
 
 /// Generic upstream Keep-Alive connection pool keyed strictly by
 /// [`TenantPoolKey`] (`(tenant, revision_id, sandbox_id)`), with instant
 /// per-sandbox eviction on `FRAME_REPLICA_DRAINING`.
 pub struct TenantKeepAlivePool<S> {
-    max_idle_per_key: usize,
-    idle_timeout: Duration,
     inner: Mutex<PoolInner<S>>,
 }
 
@@ -230,12 +244,16 @@ impl<S> TenantKeepAlivePool<S> {
     /// Creates a tenant-scoped Keep-Alive pool with per-replica idle limit and TTL.
     #[must_use]
     pub fn new(max_idle_per_key: usize, idle_timeout: Duration) -> Self {
+        let idle_timeout_ms = u64::try_from(idle_timeout.as_millis()).unwrap_or(u64::MAX);
         Self {
-            max_idle_per_key: max_idle_per_key.max(1),
-            idle_timeout,
             inner: Mutex::new(PoolInner {
-                buckets: HashMap::new(),
-                draining: HashSet::new(),
+                fsm: mabox_core::fsm::service::TenantKeepAlivePoolState::new(
+                    max_idle_per_key,
+                    idle_timeout_ms,
+                ),
+                streams: HashMap::new(),
+                next_conn_id: 1,
+                epoch: Instant::now(),
             }),
         }
     }
@@ -244,21 +262,13 @@ impl<S> TenantKeepAlivePool<S> {
     #[must_use]
     pub fn checkout(&self, key: &TenantPoolKey) -> Option<S> {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.draining.contains(&key.sandbox_id) {
-            return None;
+        let now_ms = guard.now_ms();
+        let fsm_key = to_fsm_pool_key(key);
+        let (selected, expired) = guard.fsm.checkout(&fsm_key, now_ms);
+        for id in expired {
+            guard.streams.remove(&id);
         }
-        let queue = guard.buckets.get_mut(key)?;
-        let now = Instant::now();
-        while let Some(entry) = queue.pop_back() {
-            if now.duration_since(entry.parked_at) <= self.idle_timeout {
-                if queue.is_empty() {
-                    guard.buckets.remove(key);
-                }
-                return Some(entry.stream);
-            }
-        }
-        guard.buckets.remove(key);
-        None
+        selected.and_then(|id| guard.streams.remove(&id))
     }
 
     /// Returns a healthy Keep-Alive connection to its tenant-scoped bucket.
@@ -266,63 +276,56 @@ impl<S> TenantKeepAlivePool<S> {
     /// oldest idle connection when the per-replica cap is exceeded.
     pub fn checkin(&self, key: TenantPoolKey, stream: S) {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.draining.contains(&key.sandbox_id) {
-            return;
+        let now_ms = guard.now_ms();
+        let conn_id = guard.next_conn_id;
+        guard.next_conn_id = guard.next_conn_id.wrapping_add(1);
+        let fsm_key = mabox_core::fsm::service::KeepAlivePoolKey::new(
+            key.tenant,
+            key.revision_id,
+            key.sandbox_id,
+        );
+        let (accepted, dropped) = guard.fsm.checkin(fsm_key, conn_id, now_ms);
+        for id in dropped {
+            guard.streams.remove(&id);
         }
-        let queue = guard.buckets.entry(key).or_default();
-        while queue.len() >= self.max_idle_per_key {
-            queue.pop_front();
+        if accepted {
+            guard.streams.insert(conn_id, stream);
         }
-        queue.push_back(IdlePoolEntry {
-            stream,
-            parked_at: Instant::now(),
-        });
     }
 
     /// Marks `sandbox_id` draining (rejecting any subsequent checkins/checkouts)
     /// and immediately evicts all currently parked idle connections for it.
     pub fn mark_draining(&self, sandbox_id: &str) -> usize {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.draining.insert(sandbox_id.to_owned());
-        let mut evicted = 0_usize;
-        guard.buckets.retain(|key, queue| {
-            if key.sandbox_id == sandbox_id {
-                evicted = evicted.saturating_add(queue.len());
-                false
-            } else {
-                true
-            }
-        });
-        evicted
+        let evicted = guard.fsm.mark_draining(sandbox_id.to_owned());
+        for id in &evicted {
+            guard.streams.remove(id);
+        }
+        evicted.len()
     }
 
     /// Clears a draining mark on `sandbox_id`.
     pub fn clear_draining(&self, sandbox_id: &str) {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.draining.remove(sandbox_id);
+        guard.fsm.clear_draining(&sandbox_id.to_owned());
     }
 
     /// Immediately evicts and drops all idle connections belonging to `sandbox_id`
     /// (called upon receiving `FRAME_REPLICA_DRAINING` from a worker).
     pub fn evict_sandbox(&self, sandbox_id: &str) -> usize {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut evicted = 0_usize;
-        guard.buckets.retain(|key, queue| {
-            if key.sandbox_id == sandbox_id {
-                evicted = evicted.saturating_add(queue.len());
-                false
-            } else {
-                true
-            }
-        });
-        evicted
+        let evicted = guard.fsm.evict_sandbox(&sandbox_id.to_owned());
+        for id in &evicted {
+            guard.streams.remove(id);
+        }
+        evicted.len()
     }
 
     /// Total number of currently parked idle connections across all tenants.
     #[must_use]
     pub fn idle_count(&self) -> usize {
         let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.buckets.values().map(VecDeque::len).sum()
+        guard.fsm.idle_count()
     }
 }
 
@@ -397,22 +400,89 @@ impl ServiceRouter {
     /// `FRAME_REPLICA_DRAINING` from `EdgeTunnelRegistry`) and immediately
     /// evicts all parked Keep-Alive connections to that sandbox.
     pub fn mark_replica_draining(&self, sandbox_id: &str) -> usize {
+        let _ = self.prune_expired_draining(DEFAULT_DRAINING_TOMBSTONE_TTL);
         self.draining
             .pin()
             .insert(sandbox_id.to_owned(), Instant::now());
         self.pool.mark_draining(sandbox_id)
     }
 
-    /// Returns `true` if `sandbox_id` was marked draining locally.
+    /// Returns `true` if `sandbox_id` was marked draining locally within
+    /// [`DEFAULT_DRAINING_TOMBSTONE_TTL`].
     #[must_use]
     pub fn is_replica_draining(&self, sandbox_id: &str) -> bool {
-        self.draining.pin().contains_key(sandbox_id)
+        self.draining
+            .pin()
+            .get(sandbox_id)
+            .is_some_and(|marked_at| marked_at.elapsed() < DEFAULT_DRAINING_TOMBSTONE_TTL)
     }
 
-    /// Clears a drain mark for `sandbox_id`.
+    /// Clears a drain mark for `sandbox_id` and reclaims any zero-count idle
+    /// `inflight` entry when no active lease holds a reference.
     pub fn clear_replica_draining(&self, sandbox_id: &str) {
         self.draining.pin().remove(sandbox_id);
         self.pool.clear_draining(sandbox_id);
+        let _ = self
+            .inflight
+            .pin()
+            .compute(sandbox_id.to_owned(), |entry| match entry {
+                Some((_, counter))
+                    if counter.load(Ordering::Acquire) == 0 && Arc::strong_count(counter) == 1 =>
+                {
+                    papaya::Operation::Remove
+                }
+                _ => papaya::Operation::Abort(()),
+            });
+    }
+
+    /// Reaps draining replica tombstones older than `max_age` from `draining`,
+    /// `pool`'s draining set, and zero-count unreferenced `inflight` entries so
+    /// long-running Serverless Edge proxies stay bounded across ephemeral replicas.
+    pub fn prune_expired_draining(&self, max_age: Duration) -> usize {
+        let draining_guard = self.draining.pin();
+        let expired: Vec<String> = draining_guard
+            .iter()
+            .filter(|(_, marked_at)| marked_at.elapsed() >= max_age)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let inflight_guard = self.inflight.pin();
+        let mut pruned = 0;
+        for id in expired {
+            if matches!(
+                draining_guard.compute(id.clone(), |entry| match entry {
+                    Some((_, marked_at)) if marked_at.elapsed() >= max_age => {
+                        papaya::Operation::Remove
+                    }
+                    _ => papaya::Operation::Abort(()),
+                }),
+                papaya::Compute::Removed(_, _)
+            ) {
+                self.pool.clear_draining(&id);
+                let _ = inflight_guard.compute(id, |entry| match entry {
+                    Some((_, counter))
+                        if counter.load(Ordering::Acquire) == 0
+                            && Arc::strong_count(counter) == 1 =>
+                    {
+                        papaya::Operation::Remove
+                    }
+                    _ => papaya::Operation::Abort(()),
+                });
+                pruned += 1;
+            }
+        }
+        pruned
+    }
+
+    /// Number of currently stored draining replica tombstones.
+    #[must_use]
+    pub fn draining_entries_len(&self) -> usize {
+        self.draining.pin().len()
+    }
+
+    /// Number of currently tracked replica entries in the local `inflight` map.
+    #[must_use]
+    pub fn inflight_entries_len(&self) -> usize {
+        self.inflight.pin().len()
     }
 
     /// Returns current local in-flight request count for `sandbox_id`.
@@ -903,5 +973,75 @@ mod tests {
         pool.clear_draining("sb-drain-1");
         pool.checkin(key.clone(), 3);
         assert_eq!(pool.checkout(&key), Some(3));
+    }
+
+    #[test]
+    fn prune_expired_draining_reclaims_draining_and_zero_inflight_without_touching_active_leases() {
+        let router = ServiceRouter::default();
+        let revision = ServiceRevisionTarget {
+            revision_id: "rev-prune".to_owned(),
+            port: 8080,
+            target_concurrency: 2,
+            hard_concurrency: 4,
+            min_replicas: 1,
+            max_replicas: 2,
+            cold_start_timeout_ms: 5_000,
+            request_timeout_ms: 5_000,
+            replicas: vec![
+                ServiceReplicaTarget {
+                    sandbox_id: "sb-idle-drain".to_owned(),
+                    node_id: Some("worker-1".to_owned()),
+                    isolation_class: "micro_vm".to_owned(),
+                    health_state: "ready".to_owned(),
+                    last_active_unix_ms: 1_000,
+                },
+                ServiceReplicaTarget {
+                    sandbox_id: "sb-busy-drain".to_owned(),
+                    node_id: Some("worker-1".to_owned()),
+                    isolation_class: "micro_vm".to_owned(),
+                    health_state: "ready".to_owned(),
+                    last_active_unix_ms: 1_000,
+                },
+            ],
+        };
+
+        // Acquire and release one lease on `sb-idle-drain` so an inflight counter exists at 0.
+        let mut excluded = HashSet::new();
+        excluded.insert("sb-busy-drain".to_owned());
+        let idle_lease = router.select_replica(&revision, 1, &excluded);
+        assert!(matches!(
+            idle_lease,
+            ReplicaSelectionOutcome::Selected { .. }
+        ));
+        drop(idle_lease);
+
+        // Hold an active lease on `sb-busy-drain`.
+        let mut excluded_idle = HashSet::new();
+        excluded_idle.insert("sb-idle-drain".to_owned());
+        let busy_lease = router.select_replica(&revision, 1, &excluded_idle);
+        assert!(matches!(
+            busy_lease,
+            ReplicaSelectionOutcome::Selected { .. }
+        ));
+
+        assert_eq!(router.inflight_entries_len(), 2);
+        let _ = router.mark_replica_draining("sb-idle-drain");
+        let _ = router.mark_replica_draining("sb-busy-drain");
+        assert_eq!(router.draining_entries_len(), 2);
+
+        // Pruning with `Duration::ZERO` reaps both expired tombstones, removes the zero-count
+        // `sb-idle-drain` counter, and keeps `sb-busy-drain` because its lease is still live.
+        let pruned = router.prune_expired_draining(Duration::ZERO);
+        assert_eq!(pruned, 2);
+        assert_eq!(router.draining_entries_len(), 0);
+        assert_eq!(router.inflight_entries_len(), 1);
+        assert_eq!(router.replica_inflight("sb-busy-drain"), 1);
+
+        // Once the active lease drops, a subsequent drain + prune reclaims it cleanly too.
+        drop(busy_lease);
+        assert_eq!(router.replica_inflight("sb-busy-drain"), 0);
+        let _ = router.mark_replica_draining("sb-busy-drain");
+        assert_eq!(router.prune_expired_draining(Duration::ZERO), 1);
+        assert_eq!(router.inflight_entries_len(), 0);
     }
 }

@@ -583,7 +583,10 @@ impl PeerFallbackBackend {
         }
         let mut buf = Vec::new();
         if let Some(len) = head.content_length {
-            let cap = usize::try_from(len).unwrap_or(max_bytes).min(max_bytes);
+            let cap = usize::try_from(len)
+                .unwrap_or(max_bytes)
+                .min(max_bytes)
+                .min(64 * 1024);
             buf.reserve(cap);
         }
         let written = copy_http_body(&mut reader, &head, &mut buf, Some(max_bytes as u64))?;
@@ -1266,15 +1269,35 @@ fn read_http_response_head<R: BufRead>(
             let key = name.trim();
             let val = value.trim();
             if key.eq_ignore_ascii_case("content-length") {
-                content_length = val.parse::<u64>().ok();
-            } else if key.eq_ignore_ascii_case("transfer-encoding")
-                && val
-                    .split(',')
-                    .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
-            {
+                let parsed = val.parse::<u64>().map_err(|_| {
+                    PeerAttemptError::Other(StorageError::Backend(format!(
+                        "invalid Content-Length header from peer: {val:?}"
+                    )))
+                })?;
+                if let Some(existing) = content_length
+                    && existing != parsed
+                {
+                    return Err(PeerAttemptError::Other(StorageError::Backend(
+                        "conflicting Content-Length headers from peer".into(),
+                    )));
+                }
+                content_length = Some(parsed);
+            } else if key.eq_ignore_ascii_case("transfer-encoding") {
+                let tokens: Vec<&str> = val.split(',').map(str::trim).collect();
+                if chunked || tokens.len() != 1 || !tokens[0].eq_ignore_ascii_case("chunked") {
+                    return Err(PeerAttemptError::Other(StorageError::Backend(format!(
+                        "unsupported Transfer-Encoding from peer: {val:?}"
+                    ))));
+                }
                 chunked = true;
             }
         }
+    }
+
+    if chunked && content_length.is_some() {
+        return Err(PeerAttemptError::Other(StorageError::Backend(
+            "conflicting Transfer-Encoding and Content-Length headers from peer".into(),
+        )));
     }
 
     Ok(HttpResponseHead {
@@ -1282,6 +1305,49 @@ fn read_http_response_head<R: BufRead>(
         content_length,
         chunked,
     })
+}
+
+/// Validates and parses an HTTP response head from raw bytes (exposed for
+/// Ring-4 Bolero fuzzing and framing regression verification).
+///
+/// # Errors
+///
+/// Returns [`StorageError`] on malformed status lines, conflicting
+/// `Content-Length`, or unsupported/conflicting `Transfer-Encoding`.
+pub fn parse_peer_http_response_head_bytes(
+    raw: &[u8],
+) -> Result<(u16, Option<u64>, bool), StorageError> {
+    let mut cursor = io::Cursor::new(raw);
+    match read_http_response_head(&mut cursor) {
+        Ok(head) => Ok((head.status, head.content_length, head.chunked)),
+        Err(
+            PeerAttemptError::Corrupt(err)
+            | PeerAttemptError::Throttled(err)
+            | PeerAttemptError::Other(err),
+        ) => Err(err),
+    }
+}
+
+/// Decodes a chunked peer HTTP response body from raw bytes (exposed for
+/// Ring-4 Bolero fuzzing and framing regression verification).
+///
+/// # Errors
+///
+/// Returns [`StorageError`] on malformed chunk sizes, missing CRLF, or size limits.
+pub fn decode_peer_chunked_body_bytes(
+    raw: &[u8],
+    max_bytes: Option<u64>,
+) -> Result<Vec<u8>, StorageError> {
+    let mut cursor = io::Cursor::new(raw);
+    let mut out = Vec::new();
+    match copy_chunked_body(&mut cursor, &mut out, max_bytes) {
+        Ok(_) => Ok(out),
+        Err(
+            PeerAttemptError::Corrupt(err)
+            | PeerAttemptError::Throttled(err)
+            | PeerAttemptError::Other(err),
+        ) => Err(err),
+    }
 }
 
 fn copy_http_body<W: Write>(

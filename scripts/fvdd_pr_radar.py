@@ -88,10 +88,10 @@ def check_fsm_registration(hard_errors: list[str]) -> None:
     ci_text = CI_SH.read_text(encoding="utf-8") if CI_SH.is_file() else ""
     check_text = CHECK_FVDD.read_text(encoding="utf-8") if CHECK_FVDD.is_file() else ""
 
-    for path in sorted(FSM_DIR.glob("*.rs")):
+    for path in sorted(FSM_DIR.rglob("*.rs")):
         if path.name in ("mod.rs", "trace.rs"):
             continue
-        rel = f"crates/mabox-core/src/fsm/{path.name}"
+        rel = path.relative_to(ROOT).as_posix()
         if rel not in ledger:
             hard_errors.append(
                 f"{rel}: pure FSM module is not referenced in formal/invariants.md"

@@ -55,6 +55,7 @@ fn host_tap_exists(slot: u32) -> bool {
 use mabox_control::{
     NetworkAction, NetworkDirection, NetworkPolicy, NetworkRule, validate_network_rule,
 };
+use mabox_core::fsm::node::resource_pool::NetworkSlotPoolState;
 use mabox_firecracker::{NetworkInterface, RateLimiter, TokenBucket};
 use serde::{Deserialize, Serialize};
 
@@ -428,10 +429,9 @@ impl TapAttachment {
 #[derive(Debug)]
 pub struct TapSlotAllocator {
     base_network: u32,
-    max_slots: u32,
-    in_use: BTreeSet<u32>,
+    /// Authoritative pure Sans-I/O network slot pool (`NetworkSlotPoolFsm`).
+    fsm: NetworkSlotPoolState,
     global_claimed: BTreeSet<u32>,
-    next_hint: u32,
 }
 
 impl Drop for TapSlotAllocator {
@@ -471,10 +471,8 @@ impl TapSlotAllocator {
         let max_slots = total_blocks.saturating_sub(1).min(65_535);
         Ok(Self {
             base_network,
-            max_slots,
-            in_use: BTreeSet::new(),
+            fsm: NetworkSlotPoolState::new(max_slots),
             global_claimed: BTreeSet::new(),
-            next_hint: 1,
         })
     }
 
@@ -483,10 +481,8 @@ impl TapSlotAllocator {
     pub fn default_subnet() -> Self {
         Self {
             base_network: u32::from_be_bytes([172, 16, 0, 0]),
-            max_slots: 16_383,
-            in_use: BTreeSet::new(),
+            fsm: NetworkSlotPoolState::new(16_383),
             global_claimed: BTreeSet::new(),
-            next_hint: 1,
         }
     }
 
@@ -495,14 +491,11 @@ impl TapSlotAllocator {
     /// Returns all slot IDs currently allocated (in-use, pre-warmed, or cooling).
     #[must_use]
     pub fn allocated_slots(&self) -> Vec<u32> {
-        self.in_use.iter().copied().collect()
+        self.fsm.active_slot_ids().into_iter().collect()
     }
 
     pub fn reserve_slot(&mut self, slot: u32) -> bool {
-        if slot == 0 || slot > self.max_slots {
-            return false;
-        }
-        let inserted = self.in_use.insert(slot);
+        let inserted = self.fsm.reserve_reattached(slot);
         if inserted && host_tap_exists(slot) {
             if let Ok(mut global) = global_linux_tap_slots().lock() {
                 global.insert(slot);
@@ -536,12 +529,6 @@ impl TapSlotAllocator {
     }
 
     fn allocate_slot_id(&mut self, config: &TapNetworkConfig) -> Result<u32, String> {
-        if self.max_slots == 0 || self.in_use.len() >= self.max_slots as usize {
-            return Err(format!(
-                "TAP subnet {} exhausted (all {} /30 slots in use)",
-                config.subnet_cidr, self.max_slots
-            ));
-        }
         let use_global = config.backend == TapBackendKind::LinuxSystem;
         let mut global_guard = if use_global {
             Some(
@@ -552,39 +539,29 @@ impl TapSlotAllocator {
         } else {
             None
         };
-        let mut candidate = self.next_hint.clamp(1, self.max_slots);
-        for _ in 0..self.max_slots {
-            let busy_global = global_guard
-                .as_ref()
-                .is_some_and(|g| g.contains(&candidate) || host_tap_exists(candidate));
-            if !self.in_use.contains(&candidate) && !busy_global {
-                self.in_use.insert(candidate);
-                if let Some(ref mut g) = global_guard {
-                    g.insert(candidate);
-                    self.global_claimed.insert(candidate);
-                }
-                self.next_hint = if candidate >= self.max_slots {
-                    1
-                } else {
-                    candidate + 1
-                };
-                return Ok(candidate);
-            }
-            candidate = if candidate >= self.max_slots {
-                1
-            } else {
-                candidate + 1
-            };
+        let slot = self
+            .fsm
+            .allocate_cold_skipping(|candidate| {
+                global_guard
+                    .as_ref()
+                    .is_some_and(|g| g.contains(&candidate) || host_tap_exists(candidate))
+            })
+            .ok_or_else(|| {
+                format!(
+                    "TAP subnet {} exhausted (all {} /30 slots in use)",
+                    config.subnet_cidr, self.fsm.max_slots
+                )
+            })?;
+        if let Some(ref mut g) = global_guard {
+            g.insert(slot);
+            self.global_claimed.insert(slot);
         }
-        Err(format!(
-            "TAP subnet {} exhausted (no free /30 slot)",
-            config.subnet_cidr
-        ))
+        Ok(slot)
     }
 
     /// Releases a previously allocated `/30` slot back into the pool.
     pub fn release(&mut self, slot: u32) {
-        self.in_use.remove(&slot);
+        self.fsm.release_direct(slot);
         if self.global_claimed.remove(&slot)
             && let Ok(mut global) = global_linux_tap_slots().lock()
         {
@@ -594,14 +571,14 @@ impl TapSlotAllocator {
 
     #[must_use]
     pub fn active_count(&self) -> usize {
-        self.in_use.len()
+        self.fsm.in_use_count()
     }
 
     /// Returns a snapshot of all slot IDs currently allocated by this allocator
     /// (including pre-warmed, in-use, and cooling-down pooled slots).
     #[must_use]
     pub fn active_slots(&self) -> BTreeSet<u32> {
-        self.in_use.clone()
+        self.fsm.active_slot_ids()
     }
 
     fn build_attachment(
@@ -1635,8 +1612,9 @@ pub struct TapSlotPoolStats {
 #[derive(Clone, Debug)]
 struct PooledSlot {
     attachment: TapAttachment,
-    custom_firewall_applied: bool,
-    fenced: bool,
+    /// Authoritative pure Sans-I/O firewall & egress-fence sanitization phase
+    /// (`mabox_core::fsm::node::TapSlotSecurityFsm`).
+    security: mabox_core::fsm::node::TapSlotSecurityPhase,
 }
 
 struct TeardownJob {
@@ -1979,6 +1957,7 @@ impl TapSlotPool {
                 guard.stats.total_acquired_on_demand.saturating_add(1);
             created
         };
+        let _ = slot.security.begin_acquire();
 
         let ruleset_res = if slot.attachment.netns_name.is_some() {
             render_host_table_slot_ruleset(&slot.attachment, policy, &self.inner.config, false)
@@ -2000,7 +1979,7 @@ impl TapSlotPool {
                 self.requeue_failed_acquire(slot);
                 return Err(err);
             }
-            slot.custom_firewall_applied = true;
+            slot.security.mark_custom_firewall();
             let mut guard = self
                 .inner
                 .state
@@ -2038,7 +2017,8 @@ impl TapSlotPool {
         Ok(attachment)
     }
 
-    fn requeue_failed_acquire(&self, slot: PooledSlot) {
+    fn requeue_failed_acquire(&self, mut slot: PooledSlot) {
+        slot.security.release_for_sanitize();
         let mut guard = self
             .inner
             .state
@@ -2068,10 +2048,7 @@ impl TapSlotPool {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(slot) = guard.in_use.get_mut(&attachment.slot) {
-            slot.fenced = true;
-            if attachment.netns_name.is_none() {
-                slot.custom_firewall_applied = true;
-            }
+            slot.security.mark_fenced(attachment.netns_name.is_some());
         }
         guard.stats.egress_fences = guard.stats.egress_fences.saturating_add(1);
         Ok(())
@@ -2096,8 +2073,7 @@ impl TapSlotPool {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(slot) = guard.in_use.get_mut(&attachment.slot) {
-            slot.fenced = false;
-            slot.custom_firewall_applied = custom;
+            slot.security.mark_unfenced(custom);
         }
         Ok(())
     }
@@ -2107,7 +2083,7 @@ impl TapSlotPool {
         let _ = fs::remove_file(sandbox_dir.join(NFTABLES_RULESET_FILENAME));
         let _ = fs::remove_file(sandbox_dir.join(EGRESS_FENCED_MARKER_FILENAME));
 
-        let slot = {
+        let mut slot = {
             let mut guard = self
                 .inner
                 .state
@@ -2116,10 +2092,10 @@ impl TapSlotPool {
             guard.in_use.remove(&attachment.slot).unwrap_or(PooledSlot {
                 attachment: attachment.clone(),
                 // Unknown origin (e.g. reattached slot): conservatively reset firewall & link state.
-                custom_firewall_applied: true,
-                fenced: true,
+                security: mabox_core::fsm::node::TapSlotSecurityPhase::unknown_origin_release(),
             })
         };
+        slot.security.release_for_sanitize();
         let ready_at =
             Instant::now() + Duration::from_millis(self.inner.config.pool.return_delay_ms);
         let mut guard = self
@@ -2190,8 +2166,7 @@ fn allocate_and_create_slot(inner: &TapSlotPoolInner) -> Result<PooledSlot, Stri
     guard.stats.total_created = guard.stats.total_created.saturating_add(1);
     Ok(PooledSlot {
         attachment,
-        custom_firewall_applied: false,
-        fenced: false,
+        security: mabox_core::fsm::node::TapSlotSecurityPhase::CleanReady,
     })
 }
 
@@ -2286,8 +2261,8 @@ fn teardown_worker_loop(inner: &TapSlotPoolInner) {
             guard.stats.conntrack_flushes = guard.stats.conntrack_flushes.saturating_add(1);
         }
 
-        let mut reset_ok = true;
-        if job.slot.custom_firewall_applied {
+        if job.slot.security.needs_firewall_reset() {
+            let mut fw_reset_ok = true;
             if inner.config.backend == TapBackendKind::LinuxSystem {
                 let reset_ruleset = if job.slot.attachment.netns_name.is_some() {
                     render_host_table_slot_ruleset(
@@ -2301,36 +2276,32 @@ fn teardown_worker_loop(inner: &TapSlotPoolInner) {
                 };
                 if let Ok(ruleset) = reset_ruleset {
                     if update_linux_pooled_slot_firewall(&job.slot.attachment, &ruleset).is_err() {
-                        reset_ok = false;
+                        fw_reset_ok = false;
                     }
                 } else {
-                    reset_ok = false;
+                    fw_reset_ok = false;
                 }
             }
-            job.slot.custom_firewall_applied = false;
+            job.slot.security.complete_firewall_reset(fw_reset_ok);
             let mut guard = inner
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.stats.firewall_mutations = guard.stats.firewall_mutations.saturating_add(1);
         }
-        if job.slot.fenced {
-            if inner.config.backend == TapBackendKind::LinuxSystem
-                && set_linux_host_iface_state(&job.slot.attachment, true).is_err()
-            {
-                reset_ok = false;
-            }
-            job.slot.fenced = false;
+        if job.slot.security.needs_unfence() {
+            let unfence_ok = inner.config.backend != TapBackendKind::LinuxSystem
+                || set_linux_host_iface_state(&job.slot.attachment, true).is_ok();
+            job.slot.security.complete_unfence(unfence_ok);
         }
-        if reset_ok
-            && inner.config.backend == TapBackendKind::LinuxSystem
-            && !slot_kernel_healthy(&job.slot.attachment)
-        {
-            reset_ok = false;
-        }
+        let kernel_healthy = inner.config.backend != TapBackendKind::LinuxSystem
+            || slot_kernel_healthy(&job.slot.attachment);
 
         // 2) Decide whether to cool down & recycle into `reused_slots_pool` or destroy.
-        let mut should_recycle = reset_ok && inner.config.pool.reused_slots_capacity > 0;
+        let mut should_recycle = !job.slot.security.needs_firewall_reset()
+            && !job.slot.security.needs_unfence()
+            && kernel_healthy
+            && inner.config.pool.reused_slots_capacity > 0;
         if should_recycle {
             let mut guard = inner
                 .state
@@ -2351,17 +2322,22 @@ fn teardown_worker_loop(inner: &TapSlotPoolInner) {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 guard = next;
             }
-            if guard.shutdown || guard.reused_slots.len() >= inner.config.pool.reused_slots_capacity
+            let can_recycle_now = should_recycle
+                && !guard.shutdown
+                && guard.reused_slots.len() < inner.config.pool.reused_slots_capacity;
+            if job
+                .slot
+                .security
+                .finish_sanitize(kernel_healthy, can_recycle_now)
             {
-                should_recycle = false;
-            }
-            if should_recycle {
                 guard.reused_slots.push_back(job.slot);
                 guard.stats.total_recycled = guard.stats.total_recycled.saturating_add(1);
                 guard.cooling_inflight = guard.cooling_inflight.saturating_sub(1);
                 inner.ready_cv.notify_all();
                 continue;
             }
+        } else {
+            let _ = job.slot.security.finish_sanitize(kernel_healthy, false);
         }
 
         // 3) Pool full, shutdown requested, or firewall reset failed: destroy permanently.

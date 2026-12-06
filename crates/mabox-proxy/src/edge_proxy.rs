@@ -508,9 +508,38 @@ async fn execute_http_exchange<S: AsyncRead + AsyncWrite + Unpin>(
     Ok((status, body))
 }
 
-fn decode_http_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(raw.len());
-    let mut pos = 0;
+/// Strictly parses an HTTP `Transfer-Encoding` header value per RFC 9112 §6.3,
+/// returning `Ok(true)` only when every comma-separated token is valid and the
+/// sole supported coding is exact `"chunked"`.
+///
+/// # Errors
+///
+/// Returns an error string for unsupported or malformed transfer codings (such
+/// as `"notchunked"`, `"chunked, gzip"`, or empty values).
+pub fn parse_transfer_encoding_chunked(raw: &str) -> Result<bool, &'static str> {
+    let tokens: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if tokens.is_empty() || tokens.iter().any(|t| t.is_empty()) {
+        return Err("empty Transfer-Encoding token");
+    }
+    if tokens.len() == 1 && tokens[0].eq_ignore_ascii_case("chunked") {
+        Ok(true)
+    } else {
+        Err("unsupported Transfer-Encoding value")
+    }
+}
+
+/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body with strict framing,
+/// overflow-safe bounds checks, mandatory chunk-trailing `\r\n`, and mandatory
+/// terminal `0\r\n` terminator.
+///
+/// # Errors
+///
+/// Returns an error string on malformed hex length, integer overflow, missing
+/// chunk `\r\n` delimiter, or truncated stream missing the `0\r\n` terminator.
+pub fn decode_http_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(raw.len().min(64 * 1024));
+    let mut pos = 0_usize;
+    let mut saw_zero_chunk = false;
     while pos < raw.len() {
         let Some(rel_end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
             return Err("malformed chunked response from control plane".to_owned());
@@ -523,15 +552,33 @@ fn decode_http_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
             .trim();
         let size = usize::from_str_radix(size_str, 16)
             .map_err(|err| format!("invalid chunk size {size_str:?}: {err}"))?;
-        pos += rel_end + 2;
+        pos = pos
+            .checked_add(rel_end)
+            .and_then(|v| v.checked_add(2))
+            .ok_or_else(|| "chunked response cursor overflow".to_owned())?;
         if size == 0 {
-            break;
+            saw_zero_chunk = true;
+            // Require at least the final `\r\n` ending trailers (or empty trailer section).
+            if raw[pos..].windows(2).any(|w| w == b"\r\n") {
+                break;
+            }
+            return Err("truncated chunked response missing final CRLF".to_owned());
         }
-        if raw.len().saturating_sub(pos) < size + 2 {
+        let needed = size
+            .checked_add(2)
+            .ok_or_else(|| "chunk size arithmetic overflow".to_owned())?;
+        if raw.len().saturating_sub(pos) < needed {
             return Err("truncated chunked response body from control plane".to_owned());
         }
-        out.extend_from_slice(&raw[pos..pos + size]);
-        pos += size + 2;
+        let end_data = pos + size;
+        if &raw[end_data..end_data + 2] != b"\r\n" {
+            return Err("missing CRLF after chunk payload".to_owned());
+        }
+        out.extend_from_slice(&raw[pos..end_data]);
+        pos = end_data + 2;
+    }
+    if !saw_zero_chunk {
+        return Err("truncated chunked response missing terminal zero chunk".to_owned());
     }
     Ok(out)
 }
@@ -1009,9 +1056,45 @@ pub(crate) struct EdgeProxyState {
     resuming: ConcurrentHashMap<String, Arc<ResumingEntry>>,
     pub(crate) stats: EdgeProxyStats,
     release_id: String,
-    draining: AtomicBool,
-    active_streams: AtomicU64,
+    /// Authoritative packed lock-free graceful-drain barrier
+    /// (`mabox_core::fsm::tunnel::DrainBarrierFsm`).
+    drain_barrier: AtomicU64,
     drain_notify: Notify,
+}
+
+impl EdgeProxyState {
+    fn drain_snapshot(&self) -> mabox_core::fsm::tunnel::DrainBarrierState {
+        mabox_core::fsm::tunnel::DrainBarrierState::from_packed(
+            self.drain_barrier.load(Ordering::Acquire),
+        )
+    }
+
+    fn step_drain_barrier(
+        &self,
+        event: mabox_core::fsm::tunnel::DrainBarrierEvent,
+    ) -> mabox_core::fsm::tunnel::DrainBarrierState {
+        let mut raw = self.drain_barrier.load(Ordering::Acquire);
+        loop {
+            let current = mabox_core::fsm::tunnel::DrainBarrierState::from_packed(raw);
+            let (next, effect) =
+                mabox_core::fsm::tunnel::DrainBarrierFsm::transition(current, event);
+            match self.drain_barrier.compare_exchange_weak(
+                raw,
+                next.to_packed(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    if effect == Some(mabox_core::fsm::tunnel::DrainBarrierEffect::NotifyActiveZero)
+                    {
+                        self.drain_notify.notify_waiters();
+                    }
+                    return next;
+                }
+                Err(observed) => raw = observed,
+            }
+        }
+    }
 }
 
 struct ActiveStreamGuard {
@@ -1020,7 +1103,7 @@ struct ActiveStreamGuard {
 
 impl ActiveStreamGuard {
     fn enter(state: &Arc<EdgeProxyState>) -> Self {
-        state.active_streams.fetch_add(1, Ordering::AcqRel);
+        let _ = state.step_drain_barrier(mabox_core::fsm::tunnel::DrainBarrierEvent::Enter);
         Self {
             state: Arc::clone(state),
         }
@@ -1029,9 +1112,9 @@ impl ActiveStreamGuard {
 
 impl Drop for ActiveStreamGuard {
     fn drop(&mut self) {
-        if self.state.active_streams.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.state.drain_notify.notify_waiters();
-        }
+        let _ = self
+            .state
+            .step_drain_barrier(mabox_core::fsm::tunnel::DrainBarrierEvent::Leave);
     }
 }
 
@@ -1194,8 +1277,9 @@ impl EdgeProxyHandle {
             resuming: ConcurrentHashMap::new(),
             stats: EdgeProxyStats::default(),
             release_id,
-            draining: AtomicBool::new(false),
-            active_streams: AtomicU64::new(0),
+            drain_barrier: AtomicU64::new(
+                mabox_core::fsm::tunnel::DrainBarrierState::new().to_packed(),
+            ),
             drain_notify: Notify::new(),
         });
         let (public_stop_tx, mut public_shutdown) = watch::channel(false);
@@ -1294,7 +1378,7 @@ impl EdgeProxyHandle {
                         biased;
                         _ = hb_stop_rx.changed() => break,
                         _ = hb_shutdown.changed() => {
-                            if !hb_state.draining.load(Ordering::Acquire)
+                            if !hb_state.drain_snapshot().draining
                                 && let Err(err) = hb_state
                                     .resolver
                                     .deregister_edge(&reg.edge_id, control_reg_token.as_deref())
@@ -1305,7 +1389,7 @@ impl EdgeProxyHandle {
                             break;
                         }
                         _ = ticker.tick() => {
-                            if hb_state.draining.load(Ordering::Acquire) {
+                            if hb_state.drain_snapshot().draining {
                                 break;
                             }
                             let report = EdgeHeartbeatReport {
@@ -1375,19 +1459,21 @@ impl EdgeProxyHandle {
     /// Returns whether this edge proxy replica is currently draining.
     #[must_use]
     pub fn is_draining(&self) -> bool {
-        self.state.draining.load(Ordering::Acquire)
+        self.state.drain_snapshot().draining
     }
 
     /// Returns the live count of non-probe public streams currently being served.
     #[must_use]
     pub fn active_streams(&self) -> u64 {
-        self.state.active_streams.load(Ordering::Acquire)
+        self.state.drain_snapshot().active
     }
 
     /// Transitions `/readyz` immediately to `503 Service Unavailable` while
     /// keeping `/healthz` healthy and existing streams/tunnels alive (ADR-012).
     pub fn begin_drain(&self) {
-        self.state.draining.store(true, Ordering::Release);
+        let _ = self
+            .state
+            .step_drain_barrier(mabox_core::fsm::tunnel::DrainBarrierEvent::BeginDrain);
     }
 
     /// Executes the ADR-012 two-phase zero-drop edge drain:
@@ -1438,11 +1524,11 @@ impl EdgeProxyHandle {
 
         if !stream_drain_timeout.is_zero() {
             let deadline = tokio::time::Instant::now() + stream_drain_timeout;
-            while self.state.active_streams.load(Ordering::Acquire) > 0 {
+            while !self.state.drain_snapshot().is_drained() {
                 let notified = self.state.drain_notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                if self.state.active_streams.load(Ordering::Acquire) == 0 {
+                if self.state.drain_snapshot().is_drained() {
                     break;
                 }
                 if tokio::time::timeout_at(deadline, notified).await.is_err() {
@@ -1451,7 +1537,7 @@ impl EdgeProxyHandle {
             }
         }
 
-        let remaining_streams = self.state.active_streams.load(Ordering::Acquire);
+        let remaining_streams = self.state.drain_snapshot().active;
         let _ = self.shutdown_tx.send(true);
         EdgeDrainReport {
             deregistered,
@@ -1523,8 +1609,9 @@ async fn handle_public_connection(
 
     if method == "GET" && matches!(path, "/healthz" | "/readyz" | "/version") {
         let workers = state.tunnels.connected_nodes().len();
-        let draining = state.draining.load(Ordering::Acquire);
-        let active_streams = state.active_streams.load(Ordering::Acquire);
+        let barrier = state.drain_snapshot();
+        let draining = barrier.draining;
+        let active_streams = barrier.active;
         let pool_json =
             serde_json::to_string(&state.config.pool).unwrap_or_else(|_| "\"default\"".to_owned());
         let release_json =
@@ -1614,9 +1701,13 @@ async fn handle_public_connection(
                 invalid_framing = true;
             }
         } else if hdr.name.eq_ignore_ascii_case("transfer-encoding") {
+            if has_transfer_encoding {
+                invalid_framing = true;
+            }
             has_transfer_encoding = true;
-            if val.to_ascii_lowercase().contains("chunked") {
-                is_chunked = true;
+            match parse_transfer_encoding_chunked(&val) {
+                Ok(true) => is_chunked = true,
+                Ok(false) | Err(_) => invalid_framing = true,
             }
         } else if hdr.name.eq_ignore_ascii_case("upgrade") && val.eq_ignore_ascii_case("websocket")
         {
@@ -2677,13 +2768,31 @@ struct ResumeLeaderGuard<'a> {
     state: &'a EdgeProxyState,
     sandbox_id: String,
     entry: Arc<ResumingEntry>,
+    fsm: mabox_core::fsm::checkpoint::InFlightFetchPhase,
+}
+
+impl ResumeLeaderGuard<'_> {
+    fn mark_ready(&mut self) {
+        let (next, _) = mabox_core::fsm::checkpoint::InFlightFetchFsm::transition(
+            self.fsm,
+            mabox_core::fsm::checkpoint::InFlightFetchEvent::SetReady,
+        );
+        self.fsm = next;
+    }
 }
 
 impl Drop for ResumeLeaderGuard<'_> {
     fn drop(&mut self) {
-        self.state.resuming.pin().remove(&self.sandbox_id);
-        self.entry.done.store(true, Ordering::Release);
-        self.entry.notify.notify_waiters();
+        let (next, effect) = mabox_core::fsm::checkpoint::InFlightFetchFsm::transition(
+            self.fsm,
+            mabox_core::fsm::checkpoint::InFlightFetchEvent::DropLeader,
+        );
+        self.fsm = next;
+        if effect.is_some() {
+            self.state.resuming.pin().remove(&self.sandbox_id);
+            self.entry.done.store(true, Ordering::Release);
+            self.entry.notify.notify_waiters();
+        }
     }
 }
 
@@ -2703,16 +2812,21 @@ async fn coalesce_auto_resume(
 
     match winner_or_waiter {
         Ok(entry) => {
-            let _leader_guard = ResumeLeaderGuard {
+            let mut leader_guard = ResumeLeaderGuard {
                 state,
                 sandbox_id: sandbox_id.clone(),
                 entry,
+                fsm: mabox_core::fsm::checkpoint::InFlightFetchPhase::Pending,
             };
             state
                 .stats
                 .auto_resume_triggers
                 .fetch_add(1, Ordering::Relaxed);
-            drive_auto_resume_leader(state, &sandbox_id, initial_route).await
+            let res = drive_auto_resume_leader(state, &sandbox_id, initial_route).await;
+            if res.is_ok() {
+                leader_guard.mark_ready();
+            }
+            res
         }
         Err(existing) => {
             state
@@ -3259,8 +3373,9 @@ mod tests {
             resuming: ConcurrentHashMap::new(),
             stats: EdgeProxyStats::default(),
             release_id: String::new(),
-            draining: AtomicBool::new(false),
-            active_streams: AtomicU64::new(0),
+            drain_barrier: AtomicU64::new(
+                mabox_core::fsm::tunnel::DrainBarrierState::new().to_packed(),
+            ),
             drain_notify: Notify::new(),
         });
 
@@ -3633,8 +3748,9 @@ mod tests {
             resuming: ConcurrentHashMap::new(),
             stats: EdgeProxyStats::default(),
             release_id: String::new(),
-            draining: AtomicBool::new(false),
-            active_streams: AtomicU64::new(0),
+            drain_barrier: AtomicU64::new(
+                mabox_core::fsm::tunnel::DrainBarrierState::new().to_packed(),
+            ),
             drain_notify: Notify::new(),
         });
 
@@ -3920,8 +4036,9 @@ mod tests {
             resuming: ConcurrentHashMap::new(),
             stats: EdgeProxyStats::default(),
             release_id: String::new(),
-            draining: AtomicBool::new(false),
-            active_streams: AtomicU64::new(0),
+            drain_barrier: AtomicU64::new(
+                mabox_core::fsm::tunnel::DrainBarrierState::new().to_packed(),
+            ),
             drain_notify: Notify::new(),
         };
         let make_route = |auth_mode: &str| ServiceRouteInfo {
@@ -4114,8 +4231,9 @@ mod tests {
             resuming: ConcurrentHashMap::new(),
             stats: EdgeProxyStats::default(),
             release_id: String::new(),
-            draining: AtomicBool::new(false),
-            active_streams: AtomicU64::new(0),
+            drain_barrier: AtomicU64::new(
+                mabox_core::fsm::tunnel::DrainBarrierState::new().to_packed(),
+            ),
             drain_notify: Notify::new(),
         });
 
@@ -4238,8 +4356,9 @@ mod tests {
             resuming: ConcurrentHashMap::new(),
             stats: EdgeProxyStats::default(),
             release_id: String::new(),
-            draining: AtomicBool::new(false),
-            active_streams: AtomicU64::new(0),
+            drain_barrier: AtomicU64::new(
+                mabox_core::fsm::tunnel::DrainBarrierState::new().to_packed(),
+            ),
             drain_notify: Notify::new(),
         });
 
@@ -4370,5 +4489,20 @@ mod tests {
         assert!(report.deregistered);
         let tokens = resolver.deregister_tokens.lock().expect("lock");
         assert_eq!(tokens.as_slice(), &[Some("control-edge-tok".to_owned())]);
+    }
+
+    #[test]
+    fn decode_http_chunked_body_rejects_overflow_corrupt_crlf_and_truncation() {
+        // Bug #1a: usize::MAX chunk size must NOT overflow `size + 2`.
+        assert!(decode_http_chunked_body(b"ffffffffffffffff\r\n").is_err());
+        // Bug #1b: corrupt non-CRLF chunk terminator must be rejected.
+        assert!(decode_http_chunked_body(b"4\r\nabcdZZ0\r\n\r\n").is_err());
+        // Bug #1c: missing terminal 0\r\n\r\n chunk must be rejected, not silently truncated.
+        assert!(decode_http_chunked_body(b"4\r\nabcd\r\n").is_err());
+        // Valid chunked body still decodes cleanly.
+        assert_eq!(
+            decode_http_chunked_body(b"4\r\nabcd\r\n0\r\n\r\n").expect("valid"),
+            b"abcd"
+        );
     }
 }

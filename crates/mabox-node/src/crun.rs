@@ -240,7 +240,7 @@ impl From<&VethSlotAttachment> for CrunNetworkAttachment {
 ///
 /// # Errors
 ///
-/// Returns an error if `slot` is zero or exceeds [`MAX_CRUN_NET_SLOTS`].
+/// Returns an error if `slot` is zero or exceeds `MAX_CRUN_NET_SLOTS`.
 pub fn allocate_crun_slot_ips(slot: u32) -> Result<(Ipv4Addr, Ipv4Addr), String> {
     if slot == 0 || slot > MAX_CRUN_NET_SLOTS {
         return Err(format!(
@@ -1282,7 +1282,6 @@ impl Drop for CrunExecGuard {
     }
 }
 
-#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug)]
 struct CrunSandboxEntry {
     bundle_dir: PathBuf,
@@ -1293,8 +1292,9 @@ struct CrunSandboxEntry {
     share_host_network: bool,
     proxy_handle: Option<ProxyServerHandle>,
     pinned_cpus: Option<PinnedEngineCpus>,
-    egress_fenced: bool,
-    paused: bool,
+    /// Authoritative pure Sans-I/O execution & egress-fencing phase
+    /// (`mabox_core::fsm::node::RuntimeInstanceLifecycleFsm`).
+    lifecycle: mabox_core::fsm::node::RuntimeInstancePhase,
     started_unix_ms: u64,
     active_execs: Arc<Mutex<HashMap<String, CrunActiveExec>>>,
 }
@@ -1739,20 +1739,43 @@ impl CrunExecHandle {
         for entry_res in archive.entries()? {
             let mut entry = entry_res?;
             let rel = entry.path()?.into_owned();
-            if rel.is_absolute()
-                || rel
-                    .components()
-                    .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
-            {
-                return Err(CrunRuntimeError::Config(format!(
-                    "archive entry escapes destination: {}",
-                    rel.display()
-                )));
+            let mut rel_parts: Vec<String> = Vec::new();
+            for comp in rel.components() {
+                match comp {
+                    Component::CurDir => {}
+                    Component::Normal(seg) => rel_parts.push(seg.to_string_lossy().into_owned()),
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                        return Err(CrunRuntimeError::Config(format!(
+                            "archive entry escapes destination: {}",
+                            rel.display()
+                        )));
+                    }
+                }
             }
-            let target = canonical_dest.join(&rel);
+            if rel_parts.is_empty() {
+                continue;
+            }
+            let rel_abs = format!("/{}", rel_parts.join("/"));
+            // Enforce full symlink confinement under `canonical_dest` on EVERY tar
+            // entry so tenant-created symlinks inside the container rootfs can never
+            // redirect `archive_upload` writes onto the host filesystem.
+            let target = resolve_confined_rootfs_path(&canonical_dest, &rel_abs, true)
+                .map_err(|err| CrunRuntimeError::Config(err.to_string()))?;
             if entry.header().entry_type().is_dir() {
+                if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return Err(CrunRuntimeError::Config(format!(
+                        "archive entry collides with symlink: {}",
+                        rel.display()
+                    )));
+                }
                 fs::create_dir_all(&target)?;
             } else if entry.header().entry_type().is_file() {
+                if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return Err(CrunRuntimeError::Config(format!(
+                        "archive entry collides with symlink: {}",
+                        rel.display()
+                    )));
+                }
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent)?;
                 }
@@ -2290,7 +2313,14 @@ impl CrunRuntime {
                 None
             };
 
-            let paused = state == SandboxState::Paused;
+            let marker_fenced = rec
+                .bundle_dir
+                .join(crate::engine_kit::EGRESS_FENCED_MARKER_FILENAME)
+                .exists();
+            let lifecycle = mabox_core::fsm::node::RuntimeInstancePhase::from_reattach(
+                state == SandboxState::Paused,
+                marker_fenced,
+            );
             let mut guard = self
                 .sandboxes
                 .lock()
@@ -2306,8 +2336,7 @@ impl CrunRuntime {
                     share_host_network: rec.share_host_network,
                     proxy_handle: None,
                     pinned_cpus: None,
-                    egress_fenced: paused,
-                    paused,
+                    lifecycle,
                     started_unix_ms: rec.started_unix_ms,
                     active_execs: Arc::new(Mutex::new(HashMap::new())),
                 },
@@ -3246,8 +3275,7 @@ impl CrunRuntime {
                     share_host_network,
                     proxy_handle,
                     pinned_cpus,
-                    egress_fenced: false,
-                    paused: false,
+                    lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
                     started_unix_ms,
                     active_execs: Arc::new(Mutex::new(HashMap::new())),
                 },
@@ -3281,49 +3309,121 @@ impl RuntimeControl for CrunRuntime {
     }
 
     fn pause(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
+        use mabox_core::fsm::node::InstancePausePlan;
         let id_str = id.as_str();
-        // Fail-closed egress fencing before freezing the container (PR #68).
-        self.fence_egress(id)?;
-        self.run_crun("pause", &[id_str.to_owned()])?;
-        if let Some(entry) = self
-            .sandboxes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get_mut(id_str)
-        {
-            entry.paused = true;
-        }
-        Ok(())
-    }
-
-    fn resume(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
-        let id_str = id.as_str();
-        self.run_crun("resume", &[id_str.to_owned()])?;
-        let net_to_unfence = {
-            let mut guard = self
+        let (plan, net_to_fence) = {
+            let guard = self
                 .sandboxes
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if let Some(entry) = guard.get_mut(id_str) {
-                entry.paused = false;
-                entry.egress_fenced = false;
-                if let Some(handle) = entry.proxy_handle.as_ref() {
-                    handle.unfence();
-                }
+            let Some(entry) = guard.get(id_str) else {
+                return Err(CrunRuntimeError::SandboxNotFound(id_str.to_owned()));
+            };
+            let plan = entry
+                .lifecycle
+                .plan_pause()
+                .map_err(|_| CrunRuntimeError::SandboxNotFound(id_str.to_owned()))?;
+            if plan == InstancePausePlan::AlreadyPausedNoOp {
+                return Ok(());
+            }
+            if plan.should_fence_before_pause()
+                && let Some(handle) = entry.proxy_handle.as_ref()
+            {
+                handle.fence();
+            }
+            let net = if plan.should_fence_before_pause() {
                 entry
                     .network
                     .clone()
                     .map(|att| (att, entry.bundle_dir.clone()))
             } else {
                 None
-            }
+            };
+            (plan, net)
         };
-        if let Some((att, bundle_dir)) = net_to_unfence {
+        // Fail-closed egress fencing BEFORE freezing the container (PR #68),
+        // without clobbering an explicit RunningQuarantined posture on failure.
+        if let Some((att, bundle_dir)) = &net_to_fence {
             self.platform
-                .unfence_network(&att, &bundle_dir)
+                .fence_network(att, bundle_dir)
                 .map_err(CrunRuntimeError::Config)?;
         }
+        if let Err(err) = self.run_crun("pause", &[id_str.to_owned()]) {
+            if plan.rollback_unfence_on_failure() {
+                if let Some((att, bundle_dir)) = &net_to_fence {
+                    let _ = self.platform.unfence_network(att, bundle_dir);
+                }
+                if let Some(entry) = self
+                    .sandboxes
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(id_str)
+                    && let Some(handle) = entry.proxy_handle.as_ref()
+                {
+                    handle.unfence();
+                }
+            }
+            return Err(err);
+        }
+        if let Some(entry) = self
+            .sandboxes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(id_str)
+        {
+            let _ = entry.lifecycle.commit_paused();
+        }
         Ok(())
+    }
+
+    fn resume(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
+        use mabox_core::fsm::node::InstanceResumePlan;
+        let id_str = id.as_str();
+        let net_to_unfence = {
+            let guard = self
+                .sandboxes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let Some(entry) = guard.get(id_str) else {
+                return Err(CrunRuntimeError::SandboxNotFound(id_str.to_owned()));
+            };
+            let plan = entry
+                .lifecycle
+                .plan_resume()
+                .map_err(|_| CrunRuntimeError::SandboxNotFound(id_str.to_owned()))?;
+            if plan == InstanceResumePlan::AlreadyRunningNoOp {
+                return Ok(());
+            }
+            entry
+                .network
+                .clone()
+                .map(|att| (att, entry.bundle_dir.clone()))
+        };
+        self.run_crun("resume", &[id_str.to_owned()])?;
+        // Unfence host network FIRST so proxy & lifecycle never claim open egress
+        // while the host veth remains DOWN (closes Bug #21).
+        let unfence_res = if let Some((att, bundle_dir)) = net_to_unfence {
+            self.platform
+                .unfence_network(&att, &bundle_dir)
+                .map_err(CrunRuntimeError::Config)
+        } else {
+            Ok(())
+        };
+        {
+            let mut guard = self
+                .sandboxes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = guard.get_mut(id_str) {
+                if unfence_res.is_ok()
+                    && let Some(handle) = entry.proxy_handle.as_ref()
+                {
+                    handle.unfence();
+                }
+                let _ = entry.lifecycle.commit_resumed(unfence_res.is_ok());
+            }
+        }
+        unfence_res
     }
 
     fn snapshot(
@@ -3353,6 +3453,7 @@ impl RuntimeControl for CrunRuntime {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(id_str)
             .ok_or_else(|| CrunRuntimeError::SandboxNotFound(id_str.to_owned()))?;
+        entry.lifecycle.mark_destroyed();
         let _ = self.run_crun("kill", &[id_str.to_owned(), "SIGTERM".to_owned()]);
         let _ = self.run_crun("delete", &["--force".to_owned(), id_str.to_owned()]);
         if let Some(vfs_mgr) = &self.config.vfs_manager {
@@ -3374,28 +3475,45 @@ impl RuntimeControl for CrunRuntime {
     }
 
     fn fence_egress(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
-        let net_to_fence = {
-            let mut guard = self
+        use mabox_core::fsm::node::InstanceFencePlan;
+        let (should_commit, net_to_fence) = {
+            let guard = self
                 .sandboxes
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if let Some(entry) = guard.get_mut(id.as_str()) {
-                if let Some(handle) = entry.proxy_handle.as_ref() {
-                    handle.fence();
+            if let Some(entry) = guard.get(id.as_str()) {
+                match entry.lifecycle.plan_fence() {
+                    Ok(InstanceFencePlan::ApplyFence) => {
+                        if let Some(handle) = entry.proxy_handle.as_ref() {
+                            handle.fence();
+                        }
+                        (
+                            true,
+                            entry
+                                .network
+                                .clone()
+                                .map(|att| (att, entry.bundle_dir.clone())),
+                        )
+                    }
+                    Ok(InstanceFencePlan::AlreadyFencedNoOp) | Err(_) => (false, None),
                 }
-                entry.egress_fenced = true;
-                entry
-                    .network
-                    .clone()
-                    .map(|att| (att, entry.bundle_dir.clone()))
             } else {
-                None
+                (false, None)
             }
         };
         if let Some((att, bundle_dir)) = net_to_fence {
             self.platform
                 .fence_network(&att, &bundle_dir)
                 .map_err(CrunRuntimeError::Config)?;
+        }
+        if should_commit
+            && let Some(entry) = self
+                .sandboxes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_mut(id.as_str())
+        {
+            let _ = entry.lifecycle.commit_quarantine_fence();
         }
         Ok(())
     }
@@ -3406,7 +3524,7 @@ impl RuntimeControl for CrunRuntime {
             .unwrap_or_else(PoisonError::into_inner)
             .get(id.as_str())
             .is_some_and(|entry| {
-                entry.egress_fenced
+                entry.lifecycle.is_egress_fenced()
                     || entry
                         .proxy_handle
                         .as_ref()
@@ -3444,52 +3562,8 @@ fn write_oci_metadata_to_rootfs(
 }
 
 fn unpack_tar_safely(tar_path: &Path, dest_dir: &Path) -> Result<(), CrunRuntimeError> {
-    let file = fs::File::open(tar_path)?;
-    let mut archive = tar::Archive::new(file);
-    for entry_res in archive.entries()? {
-        let mut entry = entry_res?;
-        let rel = entry.path()?.into_owned();
-        if rel.is_absolute()
-            || rel
-                .components()
-                .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
-        {
-            return Err(CrunRuntimeError::Config(format!(
-                "CAS tar entry escapes rootfs: {}",
-                rel.display()
-            )));
-        }
-        let target = dest_dir.join(&rel);
-        let entry_type = entry.header().entry_type();
-        if entry_type.is_dir() {
-            fs::create_dir_all(&target)?;
-        } else if entry_type.is_file() {
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let mode = entry.header().mode().ok();
-            let mut data = Vec::new();
-            entry.read_to_end(&mut data)?;
-            fs::write(&target, &data)?;
-            #[cfg(unix)]
-            if let Some(m) = mode {
-                use std::os::unix::fs::PermissionsExt as _;
-                let _ = fs::set_permissions(&target, fs::Permissions::from_mode(m & 0o7777));
-            }
-            #[cfg(not(unix))]
-            let _ = mode;
-        } else if entry_type.is_symlink() {
-            #[cfg(unix)]
-            if let Ok(Some(link_target)) = entry.link_name() {
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                let _ = fs::remove_file(&target);
-                let _ = std::os::unix::fs::symlink(link_target.as_ref(), &target);
-            }
-        }
-    }
-    Ok(())
+    crate::engine_kit::async_cas::unpack_directory_from_tar(tar_path, dest_dir)
+        .map_err(CrunRuntimeError::Config)
 }
 
 pub(crate) fn sanitize_id_fragment(raw: &str) -> String {
@@ -4609,6 +4683,220 @@ esac
         );
         rt_b.destroy(&sb_restored).expect("destroy restored");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn crun_archive_upload_and_cas_unpack_block_symlink_escape() {
+        let dir = unique_dir("symlink-escape-bughunt");
+        let rootfs = dir.join("rootfs");
+        let outside = dir.join("outside");
+        fs::create_dir_all(rootfs.join("workspace")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let outside_victim = outside.join("secret.txt");
+        fs::write(&outside_victim, b"HOST-SECRET").unwrap();
+
+        // Tenant inside container creates symlinks pointing outside rootfs.
+        std::os::unix::fs::symlink(&outside, rootfs.join("workspace/esc")).unwrap();
+        std::os::unix::fs::symlink(&outside_victim, rootfs.join("workspace/evil")).unwrap();
+
+        let handle = CrunExecHandle {
+            sandbox_id: "sb-escape".to_owned(),
+            crun_bin: PathBuf::from("/bin/false"),
+            state_root: dir.join("state"),
+            rootfs_dir: rootfs.clone(),
+            vfs_manager: None,
+            active_execs: Arc::new(Mutex::new(HashMap::new())),
+        };
+
+        // Vector 10a-1: upload archive with `esc/pwned.txt` through tenant dir symlink.
+        let mut tar_dir_esc = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar_dir_esc);
+            let mut hdr = tar::Header::new_gnu();
+            let payload = b"PWNED-HOST";
+            hdr.set_size(payload.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            b.append_data(&mut hdr, "esc/pwned.txt", &payload[..])
+                .unwrap();
+            b.finish().unwrap();
+        }
+        let mut cursor = io::Cursor::new(&tar_dir_esc);
+        let res1 = handle.archive_upload("/workspace", false, None, &mut cursor);
+        assert!(
+            res1.is_err(),
+            "archive_upload must reject tar entry escaping via dir symlink!"
+        );
+        assert!(
+            !outside.join("pwned.txt").exists(),
+            "CRITICAL ESCAPE: crun archive_upload created file outside sandbox rootfs!"
+        );
+
+        // Vector 10a-2: upload archive with `evil` overwriting host file through leaf symlink.
+        let mut tar_leaf_esc = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar_leaf_esc);
+            let mut hdr = tar::Header::new_gnu();
+            let payload = b"OVERWRITTEN";
+            hdr.set_size(payload.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            b.append_data(&mut hdr, "evil", &payload[..]).unwrap();
+            b.finish().unwrap();
+        }
+        let mut cursor2 = io::Cursor::new(&tar_leaf_esc);
+        let res2 = handle.archive_upload("/workspace", false, None, &mut cursor2);
+        assert!(
+            res2.is_err(),
+            "archive_upload must reject tar entry escaping via leaf symlink!"
+        );
+        assert_eq!(
+            fs::read(&outside_victim).unwrap(),
+            b"HOST-SECRET",
+            "CRITICAL ESCAPE: crun archive_upload overwrote host file via leaf symlink!"
+        );
+
+        // Vector 10b: unpack_tar_safely with Symlink("esc" -> outside) + File("esc/cas_pwn.txt").
+        let mut tar_cas = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar_cas);
+            let mut sh = tar::Header::new_gnu();
+            sh.set_entry_type(tar::EntryType::Symlink);
+            sh.set_size(0);
+            sh.set_mode(0o777);
+            sh.set_cksum();
+            b.append_link(&mut sh, "esc", &outside).unwrap();
+
+            let mut fh = tar::Header::new_gnu();
+            let payload = b"CAS-PWN";
+            fh.set_size(payload.len() as u64);
+            fh.set_mode(0o644);
+            fh.set_cksum();
+            b.append_data(&mut fh, "esc/cas_pwn.txt", &payload[..])
+                .unwrap();
+            b.finish().unwrap();
+        }
+        let cas_tar = dir.join("evil.tar");
+        fs::write(&cas_tar, &tar_cas).unwrap();
+        let cas_dest = dir.join("cas-dest");
+        fs::create_dir_all(&cas_dest).unwrap();
+        let res3 = unpack_tar_safely(&cas_tar, &cas_dest);
+        assert!(
+            res3.is_err(),
+            "unpack_tar_safely must reject symlink escape"
+        );
+        assert!(
+            !outside.join("cas_pwn.txt").exists(),
+            "CRITICAL ESCAPE: unpack_tar_safely wrote outside dest_dir!"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn crun_quarantined_reattach_preserves_fence_and_failed_pause_keeps_quarantine() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = unique_dir("crun-quarantine-reattach");
+        let base_rootfs = dir.join("base-rootfs");
+        fs::create_dir_all(base_rootfs.join("etc")).expect("mkdir etc");
+        let mock_crun = dir.join("mock-crun.sh");
+        fs::write(
+            &mock_crun,
+            r#"#!/bin/sh
+ROOT=""
+while [ "$1" = "--root" ]; do
+  ROOT="$2"
+  shift 2
+done
+CMD="$1"
+shift
+case "$CMD" in
+  run)
+    ID=""
+    for arg in "$@"; do ID="$arg"; done
+    mkdir -p "$ROOT/$ID"
+    echo "running" > "$ROOT/$ID/state"
+    ;;
+  pause)
+    echo "injected pause failure" >&2
+    exit 1
+    ;;
+  state)
+    ID="$1"
+    if [ -f "$ROOT/$ID/state" ]; then
+      ST=$(cat "$ROOT/$ID/state")
+      printf '{"id":"%s","status":"%s","pid":5151}\n' "$ID" "$ST"
+    else
+      exit 1
+    fi
+    ;;
+  delete)
+    ID=""
+    for arg in "$@"; do ID="$arg"; done
+    rm -rf "$ROOT/$ID"
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"#,
+        )
+        .expect("write mock crun");
+        fs::set_permissions(&mock_crun, fs::Permissions::from_mode(0o755)).expect("chmod mock");
+
+        let cfg = CrunRuntimeConfig::new(dir.join("work"), &base_rootfs)
+            .with_crun_bin(&mock_crun)
+            .with_trusted_tenant_scope("acme")
+            .with_overlayfs(false)
+            .with_network_mode(CrunNetworkMode::VethNftables)
+            .with_network_backend(CrunNetworkBackend::DryRun);
+        let mut rt = CrunRuntime::new(cfg.clone()).expect("init crun");
+        let mut pol = SandboxPolicy::default();
+        pol.labels
+            .insert("mabox.tenant".to_owned(), "acme".to_owned());
+        let sb = SandboxId::new("sb-crun-quar").expect("sb");
+        rt.launch_with_policy(&sb, &sample_spec(), &pol)
+            .expect("launch");
+
+        // Explicit quarantine via fence_egress while Running.
+        rt.fence_egress(&sb).expect("fence_egress");
+        assert!(rt.is_egress_fenced(&sb));
+        let marker = dir
+            .join("work/bundles/sb-crun-quar")
+            .join(crate::engine_kit::EGRESS_FENCED_MARKER_FILENAME);
+        assert!(marker.is_file(), "fence_egress must persist marker");
+
+        // Bug #24 regression: failed pause on quarantined container MUST NOT drop quarantine!
+        assert!(rt.pause(&sb).is_err(), "mock crun pause fails");
+        assert!(
+            rt.is_egress_fenced(&sb),
+            "failed pause MUST preserve explicit RunningQuarantined fence"
+        );
+        assert!(
+            marker.is_file(),
+            "failed pause MUST NOT remove egress-fenced marker for quarantined container"
+        );
+
+        // Bug #23 regression: Track A reattach MUST restore RunningQuarantined from marker!
+        let _ = rt.prepare_for_upgrade();
+        drop(rt);
+        let mut rt2 = CrunRuntime::new(cfg).expect("restarted crun");
+        let report = rt2.reattach_sandboxes_matching(|_| true).expect("reattach");
+        assert_eq!(report.reattached.len(), 1);
+        assert_eq!(report.reattached[0].state, SandboxState::Running);
+        assert!(
+            rt2.is_egress_fenced(&sb),
+            "Track A reattach MUST preserve egress quarantine on Running container"
+        );
+        // Spurious resume on RunningQuarantined MUST NOT lift quarantine either!
+        rt2.resume(&sb).expect("idempotent resume on running");
+        assert!(rt2.is_egress_fenced(&sb));
+
+        rt2.destroy(&sb).expect("destroy");
         let _ = fs::remove_dir_all(&dir);
     }
 }

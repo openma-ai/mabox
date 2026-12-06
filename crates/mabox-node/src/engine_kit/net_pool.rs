@@ -24,7 +24,7 @@
 //! 4. **Track A Reattach safety**: `reserve_slot(slot)` marks slots owned by
 //!    live reattached containers as in-use so new launches never collide.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
 use std::net::Ipv4Addr;
@@ -35,6 +35,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use mabox_control::{NetworkAction, NetworkDirection, NetworkPolicy, validate_network_rule};
+use mabox_core::fsm::node::resource_pool::NetworkSlotPoolState;
 use serde::{Deserialize, Serialize};
 
 /// Marker file written in `<bundle_dir>` while a slot's L2/L3 egress is fenced (PR #68).
@@ -183,16 +184,29 @@ struct PrewarmedSlot {
     container_veth: String,
 }
 
-#[derive(Default)]
 struct PoolState {
-    in_use: BTreeSet<u32>,
-    ready: VecDeque<PrewarmedSlot>,
-    recycle: VecDeque<PrewarmedSlot>,
+    /// Authoritative pure Sans-I/O bounded slot pool FSM (`NetworkSlotPoolFsm`).
+    /// Tracks `Provisioning | Ready | InUse | QueuedRecycle | Recycling` so a
+    /// slot undergoing off-lock reset can NEVER be double-allocated or reclaimed.
+    fsm: NetworkSlotPoolState,
+    descriptors: BTreeMap<u32, PrewarmedSlot>,
     base_table_initialized: bool,
-    shutdown: bool,
     total_acquired: u64,
     pool_hits: u64,
     cold_allocations: u64,
+}
+
+impl PoolState {
+    fn new(max_slots: u32) -> Self {
+        Self {
+            fsm: NetworkSlotPoolState::new(max_slots.min(16_383)),
+            descriptors: BTreeMap::new(),
+            base_table_initialized: false,
+            total_acquired: 0,
+            pool_hits: 0,
+            cold_allocations: 0,
+        }
+    }
 }
 
 struct PoolInner {
@@ -230,9 +244,10 @@ impl VethSlotPool {
     /// background pre-warmer / recycler thread when `prewarm_target > 0`.
     #[must_use]
     pub fn new(config: VethPoolConfig) -> Self {
+        let max_slots = config.max_slots;
         let inner = Arc::new(PoolInner {
             config,
-            state: Mutex::new(PoolState::default()),
+            state: Mutex::new(PoolState::new(max_slots)),
             cv: Condvar::new(),
         });
 
@@ -282,9 +297,9 @@ impl VethSlotPool {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         VethSlotPoolStats {
-            prewarmed_ready: guard.ready.len(),
-            in_use: guard.in_use.len(),
-            pending_recycle: guard.recycle.len(),
+            prewarmed_ready: guard.fsm.ready_count(),
+            in_use: guard.fsm.in_use_count(),
+            pending_recycle: guard.fsm.pending_recycle_count(),
             total_acquired: guard.total_acquired,
             pool_hits: guard.pool_hits,
             cold_allocations: guard.cold_allocations,
@@ -299,9 +314,11 @@ impl VethSlotPool {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        guard.ready.retain(|s| s.slot != slot);
-        guard.recycle.retain(|s| s.slot != slot);
-        guard.in_use.insert(slot)
+        let reserved = guard.fsm.reserve_reattached(slot);
+        if reserved {
+            guard.descriptors.remove(&slot);
+        }
+        reserved
     }
 
     /// Waits up to `timeout` for at least `target` pre-warmed slots to become ready.
@@ -312,7 +329,7 @@ impl VethSlotPool {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        while guard.ready.len() < target && !guard.shutdown {
+        while guard.fsm.ready_count() < target && !guard.fsm.shutdown {
             let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
                 break;
             };
@@ -323,23 +340,21 @@ impl VethSlotPool {
                 .unwrap_or_else(PoisonError::into_inner);
             guard = next;
         }
-        guard.ready.len() >= target
+        guard.fsm.ready_count() >= target
     }
 
     /// Returns all slot IDs currently owned by this pool (`in_use`, `ready`,
-    /// and `recycle`) so startup orphan reclaim never deletes live pre-warmed
-    /// or Track A reattached slots (migrating PR #69).
+    /// `recycle`, `provisioning`, and mid-reset `recycling`) so startup orphan
+    /// reclaim never deletes live pre-warmed, recycling, or Track A reattached
+    /// slots (migrating PR #69).
     #[must_use]
     pub fn active_slot_ids(&self) -> BTreeSet<u32> {
-        let guard = self
-            .inner
+        self.inner
             .state
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut active = guard.in_use.clone();
-        active.extend(guard.ready.iter().map(|s| s.slot));
-        active.extend(guard.recycle.iter().map(|s| s.slot));
-        active
+            .unwrap_or_else(PoisonError::into_inner)
+            .fsm
+            .active_slot_ids()
     }
 
     fn pop_healthy_ready_slot(&self) -> Option<PrewarmedSlot> {
@@ -350,10 +365,13 @@ impl VethSlotPool {
                     .state
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                let popped = guard.ready.pop_front()?;
-                guard.in_use.insert(popped.slot);
+                let slot = guard.fsm.pop_ready_for_use()?;
+                let desc = guard
+                    .descriptors
+                    .remove(&slot)
+                    .or_else(|| build_slot_descriptor(&self.inner.config, slot).ok())?;
                 self.inner.cv.notify_all();
-                popped
+                desc
             };
             if self.inner.config.backend == VethPoolBackend::LinuxSystem
                 && !slot_kernel_healthy(&candidate)
@@ -364,7 +382,7 @@ impl VethSlotPool {
                     .state
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                guard.in_use.remove(&candidate.slot);
+                guard.fsm.release_direct(candidate.slot);
                 self.inner.cv.notify_all();
                 continue;
             }
@@ -403,8 +421,12 @@ impl VethSlotPool {
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let slot = next_free_slot_locked(&self.inner.config, &guard)?;
-            guard.in_use.insert(slot);
+            let slot = guard.fsm.allocate_cold_skipping(|_| false).ok_or_else(|| {
+                format!(
+                    "{} network slot pool exhausted",
+                    self.inner.config.engine_tag
+                )
+            })?;
             guard.total_acquired = guard.total_acquired.saturating_add(1);
             guard.cold_allocations = guard.cold_allocations.saturating_add(1);
             let built = build_slot_descriptor(&self.inner.config, slot)?;
@@ -420,7 +442,7 @@ impl VethSlotPool {
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            guard.in_use.remove(&slot_entry.slot);
+            guard.fsm.release_direct(slot_entry.slot);
             return Err(err);
         }
 
@@ -490,9 +512,9 @@ impl VethSlotPool {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        guard.in_use.remove(&slot_entry.slot);
-        if from_prewarm && !guard.shutdown {
-            guard.recycle.push_back(slot_entry);
+        let slot = slot_entry.slot;
+        if guard.fsm.release_to_recycle(slot, from_prewarm) {
+            guard.descriptors.insert(slot, slot_entry);
             self.inner.cv.notify_all();
         }
     }
@@ -559,9 +581,9 @@ impl VethSlotPool {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        guard.in_use.remove(&att.slot);
-        if !guard.shutdown && self.inner.config.prewarm_target > 0 {
-            guard.recycle.push_back(slot_entry);
+        let keep_for_pool = self.inner.config.prewarm_target > 0;
+        if guard.fsm.release_to_recycle(att.slot, keep_for_pool) {
+            guard.descriptors.insert(att.slot, slot_entry);
             self.inner.cv.notify_all();
         } else {
             drop(guard);
@@ -580,14 +602,20 @@ impl VethSlotPool {
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if guard.shutdown {
+            if guard.fsm.shutdown {
                 return;
             }
-            guard.shutdown = true;
+            let drained_ids = guard.fsm.shutdown_drain_idle();
             self.inner.cv.notify_all();
-            let mut drained: Vec<PrewarmedSlot> = guard.ready.drain(..).collect();
-            drained.extend(guard.recycle.drain(..));
-            drained
+            drained_ids
+                .into_iter()
+                .filter_map(|slot| {
+                    guard
+                        .descriptors
+                        .remove(&slot)
+                        .or_else(|| build_slot_descriptor(&self.inner.config, slot).ok())
+                })
+                .collect()
         };
         if let Ok(mut handle_guard) = self.worker.lock()
             && let Some(handle) = handle_guard.take()
@@ -600,19 +628,6 @@ impl VethSlotPool {
             }
         }
     }
-}
-
-fn next_free_slot_locked(config: &VethPoolConfig, state: &PoolState) -> Result<u32, String> {
-    let max_slot = config.max_slots.min(16_383);
-    for slot in 1..=max_slot {
-        if !state.in_use.contains(&slot)
-            && !state.ready.iter().any(|s| s.slot == slot)
-            && !state.recycle.iter().any(|s| s.slot == slot)
-        {
-            return Ok(slot);
-        }
-    }
-    Err(format!("{} network slot pool exhausted", config.engine_tag))
 }
 
 fn build_slot_descriptor(config: &VethPoolConfig, slot: u32) -> Result<PrewarmedSlot, String> {
@@ -633,24 +648,26 @@ fn pool_worker_loop(inner: &Arc<PoolInner>) {
     loop {
         let (to_recycle, should_prewarm) = {
             let mut guard = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
-            while !guard.shutdown
-                && guard.recycle.is_empty()
-                && guard.ready.len() >= inner.config.prewarm_target
+            while !guard.fsm.shutdown
+                && guard.fsm.pending_recycle_count() == 0
+                && guard.fsm.ready_count() >= inner.config.prewarm_target
             {
                 guard = inner.cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
             }
-            if guard.shutdown {
+            if guard.fsm.shutdown {
                 return;
             }
-            let recycle = guard.recycle.pop_front();
-            let need_more = recycle.is_none() && guard.ready.len() < inner.config.prewarm_target;
-            let reserved = if need_more {
-                next_free_slot_locked(&inner.config, &guard)
-                    .ok()
-                    .and_then(|slot| {
-                        guard.in_use.insert(slot);
-                        build_slot_descriptor(&inner.config, slot).ok()
-                    })
+            let recycle = guard.fsm.begin_recycle().and_then(|slot| {
+                guard
+                    .descriptors
+                    .remove(&slot)
+                    .or_else(|| build_slot_descriptor(&inner.config, slot).ok())
+            });
+            let reserved = if recycle.is_none() {
+                guard
+                    .fsm
+                    .begin_prewarm(inner.config.prewarm_target)
+                    .and_then(|slot| build_slot_descriptor(&inner.config, slot).ok())
             } else {
                 None
             };
@@ -658,48 +675,68 @@ fn pool_worker_loop(inner: &Arc<PoolInner>) {
         };
 
         if let Some(recycled) = to_recycle {
-            // Keep recycled slot if below target; otherwise tear it down to avoid hoarding.
+            let slot_id = recycled.slot;
             let keep = {
                 let guard = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
-                !guard.shutdown && guard.ready.len() < inner.config.prewarm_target
+                !guard.fsm.shutdown && guard.fsm.ready_count() < inner.config.prewarm_target
             };
-            if keep {
-                let ok = if inner.config.backend == VethPoolBackend::LinuxSystem {
+            let ok = if keep {
+                if inner.config.backend == VethPoolBackend::LinuxSystem {
                     reset_linux_veth_slot(&recycled).is_ok()
                 } else {
                     true
-                };
-                let mut guard = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
-                if ok && !guard.shutdown {
-                    guard.ready.push_back(recycled);
-                    inner.cv.notify_all();
-                } else if inner.config.backend == VethPoolBackend::LinuxSystem {
-                    drop(guard);
-                    teardown_linux_veth_slot(&recycled);
                 }
-            } else if inner.config.backend == VethPoolBackend::LinuxSystem {
+            } else {
+                false
+            };
+            let (kept_in_ready, should_teardown) = {
+                let mut guard = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
+                let below_target = guard.fsm.ready_count() < inner.config.prewarm_target;
+                let kept = guard.fsm.finish_recycle(slot_id, ok, below_target);
+                if kept {
+                    guard.descriptors.insert(slot_id, recycled.clone());
+                    inner.cv.notify_all();
+                    (true, false)
+                } else {
+                    // Only tear down host netns/veth if the slot wasn't stolen by Track A reattach!
+                    let owned_by_reattach = guard.fsm.active_slot_ids().contains(&slot_id);
+                    (false, !owned_by_reattach)
+                }
+            };
+            if !kept_in_ready
+                && should_teardown
+                && inner.config.backend == VethPoolBackend::LinuxSystem
+            {
                 teardown_linux_veth_slot(&recycled);
             }
             continue;
         }
 
         if let Some(new_slot) = should_prewarm {
+            let slot_id = new_slot.slot;
             let ok = if inner.config.backend == VethPoolBackend::LinuxSystem {
                 provision_linux_veth_slot(&new_slot).is_ok()
             } else {
                 true
             };
-            let mut guard = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.in_use.remove(&new_slot.slot);
-            if ok && !guard.shutdown {
-                guard.ready.push_back(new_slot);
-                inner.cv.notify_all();
-            } else if ok && inner.config.backend == VethPoolBackend::LinuxSystem {
-                drop(guard);
-                teardown_linux_veth_slot(&new_slot);
-            } else if !ok {
-                drop(guard);
-                thread::sleep(Duration::from_millis(200));
+            let (kept_in_ready, should_teardown) = {
+                let mut guard = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
+                let kept = guard.fsm.finish_prewarm(slot_id, ok);
+                if kept {
+                    guard.descriptors.insert(slot_id, new_slot.clone());
+                    inner.cv.notify_all();
+                    (true, false)
+                } else {
+                    let owned_by_reattach = guard.fsm.active_slot_ids().contains(&slot_id);
+                    (false, ok && !owned_by_reattach)
+                }
+            };
+            if !kept_in_ready {
+                if should_teardown && inner.config.backend == VethPoolBackend::LinuxSystem {
+                    teardown_linux_veth_slot(&new_slot);
+                } else if !ok {
+                    thread::sleep(Duration::from_millis(200));
+                }
             }
         }
     }

@@ -129,13 +129,13 @@ def check_fsm_purity(errors: list[str]) -> int:
     if not FSM_DIR.is_dir():
         errors.append(f"missing FVDD pure FSM directory: {FSM_DIR.relative_to(ROOT)}")
         return 0
-    files = sorted(FSM_DIR.glob("*.rs"))
+    files = sorted(FSM_DIR.rglob("*.rs"))
     if not files:
         errors.append("no Rust modules found under crates/mabox-core/src/fsm/")
         return 0
 
     for path in files:
-        rel = path.relative_to(ROOT)
+        rel = path.relative_to(ROOT).as_posix()
         raw = path.read_text(encoding="utf-8")
         prod = strip_comments_and_strings(split_prod_code(raw))
         for label, pattern in FORBIDDEN_PATTERNS:
@@ -145,7 +145,7 @@ def check_fsm_purity(errors: list[str]) -> int:
                     f"{rel}:{line_no}: forbidden impure construct ({label}) inside pure FVDD core"
                 )
         if path.name != "mod.rs":
-            if "impl PureStateMachine for" not in prod:
+            if not re.search(r"\bimpl(?:<[^>]+>)?\s+PureStateMachine\s+for\b", prod):
                 errors.append(f"{rel}: FSM module must implement PureStateMachine")
             if "fn check_invariants(" not in prod:
                 errors.append(f"{rel}: FSM module must define check_invariants()")
@@ -284,6 +284,11 @@ def check_production_delegation(errors: list[str]) -> int:
         ("crates/mabox-control/src/lsm_store.rs", "evaluate_checkpoint_delete_event"),
         ("crates/mabox-control/src/lsm_store.rs", "evaluate_checkpoint_delete_pins"),
         ("crates/mabox-control/src/lsm_store.rs", "IdemSlotFsm::transition"),
+        ("crates/mabox-control/src/lsm_store.rs", "CommitWaiterFsm::transition"),
+        ("crates/mabox-control/src/sqlite_store.rs", "CommitWaiterFsm::transition"),
+        ("crates/mabox-control/src/migrations.rs", "SchemaLedgerFsm::step"),
+        ("crates/mabox-control/src/migrations.rs", "validate_expand_migration_sql"),
+        ("crates/mabox-control/src/quotas.rs", "TokenBucketState"),
         ("crates/mabox-control/src/normalized_postgres.rs", "compute_autoscaler_lease_expiry"),
         (
             "crates/mabox-control/src/normalized_postgres.rs",
@@ -301,27 +306,38 @@ def check_production_delegation(errors: list[str]) -> int:
         ("crates/mabox-control/src/services.rs", "evaluate_service_demand_scaling"),
         ("crates/mabox-control/src/services.rs", "should_destroy_replica"),
         ("crates/mabox-control/src/http_server.rs", "evaluate_replica_health_sync"),
+        ("crates/mabox-control/src/http_server.rs", "DrainBarrierFsm::transition"),
         ("crates/mabox-control/src/templates.rs", "validate_template_build_event"),
+        ("crates/mabox-control/src/live_relay.rs", "LiveExecStreamBudgetState"),
+        ("crates/mabox-control/src/live_relay.rs", "RelaySlotFsm"),
         ("crates/mabox-storage/src/lib.rs", "can_evict_local_blob"),
-        ("crates/mabox-storage/src/upload_queue.rs", "evaluate_upload_admission"),
+        ("crates/mabox-storage/src/upload_queue.rs", "UploadQueueState"),
         ("crates/mabox-storage/src/upload_queue.rs", "evaluate_upload_attempt"),
-        ("crates/mabox-storage/src/upload_queue.rs", "evaluate_upload_wait_barrier"),
         ("crates/mabox-storage/src/peer.rs", "InFlightFetchFsm::transition"),
         ("crates/mabox-proxy/src/lib.rs", "mabox_core::fsm::policy::"),
         ("crates/mabox-proxy/src/ingress_tunnel.rs", "EdgeStreamOpenFsm::step"),
         ("crates/mabox-proxy/src/ingress_tunnel.rs", "evaluate_tunnel_stream_open"),
+        ("crates/mabox-proxy/src/ingress_tunnel.rs", "MuxStreamFlowState"),
+        ("crates/mabox-proxy/src/ingress_tunnel.rs", "DrainBarrierFsm::transition"),
         ("crates/mabox-proxy/src/service_router.rs", "select_weighted_revision_index"),
         ("crates/mabox-proxy/src/service_router.rs", "compute_local_soft_cap"),
+        ("crates/mabox-proxy/src/service_router.rs", "TenantKeepAlivePoolState"),
         ("crates/mabox-proxy/src/edge_proxy.rs", "parse_service_auth_mode"),
         ("crates/mabox-proxy/src/edge_proxy.rs", "service_claim_tenant_matches"),
+        ("crates/mabox-proxy/src/edge_proxy.rs", "DrainBarrierFsm::transition"),
+        ("crates/mabox-proxy/src/edge_proxy.rs", "InFlightFetchFsm::transition"),
         ("crates/mabox-guest-agent/src/vfs_bridge.rs", "GuestVfsBridgeFsm::step"),
+        ("crates/mabox-guest-agent/src/lib.rs", "GuestServiceProcessState"),
         ("crates/mabox-vm-shim/src/supervisor.rs", "NodeSupervisorFsm::step"),
+        ("crates/mabox-vm-shim/src/lib.rs", "ShimLifecycleState"),
         ("crates/mabox-vfs/src/engine.rs", "VfsFenceFsm"),
-        ("crates/mabox-vfs/src/engine.rs", "should_clear_staged_entry_after_flush"),
+        ("crates/mabox-vfs/src/engine.rs", "VfsStagingState"),
+        ("crates/mabox-vfs/src/engine.rs", "WriteHandlePhase"),
         ("crates/mabox-vfs/src/cache.rs", "TenantScopeAuthTable"),
         ("crates/mabox-vfs/src/cache.rs", "TenantChunkLruState"),
         ("crates/mabox-vfs/src/cache.rs", "is_metadata_cache_fresh"),
         ("crates/mabox-ublk/src/lease.rs", "UblkGraphLeaseFsm::step"),
+        ("crates/mabox-ublk/src/backend.rs", "InFlightFetchFsm::transition"),
         ("crates/mabox-ublk/src/linux_ublk.rs", "UblkDeviceLifecycle"),
         ("crates/mabox-uffd/src/lib.rs", "UffdFaultFsm::step"),
         ("crates/mabox-uffd/src/lib.rs", "evaluate_partial_op_pages"),
@@ -336,7 +352,22 @@ def check_production_delegation(errors: list[str]) -> int:
         ("crates/mabox-node/src/lib.rs", "validate_node_command_fence"),
         ("crates/mabox-node/src/lib.rs", "advance_recorded_fence"),
         ("crates/mabox-node/src/lib.rs", "evaluate_lease_phase"),
+        ("crates/mabox-node/src/lib.rs", "RuntimeInstancePhase"),
         ("crates/mabox-node/src/vz.rs", "VzSlotTableState"),
+        ("crates/mabox-node/src/vz.rs", "RuntimeInstancePhase"),
+        ("crates/mabox-node/src/crun.rs", "RuntimeInstancePhase"),
+        ("crates/mabox-node/src/gvisor.rs", "RuntimeInstancePhase"),
+        ("crates/mabox-node/src/isolate.rs", "RuntimeInstancePhase"),
+        ("crates/mabox-node/src/linux_ns.rs", "RuntimeInstancePhase"),
+        ("crates/mabox-node/src/wsl.rs", "RuntimeInstancePhase"),
+        ("crates/mabox-node/src/preemption.rs", "PreemptionLatchState"),
+        ("crates/mabox-node/src/cpu_pinning.rs", "GroupedResourcePoolState"),
+        ("crates/mabox-node/src/gvisor.rs", "allocate_exclusive_from_pool"),
+        ("crates/mabox-node/src/tap_network.rs", "NetworkSlotPoolState"),
+        ("crates/mabox-node/src/tap_network.rs", "TapSlotSecurityPhase"),
+        ("crates/mabox-node/src/engine_kit/net_pool.rs", "NetworkSlotPoolState"),
+        ("crates/mabox-node/src/engine_kit/async_cas.rs", "UploadQueueState"),
+        ("crates/mabox-node/src/dormant_fs.rs", "DormantLifecycleState"),
         ("crates/mabox-node/src/worker.rs", "evaluate_worker_poll_capacity"),
         ("crates/mabox-node/src/worker.rs", "evaluate_worker_active_fence"),
         ("crates/mabox-node/src/worker.rs", "CompletedOpCacheState"),

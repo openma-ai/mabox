@@ -237,7 +237,9 @@ struct ManagedNsSandbox {
     airgapped: bool,
     proxy_handle: Option<ProxyServerHandle>,
     proxy_env: BTreeMap<String, String>,
-    paused: bool,
+    /// Authoritative pure Sans-I/O execution & egress-fencing phase
+    /// (`mabox_core::fsm::node::RuntimeInstanceLifecycleFsm`).
+    lifecycle: mabox_core::fsm::node::RuntimeInstancePhase,
 }
 
 /// Native daemonless Linux kernel-namespace runtime implementing [`RuntimeControl`].
@@ -726,7 +728,7 @@ impl LinuxNamespaceRuntime {
                 airgapped,
                 proxy_handle,
                 proxy_env,
-                paused: false,
+                lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
             },
         );
         Ok(())
@@ -807,7 +809,7 @@ impl RuntimeControl for LinuxNamespaceRuntime {
             .sandboxes
             .get(id)
             .ok_or_else(|| LinuxNamespaceError::NotFound(id.clone()))?;
-        if sandbox.paused {
+        if sandbox.lifecycle.is_paused() {
             return Err(LinuxNamespaceError::CommandFailed(format!(
                 "cannot exec in paused sandbox {id}"
             )));
@@ -920,14 +922,21 @@ impl RuntimeControl for LinuxNamespaceRuntime {
     }
 
     fn pause(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
+        use mabox_core::fsm::node::InstancePausePlan;
         let sandbox = self
             .sandboxes
             .get_mut(id)
             .ok_or_else(|| LinuxNamespaceError::NotFound(id.clone()))?;
-        if sandbox.paused {
+        let plan = sandbox
+            .lifecycle
+            .plan_pause()
+            .map_err(|_| LinuxNamespaceError::NotFound(id.clone()))?;
+        if plan == InstancePausePlan::AlreadyPausedNoOp {
             return Ok(());
         }
-        if let Some(handle) = sandbox.proxy_handle.as_ref() {
+        if plan.should_fence_before_pause()
+            && let Some(handle) = sandbox.proxy_handle.as_ref()
+        {
             handle.fence();
         }
         #[cfg(unix)]
@@ -938,7 +947,7 @@ impl RuntimeControl for LinuxNamespaceRuntime {
             use nix::unistd::Pid;
             let _ = kill(Pid::from_raw(pid), Signal::SIGSTOP);
         }
-        sandbox.paused = true;
+        let _ = sandbox.lifecycle.commit_paused();
         Ok(())
     }
 
@@ -947,7 +956,7 @@ impl RuntimeControl for LinuxNamespaceRuntime {
             .sandboxes
             .get(id)
             .ok_or_else(|| LinuxNamespaceError::NotFound(id.clone()))?;
-        if !sandbox.paused {
+        if !sandbox.lifecycle.is_paused() {
             return Err(LinuxNamespaceError::CommandFailed(format!(
                 "sandbox {id} must be paused before snapshot"
             )));
@@ -1023,11 +1032,16 @@ impl RuntimeControl for LinuxNamespaceRuntime {
     }
 
     fn resume(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
+        use mabox_core::fsm::node::InstanceResumePlan;
         let sandbox = self
             .sandboxes
             .get_mut(id)
             .ok_or_else(|| LinuxNamespaceError::NotFound(id.clone()))?;
-        if !sandbox.paused {
+        let plan = sandbox
+            .lifecycle
+            .plan_resume()
+            .map_err(|_| LinuxNamespaceError::NotFound(id.clone()))?;
+        if plan == InstanceResumePlan::AlreadyRunningNoOp {
             return Ok(());
         }
         #[cfg(unix)]
@@ -1041,7 +1055,7 @@ impl RuntimeControl for LinuxNamespaceRuntime {
         if let Some(handle) = sandbox.proxy_handle.as_ref() {
             handle.unfence();
         }
-        sandbox.paused = false;
+        let _ = sandbox.lifecycle.commit_resumed(true);
         Ok(())
     }
 
@@ -1049,6 +1063,7 @@ impl RuntimeControl for LinuxNamespaceRuntime {
         let Some(mut sandbox) = self.sandboxes.remove(id) else {
             return Ok(());
         };
+        sandbox.lifecycle.mark_destroyed();
         if let Some(mut handle) = sandbox.proxy_handle.take() {
             handle.fence();
             handle.shutdown();
@@ -1062,19 +1077,23 @@ impl RuntimeControl for LinuxNamespaceRuntime {
     }
 
     fn fence_egress(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
-        if let Some(sandbox) = self.sandboxes.get(id)
-            && let Some(handle) = sandbox.proxy_handle.as_ref()
-        {
-            handle.fence();
+        if let Some(sandbox) = self.sandboxes.get_mut(id) {
+            if let Some(handle) = sandbox.proxy_handle.as_ref() {
+                handle.fence();
+            }
+            let _ = sandbox.lifecycle.commit_quarantine_fence();
         }
         Ok(())
     }
 
     fn is_egress_fenced(&self, id: &SandboxId) -> bool {
-        self.sandboxes
-            .get(id)
-            .and_then(|sandbox| sandbox.proxy_handle.as_ref())
-            .is_some_and(ProxyServerHandle::is_fenced)
+        self.sandboxes.get(id).is_some_and(|sandbox| {
+            sandbox.lifecycle.is_egress_fenced()
+                || sandbox
+                    .proxy_handle
+                    .as_ref()
+                    .is_some_and(ProxyServerHandle::is_fenced)
+        })
     }
 }
 

@@ -740,7 +740,6 @@ struct GVisorActiveExec {
     started_unix_ms: u64,
 }
 
-#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug)]
 struct GVisorRecord {
     cpu_millicores: u64,
@@ -755,7 +754,9 @@ struct GVisorRecord {
     network: Option<VethSlotAttachment>,
     proxy_handle: Option<ProxyServerHandle>,
     pinned_cpus: Option<PinnedEngineCpus>,
-    egress_fenced: bool,
+    /// Authoritative pure Sans-I/O execution & egress-fencing phase
+    /// (`mabox_core::fsm::node::RuntimeInstanceLifecycleFsm`).
+    lifecycle: mabox_core::fsm::node::RuntimeInstancePhase,
     active_execs: Arc<Mutex<HashMap<String, GVisorActiveExec>>>,
 }
 
@@ -2531,6 +2532,14 @@ impl GVisorRuntime {
                 }
             }
 
+            let marker_fenced = rec
+                .bundle_dir
+                .join(crate::engine_kit::EGRESS_FENCED_MARKER_FILENAME)
+                .exists();
+            let lifecycle = mabox_core::fsm::node::RuntimeInstancePhase::from_reattach(
+                state == SandboxState::Paused,
+                marker_fenced,
+            );
             self.sandboxes.insert(
                 sb_id.clone(),
                 GVisorRecord {
@@ -2546,7 +2555,7 @@ impl GVisorRuntime {
                     network,
                     proxy_handle: None,
                     pinned_cpus: None,
-                    egress_fenced: state == SandboxState::Paused,
+                    lifecycle,
                     active_execs: Arc::new(Mutex::new(HashMap::new())),
                 },
             );
@@ -3625,7 +3634,7 @@ impl RuntimeControl for GVisorRuntime {
                 network: prepared.network,
                 proxy_handle: prepared.proxy_handle,
                 pinned_cpus: prepared.pinned_cpus,
-                egress_fenced: false,
+                lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
                 active_execs: Arc::new(Mutex::new(HashMap::new())),
             },
         );
@@ -3642,18 +3651,64 @@ impl RuntimeControl for GVisorRuntime {
     }
 
     fn pause(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
-        let (effective_network_mode, nvproxy_enabled) = {
+        use mabox_core::fsm::node::InstancePausePlan;
+        let (effective_network_mode, nvproxy_enabled, plan, net_to_fence) = {
             let record = self
                 .sandboxes
                 .get(id)
                 .ok_or_else(|| GVisorRuntimeError::NotFound(id.clone()))?;
-            (record.effective_network_mode, record.nvproxy_enabled)
+            let plan = record
+                .lifecycle
+                .plan_pause()
+                .map_err(|_| GVisorRuntimeError::NotFound(id.clone()))?;
+            if plan == InstancePausePlan::AlreadyPausedNoOp {
+                return Ok(());
+            }
+            if plan.should_fence_before_pause()
+                && let Some(handle) = record.proxy_handle.as_ref()
+            {
+                handle.fence();
+            }
+            let net = if plan.should_fence_before_pause() {
+                record
+                    .network
+                    .clone()
+                    .map(|att| (att, record.bundle_dir.clone()))
+            } else {
+                None
+            };
+            (
+                record.effective_network_mode,
+                record.nvproxy_enabled,
+                plan,
+                net,
+            )
         };
-        // Fail-closed egress fencing before freezing the sandbox (PR #68).
-        self.fence_egress(id)?;
+        // Fail-closed egress fencing before freezing the sandbox (PR #68),
+        // preserving explicit quarantine on pause failure.
+        if let Some((att, bundle_dir)) = &net_to_fence {
+            self.platform
+                .fence_network(att, bundle_dir)
+                .map_err(GVisorRuntimeError::InvalidBundle)?;
+        }
         let mut command = self.command_for(effective_network_mode, nvproxy_enabled);
         command.arg("pause").arg(id.as_str());
-        Self::run_command("pause", command)?;
+        if let Err(err) = Self::run_command("pause", command) {
+            if plan.rollback_unfence_on_failure() {
+                if let Some((att, bundle_dir)) = &net_to_fence {
+                    let _ = self.platform.unfence_network(att, bundle_dir);
+                }
+                if let Some(record) = self.sandboxes.get(id)
+                    && let Some(handle) = record.proxy_handle.as_ref()
+                {
+                    handle.unfence();
+                }
+            }
+            return Err(err);
+        }
+        if let Some(record) = self.sandboxes.get_mut(id) {
+            let _ = record.lifecycle.commit_paused();
+        }
         Ok(())
     }
 
@@ -4046,7 +4101,7 @@ impl RuntimeControl for GVisorRuntime {
                 network,
                 proxy_handle,
                 pinned_cpus,
-                egress_fenced: false,
+                lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
                 active_execs: Arc::new(Mutex::new(HashMap::new())),
             },
         );
@@ -4054,34 +4109,48 @@ impl RuntimeControl for GVisorRuntime {
     }
 
     fn resume(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
-        let (effective_network_mode, nvproxy_enabled) = {
+        use mabox_core::fsm::node::InstanceResumePlan;
+        let (effective_network_mode, nvproxy_enabled, net_to_unfence) = {
             let record = self
                 .sandboxes
                 .get(id)
                 .ok_or_else(|| GVisorRuntimeError::NotFound(id.clone()))?;
-            (record.effective_network_mode, record.nvproxy_enabled)
+            let plan = record
+                .lifecycle
+                .plan_resume()
+                .map_err(|_| GVisorRuntimeError::NotFound(id.clone()))?;
+            if plan == InstanceResumePlan::AlreadyRunningNoOp {
+                return Ok(());
+            }
+            (
+                record.effective_network_mode,
+                record.nvproxy_enabled,
+                record
+                    .network
+                    .clone()
+                    .map(|att| (att, record.bundle_dir.clone())),
+            )
         };
         let mut command = self.command_for(effective_network_mode, nvproxy_enabled);
         command.arg("resume").arg(id.as_str());
         Self::run_command("resume", command)?;
-        let net_to_unfence = if let Some(record) = self.sandboxes.get_mut(id) {
-            record.egress_fenced = false;
-            if let Some(handle) = record.proxy_handle.as_ref() {
-                handle.unfence();
-            }
-            record
-                .network
-                .clone()
-                .map(|att| (att, record.bundle_dir.clone()))
-        } else {
-            None
-        };
-        if let Some((att, bundle_dir)) = net_to_unfence {
+        // Unfence host network FIRST so proxy & lifecycle stay fail-closed on failure (Bug #21).
+        let unfence_res = if let Some((att, bundle_dir)) = net_to_unfence {
             self.platform
                 .unfence_network(&att, &bundle_dir)
-                .map_err(GVisorRuntimeError::InvalidBundle)?;
+                .map_err(GVisorRuntimeError::InvalidBundle)
+        } else {
+            Ok(())
+        };
+        if let Some(record) = self.sandboxes.get_mut(id) {
+            if unfence_res.is_ok()
+                && let Some(handle) = record.proxy_handle.as_ref()
+            {
+                handle.unfence();
+            }
+            let _ = record.lifecycle.commit_resumed(unfence_res.is_ok());
         }
-        Ok(())
+        unfence_res
     }
     fn destroy(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
         let (nvproxy_enabled, effective_network_mode) = {
@@ -4103,6 +4172,7 @@ impl RuntimeControl for GVisorRuntime {
             vfs_mgr.teardown_sandbox(id.as_str(), None);
         }
         if let Some(mut record) = self.sandboxes.remove(id) {
+            record.lifecycle.mark_destroyed();
             if let Some(mut handle) = record.proxy_handle.take() {
                 handle.shutdown();
             }
@@ -4127,29 +4197,40 @@ impl RuntimeControl for GVisorRuntime {
     }
 
     fn fence_egress(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
-        let net_to_fence = if let Some(record) = self.sandboxes.get_mut(id) {
-            if let Some(handle) = record.proxy_handle.as_ref() {
-                handle.fence();
+        use mabox_core::fsm::node::InstanceFencePlan;
+        let (should_commit, net_to_fence) = if let Some(record) = self.sandboxes.get(id) {
+            match record.lifecycle.plan_fence() {
+                Ok(InstanceFencePlan::ApplyFence) => {
+                    if let Some(handle) = record.proxy_handle.as_ref() {
+                        handle.fence();
+                    }
+                    (
+                        true,
+                        record
+                            .network
+                            .clone()
+                            .map(|att| (att, record.bundle_dir.clone())),
+                    )
+                }
+                Ok(InstanceFencePlan::AlreadyFencedNoOp) | Err(_) => (false, None),
             }
-            record.egress_fenced = true;
-            record
-                .network
-                .clone()
-                .map(|att| (att, record.bundle_dir.clone()))
         } else {
-            None
+            (false, None)
         };
         if let Some((att, bundle_dir)) = net_to_fence {
             self.platform
                 .fence_network(&att, &bundle_dir)
                 .map_err(GVisorRuntimeError::InvalidBundle)?;
         }
+        if should_commit && let Some(record) = self.sandboxes.get_mut(id) {
+            let _ = record.lifecycle.commit_quarantine_fence();
+        }
         Ok(())
     }
 
     fn is_egress_fenced(&self, id: &SandboxId) -> bool {
         self.sandboxes.get(id).is_some_and(|record| {
-            record.egress_fenced
+            record.lifecycle.is_egress_fenced()
                 || record
                     .proxy_handle
                     .as_ref()
@@ -5345,6 +5426,115 @@ esac
             "CRITICAL ESCAPE: unpack_gvisor_tar_safely wrote outside dest_dir!"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gvisor_quarantined_reattach_preserves_fence_and_failed_pause_keeps_quarantine() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("gv-quarantine-reattach");
+        let base_rootfs = dir.join("base-rootfs");
+        fs::create_dir_all(base_rootfs.join("etc")).expect("mkdir etc");
+        let mock_runsc = dir.join("mock-runsc.sh");
+        fs::write(
+            &mock_runsc,
+            r#"#!/bin/sh
+ROOT=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --root=*) ROOT="${1#--root=}"; shift ;;
+    --root) ROOT="$2"; shift 2 ;;
+    --*) shift ;;
+    *) break ;;
+  esac
+done
+CMD="$1"
+shift
+case "$CMD" in
+  run)
+    ID=""
+    for arg in "$@"; do ID="$arg"; done
+    mkdir -p "$ROOT/$ID"
+    echo "running" > "$ROOT/$ID/state"
+    ;;
+  pause)
+    echo "injected pause failure" >&2
+    exit 1
+    ;;
+  state)
+    ID="$1"
+    if [ -f "$ROOT/$ID/state" ]; then
+      ST=$(cat "$ROOT/$ID/state")
+      printf '{"id":"%s","status":"%s","pid":6161}\n' "$ID" "$ST"
+    else
+      exit 1
+    fi
+    ;;
+  delete)
+    ID=""
+    for arg in "$@"; do ID="$arg"; done
+    rm -rf "$ROOT/$ID"
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"#,
+        )
+        .expect("write mock runsc");
+        fs::set_permissions(&mock_runsc, fs::Permissions::from_mode(0o755)).expect("chmod mock");
+
+        let make_cfg = || {
+            let mut cfg = GVisorRuntimeConfig::new(&mock_runsc, &dir, dir.join("state"))
+                .with_network_mode(GVisorNetworkMode::Sandbox)
+                .with_network_backend(GVisorNetworkBackend::DryRun)
+                .with_overlayfs(false);
+            cfg.default_rootfs_dir = Some(base_rootfs.clone());
+            cfg
+        };
+        let spec = SandboxSpec {
+            image_ref: "python:3.12".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 512,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        let mut rt = GVisorRuntime::new(make_cfg());
+        let sb = SandboxId::new("sb-gv-quar").expect("sb");
+        rt.launch_with_policy(&sb, &spec, &SandboxPolicy::default())
+            .expect("launch");
+
+        // Explicit quarantine via fence_egress while Running.
+        rt.fence_egress(&sb).expect("fence_egress");
+        assert!(rt.is_egress_fenced(&sb));
+        let marker = dir
+            .join("state/bundles/sb-gv-quar")
+            .join(crate::engine_kit::EGRESS_FENCED_MARKER_FILENAME);
+        assert!(marker.is_file(), "fence_egress must persist marker");
+
+        // Bug #24 regression: failed pause MUST preserve explicit RunningQuarantined fence!
+        assert!(rt.pause(&sb).is_err(), "mock runsc pause fails");
+        assert!(rt.is_egress_fenced(&sb));
+        assert!(marker.is_file());
+
+        // Bug #23 regression: Track A reattach MUST restore RunningQuarantined from marker!
+        let _ = rt.prepare_for_upgrade();
+        drop(rt);
+        let mut rt2 = GVisorRuntime::new(make_cfg());
+        let report = rt2.reattach_sandboxes_matching(|_| true).expect("reattach");
+        assert_eq!(report.reattached.len(), 1);
+        assert_eq!(report.reattached[0].state, SandboxState::Running);
+        assert!(
+            rt2.is_egress_fenced(&sb),
+            "Track A reattach MUST preserve egress quarantine on Running gVisor container"
+        );
+        rt2.resume(&sb).expect("idempotent resume on running");
+        assert!(rt2.is_egress_fenced(&sb));
+
+        rt2.destroy(&sb).expect("destroy");
         let _ = fs::remove_dir_all(&dir);
     }
 }

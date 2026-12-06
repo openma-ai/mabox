@@ -24,8 +24,9 @@ use mabox_core::fsm::node::{
     CompletedOpCacheFsm, CompletedOpCacheState, CompletedOpEvent, DormantLifecycleEvent,
     DormantLifecycleFsm, DormantLifecycleState, GroupedResourcePoolEvent, GroupedResourcePoolFsm,
     GroupedResourcePoolState, NetworkSlotPoolEvent, NetworkSlotPoolFsm, NetworkSlotPoolState,
-    PureDormantBacking, TapSlotSecurityEvent, TapSlotSecurityFsm, TapSlotSecurityPhase,
-    VzSlotCoordinatorFsm, VzSlotEvent, VzSlotTableState,
+    PureDormantBacking, RuntimeInstanceEvent, RuntimeInstanceLifecycleFsm, RuntimeInstancePhase,
+    TapSlotSecurityEvent, TapSlotSecurityFsm, TapSlotSecurityPhase, VzSlotCoordinatorFsm,
+    VzSlotEvent, VzSlotTableState,
 };
 use mabox_core::fsm::rollout::{
     AutoscalerLeaseEvent, AutoscalerLeaseFsm, AutoscalerLeaseState, PureNodeState, PureRolloutNode,
@@ -251,12 +252,13 @@ fn run_swarm_seed(seed: u64, steps_per_seed: usize) {
     let mut live_exec_state = LiveExecStreamBudgetState::new(16);
     let mut relay_slot_state = RelaySlotPhase::QueuedOnNode;
     let mut guest_svc_state = GuestServiceProcessState::NotStarted;
+    let mut rt_inst_state = RuntimeInstancePhase::RunningOpen;
 
     let mut next_stream_id = 1_u32;
 
     for step in 0..steps_per_seed {
-        // Choose which FSM domain to step on this tick (weighted across all 29 FSMs).
-        match rng.usize_range(26) {
+        // Choose which FSM domain to step on this tick (weighted across all 30 FSMs).
+        match rng.usize_range(27) {
             0 => {
                 // SandboxFsm
                 let tenant = u8::try_from(1 + rng.usize_range(2)).unwrap_or(1);
@@ -1160,7 +1162,7 @@ fn run_swarm_seed(seed: u64, steps_per_seed: usize) {
                     relay_slot_state = RelaySlotPhase::QueuedOnNode;
                 }
             }
-            _ => {
+            25 => {
                 // GuestServiceProcessFsm
                 let pid = u32::try_from(1 + rng.usize_range(3)).unwrap_or(1);
                 let ev = match rng.usize_range(5) {
@@ -1189,6 +1191,34 @@ fn run_swarm_seed(seed: u64, steps_per_seed: usize) {
                     &mut guest_svc_state,
                     &ev,
                 );
+            }
+            _ => {
+                // RuntimeInstanceLifecycleFsm
+                let ev = match rng.usize_range(4) {
+                    0 => RuntimeInstanceEvent::FenceEgress {
+                        host_fence_ok: (rng.next_u64() & 1) == 0,
+                    },
+                    1 => RuntimeInstanceEvent::Pause {
+                        host_fence_ok: (rng.next_u64() & 1) == 0,
+                        runtime_pause_ok: (rng.next_u64() & 2) == 0,
+                    },
+                    2 => RuntimeInstanceEvent::Resume {
+                        runtime_resume_ok: (rng.next_u64() & 1) == 0,
+                        host_unfence_ok: (rng.next_u64() & 2) == 0,
+                    },
+                    _ => RuntimeInstanceEvent::Destroy,
+                };
+                drive_step::<RuntimeInstanceLifecycleFsm>(
+                    "RuntimeInstanceLifecycleFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut rt_inst_state,
+                    &ev,
+                );
+                if rt_inst_state.is_destroyed() {
+                    rt_inst_state = RuntimeInstancePhase::RunningOpen;
+                }
             }
         }
     }

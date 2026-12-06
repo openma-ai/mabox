@@ -2720,6 +2720,11 @@ impl AppleVzRuntime {
                     skip_mounts,
                 )?;
             }
+            let default_env = crate::merged_sandbox_default_env(policy, &proxy_env);
+            if skip_mounts || !default_env.is_empty() || policy.template_workdir.is_some() {
+                let _ = guest_agent
+                    .configure_defaults(&default_env, policy.template_workdir.as_deref());
+            }
             if let Some(target_mib) = settings.initial_balloon_target_mib {
                 let target_bytes = target_mib.saturating_mul(1024 * 1024);
                 let cmd = serde_json::json!({

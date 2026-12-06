@@ -822,21 +822,23 @@ fn handle_pty_connection(stream: VsockStream, agent: &GuestAgent) {
         }
     };
 
-    let mut cmd = CommandBuilder::new(&req.program);
+    let (merged_env, resolved_cwd) = agent.effective_exec_env_and_cwd(&req.env, req.cwd.as_deref());
+    let spawn_program = GuestAgent::resolve_program_in_path(&req.program, &merged_env);
+    let mut cmd = CommandBuilder::new(&spawn_program);
     cmd.args(&req.args);
-    if let Some(cwd) = &req.cwd {
+    if let Some(cwd) = resolved_cwd {
         cmd.cwd(cwd);
     }
-    if !req.env.contains_key("TERM") {
+    if !merged_env.contains_key("TERM") {
         cmd.env("TERM", "xterm-256color");
     }
-    if !req.env.contains_key("PATH") {
+    if !merged_env.contains_key("PATH") {
         cmd.env(
             "PATH",
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         );
     }
-    for (k, v) in &req.env {
+    for (k, v) in &merged_env {
         cmd.env(k, v);
     }
 

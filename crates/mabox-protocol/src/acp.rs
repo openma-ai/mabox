@@ -287,6 +287,7 @@ pub struct AcpSessionFsm {
     state: AcpSessionState,
     mapper: AcpPathMapper,
     idle_pause_ms: Option<u64>,
+    isolate_client_fs_and_terminal: bool,
     needs_replay_on_connect: bool,
     cached_initialize_request: Option<Value>,
     cached_session_id: Option<String>,
@@ -309,6 +310,7 @@ impl AcpSessionFsm {
             state: AcpSessionState::Disconnected,
             mapper,
             idle_pause_ms,
+            isolate_client_fs_and_terminal: true,
             needs_replay_on_connect: false,
             cached_initialize_request: None,
             cached_session_id: None,
@@ -321,6 +323,21 @@ impl AcpSessionFsm {
             active_replay_load_id: None,
             queued_for_sandbox: VecDeque::new(),
         }
+    }
+
+    /// Controls whether ACP `initialize.params.clientCapabilities.fs` and
+    /// `clientCapabilities.terminal` are delegated to the local host client.
+    ///
+    /// By default (`delegate = false`), `mabox acp` fails closed and rewrites
+    /// `fs.readTextFile`, `fs.writeTextFile`, and `terminal` to `false` so
+    /// sandboxed ACP agents execute file and shell operations strictly inside
+    /// the sandbox while still passing `session/request_permission` through to
+    /// the local client. Pass `delegate = true` only when explicitly opting in
+    /// (`--delegate-local-fs`).
+    #[must_use]
+    pub const fn with_delegate_local_fs(mut self, delegate: bool) -> Self {
+        self.isolate_client_fs_and_terminal = !delegate;
+        self
     }
 
     /// Returns the current lifecycle state.
@@ -392,6 +409,9 @@ impl AcpSessionFsm {
 
         match method.as_deref() {
             Some("initialize") => {
+                if self.isolate_client_fs_and_terminal {
+                    sanitize_initialize_client_capabilities(&mut msg);
+                }
                 self.cached_initialize_request = Some(msg.clone());
                 self.idle_since_ms = None;
             }
@@ -643,6 +663,34 @@ fn canonical_json_id(id: &Value) -> String {
     serde_json::to_string(id).unwrap_or_default()
 }
 
+fn sanitize_initialize_client_capabilities(msg: &mut Value) {
+    let Some(root) = msg.as_object_mut() else {
+        return;
+    };
+    let params = root.entry("params".to_owned()).or_insert_with(|| json!({}));
+    let Some(params_obj) = params.as_object_mut() else {
+        return;
+    };
+    let caps = params_obj
+        .entry("clientCapabilities".to_owned())
+        .or_insert_with(|| json!({}));
+    if !caps.is_object() {
+        *caps = json!({});
+    }
+    let Some(caps_obj) = caps.as_object_mut() else {
+        return;
+    };
+    let fs_entry = caps_obj.entry("fs".to_owned()).or_insert_with(|| json!({}));
+    if !fs_entry.is_object() {
+        *fs_entry = json!({});
+    }
+    if let Some(fs_obj) = fs_entry.as_object_mut() {
+        fs_obj.insert("readTextFile".to_owned(), Value::Bool(false));
+        fs_obj.insert("writeTextFile".to_owned(), Value::Bool(false));
+    }
+    caps_obj.insert("terminal".to_owned(), Value::Bool(false));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -878,5 +926,158 @@ mod tests {
         let v: Value = serde_json::from_str(&err_msg).expect("json");
         assert_eq!(v["id"], "turn-99");
         assert_eq!(v["error"]["code"], -32000);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn initialize_isolates_client_fs_and_terminal_by_default_including_replay() {
+        let mut fsm = AcpSessionFsm::new(
+            AcpPathMapper::new("/Users/alice/repo", "/workspace"),
+            Some(5_000),
+        );
+        let init_line = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientCapabilities": {
+                    "fs": {
+                        "readTextFile": true,
+                        "writeTextFile": true,
+                        "customFsFlag": true
+                    },
+                    "terminal": true,
+                    "customCap": "keep"
+                }
+            }
+        })
+        .to_string();
+
+        assert_eq!(
+            fsm.on_client_line(&init_line, 100),
+            vec![AcpAction::EnsureSandboxConnected]
+        );
+        let connected = fsm.on_transport_connected();
+        let sent_init = connected
+            .iter()
+            .find_map(|a| match a {
+                AcpAction::SendToSandbox(line) => serde_json::from_str::<Value>(line).ok(),
+                _ => None,
+            })
+            .expect("sanitized initialize sent");
+        assert_eq!(
+            sent_init["params"]["clientCapabilities"]["fs"]["readTextFile"],
+            false
+        );
+        assert_eq!(
+            sent_init["params"]["clientCapabilities"]["fs"]["writeTextFile"],
+            false
+        );
+        assert_eq!(
+            sent_init["params"]["clientCapabilities"]["fs"]["customFsFlag"],
+            true
+        );
+        assert_eq!(sent_init["params"]["clientCapabilities"]["terminal"], false);
+        assert_eq!(
+            sent_init["params"]["clientCapabilities"]["customCap"],
+            "keep"
+        );
+
+        // `session/request_permission` from agent -> client must still pass through untouched
+        // (with guest paths translated back to local paths).
+        let perm_req = json!({
+            "jsonrpc": "2.0",
+            "id": "perm-1",
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "sess-1",
+                "toolCall": {
+                    "title": "Run tests",
+                    "locations": [{ "path": "/workspace/src/lib.rs" }]
+                }
+            }
+        })
+        .to_string();
+        let to_client = fsm.on_sandbox_line(&perm_req, 200);
+        let forwarded = to_client
+            .iter()
+            .find_map(|a| match a {
+                AcpAction::SendToClient(line) => serde_json::from_str::<Value>(line).ok(),
+                _ => None,
+            })
+            .expect("permission request forwarded to client");
+        assert_eq!(forwarded["method"], "session/request_permission");
+        assert_eq!(
+            forwarded["params"]["toolCall"]["locations"][0]["path"],
+            "/Users/alice/repo/src/lib.rs"
+        );
+
+        // Trigger disconnect/reconnect replay and confirm replayed initialize stays isolated.
+        let _ = fsm.on_transport_closed("idle");
+        let _ = fsm.on_client_line(
+            &json!({"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{}}).to_string(),
+            6_000,
+        );
+        let replayed = fsm.on_transport_connected();
+        let replay_init = replayed
+            .iter()
+            .find_map(|a| match a {
+                AcpAction::SendToSandbox(line) => serde_json::from_str::<Value>(line).ok(),
+                _ => None,
+            })
+            .expect("replayed initialize sent");
+        assert_eq!(replay_init["method"], "initialize");
+        assert_eq!(
+            replay_init["params"]["clientCapabilities"]["fs"]["readTextFile"],
+            false
+        );
+        assert_eq!(
+            replay_init["params"]["clientCapabilities"]["fs"]["writeTextFile"],
+            false
+        );
+        assert_eq!(
+            replay_init["params"]["clientCapabilities"]["terminal"],
+            false
+        );
+    }
+
+    #[test]
+    fn initialize_preserves_client_fs_and_terminal_when_delegate_local_fs_enabled() {
+        let mut fsm =
+            AcpSessionFsm::new(AcpPathMapper::new("/Users/alice/repo", "/workspace"), None)
+                .with_delegate_local_fs(true);
+        let init_line = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientCapabilities": {
+                    "fs": { "readTextFile": true, "writeTextFile": true },
+                    "terminal": true
+                }
+            }
+        })
+        .to_string();
+
+        let _ = fsm.on_client_line(&init_line, 100);
+        let connected = fsm.on_transport_connected();
+        let sent_init = connected
+            .iter()
+            .find_map(|a| match a {
+                AcpAction::SendToSandbox(line) => serde_json::from_str::<Value>(line).ok(),
+                _ => None,
+            })
+            .expect("delegated initialize sent");
+        assert_eq!(
+            sent_init["params"]["clientCapabilities"]["fs"]["readTextFile"],
+            true
+        );
+        assert_eq!(
+            sent_init["params"]["clientCapabilities"]["fs"]["writeTextFile"],
+            true
+        );
+        assert_eq!(sent_init["params"]["clientCapabilities"]["terminal"], true);
     }
 }

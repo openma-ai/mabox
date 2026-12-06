@@ -205,6 +205,12 @@ impl Drop for ServiceStartingGuard {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct RuntimeExecDefaults {
+    env: BTreeMap<String, String>,
+    cwd: Option<String>,
+}
+
 /// Guest agent implementation with bounded streaming command output,
 /// process-group signal tracking, streaming tar archives, native
 /// filesystem operations, Serverless service process supervision, and
@@ -215,6 +221,7 @@ pub struct GuestAgent {
     tracked_pids: Arc<Mutex<HashSet<u32>>>,
     active_execs: Arc<Mutex<HashMap<u64, TrackedExec>>>,
     service: Arc<Mutex<SupervisedServiceState>>,
+    runtime_defaults: Arc<Mutex<RuntimeExecDefaults>>,
     post_restore_env: Arc<Mutex<BTreeMap<String, String>>>,
 }
 
@@ -225,6 +232,7 @@ impl Default for GuestAgent {
             tracked_pids: Arc::new(Mutex::new(HashSet::new())),
             active_execs: Arc::new(Mutex::new(HashMap::new())),
             service: Arc::new(Mutex::new(SupervisedServiceState::default())),
+            runtime_defaults: Arc::new(Mutex::new(RuntimeExecDefaults::default())),
             post_restore_env: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
@@ -262,8 +270,94 @@ impl GuestAgent {
             tracked_pids: Arc::new(Mutex::new(HashSet::new())),
             active_execs: Arc::new(Mutex::new(HashMap::new())),
             service: Arc::new(Mutex::new(SupervisedServiceState::default())),
+            runtime_defaults: Arc::new(Mutex::new(RuntimeExecDefaults::default())),
             post_restore_env: Arc::new(Mutex::new(BTreeMap::new())),
         }
+    }
+
+    /// Computes the effective environment and working directory for a guest
+    /// command by layering (lowest to highest priority):
+    ///
+    /// 1. `/etc/mabox/image-config.json` OCI image defaults (`ENV`, `WORKDIR`)
+    /// 2. Sandbox runtime defaults pushed by `mabox-node` via
+    ///    [`Payload::ConfigureDefaults`] (`template_env`, harness `PATH`,
+    ///    egress `proxy_env`, secret placeholders, `template_workdir`)
+    /// 3. Per-replica `post_restore_env` from [`Payload::PostRestoreHandshake`]
+    /// 4. Per-request explicit `req_env` and `req_cwd` overrides
+    #[must_use]
+    pub fn effective_exec_env_and_cwd(
+        &self,
+        req_env: &BTreeMap<String, String>,
+        req_cwd: Option<&str>,
+    ) -> (BTreeMap<String, String>, Option<String>) {
+        let oci_defaults = load_guest_image_defaults();
+        self.effective_exec_env_and_cwd_with_oci(&oci_defaults, req_env, req_cwd)
+    }
+
+    fn effective_exec_env_and_cwd_with_oci(
+        &self,
+        oci_defaults: &GuestImageDefaults,
+        req_env: &BTreeMap<String, String>,
+        req_cwd: Option<&str>,
+    ) -> (BTreeMap<String, String>, Option<String>) {
+        let runtime_defaults = self
+            .runtime_defaults
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let post_restore = self
+            .post_restore_env
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+
+        let mut merged_env = BTreeMap::new();
+        merged_env.extend(oci_defaults.env.clone());
+        merged_env.extend(runtime_defaults.env);
+        merged_env.extend(post_restore);
+        for (k, v) in req_env {
+            merged_env.insert(k.clone(), v.clone());
+        }
+        if !merged_env.contains_key("PATH") {
+            let needs_default_path = std::env::var("PATH").map_or(true, |val| {
+                val.trim().is_empty() || !val.contains("/usr/bin")
+            });
+            if needs_default_path {
+                merged_env.insert("PATH".to_owned(), DEFAULT_GUEST_PATH.to_owned());
+            }
+        }
+
+        let resolved_cwd = req_cwd
+            .map(str::trim)
+            .filter(|dir| !dir.is_empty())
+            .map(ToOwned::to_owned)
+            .or(runtime_defaults.cwd)
+            .or_else(|| oci_defaults.working_dir.clone());
+        (merged_env, resolved_cwd)
+    }
+
+    /// Resolves a bare executable name (no path separator) against `PATH` in
+    /// `env` so harness binaries mounted under `/.mabox/harness/bin` and pushed
+    /// via [`Payload::ConfigureDefaults`] work deterministically across glibc,
+    /// musl, and PTY spawns without mutating PID 1's global environment.
+    #[must_use]
+    pub fn resolve_program_in_path(program: &str, env: &BTreeMap<String, String>) -> String {
+        if program.is_empty() || program.contains('/') || program.contains('\\') {
+            return program.to_owned();
+        }
+        let Some(path_var) = env.get("PATH") else {
+            return program.to_owned();
+        };
+        for dir in std::env::split_paths(path_var) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let candidate = dir.join(program);
+            if is_executable_file(&candidate) {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+        program.to_owned()
     }
 
     /// Runs `spawn` while serializing against [`Self::try_reap_orphans`] and
@@ -614,6 +708,9 @@ impl GuestAgent {
                 &tar_bytes,
                 writer,
             ),
+            Payload::ConfigureDefaults { env, cwd } => {
+                self.handle_configure_defaults(request_id, env, cwd, writer)
+            }
             Payload::Hello {
                 min_version,
                 max_version,
@@ -638,6 +735,7 @@ impl GuestAgent {
                                     "service_supervisor".to_owned(),
                                     "post_restore".to_owned(),
                                     "dormant_flush".to_owned(),
+                                    "configure_defaults".to_owned(),
                                 ],
                             },
                         ),
@@ -668,6 +766,32 @@ impl GuestAgent {
                 ),
             ),
         }
+    }
+
+    fn handle_configure_defaults<W: Write>(
+        &self,
+        request_id: u64,
+        env: BTreeMap<String, String>,
+        cwd: Option<String>,
+        writer: &mut W,
+    ) -> io::Result<()> {
+        let normalized_cwd = cwd.and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        });
+        {
+            let mut defaults = self
+                .runtime_defaults
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            defaults.env = env;
+            defaults.cwd = normalized_cwd;
+        }
+        write_and_flush(writer, &Frame::new(request_id, Payload::Accepted))
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -728,30 +852,21 @@ impl GuestAgent {
             (program.to_owned(), args.to_vec())
         };
 
-        let mut command = Command::new(&resolved_program);
-        command.args(&resolved_args);
-        if let Some(dir) = cwd.or(oci_defaults.working_dir.as_deref()) {
-            command.current_dir(dir);
-        }
-        command.env("PATH", DEFAULT_GUEST_PATH);
-        if !oci_defaults.env.is_empty() {
-            command.envs(&oci_defaults.env);
-        }
-        {
-            let restore_env = self
-                .post_restore_env
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if !restore_env.is_empty() {
-                command.envs(restore_env.iter());
-            }
-        }
+        let (mut merged_env, resolved_cwd) =
+            self.effective_exec_env_and_cwd_with_oci(&oci_defaults, env, cwd);
         if let Some(p) = port
             && !env.contains_key("PORT")
         {
-            command.env("PORT", p.to_string());
+            merged_env.insert("PORT".to_owned(), p.to_string());
         }
-        command.envs(env);
+        let spawn_program = Self::resolve_program_in_path(&resolved_program, &merged_env);
+        let mut command = Command::new(&spawn_program);
+        command.args(&resolved_args);
+        if let Some(dir) = resolved_cwd {
+            command.current_dir(dir);
+        }
+        command.env("PATH", DEFAULT_GUEST_PATH);
+        command.envs(&merged_env);
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1048,16 +1163,16 @@ impl GuestAgent {
         mut reader: R,
         writer: &mut W,
     ) -> io::Result<()> {
-        let mut command = Command::new(program);
+        let (merged_env, resolved_cwd) = self.effective_exec_env_and_cwd(env, cwd);
+        let spawn_program = Self::resolve_program_in_path(program, &merged_env);
+        let mut command = Command::new(&spawn_program);
         command.args(args);
-        let oci_defaults = load_guest_image_defaults();
-        if let Some(cwd) = cwd.or(oci_defaults.working_dir.as_deref()) {
-            command.current_dir(cwd);
+        if let Some(dir) = resolved_cwd {
+            command.current_dir(dir);
         }
-        if !oci_defaults.env.is_empty() {
-            command.envs(&oci_defaults.env);
+        if !merged_env.is_empty() {
+            command.envs(&merged_env);
         }
-        command.envs(env);
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1170,16 +1285,16 @@ impl GuestAgent {
         reader: &mut R,
         writer: &mut W,
     ) -> io::Result<()> {
-        let mut command = Command::new(program);
+        let (merged_env, resolved_cwd) = self.effective_exec_env_and_cwd(env, cwd);
+        let spawn_program = Self::resolve_program_in_path(program, &merged_env);
+        let mut command = Command::new(&spawn_program);
         command.args(args);
-        let oci_defaults = load_guest_image_defaults();
-        if let Some(cwd) = cwd.or(oci_defaults.working_dir.as_deref()) {
-            command.current_dir(cwd);
+        if let Some(dir) = resolved_cwd {
+            command.current_dir(dir);
         }
-        if !oci_defaults.env.is_empty() {
-            command.envs(&oci_defaults.env);
+        if !merged_env.is_empty() {
+            command.envs(&merged_env);
         }
-        command.envs(env);
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1380,28 +1495,17 @@ impl GuestAgent {
         let program_name = params.program.clone();
         write_and_flush(writer, &Frame::new(request_id, Payload::Accepted))?;
 
-        let mut command = Command::new(&params.program);
+        let (merged_env, resolved_cwd) =
+            self.effective_exec_env_and_cwd(&params.env, params.cwd.as_deref());
+        let spawn_program = Self::resolve_program_in_path(&params.program, &merged_env);
+        let mut command = Command::new(&spawn_program);
         command.args(params.args);
-        let oci_defaults = load_guest_image_defaults();
-        if let Some(cwd) = params
-            .cwd
-            .as_deref()
-            .or(oci_defaults.working_dir.as_deref())
-        {
-            command.current_dir(cwd);
+        if let Some(dir) = resolved_cwd {
+            command.current_dir(dir);
         }
-        if !params.env.contains_key("PATH") && !oci_defaults.env.contains_key("PATH") {
-            let needs_default_path = std::env::var("PATH").map_or(true, |val| {
-                val.trim().is_empty() || !val.contains("/usr/bin")
-            });
-            if needs_default_path {
-                command.env("PATH", DEFAULT_GUEST_PATH);
-            }
+        if !merged_env.is_empty() {
+            command.envs(&merged_env);
         }
-        if !oci_defaults.env.is_empty() {
-            command.envs(&oci_defaults.env);
-        }
-        command.envs(&params.env);
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -2112,6 +2216,24 @@ fn write_timeout_error<W: Write>(
             },
         ),
     )
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 fn write_and_flush<W: Write>(writer: &mut W, frame: &Frame) -> io::Result<()> {
@@ -4042,5 +4164,209 @@ mod tests {
         }
         assert!(saw_finished);
         assert_eq!(received.len(), payload.len());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn configure_defaults_applies_to_interactive_and_exec_and_replaces_stale_values() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let agent = GuestAgent::default();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "mabox-configure-defaults-{}-{nanos}",
+            std::process::id()
+        ));
+        let bin_dir = temp_dir.join("harness-bin");
+        let work_dir = temp_dir.join("workspace");
+        fs::create_dir_all(&bin_dir).expect("create harness bin");
+        fs::create_dir_all(&work_dir).expect("create work dir");
+
+        let helper_script = bin_dir.join("mabox-test-harness-cli");
+        fs::write(
+            &helper_script,
+            "#!/bin/sh\nprintf 'cwd=%s|proxy=%s|secret=%s|stale=%s\\n' \"$PWD\" \"$HTTP_PROXY\" \"$OPENAI_API_KEY\" \"${STALE_VAR:-unset}\"\n",
+        )
+        .expect("write harness script");
+        let mut perms = fs::metadata(&helper_script).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&helper_script, perms).expect("chmod");
+
+        let base_path =
+            std::env::var("PATH").unwrap_or_else(|_| crate::DEFAULT_GUEST_PATH.to_owned());
+        let mut first_env = BTreeMap::new();
+        first_env.insert(
+            "PATH".to_owned(),
+            format!("{}:{base_path}", bin_dir.display()),
+        );
+        first_env.insert("HTTP_PROXY".to_owned(), "http://127.0.0.1:18080".to_owned());
+        first_env.insert(
+            "OPENAI_API_KEY".to_owned(),
+            "mabox_secret_v1_placeholder".to_owned(),
+        );
+        first_env.insert("STALE_VAR".to_owned(), "old-value".to_owned());
+
+        // 1. Push ConfigureDefaults, then run InteractiveStart with empty env & cwd
+        //    invoking the bare harness binary name (`mabox-test-harness-cli`) over a
+        //    real full-duplex stream so `serve_stream` stays open until `ExecFinished`.
+        let (mut client_stream, server_stream) =
+            std::os::unix::net::UnixStream::pair().expect("unix stream pair");
+        let server_reader = server_stream.try_clone().expect("clone server reader");
+        let mut server_writer = server_stream;
+        let agent_for_server = agent.clone();
+        let server_thread = std::thread::spawn(move || {
+            agent_for_server
+                .serve_stream(server_reader, &mut server_writer)
+                .expect("serve stream");
+        });
+
+        write_frame(
+            &mut client_stream,
+            &Frame::new(
+                501,
+                Payload::ConfigureDefaults {
+                    env: first_env,
+                    cwd: Some(work_dir.display().to_string()),
+                },
+            ),
+        )
+        .expect("encode configure defaults");
+        let cfg_ack = read_frame(&mut client_stream).expect("read configure_defaults ack");
+        assert!(matches!(cfg_ack.payload, Payload::Accepted));
+
+        write_frame(
+            &mut client_stream,
+            &Frame::new(
+                502,
+                Payload::InteractiveStart {
+                    program: "mabox-test-harness-cli".to_owned(),
+                    args: Vec::new(),
+                    cwd: None,
+                    env: BTreeMap::new(),
+                },
+            ),
+        )
+        .expect("encode interactive start");
+        write_frame(
+            &mut client_stream,
+            &Frame::new(502, Payload::InteractiveEof),
+        )
+        .expect("encode eof");
+
+        let start_ack = read_frame(&mut client_stream).expect("read interactive ack");
+        assert!(matches!(start_ack.payload, Payload::Accepted));
+        let mut stdout = Vec::new();
+        loop {
+            let frame = read_frame(&mut client_stream).expect("read interactive frame");
+            match frame.payload {
+                Payload::ExecOutput {
+                    stream: OutputStream::Stdout,
+                    data,
+                } => stdout.extend_from_slice(&data),
+                Payload::ExecFinished { exit_code } => {
+                    assert_eq!(exit_code, 0);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        drop(client_stream);
+        server_thread.join().expect("server thread exit");
+        let line = String::from_utf8(stdout).expect("utf8");
+        let canonical_work_dir = fs::canonicalize(&work_dir).expect("canonical work dir");
+        assert!(
+            line.contains(&format!("cwd={}", canonical_work_dir.display()))
+                || line.contains(&format!("cwd={}", work_dir.display())),
+            "expected configured default cwd in {line:?}"
+        );
+        assert!(
+            line.contains("proxy=http://127.0.0.1:18080"),
+            "expected proxy env in {line:?}"
+        );
+        assert!(
+            line.contains("secret=mabox_secret_v1_placeholder"),
+            "expected secret placeholder in {line:?}"
+        );
+        assert!(
+            line.contains("stale=old-value"),
+            "expected STALE_VAR in {line:?}"
+        );
+
+        // 2. Replace defaults (simulating restore with policy_override) and check
+        //    that stale vars disappear and explicit per-request overrides win.
+        let mut second_env = BTreeMap::new();
+        second_env.insert(
+            "PATH".to_owned(),
+            format!("{}:{base_path}", bin_dir.display()),
+        );
+        second_env.insert("HTTP_PROXY".to_owned(), "http://127.0.0.1:18080".to_owned());
+        second_env.insert(
+            "OPENAI_API_KEY".to_owned(),
+            "mabox_secret_v2_rotated".to_owned(),
+        );
+        let mut req_env = BTreeMap::new();
+        req_env.insert("HTTP_PROXY".to_owned(), "http://127.0.0.1:19999".to_owned());
+
+        let mut wire2 = Vec::new();
+        write_frame(
+            &mut wire2,
+            &Frame::new(
+                503,
+                Payload::ConfigureDefaults {
+                    env: second_env,
+                    cwd: Some(work_dir.display().to_string()),
+                },
+            ),
+        )
+        .expect("encode second configure defaults");
+        write_frame(
+            &mut wire2,
+            &Frame::new(
+                504,
+                Payload::Exec {
+                    program: "mabox-test-harness-cli".to_owned(),
+                    args: Vec::new(),
+                    cwd: None,
+                    env: req_env,
+                    timeout_ms: Some(5_000),
+                    exec_id: None,
+                },
+            ),
+        )
+        .expect("encode exec");
+        let mut out2 = Vec::new();
+        agent
+            .serve_connection(&mut Cursor::new(wire2), &mut out2)
+            .expect("serve exec after replace");
+        let frames2 = decode_all_frames(out2);
+        let mut stdout2 = Vec::new();
+        for frame in &frames2 {
+            if let Payload::ExecOutput {
+                stream: OutputStream::Stdout,
+                data,
+            } = &frame.payload
+            {
+                stdout2.extend_from_slice(data);
+            }
+        }
+        let line2 = String::from_utf8(stdout2).expect("utf8");
+        assert!(
+            line2.contains("proxy=http://127.0.0.1:19999"),
+            "explicit request env must override default: {line2:?}"
+        );
+        assert!(
+            line2.contains("secret=mabox_secret_v2_rotated"),
+            "rotated secret placeholder must apply: {line2:?}"
+        );
+        assert!(
+            line2.contains("stale=unset"),
+            "replaced defaults must drop stale vars: {line2:?}"
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

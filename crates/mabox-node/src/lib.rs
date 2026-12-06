@@ -2038,6 +2038,17 @@ impl FirecrackerRecord {
     }
 }
 
+pub(crate) fn merged_sandbox_default_env(
+    policy: &SandboxPolicy,
+    proxy_env: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut merged = policy.template_env.clone();
+    for (k, v) in proxy_env {
+        merged.insert(k.clone(), v.clone());
+    }
+    merged
+}
+
 #[derive(Clone, Debug)]
 struct EvictedPausedRecord {
     checkpoint: CheckpointRef,
@@ -4064,11 +4075,22 @@ impl FirecrackerRuntime {
             let enabled = amount > 0 || b.free_page_reporting == Some(true);
             (enabled, if enabled { amount } else { 0 })
         });
+        let guest_agent = GuestAgentClient::new(&vsock_path, GUEST_AGENT_PORT)
+            .with_boot_ready_window(Duration::from_secs(10));
+        let default_env = merged_sandbox_default_env(&normalized_policy, &proxy_env);
+        let default_cwd = normalized_policy.template_workdir.clone();
+        if !default_env.is_empty() || default_cwd.is_some() {
+            let sync_client = guest_agent.clone();
+            let _ = thread::Builder::new()
+                .name("mabox-guest-defaults".to_owned())
+                .spawn(move || {
+                    let _ = sync_client.configure_defaults(&default_env, default_cwd.as_deref());
+                });
+        }
         let record = FirecrackerRecord {
             process: FirecrackerProcess::Spawned(child),
             session,
-            guest_agent: GuestAgentClient::new(&vsock_path, GUEST_AGENT_PORT)
-                .with_boot_ready_window(Duration::from_secs(10)),
+            guest_agent,
             socket_path,
             vsock_path,
             base_layer: base_blob.digest,
@@ -4623,6 +4645,15 @@ impl FirecrackerRuntime {
                     } else {
                         tap_network::fence_tap_network(&self.config.tap_network, att, &sandbox_dir)
                     };
+                }
+            }
+            if observed_state == SandboxState::Running {
+                let default_env = merged_sandbox_default_env(&normalized_policy, &proxy_env);
+                if !default_env.is_empty() || normalized_policy.template_workdir.is_some() {
+                    let _ = guest_agent.configure_defaults(
+                        &default_env,
+                        normalized_policy.template_workdir.as_deref(),
+                    );
                 }
             }
             let record = FirecrackerRecord {
@@ -6061,6 +6092,12 @@ impl RuntimeControl for FirecrackerRuntime {
                 .resume()
                 .map_err(FirecrackerRuntimeError::Api)?;
             let _ = record.guest_agent.sync_clock(unix_now_ms());
+            let default_env = merged_sandbox_default_env(&record.policy, &record.proxy_env);
+            if !default_env.is_empty() || record.policy.template_workdir.is_some() {
+                let _ = record
+                    .guest_agent
+                    .configure_defaults(&default_env, record.policy.template_workdir.as_deref());
+            }
             record.state = SandboxStateWire::Running;
         }
         // Restore egress only AFTER the live Firecracker VM has successfully resumed.
@@ -6762,6 +6799,8 @@ impl FirecrackerRuntime {
                     att.guest_ip, att.prefix_len, att.mtu, att.host_ip
                 )
             });
+        let default_env = merged_sandbox_default_env(&normalized_policy, &proxy_env);
+        let default_cwd = normalized_policy.template_workdir.clone();
         let is_lazy_remote = lazy_memory_view
             .as_ref()
             .is_some_and(MemorySnapshotView::is_lazy_remote);
@@ -6771,6 +6810,7 @@ impl FirecrackerRuntime {
                 .name("mabox-sync-clock".to_owned())
                 .spawn(move || {
                     let _ = sync_client.sync_clock(unix_now_ms());
+                    let _ = sync_client.configure_defaults(&default_env, default_cwd.as_deref());
                     if let Some(script) = tap_rebind_script {
                         let mut noop = |_: OutputStream, _: &[u8]| {};
                         let _ = sync_client.exec_streaming(
@@ -6787,6 +6827,7 @@ impl FirecrackerRuntime {
                 });
         } else {
             let _ = guest_agent.sync_clock(unix_now_ms());
+            let _ = guest_agent.configure_defaults(&default_env, default_cwd.as_deref());
             if let Some(script) = tap_rebind_script {
                 let mut noop = |_: OutputStream, _: &[u8]| {};
                 let _ = guest_agent.exec_streaming(
@@ -7785,6 +7826,37 @@ impl GuestAgentClient {
         }
     }
 
+    /// Best-effort configuration of per-sandbox default execution environment
+    /// and working directory inside the guest agent so direct data-plane RPCs
+    /// (`/exec`, `/pty`, `/stdio`, and raw vsock sessions) inherit
+    /// `template_env`, harness `PATH`, egress `proxy_env`, secret placeholders,
+    /// and `template_workdir`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GuestAgentError`] when the guest channel fails or rejects the RPC.
+    pub fn configure_defaults(
+        &self,
+        env: &BTreeMap<String, String>,
+        cwd: Option<&str>,
+    ) -> Result<(), GuestAgentError> {
+        let frame = Frame::new(
+            0,
+            Payload::ConfigureDefaults {
+                env: env.clone(),
+                cwd: cwd.map(ToOwned::to_owned),
+            },
+        );
+        let response = self.single_round_trip(&frame)?;
+        match response.payload {
+            Payload::Accepted => Ok(()),
+            Payload::Error { code, message } => Err(GuestAgentError::Remote { code, message }),
+            _ => Err(GuestAgentError::Protocol(
+                "unexpected guest-agent response to configure_defaults".to_owned(),
+            )),
+        }
+    }
+
     /// Reads file contents directly from the guest agent without spawning a shell.
     ///
     /// # Errors
@@ -8125,6 +8197,12 @@ impl GuestAgentClient {
                     let Some(deadline) = self.boot_ready_deadline else {
                         return Err(err);
                     };
+                    if let Some(parent) = self.socket_path.parent()
+                        && !parent.as_os_str().is_empty()
+                        && !parent.exists()
+                    {
+                        return Err(err);
+                    }
                     let now = Instant::now();
                     if now >= deadline {
                         return Err(err);
@@ -10101,6 +10179,81 @@ mod tests {
 
         server.join().expect("server thread exit");
         let _ = std::fs::remove_file(&sock);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guest_agent_client_configure_defaults_round_trip() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = PathBuf::from("/tmp").join(format!(
+            "mbx-cfg-def-{}-{}",
+            std::process::id(),
+            super::unix_now_ms()
+        ));
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        let sock = dir.join("guest.vsock");
+        let listener = UnixListener::bind(&sock).expect("bind mock vsock");
+        let work_dir = dir.join("work");
+        std::fs::create_dir_all(&work_dir).expect("create work dir");
+
+        let server = std::thread::spawn(move || {
+            let agent = mabox_guest_agent::GuestAgent::default();
+            let (stream, _) = listener.accept().expect("accept client");
+            let mut writer = stream.try_clone().expect("clone stream");
+            let mut reader = BufReader::new(stream);
+            let mut handshake = String::new();
+            reader.read_line(&mut handshake).expect("read handshake");
+            assert_eq!(handshake, "CONNECT 1024\n");
+            writeln!(writer, "OK 1024").expect("write ok");
+            agent
+                .serve_connection(&mut reader, &mut writer)
+                .expect("serve keep-alive connection");
+        });
+
+        let client = GuestAgentClient::new(&sock, 1024);
+        let mut defaults = std::collections::BTreeMap::new();
+        defaults.insert("HTTP_PROXY".to_owned(), "http://127.0.0.1:18080".to_owned());
+        defaults.insert(
+            "OPENAI_API_KEY".to_owned(),
+            "mabox_secret_test_placeholder".to_owned(),
+        );
+        client
+            .configure_defaults(&defaults, Some(&work_dir.display().to_string()))
+            .expect("configure_defaults should succeed");
+
+        let res = client
+            .exec(
+                1,
+                "/bin/sh",
+                vec![
+                    "-c".to_owned(),
+                    "printf '%s|%s|%s' \"$PWD\" \"$HTTP_PROXY\" \"$OPENAI_API_KEY\"".to_owned(),
+                ],
+                None,
+            )
+            .expect("exec should inherit configured defaults");
+        assert_eq!(res.exit_code, 0);
+        let out = String::from_utf8_lossy(&res.stdout);
+        let canonical = std::fs::canonicalize(&work_dir).expect("canonical work dir");
+        assert!(
+            out.contains(&canonical.display().to_string())
+                || out.contains(&work_dir.display().to_string()),
+            "expected workdir in {out:?}"
+        );
+        assert!(
+            out.contains("http://127.0.0.1:18080"),
+            "expected proxy in {out:?}"
+        );
+        assert!(
+            out.contains("mabox_secret_test_placeholder"),
+            "expected secret placeholder in {out:?}"
+        );
+
+        drop(client);
+        server.join().expect("server thread exit");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

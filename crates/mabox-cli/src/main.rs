@@ -5,6 +5,7 @@
 //! against both local `mabox dev` and remote cloud `mabox-control-server`
 //! deployments.
 
+mod acp_proxy;
 mod apple_routing;
 mod dev_server;
 mod http_client;
@@ -91,6 +92,7 @@ pub(crate) struct CreateFlags {
     pub(crate) template: Option<String>,
     pub(crate) image_ref: String,
     pub(crate) profile: Option<String>,
+    pub(crate) harness: Option<String>,
     pub(crate) vcpu_count: u8,
     pub(crate) memory_mib: u32,
     pub(crate) disk_size_mib: Option<u32>,
@@ -120,6 +122,7 @@ impl Default for CreateFlags {
             template: None,
             image_ref: "/rootfs.ext4".to_owned(),
             profile: None,
+            harness: None,
             vcpu_count: 1,
             memory_mib: 256,
             disk_size_mib: None,
@@ -182,6 +185,7 @@ impl CreateFlags {
 
         let mut policy = SandboxPolicy {
             profile: self.profile.clone(),
+            harness: self.harness.clone(),
             pool: self.pool.clone().unwrap_or_default(),
             disk_size_mib: self.disk_size_mib,
             autopause: mabox_control::AutopausePolicy::default(),
@@ -330,6 +334,7 @@ async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         "shell" => cmd_shell(&mut globals, args).await,
+        "acp" => acp_proxy::cmd_acp(&globals, args).await,
         "port-forward" | "pf" => {
             cmd_port_forward(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
@@ -4536,6 +4541,7 @@ fn parse_create_flags(
             "--template" | "-t" => flags.template = Some(take_value(args, &mut i, "--template")?),
             "--image" => flags.image_ref = take_value(args, &mut i, "--image")?,
             "--profile" => flags.profile = Some(take_value(args, &mut i, "--profile")?),
+            "--harness" => flags.harness = Some(take_value(args, &mut i, "--harness")?),
             "--ephemeral" => {
                 flags.ephemeral = true;
                 flags.checkpoint_durability = CheckpointDurability::LocalOnly;
@@ -5473,6 +5479,7 @@ SANDBOX LIFECYCLE (IDENTICAL ON LOCAL & CLOUD)
   inspect           Print full JSON record for one sandbox
   cp                Copy files between host and <sandbox>:/path
   shell             Attach interactive PTY shell (apple-vz, firecracker, linux-ns, wsl, container)
+  acp               Run local stdio ACP proxy bridged cleanly over 3-pipe WS/VSOCK into a sandbox
   port-forward | pf Forward local TCP ports into an air-gapped microVM over Virtio-VSOCK"
     );
 }

@@ -18,6 +18,12 @@ from mabox import (
     MaboxApiError,
     MaboxClient,
     Mount,
+    STDIO_CH_ERROR,
+    STDIO_CH_EXIT,
+    STDIO_CH_STDERR,
+    STDIO_CH_STDIN,
+    STDIO_CH_STDIN_EOF,
+    STDIO_CH_STDOUT,
     Sandbox,
     Secret,
     Template,
@@ -1183,6 +1189,109 @@ class TestPythonSdk(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_harness_catalog_and_stdio_url_helpers(self) -> None:
+        self.assertEqual(build_policy_wire(harness="codex@0.48.0"), {"harness": "codex@0.48.0"})
+        self.assertEqual(
+            (
+                STDIO_CH_STDIN,
+                STDIO_CH_STDOUT,
+                STDIO_CH_STDERR,
+                STDIO_CH_STDIN_EOF,
+                STDIO_CH_EXIT,
+                STDIO_CH_ERROR,
+            ),
+            (0x00, 0x01, 0x02, 0x03, 0x04, 0x05),
+        )
+
+        harnesses: Dict[str, Dict[str, Any]] = {}
+
+        class HarnessHandler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                pass
+
+            def _send(self, code: int, payload: Dict[str, Any]) -> None:
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                harnesses[f"{body['id']}@{body['version']}"] = body
+                self._send(200, {"harness": body})
+
+            def do_GET(self) -> None:
+                if self.path == "/v1/harnesses":
+                    self._send(200, {"harnesses": list(harnesses.values())})
+                    return
+                if self.path.startswith("/v1/harnesses/"):
+                    from urllib.parse import unquote
+
+                    key = unquote(self.path[len("/v1/harnesses/") :])
+                    found = harnesses.get(key)
+                    if found:
+                        self._send(200, {"harness": found})
+                    else:
+                        self._send(404, {"error": "not found"})
+                    return
+                self._send(404, {"error": "not found"})
+
+            def do_DELETE(self) -> None:
+                from urllib.parse import unquote
+
+                key = unquote(self.path[len("/v1/harnesses/") :])
+                existed = harnesses.pop(key, None) is not None
+                self._send(200 if existed else 404, {"removed": 1 if existed else 0})
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), HarnessHandler)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            endpoint = f"http://127.0.0.1:{srv.server_address[1]}"
+            client = MaboxClient(
+                endpoint=endpoint,
+                edge_endpoint="https://edge.mabox.dev",
+                token="admin-token",
+            )
+            reg = client.register_harness(
+                {
+                    "id": "codex",
+                    "version": "0.49.0",
+                    "artifacts_by_arch": {"linux/amd64": f"cas://{'a' * 64}"},
+                    "acp_command": ["codex-acp"],
+                }
+            )
+            self.assertEqual(reg["version"], "0.49.0")
+            self.assertEqual(len(client.list_harnesses()), 1)
+            self.assertEqual(client.get_harness("codex@0.49.0")["id"], "codex")
+            self.assertEqual(client.delete_harness("codex@0.49.0")["removed"], 1)
+
+            sb = Sandbox(
+                client,
+                {
+                    "tenant": "acme",
+                    "sandbox": "sb-acp",
+                    "revision": 1,
+                    "policy": {},
+                },
+            )
+            stdio_url = sb.get_stdio_url(
+                program="opencode",
+                args=["acp"],
+                cwd="/workspace",
+                env={"RUST_LOG": "info"},
+            )
+            self.assertEqual(
+                stdio_url,
+                "wss://edge.mabox.dev/_mabox/agent/sb-acp/stdio?program=opencode&arg=acp&cwd=%2Fworkspace&env=RUST_LOG%3Dinfo",
+            )
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

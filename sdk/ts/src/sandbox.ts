@@ -372,6 +372,41 @@ export interface AgentTokenView {
   edges: EdgeInstanceView[];
 }
 
+export interface HarnessManifestWire {
+  id: string;
+  version: string;
+  description?: string;
+  artifacts_by_arch: Record<string, string>;
+  mount_path?: string;
+  bin_rel_path?: string;
+  override_paths?: string[];
+  env_defaults?: Record<string, string>;
+  default_egress_hosts?: string[];
+  secret_slots?: string[];
+  acp_command?: string[];
+}
+
+/** 1-byte binary frame channel tags for `GET /_mabox/agent/{sandbox}/stdio` (ADR-020). */
+export const STDIO_CHANNELS = {
+  STDIN: 0x00,
+  STDOUT: 0x01,
+  STDERR: 0x02,
+  STDIN_EOF: 0x03,
+  EXIT: 0x04,
+  ERROR: 0x05,
+} as const;
+
+export interface StdioUrlOptions {
+  /** Required guest executable (e.g. `"codex-acp"`, `"opencode"`). */
+  program: string;
+  /** Optional argv arguments passed to `program`. */
+  args?: string[];
+  /** Optional working directory inside the guest VM. */
+  cwd?: string;
+  /** Optional extra environment variables passed to the guest process. */
+  env?: Record<string, string>;
+}
+
 export interface PtyUrlOptions {
   /** Shell or executable to launch (default `"/bin/sh"`). */
   program?: string;
@@ -416,6 +451,8 @@ export interface SandboxCreateOptions extends MaboxClientOptions {
   imageRef?: string;
   /** Workload trimming profile name (e.g. `"micro-tool"`, `"coding-agent"`, `"browser-agent"`). */
   profile?: string;
+  /** Pluggable versioned harness reference (`id`, `id@version`, `cas://...`, or `oci://...`, ADR-020). */
+  harness?: string;
   /** Cloud-agnostic worker pool isolation name (e.g. `"gcp-us"`, `"hetzner-eu"`, default `"default"`). */
   pool?: string;
   vcpuCount?: number;
@@ -472,6 +509,8 @@ export interface RestoreOptions {
   memoryMib?: number;
   /** Optional resized writable rootfs target capacity in MiB. */
   diskSizeMib?: number;
+  /** Optional replacement policy applied during restore (e.g. upgrading `harness` under `restoreMode: "disk"`). */
+  policyOverride?: SandboxPolicyWire;
   timeoutMs?: number;
 }
 
@@ -828,6 +867,35 @@ export class MaboxClient {
   async listProfiles(): Promise<RuntimeProfileView[]> {
     const res = await this.request<{ profiles: RuntimeProfileView[] }>("GET", "/v1/profiles");
     return res.profiles;
+  }
+
+  /** Lists all registered pluggable harness manifests (`GET /v1/harnesses`, ADR-020). */
+  async listHarnesses(): Promise<HarnessManifestWire[]> {
+    const res = await this.request<{ harnesses: HarnessManifestWire[] }>("GET", "/v1/harnesses");
+    return res.harnesses;
+  }
+
+  /** Fetches one harness manifest by `id` (latest semver) or exact `id@version` (`GET /v1/harnesses/:ref`). */
+  async getHarness(idOrRef: string): Promise<HarnessManifestWire> {
+    const res = await this.request<{ harness: HarnessManifestWire }>(
+      "GET",
+      `/v1/harnesses/${encodeURIComponent(idOrRef)}`,
+    );
+    return res.harness;
+  }
+
+  /** Registers or updates a harness manifest (`POST /v1/harnesses`, Admin-only). */
+  async registerHarness(manifest: HarnessManifestWire): Promise<HarnessManifestWire> {
+    const res = await this.request<{ harness: HarnessManifestWire }>("POST", "/v1/harnesses", manifest);
+    return res.harness;
+  }
+
+  /** Deletes a harness manifest by `id@version` or all versions of `id` (`DELETE /v1/harnesses/:ref`, Admin-only). */
+  async deleteHarness(idOrRef: string): Promise<{ removed: number }> {
+    return this.request<{ removed: number }>(
+      "DELETE",
+      `/v1/harnesses/${encodeURIComponent(idOrRef)}`,
+    );
   }
 
   /**
@@ -1785,6 +1853,7 @@ export class Sandbox {
         (await client.selectHealthyNode(options.vcpuCount ?? 1, options.memoryMib ?? 256)));
     const policy = buildPolicyWire({
       profile: options.profile,
+      harness: options.harness,
       pool: options.pool,
       diskSizeMib: options.diskSizeMib,
       ephemeral: options.ephemeral,
@@ -1810,6 +1879,7 @@ export class Sandbox {
       sandbox: sandboxId,
       ...(options.template ? { template: options.template } : {}),
       ...(options.profile ? { profile: options.profile } : {}),
+      ...(options.harness ? { harness: options.harness } : {}),
       ...(options.pool ? { pool: options.pool } : {}),
       ...(options.labels && Object.keys(options.labels).length > 0
         ? { labels: options.labels }
@@ -2179,6 +2249,7 @@ export class Sandbox {
       ...(options?.vcpuCount !== undefined ? { vcpu_count: options.vcpuCount } : {}),
       ...(options?.memoryMib !== undefined ? { memory_mib: options.memoryMib } : {}),
       ...(options?.diskSizeMib !== undefined ? { disk_size_mib: options.diskSizeMib } : {}),
+      ...(options?.policyOverride ? { policy_override: options.policyOverride } : {}),
     });
     const opResult = await this.client.waitForOperation(restored.operation_id, timeoutMs);
     if (opResult.phase === "Failed") {
@@ -2389,6 +2460,35 @@ export class Sandbox {
     const qs = params.toString();
     const path = `/_mabox/agent/${encodeURIComponent(this.id)}/pty`;
     return qs.length > 0 ? `${wsBase}${path}?${qs}` : `${wsBase}${path}`;
+  }
+
+  /**
+   * Builds the WebSocket URL for a clean 3-pipe binary stdio session over
+   * `mabox-edge-proxy` (`GET /_mabox/agent/{sandbox}/stdio`, ADR-020).
+   */
+  getStdioUrl(options: StdioUrlOptions): string {
+    if (!this.client.edgeEndpoint) {
+      throw new Error("getStdioUrl requires edgeEndpoint to be configured on MaboxClient");
+    }
+    if (!options.program || options.program.trim().length === 0) {
+      throw new Error("getStdioUrl requires a non-empty program");
+    }
+    const wsBase = this.client.edgeEndpoint.replace(/^http:\/\//i, "ws://").replace(/^https:\/\//i, "wss://");
+    const params = new URLSearchParams();
+    params.set("program", options.program);
+    for (const arg of options.args ?? []) {
+      params.append("arg", arg);
+    }
+    if (options.cwd) {
+      params.set("cwd", options.cwd);
+    }
+    if (options.env) {
+      for (const [k, v] of Object.entries(options.env)) {
+        params.append("env", `${k}=${v}`);
+      }
+    }
+    const path = `/_mabox/agent/${encodeURIComponent(this.id)}/stdio`;
+    return `${wsBase}${path}?${params.toString()}`;
   }
 
   /**

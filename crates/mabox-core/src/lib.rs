@@ -3,6 +3,7 @@
 pub mod cache;
 pub mod fsm;
 pub mod isolation;
+pub mod stdio;
 
 pub use isolation::{
     IsolationClass, IsolationRequirement, IsolationUpgradePolicy, MAX_CPU_MILLICORES,

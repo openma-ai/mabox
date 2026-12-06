@@ -15,6 +15,9 @@
 //! - `GET  /_mabox/agent/{sandbox}/pty` — RFC 6455 WebSocket full-duplex
 //!   interactive terminal bridged to `InteractiveStart` / `InteractiveInput` /
 //!   `InteractiveEof` / `ExecOutput` / `ExecFinished`
+//! - `GET  /_mabox/agent/{sandbox}/stdio` — RFC 6455 WebSocket 8-bit clean
+//!   3-pipe bridge (`0x00` stdin, `0x01` stdout, `0x02` stderr, `0x03` stdin EOF,
+//!   `0x04` exit i32 BE, `0x05` error) for ACP/MCP/LSP servers (ADR-020)
 //!
 //! # Security Isolation
 //!
@@ -31,6 +34,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::BytesMut;
+use mabox_core::stdio::{StdioFrame, decode_stdio_frame, encode_stdio_frame};
 use openssl::memcmp;
 use openssl::sha::sha1;
 use serde::{Deserialize, Serialize};
@@ -76,6 +80,7 @@ enum AgentAction {
     ArchiveDownload { query: String },
     ArchiveUpload { query: String },
     Pty { query: String },
+    Stdio { query: String },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -110,6 +115,9 @@ fn parse_agent_route(method: &str, raw_path: &str) -> Option<ParsedAgentRoute> {
             query: query.to_owned(),
         },
         ("GET", "pty") => AgentAction::Pty {
+            query: query.to_owned(),
+        },
+        ("GET", "stdio") => AgentAction::Stdio {
             query: query.to_owned(),
         },
         _ => return None,
@@ -336,14 +344,17 @@ pub(crate) async fn handle_agent_request(
             &mut client,
             404,
             "Not Found",
-            "unknown edge agent route (expected /_mabox/agent/<sandbox>/{exec,exec/stream,fs/read,fs/write,fs/stat,fs/list,pty})",
+            "unknown edge agent route (expected /_mabox/agent/<sandbox>/{exec,exec/stream,fs/read,fs/write,fs/stat,fs/list,pty,stdio})",
         )
         .await;
         return;
     };
 
-    let is_pty = matches!(route.action, AgentAction::Pty { .. });
-    let ws_subprotocol_token = if is_pty {
+    let is_ws = matches!(
+        route.action,
+        AgentAction::Pty { .. } | AgentAction::Stdio { .. }
+    );
+    let ws_subprotocol_token = if is_ws {
         extract_ws_agent_subprotocol(headers.ws_protocols.as_deref())
     } else {
         None
@@ -391,6 +402,40 @@ pub(crate) async fn handle_agent_request(
             // Never reflect `mabox-agent-token.<secret>` back in `Sec-WebSocket-Protocol`.
             let selected_subprotocol = select_safe_ws_subprotocol(headers.ws_protocols.as_deref());
             handle_pty_websocket(
+                client,
+                &state,
+                &route.sandbox_id,
+                expected_tenant.as_deref(),
+                &query,
+                ws_key,
+                selected_subprotocol.as_deref(),
+                leftover,
+            )
+            .await;
+        }
+        AgentAction::Stdio { query } => {
+            if !headers.is_websocket_upgrade {
+                let _ = send_simple_response(
+                    &mut client,
+                    426,
+                    "Upgrade Required",
+                    "/_mabox/agent/<sandbox>/stdio requires Upgrade: websocket",
+                )
+                .await;
+                return;
+            }
+            let Some(ws_key) = headers.ws_key.as_deref().filter(|k| !k.is_empty()) else {
+                let _ = send_simple_response(
+                    &mut client,
+                    400,
+                    "Bad Request",
+                    "missing Sec-WebSocket-Key header",
+                )
+                .await;
+                return;
+            };
+            let selected_subprotocol = select_safe_ws_subprotocol(headers.ws_protocols.as_deref());
+            handle_stdio_websocket(
                 client,
                 &state,
                 &route.sandbox_id,
@@ -520,7 +565,7 @@ pub(crate) async fn handle_agent_request(
                     )
                     .await;
                 }
-                AgentAction::Pty { .. } => {}
+                AgentAction::Pty { .. } | AgentAction::Stdio { .. } => {}
             }
         }
     }
@@ -1538,6 +1583,49 @@ fn parse_pty_query(query: &str) -> PtyQueryParams {
     }
 }
 
+struct StdioQueryParams {
+    program: String,
+    args: Vec<String>,
+    cwd: Option<String>,
+    env: BTreeMap<String, String>,
+}
+
+fn parse_stdio_query(query: &str) -> Result<StdioQueryParams, String> {
+    let mut program = String::new();
+    let mut args = Vec::new();
+    let mut cwd = None;
+    let mut env = BTreeMap::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let val = percent_decode(v);
+        match k {
+            "program" if !val.is_empty() => program = val,
+            "arg" => args.push(val),
+            "cwd" if !val.is_empty() => cwd = Some(val),
+            "env" => {
+                if let Some((ek, ev)) = val.split_once('=')
+                    && !ek.is_empty()
+                {
+                    env.insert(ek.to_owned(), ev.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    if program.trim().is_empty() {
+        return Err("missing required query parameter `program` for /stdio".to_owned());
+    }
+    Ok(StdioQueryParams {
+        program,
+        args,
+        cwd,
+        env,
+    })
+}
+
 enum WsOutbound {
     Data { opcode: u8, payload: Vec<u8> },
     Pong(Vec<u8>),
@@ -1770,6 +1858,303 @@ async fn handle_pty_websocket(
                     .send(WsOutbound::Close {
                         code: 1011,
                         reason: format!("{code}: {message}"),
+                    })
+                    .await;
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    drop(ws_tx);
+    client_to_guest.abort();
+    let _ = ws_writer_task.await;
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+async fn handle_stdio_websocket(
+    mut client: TcpStream,
+    state: &EdgeProxyState,
+    sandbox_id: &str,
+    expected_tenant: Option<&str>,
+    query: &str,
+    ws_key: &str,
+    selected_subprotocol: Option<&str>,
+    leftover: Vec<u8>,
+) {
+    let params = match parse_stdio_query(query) {
+        Ok(p) => p,
+        Err(msg) => {
+            let _ = send_simple_response(&mut client, 400, "Bad Request", &msg).await;
+            return;
+        }
+    };
+    let mut mux = match open_agent_stream_with_reroute(state, sandbox_id, expected_tenant).await {
+        Ok(s) => s,
+        Err((status, reason, msg)) => {
+            let _ = send_simple_response(&mut client, status, reason, &msg).await;
+            return;
+        }
+    };
+
+    let request_id = next_request_id();
+    let start_frame = GuestFrame {
+        version: GUEST_PROTOCOL_VERSION,
+        request_id,
+        payload: GuestPayload::InteractiveStart {
+            program: params.program,
+            args: params.args,
+            cwd: params.cwd,
+            env: params.env,
+        },
+    };
+    if let Err(err) = write_guest_frame(&mut mux, &start_frame).await {
+        let _ = send_simple_response(
+            &mut client,
+            502,
+            "Bad Gateway",
+            &format!("failed to start stdio session: {err}"),
+        )
+        .await;
+        return;
+    }
+
+    match read_guest_frame(&mut mux).await {
+        Ok(GuestFrame {
+            payload: GuestPayload::Accepted,
+            ..
+        }) => {}
+        Ok(GuestFrame {
+            payload: GuestPayload::Error { code, message },
+            ..
+        }) => {
+            let _ = send_simple_response(
+                &mut client,
+                502,
+                "Bad Gateway",
+                &format!("stdio start rejected ({code}): {message}"),
+            )
+            .await;
+            return;
+        }
+        Ok(_) => {
+            let _ = send_simple_response(
+                &mut client,
+                502,
+                "Bad Gateway",
+                "unexpected guest-agent reply for InteractiveStart",
+            )
+            .await;
+            return;
+        }
+        Err(err) => {
+            let _ = send_simple_response(
+                &mut client,
+                502,
+                "Bad Gateway",
+                &format!("stdio start read error: {err}"),
+            )
+            .await;
+            return;
+        }
+    }
+
+    let accept = compute_ws_accept(ws_key);
+    let mut upgrade_resp = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nX-Mabox-Data-Plane: edge-direct\r\n"
+    );
+    if let Some(proto) = selected_subprotocol
+        && !proto.starts_with(WS_AGENT_SUBPROTOCOL_PREFIX)
+        && !proto
+            .bytes()
+            .any(|b| b == b'\r' || b == b'\n' || b.is_ascii_control())
+    {
+        let _ = write!(upgrade_resp, "Sec-WebSocket-Protocol: {proto}\r\n");
+    }
+    upgrade_resp.push_str("\r\n");
+    if client.write_all(upgrade_resp.as_bytes()).await.is_err() || client.flush().await.is_err() {
+        return;
+    }
+
+    state
+        .stats
+        .agent_stdio_total
+        .fetch_add(1, Ordering::Relaxed);
+    state
+        .stats
+        .websocket_upgrades
+        .fetch_add(1, Ordering::Relaxed);
+
+    bridge_stdio_websocket_streams(client, mux, request_id, leftover).await;
+}
+
+/// Bridges an already-upgraded RFC 6455 WebSocket stream with an accepted
+/// guest-agent `InteractiveStart` stream using 1-byte channel-prefixed binary
+/// frames (`mabox_core::stdio`), strictly isolating `stdout` (`0x01`) from
+/// `stderr` (`0x02`) and supporting half-close `stdin` EOF (`0x03`).
+#[allow(clippy::too_many_lines)]
+async fn bridge_stdio_websocket_streams<C, G>(
+    client: C,
+    guest: G,
+    request_id: u64,
+    leftover: Vec<u8>,
+) where
+    C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    G: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (ws_read_raw, mut ws_write) = tokio::io::split(client);
+    let (mut guest_read, mut guest_write) = tokio::io::split(guest);
+    let (ws_tx, mut ws_rx) = mpsc::channel::<WsOutbound>(64);
+
+    let ws_writer_task = tokio::spawn(async move {
+        while let Some(msg) = ws_rx.recv().await {
+            let res = match msg {
+                WsOutbound::Data { opcode, payload } => {
+                    write_ws_frame(&mut ws_write, opcode, &payload).await
+                }
+                WsOutbound::Pong(payload) => write_ws_frame(&mut ws_write, 0xA, &payload).await,
+                WsOutbound::Close { code, reason } => {
+                    let mut close_payload = Vec::with_capacity(2 + reason.len().min(123));
+                    close_payload.extend_from_slice(&code.to_be_bytes());
+                    close_payload.extend_from_slice(&reason.as_bytes()[..reason.len().min(123)]);
+                    let _ = write_ws_frame(&mut ws_write, 0x8, &close_payload).await;
+                    break;
+                }
+            };
+            if res.is_err() {
+                break;
+            }
+        }
+        let _ = ws_write.shutdown().await;
+    });
+
+    let ws_tx_ctrl = ws_tx.clone();
+    let mut ws_reader = PrefixedReader::new(leftover, ws_read_raw);
+    let mut client_to_guest = tokio::spawn(async move {
+        let mut stdin_closed = false;
+        loop {
+            let Ok(Some((opcode, payload))) = read_ws_frame(&mut ws_reader).await else {
+                break;
+            };
+            match opcode {
+                0x2 => {
+                    match decode_stdio_frame(&payload) {
+                        Ok(StdioFrame::Stdin(data)) => {
+                            if !stdin_closed && !data.is_empty() {
+                                let frame = GuestFrame {
+                                    version: GUEST_PROTOCOL_VERSION,
+                                    request_id,
+                                    payload: GuestPayload::InteractiveInput { data },
+                                };
+                                if write_guest_frame(&mut guest_write, &frame).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(StdioFrame::StdinEof) => {
+                            if !stdin_closed {
+                                stdin_closed = true;
+                                let eof = GuestFrame {
+                                    version: GUEST_PROTOCOL_VERSION,
+                                    request_id,
+                                    payload: GuestPayload::InteractiveEof,
+                                };
+                                if write_guest_frame(&mut guest_write, &eof).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(_) | Err(_) => {
+                            // Ignore unknown/invalid client frames rather than corrupting guest stdin.
+                        }
+                    }
+                }
+                0x8 => {
+                    if !stdin_closed {
+                        let eof = GuestFrame {
+                            version: GUEST_PROTOCOL_VERSION,
+                            request_id,
+                            payload: GuestPayload::InteractiveEof,
+                        };
+                        let _ = write_guest_frame(&mut guest_write, &eof).await;
+                    }
+                    let _ = ws_tx_ctrl
+                        .send(WsOutbound::Close {
+                            code: 1000,
+                            reason: "client closed".to_owned(),
+                        })
+                        .await;
+                    break;
+                }
+                0x9 => {
+                    let _ = ws_tx_ctrl.send(WsOutbound::Pong(payload)).await;
+                }
+                _ => {}
+            }
+        }
+        let _ = guest_write.shutdown().await;
+    });
+
+    loop {
+        let next_frame = tokio::select! {
+            _ = &mut client_to_guest => break,
+            frame = read_guest_frame_untimed(&mut guest_read) => frame,
+        };
+        let Ok(frame) = next_frame else {
+            let _ = ws_tx
+                .send(WsOutbound::Close {
+                    code: 1001,
+                    reason: "guest closed".to_owned(),
+                })
+                .await;
+            break;
+        };
+        match frame.payload {
+            GuestPayload::ExecOutput { stream, data } => {
+                if !data.is_empty() {
+                    let wire = match stream {
+                        GuestOutputStream::Stdout => encode_stdio_frame(&StdioFrame::Stdout(data)),
+                        GuestOutputStream::Stderr => encode_stdio_frame(&StdioFrame::Stderr(data)),
+                    };
+                    if ws_tx
+                        .send(WsOutbound::Data {
+                            opcode: 0x2,
+                            payload: wire,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+            GuestPayload::ExecFinished { exit_code } => {
+                let _ = ws_tx
+                    .send(WsOutbound::Data {
+                        opcode: 0x2,
+                        payload: encode_stdio_frame(&StdioFrame::Exit(exit_code)),
+                    })
+                    .await;
+                let _ = ws_tx
+                    .send(WsOutbound::Close {
+                        code: 1000,
+                        reason: format!("exit:{exit_code}"),
+                    })
+                    .await;
+                break;
+            }
+            GuestPayload::Error { code, message } => {
+                let detail = format!("{code}: {message}");
+                let _ = ws_tx
+                    .send(WsOutbound::Data {
+                        opcode: 0x2,
+                        payload: encode_stdio_frame(&StdioFrame::Error(detail.clone())),
+                    })
+                    .await;
+                let _ = ws_tx
+                    .send(WsOutbound::Close {
+                        code: 1011,
+                        reason: detail,
                     })
                     .await;
                 break;
@@ -2279,6 +2664,15 @@ mod tests {
                 },
             })
         );
+        assert_eq!(
+            parse_agent_route("GET", "/_mabox/agent/sb-1/stdio?program=codex-acp"),
+            Some(ParsedAgentRoute {
+                sandbox_id: "sb-1".to_owned(),
+                action: AgentAction::Stdio {
+                    query: "program=codex-acp".to_owned(),
+                },
+            })
+        );
         assert_eq!(parse_agent_route("GET", "/_mabox/agent/sb-1/exec"), None);
         assert_eq!(parse_agent_route("POST", "/_mabox/proxy/sb-1/8080"), None);
         // Reject path traversal / control-plane query injection in sandbox IDs.
@@ -2354,5 +2748,156 @@ mod tests {
             .expect("some");
         assert_eq!(op2, 0x1);
         assert_eq!(p2, b"hello");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn stdio_bridge_strictly_isolates_stdout_from_stderr_and_supports_stdin_eof() {
+        assert!(parse_stdio_query("arg=--stdio").is_err());
+        let parsed = parse_stdio_query(
+            "program=opencode&arg=acp&cwd=%2Fworkspace&env=RUST_LOG%3Ddebug&env=FOO%3Dbar",
+        )
+        .expect("parse stdio query");
+        assert_eq!(parsed.program, "opencode");
+        assert_eq!(parsed.args, vec!["acp"]);
+        assert_eq!(parsed.cwd.as_deref(), Some("/workspace"));
+        assert_eq!(
+            parsed.env.get("RUST_LOG").map(String::as_str),
+            Some("debug")
+        );
+        assert_eq!(parsed.env.get("FOO").map(String::as_str), Some("bar"));
+
+        let (client_end, bridge_client) = tokio::io::duplex(64 * 1024);
+        let (bridge_guest, mut mock_guest) = tokio::io::duplex(64 * 1024);
+
+        let bridge_task = tokio::spawn(bridge_stdio_websocket_streams(
+            bridge_client,
+            bridge_guest,
+            42,
+            Vec::new(),
+        ));
+
+        let (client_read, mut client_write) = tokio::io::split(client_end);
+
+        // Client sends Stdin + StdinEof as RFC 6455 masked binary frames.
+        let write_masked_bin = |payload: &[u8]| -> Vec<u8> {
+            let mask = [0xAA_u8, 0xBB, 0xCC, 0xDD];
+            let mut raw = vec![0x82_u8, 0x80 | u8::try_from(payload.len()).expect("short")];
+            raw.extend_from_slice(&mask);
+            for (idx, b) in payload.iter().enumerate() {
+                raw.push(*b ^ mask[idx & 3]);
+            }
+            raw
+        };
+        let req_wire = encode_stdio_frame(&StdioFrame::Stdin(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n".to_vec(),
+        ));
+        client_write
+            .write_all(&write_masked_bin(&req_wire))
+            .await
+            .expect("send stdin");
+        let eof_wire = encode_stdio_frame(&StdioFrame::StdinEof);
+        client_write
+            .write_all(&write_masked_bin(&eof_wire))
+            .await
+            .expect("send stdin eof");
+        client_write.flush().await.expect("flush client");
+
+        // Mock guest receives InteractiveInput then InteractiveEof.
+        let in_frame = read_guest_frame(&mut mock_guest)
+            .await
+            .expect("guest read stdin");
+        assert_eq!(in_frame.request_id, 42);
+        match in_frame.payload {
+            GuestPayload::InteractiveInput { data } => {
+                assert_eq!(
+                    data,
+                    b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n"
+                );
+            }
+            other => panic!("expected InteractiveInput, got {other:?}"),
+        }
+        let eof_frame = read_guest_frame(&mut mock_guest)
+            .await
+            .expect("guest read eof");
+        assert!(matches!(eof_frame.payload, GuestPayload::InteractiveEof));
+
+        // Mock guest writes diagnostic stderr, clean JSON-RPC stdout, and exit code 0.
+        write_guest_frame(
+            &mut mock_guest,
+            &GuestFrame {
+                version: GUEST_PROTOCOL_VERSION,
+                request_id: 42,
+                payload: GuestPayload::ExecOutput {
+                    stream: GuestOutputStream::Stderr,
+                    data: b"[harness] stderr diagnostic log\n".to_vec(),
+                },
+            },
+        )
+        .await
+        .expect("guest write stderr");
+        write_guest_frame(
+            &mut mock_guest,
+            &GuestFrame {
+                version: GUEST_PROTOCOL_VERSION,
+                request_id: 42,
+                payload: GuestPayload::ExecOutput {
+                    stream: GuestOutputStream::Stdout,
+                    data: b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n".to_vec(),
+                },
+            },
+        )
+        .await
+        .expect("guest write stdout");
+        write_guest_frame(
+            &mut mock_guest,
+            &GuestFrame {
+                version: GUEST_PROTOCOL_VERSION,
+                request_id: 42,
+                payload: GuestPayload::ExecFinished { exit_code: 0 },
+            },
+        )
+        .await
+        .expect("guest write finished");
+
+        // Client reads binary frames strictly separated by channel tag + Exit(0) + WS Close.
+        let mut ws_reader = PrefixedReader::new(Vec::new(), client_read);
+        let (op_err, p_err) = read_ws_frame(&mut ws_reader)
+            .await
+            .expect("read stderr")
+            .expect("frame");
+        assert_eq!(op_err, 0x2);
+        assert_eq!(
+            decode_stdio_frame(&p_err).expect("decode stderr"),
+            StdioFrame::Stderr(b"[harness] stderr diagnostic log\n".to_vec())
+        );
+
+        let (op_out, p_out) = read_ws_frame(&mut ws_reader)
+            .await
+            .expect("read stdout")
+            .expect("frame");
+        assert_eq!(op_out, 0x2);
+        assert_eq!(
+            decode_stdio_frame(&p_out).expect("decode stdout"),
+            StdioFrame::Stdout(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n".to_vec())
+        );
+
+        let (op_exit, p_exit) = read_ws_frame(&mut ws_reader)
+            .await
+            .expect("read exit")
+            .expect("frame");
+        assert_eq!(op_exit, 0x2);
+        assert_eq!(
+            decode_stdio_frame(&p_exit).expect("decode exit"),
+            StdioFrame::Exit(0)
+        );
+
+        let (op_close, _) = read_ws_frame(&mut ws_reader)
+            .await
+            .expect("read close")
+            .expect("frame");
+        assert_eq!(op_close, 0x8);
+
+        bridge_task.await.expect("bridge join");
     }
 }

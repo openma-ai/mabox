@@ -5,6 +5,7 @@ import test from "node:test";
 import {
   MaboxClient,
   Mount,
+  STDIO_CHANNELS,
   Sandbox,
   Secret,
   Template,
@@ -2267,5 +2268,98 @@ test("RestoreMode (memory|disk|auto), VM shape resize, and restore_outcome wire 
     assert.equal(child.id, "sb-fork-disk-resize");
   } finally {
     await mock.close();
+  }
+});
+
+test("ADR-020 harness catalog client, policy wiring, and 3-pipe getStdioUrl", async () => {
+  assert.deepEqual(buildPolicyWire({ harness: "codex@0.48.0" }), { harness: "codex@0.48.0" });
+  assert.equal(STDIO_CHANNELS.STDIN, 0x00);
+  assert.equal(STDIO_CHANNELS.STDOUT, 0x01);
+  assert.equal(STDIO_CHANNELS.STDERR, 0x02);
+  assert.equal(STDIO_CHANNELS.STDIN_EOF, 0x03);
+  assert.equal(STDIO_CHANNELS.EXIT, 0x04);
+  assert.equal(STDIO_CHANNELS.ERROR, 0x05);
+
+  const manifests = new Map<string, Record<string, unknown>>();
+  const srv = createServer((req: IncomingMessage, res: ServerResponse) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const url = req.url ?? "/";
+      res.setHeader("content-type", "application/json");
+      if (req.method === "POST" && url === "/v1/harnesses") {
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+        manifests.set(`${body.id}@${body.version}`, body);
+        res.end(JSON.stringify({ harness: body }));
+        return;
+      }
+      if (req.method === "GET" && url === "/v1/harnesses") {
+        res.end(JSON.stringify({ harnesses: [...manifests.values()] }));
+        return;
+      }
+      if (req.method === "GET" && url.startsWith("/v1/harnesses/")) {
+        const key = decodeURIComponent(url.slice("/v1/harnesses/".length));
+        const found = manifests.get(key);
+        res.statusCode = found ? 200 : 404;
+        res.end(JSON.stringify(found ? { harness: found } : { error: "not found" }));
+        return;
+      }
+      if (req.method === "DELETE" && url.startsWith("/v1/harnesses/")) {
+        const key = decodeURIComponent(url.slice("/v1/harnesses/".length));
+        const existed = manifests.delete(key);
+        res.statusCode = existed ? 200 : 404;
+        res.end(JSON.stringify({ removed: existed ? 1 : 0 }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ error: "not found" }));
+    });
+  });
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  const port = (srv.address() as AddressInfo).port;
+  try {
+    const client = new MaboxClient({
+      endpoint: `http://127.0.0.1:${port}`,
+      edgeEndpoint: "https://edge.mabox.dev",
+      token: "admin-token",
+    });
+    const registered = await client.registerHarness({
+      id: "codex",
+      version: "0.49.0",
+      artifacts_by_arch: { "linux/amd64": `cas://${"a".repeat(64)}` },
+      acp_command: ["codex-acp"],
+    });
+    assert.equal(registered.version, "0.49.0");
+    assert.equal((await client.listHarnesses()).length, 1);
+    assert.equal((await client.getHarness("codex@0.49.0")).id, "codex");
+    assert.equal((await client.deleteHarness("codex@0.49.0")).removed, 1);
+
+    const sb = Sandbox.fromRecord(client, {
+      tenant: "acme",
+      sandbox: "sb-acp",
+      image_ref: "/rootfs.ext4",
+      desired: "Running",
+      observed: "Running",
+      runtime_generation: 1,
+      fence_token: 1,
+      assigned_node: "n1",
+      checkpoint: null,
+      revision: 1,
+      last_activity_unix_ms: 0,
+      lease: { expires_at_unix_ms: 1, hard_deadline_unix_ms: 1, renewal_window_ms: 1 },
+      policy: {},
+    });
+    const stdioUrl = sb.getStdioUrl({
+      program: "opencode",
+      args: ["acp"],
+      cwd: "/workspace",
+      env: { RUST_LOG: "info" },
+    });
+    assert.equal(
+      stdioUrl,
+      "wss://edge.mabox.dev/_mabox/agent/sb-acp/stdio?program=opencode&arg=acp&cwd=%2Fworkspace&env=RUST_LOG%3Dinfo",
+    );
+  } finally {
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
   }
 });

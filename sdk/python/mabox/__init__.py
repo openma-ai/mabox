@@ -48,6 +48,12 @@ from .policy import (
 )
 from .services import AsyncServicesClient, ServicesClient
 from .sandbox import (
+    STDIO_CH_ERROR,
+    STDIO_CH_EXIT,
+    STDIO_CH_STDERR,
+    STDIO_CH_STDIN,
+    STDIO_CH_STDIN_EOF,
+    STDIO_CH_STDOUT,
     AsyncCheckpoint,
     AsyncMaboxClient,
     AsyncSandbox,
@@ -95,6 +101,12 @@ __all__ = [
     "RouteDecision",
     "RoutingMemory",
     "SHIM",
+    "STDIO_CH_ERROR",
+    "STDIO_CH_EXIT",
+    "STDIO_CH_STDERR",
+    "STDIO_CH_STDIN",
+    "STDIO_CH_STDIN_EOF",
+    "STDIO_CH_STDOUT",
     "Sandbox",
     "SandboxFS",
     "Secret",

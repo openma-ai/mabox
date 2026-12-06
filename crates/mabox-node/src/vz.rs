@@ -1256,7 +1256,9 @@ struct ManagedVzSandbox {
     proxy_handle: Option<ProxyServerHandle>,
     proxy_env: BTreeMap<String, String>,
     balloon_target_mib: u64,
-    paused: bool,
+    /// Authoritative pure Sans-I/O execution & egress-fencing phase
+    /// (`mabox_core::fsm::node::RuntimeInstanceLifecycleFsm`).
+    lifecycle: mabox_core::fsm::node::RuntimeInstancePhase,
 }
 
 #[derive(Clone, Debug)]
@@ -1334,7 +1336,7 @@ impl AppleVzRuntime {
                 return Ok(false);
             };
             let needs_swap_in = sandbox.guest_os == VzGuestOs::MacOs
-                && (allow_paused || !sandbox.paused)
+                && (allow_paused || !sandbox.lifecycle.is_paused())
                 && sandbox.slot_evicted.load(Ordering::Acquire);
             if !needs_swap_in {
                 return Ok(false);
@@ -1481,7 +1483,7 @@ impl AppleVzRuntime {
             .sandboxes
             .get(id)
             .ok_or_else(|| AppleVzRuntimeError::NotFound(id.clone()))?;
-        if sandbox.paused {
+        if sandbox.lifecycle.is_paused() {
             return Err(AppleVzRuntimeError::Control(format!(
                 "cannot exec in paused sandbox {id}"
             )));
@@ -1512,7 +1514,7 @@ impl AppleVzRuntime {
         let step_mib = self.config.balloon_step_mib.max(16);
         let mut reclaimed = 0_usize;
         for sandbox in self.sandboxes.values_mut() {
-            if sandbox.paused
+            if sandbox.lifecycle.is_paused()
                 || sandbox.slot_evicted.load(Ordering::Acquire)
                 || sandbox.balloon_target_mib <= floor_mib
             {
@@ -2730,7 +2732,7 @@ impl AppleVzRuntime {
             proxy_handle,
             proxy_env,
             balloon_target_mib,
-            paused: false,
+            lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
         })
     }
 
@@ -3349,6 +3351,7 @@ impl RuntimeControl for AppleVzRuntime {
     }
 
     fn pause(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
+        use mabox_core::fsm::node::InstancePausePlan;
         if self.evicted.contains_key(id) {
             return Ok(());
         }
@@ -3356,22 +3359,31 @@ impl RuntimeControl for AppleVzRuntime {
             .sandboxes
             .get_mut(id)
             .ok_or_else(|| AppleVzRuntimeError::NotFound(id.clone()))?;
-        if sandbox.paused {
+        let plan = sandbox
+            .lifecycle
+            .plan_pause()
+            .map_err(|_| AppleVzRuntimeError::NotFound(id.clone()))?;
+        if plan == InstancePausePlan::AlreadyPausedNoOp {
             return Ok(());
         }
-        if let Some(handle) = sandbox.proxy_handle.as_ref() {
+        if plan.should_fence_before_pause()
+            && let Some(handle) = sandbox.proxy_handle.as_ref()
+        {
             handle.fence();
         }
         sandbox.guest_agent.clear_pool();
         if !sandbox.slot_evicted.load(Ordering::Acquire)
             && let Err(err) = send_ctl_command(&sandbox.ctl_socket, r#"{"cmd":"pause"}"#)
         {
-            if let Some(handle) = sandbox.proxy_handle.as_ref() {
+            // Only roll back the temporary pause fence; NEVER lift an explicit quarantine (Bug #22/#24).
+            if plan.rollback_unfence_on_failure()
+                && let Some(handle) = sandbox.proxy_handle.as_ref()
+            {
                 handle.unfence();
             }
             return Err(err);
         }
-        sandbox.paused = true;
+        let _ = sandbox.lifecycle.commit_paused();
         Ok(())
     }
 
@@ -3381,7 +3393,7 @@ impl RuntimeControl for AppleVzRuntime {
             .sandboxes
             .get(id)
             .ok_or_else(|| AppleVzRuntimeError::NotFound(id.clone()))?;
-        if !sandbox.paused {
+        if !sandbox.lifecycle.is_paused() {
             return Err(AppleVzRuntimeError::Control(format!(
                 "sandbox {id} must be paused before snapshot"
             )));
@@ -3578,7 +3590,7 @@ impl RuntimeControl for AppleVzRuntime {
                 .sandboxes
                 .get(id)
                 .ok_or_else(|| AppleVzRuntimeError::NotFound(id.clone()))?;
-            if !sandbox.paused && !sandbox.slot_evicted.load(Ordering::Acquire) {
+            if !sandbox.lifecycle.is_paused() && !sandbox.slot_evicted.load(Ordering::Acquire) {
                 return Ok(());
             }
             sandbox.slot_evicted.load(Ordering::Acquire)
@@ -3589,7 +3601,7 @@ impl RuntimeControl for AppleVzRuntime {
                 if let Some(handle) = sandbox.proxy_handle.as_ref() {
                     handle.unfence();
                 }
-                sandbox.paused = false;
+                let _ = sandbox.lifecycle.commit_resumed(true);
             }
             return Ok(());
         }
@@ -3601,7 +3613,7 @@ impl RuntimeControl for AppleVzRuntime {
         if let Some(handle) = sandbox.proxy_handle.as_ref() {
             handle.unfence();
         }
-        sandbox.paused = false;
+        let _ = sandbox.lifecycle.commit_resumed(true);
         Ok(())
     }
 
@@ -3614,6 +3626,7 @@ impl RuntimeControl for AppleVzRuntime {
         let Some(mut sandbox) = self.sandboxes.remove(id) else {
             return Ok(());
         };
+        sandbox.lifecycle.mark_destroyed();
         if let Some(handle) = &sandbox.proxy_handle {
             handle.fence();
             let stats = handle.stats();
@@ -3632,19 +3645,23 @@ impl RuntimeControl for AppleVzRuntime {
     }
 
     fn fence_egress(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
-        if let Some(sandbox) = self.sandboxes.get(id)
-            && let Some(handle) = sandbox.proxy_handle.as_ref()
-        {
-            handle.fence();
+        if let Some(sandbox) = self.sandboxes.get_mut(id) {
+            if let Some(handle) = sandbox.proxy_handle.as_ref() {
+                handle.fence();
+            }
+            let _ = sandbox.lifecycle.commit_quarantine_fence();
         }
         Ok(())
     }
 
     fn is_egress_fenced(&self, id: &SandboxId) -> bool {
-        self.sandboxes
-            .get(id)
-            .and_then(|sandbox| sandbox.proxy_handle.as_ref())
-            .is_some_and(ProxyServerHandle::is_fenced)
+        self.sandboxes.get(id).is_some_and(|sandbox| {
+            sandbox.lifecycle.is_egress_fenced()
+                || sandbox
+                    .proxy_handle
+                    .as_ref()
+                    .is_some_and(ProxyServerHandle::is_fenced)
+        })
     }
 }
 

@@ -1282,7 +1282,6 @@ impl Drop for CrunExecGuard {
     }
 }
 
-#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug)]
 struct CrunSandboxEntry {
     bundle_dir: PathBuf,
@@ -1293,8 +1292,9 @@ struct CrunSandboxEntry {
     share_host_network: bool,
     proxy_handle: Option<ProxyServerHandle>,
     pinned_cpus: Option<PinnedEngineCpus>,
-    egress_fenced: bool,
-    paused: bool,
+    /// Authoritative pure Sans-I/O execution & egress-fencing phase
+    /// (`mabox_core::fsm::node::RuntimeInstanceLifecycleFsm`).
+    lifecycle: mabox_core::fsm::node::RuntimeInstancePhase,
     started_unix_ms: u64,
     active_execs: Arc<Mutex<HashMap<String, CrunActiveExec>>>,
 }
@@ -2313,7 +2313,14 @@ impl CrunRuntime {
                 None
             };
 
-            let paused = state == SandboxState::Paused;
+            let marker_fenced = rec
+                .bundle_dir
+                .join(crate::engine_kit::EGRESS_FENCED_MARKER_FILENAME)
+                .exists();
+            let lifecycle = mabox_core::fsm::node::RuntimeInstancePhase::from_reattach(
+                state == SandboxState::Paused,
+                marker_fenced,
+            );
             let mut guard = self
                 .sandboxes
                 .lock()
@@ -2329,8 +2336,7 @@ impl CrunRuntime {
                     share_host_network: rec.share_host_network,
                     proxy_handle: None,
                     pinned_cpus: None,
-                    egress_fenced: paused,
-                    paused,
+                    lifecycle,
                     started_unix_ms: rec.started_unix_ms,
                     active_execs: Arc::new(Mutex::new(HashMap::new())),
                 },
@@ -3269,8 +3275,7 @@ impl CrunRuntime {
                     share_host_network,
                     proxy_handle,
                     pinned_cpus,
-                    egress_fenced: false,
-                    paused: false,
+                    lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
                     started_unix_ms,
                     active_execs: Arc::new(Mutex::new(HashMap::new())),
                 },
@@ -3304,49 +3309,121 @@ impl RuntimeControl for CrunRuntime {
     }
 
     fn pause(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
+        use mabox_core::fsm::node::InstancePausePlan;
         let id_str = id.as_str();
-        // Fail-closed egress fencing before freezing the container (PR #68).
-        self.fence_egress(id)?;
-        self.run_crun("pause", &[id_str.to_owned()])?;
-        if let Some(entry) = self
-            .sandboxes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get_mut(id_str)
-        {
-            entry.paused = true;
-        }
-        Ok(())
-    }
-
-    fn resume(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
-        let id_str = id.as_str();
-        self.run_crun("resume", &[id_str.to_owned()])?;
-        let net_to_unfence = {
-            let mut guard = self
+        let (plan, net_to_fence) = {
+            let guard = self
                 .sandboxes
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if let Some(entry) = guard.get_mut(id_str) {
-                entry.paused = false;
-                entry.egress_fenced = false;
-                if let Some(handle) = entry.proxy_handle.as_ref() {
-                    handle.unfence();
-                }
+            let Some(entry) = guard.get(id_str) else {
+                return Err(CrunRuntimeError::SandboxNotFound(id_str.to_owned()));
+            };
+            let plan = entry
+                .lifecycle
+                .plan_pause()
+                .map_err(|_| CrunRuntimeError::SandboxNotFound(id_str.to_owned()))?;
+            if plan == InstancePausePlan::AlreadyPausedNoOp {
+                return Ok(());
+            }
+            if plan.should_fence_before_pause()
+                && let Some(handle) = entry.proxy_handle.as_ref()
+            {
+                handle.fence();
+            }
+            let net = if plan.should_fence_before_pause() {
                 entry
                     .network
                     .clone()
                     .map(|att| (att, entry.bundle_dir.clone()))
             } else {
                 None
-            }
+            };
+            (plan, net)
         };
-        if let Some((att, bundle_dir)) = net_to_unfence {
+        // Fail-closed egress fencing BEFORE freezing the container (PR #68),
+        // without clobbering an explicit RunningQuarantined posture on failure.
+        if let Some((att, bundle_dir)) = &net_to_fence {
             self.platform
-                .unfence_network(&att, &bundle_dir)
+                .fence_network(att, bundle_dir)
                 .map_err(CrunRuntimeError::Config)?;
         }
+        if let Err(err) = self.run_crun("pause", &[id_str.to_owned()]) {
+            if plan.rollback_unfence_on_failure() {
+                if let Some((att, bundle_dir)) = &net_to_fence {
+                    let _ = self.platform.unfence_network(att, bundle_dir);
+                }
+                if let Some(entry) = self
+                    .sandboxes
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(id_str)
+                    && let Some(handle) = entry.proxy_handle.as_ref()
+                {
+                    handle.unfence();
+                }
+            }
+            return Err(err);
+        }
+        if let Some(entry) = self
+            .sandboxes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(id_str)
+        {
+            let _ = entry.lifecycle.commit_paused();
+        }
         Ok(())
+    }
+
+    fn resume(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
+        use mabox_core::fsm::node::InstanceResumePlan;
+        let id_str = id.as_str();
+        let net_to_unfence = {
+            let guard = self
+                .sandboxes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let Some(entry) = guard.get(id_str) else {
+                return Err(CrunRuntimeError::SandboxNotFound(id_str.to_owned()));
+            };
+            let plan = entry
+                .lifecycle
+                .plan_resume()
+                .map_err(|_| CrunRuntimeError::SandboxNotFound(id_str.to_owned()))?;
+            if plan == InstanceResumePlan::AlreadyRunningNoOp {
+                return Ok(());
+            }
+            entry
+                .network
+                .clone()
+                .map(|att| (att, entry.bundle_dir.clone()))
+        };
+        self.run_crun("resume", &[id_str.to_owned()])?;
+        // Unfence host network FIRST so proxy & lifecycle never claim open egress
+        // while the host veth remains DOWN (closes Bug #21).
+        let unfence_res = if let Some((att, bundle_dir)) = net_to_unfence {
+            self.platform
+                .unfence_network(&att, &bundle_dir)
+                .map_err(CrunRuntimeError::Config)
+        } else {
+            Ok(())
+        };
+        {
+            let mut guard = self
+                .sandboxes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = guard.get_mut(id_str) {
+                if unfence_res.is_ok()
+                    && let Some(handle) = entry.proxy_handle.as_ref()
+                {
+                    handle.unfence();
+                }
+                let _ = entry.lifecycle.commit_resumed(unfence_res.is_ok());
+            }
+        }
+        unfence_res
     }
 
     fn snapshot(
@@ -3376,6 +3453,7 @@ impl RuntimeControl for CrunRuntime {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(id_str)
             .ok_or_else(|| CrunRuntimeError::SandboxNotFound(id_str.to_owned()))?;
+        entry.lifecycle.mark_destroyed();
         let _ = self.run_crun("kill", &[id_str.to_owned(), "SIGTERM".to_owned()]);
         let _ = self.run_crun("delete", &["--force".to_owned(), id_str.to_owned()]);
         if let Some(vfs_mgr) = &self.config.vfs_manager {
@@ -3397,28 +3475,45 @@ impl RuntimeControl for CrunRuntime {
     }
 
     fn fence_egress(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
-        let net_to_fence = {
-            let mut guard = self
+        use mabox_core::fsm::node::InstanceFencePlan;
+        let (should_commit, net_to_fence) = {
+            let guard = self
                 .sandboxes
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if let Some(entry) = guard.get_mut(id.as_str()) {
-                if let Some(handle) = entry.proxy_handle.as_ref() {
-                    handle.fence();
+            if let Some(entry) = guard.get(id.as_str()) {
+                match entry.lifecycle.plan_fence() {
+                    Ok(InstanceFencePlan::ApplyFence) => {
+                        if let Some(handle) = entry.proxy_handle.as_ref() {
+                            handle.fence();
+                        }
+                        (
+                            true,
+                            entry
+                                .network
+                                .clone()
+                                .map(|att| (att, entry.bundle_dir.clone())),
+                        )
+                    }
+                    Ok(InstanceFencePlan::AlreadyFencedNoOp) | Err(_) => (false, None),
                 }
-                entry.egress_fenced = true;
-                entry
-                    .network
-                    .clone()
-                    .map(|att| (att, entry.bundle_dir.clone()))
             } else {
-                None
+                (false, None)
             }
         };
         if let Some((att, bundle_dir)) = net_to_fence {
             self.platform
                 .fence_network(&att, &bundle_dir)
                 .map_err(CrunRuntimeError::Config)?;
+        }
+        if should_commit
+            && let Some(entry) = self
+                .sandboxes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_mut(id.as_str())
+        {
+            let _ = entry.lifecycle.commit_quarantine_fence();
         }
         Ok(())
     }
@@ -3429,7 +3524,7 @@ impl RuntimeControl for CrunRuntime {
             .unwrap_or_else(PoisonError::into_inner)
             .get(id.as_str())
             .is_some_and(|entry| {
-                entry.egress_fenced
+                entry.lifecycle.is_egress_fenced()
                     || entry
                         .proxy_handle
                         .as_ref()
@@ -4697,6 +4792,111 @@ esac
             "CRITICAL ESCAPE: unpack_tar_safely wrote outside dest_dir!"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn crun_quarantined_reattach_preserves_fence_and_failed_pause_keeps_quarantine() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = unique_dir("crun-quarantine-reattach");
+        let base_rootfs = dir.join("base-rootfs");
+        fs::create_dir_all(base_rootfs.join("etc")).expect("mkdir etc");
+        let mock_crun = dir.join("mock-crun.sh");
+        fs::write(
+            &mock_crun,
+            r#"#!/bin/sh
+ROOT=""
+while [ "$1" = "--root" ]; do
+  ROOT="$2"
+  shift 2
+done
+CMD="$1"
+shift
+case "$CMD" in
+  run)
+    ID=""
+    for arg in "$@"; do ID="$arg"; done
+    mkdir -p "$ROOT/$ID"
+    echo "running" > "$ROOT/$ID/state"
+    ;;
+  pause)
+    echo "injected pause failure" >&2
+    exit 1
+    ;;
+  state)
+    ID="$1"
+    if [ -f "$ROOT/$ID/state" ]; then
+      ST=$(cat "$ROOT/$ID/state")
+      printf '{"id":"%s","status":"%s","pid":5151}\n' "$ID" "$ST"
+    else
+      exit 1
+    fi
+    ;;
+  delete)
+    ID=""
+    for arg in "$@"; do ID="$arg"; done
+    rm -rf "$ROOT/$ID"
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"#,
+        )
+        .expect("write mock crun");
+        fs::set_permissions(&mock_crun, fs::Permissions::from_mode(0o755)).expect("chmod mock");
+
+        let cfg = CrunRuntimeConfig::new(dir.join("work"), &base_rootfs)
+            .with_crun_bin(&mock_crun)
+            .with_trusted_tenant_scope("acme")
+            .with_overlayfs(false)
+            .with_network_mode(CrunNetworkMode::VethNftables)
+            .with_network_backend(CrunNetworkBackend::DryRun);
+        let mut rt = CrunRuntime::new(cfg.clone()).expect("init crun");
+        let mut pol = SandboxPolicy::default();
+        pol.labels
+            .insert("mabox.tenant".to_owned(), "acme".to_owned());
+        let sb = SandboxId::new("sb-crun-quar").expect("sb");
+        rt.launch_with_policy(&sb, &sample_spec(), &pol)
+            .expect("launch");
+
+        // Explicit quarantine via fence_egress while Running.
+        rt.fence_egress(&sb).expect("fence_egress");
+        assert!(rt.is_egress_fenced(&sb));
+        let marker = dir
+            .join("work/bundles/sb-crun-quar")
+            .join(crate::engine_kit::EGRESS_FENCED_MARKER_FILENAME);
+        assert!(marker.is_file(), "fence_egress must persist marker");
+
+        // Bug #24 regression: failed pause on quarantined container MUST NOT drop quarantine!
+        assert!(rt.pause(&sb).is_err(), "mock crun pause fails");
+        assert!(
+            rt.is_egress_fenced(&sb),
+            "failed pause MUST preserve explicit RunningQuarantined fence"
+        );
+        assert!(
+            marker.is_file(),
+            "failed pause MUST NOT remove egress-fenced marker for quarantined container"
+        );
+
+        // Bug #23 regression: Track A reattach MUST restore RunningQuarantined from marker!
+        let _ = rt.prepare_for_upgrade();
+        drop(rt);
+        let mut rt2 = CrunRuntime::new(cfg).expect("restarted crun");
+        let report = rt2.reattach_sandboxes_matching(|_| true).expect("reattach");
+        assert_eq!(report.reattached.len(), 1);
+        assert_eq!(report.reattached[0].state, SandboxState::Running);
+        assert!(
+            rt2.is_egress_fenced(&sb),
+            "Track A reattach MUST preserve egress quarantine on Running container"
+        );
+        // Spurious resume on RunningQuarantined MUST NOT lift quarantine either!
+        rt2.resume(&sb).expect("idempotent resume on running");
+        assert!(rt2.is_egress_fenced(&sb));
+
+        rt2.destroy(&sb).expect("destroy");
         let _ = fs::remove_dir_all(&dir);
     }
 }

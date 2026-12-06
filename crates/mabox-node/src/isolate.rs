@@ -595,7 +595,9 @@ struct IsolateEntry {
     child: Child,
     proxy_handle: Option<ProxyServerHandle>,
     pinned_cpus: Option<PinnedEngineCpus>,
-    egress_fenced: bool,
+    /// Authoritative pure Sans-I/O execution & egress-fencing phase
+    /// (`mabox_core::fsm::node::RuntimeInstanceLifecycleFsm`).
+    lifecycle: mabox_core::fsm::node::RuntimeInstancePhase,
     started_unix_ms: u64,
     request_count: Arc<AtomicU64>,
     active_cpu_ms: Arc<AtomicU64>,
@@ -1375,7 +1377,7 @@ impl RuntimeControl for IsolateRuntime {
                     child,
                     proxy_handle,
                     pinned_cpus,
-                    egress_fenced: false,
+                    lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
                     started_unix_ms,
                     request_count: Arc::new(AtomicU64::new(0)),
                     active_cpu_ms: Arc::new(AtomicU64::new(0)),
@@ -1429,6 +1431,7 @@ impl RuntimeControl for IsolateRuntime {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(id.as_str())
             .ok_or_else(|| IsolateRuntimeError::SandboxNotFound(id.as_str().to_owned()))?;
+        entry.lifecycle.mark_destroyed();
         if let Some(handle) = entry.proxy_handle.as_ref() {
             handle.fence();
         }
@@ -1451,7 +1454,7 @@ impl RuntimeControl for IsolateRuntime {
             if let Some(handle) = entry.proxy_handle.as_ref() {
                 handle.fence();
             }
-            entry.egress_fenced = true;
+            let _ = entry.lifecycle.commit_quarantine_fence();
         }
         Ok(())
     }
@@ -1462,7 +1465,7 @@ impl RuntimeControl for IsolateRuntime {
             .unwrap_or_else(PoisonError::into_inner)
             .get(id.as_str())
             .is_some_and(|entry| {
-                entry.egress_fenced
+                entry.lifecycle.is_egress_fenced()
                     || entry
                         .proxy_handle
                         .as_ref()

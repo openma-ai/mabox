@@ -17,7 +17,8 @@ use mabox_core::fsm::guest_vfs::{
     evaluate_guest_vfs_fence,
 };
 use mabox_core::fsm::node::{
-    CompletedOpCacheState, NetworkSlotPoolState, TapSlotSecurityPhase, VzReserveDecision,
+    CompletedOpCacheState, InstanceFencePlan, InstancePausePlan, InstanceResumePlan,
+    NetworkSlotPoolState, RuntimeInstancePhase, TapSlotSecurityPhase, VzReserveDecision,
     VzSlotTableState,
 };
 use mabox_core::fsm::tunnel::{TunnelReplicaEvent, TunnelReplicaFsm, TunnelReplicaState};
@@ -550,6 +551,91 @@ fn shuttle_concurrent_vfs_staging_rename_flush_and_write_handle_preserve_quotas(
             st.check_invariants().unwrap();
             assert!(st.used_staging_bytes() <= st.max_staging_bytes);
             assert!(st.staged.len() <= 2);
+        },
+        200,
+    );
+}
+
+#[test]
+fn shuttle_concurrent_runtime_instance_lifecycle_preserves_quarantine_and_fence_consistency() {
+    shuttle::check_random(
+        || {
+            // Mirrors per-sandbox serialized `&mut self` runtime control across
+            // concurrent command threads (`fence_egress`, `pause`, `resume`).
+            let state = Arc::new(Mutex::new((RuntimeInstancePhase::RunningOpen, false)));
+            let mut handles = Vec::new();
+
+            // Thread 1: Explicit security quarantine (`fence_egress`) with transient
+            // host failure on attempt 0 followed by retry on attempt 1 (Bug #20).
+            let s1 = Arc::clone(&state);
+            handles.push(thread::spawn(move || {
+                for attempt in 0..2 {
+                    let mut g = s1.lock().unwrap();
+                    if matches!(g.0.plan_fence(), Ok(InstanceFencePlan::ApplyFence)) && attempt == 1
+                    {
+                        g.1 = true;
+                        g.0.commit_quarantine_fence().unwrap();
+                    }
+                    assert!(!g.0.is_egress_fenced() || g.1);
+                }
+            }));
+
+            // Thread 2: `pause()` whose runtime call fails on round 0 and succeeds on round 1
+            // (verifies Bug #24: never drops explicit quarantine on failed pause; rolls back
+            // only temporary pause fence when started from RunningOpen).
+            let s2 = Arc::clone(&state);
+            handles.push(thread::spawn(move || {
+                for round in 0..2 {
+                    let mut g = s2.lock().unwrap();
+                    if let Ok(plan) = g.0.plan_pause()
+                        && plan != InstancePausePlan::AlreadyPausedNoOp
+                    {
+                        if plan.should_fence_before_pause() {
+                            g.1 = true;
+                        }
+                        if round == 0 {
+                            if plan.rollback_unfence_on_failure() {
+                                g.1 = false;
+                            }
+                        } else {
+                            g.0.commit_paused().unwrap();
+                        }
+                    }
+                    assert!(!g.0.is_egress_fenced() || g.1);
+                    assert!(!g.0.is_paused() || g.0.is_egress_fenced());
+                }
+            }));
+
+            // Thread 3: `resume()` with transient host unfence failure on round 0
+            // (verifies Bug #21: transitions to RunningQuarantined when unfence fails,
+            // and never lifts explicit quarantine on AlreadyRunningNoOp).
+            let s3 = Arc::clone(&state);
+            handles.push(thread::spawn(move || {
+                for round in 0..2 {
+                    let mut g = s3.lock().unwrap();
+                    if matches!(g.0.plan_resume(), Ok(InstanceResumePlan::ResumeThenUnfence)) {
+                        let unfence_ok = round == 1;
+                        if unfence_ok {
+                            g.1 = false;
+                        }
+                        g.0.commit_resumed(unfence_ok).unwrap();
+                    }
+                    assert!(!g.0.is_egress_fenced() || g.1);
+                    assert!(!g.0.is_paused() || g.0.is_egress_fenced());
+                }
+            }));
+
+            for h in handles {
+                h.join().unwrap();
+            }
+
+            let final_g = *state.lock().unwrap();
+            assert_eq!(
+                final_g.0.is_egress_fenced(),
+                final_g.1,
+                "lifecycle phase and host kernel fence MUST remain bit-exact synchronized"
+            );
+            assert!(!final_g.0.is_paused() || final_g.0.is_egress_fenced());
         },
         200,
     );

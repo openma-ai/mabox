@@ -2003,8 +2003,9 @@ struct FirecrackerRecord {
     policy: SandboxPolicy,
     tap_attachment: Option<TapAttachment>,
     cpu_pin_lease: Option<CpuPinLease>,
-    egress_fenced: bool,
-    state: SandboxStateWire,
+    /// Authoritative pure Sans-I/O execution & egress-fencing phase
+    /// (`mabox_core::fsm::node::RuntimeInstanceLifecycleFsm`).
+    lifecycle: mabox_core::fsm::node::RuntimeInstancePhase,
 }
 
 impl FirecrackerRecord {
@@ -2025,8 +2026,12 @@ impl FirecrackerRecord {
             last_checkpoint: self.last_checkpoint.clone(),
             policy: self.policy.clone(),
             tap_attachment: self.tap_attachment.clone(),
-            egress_fenced: self.egress_fenced,
-            state: self.state,
+            egress_fenced: self.lifecycle.is_egress_fenced(),
+            state: if self.lifecycle.is_paused() {
+                SandboxStateWire::Paused
+            } else {
+                SandboxStateWire::Running
+            },
         }
     }
 }
@@ -2431,7 +2436,7 @@ impl FirecrackerRuntime {
     #[must_use]
     pub fn is_egress_fenced(&self, id: &SandboxId) -> bool {
         self.sandboxes.get(id).is_some_and(|record| {
-            record.egress_fenced
+            record.lifecycle.is_egress_fenced()
                 || record
                     .egress_proxy
                     .as_ref()
@@ -2439,19 +2444,20 @@ impl FirecrackerRuntime {
         })
     }
 
-    fn fence_sandbox_egress(&mut self, id: &SandboxId) -> Result<(), FirecrackerRuntimeError> {
+    /// Applies host-side proxy + TAP egress fencing I/O without prematurely
+    /// mutating `record.lifecycle` so transient TAP errors are always retried (Bug #20).
+    fn apply_sandbox_egress_fence(
+        &mut self,
+        id: &SandboxId,
+    ) -> Result<(), FirecrackerRuntimeError> {
         let sandbox_dir = self.sandbox_dir(id);
         let tap_to_fence = {
-            let Some(record) = self.sandboxes.get_mut(id) else {
+            let Some(record) = self.sandboxes.get(id) else {
                 return Ok(());
             };
             if let Some(proxy) = record.egress_proxy.as_ref() {
                 proxy.fence();
             }
-            if record.egress_fenced {
-                return Ok(());
-            }
-            record.egress_fenced = true;
             record.tap_attachment.clone()
         };
         if let Some(att) = tap_to_fence.as_ref() {
@@ -2467,7 +2473,29 @@ impl FirecrackerRuntime {
         Ok(())
     }
 
-    fn unfence_sandbox_egress(&mut self, id: &SandboxId) -> Result<(), FirecrackerRuntimeError> {
+    fn fence_sandbox_egress(&mut self, id: &SandboxId) -> Result<(), FirecrackerRuntimeError> {
+        use mabox_core::fsm::node::InstanceFencePlan;
+        let should_apply = match self.sandboxes.get(id) {
+            Some(record) => matches!(
+                record.lifecycle.plan_fence(),
+                Ok(InstanceFencePlan::ApplyFence)
+            ),
+            None => return Ok(()),
+        };
+        if !should_apply {
+            return Ok(());
+        }
+        self.apply_sandbox_egress_fence(id)?;
+        if let Some(record) = self.sandboxes.get_mut(id) {
+            let _ = record.lifecycle.commit_quarantine_fence();
+        }
+        Ok(())
+    }
+
+    fn apply_sandbox_egress_unfence(
+        &mut self,
+        id: &SandboxId,
+    ) -> Result<(), FirecrackerRuntimeError> {
         let sandbox_dir = self.sandbox_dir(id);
         let tap_and_policy = self.sandboxes.get(id).and_then(|record| {
             record
@@ -2490,11 +2518,10 @@ impl FirecrackerRuntime {
                 return Err(FirecrackerRuntimeError::Policy(err));
             }
         }
-        if let Some(record) = self.sandboxes.get_mut(id) {
-            if let Some(proxy) = record.egress_proxy.as_ref() {
-                proxy.unfence();
-            }
-            record.egress_fenced = false;
+        if let Some(record) = self.sandboxes.get(id)
+            && let Some(proxy) = record.egress_proxy.as_ref()
+        {
+            proxy.unfence();
         }
         Ok(())
     }
@@ -4083,8 +4110,7 @@ impl FirecrackerRuntime {
             policy: normalized_policy,
             tap_attachment,
             cpu_pin_lease,
-            egress_fenced: false,
-            state: SandboxStateWire::Running,
+            lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
         };
         let _ = self.write_reattach_manifest(id, &record);
         self.evicted_paused.remove(id);
@@ -4604,9 +4630,11 @@ impl FirecrackerRuntime {
                 }
             }
             let pid_path = sandbox_dir.join("firecracker.pid");
-            let state_wire = SandboxStateWire::from(observed_state);
-            let should_be_fenced = manifest.egress_fenced || observed_state == SandboxState::Paused;
-            if should_be_fenced {
+            let lifecycle = mabox_core::fsm::node::RuntimeInstancePhase::from_reattach(
+                observed_state == SandboxState::Paused,
+                manifest.egress_fenced,
+            );
+            if lifecycle.is_egress_fenced() {
                 if let Some(proxy) = egress_proxy.as_ref() {
                     proxy.fence();
                 }
@@ -4643,8 +4671,7 @@ impl FirecrackerRuntime {
                 policy: normalized_policy,
                 tap_attachment: manifest.tap_attachment.clone(),
                 cpu_pin_lease: None,
-                egress_fenced: should_be_fenced,
-                state: state_wire,
+                lifecycle,
             };
             let _ = self.write_reattach_manifest(&id, &record);
             self.sandboxes.insert(id.clone(), record);
@@ -5582,12 +5609,25 @@ impl RuntimeControl for FirecrackerRuntime {
     }
 
     fn pause(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
-        if !self.sandboxes.contains_key(id) {
-            return Err(FirecrackerRuntimeError::NotFound(id.clone()));
+        use mabox_core::fsm::node::InstancePausePlan;
+        let plan = {
+            let record = self
+                .sandboxes
+                .get(id)
+                .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
+            record
+                .lifecycle
+                .plan_pause()
+                .map_err(|_| FirecrackerRuntimeError::NotFound(id.clone()))?
+        };
+        if plan == InstancePausePlan::AlreadyPausedNoOp {
+            return Ok(());
         }
         // Fail-closed egress fencing BEFORE pausing the vCPUs so no external
         // HTTP/TLS or L3 packet can escape while the VM is draining into Paused.
-        self.fence_sandbox_egress(id)?;
+        if plan.should_fence_before_pause() {
+            self.apply_sandbox_egress_fence(id)?;
+        }
         let pause_res = {
             let record = self
                 .sandboxes
@@ -5596,14 +5636,17 @@ impl RuntimeControl for FirecrackerRuntime {
             record.guest_agent.clear_pool();
             match record.session.pause().map_err(FirecrackerRuntimeError::Api) {
                 Ok(()) => {
-                    record.state = SandboxStateWire::Paused;
+                    let _ = record.lifecycle.commit_paused();
                     Ok(())
                 }
                 Err(err) => Err(err),
             }
         };
         if let Err(err) = pause_res {
-            let _ = self.unfence_sandbox_egress(id);
+            // Only roll back the temporary pause fence; NEVER lift an explicit quarantine (Bug #24).
+            if plan.rollback_unfence_on_failure() {
+                let _ = self.apply_sandbox_egress_unfence(id);
+            }
             return Err(err);
         }
         if let Some(record) = self.sandboxes.get(id) {
@@ -6037,6 +6080,7 @@ impl RuntimeControl for FirecrackerRuntime {
     }
 
     fn resume(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
+        use mabox_core::fsm::node::InstanceResumePlan;
         if let Some(evicted) = self.evicted_paused.get(id).cloned() {
             self.restore_with_policy(id, &evicted.checkpoint, &evicted.policy)?;
             if let Some(record) = self.sandboxes.get_mut(id) {
@@ -6049,19 +6093,29 @@ impl RuntimeControl for FirecrackerRuntime {
                 .sandboxes
                 .get_mut(id)
                 .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
+            let plan = record
+                .lifecycle
+                .plan_resume()
+                .map_err(|_| FirecrackerRuntimeError::NotFound(id.clone()))?;
+            if plan == InstanceResumePlan::AlreadyRunningNoOp {
+                return Ok(());
+            }
             record
                 .session
                 .resume()
                 .map_err(FirecrackerRuntimeError::Api)?;
             let _ = record.guest_agent.sync_clock(unix_now_ms());
-            record.state = SandboxStateWire::Running;
         }
-        // Restore egress only AFTER the live Firecracker VM has successfully resumed.
-        self.unfence_sandbox_egress(id)?;
+        // Restore egress only AFTER the live Firecracker VM has successfully resumed;
+        // if TAP unfence fails, commit `RunningQuarantined` so state matches kernel reality (Bug #21).
+        let unfence_res = self.apply_sandbox_egress_unfence(id);
+        if let Some(record) = self.sandboxes.get_mut(id) {
+            let _ = record.lifecycle.commit_resumed(unfence_res.is_ok());
+        }
         if let Some(record) = self.sandboxes.get(id) {
             let _ = self.write_reattach_manifest(id, record);
         }
-        Ok(())
+        unfence_res
     }
 
     #[allow(clippy::too_many_lines)]
@@ -6102,6 +6156,7 @@ impl RuntimeControl for FirecrackerRuntime {
             .sandboxes
             .remove(id)
             .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
+        record.lifecycle.mark_destroyed();
         self.evicted_paused.remove(id);
 
         let mut destroy_proxy_egress: Option<u64> = None;
@@ -6823,8 +6878,7 @@ impl FirecrackerRuntime {
             policy: normalized_policy,
             tap_attachment,
             cpu_pin_lease,
-            egress_fenced: false,
-            state: SandboxStateWire::Running,
+            lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
         };
         let _ = self.write_reattach_manifest(id, &record);
         self.evicted_paused.remove(id);
@@ -10726,8 +10780,7 @@ mod tests {
                 policy: SandboxPolicy::default(),
                 tap_attachment: None,
                 cpu_pin_lease: None,
-                egress_fenced: false,
-                state: SandboxStateWire::Running,
+                lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
             },
         );
 
@@ -10878,8 +10931,7 @@ mod tests {
                 policy: SandboxPolicy::default(),
                 tap_attachment: None,
                 cpu_pin_lease: None,
-                egress_fenced: false,
-                state: SandboxStateWire::Running,
+                lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
             },
         );
 
@@ -11638,8 +11690,7 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
                 policy: live_policy,
                 tap_attachment: Some(tap_att.clone()),
                 cpu_pin_lease: None,
-                egress_fenced: false,
-                state: SandboxStateWire::Running,
+                lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
             },
         );
 

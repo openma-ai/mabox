@@ -1296,10 +1296,11 @@ impl EdgeTunnelRegistry {
                         if slot.consume_recv_credit(len) {
                             let _ = slot.inbound_tx.send(InboundEvent::Data(frame.payload));
                         } else {
-                            // Immediately detach violating stream from `streams` (matching
+                            // Immediately detach and close violating stream (matching
                             // `FRAME_RST`) so repeated oversized frames cannot amplify
-                            // `FRAME_RST` emissions or flood `inbound_tx`.
+                            // `FRAME_RST` emissions, flood `inbound_tx`, or stall pumps.
                             let _ = streams.pin().remove(&frame.stream_id);
+                            slot.mark_closed();
                             let _ = slot.inbound_tx.send(InboundEvent::Rst);
                             let _ = outbound_tx.try_send(MuxFrame {
                                 frame_type: FRAME_RST,
@@ -2276,10 +2277,11 @@ where
                     if slot.consume_recv_credit(len) {
                         let _ = slot.inbound_tx.send(InboundEvent::Data(frame.payload));
                     } else {
-                        // Immediately detach violating stream from `streams` (matching
+                        // Immediately detach and close violating stream (matching
                         // `FRAME_RST`) so repeated oversized frames cannot amplify
-                        // `FRAME_RST` emissions or flood `inbound_tx`.
+                        // `FRAME_RST` emissions, flood `inbound_tx`, or leak backend splices.
                         let _ = streams.pin().remove(&frame.stream_id);
+                        slot.mark_closed();
                         let _ = slot.inbound_tx.send(InboundEvent::Rst);
                         let _ = outbound_tx.try_send(MuxFrame {
                             frame_type: FRAME_RST,
@@ -2529,6 +2531,7 @@ async fn spawn_worker_backend_splice(
     }
 
     let (mut local_side, mux_side) = tokio::io::duplex(INITIAL_STREAM_WINDOW as usize);
+    let splice_slot = Arc::clone(&slot);
     spawn_stream_pumps(
         stream_id,
         slot,
@@ -2539,17 +2542,26 @@ async fn spawn_worker_backend_splice(
         Some(Arc::clone(&active_guard.tracker)),
     );
 
-    match backend {
-        BackendStream::Tcp(mut tcp) => {
-            let _ = tokio::io::copy_bidirectional(&mut local_side, &mut tcp).await;
-        }
-        BackendStream::Duplex(mut duplex) => {
-            let _ = tokio::io::copy_bidirectional(&mut local_side, &mut duplex).await;
-        }
-        #[cfg(unix)]
-        BackendStream::Vsock(mut uds) => {
-            let _ = tokio::io::copy_bidirectional(&mut local_side, &mut uds).await;
-        }
+    // Race bidirectional splice against hard stream close (`FRAME_RST`, recv-credit
+    // violation, or tunnel teardown) so silent/stalled sandbox backends cannot pin
+    // `ActiveStreamGuard` (`total_active_streams` / `hard_concurrency` / drain barrier).
+    tokio::select! {
+        biased;
+        () = wait_slot_closed(&splice_slot) => {}
+        () = async {
+            match backend {
+                BackendStream::Tcp(mut tcp) => {
+                    let _ = tokio::io::copy_bidirectional(&mut local_side, &mut tcp).await;
+                }
+                BackendStream::Duplex(mut duplex) => {
+                    let _ = tokio::io::copy_bidirectional(&mut local_side, &mut duplex).await;
+                }
+                #[cfg(unix)]
+                BackendStream::Vsock(mut uds) => {
+                    let _ = tokio::io::copy_bidirectional(&mut local_side, &mut uds).await;
+                }
+            }
+        } => {}
     }
 }
 

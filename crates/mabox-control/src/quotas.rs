@@ -235,15 +235,23 @@ mod tests {
         assert!(limiter.check_and_consume_at("acme", 100).is_ok());
         assert!(limiter.check_and_consume_at("acme", 100).is_err());
 
-        // Bug #30 regression: an earlier concurrent timestamp arriving on a freshly
-        // initialized full bucket must not regress bucket time backwards to grant
-        // phantom refill credit.
-        let mono = TenantRateLimiter::new(10, Some(1));
-        assert!(mono.check_and_consume_at("gamma", 200).is_ok());
-        // Calling at t=199 after t=200 must stay rejected, and at t=299 (99ms after 200)
-        // must still be rejected (would pass if last_ms regressed to 199!).
-        assert!(mono.check_and_consume_at("gamma", 199).is_err());
-        assert!(mono.check_and_consume_at("gamma", 299).is_err());
-        assert!(mono.check_and_consume_at("gamma", 300).is_ok());
+        // Defensive hardening #30 (`TokenBucketFsm` monotonic-clock contract):
+        // On a freshly inserted full bucket (`tokens == max_scaled`, `last_ms == 200`),
+        // an earlier timestamp (`t == 100`) arriving in a narrow concurrent first-request
+        // race before the inserting thread's CAS MUST NOT regress `last_ms` backwards to 100
+        // (which would grant a phantom refill at `t == 200`, 100ms early!).
+        let fresh_full = TokenBucketState::new(10, Some(1), 200);
+        let after_early = fresh_full
+            .try_consume(100)
+            .expect("fresh full bucket serves first request");
+        assert_eq!(
+            after_early.last_ms, 200,
+            "full-bucket consume at earlier timestamp must NOT regress last_ms from 200 to 100"
+        );
+        assert!(
+            after_early.try_consume(200).is_err(),
+            "no phantom refill should be available at t=200 when bucket clock stayed at 200"
+        );
+        assert!(after_early.try_consume(300).is_ok());
     }
 }

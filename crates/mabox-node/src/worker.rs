@@ -3087,12 +3087,19 @@ async fn execute_command_dispatch<T: ControlTransport>(
                 && !currently_dormant
                 && let Some(handler) = &dormant_handler
             {
+                let allow_remote_oci = matches!(
+                    node.agent().runtime().backend_kind(),
+                    crate::RuntimeBackendKind::Crun
+                        | crate::RuntimeBackendKind::GVisor
+                        | crate::RuntimeBackendKind::Isolate
+                );
                 let event = match validate_apply_spec(
                     &dispatch.request,
                     &profiles,
                     cloud_only,
                     &cloud_rootfs,
                     &allowed_rootfs_dirs,
+                    allow_remote_oci,
                 ) {
                     Ok(spec) => {
                         let base_dir = node

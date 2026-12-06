@@ -25,7 +25,7 @@
   - `CrunNetworkMode::VethNftables` 为每容器分配 `10.200.0.0/16` 下的独立 `/30` `veth` + `netns` 与原子 `nftables` 规则，**无论 `allow_private_ips` 取何值均无条件丢弃 `169.254.169.254` / `169.254.0.0/16` 与 `fe80::/10`**，杜绝容器内代码窃取宿主机云 IAM 凭据；
   - 集成内置 `mabox-proxy`（域名白名单 + 占位符密钥注入，真密钥不进容器）；
   - `ManagedRuntime::sandbox_ingress_target` 对 `Crun` 返回 `SandboxIngressTarget::DirectTcp { host_ip: container_ip }`，打通 `mabox-edge-proxy` 入口流量；
-  - 将 `policy.mounts`（`Volume` / `Memory` / `Shadow`）映射为 OCI 挂载，承载 CI 依赖缓存卷。
+  - 将 `policy.mounts`（`Shadow` / `Memory` / `ObjectStore`）映射为 OCI 挂载，配合本地 rootfs + `Checkpoint`/`RestoreMode::Disk` 承载工作区与只读对象存储缓存。
 
 ### 2. 外层：Autoscaler 按租户自动开/毁专属云 VM（严禁跨租户复用）
 - **`AutoscalerPolicy.per_tenant_dedicated_vms`**（`crates/mabox-control/src/autoscaler.rs`）：
@@ -40,19 +40,19 @@
 - **统一 OCI 与存储栈**（`crates/mabox-node/src/gvisor.rs`）：
   - 与 `CrunRuntime` 对齐：支持远端 OCI Registry（`python:3.12-slim`、`nvcr.io/nvidia/pytorch:...`）、`oci-layout://`、`cas://` tar 与传统预建 OCI bundle，保留 `ENTRYPOINT`/`CMD`/`ENV`/`WORKDIR`/`USER`；
   - 新增 `GVisorRuntime::build_template` 并接入 `ManagedRuntime::build_template`，在 `worker.rs::validate_apply_spec` 中为 `GVisor` 放行合法 `OciSource::Registry`；
-  - 优先挂载 Linux `overlayfs` 可写上层（不可用时自动回退 `CoW` 复制），支持 `policy.mounts`（`Volume`/`Memory`/`Shadow`）与 `scratch`/`distroless` 静态 `/.mabox/pause` PID 1 保活。
+  - 优先挂载 Linux `overlayfs` 可写上层（不可用时自动回退 `CoW` 复制），支持 `policy.mounts`（`Shadow`/`Memory`/`ObjectStore`）与 `scratch`/`distroless` 静态 `/.mabox/pause` PID 1 保活。
 - **用户态 `netstack` + 独立网段 IMDS 防护 + Edge Ingress**：
   - `GVisorNetworkMode::Sandbox` 分配独立 `/30` `veth` + Linux `netns`（`10.201.0.0/16`，与 Firecracker `172.16.0.0/16`、crun `10.200.0.0/16` 互斥），由 `runsc --network=sandbox` 接管至 gVisor 用户态协议栈；
   - 宿主机 `nftables`（单实例 `mbx_gv_fw_<slot>` + 宿主机兜底 `mbx_gvisor_imds_guard`）无条件阻断 `169.254.169.254` / `169.254.0.0/16` 与 `fe80::/10`；
   - 内置零信任 `mabox-proxy`（域名白名单 + 占位符密钥注入）并打通 `ManagedRuntime::sandbox_ingress_target`（`DirectTcp`）与 NVIDIA `--nvproxy` GPU 槽位租借。
 - **部署与镜像**：`bake-worker-image.sh`（`gvisor-gpu`）与 `gce-worker-startup.sh` 默认开启 `MABOX_GVISOR_NETWORK=sandbox`、`MABOX_GVISOR_OVERLAYFS=true`、`MABOX_GVISOR_PULL_OCI=true`，自动探测 `nvidia-smi` GPU 数量并安装 `mbx_gvisor_imds_guard`；新增 `deploy/serverless/autoscaler-gvisor-gpu.env` 预设。
 
-### 4. 全谱系生产收口（GPU Autoscaler + 持久化卷 CAS + 实时流式 Exec + L0 Isolate 生产化）
+### 4. 全谱系生产收口（GPU Autoscaler + 跨节点 CAS 快照 + 实时流式 Exec + L0 Isolate 生产化）
 - **GPU 感知弹性伸缩**（`crates/mabox-control/src/autoscaler.rs`）：
   - `AutoscalerPolicy` 新增 `node_gpus`（支持从 `g2-standard-*` / `a2-*` / `a3-*` 自动推导或经 `MABOX_AUTOSCALER_NODE_GPUS` 配置）与 `headroom_gpus`；共享池与按租户专属池的装箱模拟、水位扩容、Spot 抢占替换与缩容余量保护均完整纳入 GPU 槽位维度；
   - `GceWorkerDriver`（`gcloud` CLI、REST `insert` 与 `bulkInsert`）全面支持 `--accelerator` / `guestAccelerators`、`--maintenance-policy=TERMINATE` / `onHostMaintenance=TERMINATE` 与自动注入 `mabox-capacity-gpus`、`mabox-gvisor-nvproxy=true`。
-- **CI 持久化卷 CAS 跨节点同步 + 静态 `mabox-pause` + 实时流式 Exec**：
-  - `storage_mounts.rs` 新增目录型 `hydrate_local_volume_dir_from_cas` 与 `publish_local_volume_dir_to_cas`，`CrunRuntime` 与 `GVisorRuntime` 在启动时从 CAS `volume_digest` 回填卷、在 `pause`/`destroy` 时回写新 digest 并接入 `ManagedRuntime::take_last_volume_syncs`，确保按租户 VM 闲置销毁（scale-to-zero）后 CI 依赖缓存与模型权重跨 VM 延续；
+- **跨节点异步 CAS 快照 + 静态 `mabox-pause` + 实时流式 Exec**：
+  - `engine_kit::async_cas` 为 `CrunRuntime`（便携 `upperdir` 仅磁盘快照）与 `GVisorRuntime`（`runsc checkpoint` 跨节点恢复）提供 `<10ms` 本地先落盘 + WAL 异步远端回写，遵循 PR #72 帕累托存储模型（随机写走本地 rootfs + `Checkpoint`/`RestoreMode::Disk`，TB 级远端数据走 `MountKind::ObjectStore`）；
   - 新增纯安全 Rust 静态 PID 1 助手 `mabox-pause`（`crates/mabox-node/src/bin/mabox-pause.rs`，优雅处理 `SIGTERM`/`SIGINT` 并回收僵尸子进程 `SIGCHLD`），并接入 `bake-worker-image.sh` / `gce-worker-startup.sh`；
   - `CrunExecHandle` 与 `GVisorExecHandle` 均升级为基于并发管道线程的真流式 `exec_streaming`，`CrunExecHandle` 补齐 `list_processes` 实时追踪与按 PID 精确 `signal_exec`。
 - **L0 `IsolateRuntime` 云端生产化**（`crates/mabox-node/src/isolate.rs`）：
@@ -80,11 +80,11 @@
 | `engine_kit::net_pool::VethSlotPool` | ADR-013 PR D（TAP 池 + 单表 `nftables`） | `crun`、`gVisor`、未来 OCI 引擎 | 单表 `table inet mbx_<tag>_fw`、无条件丢弃 `169.254.169.254` IMDS、后台预热 `(netns, veth)` 槽位实现 O(1) 获取与异步回收、`reserve_slot` 支持 Track A 接管防冲突 |
 | `engine_kit::reattach::DetachedSandboxLedger` | ADR-012 Track A 热升级 0ms 接管 | `crun`、`gVisor`、未来 detached 引擎 | 原子持久化 `<work_dir>/reattach/<id>.json`，与 `KillMode=process` 配合在 `mabox-node-agent` 热重启期间零中断保留在运容器（自动回填 CPU/内存/GPU/网络槽位，有进程内代理的实例 Fail-Closed） |
 | `engine_kit::resources` | `cpu_pinning.rs` + ADR-013 PR B（语义 Preset + Balloon） | `crun`、`gVisor`、`Isolate` | SMT/NUMA 物理核绑核（OCI `cpuset.cpus`/`cpuset.mems` 或进程亲和性）、`cgroup v2` `memory.high` 软超卖与 Linux 6.1+ `memory.reclaim` 主动回收、`HostPreset`（`balanced`/`agent_density`/`ci_dedicated`）零配置解析 |
-| `engine_kit::async_cas::AsyncCasWriteback` | ADR-013 PR C（本地先落盘 + WAL 异步远端回写） | `crun`、`gVisor`、未来引擎 | `<10ms` 本地 CAS 提交（`put_file_local_only`）+ GC Pin + `<storage>/pending_engine_uploads/` 崩溃恢复 WAL + 后台指数退避上传（`publish_local_blob_remote`），同时加速 Durable Volume、L2 `runsc checkpoint` 跨节点恢复与 L1 `upperdir` Disk-Only Snapshot |
+| `engine_kit::async_cas::AsyncCasWriteback` | ADR-013 PR C（本地先落盘 + WAL 异步远端回写） | `crun`、`gVisor`、未来引擎 | `<10ms` 本地 CAS 提交（`put_file_local_only`）+ GC Pin + `<storage>/pending_engine_uploads/` 崩溃恢复 WAL + 后台指数退避上传（`publish_local_blob_remote`），同时加速 L2 `runsc checkpoint` 跨节点恢复与 L1 `upperdir` Disk-Only Snapshot |
 | `engine_kit::oci_rootfs` | 真实 GCP 验证修复 + PR #66 `mabox-vfs` | `crun`、`gVisor`、未来 OCI 引擎 | 统一 `overlayfs` CoW / reflink 回退、ELF `PT_INTERP` 静态 `mabox-pause` 校验、可选 `mabox-vfs` `MountKind::OciImage` 懒加载 `lowerdir`、便携 `upperdir` 仅磁盘快照 |
 
 ### 新增一个运行时引擎的最小接入契约
 
 1. 在引擎结构体中嵌入一个 `EnginePlatform`（通过 `EnginePlatformConfig::new(tag, backend_kind, work_dir, storage)` 创建，按需挂载 `VethPoolConfig`）。
-2. 在启动路径调用 `platform.acquire_network`、`platform.pin_cpus`、`platform.cgroup_memory_high_bytes`、`platform.record_detached`，在销毁路径调用 `platform.release_network`、`platform.remove_detached`、`platform.publish_volume_dir_async`。
+2. 在启动路径调用 `platform.acquire_network`、`platform.pin_cpus`、`platform.cgroup_memory_high_bytes`、`platform.record_detached`，在快照/销毁路径调用 `platform.fence_network`、`platform.release_network`、`platform.remove_detached`、`platform.publish_dir_async`。
 3. 在 `ManagedRuntime` 中转发 `reattach_sandboxes_matching`、`cleanup_orphans_skipping`、`prepare_for_upgrade`，并在 `mabox-node-agent` 中复用 `resolve_engine_host_settings(backend)`，即可自动接入全套零配置预设、热升级接管、网络池、绑核与异步 CAS 回写。

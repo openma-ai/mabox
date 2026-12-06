@@ -52,8 +52,6 @@ pub struct DetachedSandboxRecord {
     pub memory_mib: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allocated_gpus: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub writable_volumes: Vec<(String, PathBuf)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_port: Option<u16>,
     #[serde(default)]
@@ -209,7 +207,6 @@ mod tests {
             cpu_millicores: 2000,
             memory_mib: 1024,
             allocated_gpus: Vec::new(),
-            writable_volumes: Vec::new(),
             service_port: Some(8080),
             nvproxy_enabled: false,
             started_unix_ms: 1_700_000_000_000,

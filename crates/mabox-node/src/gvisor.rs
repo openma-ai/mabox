@@ -20,7 +20,7 @@
 //!     expose [`SandboxIngressTarget::DirectTcp`] to `mabox-edge-proxy`.
 //!   - Sandbox/CI workloads support `scratch`/`distroless`-safe PID 1 keepalive
 //!     via an optional static pause helper (`/.mabox/pause`) and `policy.mounts`
-//!     (`Volume` / `Memory` / `Shadow` / local-dev `HostPath`).
+//!     (`Memory` / `Shadow` / `ObjectStore` / local-dev `HostPath`).
 //! - **Zero-trust networking & mandatory IMDS blocking**: `GVisorNetworkMode::Sandbox`
 //!   allocates an isolated `/30` `veth` + Linux `netns` (`10.201.0.0/16`) that
 //!   gVisor's user-space `netstack` consumes, paired with atomic host `nftables`
@@ -75,7 +75,6 @@ use crate::engine_kit::{
     attach_lazy_oci_vfs_lowerdir, clone_tree_cow, copy_tree_cow_with_hides,
     materialize_overlay_or_cow, trigger_cgroup_v2_memory_reclaim, unmount_overlay_if_mounted,
 };
-use crate::storage_mounts;
 use crate::template_builder::{self, TemplateBuildOutcome};
 
 use super::{
@@ -743,7 +742,6 @@ struct GVisorRecord {
     pinned_cpus: Option<PinnedEngineCpus>,
     egress_fenced: bool,
     active_execs: Arc<Mutex<HashMap<String, GVisorActiveExec>>>,
-    writable_volumes: Vec<(String, PathBuf)>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1930,8 +1928,6 @@ fn append_dir_to_tar<W: io::Write>(
     Ok(count)
 }
 
-type PreparedGVisorMounts = (Vec<Value>, Vec<(String, PathBuf)>);
-
 struct ResolvedGVisorImage {
     rootfs_dir: PathBuf,
     oci_metadata: TemplateOciMetadata,
@@ -1960,7 +1956,6 @@ struct PreparedGVisorBundle {
     network: Option<VethSlotAttachment>,
     proxy_handle: Option<ProxyServerHandle>,
     pinned_cpus: Option<PinnedEngineCpus>,
-    writable_volumes: Vec<(String, PathBuf)>,
 }
 
 /// Production [`RuntimeControl`] implementation backed by gVisor `runsc`
@@ -1978,7 +1973,6 @@ pub struct GVisorRuntime {
     used_memory_mib: u64,
     allocated_gpu_devices: BTreeSet<String>,
     last_telemetry: HashMap<SandboxId, SandboxTelemetrySnapshot>,
-    last_volume_syncs: HashMap<String, Vec<(String, String)>>,
     last_checkpoint_upload_pending: HashMap<SandboxId, bool>,
 }
 
@@ -2027,7 +2021,6 @@ impl GVisorRuntime {
             used_memory_mib: 0,
             allocated_gpu_devices: BTreeSet::new(),
             last_telemetry: HashMap::new(),
-            last_volume_syncs: HashMap::new(),
             last_checkpoint_upload_pending: HashMap::new(),
         }
     }
@@ -2044,7 +2037,7 @@ impl GVisorRuntime {
         self.platform.net_pool().map(|p| p.stats())
     }
 
-    /// Waits for all queued background async CAS uploads (volumes & `runsc`
+    /// Waits for all queued background async CAS uploads (`runsc`
     /// checkpoints) to finish replicating to remote object storage.
     pub fn flush_async_uploads(&self, timeout: Duration) -> bool {
         self.platform.flush_async_uploads(timeout)
@@ -2080,25 +2073,6 @@ impl GVisorRuntime {
         };
         let cgroup_dir = Path::new("/sys/fs/cgroup").join(rel);
         trigger_cgroup_v2_memory_reclaim(&cgroup_dir, reclaim_bytes)
-    }
-
-    /// Takes any `(volume_id, storage_digest_hex)` CAS sync results published
-    /// when `id` paused, snapshotted, or was destroyed.
-    #[must_use]
-    pub fn take_last_volume_syncs(&mut self, id: &SandboxId) -> Vec<(String, String)> {
-        self.last_volume_syncs
-            .remove(id.as_str())
-            .unwrap_or_default()
-    }
-
-    /// Removes one local directory-backed persistent volume from `<state_dir>/volumes/`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`GVisorRuntimeError::Io`] if deletion fails.
-    pub fn remove_volume(&mut self, volume_id: &str) -> Result<(), GVisorRuntimeError> {
-        storage_mounts::remove_local_volume_dir(&self.config.state_dir, volume_id)?;
-        Ok(())
     }
 
     /// Returns the configured `runsc` state root.
@@ -2489,7 +2463,6 @@ impl GVisorRuntime {
                     pinned_cpus: None,
                     egress_fenced: state == SandboxState::Paused,
                     active_execs: Arc::new(Mutex::new(HashMap::new())),
-                    writable_volumes: rec.writable_volumes.clone(),
                 },
             );
 
@@ -2854,40 +2827,12 @@ impl GVisorRuntime {
         &self,
         bundle_dir: &Path,
         policy: &SandboxPolicy,
-    ) -> Result<PreparedGVisorMounts, GVisorRuntimeError> {
+    ) -> Result<Vec<Value>, GVisorRuntimeError> {
         let mut extra_mounts = Vec::new();
-        let mut writable_volumes = Vec::new();
         for mount in &policy.mounts {
             let read_only = mount.read_only || mount.write_mode == MountWriteMode::ReadOnly;
             let rw_opt = if read_only { "ro" } else { "rw" };
             match mount.kind {
-                MountKind::Volume => {
-                    let vol_dir = storage_mounts::hydrate_local_volume_dir_from_cas(
-                        &self.storage,
-                        &self.config.state_dir,
-                        &mount.source,
-                        mount.volume_digest.as_deref(),
-                    )
-                    .map_err(GVisorRuntimeError::InvalidBundle)?;
-                    let mount_src = if !read_only && mount.write_mode == MountWriteMode::Ephemeral {
-                        let eph_dir = bundle_dir
-                            .join("ephemeral-volumes")
-                            .join(sanitize_id_fragment(&mount.name));
-                        clone_tree_cow(&vol_dir, &eph_dir)?;
-                        eph_dir
-                    } else {
-                        if !read_only {
-                            writable_volumes.push((mount.source.clone(), vol_dir.clone()));
-                        }
-                        vol_dir
-                    };
-                    extra_mounts.push(json!({
-                        "destination": mount.mount_path,
-                        "type": "bind",
-                        "source": mount_src.display().to_string(),
-                        "options": ["rbind", rw_opt, "nosuid", "nodev"]
-                    }));
-                }
                 MountKind::Memory => {
                     extra_mounts.push(json!({
                         "destination": mount.mount_path,
@@ -2918,7 +2863,7 @@ impl GVisorRuntime {
                 MountKind::HostPath => {
                     if !self.config.local_dev {
                         return Err(GVisorRuntimeError::InvalidBundle(format!(
-                            "host_path mount {} is forbidden in cloud gVisor mode; use Volume or Shadow",
+                            "host_path mount {} is forbidden in cloud gVisor mode; use Shadow, Memory, or ObjectStore",
                             mount.name
                         )));
                     }
@@ -2939,22 +2884,7 @@ impl GVisorRuntime {
                 }
             }
         }
-        Ok((extra_mounts, writable_volumes))
-    }
-
-    fn publish_writable_volumes(&mut self, sandbox_id: &str, volumes: &[(String, PathBuf)]) {
-        if volumes.is_empty() {
-            return;
-        }
-        let mut synced = Vec::new();
-        for (vol_id, vol_dir) in volumes {
-            if let Ok(digest_hex) = self.platform.publish_volume_dir_async(vol_id, vol_dir) {
-                synced.push((vol_id.clone(), digest_hex));
-            }
-        }
-        if !synced.is_empty() {
-            self.last_volume_syncs.insert(sandbox_id.to_owned(), synced);
-        }
+        Ok(extra_mounts)
     }
 
     fn effective_network_mode(&self, policy: &SandboxPolicy) -> GVisorNetworkMode {
@@ -3079,7 +3009,6 @@ impl GVisorRuntime {
                 network: None,
                 proxy_handle: None,
                 pinned_cpus: None,
-                writable_volumes: Vec::new(),
             });
         }
 
@@ -3192,8 +3121,7 @@ impl GVisorRuntime {
             }
         }
 
-        let (extra_mounts, writable_volumes) = match self.prepare_policy_mounts(&bundle_dir, policy)
-        {
+        let extra_mounts = match self.prepare_policy_mounts(&bundle_dir, policy) {
             Ok(m) => m,
             Err(err) => {
                 if let Some(vfs_mgr) = &self.config.vfs_manager {
@@ -3317,7 +3245,6 @@ impl GVisorRuntime {
             network,
             proxy_handle,
             pinned_cpus,
-            writable_volumes,
         })
     }
 
@@ -3544,7 +3471,6 @@ impl RuntimeControl for GVisorRuntime {
             cpu_millicores: u32::try_from(cpu_millicores).unwrap_or(u32::MAX),
             memory_mib,
             allocated_gpus: allocated_gpus.clone(),
-            writable_volumes: prepared.writable_volumes.clone(),
             service_port: policy
                 .labels
                 .get("mabox.service_port")
@@ -3571,7 +3497,6 @@ impl RuntimeControl for GVisorRuntime {
                 pinned_cpus: prepared.pinned_cpus,
                 egress_fenced: false,
                 active_execs: Arc::new(Mutex::new(HashMap::new())),
-                writable_volumes: prepared.writable_volumes,
             },
         );
         Ok(())
@@ -3587,23 +3512,18 @@ impl RuntimeControl for GVisorRuntime {
     }
 
     fn pause(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
-        let (effective_network_mode, nvproxy_enabled, volumes) = {
+        let (effective_network_mode, nvproxy_enabled) = {
             let record = self
                 .sandboxes
                 .get(id)
                 .ok_or_else(|| GVisorRuntimeError::NotFound(id.clone()))?;
-            (
-                record.effective_network_mode,
-                record.nvproxy_enabled,
-                record.writable_volumes.clone(),
-            )
+            (record.effective_network_mode, record.nvproxy_enabled)
         };
         // Fail-closed egress fencing before freezing the sandbox (PR #68).
         self.fence_egress(id)?;
         let mut command = self.command_for(effective_network_mode, nvproxy_enabled);
         command.arg("pause").arg(id.as_str());
         Self::run_command("pause", command)?;
-        self.publish_writable_volumes(id.as_str(), &volumes);
         Ok(())
     }
 
@@ -3812,15 +3732,14 @@ impl RuntimeControl for GVisorRuntime {
         }
 
         let effective_network_mode = self.effective_network_mode(&effective_policy);
-        let (extra_mounts, writable_volumes) =
-            match self.prepare_policy_mounts(&bundle_dir, &effective_policy) {
-                Ok(m) => m,
-                Err(err) => {
-                    self.release_resources(cpu_millicores, reserved_mem, &allocated_gpus);
-                    let _ = fs::remove_dir_all(&bundle_dir);
-                    return Err(err);
-                }
-            };
+        let extra_mounts = match self.prepare_policy_mounts(&bundle_dir, &effective_policy) {
+            Ok(m) => m,
+            Err(err) => {
+                self.release_resources(cpu_millicores, reserved_mem, &allocated_gpus);
+                let _ = fs::remove_dir_all(&bundle_dir);
+                return Err(err);
+            }
+        };
         let PreparedGVisorNetwork {
             network,
             mut proxy_handle,
@@ -3949,7 +3868,6 @@ impl RuntimeControl for GVisorRuntime {
             cpu_millicores: u32::try_from(cpu_millicores).unwrap_or(u32::MAX),
             memory_mib: reserved_mem,
             allocated_gpus: allocated_gpus.clone(),
-            writable_volumes: writable_volumes.clone(),
             service_port: effective_policy
                 .labels
                 .get("mabox.service_port")
@@ -3976,7 +3894,6 @@ impl RuntimeControl for GVisorRuntime {
                 pinned_cpus,
                 egress_fenced: false,
                 active_execs: Arc::new(Mutex::new(HashMap::new())),
-                writable_volumes,
             },
         );
         Ok(())
@@ -4033,7 +3950,6 @@ impl RuntimeControl for GVisorRuntime {
             vfs_mgr.teardown_sandbox(id.as_str(), None);
         }
         if let Some(mut record) = self.sandboxes.remove(id) {
-            self.publish_writable_volumes(id.as_str(), &record.writable_volumes);
             if let Some(mut handle) = record.proxy_handle.take() {
                 handle.shutdown();
             }
@@ -4622,16 +4538,18 @@ mod tests {
             secret_ref: "vault://hf".to_owned(),
             allowed_hosts: vec!["huggingface.co".to_owned()],
         });
+        let shadow_weights = root.join("shadow-weights");
+        fs::create_dir_all(&shadow_weights).expect("mkdir shadow-weights");
+        fs::write(shadow_weights.join("config.json"), b"{\"quant\":\"fp16\"}")
+            .expect("write weights config");
         svc_policy.mounts.push(MountSpec {
             name: "weights-cache".to_owned(),
-            kind: MountKind::Volume,
-            source: "hf-weights-cache".to_owned(),
+            kind: MountKind::Shadow,
+            source: shadow_weights.display().to_string(),
             mount_path: "/root/.cache/huggingface".to_owned(),
             read_only: false,
             write_mode: MountWriteMode::ReadWrite,
             hide_paths: Vec::new(),
-            volume_digest: None,
-            volume_size_mib: None,
             object_store: None,
             oci_image: None,
             virtual_fs: None,
@@ -4644,8 +4562,6 @@ mod tests {
             read_only: false,
             write_mode: MountWriteMode::ReadWrite,
             hide_paths: Vec::new(),
-            volume_digest: None,
-            volume_size_mib: None,
             object_store: None,
             oci_image: None,
             virtual_fs: None,
@@ -4864,82 +4780,6 @@ mod tests {
         assert_eq!(readme.data, b"baked-by-gvisor\n");
 
         rt.destroy(&sb_id).expect("destroy cas sandbox");
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn gvisor_cross_node_cas_volume_publish_and_hydrate() {
-        use mabox_control::MountSpec;
-
-        let root = temp_dir("mabox-gvisor-vol-sync");
-        let log_file = root.join("runsc.log");
-        let mock_bin = write_mock_runsc(&root, &log_file);
-        let base_rootfs = root.join("base-rootfs");
-        fs::create_dir_all(base_rootfs.join("etc")).expect("mkdir etc");
-        let shared_cas = LayerStore::open_local_fs(root.join("shared-cas"));
-
-        let mut cfg_a = GVisorRuntimeConfig::new(&mock_bin, &root, root.join("node-a"))
-            .with_capacity(2, 2048)
-            .with_storage(shared_cas.clone());
-        cfg_a.default_rootfs_dir = Some(base_rootfs.clone());
-        let mut rt_a = GVisorRuntime::new(cfg_a);
-
-        let mut pol_a = SandboxPolicy::default();
-        pol_a.mounts.push(MountSpec {
-            name: "weights".to_owned(),
-            kind: MountKind::Volume,
-            source: "hf-model-cache".to_owned(),
-            mount_path: "/models".to_owned(),
-            read_only: false,
-            write_mode: MountWriteMode::ReadWrite,
-            hide_paths: Vec::new(),
-            volume_digest: None,
-            volume_size_mib: None,
-            object_store: None,
-            oci_image: None,
-            virtual_fs: None,
-        });
-        let spec = SandboxSpec {
-            image_ref: "python:3.12".to_owned(),
-            vcpu_count: 1,
-            memory_mib: 512,
-            hard_ttl: None,
-            lease_ttl: None,
-            renewal_window: Duration::from_secs(30),
-        };
-        let sb_a = SandboxId::new("sb-gv-vol-a").expect("sb-a");
-        rt_a.launch_with_policy(&sb_a, &spec, &pol_a)
-            .expect("launch node-a");
-        fs::write(
-            root.join("node-a/volumes/hf-model-cache/weights.safetensors"),
-            b"tensor-v1",
-        )
-        .expect("write weights");
-        rt_a.destroy(&sb_a).expect("destroy node-a");
-
-        let syncs = rt_a.take_last_volume_syncs(&sb_a);
-        assert_eq!(syncs.len(), 1);
-        assert_eq!(syncs[0].0, "hf-model-cache");
-        let published_digest = syncs[0].1.clone();
-
-        // Brand-new Node B hydrates the exact model cache volume from shared CAS!
-        let mut cfg_b = GVisorRuntimeConfig::new(&mock_bin, &root, root.join("node-b"))
-            .with_capacity(2, 2048)
-            .with_storage(shared_cas);
-        cfg_b.default_rootfs_dir = Some(base_rootfs);
-        let mut rt_b = GVisorRuntime::new(cfg_b);
-        let mut pol_b = pol_a;
-        pol_b.mounts[0].volume_digest = Some(published_digest);
-        let sb_b = SandboxId::new("sb-gv-vol-b").expect("sb-b");
-        rt_b.launch_with_policy(&sb_b, &spec, &pol_b)
-            .expect("launch node-b");
-
-        let hydrated = fs::read(root.join("node-b/volumes/hf-model-cache/weights.safetensors"))
-            .expect("hydrated weights on node-b");
-        assert_eq!(hydrated, b"tensor-v1");
-
-        rt_b.destroy(&sb_b).expect("destroy node-b");
         let _ = fs::remove_dir_all(&root);
     }
 

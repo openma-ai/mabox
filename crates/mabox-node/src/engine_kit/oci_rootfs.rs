@@ -314,8 +314,6 @@ pub fn attach_lazy_oci_vfs_lowerdir(
         read_only: true,
         write_mode: MountWriteMode::ReadOnly,
         hide_paths: Vec::new(),
-        volume_size_mib: None,
-        volume_digest: None,
         object_store: None,
         oci_image: Some(OciImageMountConfig {
             image_ref: image_ref.to_owned(),

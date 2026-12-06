@@ -19,8 +19,8 @@
 //!     `SandboxIngressTarget::DirectTcp` directly to `mabox-edge-proxy`.
 //!   - Sandbox/CI workloads support `scratch`/`distroless`-safe PID 1 keepalive
 //!     via an optional static pause binary (`/.mabox/pause`), `policy.mounts`
-//!     bind mounts for persistent CI caches (`MountKind::Volume`/`Shadow`/`Memory`),
-//!     and lock-free `crun exec` + symlink-confined host `fs/*` RPCs.
+//!     mounts (`MountKind::Shadow`/`Memory`/`ObjectStore`), and lock-free
+//!     `crun exec` + symlink-confined host `fs/*` RPCs.
 //! - **Zero-trust networking & mandatory IMDS blocking**: `VethNftables` mode
 //!   allocates an isolated `/30` point-to-point `veth` + Linux `netns` per
 //!   container, applies an atomic `nftables` ruleset that unconditionally drops
@@ -80,7 +80,6 @@ use crate::{
 };
 use crate::{
     HostPreset, ReattachReport, ReattachedSandboxInfo, RuntimeBackendKind, UpgradeDrainReport,
-    storage_mounts,
 };
 
 const CFS_PERIOD_US: u64 = 100_000;
@@ -1297,7 +1296,6 @@ struct CrunSandboxEntry {
     paused: bool,
     started_unix_ms: u64,
     active_execs: Arc<Mutex<HashMap<String, CrunActiveExec>>>,
-    writable_volumes: Vec<(String, PathBuf)>,
 }
 
 /// Lock-free concurrent handle for exec and confined host-side FS RPCs on one
@@ -1770,8 +1768,6 @@ impl CrunExecHandle {
     }
 }
 
-type PreparedPolicyMounts = (Vec<Value>, Vec<(String, PathBuf)>);
-
 struct ResolvedCrunImage {
     rootfs_dir: PathBuf,
     oci_metadata: TemplateOciMetadata,
@@ -1791,7 +1787,6 @@ pub struct CrunRuntime {
     state_root: PathBuf,
     platform: EnginePlatform,
     sandboxes: Arc<Mutex<HashMap<String, CrunSandboxEntry>>>,
-    last_volume_syncs: HashMap<String, Vec<(String, String)>>,
 }
 
 impl CrunRuntime {
@@ -1842,7 +1837,6 @@ impl CrunRuntime {
             state_root,
             platform,
             sandboxes: Arc::new(Mutex::new(HashMap::new())),
-            last_volume_syncs: HashMap::new(),
         })
     }
 
@@ -1858,7 +1852,7 @@ impl CrunRuntime {
         self.platform.net_pool().map(|p| p.stats())
     }
 
-    /// Waits for all queued background async CAS uploads (volumes & disk
+    /// Waits for all queued background async CAS uploads (portable disk
     /// snapshots) to finish replicating to remote object storage.
     pub fn flush_async_uploads(&self, timeout: Duration) -> bool {
         self.platform.flush_async_uploads(timeout)
@@ -1889,25 +1883,6 @@ impl CrunRuntime {
     #[must_use]
     pub fn work_dir(&self) -> &Path {
         &self.config.work_dir
-    }
-
-    /// Takes any `(volume_id, storage_digest_hex)` CAS sync results published
-    /// when `id` paused or was destroyed.
-    #[must_use]
-    pub fn take_last_volume_syncs(&mut self, id: &SandboxId) -> Vec<(String, String)> {
-        self.last_volume_syncs
-            .remove(id.as_str())
-            .unwrap_or_default()
-    }
-
-    /// Removes one local directory-backed persistent volume from `<work_dir>/volumes/`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CrunRuntimeError::Io`] if deletion fails.
-    pub fn remove_volume(&mut self, volume_id: &str) -> Result<(), CrunRuntimeError> {
-        storage_mounts::remove_local_volume_dir(&self.config.work_dir, volume_id)?;
-        Ok(())
     }
 
     /// Enforces ADR-014 fail-closed container tenant admission before starting a sandbox.
@@ -2301,7 +2276,6 @@ impl CrunRuntime {
                     paused,
                     started_unix_ms: rec.started_unix_ms,
                     active_execs: Arc::new(Mutex::new(HashMap::new())),
-                    writable_volumes: rec.writable_volumes.clone(),
                 },
             );
             drop(guard);
@@ -2731,40 +2705,12 @@ impl CrunRuntime {
         &self,
         bundle_dir: &Path,
         policy: &SandboxPolicy,
-    ) -> Result<PreparedPolicyMounts, CrunRuntimeError> {
+    ) -> Result<Vec<Value>, CrunRuntimeError> {
         let mut extra_mounts = Vec::new();
-        let mut writable_volumes = Vec::new();
         for mount in &policy.mounts {
             let read_only = mount.read_only || mount.write_mode == MountWriteMode::ReadOnly;
             let rw_opt = if read_only { "ro" } else { "rw" };
             match mount.kind {
-                MountKind::Volume => {
-                    let vol_dir = storage_mounts::hydrate_local_volume_dir_from_cas(
-                        &self.config.storage,
-                        &self.config.work_dir,
-                        &mount.source,
-                        mount.volume_digest.as_deref(),
-                    )
-                    .map_err(CrunRuntimeError::Config)?;
-                    let mount_src = if !read_only && mount.write_mode == MountWriteMode::Ephemeral {
-                        let eph_dir = bundle_dir
-                            .join("ephemeral-volumes")
-                            .join(sanitize_id_fragment(&mount.name));
-                        clone_tree_cow(&vol_dir, &eph_dir)?;
-                        eph_dir
-                    } else {
-                        if !read_only {
-                            writable_volumes.push((mount.source.clone(), vol_dir.clone()));
-                        }
-                        vol_dir
-                    };
-                    extra_mounts.push(json!({
-                        "destination": mount.mount_path,
-                        "type": "bind",
-                        "source": mount_src.display().to_string(),
-                        "options": ["rbind", rw_opt, "nosuid", "nodev"]
-                    }));
-                }
                 MountKind::Memory => {
                     extra_mounts.push(json!({
                         "destination": mount.mount_path,
@@ -2795,7 +2741,7 @@ impl CrunRuntime {
                 MountKind::HostPath => {
                     if !self.config.local_dev {
                         return Err(CrunRuntimeError::Config(format!(
-                            "host_path mount {} is forbidden in cloud crun mode; use Volume or Shadow",
+                            "host_path mount {} is forbidden in cloud crun mode; use Shadow, Memory, or ObjectStore",
                             mount.name
                         )));
                     }
@@ -2817,22 +2763,7 @@ impl CrunRuntime {
                 }
             }
         }
-        Ok((extra_mounts, writable_volumes))
-    }
-
-    fn publish_writable_volumes(&mut self, sandbox_id: &str, volumes: &[(String, PathBuf)]) {
-        if volumes.is_empty() {
-            return;
-        }
-        let mut synced = Vec::new();
-        for (vol_id, vol_dir) in volumes {
-            if let Ok(digest_hex) = self.platform.publish_volume_dir_async(vol_id, vol_dir) {
-                synced.push((vol_id.clone(), digest_hex));
-            }
-        }
-        if !synced.is_empty() {
-            self.last_volume_syncs.insert(sandbox_id.to_owned(), synced);
-        }
+        Ok(extra_mounts)
     }
 
     fn run_crun_detached(
@@ -3020,10 +2951,8 @@ impl CrunRuntime {
             }
         }
 
-        // Prepare OCI mounts for persistent volumes (hydrated from CAS when `volume_digest` is set)
-        // plus shadow repos and tmpfs mounts.
-        let (extra_mounts, writable_volumes) = match self.prepare_policy_mounts(&bundle_dir, policy)
-        {
+        // Prepare OCI mounts for shadow directories and tmpfs mounts.
+        let extra_mounts = match self.prepare_policy_mounts(&bundle_dir, policy) {
             Ok(m) => m,
             Err(err) => {
                 if let Some(vfs_mgr) = &self.config.vfs_manager {
@@ -3235,7 +3164,6 @@ impl CrunRuntime {
             cpu_millicores,
             memory_mib: u64::from(spec.memory_mib),
             allocated_gpus: Vec::new(),
-            writable_volumes: writable_volumes.clone(),
             service_port: policy
                 .labels
                 .get("mabox.service_port")
@@ -3263,7 +3191,6 @@ impl CrunRuntime {
                     paused: false,
                     started_unix_ms,
                     active_execs: Arc::new(Mutex::new(HashMap::new())),
-                    writable_volumes,
                 },
             );
         Ok(())
@@ -3299,19 +3226,14 @@ impl RuntimeControl for CrunRuntime {
         // Fail-closed egress fencing before freezing the container (PR #68).
         self.fence_egress(id)?;
         self.run_crun("pause", &[id_str.to_owned()])?;
-        let volumes = {
-            let mut guard = self
-                .sandboxes
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(entry) = guard.get_mut(id_str) {
-                entry.paused = true;
-                entry.writable_volumes.clone()
-            } else {
-                Vec::new()
-            }
-        };
-        self.publish_writable_volumes(id_str, &volumes);
+        if let Some(entry) = self
+            .sandboxes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(id_str)
+        {
+            entry.paused = true;
+        }
         Ok(())
     }
 
@@ -3377,7 +3299,6 @@ impl RuntimeControl for CrunRuntime {
         if let Some(vfs_mgr) = &self.config.vfs_manager {
             vfs_mgr.teardown_sandbox(id_str, None);
         }
-        self.publish_writable_volumes(id_str, &entry.writable_volumes);
         if let Some(mut handle) = entry.proxy_handle.take() {
             handle.shutdown();
         }
@@ -4061,16 +3982,18 @@ mod tests {
             secret_ref: "vault://github".to_owned(),
             allowed_hosts: vec!["api.github.com".to_owned()],
         });
+        let shadow_src = dir.join("shadow-src");
+        fs::create_dir_all(&shadow_src).expect("mkdir shadow-src");
+        fs::write(shadow_src.join("app.cfg"), b"mode=prod\n").expect("write app.cfg");
+        fs::write(shadow_src.join(".env"), b"SECRET=hidden\n").expect("write .env");
         svc_policy.mounts.push(MountSpec {
-            name: "cargo-cache".to_owned(),
-            kind: MountKind::Volume,
-            source: "acme-cargo-cache".to_owned(),
-            mount_path: "/root/.cargo".to_owned(),
+            name: "app-config".to_owned(),
+            kind: MountKind::Shadow,
+            source: shadow_src.display().to_string(),
+            mount_path: "/srv/config".to_owned(),
             read_only: false,
             write_mode: MountWriteMode::ReadWrite,
-            hide_paths: Vec::new(),
-            volume_digest: None,
-            volume_size_mib: None,
+            hide_paths: vec![".env".to_owned()],
             object_store: None,
             oci_image: None,
             virtual_fs: None,
@@ -4083,8 +4006,6 @@ mod tests {
             read_only: false,
             write_mode: MountWriteMode::ReadWrite,
             hide_paths: Vec::new(),
-            volume_digest: None,
-            volume_size_mib: None,
             object_store: None,
             oci_image: None,
             virtual_fs: None,
@@ -4125,7 +4046,7 @@ mod tests {
         assert!(nft_rules.contains("169.254.169.254 drop"));
 
         // Verify generated OCI config.json honors ENTRYPOINT+CMD, USER, WORKDIR, RW overlay,
-        // Volume/Memory mounts, netns path, proxy env, and zero plaintext secret leak.
+        // Shadow/Memory mounts, netns path, proxy env, and zero plaintext secret leak.
         let raw_cfg = fs::read_to_string(dir.join("work/bundles/sb-crun-svc-1/config.json"))
             .expect("read config.json");
         assert!(!raw_cfg.contains("ghs_real_secret_do_not_leak"));
@@ -4150,8 +4071,17 @@ mod tests {
                 .is_some_and(|s| s.starts_with("HTTPS_PROXY=http://10.200."))
         }));
         let mounts = parsed_cfg["mounts"].as_array().expect("mounts");
-        assert!(mounts.iter().any(|m| m["destination"] == "/root/.cargo"));
+        assert!(mounts.iter().any(|m| m["destination"] == "/srv/config"));
         assert!(mounts.iter().any(|m| m["destination"] == "/cache/tmp"));
+        let shadow_dst = dir.join("work/bundles/sb-crun-svc-1/shadows/app-config");
+        assert_eq!(
+            fs::read(shadow_dst.join("app.cfg")).expect("shadow app.cfg"),
+            b"mode=prod\n"
+        );
+        assert!(
+            !shadow_dst.join(".env").exists(),
+            "hide_paths must omit .env from shadow mount"
+        );
         let namespaces = parsed_cfg["linux"]["namespaces"].as_array().expect("ns");
         assert!(namespaces.iter().any(|n| {
             n["type"] == "network" && n["path"] == att.netns_path.display().to_string()
@@ -4237,10 +4167,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn crun_live_streaming_exec_process_signaling_and_cross_node_cas_volume_sync() {
+    fn crun_live_streaming_exec_and_targeted_process_signaling() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let dir = unique_dir("stream-vol");
+        let dir = unique_dir("stream-sig");
         let base_rootfs = dir.join("base-rootfs");
         fs::create_dir_all(base_rootfs.join("etc")).expect("mkdir etc");
 
@@ -4278,34 +4208,15 @@ mod tests {
         .expect("write stream mock crun");
         fs::set_permissions(&mock_crun, fs::Permissions::from_mode(0o755)).expect("chmod");
 
-        let shared_cas = LayerStore::open_local_fs(dir.join("shared-cas"));
-
-        // Node A: mount writable Volume `ci-cargo-cache`, write a file into the volume,
-        // exercise live streaming + process list + targeted signal, then destroy() -> publish CAS digest!
-        let mut cfg_a = CrunRuntimeConfig::new(dir.join("node-a"), &base_rootfs)
+        let cfg_a = CrunRuntimeConfig::new(dir.join("node-a"), &base_rootfs)
             .with_crun_bin(&mock_crun)
             .with_trusted_tenant_scope("acme");
-        cfg_a.storage = shared_cas.clone();
         let mut rt_a = CrunRuntime::new(cfg_a).expect("node-a");
 
         let mut pol_a = SandboxPolicy::default();
         pol_a
             .labels
             .insert("mabox.tenant".to_owned(), "acme".to_owned());
-        pol_a.mounts.push(MountSpec {
-            name: "cargo".to_owned(),
-            kind: MountKind::Volume,
-            source: "ci-cargo-cache".to_owned(),
-            mount_path: "/root/.cargo".to_owned(),
-            read_only: false,
-            write_mode: MountWriteMode::ReadWrite,
-            hide_paths: Vec::new(),
-            volume_digest: None,
-            volume_size_mib: None,
-            object_store: None,
-            oci_image: None,
-            virtual_fs: None,
-        });
         let sb_a = SandboxId::new("sb-crun-node-a").expect("sb-a");
         rt_a.launch_with_policy(&sb_a, &sample_spec(), &pol_a)
             .expect("launch node-a");
@@ -4381,34 +4292,7 @@ mod tests {
         assert!(sig_res.delivered && sig_res.pid.is_some());
         let _ = bg_thread.join().expect("join signaled exec");
 
-        // 3) Simulate CI writing a cached crate into Node A's volume dir, then destroy() Node A.
-        let node_a_vol_dir = dir.join("node-a/volumes/ci-cargo-cache");
-        fs::write(node_a_vol_dir.join("crate.rlib"), b"compiled-artifact-v1")
-            .expect("write vol cache");
         rt_a.destroy(&sb_a).expect("destroy node-a");
-        let syncs = rt_a.take_last_volume_syncs(&sb_a);
-        assert_eq!(syncs.len(), 1);
-        assert_eq!(syncs[0].0, "ci-cargo-cache");
-        let published_digest = syncs[0].1.clone();
-        assert_ne!(published_digest, "");
-
-        // 4) Brand-new Node B (fresh work_dir, sharing only CAS) hydrates `volume_digest`!
-        let mut cfg_b = CrunRuntimeConfig::new(dir.join("node-b"), &base_rootfs)
-            .with_crun_bin(&mock_crun)
-            .with_trusted_tenant_scope("acme");
-        cfg_b.storage = shared_cas;
-        let mut rt_b = CrunRuntime::new(cfg_b).expect("node-b");
-        let mut pol_b = pol_a;
-        pol_b.mounts[0].volume_digest = Some(published_digest);
-        let sb_b = SandboxId::new("sb-crun-node-b").expect("sb-b");
-        rt_b.launch_with_policy(&sb_b, &sample_spec(), &pol_b)
-            .expect("launch node-b");
-
-        let hydrated = fs::read(dir.join("node-b/volumes/ci-cargo-cache/crate.rlib"))
-            .expect("hydrated volume file on node B");
-        assert_eq!(hydrated, b"compiled-artifact-v1");
-
-        rt_b.destroy(&sb_b).expect("destroy node-b");
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -20,18 +20,16 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use mabox_control::validate_volume_id;
 use mabox_storage::{Digest, LayerStore};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
-
-use crate::storage_mounts;
 
 static ASYNC_TAR_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -254,35 +252,13 @@ impl AsyncCasWriteback {
             ".async-cas-{safe_label}-{}-{seq}.tar",
             std::process::id()
         ));
-        if let Err(err) = storage_mounts::pack_directory_to_tar(src_dir, &tmp_tar) {
+        if let Err(err) = pack_directory_to_tar(src_dir, &tmp_tar) {
             let _ = fs::remove_file(&tmp_tar);
             return Err(err);
         }
         let res = self.commit_file_async(label, &tmp_tar);
         let _ = fs::remove_file(&tmp_tar);
         res
-    }
-
-    /// Commits a directory-backed writable volume locally into CAS, updates its
-    /// local `.digest` marker, and replicates the blob remotely asynchronously.
-    ///
-    /// # Errors
-    ///
-    /// Returns a descriptive error string on invalid `volume_id`, tar packing,
-    /// or local CAS commit failure.
-    pub fn publish_volume_dir_async(
-        &self,
-        state_dir: &Path,
-        volume_id: &str,
-        vol_dir: &Path,
-    ) -> Result<String, String> {
-        validate_volume_id(volume_id).map_err(|err| err.to_string())?;
-        let volumes_root = state_dir.join("volumes");
-        let digest = self.publish_dir_async(volume_id, vol_dir, &volumes_root)?;
-        let digest_hex = digest.as_str().to_owned();
-        let marker = volumes_root.join(format!(".{volume_id}.digest"));
-        let _ = fs::write(&marker, digest_hex.as_bytes());
-        Ok(digest_hex)
     }
 
     /// Hydrates a directory from CAS (fetching from remote object storage on
@@ -297,7 +273,7 @@ impl AsyncCasWriteback {
             .storage
             .ensure_blob_local(digest)
             .map_err(|err| format!("fetch CAS blob {digest} failed: {err}"))?;
-        storage_mounts::unpack_directory_from_tar(&blob_path, dest_dir)
+        unpack_directory_from_tar(&blob_path, dest_dir)
     }
 
     /// Blocks until all currently queued remote uploads finish or `timeout`
@@ -516,6 +492,137 @@ fn unix_now_ms() -> u64 {
         .ok()
         .and_then(|d| u64::try_from(d.as_millis()).ok())
         .unwrap_or(0)
+}
+
+/// Deterministically packs `src_dir` into a `tar` archive at `tar_path`.
+///
+/// # Errors
+///
+/// Returns a descriptive error when `src_dir` does not exist or writing the
+/// tar archive fails.
+pub(crate) fn pack_directory_to_tar(src_dir: &Path, tar_path: &Path) -> Result<(), String> {
+    if !src_dir.is_dir() {
+        return Err(format!(
+            "source directory {} does not exist",
+            src_dir.display()
+        ));
+    }
+    let file = fs::File::create(tar_path)
+        .map_err(|err| format!("create tar {}: {err}", tar_path.display()))?;
+    let mut builder = tar::Builder::new(file);
+    append_dir_to_tar(&mut builder, src_dir, Path::new(""))?;
+    builder
+        .finish()
+        .map_err(|err| format!("finish tar {}: {err}", tar_path.display()))?;
+    Ok(())
+}
+
+/// Safely unpacks a `tar` archive into `dest_dir` with strict zip-slip path
+/// validation.
+///
+/// # Errors
+///
+/// Returns a descriptive error on path traversal or I/O failure.
+pub(crate) fn unpack_directory_from_tar(tar_path: &Path, dest_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dest_dir)
+        .map_err(|err| format!("create unpack destination {}: {err}", dest_dir.display()))?;
+    let file = fs::File::open(tar_path)
+        .map_err(|err| format!("open tar {}: {err}", tar_path.display()))?;
+    let mut archive = tar::Archive::new(file);
+    let entries = archive
+        .entries()
+        .map_err(|err| format!("read tar entries: {err}"))?;
+    for entry_res in entries {
+        let mut entry = entry_res.map_err(|err| format!("tar entry error: {err}"))?;
+        let rel = entry
+            .path()
+            .map_err(|err| format!("tar path error: {err}"))?
+            .into_owned();
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
+        {
+            return Err(format!("tar entry escapes destination: {}", rel.display()));
+        }
+        let target = dest_dir.join(&rel);
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_dir() {
+            fs::create_dir_all(&target).map_err(|err| err.to_string())?;
+        } else if entry_type.is_file() {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+            }
+            let mode = entry.header().mode().ok();
+            let mut out = fs::File::create(&target).map_err(|err| err.to_string())?;
+            io::copy(&mut entry, &mut out).map_err(|err| err.to_string())?;
+            drop(out);
+            #[cfg(unix)]
+            if let Some(m) = mode {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = fs::set_permissions(&target, fs::Permissions::from_mode(m & 0o7777));
+            }
+            #[cfg(not(unix))]
+            let _ = mode;
+        } else if entry_type.is_symlink() {
+            #[cfg(unix)]
+            if let Ok(Some(link_target)) = entry.link_name() {
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+                }
+                let _ = fs::remove_file(&target);
+                let _ = std::os::unix::fs::symlink(link_target.as_ref(), &target);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn append_dir_to_tar<W: io::Write>(
+    builder: &mut tar::Builder<W>,
+    dir: &Path,
+    prefix: &Path,
+) -> Result<(), String> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|err| format!("read dir {}: {err}", dir.display()))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        let rel = prefix.join(name);
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|err| format!("stat entry {}: {err}", path.display()))?;
+        let ft = meta.file_type();
+        if ft.is_dir() {
+            builder
+                .append_dir(&rel, &path)
+                .map_err(|err| format!("tar dir {}: {err}", rel.display()))?;
+            append_dir_to_tar(builder, &path, &rel)?;
+        } else if ft.is_file() {
+            builder
+                .append_path_with_name(&path, &rel)
+                .map_err(|err| format!("tar file {}: {err}", rel.display()))?;
+        } else if ft.is_symlink() {
+            #[cfg(unix)]
+            {
+                let target = fs::read_link(&path)
+                    .map_err(|err| format!("read symlink {}: {err}", path.display()))?;
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_size(0);
+                header.set_mode(0o777);
+                header.set_cksum();
+                builder
+                    .append_link(&mut header, &rel, target)
+                    .map_err(|err| format!("tar symlink {}: {err}", rel.display()))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

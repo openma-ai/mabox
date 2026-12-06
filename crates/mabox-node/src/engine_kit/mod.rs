@@ -15,8 +15,8 @@
 //!   SMT/NUMA physical core pinning, `cgroup v2` `memory.high` /
 //!   `memory.reclaim`, and zero-config semantic host presets.
 //! - [`async_cas::AsyncCasWriteback`]: <10 ms local-first CAS commits with
-//!   crash-safe WAL and bounded background remote upload for volumes and
-//!   checkpoints.
+//!   crash-safe WAL and bounded background remote upload for checkpoints and
+//!   portable disk snapshots.
 //! - [`oci_rootfs`]: unified `overlayfs` `CoW` layering, lazy `mabox-vfs` OCI
 //!   `lowerdir` integration, `PT_INTERP`-safe static `mabox-pause` discovery,
 //!   and portable `upperdir` disk-only snapshots.
@@ -66,7 +66,7 @@ pub struct EnginePlatformConfig {
     pub engine_tag: String,
     /// Runtime backend kind used to resolve semantic [`EngineHostPresetConfig`] defaults.
     pub backend_kind: RuntimeBackendKind,
-    /// Per-engine working directory (`<work_dir>/reattach`, `<work_dir>/volumes`, etc.).
+    /// Per-engine working directory (`<work_dir>/reattach`, `<work_dir>/bundles`, etc.).
     pub work_dir: PathBuf,
     /// Shared node-local (+ optional remote) CAS store.
     pub storage: LayerStore,
@@ -304,21 +304,6 @@ impl EnginePlatform {
         self.reattach_ledger.remove(sandbox_id);
     }
 
-    /// Commits a directory-backed writable volume locally into CAS and enqueues
-    /// background remote replication.
-    ///
-    /// # Errors
-    ///
-    /// Returns a descriptive error string on packing or local CAS failure.
-    pub fn publish_volume_dir_async(
-        &self,
-        volume_id: &str,
-        vol_dir: &Path,
-    ) -> Result<String, String> {
-        self.async_cas
-            .publish_volume_dir_async(&self.work_dir, volume_id, vol_dir)
-    }
-
     /// Commits an arbitrary directory (e.g., `runsc checkpoint` directory or
     /// `overlayfs` `upperdir`) locally into CAS and schedules background remote
     /// replication.
@@ -447,7 +432,6 @@ mod tests {
             cpu_millicores: 1000,
             memory_mib: 512,
             allocated_gpus: Vec::new(),
-            writable_volumes: Vec::new(),
             service_port: None,
             nvproxy_enabled: false,
             started_unix_ms: 1,
@@ -460,13 +444,13 @@ mod tests {
         assert_eq!(scan.live.len(), 1);
 
         // 4. Async local-first CAS commit + remote replication.
-        let vol_dir = dir.join("work/volumes/data");
-        fs::create_dir_all(&vol_dir).expect("mkdir vol");
-        fs::write(vol_dir.join("hello.txt"), b"from-kata").expect("write vol");
+        let data_dir = dir.join("work/checkpoints/data");
+        fs::create_dir_all(&data_dir).expect("mkdir checkpoint data");
+        fs::write(data_dir.join("hello.txt"), b"from-kata").expect("write checkpoint data");
         let digest = platform
-            .publish_volume_dir_async("data", &vol_dir)
-            .expect("publish vol async");
-        assert_eq!(digest.len(), 64);
+            .publish_dir_async("checkpoint-data", &data_dir)
+            .expect("publish dir async");
+        assert_eq!(digest.as_str().len(), 64);
         assert!(platform.flush_async_uploads(Duration::from_secs(5)));
 
         // 5. Async slot recycle & clean shutdown.

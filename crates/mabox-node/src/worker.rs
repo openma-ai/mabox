@@ -12,7 +12,7 @@
 //!   for remote cloud workers vs. zero-JSON typed in-process calls for
 //!   embedded `mabox dev`.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::future::Future;
@@ -30,6 +30,14 @@ use mabox_control::{
     NodeExecResult, NodeExecSignalDispatch, NodeTemplateBuildDispatch, OutputStream,
     ProfileCatalog, ReattachedSandbox, SandboxDataRpcKind, SandboxStateWire, TemplateBuildEvent,
     TemplateStatus, normalize_pool_id,
+};
+use mabox_core::fsm::FenceStamp;
+use mabox_core::fsm::node::{
+    CompletedOpCacheState, WorkerActiveFenceDecision, WorkerDrainMode, WorkerDrainSandboxAction,
+    WorkerPollActivity, WorkerPollUrgency, WorkerSandboxDrainPhase, evaluate_adaptive_poll_wait_ms,
+    evaluate_drain_sandbox_action, evaluate_worker_active_fence, evaluate_worker_poll_capacity,
+    should_destroy_paused_sandbox_for_local_checkpoint_delete,
+    should_prepare_worker_upgrade_on_shutdown,
 };
 use mabox_core::{IsolationClass, RuntimeCapability, SandboxId, SandboxSpec, SandboxState};
 use mabox_proxy::ingress_tunnel::{SandboxIngressTarget, WorkerIngressRegistry};
@@ -470,20 +478,14 @@ fn compute_effective_poll_capacities(
     configured_gpus: u32,
     cordoned: bool,
 ) -> (u32, u64, u64, u32) {
-    if cordoned || capacity_cpu == 0 {
-        return (0, 0, 0, 0);
-    }
-    let cpu_millicores = if configured_cpu_millicores > 0 {
-        configured_cpu_millicores
-    } else {
-        u64::from(capacity_cpu).saturating_mul(1_000)
-    };
-    (
+    let eff = evaluate_worker_poll_capacity(
         capacity_cpu,
         capacity_memory_mib,
-        cpu_millicores,
+        configured_cpu_millicores,
         configured_gpus,
-    )
+        cordoned,
+    );
+    (eff.cpu, eff.memory_mib, eff.cpu_millicores, eff.gpus)
 }
 
 fn record_sandbox_tenant(
@@ -521,28 +523,29 @@ fn update_active_fence(
     compat_class_id: Option<String>,
     checkpoint_on_shutdown: bool,
 ) {
-    let incoming = (event.generation, event.fence_token);
-    if let Some(existing) = fences.get(sandbox_name) {
-        if (existing.generation, existing.fence_token) > incoming {
-            return;
+    let existing = fences
+        .get(sandbox_name)
+        .map(|entry| FenceStamp::new(entry.generation, entry.fence_token));
+    let incoming = FenceStamp::new(event.generation, event.fence_token);
+    let observed_running = event.observed == SandboxStateWire::Running;
+    match evaluate_worker_active_fence(existing, incoming, observed_running, event.error.is_some())
+    {
+        WorkerActiveFenceDecision::IgnoreStale | WorkerActiveFenceDecision::PreserveExisting => {}
+        WorkerActiveFenceDecision::UpsertActive => {
+            fences.insert(
+                sandbox_name.to_owned(),
+                ActiveSandboxFence {
+                    tenant: tenant.to_owned(),
+                    generation: event.generation,
+                    fence_token: event.fence_token,
+                    compat_class_id,
+                    checkpoint_on_shutdown,
+                },
+            );
         }
-        if event.error.is_some() && event.observed == SandboxStateWire::Running {
-            return;
+        WorkerActiveFenceDecision::RemoveActive => {
+            fences.remove(sandbox_name);
         }
-    }
-    if event.observed == SandboxStateWire::Running {
-        fences.insert(
-            sandbox_name.to_owned(),
-            ActiveSandboxFence {
-                tenant: tenant.to_owned(),
-                generation: event.generation,
-                fence_token: event.fence_token,
-                compat_class_id,
-                checkpoint_on_shutdown,
-            },
-        );
-    } else {
-        fences.remove(sandbox_name);
     }
 }
 
@@ -655,26 +658,25 @@ async fn seed_reattached_fences_and_tenants(
 /// in-flight `poll()` response from re-executing an operation immediately
 /// after it leaves `in_flight` (e.g., redelivering a `lazy_compute` `Start`
 /// right after the sandbox entered `Dormant`).
-#[derive(Default)]
 struct CompletedOpCache {
-    set: HashSet<String>,
-    order: VecDeque<String>,
+    state: CompletedOpCacheState<String>,
+}
+
+impl Default for CompletedOpCache {
+    fn default() -> Self {
+        Self {
+            state: CompletedOpCacheState::new(MAX_COMPLETED_COMMAND_OPS),
+        }
+    }
 }
 
 impl CompletedOpCache {
     fn contains(&self, op_id: &str) -> bool {
-        self.set.contains(op_id)
+        self.state.contains(op_id)
     }
 
     fn insert(&mut self, op_id: String) {
-        if self.set.insert(op_id.clone()) {
-            self.order.push_back(op_id);
-            while self.order.len() > MAX_COMPLETED_COMMAND_OPS {
-                if let Some(evicted) = self.order.pop_front() {
-                    self.set.remove(&evicted);
-                }
-            }
-        }
+        let _ = self.state.insert(op_id);
     }
 }
 
@@ -1702,9 +1704,12 @@ const fn should_prepare_for_upgrade_on_shutdown(
     host_preempting: bool,
     drain_strategy: mabox_control::DrainStrategy,
 ) -> bool {
-    preserve_on_shutdown
-        && !host_preempting
-        && !matches!(drain_strategy, mabox_control::DrainStrategy::Peer)
+    let drain_mode = match drain_strategy {
+        mabox_control::DrainStrategy::Remote => WorkerDrainMode::Remote,
+        mabox_control::DrainStrategy::Peer => WorkerDrainMode::Peer,
+        mabox_control::DrainStrategy::Destroy => WorkerDrainMode::Destroy,
+    };
+    should_prepare_worker_upgrade_on_shutdown(preserve_on_shutdown, host_preempting, drain_mode)
 }
 
 /// Detaches reattachable live microVMs across all worker shards during a
@@ -2201,20 +2206,27 @@ fn resolve_adaptive_poll_wait_ms(
     has_active_sandboxes: bool,
     last_active_elapsed: Option<Duration>,
 ) -> Option<u64> {
-    if restarted || has_in_flight || preempting {
-        return Some(0);
-    }
-    if let Some(explicit) = long_poll_ms {
-        return Some(explicit);
-    }
-    let active_ms = active_long_poll_ms.filter(|&ms| ms > 0)?;
-    if has_active_sandboxes
-        || last_active_elapsed.is_some_and(|elapsed| elapsed < active_long_poll_grace)
-    {
-        Some(active_ms)
+    let urgency = if restarted || has_in_flight || preempting {
+        WorkerPollUrgency::ImmediateWake
     } else {
-        None
-    }
+        WorkerPollUrgency::Normal
+    };
+    let activity = if has_active_sandboxes {
+        WorkerPollActivity::ActiveSandboxes
+    } else if let Some(elapsed) = last_active_elapsed {
+        WorkerPollActivity::RecentActivity {
+            elapsed_ns: elapsed.as_nanos(),
+        }
+    } else {
+        WorkerPollActivity::Idle
+    };
+    evaluate_adaptive_poll_wait_ms(
+        urgency,
+        long_poll_ms,
+        active_long_poll_ms,
+        active_long_poll_grace.as_nanos(),
+        activity,
+    )
 }
 
 /// Buffers live `stdout`/`stderr` chunks for a brief `coalesce_delay` before
@@ -2878,11 +2890,12 @@ async fn execute_checkpoint_delete_dispatch<T: ControlTransport>(
                 // `remove_checkpoint_local_only` also drops paused sandbox state.
                 if let Ok(sb_id) = SandboxId::new(source_sandbox.clone())
                     && guard.agent().status(&sb_id).is_some_and(|st| {
-                        st.state == SandboxState::Paused
-                            && st
-                                .checkpoint
-                                .as_ref()
-                                .is_some_and(|cp| cp.id == checkpoint_id)
+                        should_destroy_paused_sandbox_for_local_checkpoint_delete(
+                            local_only,
+                            st.state == SandboxState::Paused,
+                            st.checkpoint.as_ref().map(|cp| cp.id.as_str()),
+                            &checkpoint_id,
+                        )
                     })
                 {
                     let _ = guard.agent_mut().destroy(&sb_id);
@@ -4518,34 +4531,44 @@ where
 
     let timestamp = unix_now_ms();
     for (index, id) in active_ids.into_iter().enumerate() {
-        if skip_detached_ids.is_some_and(|detached| detached.contains(id.as_str())) {
-            continue;
-        }
-        let Some(status) = node.agent().status(&id) else {
-            continue;
+        let phase = if skip_detached_ids.is_some_and(|detached| detached.contains(id.as_str())) {
+            WorkerSandboxDrainPhase::DetachedForReattach
+        } else {
+            let Some(status) = node.agent().status(&id) else {
+                continue;
+            };
+            match status.state {
+                SandboxState::Running => WorkerSandboxDrainPhase::Running,
+                SandboxState::Paused => WorkerSandboxDrainPhase::Paused,
+                _ => WorkerSandboxDrainPhase::Other,
+            }
         };
-        let should_checkpoint = checkpoint_on_shutdown
-            && !skip_checkpoint_ids.is_some_and(|skip| skip.contains(id.as_str()));
-        if status.state == SandboxState::Running && should_checkpoint {
-            let cp_id = format!("preempt-{timestamp}-{index}");
-            let checkpoint = CheckpointRef::new(cp_id.clone());
-            match node.agent_mut().pause(&id, checkpoint) {
-                Ok(_) => {
-                    report.checkpointed += 1;
-                    if let Some(tx) = checkpoint_tx {
-                        let _ = tx.send((id.as_str().to_owned(), cp_id, timestamp));
+        let skip_checkpoint = skip_checkpoint_ids.is_some_and(|skip| skip.contains(id.as_str()));
+        let action = evaluate_drain_sandbox_action(phase, checkpoint_on_shutdown, skip_checkpoint);
+        match action {
+            WorkerDrainSandboxAction::SkipDetached | WorkerDrainSandboxAction::Noop => continue,
+            WorkerDrainSandboxAction::CheckpointThenDestroy => {
+                let cp_id = format!("preempt-{timestamp}-{index}");
+                let checkpoint = CheckpointRef::new(cp_id.clone());
+                match node.agent_mut().pause(&id, checkpoint) {
+                    Ok(_) => {
+                        report.checkpointed += 1;
+                        if let Some(tx) = checkpoint_tx {
+                            let _ = tx.send((id.as_str().to_owned(), cp_id, timestamp));
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            component = log_prefix,
+                            sandbox_id = %id.as_str(),
+                            error = %error,
+                            "shutdown checkpoint failed"
+                        );
+                        report.failed += 1;
                     }
                 }
-                Err(error) => {
-                    tracing::warn!(
-                        component = log_prefix,
-                        sandbox_id = %id.as_str(),
-                        error = %error,
-                        "shutdown checkpoint failed"
-                    );
-                    report.failed += 1;
-                }
             }
+            WorkerDrainSandboxAction::DestroyOnly => {}
         }
         if node
             .agent()

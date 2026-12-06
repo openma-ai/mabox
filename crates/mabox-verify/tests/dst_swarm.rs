@@ -8,7 +8,7 @@
 //! - Any failure prints the exact `(seed, swarm_mask, step, fsm, event)` and
 //!   can be replayed deterministically via `MABOX_DST_REPLAY_SEED=<seed>`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use mabox_core::fsm::checkpoint::{
     CheckpointDurabilityKind, CheckpointEvent, CheckpointFsm, CheckpointGcState,
@@ -19,7 +19,10 @@ use mabox_core::fsm::guest_vfs::{
     GuestVfsBridgeEvent, GuestVfsBridgeFsm, GuestVfsBridgeState, NodeSupervisorEvent,
     NodeSupervisorFsm, NodeSupervisorState,
 };
-use mabox_core::fsm::node::{VzSlotCoordinatorFsm, VzSlotEvent, VzSlotTableState};
+use mabox_core::fsm::node::{
+    CompletedOpCacheFsm, CompletedOpCacheState, CompletedOpEvent, VzSlotCoordinatorFsm,
+    VzSlotEvent, VzSlotTableState,
+};
 use mabox_core::fsm::rollout::{
     AutoscalerLeaseEvent, AutoscalerLeaseFsm, AutoscalerLeaseState, PureNodeState, PureRolloutNode,
     PureTemplateStatus, RolloutClusterState, RolloutEvent, RolloutFsm, RolloutLifecycleStatus,
@@ -39,8 +42,14 @@ use mabox_core::fsm::ublk_uffd::{
     UblkGraphLeaseEvent, UblkGraphLeaseFsm, UblkGraphLeaseState, UffdFaultEvent, UffdFaultFsm,
     UffdFaultState,
 };
-use mabox_core::fsm::vfs::{VfsBarrierState, VfsEvent, VfsFsm};
-use mabox_core::fsm::workspace::{PatchHunkEvent, PatchHunkFsm, PatchHunkState};
+use mabox_core::fsm::vfs::{
+    TenantChunkLruEvent, TenantChunkLruFsm, TenantChunkLruState, VfsBarrierState, VfsEvent, VfsFsm,
+};
+use mabox_core::fsm::workspace::{
+    OciContainmentEvent, OciContainmentState, OciPathContainmentFsm, OciPathStep, PatchHunkEvent,
+    PatchHunkFsm, PatchHunkState, WorkspaceLifecycleEvent, WorkspaceLifecycleFsm,
+    WorkspaceLifecycleState,
+};
 use mabox_core::fsm::{FenceStamp, PureStateMachine, StepOutcome};
 
 /// Zero-dependency deterministic `SplitMix64` PRNG for bit-exact replay.
@@ -197,19 +206,30 @@ fn run_swarm_seed(seed: u64, steps_per_seed: usize) {
     let mut ublk_state = UblkGraphLeaseState::idle();
     let mut uffd_state = UffdFaultState::new(3, 5, 2);
 
-    // 9. VzSlotTableState<u8>
+    // 9. VzSlotTableState<u8> + CompletedOpCacheState<u8>
     let mut vz_state = VzSlotTableState::<u8>::new(2);
+    let mut op_cache_state = CompletedOpCacheState::<u8>::new(3);
 
-    // 10. PatchHunkState + IdemSlotState + InFlightFetchPhase
+    // 10. TenantChunkLruState<u8>
+    let mut vfs_lru_state = TenantChunkLruState::<u8>::new(12);
+
+    // 11. PatchHunkState + WorkspaceLifecycleState + OciContainmentState<u8>
     let mut hunk_state = PatchHunkState::outside();
+    let mut wt_state = WorkspaceLifecycleState::staged(1);
+    let mut oci_state = OciContainmentState::new(
+        VecDeque::from([OciPathStep::Normal(1_u8), OciPathStep::Normal(2_u8)]),
+        3,
+    );
+
+    // 12. IdemSlotState + InFlightFetchPhase
     let mut idem_state = IdemSlotState::Pending;
     let mut fetch_state = InFlightFetchPhase::Pending;
 
     let mut next_stream_id = 1_u32;
 
     for step in 0..steps_per_seed {
-        // Choose which FSM domain to step on this tick (weighted across all 14 FSMs).
-        match rng.usize_range(14) {
+        // Choose which FSM domain to step on this tick (weighted across all 18 FSMs).
+        match rng.usize_range(18) {
             0 => {
                 // SandboxFsm
                 let tenant = u8::try_from(1 + rng.usize_range(2)).unwrap_or(1);
@@ -690,6 +710,100 @@ fn run_swarm_seed(seed: u64, steps_per_seed: usize) {
                     &ev,
                 );
             }
+            13 => {
+                // CompletedOpCacheFsm
+                let op_id = u8::try_from(1 + rng.usize_range(6)).unwrap_or(1);
+                let ev = CompletedOpEvent::Record(op_id);
+                drive_step::<CompletedOpCacheFsm<u8>>(
+                    "CompletedOpCacheFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut op_cache_state,
+                    &ev,
+                );
+            }
+            14 => {
+                // TenantChunkLruFsm
+                let key = u8::try_from(1 + rng.usize_range(4)).unwrap_or(1);
+                let ev = match rng.usize_range(4) {
+                    0 | 1 => TenantChunkLruEvent::Put {
+                        key,
+                        size_bytes: 2 + (rng.next_u64() % 7),
+                    },
+                    2 => TenantChunkLruEvent::Touch(key),
+                    _ => TenantChunkLruEvent::Remove(key),
+                };
+                drive_step::<TenantChunkLruFsm<u8>>(
+                    "TenantChunkLruFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut vfs_lru_state,
+                    &ev,
+                );
+            }
+            15 => {
+                // WorkspaceLifecycleFsm
+                let ev = match rng.usize_range(8) {
+                    0 => WorkspaceLifecycleEvent::Materialize,
+                    1 => WorkspaceLifecycleEvent::SyncCommit {
+                        next_rev: wt_state
+                            .base_commit_rev
+                            .saturating_add(u64::from((rng.next_u64() & 1) == 0)),
+                    },
+                    2 => WorkspaceLifecycleEvent::Publish,
+                    3 => WorkspaceLifecycleEvent::RollbackStaged,
+                    4 => WorkspaceLifecycleEvent::BeginMergeSnapshot,
+                    5 => WorkspaceLifecycleEvent::ApplyMergePatch {
+                        succeeded: (rng.next_u64() & 1) == 0,
+                        verify: (rng.next_u64() & 2) == 0,
+                    },
+                    6 => WorkspaceLifecycleEvent::FinishMergeVerify { passed: true },
+                    _ => WorkspaceLifecycleEvent::FinishMergeVerify { passed: false },
+                };
+                drive_step::<WorkspaceLifecycleFsm>(
+                    "WorkspaceLifecycleFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut wt_state,
+                    &ev,
+                );
+            }
+            16 => {
+                // OciPathContainmentFsm
+                let ev = match rng.usize_range(5) {
+                    0 => OciContainmentEvent::Advance,
+                    1 => OciContainmentEvent::ProbeNotSymlink,
+                    2 => OciContainmentEvent::ProbeSymlink {
+                        is_absolute: rng.bool_with_bit(swarm_mask, 16) && rng.one_in(2),
+                        target_steps: vec![OciPathStep::Parent, OciPathStep::Normal(3)],
+                    },
+                    3 => OciContainmentEvent::ProbeSymlink {
+                        is_absolute: false,
+                        target_steps: vec![OciPathStep::Normal(4)],
+                    },
+                    _ => OciContainmentEvent::ProbeSymlink {
+                        is_absolute: false,
+                        target_steps: vec![],
+                    },
+                };
+                drive_step::<OciPathContainmentFsm<u8>>(
+                    "OciPathContainmentFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut oci_state,
+                    &ev,
+                );
+                if oci_state.finished {
+                    oci_state = OciContainmentState::new(
+                        VecDeque::from([OciPathStep::Normal(1_u8), OciPathStep::Normal(2_u8)]),
+                        3,
+                    );
+                }
+            }
             _ => {
                 // IdemSlotFsm + InFlightFetchFsm
                 let idem_ev = if (rng.next_u64() & 1) == 0 {
@@ -776,5 +890,20 @@ fn dst_swarm_negative_fault_injection_detects_corrupted_state() {
     assert_eq!(
         NodeSupervisorFsm::check_invariants(&bad_sup),
         Err("SupervisorNeverKillsDrainingPod")
+    );
+
+    let mut bad_lru = TenantChunkLruState::<u8>::new(10);
+    let _ = bad_lru.put(1, 6);
+    bad_lru.lru.push_back(99);
+    assert_eq!(
+        TenantChunkLruFsm::check_invariants(&bad_lru),
+        Err("LruLengthMatchesChunks")
+    );
+
+    let mut bad_oci = OciContainmentState::<u8>::new(VecDeque::new(), 1);
+    bad_oci.depth = 2;
+    assert_eq!(
+        OciPathContainmentFsm::check_invariants(&bad_oci),
+        Err("SymlinkDepthBounded")
     );
 }

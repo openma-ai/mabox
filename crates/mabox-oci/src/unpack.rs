@@ -9,6 +9,11 @@ use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
 use flate2::read::GzDecoder;
+use mabox_core::fsm::PureStateMachine;
+use mabox_core::fsm::workspace::{
+    OciContainmentEffect, OciContainmentError, OciContainmentEvent, OciContainmentState,
+    OciPathContainmentFsm, OciPathStep,
+};
 use tar::{Archive, EntryType};
 
 use crate::{OciError, OciImageConfig, PulledLayer};
@@ -24,11 +29,6 @@ pub const GUEST_IMAGE_CONFIG_PATH: &str = "/etc/mabox/image-config.json";
 const WHITEOUT_PREFIX: &str = ".wh.";
 const OPAQUE_WHITEOUT: &str = ".wh..wh..opq";
 const MAX_SYMLINK_DEPTH: usize = 40;
-
-enum PathStep {
-    Parent,
-    Normal(OsString),
-}
 
 /// Supported OCI layer archive compression formats.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -396,11 +396,13 @@ fn verify_symlink_containment(
         return Ok(());
     }
 
-    let mut queue: VecDeque<PathStep> = VecDeque::with_capacity(end);
+    let mut initial_steps: VecDeque<OciPathStep<OsString>> = VecDeque::with_capacity(end);
     for comp in &components[..end] {
         match comp {
             Component::CurDir => {}
-            Component::Normal(part) => queue.push_back(PathStep::Normal((*part).to_os_string())),
+            Component::Normal(part) => {
+                initial_steps.push_back(OciPathStep::Normal((*part).to_os_string()));
+            }
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(OciError::UnsafeLayerEntry(format!(
                     "disallowed path component in {}",
@@ -410,65 +412,85 @@ fn verify_symlink_containment(
         }
     }
 
-    let mut current_rel = PathBuf::new();
-    let mut depth = 0_usize;
-    while let Some(step) = queue.pop_front() {
-        match step {
-            PathStep::Parent => {
-                if !current_rel.pop() {
-                    return Err(OciError::UnsafeLayerEntry(format!(
-                        "symlink ancestor for {} escapes rootfs",
-                        rel_path.display()
-                    )));
-                }
+    let mut fsm = OciContainmentState::new(initial_steps, MAX_SYMLINK_DEPTH);
+    while !fsm.finished {
+        let outcome = OciPathContainmentFsm::step(&fsm, &OciContainmentEvent::Advance)
+            .map_err(|err| map_containment_err(err, rel_path, None, None))?;
+        fsm = outcome.state;
+        if outcome
+            .effects
+            .contains(&OciContainmentEffect::ProbeCurrentPath)
+        {
+            let mut candidate = dest_dir.to_path_buf();
+            for seg in &fsm.current {
+                candidate.push(seg);
             }
-            PathStep::Normal(part) => {
-                current_rel.push(&part);
-                let candidate = dest_dir.join(&current_rel);
-                if let Ok(meta) = fs::symlink_metadata(&candidate)
-                    && meta.file_type().is_symlink()
-                {
-                    depth += 1;
-                    if depth > MAX_SYMLINK_DEPTH {
-                        return Err(OciError::UnsafeLayerEntry(format!(
-                            "symlink chain depth exceeded for {}",
-                            rel_path.display()
-                        )));
-                    }
-                    let target = fs::read_link(&candidate)?;
-                    if target.is_absolute() {
-                        return Err(OciError::UnsafeLayerEntry(format!(
-                            "absolute symlink ancestor {} -> {} escapes rootfs",
-                            candidate.display(),
-                            target.display()
-                        )));
-                    }
-                    current_rel.pop();
-                    let mut target_steps = Vec::new();
-                    for comp in target.components() {
-                        match comp {
-                            Component::CurDir => {}
-                            Component::ParentDir => target_steps.push(PathStep::Parent),
-                            Component::Normal(p) => {
-                                target_steps.push(PathStep::Normal(p.to_os_string()));
-                            }
-                            Component::RootDir | Component::Prefix(_) => {
-                                return Err(OciError::UnsafeLayerEntry(format!(
-                                    "absolute symlink ancestor {} -> {} escapes rootfs",
-                                    candidate.display(),
-                                    target.display()
-                                )));
-                            }
+            if let Ok(meta) = fs::symlink_metadata(&candidate)
+                && meta.file_type().is_symlink()
+            {
+                let target = fs::read_link(&candidate)?;
+                let mut is_absolute = target.is_absolute();
+                let mut target_steps = Vec::new();
+                for comp in target.components() {
+                    match comp {
+                        Component::CurDir => {}
+                        Component::ParentDir => target_steps.push(OciPathStep::Parent),
+                        Component::Normal(p) => {
+                            target_steps.push(OciPathStep::Normal(p.to_os_string()));
+                        }
+                        Component::RootDir | Component::Prefix(_) => {
+                            is_absolute = true;
                         }
                     }
-                    for s in target_steps.into_iter().rev() {
-                        queue.push_front(s);
-                    }
                 }
+                let probe_outcome = OciPathContainmentFsm::step(
+                    &fsm,
+                    &OciContainmentEvent::ProbeSymlink {
+                        is_absolute,
+                        target_steps,
+                    },
+                )
+                .map_err(|err| {
+                    map_containment_err(err, rel_path, Some(&candidate), Some(&target))
+                })?;
+                fsm = probe_outcome.state;
+            } else {
+                let probe_outcome =
+                    OciPathContainmentFsm::step(&fsm, &OciContainmentEvent::ProbeNotSymlink)
+                        .map_err(|err| map_containment_err(err, rel_path, None, None))?;
+                fsm = probe_outcome.state;
             }
         }
     }
     Ok(())
+}
+
+fn map_containment_err(
+    err: OciContainmentError,
+    rel_path: &Path,
+    candidate: Option<&Path>,
+    target: Option<&Path>,
+) -> OciError {
+    match err {
+        OciContainmentError::EscapesRootfs => OciError::UnsafeLayerEntry(format!(
+            "symlink ancestor for {} escapes rootfs",
+            rel_path.display()
+        )),
+        OciContainmentError::SymlinkDepthExceeded => OciError::UnsafeLayerEntry(format!(
+            "symlink chain depth exceeded for {}",
+            rel_path.display()
+        )),
+        OciContainmentError::AbsoluteSymlinkEscape => OciError::UnsafeLayerEntry(format!(
+            "absolute symlink ancestor {} -> {} escapes rootfs",
+            candidate.unwrap_or(rel_path).display(),
+            target.unwrap_or_else(|| Path::new("")).display()
+        )),
+        OciContainmentError::PendingProbeRequired
+        | OciContainmentError::UnexpectedProbeResponse => OciError::UnsafeLayerEntry(format!(
+            "internal symlink containment violation for {}: {err:?}",
+            rel_path.display()
+        )),
+    }
 }
 
 fn remove_any(path: &Path) -> io::Result<()> {

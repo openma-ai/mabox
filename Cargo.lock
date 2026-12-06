@@ -2059,6 +2059,7 @@ name = "mabox-oci"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "mabox-core",
  "reqwest 0.13.5",
  "serde",
  "serde_json",

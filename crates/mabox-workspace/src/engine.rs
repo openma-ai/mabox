@@ -6,6 +6,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use mabox_core::fsm::workspace::{
+    PureWorktreeState, WorktreeDirtyCheck, WorktreeMergeAction, WorktreeRemoveError,
+    WorktreeRollbackTarget, WorktreeSyncAction, evaluate_merge_apply_outcome,
+    evaluate_sync_commit_advance, evaluate_worktree_remove_guard, resolve_worktree_rollback_target,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::WorkspaceError;
@@ -1377,46 +1382,61 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
         step_ref: Option<&str>,
         vm_checkpoint_id: Option<&str>,
     ) -> Result<String, WorkspaceError> {
-        if let Some(cp_id) = vm_checkpoint_id {
-            let record = self.get_worktree(name, false).await?;
-            let sb_id = record.sandbox_id.as_deref().ok_or_else(|| {
-                WorkspaceError::InvalidState(format!(
-                    "worktree `{name}` has no materialized sandbox for VM checkpoint rollback"
-                ))
-            })?;
-            self.ensure_daemon_ready().await?;
-            let _ = self
-                .client
-                .restore_sandbox(&self.settings.tenant, sb_id, cp_id)
-                .await?;
-            let mut registry = self.load_registry()?;
-            if let Some(entry) = registry.worktrees.get_mut(name) {
-                entry.state = WorktreeState::Running;
-                entry.last_checkpoint_id = Some(cp_id.to_owned());
-                entry.last_activity_unix_ms = unix_now_ms();
-                self.save_registry(&registry)?;
-            }
-            return Ok(cp_id.to_owned());
-        }
-
         let record = self.get_worktree(name, false).await?;
-        if record.state == WorktreeState::Staged {
-            if let Some(stage_dir) = &record.stage_dir {
-                StageStore::new(stage_dir.clone()).clear()?;
+        let pure_state = to_pure_worktree_state(record.state);
+        match resolve_worktree_rollback_target(
+            pure_state,
+            vm_checkpoint_id.is_some(),
+            step_ref,
+            &[],
+            record.guest_base_commit.as_deref(),
+        ) {
+            WorktreeRollbackTarget::RestoreVmCheckpoint => {
+                let cp_id = vm_checkpoint_id.unwrap_or_default();
+                let sb_id = record.sandbox_id.as_deref().ok_or_else(|| {
+                    WorkspaceError::InvalidState(format!(
+                        "worktree `{name}` has no materialized sandbox for VM checkpoint rollback"
+                    ))
+                })?;
+                self.ensure_daemon_ready().await?;
+                let _ = self
+                    .client
+                    .restore_sandbox(&self.settings.tenant, sb_id, cp_id)
+                    .await?;
+                let mut registry = self.load_registry()?;
+                if let Some(entry) = registry.worktrees.get_mut(name) {
+                    entry.state = WorktreeState::Running;
+                    entry.last_checkpoint_id = Some(cp_id.to_owned());
+                    entry.last_activity_unix_ms = unix_now_ms();
+                    self.save_registry(&registry)?;
+                }
+                return Ok(cp_id.to_owned());
             }
-            return Ok(record.base_commit);
+            WorktreeRollbackTarget::ClearStageKeepHostDelta => {
+                if let Some(stage_dir) = &record.stage_dir {
+                    StageStore::new(stage_dir.clone()).clear()?;
+                }
+                return Ok(record.base_commit);
+            }
+            WorktreeRollbackTarget::ResetToRef(_) => {}
         }
 
         let running = self.get_worktree(name, true).await?;
-        let target_sha = if let Some(explicit) = step_ref {
-            explicit.to_owned()
-        } else if running.steps.len() >= 2 {
-            running.steps[running.steps.len() - 2].commit_sha.clone()
-        } else {
-            running
-                .guest_base_commit
-                .clone()
-                .unwrap_or_else(|| "refs/mabox/base".to_owned())
+        let step_commits: Vec<&str> = running
+            .steps
+            .iter()
+            .map(|s| s.commit_sha.as_str())
+            .collect();
+        let target_sha = match resolve_worktree_rollback_target(
+            to_pure_worktree_state(running.state),
+            false,
+            step_ref,
+            &step_commits,
+            running.guest_base_commit.as_deref(),
+        ) {
+            WorktreeRollbackTarget::ResetToRef(target) => target.to_owned(),
+            WorktreeRollbackTarget::RestoreVmCheckpoint
+            | WorktreeRollbackTarget::ClearStageKeepHostDelta => "refs/mabox/base".to_owned(),
         };
 
         let mut env = BTreeMap::new();
@@ -1611,88 +1631,104 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             )
             .await?;
 
-        if apply_out.exit_code != 0 {
-            let conflicts_out = self
-                .exec(
-                    target,
-                    &[
-                        "/bin/sh".to_owned(),
-                        "-lc".to_owned(),
-                        "git -c safe.directory='*' -c core.hooksPath=/dev/null diff --name-only --diff-filter=U"
-                            .to_owned(),
-                    ],
-                    None,
-                    BTreeMap::new(),
-                    Some(15_000),
-                )
-                .await?;
-            let combined_apply_output =
-                format!("{}\n{}", apply_out.stdout_lossy(), apply_out.stderr_lossy());
-            let mut conflicts =
-                extract_conflict_paths(&conflicts_out.stdout_lossy(), &combined_apply_output);
-            if conflicts.is_empty() {
-                conflicts.push(combined_apply_output.trim().to_owned());
-            }
-            let _ = self
-                .restore_merge_snapshot(target, pre_head.as_deref(), pre_tree.as_deref())
-                .await;
-            return Ok(MergeResult {
-                status: MergeStatus::Conflict,
-                target: target.to_owned(),
-                source: source.to_owned(),
-                step_commit: None,
-                conflicts,
-                verify_exit_code: None,
-                verify_output: None,
-            });
-        }
-
-        let step_commit = if verify {
+        let verify_out = if apply_out.exit_code == 0 && verify {
             let config = self.load_config()?;
             if let Some(test_cmd) = config.test_cmd {
-                let test_out = self
-                    .exec(
+                Some(
+                    self.exec(
                         target,
                         &["/bin/sh".to_owned(), "-lc".to_owned(), test_cmd],
                         None,
                         BTreeMap::new(),
                         Some(300_000),
                     )
-                    .await?;
-                if test_out.exit_code != 0 {
-                    let combined =
-                        format!("{}{}", test_out.stdout_lossy(), test_out.stderr_lossy());
-                    let _ = self
-                        .restore_merge_snapshot(target, pre_head.as_deref(), pre_tree.as_deref())
-                        .await;
-                    return Ok(MergeResult {
-                        status: MergeStatus::VerifyFailed,
-                        target: target.to_owned(),
-                        source: source.to_owned(),
-                        step_commit: None,
-                        conflicts: Vec::new(),
-                        verify_exit_code: Some(test_out.exit_code),
-                        verify_output: Some(combined),
-                    });
-                }
+                    .await?,
+                )
+            } else {
+                None
             }
-            self.step(target, &merge_msg, false).await?.commit_sha
         } else {
-            let sha = apply_out.stdout_lossy().trim().to_owned();
-            let mut registry = self.load_registry()?;
-            if let Some(entry) = registry.worktrees.get_mut(target) {
-                let step_index = u64::try_from(entry.steps.len() + 1).unwrap_or(u64::MAX);
-                entry.steps.push(StepRecord {
-                    step_index,
-                    commit_sha: sha.clone(),
-                    message: merge_msg,
-                    created_at_unix_ms: unix_now_ms(),
-                    vm_checkpoint_id: None,
+            None
+        };
+
+        let step_commit = match evaluate_merge_apply_outcome(
+            apply_out.exit_code,
+            verify,
+            verify_out.as_ref().map(|out| out.exit_code),
+        ) {
+            WorktreeMergeAction::RestoreSnapshotAndConflict => {
+                let conflicts_out = self
+                    .exec(
+                        target,
+                        &[
+                            "/bin/sh".to_owned(),
+                            "-lc".to_owned(),
+                            "git -c safe.directory='*' -c core.hooksPath=/dev/null diff --name-only --diff-filter=U"
+                                .to_owned(),
+                        ],
+                        None,
+                        BTreeMap::new(),
+                        Some(15_000),
+                    )
+                    .await?;
+                let combined_apply_output =
+                    format!("{}\n{}", apply_out.stdout_lossy(), apply_out.stderr_lossy());
+                let mut conflicts =
+                    extract_conflict_paths(&conflicts_out.stdout_lossy(), &combined_apply_output);
+                if conflicts.is_empty() {
+                    conflicts.push(combined_apply_output.trim().to_owned());
+                }
+                let _ = self
+                    .restore_merge_snapshot(target, pre_head.as_deref(), pre_tree.as_deref())
+                    .await;
+                return Ok(MergeResult {
+                    status: MergeStatus::Conflict,
+                    target: target.to_owned(),
+                    source: source.to_owned(),
+                    step_commit: None,
+                    conflicts,
+                    verify_exit_code: None,
+                    verify_output: None,
                 });
-                entry.last_activity_unix_ms = unix_now_ms();
-                self.save_registry(&registry)?;
             }
-            sha
+            WorktreeMergeAction::RestoreSnapshotAndVerifyFailed => {
+                let test_out = verify_out.as_ref();
+                let combined = test_out.map_or_else(String::new, |out| {
+                    format!("{}{}", out.stdout_lossy(), out.stderr_lossy())
+                });
+                let _ = self
+                    .restore_merge_snapshot(target, pre_head.as_deref(), pre_tree.as_deref())
+                    .await;
+                return Ok(MergeResult {
+                    status: MergeStatus::VerifyFailed,
+                    target: target.to_owned(),
+                    source: source.to_owned(),
+                    step_commit: None,
+                    conflicts: Vec::new(),
+                    verify_exit_code: test_out.map(|out| out.exit_code),
+                    verify_output: Some(combined),
+                });
+            }
+            WorktreeMergeAction::StepAndCommitClean => {
+                self.step(target, &merge_msg, false).await?.commit_sha
+            }
+            WorktreeMergeAction::RecordInlineCommitClean => {
+                let sha = apply_out.stdout_lossy().trim().to_owned();
+                let mut registry = self.load_registry()?;
+                if let Some(entry) = registry.worktrees.get_mut(target) {
+                    let step_index = u64::try_from(entry.steps.len() + 1).unwrap_or(u64::MAX);
+                    entry.steps.push(StepRecord {
+                        step_index,
+                        commit_sha: sha.clone(),
+                        message: merge_msg,
+                        created_at_unix_ms: unix_now_ms(),
+                        vm_checkpoint_id: None,
+                    });
+                    entry.last_activity_unix_ms = unix_now_ms();
+                    self.save_registry(&registry)?;
+                }
+                sha
+            }
         };
 
         Ok(MergeResult {
@@ -1816,7 +1852,10 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
     pub async fn sync(&self, name: &str, from_ref: &str) -> Result<MergeResult, WorkspaceError> {
         let record = self.get_worktree(name, true).await?;
         let target_commit = resolve_commit(&self.settings.repo_root, from_ref)?;
-        if target_commit == record.base_commit {
+        if matches!(
+            evaluate_sync_commit_advance(&record.base_commit, &target_commit, false, 0, false),
+            WorktreeSyncAction::AlreadyUpToDate
+        ) {
             return Ok(MergeResult {
                 status: MergeStatus::Clean,
                 target: name.to_owned(),
@@ -1833,7 +1872,16 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             &record.base_commit,
             &target_commit,
         )?;
-        if delta.is_empty() {
+        if matches!(
+            evaluate_sync_commit_advance(
+                &record.base_commit,
+                &target_commit,
+                delta.is_empty(),
+                0,
+                false,
+            ),
+            WorktreeSyncAction::AdvanceBaseOnly
+        ) {
             let mut registry = self.load_registry()?;
             if let Some(entry) = registry.worktrees.get_mut(name) {
                 entry.base_commit = target_commit;
@@ -1902,35 +1950,6 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                 Some(60_000),
             )
             .await?;
-        if out.exit_code != 0 {
-            let conflicts_out = self
-                .exec(
-                    name,
-                    &[
-                        "/bin/sh".to_owned(),
-                        "-lc".to_owned(),
-                        "git -c safe.directory='*' -c core.hooksPath=/dev/null diff --name-only --diff-filter=U"
-                            .to_owned(),
-                    ],
-                    None,
-                    BTreeMap::new(),
-                    Some(15_000),
-                )
-                .await?;
-            let combined_sync_output = format!("{}\n{}", out.stdout_lossy(), out.stderr_lossy());
-            let conflicts =
-                extract_conflict_paths(&conflicts_out.stdout_lossy(), &combined_sync_output);
-            return Ok(MergeResult {
-                status: MergeStatus::Conflict,
-                target: name.to_owned(),
-                source: from_ref.to_owned(),
-                step_commit: None,
-                conflicts,
-                verify_exit_code: None,
-                verify_output: None,
-            });
-        }
-
         let new_guest_base = out
             .stdout_lossy()
             .lines()
@@ -1939,13 +1958,53 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             .filter(|sha| !sha.is_empty())
             .map(ToOwned::to_owned);
 
+        let advance_guest_base = match evaluate_sync_commit_advance(
+            &record.base_commit,
+            &target_commit,
+            false,
+            out.exit_code,
+            new_guest_base.is_some(),
+        ) {
+            WorktreeSyncAction::Conflict => {
+                let conflicts_out = self
+                    .exec(
+                        name,
+                        &[
+                            "/bin/sh".to_owned(),
+                            "-lc".to_owned(),
+                            "git -c safe.directory='*' -c core.hooksPath=/dev/null diff --name-only --diff-filter=U"
+                                .to_owned(),
+                        ],
+                        None,
+                        BTreeMap::new(),
+                        Some(15_000),
+                    )
+                    .await?;
+                let combined_sync_output =
+                    format!("{}\n{}", out.stdout_lossy(), out.stderr_lossy());
+                let conflicts =
+                    extract_conflict_paths(&conflicts_out.stdout_lossy(), &combined_sync_output);
+                return Ok(MergeResult {
+                    status: MergeStatus::Conflict,
+                    target: name.to_owned(),
+                    source: from_ref.to_owned(),
+                    step_commit: None,
+                    conflicts,
+                    verify_exit_code: None,
+                    verify_output: None,
+                });
+            }
+            WorktreeSyncAction::CommitSync { advance_guest_base } => advance_guest_base,
+            WorktreeSyncAction::AlreadyUpToDate | WorktreeSyncAction::AdvanceBaseOnly => false,
+        };
+
         let step = self
             .step(name, &format!("sync from `{from_ref}`"), false)
             .await?;
         let mut registry = self.load_registry()?;
         if let Some(entry) = registry.worktrees.get_mut(name) {
             entry.base_commit = target_commit;
-            if let Some(ref new_base) = new_guest_base {
+            if advance_guest_base && let Some(ref new_base) = new_guest_base {
                 entry.guest_base_commit = Some(new_base.clone());
             }
             entry.last_activity_unix_ms = unix_now_ms();
@@ -1980,40 +2039,55 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             .ok_or_else(|| WorkspaceError::NotFound(name.to_owned()))?;
 
         if !force && record.state != WorktreeState::Orphaned {
-            match record.state {
+            let (dirty_check, verify_err_detail) = match record.state {
                 WorktreeState::Staged => {
                     if let Some(dir) = &record.stage_dir {
                         match StageStore::new(dir.clone()).is_dirty() {
-                            Ok(true) => {
-                                return Err(WorkspaceError::UnpublishedChanges(format!(
-                                    "worktree `{name}` has unpublished source changes; publish first or pass --force"
-                                )));
-                            }
-                            Ok(false) => {}
-                            Err(err) => {
-                                return Err(WorkspaceError::UnpublishedChanges(format!(
+                            Ok(true) => (WorktreeDirtyCheck::Dirty, None),
+                            Ok(false) => (WorktreeDirtyCheck::Clean, None),
+                            Err(err) => (
+                                WorktreeDirtyCheck::VerifyFailed,
+                                Some(format!(
                                     "unable to verify whether staged worktree `{name}` is clean ({err}); pass --force to remove anyway"
-                                )));
-                            }
+                                )),
+                            ),
                         }
+                    } else {
+                        (WorktreeDirtyCheck::Clean, None)
                     }
                 }
                 WorktreeState::Running | WorktreeState::Paused => {
                     match self.diff(name, DiffOptions::default()).await {
                         Ok(diff_res) if !diff_res.summary.is_empty() => {
-                            return Err(WorkspaceError::UnpublishedChanges(format!(
-                                "worktree `{name}` has unpublished source changes; publish first or pass --force"
-                            )));
+                            (WorktreeDirtyCheck::Dirty, None)
                         }
-                        Ok(_) => {}
-                        Err(err) => {
-                            return Err(WorkspaceError::UnpublishedChanges(format!(
+                        Ok(_) => (WorktreeDirtyCheck::Clean, None),
+                        Err(err) => (
+                            WorktreeDirtyCheck::VerifyFailed,
+                            Some(format!(
                                 "unable to verify whether worktree `{name}` has unpublished changes ({err}); pass --force to remove anyway"
-                            )));
-                        }
+                            )),
+                        ),
                     }
                 }
-                WorktreeState::Orphaned => {}
+                WorktreeState::Orphaned => (WorktreeDirtyCheck::Clean, None),
+            };
+            if let Err(reason) = evaluate_worktree_remove_guard(
+                to_pure_worktree_state(record.state),
+                force,
+                dirty_check,
+            ) {
+                let message = match reason {
+                    WorktreeRemoveError::UnpublishedChanges => format!(
+                        "worktree `{name}` has unpublished source changes; publish first or pass --force"
+                    ),
+                    WorktreeRemoveError::UnableToVerifyClean => verify_err_detail.unwrap_or_else(|| {
+                        format!(
+                            "unable to verify whether worktree `{name}` is clean; pass --force to remove anyway"
+                        )
+                    }),
+                };
+                return Err(WorkspaceError::UnpublishedChanges(message));
             }
         }
 
@@ -3403,6 +3477,15 @@ fn acquire_base_disk_lock(lock_path: &Path) -> Result<BaseDiskLockGuard, Workspa
             }
             Err(err) => return Err(WorkspaceError::Io(err)),
         }
+    }
+}
+
+const fn to_pure_worktree_state(state: WorktreeState) -> PureWorktreeState {
+    match state {
+        WorktreeState::Staged => PureWorktreeState::Staged,
+        WorktreeState::Running => PureWorktreeState::Running,
+        WorktreeState::Paused => PureWorktreeState::Paused,
+        WorktreeState::Orphaned => PureWorktreeState::Orphaned,
     }
 }
 

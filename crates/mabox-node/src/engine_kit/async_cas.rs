@@ -19,6 +19,7 @@
 //!    local commits are lost before reaching object storage.
 
 use std::collections::{HashSet, VecDeque};
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -27,6 +28,11 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use mabox_core::fsm::PureStateMachine;
+use mabox_core::fsm::workspace::{
+    OciContainmentEffect, OciContainmentEvent, OciContainmentState, OciPathContainmentFsm,
+    OciPathStep,
+};
 use mabox_storage::{Digest, LayerStore};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
@@ -522,6 +528,97 @@ pub(crate) fn pack_directory_to_tar(src_dir: &Path, tar_path: &Path) -> Result<(
 ///
 /// # Errors
 ///
+const MAX_TAR_SYMLINK_DEPTH: usize = 40;
+
+fn verify_tar_ancestors_contained(dest_dir: &Path, clean_rel: &Path) -> Result<(), String> {
+    let components: Vec<_> = clean_rel.components().collect();
+    let end = components.len().saturating_sub(1);
+    if end == 0 {
+        return Ok(());
+    }
+    let mut initial_steps: VecDeque<OciPathStep<OsString>> = VecDeque::with_capacity(end);
+    for comp in &components[..end] {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                initial_steps.push_back(OciPathStep::Normal((*part).to_os_string()));
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "tar entry contains disallowed path component: {}",
+                    clean_rel.display()
+                ));
+            }
+        }
+    }
+    let mut fsm = OciContainmentState::new(initial_steps, MAX_TAR_SYMLINK_DEPTH);
+    while !fsm.finished {
+        let outcome =
+            OciPathContainmentFsm::step(&fsm, &OciContainmentEvent::Advance).map_err(|err| {
+                format!(
+                    "tar symlink containment error for {}: {err:?}",
+                    clean_rel.display()
+                )
+            })?;
+        fsm = outcome.state;
+        if outcome
+            .effects
+            .contains(&OciContainmentEffect::ProbeCurrentPath)
+        {
+            let mut candidate = dest_dir.to_path_buf();
+            for seg in &fsm.current {
+                candidate.push(seg);
+            }
+            if let Ok(meta) = fs::symlink_metadata(&candidate)
+                && meta.file_type().is_symlink()
+            {
+                let target = fs::read_link(&candidate)
+                    .map_err(|err| format!("read symlink {}: {err}", candidate.display()))?;
+                let mut is_absolute = target.is_absolute();
+                let mut target_steps = Vec::new();
+                for comp in target.components() {
+                    match comp {
+                        Component::CurDir => {}
+                        Component::ParentDir => target_steps.push(OciPathStep::Parent),
+                        Component::Normal(p) => {
+                            target_steps.push(OciPathStep::Normal(p.to_os_string()));
+                        }
+                        Component::RootDir | Component::Prefix(_) => {
+                            is_absolute = true;
+                        }
+                    }
+                }
+                let probe_outcome = OciPathContainmentFsm::step(
+                    &fsm,
+                    &OciContainmentEvent::ProbeSymlink {
+                        is_absolute,
+                        target_steps,
+                    },
+                )
+                .map_err(|err| {
+                    format!(
+                        "tar entry {} escapes destination via symlink {}: {err:?}",
+                        clean_rel.display(),
+                        candidate.display()
+                    )
+                })?;
+                fsm = probe_outcome.state;
+            } else {
+                let probe_outcome =
+                    OciPathContainmentFsm::step(&fsm, &OciContainmentEvent::ProbeNotSymlink)
+                        .map_err(|err| {
+                            format!(
+                                "tar symlink containment error for {}: {err:?}",
+                                clean_rel.display()
+                            )
+                        })?;
+                fsm = probe_outcome.state;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Returns a descriptive error on path traversal or I/O failure.
 pub(crate) fn unpack_directory_from_tar(tar_path: &Path, dest_dir: &Path) -> Result<(), String> {
     fs::create_dir_all(dest_dir)
@@ -538,20 +635,39 @@ pub(crate) fn unpack_directory_from_tar(tar_path: &Path, dest_dir: &Path) -> Res
             .path()
             .map_err(|err| format!("tar path error: {err}"))?
             .into_owned();
-        if rel.is_absolute()
-            || rel
-                .components()
-                .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
-        {
-            return Err(format!("tar entry escapes destination: {}", rel.display()));
+        let mut clean_rel = PathBuf::new();
+        for comp in rel.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(seg) => clean_rel.push(seg),
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(format!("tar entry escapes destination: {}", rel.display()));
+                }
+            }
         }
-        let target = dest_dir.join(&rel);
+        if clean_rel.as_os_str().is_empty() {
+            continue;
+        }
+        verify_tar_ancestors_contained(dest_dir, &clean_rel)?;
+        let target = dest_dir.join(&clean_rel);
         let entry_type = entry.header().entry_type();
         if entry_type.is_dir() {
+            if let Ok(meta) = fs::symlink_metadata(&target)
+                && !meta.file_type().is_dir()
+            {
+                let _ = fs::remove_file(&target);
+            }
             fs::create_dir_all(&target).map_err(|err| err.to_string())?;
         } else if entry_type.is_file() {
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+            }
+            if let Ok(meta) = fs::symlink_metadata(&target) {
+                if meta.file_type().is_dir() {
+                    fs::remove_dir_all(&target).map_err(|err| err.to_string())?;
+                } else {
+                    fs::remove_file(&target).map_err(|err| err.to_string())?;
+                }
             }
             let mode = entry.header().mode().ok();
             let mut out = fs::File::create(&target).map_err(|err| err.to_string())?;
@@ -560,7 +676,9 @@ pub(crate) fn unpack_directory_from_tar(tar_path: &Path, dest_dir: &Path) -> Res
             #[cfg(unix)]
             if let Some(m) = mode {
                 use std::os::unix::fs::PermissionsExt as _;
-                let _ = fs::set_permissions(&target, fs::Permissions::from_mode(m & 0o7777));
+                if fs::symlink_metadata(&target).is_ok_and(|meta| !meta.file_type().is_symlink()) {
+                    let _ = fs::set_permissions(&target, fs::Permissions::from_mode(m & 0o7777));
+                }
             }
             #[cfg(not(unix))]
             let _ = mode;
@@ -570,7 +688,13 @@ pub(crate) fn unpack_directory_from_tar(tar_path: &Path, dest_dir: &Path) -> Res
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent).map_err(|err| err.to_string())?;
                 }
-                let _ = fs::remove_file(&target);
+                if let Ok(meta) = fs::symlink_metadata(&target) {
+                    if meta.file_type().is_dir() {
+                        let _ = fs::remove_dir_all(&target);
+                    } else {
+                        let _ = fs::remove_file(&target);
+                    }
+                }
                 let _ = std::os::unix::fs::symlink(link_target.as_ref(), &target);
             }
         }
@@ -743,6 +867,48 @@ mod tests {
         assert_eq!(
             fs::read(peer_path).expect("read replayed"),
             b"crash-surviving-checkpoint-blob"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unpack_directory_from_tar_blocks_symlink_escape() {
+        let dir = temp_dir("async-cas-symlink-escape");
+        let outside = dir.join("outside");
+        let dest = dir.join("dest");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+
+        let mut tar_bytes = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar_bytes);
+            let mut sh = tar::Header::new_gnu();
+            sh.set_entry_type(tar::EntryType::Symlink);
+            sh.set_size(0);
+            sh.set_mode(0o777);
+            sh.set_cksum();
+            b.append_link(&mut sh, "esc", &outside).unwrap();
+
+            let mut fh = tar::Header::new_gnu();
+            let payload = b"ASYNC-CAS-PWN";
+            fh.set_size(payload.len() as u64);
+            fh.set_mode(0o644);
+            fh.set_cksum();
+            b.append_data(&mut fh, "esc/pwn.txt", &payload[..]).unwrap();
+            b.finish().unwrap();
+        }
+        let tar_path = dir.join("evil.tar");
+        fs::write(&tar_path, &tar_bytes).unwrap();
+        let res = unpack_directory_from_tar(&tar_path, &dest);
+        assert!(
+            res.is_err(),
+            "unpack_directory_from_tar must reject symlink escape"
+        );
+        assert!(
+            !outside.join("pwn.txt").exists(),
+            "CRITICAL ESCAPE: unpack_directory_from_tar wrote outside dest_dir!"
         );
 
         let _ = fs::remove_dir_all(&dir);

@@ -62,6 +62,7 @@ const MAX_WS_HEADER_BYTES: usize = 16 * 1024;
 const MAX_WS_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const RESUME_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+const STDIN_EOF_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 static WS_NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -199,7 +200,8 @@ async fn run_stdio_or_acp(globals: &GlobalOpts, args: AcpArgs) -> Result<ExitCod
     }
 
     let guest_cwd = guest_cwd.unwrap_or_else(|| "/workspace".to_owned());
-    let transport_spec = resolve_transport(globals, &args)?;
+    // Fail fast on unsupported flags like `--vsock` on non-Unix before spawning stdin reader.
+    let _ = resolve_transport(globals, &args)?;
 
     // Spawn dedicated OS reader for local stdin so blocking reads never starve Tokio.
     let diag_tag = if args.raw_mode {
@@ -235,6 +237,9 @@ async fn run_stdio_or_acp(globals: &GlobalOpts, args: AcpArgs) -> Result<ExitCod
         if let Some(api) = client.as_ref() {
             ensure_sandbox_running(api, &globals.tenant, &args.sandbox).await?;
         }
+        // Resolve transport AFTER waking the sandbox so local Apple VZ / Firecracker
+        // sandboxes resumed from Paused/Dormant pick up their newly created vsock path.
+        let transport_spec = resolve_transport(globals, &args)?;
         let transport = open_transport(
             &transport_spec,
             &args.sandbox,
@@ -264,10 +269,20 @@ async fn run_stdio_or_acp(globals: &GlobalOpts, args: AcpArgs) -> Result<ExitCod
     let mapper = AcpPathMapper::new(local_cwd, guest_cwd.clone());
     let mut fsm = AcpSessionFsm::new(mapper, args.idle_pause_ms)
         .with_delegate_local_fs(args.delegate_local_fs);
+    let exec_ctx = AcpExecCtx {
+        globals,
+        args: &args,
+        api: client.as_ref(),
+        command: &command,
+        guest_cwd: &guest_cwd,
+    };
 
     let mut client_framer = AcpLineFramer::default();
     let mut sandbox_framer = AcpLineFramer::default();
     let mut active: Option<ActiveTransport> = None;
+    let mut stdin_closed = false;
+    let mut stdin_eof_sent = false;
+    let mut eof_drain_deadline: Option<tokio::time::Instant> = None;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -275,9 +290,20 @@ async fn run_stdio_or_acp(globals: &GlobalOpts, args: AcpArgs) -> Result<ExitCod
         if fsm.state() == AcpSessionState::Closed {
             break;
         }
+        if stdin_closed
+            && !stdin_eof_sent
+            && fsm.state() == AcpSessionState::Active
+            && let Some(conn) = active.as_ref()
+        {
+            // Defer `StdinEof` until reconnect replay (`initialize` + `session/load`)
+            // and all queued prompts have been flushed to the guest stdin.
+            stdin_eof_sent = true;
+            let _ = conn.tx_in.send(StdioFrame::StdinEof).await;
+            eof_drain_deadline = Some(tokio::time::Instant::now() + STDIN_EOF_DRAIN_TIMEOUT);
+        }
 
         tokio::select! {
-            maybe_chunk = stdin_rx.recv() => {
+            maybe_chunk = stdin_rx.recv(), if !stdin_closed => {
                 if let Some(Some(bytes)) = maybe_chunk {
                     match client_framer.push(&bytes) {
                         Ok(lines) => {
@@ -289,13 +315,7 @@ async fn run_stdio_or_acp(globals: &GlobalOpts, args: AcpArgs) -> Result<ExitCod
                                     &mut fsm,
                                     &mut active,
                                     &mut sandbox_framer,
-                                    &transport_spec,
-                                    client.as_ref(),
-                                    &globals.tenant,
-                                    &args.sandbox,
-                                    &command,
-                                    &guest_cwd,
-                                    &args.env,
+                                    &exec_ctx,
                                 ).await;
                             }
                         }
@@ -307,18 +327,13 @@ async fn run_stdio_or_acp(globals: &GlobalOpts, args: AcpArgs) -> Result<ExitCod
                                 &mut fsm,
                                 &mut active,
                                 &mut sandbox_framer,
-                                &transport_spec,
-                                client.as_ref(),
-                                &globals.tenant,
-                                &args.sandbox,
-                                &command,
-                                &guest_cwd,
-                                &args.env,
+                                &exec_ctx,
                             ).await;
                             break;
                         }
                     }
                 } else {
+                    stdin_closed = true;
                     if let Ok(Some(line)) = client_framer.finish() {
                         let actions = fsm.on_client_line(&line, unix_now_ms());
                         execute_actions(
@@ -326,33 +341,25 @@ async fn run_stdio_or_acp(globals: &GlobalOpts, args: AcpArgs) -> Result<ExitCod
                             &mut fsm,
                             &mut active,
                             &mut sandbox_framer,
-                            &transport_spec,
-                            client.as_ref(),
-                            &globals.tenant,
-                            &args.sandbox,
-                            &command,
-                            &guest_cwd,
-                            &args.env,
+                            &exec_ctx,
                         ).await;
                     }
-                    if let Some(conn) = active.as_ref() {
-                        let _ = conn.tx_in.send(StdioFrame::StdinEof).await;
+                    if active.is_some() {
+                        // Start a bounded drain deadline; `StdinEof` itself is sent above once
+                        // the FSM is `Active` (so replay handshakes & queued prompts finish first).
+                        eof_drain_deadline =
+                            Some(tokio::time::Instant::now() + STDIN_EOF_DRAIN_TIMEOUT);
+                    } else {
+                        let actions = fsm.on_client_eof();
+                        execute_actions(
+                            actions,
+                            &mut fsm,
+                            &mut active,
+                            &mut sandbox_framer,
+                            &exec_ctx,
+                        ).await;
+                        break;
                     }
-                    let actions = fsm.on_client_eof();
-                    execute_actions(
-                        actions,
-                        &mut fsm,
-                        &mut active,
-                        &mut sandbox_framer,
-                        &transport_spec,
-                        client.as_ref(),
-                        &globals.tenant,
-                        &args.sandbox,
-                        &command,
-                        &guest_cwd,
-                        &args.env,
-                    ).await;
-                    break;
                 }
             }
             maybe_ev = recv_transport_event(&mut active), if active.is_some() => {
@@ -368,13 +375,7 @@ async fn run_stdio_or_acp(globals: &GlobalOpts, args: AcpArgs) -> Result<ExitCod
                                         &mut fsm,
                                         &mut active,
                                         &mut sandbox_framer,
-                                        &transport_spec,
-                                        client.as_ref(),
-                                        &globals.tenant,
-                                        &args.sandbox,
-                                        &command,
-                                        &guest_cwd,
-                                        &args.env,
+                                        &exec_ctx,
                                     ).await;
                                 }
                             }
@@ -396,17 +397,15 @@ async fn run_stdio_or_acp(globals: &GlobalOpts, args: AcpArgs) -> Result<ExitCod
                                 &mut fsm,
                                 &mut active,
                                 &mut sandbox_framer,
-                                &transport_spec,
-                                client.as_ref(),
-                                &globals.tenant,
-                                &args.sandbox,
-                                &command,
-                                &guest_cwd,
-                                &args.env,
+                                &exec_ctx,
                             ).await;
                         }
                         if let Some(conn) = active.take() {
                             conn.shutdown();
+                        }
+                        if stdin_closed {
+                            let _ = fsm.on_client_eof();
+                            break;
                         }
                         let actions = fsm.on_transport_closed(&format!("exit status {code}"));
                         execute_actions(
@@ -414,18 +413,26 @@ async fn run_stdio_or_acp(globals: &GlobalOpts, args: AcpArgs) -> Result<ExitCod
                             &mut fsm,
                             &mut active,
                             &mut sandbox_framer,
-                            &transport_spec,
-                            client.as_ref(),
-                            &globals.tenant,
-                            &args.sandbox,
-                            &command,
-                            &guest_cwd,
-                            &args.env,
+                            &exec_ctx,
                         ).await;
                     }
                     Some(TransportEvent::Closed(reason)) => {
+                        if let Ok(Some(line)) = sandbox_framer.finish() {
+                            let actions = fsm.on_sandbox_line(&line, unix_now_ms());
+                            execute_actions(
+                                actions,
+                                &mut fsm,
+                                &mut active,
+                                &mut sandbox_framer,
+                                &exec_ctx,
+                            ).await;
+                        }
                         if let Some(conn) = active.take() {
                             conn.shutdown();
+                        }
+                        if stdin_closed {
+                            let _ = fsm.on_client_eof();
+                            break;
                         }
                         let actions = fsm.on_transport_closed(&reason);
                         execute_actions(
@@ -433,18 +440,16 @@ async fn run_stdio_or_acp(globals: &GlobalOpts, args: AcpArgs) -> Result<ExitCod
                             &mut fsm,
                             &mut active,
                             &mut sandbox_framer,
-                            &transport_spec,
-                            client.as_ref(),
-                            &globals.tenant,
-                            &args.sandbox,
-                            &command,
-                            &guest_cwd,
-                            &args.env,
+                            &exec_ctx,
                         ).await;
                     }
                     None => {
                         if let Some(conn) = active.take() {
                             conn.shutdown();
+                        }
+                        if stdin_closed {
+                            let _ = fsm.on_client_eof();
+                            break;
                         }
                         let actions = fsm.on_transport_closed("stream eof");
                         execute_actions(
@@ -452,18 +457,26 @@ async fn run_stdio_or_acp(globals: &GlobalOpts, args: AcpArgs) -> Result<ExitCod
                             &mut fsm,
                             &mut active,
                             &mut sandbox_framer,
-                            &transport_spec,
-                            client.as_ref(),
-                            &globals.tenant,
-                            &args.sandbox,
-                            &command,
-                            &guest_cwd,
-                            &args.env,
+                            &exec_ctx,
                         ).await;
                     }
                 }
             }
             _ = tick.tick() => {
+                if stdin_closed {
+                    if eof_drain_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                        let actions = fsm.on_client_eof();
+                        execute_actions(
+                            actions,
+                            &mut fsm,
+                            &mut active,
+                            &mut sandbox_framer,
+                            &exec_ctx,
+                        ).await;
+                        break;
+                    }
+                    continue;
+                }
                 let actions = fsm.on_tick(unix_now_ms());
                 if !actions.is_empty() {
                     execute_actions(
@@ -471,13 +484,7 @@ async fn run_stdio_or_acp(globals: &GlobalOpts, args: AcpArgs) -> Result<ExitCod
                         &mut fsm,
                         &mut active,
                         &mut sandbox_framer,
-                        &transport_spec,
-                        client.as_ref(),
-                        &globals.tenant,
-                        &args.sandbox,
-                        &command,
-                        &guest_cwd,
-                        &args.env,
+                        &exec_ctx,
                     ).await;
                 }
             }
@@ -631,19 +638,20 @@ where
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct AcpExecCtx<'a> {
+    globals: &'a GlobalOpts,
+    args: &'a AcpArgs,
+    api: Option<&'a ApiClient>,
+    command: &'a [String],
+    guest_cwd: &'a str,
+}
+
 async fn execute_actions(
     initial: Vec<AcpAction>,
     fsm: &mut AcpSessionFsm,
     active: &mut Option<ActiveTransport>,
     sandbox_framer: &mut AcpLineFramer,
-    transport_spec: &ResolvedTransport,
-    api: Option<&ApiClient>,
-    tenant: &str,
-    sandbox: &str,
-    command: &[String],
-    guest_cwd: &str,
-    extra_env: &BTreeMap<String, String>,
+    ctx: &AcpExecCtx<'_>,
 ) {
     let mut queue = std::collections::VecDeque::from(initial);
     while let Some(action) = queue.pop_front() {
@@ -676,8 +684,9 @@ async fn execute_actions(
                 *sandbox_framer = AcpLineFramer::default();
             }
             AcpAction::PauseSandbox => {
-                if let Some(client) = api
-                    && let Err(err) = pause_sandbox_for_idle(client, tenant, sandbox).await
+                if let Some(client) = ctx.api
+                    && let Err(err) =
+                        pause_sandbox_for_idle(client, &ctx.globals.tenant, &ctx.args.sandbox).await
                 {
                     eprintln!("[mabox acp] idle pause warning: {err}");
                 }
@@ -687,16 +696,36 @@ async fn execute_actions(
                     queue.extend(fsm.on_transport_connected());
                     continue;
                 }
-                if let Some(client) = api
-                    && let Err(err) = ensure_sandbox_running(client, tenant, sandbox).await
+                if let Some(client) = ctx.api
+                    && let Err(err) =
+                        ensure_sandbox_running(client, &ctx.globals.tenant, &ctx.args.sandbox).await
                 {
-                    eprintln!("[mabox acp] failed to wake sandbox {sandbox}: {err}");
+                    eprintln!(
+                        "[mabox acp] failed to wake sandbox {}: {err}",
+                        ctx.args.sandbox
+                    );
                     queue.extend(fsm.on_transport_closed(&err));
                     continue;
                 }
+                // Re-resolve transport AFTER wake/resume so local Apple VZ / Firecracker
+                // sandboxes pick up their fresh vsock_socket_path from vm-config.json.
+                let transport_spec = match resolve_transport(ctx.globals, ctx.args) {
+                    Ok(spec) => spec,
+                    Err(err) => {
+                        eprintln!("[mabox acp] transport resolve error: {err}");
+                        queue.extend(fsm.on_transport_closed(&err));
+                        continue;
+                    }
+                };
                 *sandbox_framer = AcpLineFramer::default();
-                match open_transport(transport_spec, sandbox, command, Some(guest_cwd), extra_env)
-                    .await
+                match open_transport(
+                    &transport_spec,
+                    &ctx.args.sandbox,
+                    ctx.command,
+                    Some(ctx.guest_cwd),
+                    &ctx.args.env,
+                )
+                .await
                 {
                     Ok(conn) => {
                         *active = Some(conn);

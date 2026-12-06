@@ -632,11 +632,23 @@ impl PendingOpenGuard {
                     }
                 }
                 EdgeStreamOpenEffect::SendRst => {
-                    let _ = self.outbound_tx.try_send(MuxFrame {
+                    let rst = MuxFrame {
                         frame_type: FRAME_RST,
                         stream_id: self.stream_id,
                         payload: Bytes::new(),
-                    });
+                    };
+                    if let Err(mpsc::error::TrySendError::Full(rst)) =
+                        self.outbound_tx.try_send(rst)
+                        && let Ok(handle) = tokio::runtime::Handle::try_current()
+                    {
+                        // Under channel backpressure, never silently drop FRAME_RST on
+                        // cancellation: deliver asynchronously so the worker releases its
+                        // stream slot and replica concurrency permit cleanly (`INV-S8`).
+                        let tx = self.outbound_tx.clone();
+                        handle.spawn(async move {
+                            let _ = timeout(Duration::from_secs(2), tx.send(rst)).await;
+                        });
+                    }
                 }
             }
         }
@@ -689,6 +701,18 @@ impl EdgeNodeSession {
     #[must_use]
     pub fn streams_opened_total(&self) -> u64 {
         self.streams_opened_total.load(Ordering::Relaxed)
+    }
+
+    /// Number of currently tracked active stream slots on this edge session.
+    #[must_use]
+    pub fn active_streams_len(&self) -> usize {
+        self.streams.pin().len()
+    }
+
+    /// Number of currently tracked in-flight `FRAME_OPEN` handshakes on this edge session.
+    #[must_use]
+    pub fn pending_opens_len(&self) -> usize {
+        self.pending_opens.pin().len()
     }
 
     /// Opens a new multiplexed stream targeting `(sandbox_id, guest_port)` on this worker.
@@ -3132,6 +3156,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn cancel_safety_open_stream_dropped_at_every_poll_leaves_zero_leaked_state() {
         use std::future::Future;
         use std::pin::Pin;
@@ -3213,8 +3238,30 @@ mod tests {
                     "future must be cancelled at poll {max_polls}"
                 );
 
-                // Drain outbound channel so Drop-guard RST does not mask assertions.
-                while outbound_rx.try_recv().is_ok() {}
+                // Drain outbound channel: when FRAME_OPEN filled the 1-slot channel before
+                // cancellation (`!fill_channel && max_polls >= 1`), the backpressure fallback
+                // MUST still deliver FRAME_RST once space opens so the worker never leaks permits!
+                let mut saw_open = false;
+                let mut saw_rst = false;
+                while let Ok(frame) = outbound_rx.try_recv() {
+                    if frame.frame_type == FRAME_OPEN {
+                        saw_open = true;
+                    } else if frame.frame_type == FRAME_RST {
+                        saw_rst = true;
+                    }
+                }
+                if saw_open && !saw_rst {
+                    if let Ok(Some(frame)) =
+                        timeout(Duration::from_millis(200), outbound_rx.recv()).await
+                        && frame.frame_type == FRAME_RST
+                    {
+                        saw_rst = true;
+                    }
+                    assert!(
+                        saw_rst,
+                        "cancelled open_stream after FRAME_OPEN under full channel MUST deliver FRAME_RST (polls={max_polls})"
+                    );
+                }
 
                 assert_eq!(
                     session.pending_opens.pin().len(),

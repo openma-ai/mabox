@@ -22,12 +22,15 @@ use mabox_core::fsm::policy::{CheckpointDagEvent, CheckpointDagFsm, CheckpointDa
 use mabox_core::fsm::tunnel::{TunnelReplicaEvent, TunnelReplicaFsm, TunnelReplicaState};
 use mabox_oci::{OciImageRef, base64_decode, base64_encode};
 use mabox_protocol::{read_frame_opt, read_pty_frame_opt, read_vfs_vsock_frame_opt};
+use mabox_proxy::edge_proxy::{decode_http_chunked_body, parse_transfer_encoding_chunked};
 use mabox_proxy::preview_token::{
     PREVIEW_SCOPE, PreviewTokenClaims, sign_preview_token, verify_agent_token, verify_preview_token,
 };
 use mabox_proxy::{EgressProxyPolicy, is_blocked_ip};
 use mabox_storage::dormant::normalize_dormant_segments;
-use mabox_storage::peer::normalize_peer_url;
+use mabox_storage::peer::{
+    decode_peer_chunked_body_bytes, normalize_peer_url, parse_peer_http_response_head_bytes,
+};
 use mabox_storage::{Digest, parse_cas_ref};
 use mabox_vfs::oci_backend::{normalize_oci_sub_path, parse_estargz_footer};
 use mabox_vfs::s3_backend::{infer_region_from_host, resolve_use_path_style};
@@ -50,6 +53,7 @@ fn bolero_protocol_wire_decoders_never_panic_on_arbitrary_bytes() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn bolero_proxy_ssrf_and_token_parsers_fail_closed() {
     bolero::check!().for_each(|bytes: &[u8]| {
         // 1. Arbitrary IPv4 & IPv6 SSRF checks must never panic and must block metadata/loopback.
@@ -77,8 +81,10 @@ fn bolero_proxy_ssrf_and_token_parsers_fail_closed() {
             }
         }
 
-        // 2. Arbitrary strings passed to token verifiers and host allowlist must never panic.
+        // 2. Arbitrary strings passed to token verifiers, HTTP framing parsers, and host allowlist must never panic.
+        let _ = decode_http_chunked_body(bytes);
         if let Ok(raw) = std::str::from_utf8(bytes) {
+            let _ = parse_transfer_encoding_chunked(raw);
             let _ = verify_preview_token(
                 "unit-secret-key",
                 raw,
@@ -146,13 +152,29 @@ fn bolero_proxy_ssrf_and_token_parsers_fail_closed() {
         )
         .is_err()
     );
+
+    // Explicit HTTP smuggling & overflow regression corpus (Bugs #1 & #2).
+    assert!(decode_http_chunked_body(b"ffffffffffffffff\r\n").is_err());
+    assert!(decode_http_chunked_body(b"4\r\nabcdZZ0\r\n\r\n").is_err());
+    assert!(decode_http_chunked_body(b"4\r\nabcd\r\n").is_err());
+    assert_eq!(
+        decode_http_chunked_body(b"4\r\nabcd\r\n0\r\n\r\n").expect("valid chunked"),
+        b"abcd"
+    );
+    assert_eq!(parse_transfer_encoding_chunked("chunked"), Ok(true));
+    assert_eq!(parse_transfer_encoding_chunked(" CHUNKED "), Ok(true));
+    assert!(parse_transfer_encoding_chunked("notchunked").is_err());
+    assert!(parse_transfer_encoding_chunked("chunked, gzip").is_err());
+    assert!(parse_transfer_encoding_chunked("gzip").is_err());
 }
 
 #[test]
 fn bolero_oci_and_vfs_and_storage_parsers_never_panic_or_allow_traversal() {
     bolero::check!().for_each(|bytes: &[u8]| {
-        // 1. eStargz footer parser must never panic on arbitrary bytes.
+        // 1. eStargz footer & peer HTTP response/chunked parsers must never panic on arbitrary bytes.
         let _ = parse_estargz_footer(bytes);
+        let _ = parse_peer_http_response_head_bytes(bytes);
+        let _ = decode_peer_chunked_body_bytes(bytes, Some(64 * 1024));
 
         // 2. Base64 encode/decode round-trip & untrusted input safety.
         let encoded = base64_encode(bytes);
@@ -195,6 +217,31 @@ fn bolero_oci_and_vfs_and_storage_parsers_never_panic_or_allow_traversal() {
             let _ = resolve_use_path_style(mabox_control::ObjectStoreAddressingStyle::Auto, raw);
         }
     });
+
+    // Explicit peer HTTP smuggling & framing regression corpus (Bug #5).
+    assert!(
+        parse_peer_http_response_head_bytes(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nContent-Length: 8\r\n\r\n"
+        )
+        .is_err()
+    );
+    assert!(
+        parse_peer_http_response_head_bytes(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n"
+        )
+        .is_err()
+    );
+    assert!(
+        parse_peer_http_response_head_bytes(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: notchunked\r\n\r\n"
+        )
+        .is_err()
+    );
+    assert_eq!(
+        parse_peer_http_response_head_bytes(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n")
+            .expect("valid peer head"),
+        (200, Some(4), false)
+    );
 }
 
 #[test]

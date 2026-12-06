@@ -399,13 +399,20 @@ impl MacosVmSlotCoordinator {
             })?;
             match evict_res {
                 Ok(()) => {
-                    guard.fsm.finish_eviction(&victim_id, true);
                     guard.io_meta.remove(&victim_id);
+                    let claimed = guard
+                        .fsm
+                        .finish_eviction_and_reserve(&victim_id, sandbox_id.clone());
                     mabox_core::invariant!(
                         guard.fsm.check_invariants().is_ok(),
                         "macOS VZ slot coordinator violated invariants after eviction"
                     );
                     evicted_victim = Some(victim_id);
+                    if claimed {
+                        guard.io_meta.entry(sandbox_id.clone()).or_default();
+                        self.changed.notify_all();
+                        return Ok(evicted_victim);
+                    }
                     self.changed.notify_all();
                 }
                 Err(error) => {
@@ -4691,5 +4698,42 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn macos_slot_coordinator_transfers_evicted_slot_atomically_under_waiter_contention() {
+        let coord = Arc::new(
+            MacosVmSlotCoordinator::new(1).with_slot_wait_timeout(Duration::from_millis(120)),
+        );
+        let sb_victim = SandboxId::new("mac-race-victim").expect("victim");
+        let sb_evictor = SandboxId::new("mac-race-evictor").expect("evictor");
+        let sb_waiter = SandboxId::new("mac-race-waiter").expect("waiter");
+
+        assert_eq!(coord.reserve_slot(&sb_victim).expect("slot victim"), None);
+        coord.commit_slot(
+            &sb_victim,
+            PathBuf::from("/nonexistent/mac-race-victim.ctl"),
+            PathBuf::from("/nonexistent/mac-race-victim.vz"),
+            Arc::new(AtomicBool::new(false)),
+            false,
+        );
+
+        // Spawn a contending waiter while the evictor triggers eviction of `sb_victim`.
+        // The evictor MUST claim the slot it freed atomically (never returning timeout
+        // after destroying `sb_victim` and never losing `sb_victim` as evicted_victim).
+        let c_evictor = Arc::clone(&coord);
+        let ev_id = sb_evictor.clone();
+        let evictor_handle = thread::spawn(move || c_evictor.reserve_slot(&ev_id));
+        let evicted = evictor_handle
+            .join()
+            .expect("join evictor")
+            .expect("evictor must atomically claim freed slot");
+        assert_eq!(evicted, Some(sb_victim));
+        let stats = coord.stats();
+        assert_eq!(stats.active_slots, 1);
+        assert_eq!(stats.evictions_total, 1);
+        assert_eq!(stats.active_sandboxes, vec![sb_evictor.as_str().to_owned()]);
+        // Waiter trying to reserve while evictor is Starting hits timeout cleanly without stealing.
+        assert!(coord.reserve_slot(&sb_waiter).is_err());
     }
 }

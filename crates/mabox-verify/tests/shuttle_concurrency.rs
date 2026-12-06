@@ -15,7 +15,9 @@ use mabox_core::fsm::guest_vfs::{
     GuestVfsBridgeEvent, GuestVfsBridgeFsm, GuestVfsBridgeState, GuestVfsFenceDecision,
     evaluate_guest_vfs_fence,
 };
+use mabox_core::fsm::node::{CompletedOpCacheState, VzReserveDecision, VzSlotTableState};
 use mabox_core::fsm::tunnel::{TunnelReplicaEvent, TunnelReplicaFsm, TunnelReplicaState};
+use mabox_core::fsm::vfs::TenantChunkLruState;
 use shuttle::sync::Mutex;
 use shuttle::thread;
 
@@ -217,6 +219,107 @@ fn shuttle_concurrent_tunnel_open_cancel_and_drain_never_overshoots_or_leaks() {
             *guard = finished.state;
             TunnelReplicaFsm::check_invariants(&guard).unwrap();
             assert_eq!(guard.in_flight_count(), 0);
+        },
+        200,
+    );
+}
+
+#[test]
+fn shuttle_concurrent_vz_slot_coordinator_preserves_cap_and_atomic_eviction_transfer() {
+    shuttle::check_random(
+        || {
+            let table = Arc::new(Mutex::new(VzSlotTableState::<u8>::new(2)));
+            let mut handles = Vec::new();
+            for sb_id in 1..=4_u8 {
+                let tbl = Arc::clone(&table);
+                handles.push(thread::spawn(move || {
+                    let decision = {
+                        let mut guard = tbl.lock().unwrap();
+                        let d = guard.reserve_step(sb_id);
+                        guard.check_invariants().unwrap();
+                        d
+                    };
+                    match decision {
+                        VzReserveDecision::AllocatedFreeSlot
+                        | VzReserveDecision::ReusedExisting => {
+                            let mut guard = tbl.lock().unwrap();
+                            guard.commit_slot(sb_id, false);
+                            guard.check_invariants().unwrap();
+                            if guard.acquire_exec(&sb_id).is_ok() {
+                                guard.check_invariants().unwrap();
+                                drop(guard);
+                                let mut guard2 = tbl.lock().unwrap();
+                                let _ = guard2.release_exec(&sb_id);
+                                guard2.check_invariants().unwrap();
+                            }
+                        }
+                        VzReserveDecision::EvictVictim(victim) => {
+                            // Simulates I/O freeze/save/stop outside the lock, followed by
+                            // atomic `finish_eviction_and_reserve` under one mutex (Bug #3 fix).
+                            let claimed = {
+                                let mut guard = tbl.lock().unwrap();
+                                let ok = guard.finish_eviction_and_reserve(&victim, sb_id);
+                                guard.check_invariants().unwrap();
+                                ok
+                            };
+                            if claimed {
+                                let mut guard = tbl.lock().unwrap();
+                                guard.commit_slot(sb_id, true);
+                                guard.check_invariants().unwrap();
+                            }
+                        }
+                        VzReserveDecision::AllSlotsBusy => {}
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+            let guard = table.lock().unwrap();
+            guard.check_invariants().unwrap();
+            assert!(guard.active.len() <= 2);
+        },
+        200,
+    );
+}
+
+#[test]
+fn shuttle_concurrent_vfs_lru_and_completed_op_cache_preserve_bijection() {
+    shuttle::check_random(
+        || {
+            let lru = Arc::new(Mutex::new(TenantChunkLruState::<u8>::new(12)));
+            let ops = Arc::new(Mutex::new(CompletedOpCacheState::<u8>::new(3)));
+            let mut handles = Vec::new();
+            for tid in 1..=4_u8 {
+                let lru = Arc::clone(&lru);
+                let ops = Arc::clone(&ops);
+                handles.push(thread::spawn(move || {
+                    for round in 0..3_u8 {
+                        let key = 1 + ((tid + round) % 4);
+                        {
+                            let mut g = lru.lock().unwrap();
+                            let _ = g.put(key, 5);
+                            g.check_invariants().unwrap();
+                            let _ = g.touch(&key);
+                            g.check_invariants().unwrap();
+                            if round == 2 {
+                                let _ = g.remove(&key);
+                                g.check_invariants().unwrap();
+                            }
+                        }
+                        {
+                            let mut o = ops.lock().unwrap();
+                            let _ = o.insert(tid * 10 + round);
+                            o.check_invariants().unwrap();
+                        }
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+            lru.lock().unwrap().check_invariants().unwrap();
+            ops.lock().unwrap().check_invariants().unwrap();
         },
         200,
     );

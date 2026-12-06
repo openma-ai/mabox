@@ -2418,7 +2418,7 @@ where
         )));
     }
 
-    let mut body = Vec::with_capacity(expected_len);
+    let mut body = Vec::with_capacity(expected_len.min(64 * 1024));
     let take_from_buf = buf.len().min(expected_len);
     body.extend_from_slice(&buf.split_to(take_from_buf));
 

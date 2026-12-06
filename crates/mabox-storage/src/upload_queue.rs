@@ -412,18 +412,24 @@ impl CheckpointUploadManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         prune_expired_reservations(&mut guard, now);
         if guard.shutdown {
+            consume_reservation(&mut guard, upload.estimated_bytes);
+            self.inner.space_cv.notify_all();
             let reason = "checkpoint upload manager is shut down".to_owned();
             guard.failed_outcomes.insert(key, reason.clone());
             self.inner.done_cv.notify_all();
             return Err(StorageError::Backend(reason));
         }
         if !guard.has_workers {
+            consume_reservation(&mut guard, upload.estimated_bytes);
+            self.inner.space_cv.notify_all();
             let reason = "checkpoint upload manager has no live worker threads".to_owned();
             guard.failed_outcomes.insert(key, reason.clone());
             self.inner.done_cv.notify_all();
             return Err(StorageError::Backend(reason));
         }
         if guard.active.contains_key(&key) {
+            consume_reservation(&mut guard, upload.estimated_bytes);
+            self.inner.space_cv.notify_all();
             return Ok(());
         }
         consume_reservation(&mut guard, upload.estimated_bytes);
@@ -1170,5 +1176,70 @@ mod tests {
                 .wait_for_checkpoint("sb-after", "cp-after", Duration::from_secs(1))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn duplicate_coalesced_try_enqueue_consumes_admission_reservation() {
+        let dir = TempDir::new("dup-reservation");
+        // Gate the worker so the first upload stays active while a duplicate admission arrives.
+        let remote = Arc::new(GatedFlakyBackend::new(&dir.0, 0, false));
+        let store = LayerStore::with_backend(
+            dir.0.join("local"),
+            LayerStoreConfig::default(),
+            Arc::clone(&remote) as Arc<dyn ArtifactBackend>,
+        );
+        let (base_p, rw_p, snap_p, mem_p) = write_fixture_files(&dir.0, "dup");
+        let base_blob = store.put_file(&base_p).expect("put base");
+        let local = store
+            .commit_checkpoint_local(
+                "sb-dup",
+                "cp-dup",
+                &base_blob.digest,
+                &rw_p,
+                &snap_p,
+                &mem_p,
+            )
+            .expect("commit local");
+        let mut upload = local.pending_upload.expect("pending upload");
+        upload.estimated_bytes = 2000;
+
+        let manager = CheckpointUploadManager::new(
+            store,
+            CheckpointUploadConfig {
+                max_inflight: 1,
+                max_pending_bytes: 5000,
+                retry_base_delay: Duration::from_millis(5),
+                retry_max_delay: Duration::from_millis(20),
+                max_attempts: 2,
+            },
+        );
+
+        manager
+            .admit_or_wait(2000, Duration::from_millis(100))
+            .expect("first admit");
+        manager.try_enqueue(upload.clone()).expect("first enqueue");
+        // Wait until worker is genuinely blocked in `publish_checkpoint` so key stays active.
+        for _ in 0..100 {
+            if remote.entered_publish.load(Ordering::Acquire) > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(manager.is_pending("sb-dup", "cp-dup"));
+
+        // Second caller admits 2000 bytes then coalesces on the already-active key.
+        // Without consuming the reservation on coalesce, `reserved_bytes` stays leaked at 2000,
+        // causing a third admission of 2500 bytes (2000 active + 0 reserved + 2500 <= 5000) to block!
+        manager
+            .admit_or_wait(2000, Duration::from_millis(100))
+            .expect("second admit");
+        manager
+            .try_enqueue(upload)
+            .expect("duplicate coalesce must succeed");
+
+        let admit_third = manager.admit_or_wait(2500, Duration::from_millis(100));
+        remote.open_gate();
+        manager.shutdown();
+        admit_third.expect("coalesced duplicate enqueue must release its admission reservation");
     }
 }

@@ -189,6 +189,40 @@ impl<Id: Clone + Ord> VzSlotTableState<Id> {
         }
     }
 
+    /// Atomically completes a successful eviction AND claims the freed slot for
+    /// `new_id` under one critical section so no concurrent waiter can steal the
+    /// slot between `finish_eviction` and `reserve_step`.
+    ///
+    /// Returns `true` iff `new_id` now holds a `Starting` slot; returns `false`
+    /// only if `victim_id` was already released concurrently and all physical
+    /// slots remain occupied (caller retries/waits).
+    pub fn finish_eviction_and_reserve(&mut self, victim_id: &Id, new_id: Id) -> bool {
+        self.finish_eviction(victim_id, true);
+        if let Some(existing) = self.active.get_mut(&new_id) {
+            if existing.phase == VzSlotPhase::Evicting {
+                return false;
+            }
+            self.next_seq = self.next_seq.saturating_add(1);
+            existing.last_used_seq = self.next_seq;
+            existing.phase = VzSlotPhase::Starting;
+            return true;
+        }
+        if self.active.len() < self.max_active_slots {
+            self.next_seq = self.next_seq.saturating_add(1);
+            let seq = self.next_seq;
+            self.active.insert(
+                new_id,
+                VzSlotEntry {
+                    phase: VzSlotPhase::Starting,
+                    last_used_seq: seq,
+                    in_flight_execs: 0,
+                },
+            );
+            return true;
+        }
+        false
+    }
+
     /// Commits a booted/swapped-in slot to `Resident`.
     pub fn commit_slot(&mut self, id: Id, is_swap_in: bool) {
         self.next_seq = self.next_seq.saturating_add(1);
@@ -965,6 +999,31 @@ mod tests {
             VzSlotCoordinatorFsm::check_invariants(&evict_busy),
             Err("NeverEvictSlotWithInFlightExec")
         );
+
+        // Atomic finish_eviction_and_reserve covers free-slot claim, reuse, evicting-target reject, and full-table fallback.
+        let mut atomic = VzSlotTableState::<u8>::new(1);
+        assert_eq!(atomic.reserve_step(1), VzReserveDecision::AllocatedFreeSlot);
+        atomic.commit_slot(1, false);
+        assert_eq!(atomic.reserve_step(2), VzReserveDecision::EvictVictim(1));
+        assert!(atomic.finish_eviction_and_reserve(&1, 2));
+        assert_eq!(atomic.evictions_total, 1);
+        assert!(!atomic.active.contains_key(&1));
+        assert_eq!(atomic.active[&2].phase, VzSlotPhase::Starting);
+        assert_eq!(atomic.active[&2].last_used_seq, atomic.next_seq);
+        assert!(atomic.check_invariants().is_ok());
+
+        // Reusing an existing non-evicting slot when victim already vanished.
+        atomic.commit_slot(2, false);
+        let prev_seq = atomic.active[&2].last_used_seq;
+        assert!(atomic.finish_eviction_and_reserve(&99, 2));
+        assert_eq!(atomic.active[&2].phase, VzSlotPhase::Starting);
+        assert!(atomic.active[&2].last_used_seq > prev_seq);
+
+        // Rejects reusing a target currently Evicting, and returns false if table stays full.
+        atomic.commit_slot(2, false);
+        assert_eq!(atomic.reserve_step(3), VzReserveDecision::EvictVictim(2));
+        assert!(!atomic.finish_eviction_and_reserve(&99, 2));
+        assert!(!atomic.finish_eviction_and_reserve(&99, 3));
     }
 
     #[test]

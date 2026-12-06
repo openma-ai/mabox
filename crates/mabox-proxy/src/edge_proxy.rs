@@ -508,9 +508,38 @@ async fn execute_http_exchange<S: AsyncRead + AsyncWrite + Unpin>(
     Ok((status, body))
 }
 
-fn decode_http_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(raw.len());
-    let mut pos = 0;
+/// Strictly parses an HTTP `Transfer-Encoding` header value per RFC 9112 §6.3,
+/// returning `Ok(true)` only when every comma-separated token is valid and the
+/// sole supported coding is exact `"chunked"`.
+///
+/// # Errors
+///
+/// Returns an error string for unsupported or malformed transfer codings (such
+/// as `"notchunked"`, `"chunked, gzip"`, or empty values).
+pub fn parse_transfer_encoding_chunked(raw: &str) -> Result<bool, &'static str> {
+    let tokens: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if tokens.is_empty() || tokens.iter().any(|t| t.is_empty()) {
+        return Err("empty Transfer-Encoding token");
+    }
+    if tokens.len() == 1 && tokens[0].eq_ignore_ascii_case("chunked") {
+        Ok(true)
+    } else {
+        Err("unsupported Transfer-Encoding value")
+    }
+}
+
+/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body with strict framing,
+/// overflow-safe bounds checks, mandatory chunk-trailing `\r\n`, and mandatory
+/// terminal `0\r\n` terminator.
+///
+/// # Errors
+///
+/// Returns an error string on malformed hex length, integer overflow, missing
+/// chunk `\r\n` delimiter, or truncated stream missing the `0\r\n` terminator.
+pub fn decode_http_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(raw.len().min(64 * 1024));
+    let mut pos = 0_usize;
+    let mut saw_zero_chunk = false;
     while pos < raw.len() {
         let Some(rel_end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
             return Err("malformed chunked response from control plane".to_owned());
@@ -523,15 +552,33 @@ fn decode_http_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
             .trim();
         let size = usize::from_str_radix(size_str, 16)
             .map_err(|err| format!("invalid chunk size {size_str:?}: {err}"))?;
-        pos += rel_end + 2;
+        pos = pos
+            .checked_add(rel_end)
+            .and_then(|v| v.checked_add(2))
+            .ok_or_else(|| "chunked response cursor overflow".to_owned())?;
         if size == 0 {
-            break;
+            saw_zero_chunk = true;
+            // Require at least the final `\r\n` ending trailers (or empty trailer section).
+            if raw[pos..].windows(2).any(|w| w == b"\r\n") {
+                break;
+            }
+            return Err("truncated chunked response missing final CRLF".to_owned());
         }
-        if raw.len().saturating_sub(pos) < size + 2 {
+        let needed = size
+            .checked_add(2)
+            .ok_or_else(|| "chunk size arithmetic overflow".to_owned())?;
+        if raw.len().saturating_sub(pos) < needed {
             return Err("truncated chunked response body from control plane".to_owned());
         }
-        out.extend_from_slice(&raw[pos..pos + size]);
-        pos += size + 2;
+        let end_data = pos + size;
+        if &raw[end_data..end_data + 2] != b"\r\n" {
+            return Err("missing CRLF after chunk payload".to_owned());
+        }
+        out.extend_from_slice(&raw[pos..end_data]);
+        pos = end_data + 2;
+    }
+    if !saw_zero_chunk {
+        return Err("truncated chunked response missing terminal zero chunk".to_owned());
     }
     Ok(out)
 }
@@ -1614,9 +1661,13 @@ async fn handle_public_connection(
                 invalid_framing = true;
             }
         } else if hdr.name.eq_ignore_ascii_case("transfer-encoding") {
+            if has_transfer_encoding {
+                invalid_framing = true;
+            }
             has_transfer_encoding = true;
-            if val.to_ascii_lowercase().contains("chunked") {
-                is_chunked = true;
+            match parse_transfer_encoding_chunked(&val) {
+                Ok(true) => is_chunked = true,
+                Ok(false) | Err(_) => invalid_framing = true,
             }
         } else if hdr.name.eq_ignore_ascii_case("upgrade") && val.eq_ignore_ascii_case("websocket")
         {
@@ -4370,5 +4421,20 @@ mod tests {
         assert!(report.deregistered);
         let tokens = resolver.deregister_tokens.lock().expect("lock");
         assert_eq!(tokens.as_slice(), &[Some("control-edge-tok".to_owned())]);
+    }
+
+    #[test]
+    fn decode_http_chunked_body_rejects_overflow_corrupt_crlf_and_truncation() {
+        // Bug #1a: usize::MAX chunk size must NOT overflow `size + 2`.
+        assert!(decode_http_chunked_body(b"ffffffffffffffff\r\n").is_err());
+        // Bug #1b: corrupt non-CRLF chunk terminator must be rejected.
+        assert!(decode_http_chunked_body(b"4\r\nabcdZZ0\r\n\r\n").is_err());
+        // Bug #1c: missing terminal 0\r\n\r\n chunk must be rejected, not silently truncated.
+        assert!(decode_http_chunked_body(b"4\r\nabcd\r\n").is_err());
+        // Valid chunked body still decodes cleanly.
+        assert_eq!(
+            decode_http_chunked_body(b"4\r\nabcd\r\n0\r\n\r\n").expect("valid"),
+            b"abcd"
+        );
     }
 }

@@ -18,7 +18,7 @@
 //!    left behind by a crash are immediately pinned and re-enqueued so zero
 //!    local commits are lost before reaching object storage.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -29,6 +29,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mabox_core::fsm::PureStateMachine;
+use mabox_core::fsm::checkpoint::{
+    UploadAttemptOutcome, UploadEnqueueDecision, UploadQueueState, UploadRetryDecision,
+    evaluate_upload_attempt,
+};
 use mabox_core::fsm::workspace::{
     OciContainmentEffect, OciContainmentEvent, OciContainmentState, OciPathContainmentFsm,
     OciPathStep,
@@ -62,15 +66,23 @@ pub struct AsyncCasStats {
     pub pending: usize,
 }
 
-#[derive(Default)]
 struct WritebackQueue {
-    queue: VecDeque<PendingEngineUpload>,
-    in_flight: HashSet<String>,
-    active_uploads: usize,
+    /// Authoritative pure Sans-I/O upload queue FSM (`UploadQueueState`).
+    fsm: UploadQueueState<String>,
+    payloads: BTreeMap<String, PendingEngineUpload>,
     committed_local: u64,
-    uploaded_remote: u64,
-    upload_failures: u64,
-    shutdown: bool,
+}
+
+impl Default for WritebackQueue {
+    fn default() -> Self {
+        let mut fsm = UploadQueueState::new(0, 0);
+        fsm.set_workers_alive(true);
+        Self {
+            fsm,
+            payloads: BTreeMap::new(),
+            committed_local: 0,
+        }
+    }
 }
 
 struct WritebackInner {
@@ -126,9 +138,11 @@ impl AsyncCasWriteback {
             let mut guard = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
             for entry in replayed {
                 if let Ok(digest) = Digest::parse(&entry.digest) {
-                    if guard.in_flight.insert(entry.digest.clone()) {
+                    if guard.fsm.enqueue(0, entry.digest.clone(), 0)
+                        == UploadEnqueueDecision::Enqueued
+                    {
                         inner.storage.pin_upload_digests(&[digest]);
-                        guard.queue.push_back(entry);
+                        guard.payloads.insert(entry.digest.clone(), entry);
                     }
                 } else {
                     Self::remove_wal_file(&inner.wal_dir, &entry.digest);
@@ -141,6 +155,10 @@ impl AsyncCasWriteback {
             .name("mabox-engine-cas-wb".to_owned())
             .spawn(move || Self::worker_loop(&worker_inner))
             .ok();
+        if handle.is_none() {
+            let mut guard = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.fsm.set_workers_alive(false);
+        }
 
         Self {
             inner,
@@ -170,9 +188,9 @@ impl AsyncCasWriteback {
             .unwrap_or_else(PoisonError::into_inner);
         AsyncCasStats {
             committed_local: guard.committed_local,
-            uploaded_remote: guard.uploaded_remote,
-            upload_failures: guard.upload_failures,
-            pending: guard.in_flight.len(),
+            uploaded_remote: guard.fsm.uploaded_ok,
+            upload_failures: guard.fsm.uploaded_failed,
+            pending: guard.fsm.active_count(),
         }
     }
 
@@ -184,8 +202,8 @@ impl AsyncCasWriteback {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .in_flight
-            .len()
+            .fsm
+            .active_count()
     }
 
     /// Commits a regular file locally into CAS immediately and schedules remote
@@ -213,21 +231,32 @@ impl AsyncCasWriteback {
 
         if self.inner.storage.has_remote() {
             let digest_hex = digest.as_str().to_owned();
-            if guard.in_flight.insert(digest_hex.clone()) {
+            if !guard.fsm.is_active(&digest_hex) {
+                if guard.fsm.is_shutdown() {
+                    return Err("async CAS writeback is shut down".to_owned());
+                }
                 let entry = PendingEngineUpload {
-                    digest: digest_hex,
+                    digest: digest_hex.clone(),
                     label: label.to_owned(),
                     enqueued_unix_ms: unix_now_ms(),
                 };
-                if let Err(err) = Self::write_wal_file(&self.inner.wal_dir, &entry) {
-                    guard.in_flight.remove(&entry.digest);
-                    return Err(err);
+                Self::write_wal_file(&self.inner.wal_dir, &entry)?;
+                match guard.fsm.enqueue(0, digest_hex.clone(), 0) {
+                    UploadEnqueueDecision::Enqueued => {
+                        self.inner
+                            .storage
+                            .pin_upload_digests(std::slice::from_ref(&digest));
+                        guard.payloads.insert(digest_hex, entry);
+                        self.inner.cv.notify_one();
+                    }
+                    UploadEnqueueDecision::CoalescedDuplicate => {}
+                    UploadEnqueueDecision::RejectedShutdown => {
+                        return Err("async CAS writeback is shut down".to_owned());
+                    }
+                    UploadEnqueueDecision::RejectedNoWorkers => {
+                        return Err("async CAS writeback has no live worker thread".to_owned());
+                    }
                 }
-                self.inner
-                    .storage
-                    .pin_upload_digests(std::slice::from_ref(&digest));
-                guard.queue.push_back(entry);
-                self.inner.cv.notify_one();
             }
         }
         Ok(digest)
@@ -291,7 +320,7 @@ impl AsyncCasWriteback {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        while !guard.in_flight.is_empty() || guard.active_uploads > 0 {
+        while !guard.fsm.is_drained() {
             let now = Instant::now();
             if now >= deadline {
                 return false;
@@ -303,7 +332,7 @@ impl AsyncCasWriteback {
                 .wait_timeout(guard, remaining)
                 .unwrap_or_else(PoisonError::into_inner);
             guard = next_guard;
-            if wait_res.timed_out() && (!guard.in_flight.is_empty() || guard.active_uploads > 0) {
+            if wait_res.timed_out() && !guard.fsm.is_drained() {
                 return false;
             }
         }
@@ -318,7 +347,7 @@ impl AsyncCasWriteback {
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            guard.shutdown = true;
+            guard.fsm.request_shutdown();
             self.inner.cv.notify_all();
         }
         if let Some(handle) = self
@@ -335,34 +364,30 @@ impl AsyncCasWriteback {
         loop {
             let next_entry = {
                 let mut guard = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
-                while guard.queue.is_empty() && !guard.shutdown {
+                while guard.fsm.queued.is_empty() && !guard.fsm.is_shutdown() {
                     guard = inner.cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
                 }
-                if guard.shutdown && guard.queue.is_empty() {
+                if guard.fsm.is_shutdown() && guard.fsm.queued.is_empty() {
                     return;
                 }
-                let entry = guard.queue.pop_front();
-                if entry.is_some() {
-                    guard.active_uploads = guard.active_uploads.saturating_add(1);
-                }
+                let Some(digest) = guard.fsm.claim_next() else {
+                    continue;
+                };
+                let Some(entry) = guard.payloads.remove(&digest) else {
+                    let _ = guard.fsm.complete(&digest, false, None);
+                    if guard.fsm.is_drained() {
+                        inner.cv.notify_all();
+                    }
+                    continue;
+                };
                 entry
             };
 
-            let Some(entry) = next_entry else {
-                continue;
-            };
-
-            let uploaded_ok = Self::process_one(inner, &entry);
+            let uploaded_ok = Self::process_one(inner, &next_entry);
 
             let mut guard = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.active_uploads = guard.active_uploads.saturating_sub(1);
-            guard.in_flight.remove(&entry.digest);
-            if uploaded_ok {
-                guard.uploaded_remote = guard.uploaded_remote.saturating_add(1);
-            } else {
-                guard.upload_failures = guard.upload_failures.saturating_add(1);
-            }
-            if guard.in_flight.is_empty() && guard.active_uploads == 0 {
+            let _ = guard.fsm.complete(&next_entry.digest, uploaded_ok, None);
+            if guard.fsm.is_drained() {
                 inner.cv.notify_all();
             }
         }
@@ -375,6 +400,7 @@ impl AsyncCasWriteback {
         };
 
         let mut backoff = BASE_RETRY_BACKOFF;
+        let max_backoff_ms = u64::try_from(MAX_RETRY_BACKOFF.as_millis()).unwrap_or(u64::MAX);
         for attempt in 1..=inner.max_retries {
             match inner.storage.publish_local_blob_remote(&digest) {
                 Ok(published) => {
@@ -397,17 +423,26 @@ impl AsyncCasWriteback {
                         error = %err,
                         "async engine CAS remote upload failed"
                     );
-                    if attempt < inner.max_retries {
+                    let cur_ms = u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX);
+                    if let UploadRetryDecision::RetryWithNextBackoffMs(next_ms) =
+                        evaluate_upload_attempt(
+                            UploadAttemptOutcome::TransientError,
+                            attempt,
+                            inner.max_retries,
+                            cur_ms,
+                            max_backoff_ms,
+                        )
+                    {
                         let shutdown_now = {
                             let guard = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
-                            if guard.shutdown {
+                            if guard.fsm.is_shutdown() {
                                 true
                             } else {
                                 let (g, _) = inner
                                     .cv
                                     .wait_timeout(guard, backoff)
                                     .unwrap_or_else(PoisonError::into_inner);
-                                g.shutdown
+                                g.fsm.is_shutdown()
                             }
                         };
                         if shutdown_now {
@@ -415,7 +450,7 @@ impl AsyncCasWriteback {
                             inner.storage.unpin_upload_digests(&[digest]);
                             return false;
                         }
-                        backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
+                        backoff = Duration::from_millis(next_ms);
                     }
                 }
             }

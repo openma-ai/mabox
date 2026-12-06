@@ -20,6 +20,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use mabox_core::fsm::FenceStamp;
+use mabox_core::fsm::shim::lifecycle::{PureShimState, ShimLifecycleError, ShimLifecycleState};
 use mabox_firecracker::{BalloonUpdate, FirecrackerClient};
 use mabox_storage::RuntimeCompatFingerprint;
 use serde::{Deserialize, Serialize};
@@ -53,6 +55,22 @@ fn max_shim_rpc_read_limit() -> u64 {
 }
 /// Default UDS RPC timeout for agent-to-shim handshake/control calls.
 pub const DEFAULT_SHIM_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+
+const fn to_pure_shim_state(state: ShimSandboxState) -> PureShimState {
+    match state {
+        ShimSandboxState::Running => PureShimState::Running,
+        ShimSandboxState::Paused => PureShimState::Paused,
+        ShimSandboxState::Stopped => PureShimState::Stopped,
+    }
+}
+
+const fn from_pure_shim_state(state: PureShimState) -> ShimSandboxState {
+    match state {
+        PureShimState::Running => ShimSandboxState::Running,
+        PureShimState::Paused => ShimSandboxState::Paused,
+        PureShimState::Stopped => ShimSandboxState::Stopped,
+    }
+}
 
 /// Observed lifecycle state persisted in [`ShimStateDescriptor`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -458,9 +476,11 @@ pub fn discover_verified_shims(state_dir: &Path) -> Vec<VerifiedShimAttachment> 
         let client = ShimClient::new(&desc.shim_sock_path);
         match client.handshake(&desc.sandbox_id, desc.generation, desc.fence_token) {
             Ok(attachment)
-                if attachment.descriptor.state != ShimSandboxState::Stopped
-                    && (attachment.descriptor.firecracker_pid.is_none()
-                        || attachment.firecracker_alive) =>
+                if ShimLifecycleState::is_discoverable(
+                    to_pure_shim_state(attachment.descriptor.state),
+                    attachment.descriptor.firecracker_pid.is_some(),
+                    attachment.firecracker_alive,
+                ) =>
             {
                 verified.push(attachment);
             }
@@ -492,6 +512,8 @@ pub struct ShimServerConfig {
 }
 
 struct ShimRuntimeState {
+    /// Authoritative pure Sans-I/O shim lifecycle & monotonic fence FSM (`ShimLifecycleFsm`).
+    lifecycle: ShimLifecycleState,
     descriptor: ShimStateDescriptor,
     child: Option<Child>,
     uffd_healthy: bool,
@@ -620,7 +642,12 @@ pub fn start_shim_server(mut config: ShimServerConfig) -> Result<ShimServerHandl
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_notify = Arc::new(Notify::new());
+    let lifecycle = ShimLifecycleState::new(
+        to_pure_shim_state(config.descriptor.state),
+        FenceStamp::new(config.descriptor.generation, config.descriptor.fence_token),
+    );
     let state = Arc::new(AsyncMutex::new(ShimRuntimeState {
+        lifecycle,
         descriptor: config.descriptor,
         child,
         uffd_healthy: config.uffd_healthy,
@@ -756,31 +783,35 @@ async fn process_shim_request(
             expected_generation,
             expected_fence_token,
         } => {
-            if guard.descriptor.sandbox_id != expected_sandbox_id {
-                return (
-                    ShimResponse::Error {
-                        code: "sandbox_mismatch".to_owned(),
-                        message: format!(
+            let sandbox_matches = guard.descriptor.sandbox_id == expected_sandbox_id;
+            if let Err(err) = guard.lifecycle.handshake(
+                sandbox_matches,
+                expected_generation,
+                expected_fence_token,
+            ) {
+                let (code, message) = match err {
+                    ShimLifecycleError::SandboxMismatch => (
+                        "sandbox_mismatch".to_owned(),
+                        format!(
                             "shim owns sandbox {}, not {expected_sandbox_id}",
                             guard.descriptor.sandbox_id
                         ),
-                    },
-                    false,
-                );
-            }
-            if guard.descriptor.generation != expected_generation
-                || guard.descriptor.fence_token != expected_fence_token
-            {
-                return (
-                    ShimResponse::Error {
-                        code: "stale_fence".to_owned(),
-                        message: format!(
-                            "shim fence is ({}, {}), expected ({expected_generation}, {expected_fence_token})",
-                            guard.descriptor.generation, guard.descriptor.fence_token
+                    ),
+                    ShimLifecycleError::StaleFence {
+                        current_generation,
+                        current_fence_token,
+                    } => (
+                        "stale_fence".to_owned(),
+                        format!(
+                            "shim fence is ({current_generation}, {current_fence_token}), expected ({expected_generation}, {expected_fence_token})"
                         ),
-                    },
-                    false,
-                );
+                    ),
+                    ShimLifecycleError::AlreadyStopped => (
+                        "already_stopped".to_owned(),
+                        "shim is already stopped".to_owned(),
+                    ),
+                };
+                return (ShimResponse::Error { code, message }, false);
             }
             let alive = guard.check_firecracker_alive();
             (
@@ -793,9 +824,30 @@ async fn process_shim_request(
                 false,
             )
         }
-        ShimRequest::Status | ShimRequest::Detach => {
+        ShimRequest::Status => {
+            let alive = guard.check_firecracker_alive();
+            (
+                ShimResponse::Ok {
+                    descriptor: guard.descriptor.clone(),
+                    firecracker_alive: alive,
+                    uffd_healthy: guard.uffd_healthy,
+                    egress_proxy_healthy: guard.egress_proxy_healthy,
+                },
+                false,
+            )
+        }
+        ShimRequest::Detach => {
             // Detach intentionally leaves Firecracker, UFFD, and egress proxy
             // completely untouched so the sandbox runs with 0 ms pause.
+            if let Err(ShimLifecycleError::AlreadyStopped) = guard.lifecycle.detach() {
+                return (
+                    ShimResponse::Error {
+                        code: "already_stopped".to_owned(),
+                        message: "cannot detach a stopped shim".to_owned(),
+                    },
+                    false,
+                );
+            }
             let alive = guard.check_firecracker_alive();
             (
                 ShimResponse::Ok {
@@ -813,24 +865,34 @@ async fn process_shim_request(
             state: next_state,
             last_checkpoint,
         } => {
-            if generation < guard.descriptor.generation
-                || fence_token < guard.descriptor.fence_token
+            let mut next_lifecycle = guard.lifecycle;
+            if let Err(err) =
+                next_lifecycle.update_fence(generation, fence_token, to_pure_shim_state(next_state))
             {
-                return (
-                    ShimResponse::Error {
-                        code: "stale_fence".to_owned(),
-                        message: format!(
-                            "rejected regressive fence ({generation}, {fence_token}) < current ({}, {})",
-                            guard.descriptor.generation, guard.descriptor.fence_token
+                let (code, message) = match err {
+                    ShimLifecycleError::StaleFence {
+                        current_generation,
+                        current_fence_token,
+                    } => (
+                        "stale_fence".to_owned(),
+                        format!(
+                            "rejected regressive fence ({generation}, {fence_token}) < current ({current_generation}, {current_fence_token})"
                         ),
-                    },
-                    false,
-                );
+                    ),
+                    ShimLifecycleError::AlreadyStopped => (
+                        "already_stopped".to_owned(),
+                        "cannot update fence on a stopped shim".to_owned(),
+                    ),
+                    ShimLifecycleError::SandboxMismatch => {
+                        ("sandbox_mismatch".to_owned(), "sandbox mismatch".to_owned())
+                    }
+                };
+                return (ShimResponse::Error { code, message }, false);
             }
             let mut next_descriptor = guard.descriptor.clone();
-            next_descriptor.generation = generation;
-            next_descriptor.fence_token = fence_token;
-            next_descriptor.state = next_state;
+            next_descriptor.generation = next_lifecycle.fence.generation;
+            next_descriptor.fence_token = next_lifecycle.fence.fence_token;
+            next_descriptor.state = from_pure_shim_state(next_lifecycle.phase);
             if last_checkpoint.is_some() {
                 next_descriptor.last_checkpoint = last_checkpoint;
             }
@@ -844,6 +906,7 @@ async fn process_shim_request(
                     false,
                 );
             }
+            guard.lifecycle = next_lifecycle;
             guard.descriptor = next_descriptor;
             let alive = guard.check_firecracker_alive();
             (
@@ -857,6 +920,16 @@ async fn process_shim_request(
             )
         }
         ShimRequest::Pause => {
+            let mut next_lifecycle = guard.lifecycle;
+            if next_lifecycle.pause().is_err() {
+                return (
+                    ShimResponse::Error {
+                        code: "already_stopped".to_owned(),
+                        message: "cannot pause a stopped shim".to_owned(),
+                    },
+                    false,
+                );
+            }
             let fc_sock = guard.descriptor.firecracker_sock_path.clone();
             if fc_sock.exists() {
                 let client = FirecrackerClient::new(&fc_sock);
@@ -870,7 +943,8 @@ async fn process_shim_request(
                     );
                 }
             }
-            guard.descriptor.state = ShimSandboxState::Paused;
+            guard.lifecycle = next_lifecycle;
+            guard.descriptor.state = from_pure_shim_state(guard.lifecycle.phase);
             guard.descriptor.updated_unix_ms = unix_now_ms();
             let _ = write_shim_state_atomic(state_path, &guard.descriptor);
             let alive = guard.check_firecracker_alive();
@@ -885,6 +959,16 @@ async fn process_shim_request(
             )
         }
         ShimRequest::Resume => {
+            let mut next_lifecycle = guard.lifecycle;
+            if next_lifecycle.resume().is_err() {
+                return (
+                    ShimResponse::Error {
+                        code: "already_stopped".to_owned(),
+                        message: "cannot resume a stopped shim".to_owned(),
+                    },
+                    false,
+                );
+            }
             let fc_sock = guard.descriptor.firecracker_sock_path.clone();
             if fc_sock.exists() {
                 let client = FirecrackerClient::new(&fc_sock);
@@ -898,7 +982,8 @@ async fn process_shim_request(
                     );
                 }
             }
-            guard.descriptor.state = ShimSandboxState::Running;
+            guard.lifecycle = next_lifecycle;
+            guard.descriptor.state = from_pure_shim_state(guard.lifecycle.phase);
             guard.descriptor.updated_unix_ms = unix_now_ms();
             let _ = write_shim_state_atomic(state_path, &guard.descriptor);
             let alive = guard.check_firecracker_alive();
@@ -955,7 +1040,8 @@ async fn process_shim_request(
                 );
                 guard.descriptor.firecracker_pid = Some(0);
             }
-            guard.descriptor.state = ShimSandboxState::Stopped;
+            guard.lifecycle.destroy();
+            guard.descriptor.state = from_pure_shim_state(guard.lifecycle.phase);
             guard.descriptor.updated_unix_ms = unix_now_ms();
             let _ = fs::remove_file(state_path);
             let desc = guard.descriptor.clone();

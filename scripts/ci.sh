@@ -18,12 +18,14 @@ Core commands
   smoke           Compile and exercise native executable help paths
   scripts         Syntax-check shell and Python helper scripts
   fvdd            Enforce FVDD Sans-I/O purity, invariants ledger, Lean 4 & TLA+ pairing
-  verify          Run Ring-4 mabox-verify suites (Bolero, Shuttle, CrashFs, Elle, ESR, red-team)
+  radar           Run FVDD PR implicit-state-machine diff radar
+  verify          Run Ring-4 mabox-verify suites (Bolero, Shuttle, CrashFs, Elle, DST, ESR, red-team)
+  dst-swarm       Run high-seed deterministic Swarm simulation over all pure FSMs
   helm            Lint, render, and preflight Helm profiles
   tla             Run SANY + TLC formal verification over all TLA+ models
   lean            Run Lean 4 unbounded proofs, anti-vacuity check, and Rust<->Lean DRT
   miri            Run Miri UB and Stacked Borrows checks on core, protocol, and Kani mirrors
-  mutants         Run cargo-mutants mutation gate on core policy, tunnel, and guest-VFS FSMs
+  mutants         Run cargo-mutants mutation gate across all 11 core stateful FSM modules
   mutants-full    Run cargo-mutants across all files configured in .cargo/mutants.toml
   bench           Compile benchmark targets without running them
   all             Run every core command
@@ -83,8 +85,16 @@ fvdd() {
     python3 scripts/check_fvdd.py
 }
 
+radar() {
+    python3 scripts/fvdd_pr_radar.py "$@"
+}
+
 verify() {
     cargo test --locked -p mabox-verify
+}
+
+dst_swarm() {
+    cargo test --release --locked -p mabox-verify --test dst_swarm -- --nocapture
 }
 
 helm_chart() {
@@ -323,7 +333,12 @@ case "$command_name" in
     smoke) smoke ;;
     scripts) scripts ;;
     fvdd) fvdd ;;
+    radar)
+        shift || true
+        radar "$@"
+        ;;
     verify) verify ;;
+    dst-swarm) dst_swarm ;;
     helm) helm_chart ;;
     tla) tla ;;
     lean) lean ;;

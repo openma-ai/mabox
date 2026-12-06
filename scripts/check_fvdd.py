@@ -239,6 +239,7 @@ def check_verify_crate(errors: list[str]) -> int:
         "crash_fs.rs",
         "db_isolation_elle.rs",
         "cancel_safety_and_trace.rs",
+        "dst_swarm.rs",
         "esr_liveness.rs",
         "kernel_escape_contracts.rs",
     )
@@ -246,6 +247,19 @@ def check_verify_crate(errors: list[str]) -> int:
         path = VERIFY_CRATE / "tests" / suite
         if not path.is_file():
             errors.append(f"missing Ring 4 verification suite: {path.relative_to(ROOT)}")
+
+    deep_wf = ROOT / ".github" / "workflows" / "fvdd-deep.yml"
+    bolero_src = VERIFY_CRATE / "tests" / "bolero_parsers.rs"
+    if deep_wf.is_file() and bolero_src.is_file():
+        wf_text = deep_wf.read_text(encoding="utf-8")
+        bolero_text = bolero_src.read_text(encoding="utf-8")
+        for target in re.findall(r"\b(bolero_[a-z0-9_]+)\b", wf_text):
+            if target == "bolero_parsers":
+                continue
+            if f"fn {target}(" not in bolero_text:
+                errors.append(
+                    f".github/workflows/fvdd-deep.yml: Bolero target `{target}` not found in crates/mabox-verify/tests/bolero_parsers.rs"
+                )
     return len(required_suites)
 
 

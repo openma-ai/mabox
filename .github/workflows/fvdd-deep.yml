@@ -11,6 +11,11 @@ on:
         required: false
         default: "60"
         type: string
+      dst_seeds:
+        description: "Number of deterministic Swarm simulation seeds to execute"
+        required: false
+        default: "2000"
+        type: string
 
 permissions:
   contents: read
@@ -34,11 +39,11 @@ jobs:
           FUZZ_SECONDS: ${{ inputs.fuzz_seconds || '60' }}
         run: |
           for target in \
-            bolero_protocol_wire_frames_never_panic \
-            bolero_proxy_egress_and_host_parser_never_panic \
-            bolero_oci_image_ref_and_patch_parsers_never_panic \
-            bolero_vfs_s3_xml_and_dormant_path_parsers_never_panic \
-            bolero_fsm_policy_evaluators_preserve_invariants; do
+            bolero_protocol_wire_decoders_never_panic_on_arbitrary_bytes \
+            bolero_proxy_ssrf_and_token_parsers_fail_closed \
+            bolero_oci_and_vfs_and_storage_parsers_never_panic_or_allow_traversal \
+            bolero_workspace_patch_validator_blocks_escape_and_never_panics \
+            bolero_core_fsm_event_sequences_always_preserve_invariants; do
             echo "=== Fuzzing $target for ${FUZZ_SECONDS}s ==="
             cargo +nightly bolero test \
               --engine libfuzzer \
@@ -47,6 +52,19 @@ jobs:
               --test bolero_parsers \
               "$target"
           done
+
+  dst-swarm-simulation:
+    name: High-seed DST + Swarm simulation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Run high-seed Swarm deterministic simulation across all pure FSMs
+        env:
+          MABOX_DST_SEEDS: ${{ inputs.dst_seeds || '2000' }}
+          MABOX_DST_STEPS_PER_SEED: "400"
+        run: scripts/ci.sh dst-swarm
 
   kani-symbolic:
     name: Kani bounded symbolic model checker

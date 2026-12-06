@@ -211,6 +211,13 @@ pub fn extract_artifacts_tar_gz(archive_bytes: &[u8], dest_dir: &Path) -> Result
                     path.display()
                 ));
             }
+            let entry_type = entry.header().entry_type();
+            if !entry_type.is_file() && !entry_type.is_dir() {
+                return Err(format!(
+                    "refusing non-regular archive entry: {} ({entry_type:?})",
+                    path.display()
+                ));
+            }
             let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
@@ -219,6 +226,11 @@ pub fn extract_artifacts_tar_gz(archive_bytes: &[u8], dest_dir: &Path) -> Result
                 "vmlinux" | "initramfs.img" | "rootfs.ext4" | "manifest.json"
             ) {
                 continue;
+            }
+            if !entry_type.is_file() {
+                return Err(format!(
+                    "refusing non-regular archive entry for {file_name}: {entry_type:?}"
+                ));
             }
             let out_path = stage_dir.join(file_name);
             entry
@@ -298,11 +310,38 @@ impl Drop for RawModeGuard {
 }
 
 #[cfg(unix)]
+const MAX_VSOCK_HANDSHAKE_LINE_BYTES: usize = 256;
+
+#[cfg(unix)]
+fn read_handshake_line_sync<R: Read>(reader: &mut R) -> Result<String, String> {
+    let mut buf = Vec::with_capacity(64);
+    let mut byte = [0_u8; 1];
+    loop {
+        match reader.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                buf.push(byte[0]);
+                if byte[0] == b'\n' {
+                    break;
+                }
+                if buf.len() >= MAX_VSOCK_HANDSHAKE_LINE_BYTES {
+                    return Err(
+                        "vsock CONNECT handshake reply exceeded maximum line length".to_owned()
+                    );
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(format!("vsock CONNECT handshake reply failed: {err}")),
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+#[cfg(unix)]
 fn connect_vsock_sync(
     vsock_socket: &Path,
     port: u32,
 ) -> Result<std::os::unix::net::UnixStream, String> {
-    use std::io::{BufRead, BufReader};
     use std::os::unix::net::UnixStream;
 
     let mut stream = UnixStream::connect(vsock_socket).map_err(|e| {
@@ -319,16 +358,12 @@ fn connect_vsock_sync(
         .flush()
         .map_err(|e| format!("vsock CONNECT handshake flush failed: {e}"))?;
 
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader
-        .read_line(&mut line)
-        .map_err(|e| format!("vsock CONNECT handshake reply failed: {e}"))?;
+    let line = read_handshake_line_sync(&mut stream)?;
     let trimmed = line.trim();
     if !trimmed.starts_with("OK ") {
         return Err(format!("vsock CONNECT {port} rejected: {trimmed:?}"));
     }
-    Ok(reader.into_inner())
+    Ok(stream)
 }
 
 /// Attaches an interactive terminal (`crossterm` raw mode + `SIGWINCH` resize)
@@ -479,11 +514,39 @@ pub async fn attach_vsock_pty(
 }
 
 #[cfg(unix)]
+async fn read_handshake_line_async<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<String, String> {
+    use tokio::io::AsyncReadExt;
+
+    let mut buf = Vec::with_capacity(64);
+    let mut byte = [0_u8; 1];
+    loop {
+        match reader.read(&mut byte).await {
+            Ok(0) => break,
+            Ok(_) => {
+                buf.push(byte[0]);
+                if byte[0] == b'\n' {
+                    break;
+                }
+                if buf.len() >= MAX_VSOCK_HANDSHAKE_LINE_BYTES {
+                    return Err(
+                        "vsock ingress handshake reply exceeded maximum line length".to_owned()
+                    );
+                }
+            }
+            Err(err) => return Err(format!("vsock ingress handshake read failed: {err}")),
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+#[cfg(unix)]
 async fn connect_vsock_ingress_async(
     vsock_socket: &Path,
     guest_port: u16,
 ) -> Result<tokio::net::UnixStream, String> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::AsyncWriteExt;
     use tokio::net::UnixStream;
 
     let mut stream = UnixStream::connect(vsock_socket)
@@ -495,16 +558,10 @@ async fn connect_vsock_ingress_async(
         .await
         .map_err(|e| format!("vsock ingress handshake write failed: {e}"))?;
 
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader
-        .read_line(&mut line)
-        .await
-        .map_err(|e| format!("vsock ingress handshake read failed: {e}"))?;
+    let line = read_handshake_line_async(&mut stream).await?;
     if !line.trim().starts_with("OK ") {
         return Err(format!("vsock ingress rejected: {:?}", line.trim()));
     }
-    let mut stream = reader.into_inner();
     stream
         .write_all(&guest_port.to_be_bytes())
         .await
@@ -677,5 +734,102 @@ mod tests {
             b"fake-rootfs"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_artifacts_tar_gz_rejects_symlinks_and_hardlinks() {
+        for (entry_type, link_target) in [
+            (tar::EntryType::Symlink, "/etc/passwd"),
+            (tar::EntryType::Link, "vmlinux"),
+        ] {
+            let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+            {
+                let mut builder = tar::Builder::new(&mut gz);
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_entry_type(entry_type);
+                hdr.set_size(0);
+                hdr.set_mode(0o644);
+                builder
+                    .append_link(&mut hdr, "vmlinux", link_target)
+                    .expect("append link");
+                builder.finish().expect("finish tar");
+            }
+            let archive_bytes = gz.finish().expect("finish gz");
+            let dir = env::temp_dir().join(format!(
+                "mabox-extract-link-test-{}-{entry_type:?}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let res = extract_artifacts_tar_gz(&archive_bytes, &dir);
+            assert!(res.is_err(), "non-regular entry {entry_type:?} must fail");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn connect_vsock_sync_preserves_pipelined_guest_bytes_after_ok() {
+        use std::os::unix::net::UnixListener;
+
+        let sock_path =
+            env::temp_dir().join(format!("mabox-vsock-sync-{}.sock", std::process::id()));
+        let _ = fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).expect("bind vsock test listener");
+
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let line = read_handshake_line_sync(&mut conn).expect("read CONNECT");
+            assert_eq!(line, "CONNECT 1025\n");
+            // Coalesce handshake reply and initial guest payload in one write.
+            conn.write_all(b"OK 1025\nPAYLOAD-BYTES")
+                .expect("write coalesced");
+        });
+
+        let mut client = connect_vsock_sync(&sock_path, 1025).expect("connect vsock");
+        let mut rest = Vec::new();
+        client.read_to_end(&mut rest).expect("read guest payload");
+        assert_eq!(rest, b"PAYLOAD-BYTES");
+
+        server.join().expect("server join");
+        let _ = fs::remove_file(&sock_path);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn connect_vsock_ingress_async_preserves_pipelined_guest_bytes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let sock_path =
+            env::temp_dir().join(format!("mabox-vsock-async-{}.sock", std::process::id()));
+        let _ = fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).expect("bind async vsock listener");
+
+        let server = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.expect("accept");
+            let line = read_handshake_line_async(&mut conn)
+                .await
+                .expect("read CONNECT");
+            assert_eq!(line, format!("CONNECT {GUEST_INGRESS_VSOCK_PORT}\n"));
+            conn.write_all(b"OK 1026\nEARLY-GREETING")
+                .await
+                .expect("write coalesced");
+            let mut port_buf = [0_u8; 2];
+            conn.read_exact(&mut port_buf).await.expect("read port");
+            assert_eq!(u16::from_be_bytes(port_buf), 8080);
+        });
+
+        let mut client = connect_vsock_ingress_async(&sock_path, 8080)
+            .await
+            .expect("connect ingress");
+        let mut rest = Vec::new();
+        client
+            .read_to_end(&mut rest)
+            .await
+            .expect("read early greeting");
+        assert_eq!(rest, b"EARLY-GREETING");
+
+        server.await.expect("server join");
+        let _ = fs::remove_file(&sock_path);
     }
 }

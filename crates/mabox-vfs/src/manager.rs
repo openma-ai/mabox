@@ -286,6 +286,32 @@ impl SandboxVfsManager {
         read_only: bool,
         mount_host_fuse: bool,
     ) -> Result<Option<PreparedHostVfsBind>, VfsError> {
+        let normalized_guest_path = normalize_posix_mount_path(&mount.mount_path);
+        // Validate duplicate mount name and path BEFORE creating staging dirs
+        // or mounting a host `/dev/fuse` mountpoint.
+        {
+            let guard = self
+                .sandboxes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(mounts) = guard.get(sandbox_id) {
+                if mounts.contains_key(&mount.name) {
+                    return Err(VfsError::AlreadyExists(format!(
+                        "mount {:?} already attached to sandbox {sandbox_id:?}",
+                        mount.name
+                    )));
+                }
+                if mounts
+                    .values()
+                    .any(|m| m.normalized_guest_path == normalized_guest_path)
+                {
+                    return Err(VfsError::AlreadyExists(format!(
+                        "mount path {normalized_guest_path:?} already occupied on sandbox {sandbox_id:?}"
+                    )));
+                }
+            }
+        }
+
         let staging_dir = self
             .work_dir
             .join("sandboxes")
@@ -317,7 +343,7 @@ impl SandboxVfsManager {
             let bind = PreparedHostVfsBind {
                 mount_name: mount.name.clone(),
                 host_dir,
-                guest_mount_path: normalize_posix_mount_path(&mount.mount_path),
+                guest_mount_path: normalized_guest_path,
                 read_only,
             };
             (Some(mounted), Some(bind))
@@ -544,8 +570,9 @@ impl SandboxVfsManager {
         Ok(self.get_engine(sandbox_id, mount_name)?.invalidate(prefix))
     }
 
-    /// Detaches one named mount (auto-flushing `BarrierSync` first if dirty,
-    /// unmounting host `/dev/fuse`, and cleaning staging files).
+    /// Detaches one named mount (quiescing host `/dev/fuse` and `lisafs` first
+    /// so no guest writes slip in, auto-flushing non-`oci://` `BarrierSync`
+    /// mounts, and cleaning staging files).
     ///
     /// # Errors
     ///
@@ -556,10 +583,36 @@ impl SandboxVfsManager {
         mount_name: &str,
         fence_token: u64,
     ) -> Result<(), VfsError> {
-        let engine = self.get_engine(sandbox_id, mount_name)?;
-        if engine.config().sync_mode == VfsSyncMode::BarrierSync {
+        // Tear down guest transports BEFORE final `flush()` so no guest writes
+        // can race between flush and unmount. Keep the mount registered until
+        // flush succeeds so failed flushes remain inspectable via `/diff` or `/rollback`.
+        let (engine, host_fuse, lisafs_server) = {
+            let mut guard = self
+                .sandboxes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let entry = guard
+                .get_mut(sandbox_id)
+                .and_then(|mounts| mounts.get_mut(mount_name))
+                .ok_or_else(|| {
+                    VfsError::NotFound(format!(
+                        "VFS mount {mount_name:?} not found on sandbox {sandbox_id:?}"
+                    ))
+                })?;
+            (
+                Arc::clone(&entry.engine),
+                entry.host_fuse.take(),
+                entry.lisafs_server.take(),
+            )
+        };
+        drop(host_fuse);
+        drop(lisafs_server);
+
+        let cfg = engine.config();
+        if cfg.sync_mode == VfsSyncMode::BarrierSync && !cfg.endpoint.starts_with("oci://") {
             let _ = engine.flush(fence_token)?;
         }
+
         let removed = {
             let mut guard = self
                 .sandboxes
@@ -571,15 +624,31 @@ impl SandboxVfsManager {
         };
         if let Some(entry) = removed {
             drop(entry.host_fuse);
+            drop(entry.lisafs_server);
             let _ = fs::remove_dir_all(&entry.staging_dir);
         }
         Ok(())
     }
 
-    /// Tears down all VFS mounts for `sandbox_id` (best-effort auto-flush of
-    /// `BarrierSync` mounts if `fence_token` is supplied, unmounting all host
-    /// `/dev/fuse` mountpoints, and cleaning sandbox VFS work directories).
+    /// Tears down all VFS mounts for `sandbox_id` (quiescing host `/dev/fuse`
+    /// and `lisafs` transports before best-effort auto-flush of `BarrierSync`
+    /// mounts if `fence_token` is supplied, and cleaning sandbox VFS work directories).
     pub fn teardown_sandbox(&self, sandbox_id: &str, fence_token: Option<u64>) {
+        // Stop guest transports before final flush so no concurrent writes slip in.
+        let transports: Vec<(Option<HostFuseMount>, Option<LisafsUnixServer>)> = {
+            let mut guard = self
+                .sandboxes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.get_mut(sandbox_id).map_or_default(|mounts| {
+                mounts
+                    .values_mut()
+                    .map(|entry| (entry.host_fuse.take(), entry.lisafs_server.take()))
+                    .collect()
+            })
+        };
+        drop(transports);
+
         if let Some(token) = fence_token
             && let Err(err) = self.flush_all_barrier_mounts(sandbox_id, token)
         {
@@ -599,6 +668,7 @@ impl SandboxVfsManager {
         if let Some(mounts) = removed {
             for (_, entry) in mounts {
                 drop(entry.host_fuse);
+                drop(entry.lisafs_server);
                 let _ = fs::remove_dir_all(&entry.staging_dir);
             }
         }
@@ -692,6 +762,61 @@ mod tests {
             mgr.resolve_mount_for_path("sb-1", "/data/root.txt")
                 .is_none()
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detach_skips_oci_barrier_flush_and_duplicate_attach_fails_cleanly() {
+        let dir =
+            std::env::temp_dir().join(format!("mabox-vfs-mgr-detach-oci-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mgr = SandboxVfsManager::new(&dir, OutboundEndpointPolicy::default()).unwrap();
+
+        let oci_store = Arc::new(InMemoryObjectStore::new("oci://ghcr.io/org/img", "img"));
+        let oci_mount = MountSpec {
+            name: "oci-data".into(),
+            mount_path: "/opt/model".into(),
+            kind: MountKind::ObjectStore,
+            object_store: Some(ObjectStoreMountConfig {
+                endpoint: "oci://ghcr.io/org/img".into(),
+                bucket: "img".into(),
+                permissions: ObjectStorePermissions {
+                    allow_create: true,
+                    ..ObjectStorePermissions::default()
+                },
+                sync_mode: VfsSyncMode::BarrierSync,
+                ..ObjectStoreMountConfig::default()
+            }),
+            ..MountSpec::default()
+        };
+
+        mgr.attach_object_store_with_backend(
+            "sb-oci",
+            "t1",
+            10,
+            &oci_mount,
+            oci_store.clone(),
+            false,
+        )
+        .unwrap();
+        // Duplicate mount name is rejected before mounting.
+        let dup = mgr.attach_object_store_with_backend(
+            "sb-oci",
+            "t1",
+            10,
+            &oci_mount,
+            oci_store.clone(),
+            false,
+        );
+        assert!(matches!(dup, Err(VfsError::AlreadyExists(_))));
+
+        // Ephemeral CoW write staged in BarrierSync is NOT flushed to `oci://` on detach.
+        let eng = mgr.get_engine("sb-oci", "oci-data").unwrap();
+        eng.direct_write_file("scratch.tmp", b"ephemeral", false)
+            .unwrap();
+        mgr.detach_mount("sb-oci", "oci-data", 999).unwrap();
+        assert!(oci_store.get_raw("scratch.tmp").is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

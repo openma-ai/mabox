@@ -7,6 +7,7 @@
 //! `Dormant`, and `gVisor` `lisafs` with zero extra transport plumbing.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -231,6 +232,7 @@ type InFlightMultipartMap = BTreeMap<String, (String, BTreeMap<u32, Vec<u8>>)>;
 #[derive(Debug)]
 pub struct VirtualFsObjectStoreAdapter {
     plugin: Arc<dyn VirtualFsPlugin>,
+    next_upload_seq: AtomicU64,
     in_flight_multiparts: Mutex<InFlightMultipartMap>,
 }
 
@@ -239,6 +241,7 @@ impl VirtualFsObjectStoreAdapter {
     pub fn new(plugin: Arc<dyn VirtualFsPlugin>) -> Self {
         Self {
             plugin,
+            next_upload_seq: AtomicU64::new(1),
             in_flight_multiparts: Mutex::new(BTreeMap::new()),
         }
     }
@@ -409,7 +412,8 @@ impl VfsObjectStore for VirtualFsObjectStoreAdapter {
     }
 
     fn start_multipart(&self, key: &str) -> Result<MultipartUploadHandle, VfsError> {
-        let upload_id = format!("vfs-mp-{}-{}", unix_now_secs(), key.len());
+        let seq = self.next_upload_seq.fetch_add(1, Ordering::Relaxed);
+        let upload_id = format!("vfs-mp-{}-{seq}-{}", unix_now_secs(), key.len());
         self.in_flight_multiparts
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

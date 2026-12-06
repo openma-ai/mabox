@@ -4,6 +4,7 @@
 //! the node protocol independent from HTTP, gRPC, or Kubernetes while giving
 //! the single-node and cloud control planes a real executable worker to drive.
 
+use std::collections::BTreeSet;
 use std::env;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -29,11 +30,12 @@ use mabox_node::{
     GVisorRuntimeConfig, GoldenBakeRequest, HostMemoryInfo, HostPreset, HugePagesConfig,
     InMemoryRuntime, InMemoryRuntimeConfig, IsolateEngineKind, IsolateRuntime,
     IsolateRuntimeConfig, LinuxNamespaceConfig, LinuxNamespaceRuntime, LoopbackNode,
-    MAX_DRAIN_CONCURRENCY, MacosVmSlotCoordinator, ManagedRuntime, NodeShard, OvercommitConfig,
-    PeerClientConfig, PeerFallbackBackend, PeerHintDirectory, PeerServerConfig,
-    PreemptionProbeChain, PreemptionSeverity, RuntimeBackendKind, RuntimeSelection,
-    SandboxTelemetrySnapshot, ShardedWorkerConfig, WorkerPollRequest, WorkerPollResponse,
-    WslRuntime, WslRuntimeConfig, auto_worker_concurrency, auto_worker_shards, detect_host_memory,
+    MAX_DRAIN_CONCURRENCY, MacosVmSlotCoordinator, ManagedRuntime, NodeMetricsServerHandle,
+    NodeShard, OvercommitConfig, PeerArtifactServerHandle, PeerClientConfig, PeerFallbackBackend,
+    PeerHintDirectory, PeerServerConfig, PhysicalCoreAllocator, PreemptionProbeChain,
+    PreemptionSeverity, RuntimeBackendKind, RuntimeSelection, SandboxTelemetrySnapshot,
+    ShardedWorkerConfig, WorkerPollRequest, WorkerPollResponse, WslRuntime, WslRuntimeConfig,
+    auto_worker_concurrency, auto_worker_shards, cleanup_sharded_orphans, detect_host_memory,
     detect_local_host_memory_mib, probe_host_runtime_report, probe_lazy_memory_capabilities,
     reattach_sharded_sandboxes, require_firecracker_host, run_sharded_worker,
     start_peer_artifact_server,
@@ -688,6 +690,8 @@ fn build_control_backend_runtime(
     shared_tap_pool: Option<mabox_node::TapSlotPool>,
     shared_upload_manager: Option<mabox_node::SnapshotUploadManager>,
     shared_macos_slots: Option<Arc<MacosVmSlotCoordinator>>,
+    shared_cpu_allocator: Option<PhysicalCoreAllocator>,
+    shared_nvidia_gpus: Option<Arc<StdMutex<BTreeSet<String>>>>,
     peer_hints: Option<PeerHintDirectory>,
     peer_client_config: Option<PeerClientConfig>,
 ) -> Result<
@@ -751,22 +755,20 @@ fn build_control_backend_runtime(
                     profiles.list().len()
                 );
             }
-            let runtime = if let Some(storage) = shared_storage {
-                ManagedRuntime::Firecracker(Box::new(
-                    FirecrackerRuntime::new_with_shared_resources(
-                        config,
-                        storage,
-                        shared_upload_manager,
-                        shared_tap_pool,
-                    ),
-                ))
-            } else {
-                ManagedRuntime::Firecracker(Box::new(runtime_from_env_with_peers(
+            let mut fc_runtime = if let Some(storage) = shared_storage {
+                FirecrackerRuntime::new_with_shared_resources(
                     config,
-                    peer_hints,
-                    peer_client_config,
-                )?))
+                    storage,
+                    shared_upload_manager,
+                    shared_tap_pool,
+                )
+            } else {
+                runtime_from_env_with_peers(config, peer_hints, peer_client_config)?
             };
+            if let Some(cpu_allocator) = shared_cpu_allocator {
+                fc_runtime = fc_runtime.with_shared_cpu_allocator(cpu_allocator);
+            }
+            let runtime = ManagedRuntime::Firecracker(Box::new(fc_runtime));
             Ok((runtime, profiles, overcommit, None))
         }
         RuntimeBackendKind::AppleVz => {
@@ -876,6 +878,9 @@ fn build_control_backend_runtime(
                 GVisorRuntimeConfig::new(runsc_bin, bundle_root, state_dir.join("gvisor"))
                     .with_capacity(initial_cpu, detected_mem)
                     .with_gpus(capacity_gpus, gpu_devices);
+            if let Some(gpu_alloc) = shared_nvidia_gpus {
+                cfg = cfg.with_shared_gpu_allocator(gpu_alloc);
+            }
             cfg.platform = platform;
             cfg.network_mode = network_mode;
             cfg.capacity_cpu_millicores = capacity_cpu_millicores;
@@ -1212,6 +1217,10 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or(APPLE_MAX_CONCURRENT_MACOS_VMS);
         Arc::new(MacosVmSlotCoordinator::new(max_slots))
     });
+    let shared_cpu_allocator =
+        (backend_kind == RuntimeBackendKind::Firecracker).then(PhysicalCoreAllocator::detect_host);
+    let shared_nvidia_gpus = (backend_kind == RuntimeBackendKind::GVisor)
+        .then(|| Arc::new(StdMutex::new(BTreeSet::new())));
 
     let peer_auth_token = env::var("MABOX_PEER_AUTH_TOKEN")
         .ok()
@@ -1248,6 +1257,8 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         None,
         None,
         shared_macos_slots.clone(),
+        shared_cpu_allocator.clone(),
+        shared_nvidia_gpus.clone(),
         Some(peer_hints.clone()),
         Some(peer_client_config.clone()),
     )?;
@@ -1303,6 +1314,8 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
             shared_tap_pool.clone(),
             shared_upload_manager.clone(),
             shared_macos_slots.clone(),
+            shared_cpu_allocator.clone(),
+            shared_nvidia_gpus.clone(),
             Some(peer_hints.clone()),
             Some(peer_client_config.clone()),
         )?;
@@ -1310,7 +1323,7 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
             mabox_node::NodeAgent::new(rt),
         ))));
     }
-    let (_peer_server_handle, peer_advertise_addr) = if let Some(listen_addr) = peer_listen_addr {
+    let (peer_server_handle, peer_advertise_addr) = if let Some(listen_addr) = peer_listen_addr {
         if let Some(storage) = shared_storage.clone() {
             let (tls_server_config, tls_client_auth_required) = load_peer_tls_server_config()?;
             let max_concurrent_transfers = env::var("MABOX_PEER_MAX_CONCURRENCY")
@@ -1367,7 +1380,7 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         (None, peer_advertise_addr_env)
     };
     let node_metrics = Arc::new(mabox_node::NodeMetrics::new());
-    let _metrics_server_handle = if let Some(raw_addr) = env::var("MABOX_NODE_METRICS_ADDR")
+    let metrics_server_handle = if let Some(raw_addr) = env::var("MABOX_NODE_METRICS_ADDR")
         .ok()
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty())
@@ -1407,11 +1420,8 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         }
         report.reattached_ids().into_iter().collect()
     } else {
-        let _ = shard_vec[0]
-            .blocking_lock()
-            .agent()
-            .runtime()
-            .cleanup_orphans()?;
+        let empty = std::collections::HashSet::new();
+        let _ = cleanup_sharded_orphans(&shard_vec, &empty)?;
         Vec::new()
     };
     let shards = Arc::new(shard_vec);
@@ -1631,6 +1641,8 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
+    let listener_handles = Arc::new(StdMutex::new((peer_server_handle, metrics_server_handle)));
+    let watcher_listeners = Arc::clone(&listener_handles);
     let handover_watcher_flag = Arc::clone(&handover_flag);
     let report = rt.block_on(async move {
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(is_shutting_down());
@@ -1648,6 +1660,14 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
                     tokio::select! {
                         Some(()) = sig.recv() => {
                             handover_watcher_flag.store(true, Ordering::Release);
+                            // Release Peer CAS and /metrics listeners immediately so
+                            // `v_new` can bind the same host ports without EADDRINUSE
+                            // while `v_old` finishes side-by-side stream draining.
+                            let listeners_to_drop = Arc::clone(&watcher_listeners);
+                            let _ = tokio::task::spawn_blocking(move || {
+                                release_handover_listeners(&listeners_to_drop);
+                            })
+                            .await;
                             let _ = shutdown_tx.send(true);
                             break;
                         }
@@ -1662,6 +1682,7 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         watcher.abort();
         report
     });
+    release_handover_listeners(&listener_handles);
     if let Ok(mut pool) = tunnel_pool.lock() {
         if handover_flag.load(Ordering::Acquire) {
             let drained = pool.drain_and_shutdown(stream_drain_timeout);
@@ -1680,6 +1701,27 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         "mabox-node-agent shutdown drain completed"
     );
     Ok(())
+}
+
+fn release_handover_listeners(
+    listeners: &StdMutex<(
+        Option<PeerArtifactServerHandle>,
+        Option<NodeMetricsServerHandle>,
+    )>,
+) {
+    let (peer, metrics) = match listeners.lock() {
+        Ok(mut guard) => (guard.0.take(), guard.1.take()),
+        Err(poisoned) => {
+            let mut guard = poisoned.into_inner();
+            (guard.0.take(), guard.1.take())
+        }
+    };
+    if let Some(mut handle) = peer {
+        handle.shutdown();
+    }
+    if let Some(mut handle) = metrics {
+        handle.shutdown();
+    }
 }
 
 fn serve_framed_connection<R: Read, W: Write>(
@@ -2156,6 +2198,7 @@ const CONTROL_DNS_CACHE_TTL: Duration = Duration::from_secs(30);
 const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
 const CONTROL_MAX_HEADER_BYTES: usize = 64 * 1024;
+const CONTROL_MAX_INTERIM_RESPONSES: usize = 8;
 const CONTROL_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 impl fmt::Debug for ControlClient {
@@ -2517,6 +2560,7 @@ struct ControlResponseHeaders {
     keep_alive: bool,
 }
 
+#[derive(Debug)]
 enum ControlHttpReadError {
     BeforeHeaders(io::Error),
     AfterHeaders(io::Error),
@@ -2608,8 +2652,36 @@ fn read_control_http_headers<R: BufRead>(
     reader: &mut R,
 ) -> Result<ControlResponseHeaders, ControlHttpReadError> {
     let mut line = Vec::with_capacity(128);
-    let status_bytes = read_control_status_line(reader, &mut line)?;
-    let status_str = std::str::from_utf8(&line)
+    let mut interim_count = 0_usize;
+    loop {
+        let parsed = read_single_control_http_headers(reader, &mut line, interim_count > 0)?;
+        if (100..200).contains(&parsed.status) && parsed.status != 101 {
+            interim_count += 1;
+            if interim_count > CONTROL_MAX_INTERIM_RESPONSES {
+                return Err(ControlHttpReadError::InvalidResponse(
+                    "too many HTTP 1xx interim control responses",
+                ));
+            }
+            continue;
+        }
+        return Ok(parsed);
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn read_single_control_http_headers<R: BufRead>(
+    reader: &mut R,
+    line: &mut Vec<u8>,
+    after_interim: bool,
+) -> Result<ControlResponseHeaders, ControlHttpReadError> {
+    let status_bytes = match read_control_status_line(reader, line) {
+        Ok(bytes) => bytes,
+        Err(ControlHttpReadError::BeforeHeaders(error)) if after_interim => {
+            return Err(ControlHttpReadError::AfterHeaders(error));
+        }
+        Err(error) => return Err(error),
+    };
+    let status_str = std::str::from_utf8(line)
         .map_err(|_| ControlHttpReadError::InvalidResponse("invalid control response"))?;
     let mut parts = status_str.split_whitespace();
     let version = parts.next().ok_or(ControlHttpReadError::InvalidResponse(
@@ -2635,7 +2707,7 @@ fn read_control_http_headers<R: BufRead>(
     let mut connection_keep_alive = false;
 
     loop {
-        let bytes = read_control_http_line(reader, &mut line, CONTROL_MAX_HEADER_LINE_BYTES)
+        let bytes = read_control_http_line(reader, line, CONTROL_MAX_HEADER_LINE_BYTES)
             .map_err(ControlHttpReadError::AfterHeaders)?;
         if bytes == 0 {
             return Err(ControlHttpReadError::InvalidResponse(
@@ -2651,7 +2723,7 @@ fn read_control_http_headers<R: BufRead>(
         if line.is_empty() {
             break;
         }
-        let header_line = std::str::from_utf8(&line)
+        let header_line = std::str::from_utf8(line)
             .map_err(|_| ControlHttpReadError::InvalidResponse("invalid control response"))?;
         let Some((name, value)) = header_line.split_once(':') else {
             return Err(ControlHttpReadError::InvalidResponse(
@@ -4592,5 +4664,42 @@ MemAvailable:   12000000 kB
         assert_eq!(encoded["active_ingress_sandboxes"][0], "sb-vnc");
         assert_eq!(encoded["recent_activity_sandboxes"][0], "sb-exec");
         assert_eq!(encoded["cached_artifacts"][0], "cp:tmpl-py-v1/golden-v1");
+    }
+
+    #[test]
+    fn control_http_reader_skips_100_continue_interim_responses() {
+        let wire = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: keep-alive\r\n\r\n{\"ok\":1}\n";
+        let mut reader = std::io::BufReader::new(std::io::Cursor::new(&wire[..]));
+        let response = super::read_control_http_response(&mut reader).expect("parse after 100");
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, b"{\"ok\":1}\n");
+        assert!(response.keep_alive);
+    }
+
+    #[test]
+    fn release_handover_listeners_frees_metrics_port_immediately_for_v_new() {
+        let metrics = std::sync::Arc::new(mabox_node::NodeMetrics::new());
+        let bind_addr: std::net::SocketAddr = "127.0.0.1:0".parse().expect("addr");
+        let handle = mabox_node::start_node_metrics_server(
+            bind_addr,
+            "node-old".to_owned(),
+            "default".to_owned(),
+            std::sync::Arc::clone(&metrics),
+        )
+        .expect("start metrics server");
+        let bound = handle.local_addr();
+        let holders = std::sync::Mutex::new((None, Some(handle)));
+
+        super::release_handover_listeners(&holders);
+
+        // `v_new` must be able to bind the exact same address immediately with zero EADDRINUSE.
+        let rebound = mabox_node::start_node_metrics_server(
+            bound,
+            "node-new".to_owned(),
+            "default".to_owned(),
+            metrics,
+        )
+        .expect("v_new must rebind metrics port immediately after handover listener release");
+        drop(rebound);
     }
 }

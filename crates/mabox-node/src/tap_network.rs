@@ -492,6 +492,12 @@ impl TapSlotAllocator {
 
     /// Reserves an already-live slot during worker reattach so future
     /// allocations never collide with a reattached sandbox's `/30` subnet.
+    /// Returns all slot IDs currently allocated (in-use, pre-warmed, or cooling).
+    #[must_use]
+    pub fn allocated_slots(&self) -> Vec<u32> {
+        self.in_use.iter().copied().collect()
+    }
+
     pub fn reserve_slot(&mut self, slot: u32) -> bool {
         if slot == 0 || slot > self.max_slots {
             return false;
@@ -1817,6 +1823,18 @@ impl TapSlotPool {
         guard.allocator.reserve_slot(slot)
     }
 
+    /// Returns all TAP slot IDs owned by this pool (pre-warmed, reused, in-use,
+    /// or cooling) so orphan cleanup never destroys live or pre-warmed TAPs.
+    #[must_use]
+    pub fn active_slots(&self) -> Vec<u32> {
+        let guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.allocator.allocated_slots()
+    }
+
     /// Waits up to `timeout` until `new_slots_pool` holds at least `target`
     /// pre-warmed slots. Returns `true` if reached before timeout.
     #[must_use]
@@ -1875,6 +1893,7 @@ impl TapSlotPool {
     ///
     /// Returns a descriptive error on invalid policy, subnet exhaustion, or
     /// kernel provisioning failure.
+    #[allow(clippy::too_many_lines)]
     pub fn acquire(
         &self,
         policy: &NetworkPolicy,
@@ -1923,10 +1942,17 @@ impl TapSlotPool {
             created
         };
 
-        let ruleset = if slot.attachment.netns_name.is_some() {
-            render_host_table_slot_ruleset(&slot.attachment, policy, &self.inner.config, false)?
+        let ruleset_res = if slot.attachment.netns_name.is_some() {
+            render_host_table_slot_ruleset(&slot.attachment, policy, &self.inner.config, false)
         } else {
-            render_nftables_ruleset(&slot.attachment, policy, &self.inner.config)?
+            render_nftables_ruleset(&slot.attachment, policy, &self.inner.config)
+        };
+        let ruleset = match ruleset_res {
+            Ok(rendered) => rendered,
+            Err(err) => {
+                self.requeue_failed_acquire(slot);
+                return Err(err);
+            }
         };
 
         if !default_policy {
@@ -3498,6 +3524,58 @@ ens4\t0000800A\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n";
         assert!(pool.wait_until_cooling_drained(Duration::from_secs(2)));
         assert_eq!(pool.stats().firewall_mutations, 0);
         assert_eq!(pool.stats().reused_ready, 1);
+
+        pool.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tap_slot_pool_requeues_slot_on_ruleset_render_error_and_reports_active_slots() {
+        let dir =
+            std::env::temp_dir().join(format!("mabox-tap-pool-requeue-err-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let cfg = TapNetworkConfig {
+            enabled: true,
+            backend: TapBackendKind::DryRun,
+            pool: TapPoolConfig {
+                enabled: true,
+                use_netns: true,
+                new_slots_target: 1,
+                reused_slots_capacity: 2,
+                return_delay_ms: 0,
+                teardown_workers: 1,
+            },
+            ..TapNetworkConfig::default()
+        };
+        let pool = TapSlotPool::new(cfg).expect("create pool");
+        assert!(pool.wait_until_new_pool_ready(1, Duration::from_secs(2)));
+        let active_before = pool.active_slots();
+        assert!(
+            !active_before.is_empty(),
+            "active_slots must include pre-warmed TAP slots"
+        );
+
+        // Corrupt the popped slot's host interface name so ruleset rendering fails after pop.
+        {
+            let mut guard = pool.inner.state.lock().unwrap();
+            let front = guard.new_slots.front_mut().expect("pre-warmed slot");
+            front.attachment.host_veth = Some("bad;iface".to_owned());
+        }
+
+        let sb_dir = dir.join("sb-err");
+        fs::create_dir_all(&sb_dir).expect("mkdir");
+        let policy = NetworkPolicy {
+            mode: mabox_control::NetworkMode::Tap,
+            default_egress: NetworkAction::Allow,
+            default_ingress: NetworkAction::Deny,
+            ..NetworkPolicy::default()
+        };
+        assert!(pool.acquire(&policy, &sb_dir).is_err());
+        // The popped slot must have been returned to the teardown/reused queue (not leaked!).
+        assert!(pool.wait_until_cooling_drained(Duration::from_secs(2)));
+        assert_eq!(pool.stats().in_use, 0);
+        assert!(pool.stats().reused_ready >= 1);
 
         pool.shutdown();
         let _ = fs::remove_dir_all(&dir);

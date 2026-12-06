@@ -42,6 +42,39 @@ pub struct TemplateBuildOutcome {
     pub logs: Vec<String>,
 }
 
+/// Sanitizes a tenant or template identifier for safe, collision-resistant
+/// use in filesystem staging directories and ephemeral template build names.
+#[must_use]
+pub fn sanitize_template_path_segment(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "default".to_owned();
+    }
+    let mut sanitized = String::with_capacity(trimmed.len());
+    let mut altered = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+            sanitized.push(ch);
+        } else {
+            sanitized.push('_');
+            altered = true;
+        }
+    }
+    if sanitized.is_empty() || sanitized.chars().all(|c| c == '_' || c == '-') {
+        altered = true;
+    }
+    if altered {
+        let mut hash: u32 = 0x811c_9dc5;
+        for byte in trimmed.as_bytes() {
+            hash ^= u32::from(*byte);
+            hash = hash.wrapping_mul(0x0100_0193);
+        }
+        format!("{sanitized}_{hash:08x}")
+    } else {
+        sanitized
+    }
+}
+
 /// Converts [`OciImageConfig`] into the control-plane [`TemplateOciMetadata`].
 #[must_use]
 pub fn oci_config_to_metadata(cfg: &OciImageConfig) -> TemplateOciMetadata {

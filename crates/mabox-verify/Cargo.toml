@@ -1,0 +1,31 @@
+[package]
+name = "mabox-verify"
+version = "0.1.0"
+description = "Ring 4 Formal-Verification-Driven Design (FVDD) verification suite (Bolero, Kani, Lean 4 DRT, Shuttle, CrashFs, Elle, ESR liveness, and kernel escape contracts)"
+readme = "../../README.md"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dev-dependencies]
+bolero = "0.13"
+mabox-control = { path = "../mabox-control", version = "0.1.0" }
+mabox-core = { path = "../mabox-core", version = "0.1.0" }
+mabox-guest-agent = { path = "../mabox-guest-agent", version = "0.1.0" }
+mabox-oci = { path = "../mabox-oci", version = "0.1.0" }
+mabox-protocol = { path = "../mabox-protocol", version = "0.1.0" }
+mabox-proxy = { path = "../mabox-proxy", version = "0.1.0" }
+mabox-storage = { path = "../mabox-storage", version = "0.1.0" }
+mabox-vfs = { path = "../mabox-vfs", version = "0.1.0" }
+mabox-workspace = { path = "../mabox-workspace", version = "0.1.0" }
+serde_json = "1"
+shuttle = "0.8"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

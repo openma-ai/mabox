@@ -1,0 +1,10 @@
+name = "mabox_proofs"
+version = "0.1.0"
+defaultTargets = ["MaboxProofs", "mabox-drt-oracle"]
+
+[[lean_lib]]
+name = "MaboxProofs"
+
+[[lean_exe]]
+name = "mabox-drt-oracle"
+root = "MaboxProofs.DrtRunner"

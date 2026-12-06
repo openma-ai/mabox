@@ -1371,9 +1371,28 @@ impl ManagedRuntime {
         &self,
         skip_sandboxes: &HashSet<String>,
     ) -> Result<usize, ManagedRuntimeError> {
+        let empty_slots = std::collections::BTreeSet::new();
+        self.cleanup_orphans_skipping_with_slots(skip_sandboxes, &empty_slots)
+    }
+
+    /// Cleans up orphaned host resources while preserving both `skip_sandboxes`
+    /// and every active/pre-warmed TAP slot in `extra_preserve_slots` collected
+    /// across all worker shards and `TapSlotPool`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend-specific cleanup error.
+    pub fn cleanup_orphans_skipping_with_slots(
+        &self,
+        skip_sandboxes: &HashSet<String>,
+        extra_preserve_slots: &std::collections::BTreeSet<u32>,
+    ) -> Result<usize, ManagedRuntimeError> {
         match self {
             Self::Firecracker(runtime) => runtime
-                .cleanup_orphaned_processes_skipping(skip_sandboxes)
+                .cleanup_orphaned_processes_skipping_with_slots(
+                    skip_sandboxes,
+                    extra_preserve_slots,
+                )
                 .map(|count| usize::try_from(count).unwrap_or(usize::MAX))
                 .map_err(ManagedRuntimeError::Firecracker),
             Self::AppleVz(runtime) => runtime
@@ -1730,6 +1749,41 @@ impl ManagedRuntime {
         }
     }
 
+    /// Returns a cloned handle to the shared physical CPU core allocator when
+    /// backed by Firecracker.
+    #[must_use]
+    pub fn shared_cpu_allocator(&self) -> Option<crate::PhysicalCoreAllocator> {
+        match self {
+            Self::Firecracker(runtime) => Some(runtime.shared_cpu_allocator()),
+            Self::AppleVz(_)
+            | Self::GVisor(_)
+            | Self::Crun(_)
+            | Self::Isolate(_)
+            | Self::LinuxNamespace(_)
+            | Self::Wsl(_)
+            | Self::Container(_)
+            | Self::InMemory(_) => None,
+        }
+    }
+
+    /// Returns all active and pre-warmed TAP slot IDs owned by this runtime so
+    /// sharded startup orphan cleanup never reclaims slots owned by other shards
+    /// or `TapSlotPool`.
+    #[must_use]
+    pub fn active_tap_slots(&self) -> Vec<u32> {
+        match self {
+            Self::Firecracker(runtime) => runtime.active_tap_slots(),
+            Self::AppleVz(_)
+            | Self::GVisor(_)
+            | Self::Crun(_)
+            | Self::Isolate(_)
+            | Self::LinuxNamespace(_)
+            | Self::Wsl(_)
+            | Self::Container(_)
+            | Self::InMemory(_) => Vec::new(),
+        }
+    }
+
     /// Returns the backing `LayerStore` root directory for lock-free
     /// cache-affinity scanning when the backend uses CAS storage.
     #[must_use]
@@ -2056,6 +2110,113 @@ impl ManagedRuntime {
             | Self::Wsl(_)
             | Self::Container(_)
             | Self::InMemory(_) => None,
+        }
+    }
+
+    /// Returns the stored [`SandboxPolicy`] metadata for `id` when available
+    /// (used to recover tenant, generation, and fence tokens on direct reattach).
+    #[must_use]
+    pub fn sandbox_policy(&self, id: &SandboxId) -> Option<&SandboxPolicy> {
+        match self {
+            Self::Firecracker(runtime) => runtime.sandbox_policy(id),
+            Self::InMemory(runtime) => runtime.sandbox_policy(id),
+            Self::AppleVz(_)
+            | Self::GVisor(_)
+            | Self::Crun(_)
+            | Self::Isolate(_)
+            | Self::LinuxNamespace(_)
+            | Self::Wsl(_)
+            | Self::Container(_) => None,
+        }
+    }
+
+    /// Persists the latest committed `(generation, fence_token)` metadata onto
+    /// `id`'s runtime record and reattach manifest when supported.
+    pub fn update_sandbox_fence_metadata(
+        &mut self,
+        id: &SandboxId,
+        generation: u64,
+        fence_token: u64,
+    ) {
+        match self {
+            Self::Firecracker(runtime) => {
+                runtime.update_sandbox_fence_metadata(id, generation, fence_token);
+            }
+            Self::InMemory(runtime) => {
+                runtime.update_sandbox_fence_metadata(id, generation, fence_token);
+            }
+            Self::AppleVz(_)
+            | Self::GVisor(_)
+            | Self::Crun(_)
+            | Self::Isolate(_)
+            | Self::LinuxNamespace(_)
+            | Self::Wsl(_)
+            | Self::Container(_) => {}
+        }
+    }
+
+    /// Returns the host-side `rootfs/` directory for directory-backed runtimes
+    /// (`GVisor`, `Crun`, `LinuxNamespace`), enabling direct `dormant_upper/` flush.
+    #[must_use]
+    pub fn sandbox_rootfs_dir(&self, id: &SandboxId) -> Option<PathBuf> {
+        match self {
+            Self::GVisor(runtime) => runtime.sandbox_rootfs_dir(id),
+            Self::Crun(runtime) => runtime.sandbox_rootfs_dir(id),
+            Self::LinuxNamespace(runtime) => runtime.sandbox_rootfs_dir(id),
+            Self::Firecracker(_)
+            | Self::AppleVz(_)
+            | Self::Isolate(_)
+            | Self::Wsl(_)
+            | Self::Container(_)
+            | Self::InMemory(_) => None,
+        }
+    }
+
+    /// Applies a `dormant_upper/` OCI-whiteout `tar` delta into the live guest
+    /// rootfs on guest-agent or in-memory runtimes (ADR-014 §4.2).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedRuntimeError`] if the backend fails to apply the delta
+    /// or does not support in-guest tar flush.
+    pub fn apply_dormant_upper_tar(
+        &self,
+        id: &SandboxId,
+        tar_bytes: Vec<u8>,
+    ) -> Result<(), ManagedRuntimeError> {
+        match self {
+            Self::Firecracker(runtime) => runtime
+                .apply_dormant_upper_tar(id, tar_bytes)
+                .map_err(ManagedRuntimeError::Firecracker),
+            Self::AppleVz(runtime) => runtime
+                .apply_dormant_upper_tar(id, tar_bytes)
+                .map_err(ManagedRuntimeError::AppleVz),
+            Self::InMemory(runtime) => runtime
+                .apply_dormant_upper_tar(id, &tar_bytes)
+                .map_err(ManagedRuntimeError::InMemory),
+            Self::GVisor(_) => Err(ManagedRuntimeError::GVisor(
+                GVisorRuntimeError::Unsupported("apply_dormant_upper_tar"),
+            )),
+            Self::Crun(_) => Err(ManagedRuntimeError::Crun(
+                CrunRuntimeError::UnsupportedOperation("apply_dormant_upper_tar".to_owned()),
+            )),
+            Self::Isolate(_) => Err(ManagedRuntimeError::Isolate(
+                IsolateRuntimeError::UnsupportedCapability("apply_dormant_upper_tar".to_owned()),
+            )),
+            Self::LinuxNamespace(_) => Err(ManagedRuntimeError::LinuxNamespace(
+                LinuxNamespaceError::Unsupported(
+                    "apply_dormant_upper_tar requires directory flush".to_owned(),
+                ),
+            )),
+            Self::Wsl(_) => Err(ManagedRuntimeError::Wsl(WslRuntimeError::CommandFailed(
+                "apply_dormant_upper_tar is unsupported on WSL runtime".to_owned(),
+            ))),
+            Self::Container(_) => Err(ManagedRuntimeError::Container(ContainerRuntimeError::Io(
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "apply_dormant_upper_tar is unsupported on container runtime",
+                ),
+            ))),
         }
     }
 

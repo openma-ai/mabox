@@ -22,6 +22,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle, Thread};
 
+type SandboxRevertEntry = (
+    SandboxKey,
+    Arc<Ordered<PersistedSandbox>>,
+    Arc<Ordered<PersistedSandbox>>,
+);
+type OpRevertEntry = (
+    String,
+    Arc<Ordered<PersistedOperation>>,
+    Arc<Ordered<PersistedOperation>>,
+);
+
 use fjall::{Database, Keyspace, KeyspaceCreateOptions, PersistMode};
 use papaya::{Compute, HashMap as LockFreeMap, Operation};
 use serde::{Deserialize, Serialize};
@@ -49,11 +60,12 @@ use crate::{
     TemplateBuildEvent, TemplateRecord, TemplateStatus, VolumeAttachment, VolumeRecord,
     VolumeStatus, VolumeSyncEvent, apply_template_build_event, check_volume_attachment_allowed,
     command_is_valid_for_state, decode_operation_cursor, decode_sandbox_cursor, default_pool_id,
-    encode_operation_cursor, encode_sandbox_cursor, is_default_pool_id,
-    metering_state_transition_details, normalize_pool_id, operation_matches_filter,
-    requested_audit_action, sandbox_matches_filter, transitioned_audit_action, unix_now_ms,
+    encode_operation_cursor, encode_sandbox_cursor, is_assignable_sandbox_state,
+    is_default_pool_id, is_lifecycle_command_op, metering_state_transition_details,
+    normalize_pool_id, operation_matches_filter, requested_audit_action, sandbox_blocks_node_drain,
+    sandbox_matches_filter, strip_rw_volume_mounts, transitioned_audit_action, unix_now_ms,
     validate_api_key_id, validate_api_key_record, validate_checkpoint_id, validate_disk_size_mib,
-    validate_pool_name, validate_template_id, validate_volume_id,
+    validate_node_event_transition, validate_pool_name, validate_template_id, validate_volume_id,
 };
 
 const IDEM_PENDING: u8 = 0;
@@ -167,6 +179,37 @@ impl IdemSlot {
             } else {
                 std::thread::yield_now();
             }
+        }
+    }
+}
+
+struct IdemGuard<'a> {
+    store: &'a LsmStore,
+    key: &'a (String, String),
+    slot: &'a Arc<IdemSlot>,
+    armed: bool,
+}
+
+impl<'a> IdemGuard<'a> {
+    const fn new(store: &'a LsmStore, key: &'a (String, String), slot: &'a Arc<IdemSlot>) -> Self {
+        Self {
+            store,
+            key,
+            slot,
+            armed: true,
+        }
+    }
+
+    fn commit(mut self) {
+        self.armed = false;
+        self.slot.state.store(IDEM_COMMITTED, Ordering::Release);
+    }
+}
+
+impl Drop for IdemGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.store.abort_idem(self.key, self.slot);
         }
     }
 }
@@ -699,6 +742,19 @@ impl PersistenceBatchInner<'_> {
         }
     }
 
+    fn remove_release(&mut self, release_id: &str) {
+        match self {
+            Self::Fjall { driver, batch } => {
+                batch.remove(&driver.ks_releases, release_id.as_bytes());
+            }
+            Self::Sqlite { ops } => {
+                ops.push(SqliteOp::DeleteRelease {
+                    release_id: release_id.to_owned(),
+                });
+            }
+        }
+    }
+
     fn put_rollout(&mut self, record: &crate::RolloutRecord) -> Result<(), StoreError> {
         match self {
             Self::Fjall { driver, batch } => {
@@ -720,6 +776,19 @@ impl PersistenceBatchInner<'_> {
                     payload_json,
                 });
                 Ok(())
+            }
+        }
+    }
+
+    fn remove_rollout(&mut self, rollout_id: &str) {
+        match self {
+            Self::Fjall { driver, batch } => {
+                batch.remove(&driver.ks_rollouts, rollout_id.as_bytes());
+            }
+            Self::Sqlite { ops } => {
+                ops.push(SqliteOp::DeleteRollout {
+                    rollout_id: rollout_id.to_owned(),
+                });
             }
         }
     }
@@ -750,6 +819,7 @@ struct LsmBackend {
     api_keys: LockFreeMap<String, Arc<ApiKeyRecord>>,
     releases: LockFreeMap<String, Arc<crate::ReleaseManifest>>,
     rollouts: LockFreeMap<String, Arc<crate::RolloutRecord>>,
+    active_pool_rollouts: LockFreeMap<String, String>,
     external_audit_sink: LockFreeMap<u8, Arc<dyn crate::AuditStore>>,
 }
 
@@ -1268,11 +1338,19 @@ impl LsmStore {
         }
 
         let rollouts: LockFreeMap<String, Arc<crate::RolloutRecord>> = LockFreeMap::new();
+        let active_pool_rollouts: LockFreeMap<String, String> = LockFreeMap::new();
         {
             let ro_g = rollouts.pin();
+            let pool_g = active_pool_rollouts.pin();
             for entry in ks_rollouts.iter() {
                 let (_key, val) = entry.into_inner().map_err(lsm_err)?;
                 let record: crate::RolloutRecord = decode_lsm_record(&val)?;
+                if !record.status.is_terminal() {
+                    pool_g.insert(
+                        normalize_pool_id(&record.pool).to_owned(),
+                        record.rollout_id.clone(),
+                    );
+                }
                 ro_g.insert(record.rollout_id.clone(), Arc::new(record));
             }
         }
@@ -1321,6 +1399,7 @@ impl LsmStore {
                 api_keys,
                 releases,
                 rollouts,
+                active_pool_rollouts,
                 external_audit_sink: LockFreeMap::new(),
             }),
         })
@@ -1398,9 +1477,17 @@ impl LsmStore {
             }
         }
         let rollouts: LockFreeMap<String, Arc<crate::RolloutRecord>> = LockFreeMap::new();
+        let active_pool_rollouts: LockFreeMap<String, String> = LockFreeMap::new();
         {
             let ro_g = rollouts.pin();
+            let pool_g = active_pool_rollouts.pin();
             for record in loaded.rollouts {
+                if !record.status.is_terminal() {
+                    pool_g.insert(
+                        normalize_pool_id(&record.pool).to_owned(),
+                        record.rollout_id.clone(),
+                    );
+                }
                 ro_g.insert(record.rollout_id.clone(), Arc::new(record));
             }
         }
@@ -1513,6 +1600,7 @@ impl LsmStore {
                 api_keys,
                 releases,
                 rollouts,
+                active_pool_rollouts,
                 external_audit_sink: LockFreeMap::new(),
             }),
         })
@@ -2152,6 +2240,7 @@ impl LsmStore {
         let _ = self.inner.bump_store_revision();
         let mut batch = self.inner.new_batch();
         batch.put_node(&node.0, persisted.as_ref())?;
+        let mut touched_reverts: Vec<SandboxRevertEntry> = Vec::new();
         if !recent_activity.is_empty() {
             let touched: HashSet<&str> = recent_activity.iter().map(String::as_str).collect();
             let sb_g = self.inner.sandboxes.pin();
@@ -2159,6 +2248,7 @@ impl LsmStore {
                 .iter()
                 .filter(|(_, entry)| {
                     entry.item.observed == SandboxStateWire::Running
+                        && entry.item.assigned_node.as_deref() == Some(node.0.as_str())
                         && touched.contains(entry.item.sandbox.as_str())
                         && entry.item.last_activity_unix_ms < now_unix_ms
                 })
@@ -2168,6 +2258,7 @@ impl LsmStore {
                 let res = sb_g.compute(key.clone(), |entry| match entry {
                     Some((_, current))
                         if current.item.observed == SandboxStateWire::Running
+                            && current.item.assigned_node.as_deref() == Some(node.0.as_str())
                             && current.item.last_activity_unix_ms < now_unix_ms =>
                     {
                         let mut updated = current.item.clone();
@@ -2179,12 +2270,27 @@ impl LsmStore {
                     }
                     _ => Operation::Abort(()),
                 });
-                if let Compute::Updated { new, .. } = res {
-                    batch.put_sandbox(&key, new.1.as_ref())?;
+                if let Compute::Updated { old, new } = res {
+                    let old_arc = Arc::clone(old.1);
+                    let new_arc = Arc::clone(new.1);
+                    if let Err(err) = batch.put_sandbox(&key, new_arc.as_ref()) {
+                        drop(sb_g);
+                        self.revert_sandbox(&key, &new_arc, &old_arc);
+                        for (rk, rnew, rold) in touched_reverts {
+                            self.revert_sandbox(&rk, &rnew, &rold);
+                        }
+                        return Err(ControlError::Store(err));
+                    }
+                    touched_reverts.push((key, new_arc, old_arc));
                 }
             }
         }
-        self.inner.commit_batch(batch)?;
+        if let Err(err) = self.inner.commit_batch(batch) {
+            for (rk, rnew, rold) in touched_reverts {
+                self.revert_sandbox(&rk, &rnew, &rold);
+            }
+            return Err(ControlError::Store(err));
+        }
         node_g.insert(node.0.clone(), persisted);
         Ok(())
     }
@@ -2215,10 +2321,7 @@ impl LsmStore {
             .values()
             .filter(|sb| {
                 sb.item.assigned_node.as_deref() == Some(node.as_str())
-                    && matches!(
-                        sb.item.observed,
-                        SandboxStateWire::Creating | SandboxStateWire::Running
-                    )
+                    && sandbox_blocks_node_drain(&sb.item)
             })
             .count();
         let effective_state =
@@ -2300,21 +2403,46 @@ impl LsmStore {
                 error_out = Some(ControlError::NotFound(key.clone()));
                 return Operation::Abort(());
             };
-            if current.item.runtime_generation != report.generation
-                || current.item.fence_token != report.fence_token
-            {
-                error_out = Some(ControlError::StaleFence {
-                    expected_generation: current.item.runtime_generation,
-                    expected_fence: current.item.fence_token,
-                });
-                return Operation::Abort(());
-            }
+            let next_fence = match mabox_core::fsm::sandbox::validate_emergency_checkpoint(
+                current.item.observed.into(),
+                current.item.assigned_node.as_deref(),
+                &report.node_id,
+                mabox_core::fsm::FenceStamp::new(
+                    current.item.runtime_generation,
+                    current.item.fence_token,
+                ),
+                mabox_core::fsm::FenceStamp::new(report.generation, report.fence_token),
+            ) {
+                Ok(bumped) => bumped,
+                Err(mabox_core::fsm::sandbox::SandboxFsmError::StaleFence { expected, .. }) => {
+                    error_out = Some(ControlError::StaleFence {
+                        expected_generation: expected.generation,
+                        expected_fence: expected.fence_token,
+                    });
+                    return Operation::Abort(());
+                }
+                Err(mabox_core::fsm::sandbox::SandboxFsmError::WrongOwnerNode) => {
+                    error_out = Some(ControlError::InvalidNodeState(format!(
+                        "emergency checkpoint node {:?} does not own sandbox {}",
+                        report.node_id, key.sandbox
+                    )));
+                    return Operation::Abort(());
+                }
+                Err(_) => {
+                    error_out = Some(ControlError::InvalidNodeState(format!(
+                        "cannot emergency-checkpoint terminal sandbox in state {:?}",
+                        current.item.observed
+                    )));
+                    return Operation::Abort(());
+                }
+            };
             let mut updated = current.item.clone();
             updated.desired = DesiredState::Paused;
             updated.observed = SandboxStateWire::Paused;
             updated.checkpoint = Some(report.checkpoint.clone());
             updated.assigned_node = None;
             updated.pending_assignment = false;
+            updated.fence_token = next_fence.fence_token;
             if let Some(compat) = report.compat_class_id.as_deref().filter(|s| !s.is_empty()) {
                 updated.policy.required_compat_class = Some(compat.to_owned());
             }
@@ -2328,16 +2456,68 @@ impl LsmStore {
         if let Some(err) = error_out {
             return Err(err);
         }
-        let Compute::Updated { new, .. } = compute else {
+        let Compute::Updated { old, new } = compute else {
             return Err(ControlError::NotFound(key));
         };
+        let old_sb = Arc::clone(old.1);
         let new_sb = Arc::clone(new.1);
-        let public = new_sb.item.to_public()?;
+        drop(sb_g);
+        let public = match new_sb.item.to_public() {
+            Ok(public) => public,
+            Err(err) => {
+                self.revert_sandbox(&key, &new_sb, &old_sb);
+                return Err(err);
+            }
+        };
+        let failed_ops: Vec<OpRevertEntry> = {
+            let op_g = self.inner.operations.pin();
+            let matching_ids: Vec<String> = op_g
+                .values()
+                .filter(|entry| {
+                    entry.item.tenant == key.tenant
+                        && entry.item.sandbox == key.sandbox.as_str()
+                        && matches!(
+                            entry.item.phase,
+                            OperationPhase::Pending | OperationPhase::Running
+                        )
+                })
+                .map(|entry| entry.item.id.clone())
+                .collect();
+            let mut transitioned = Vec::new();
+            for op_id in matching_ids {
+                let res = op_g.compute(op_id.clone(), |entry| match entry {
+                    Some((_, current))
+                        if matches!(
+                            current.item.phase,
+                            OperationPhase::Pending | OperationPhase::Running
+                        ) =>
+                    {
+                        let mut updated = current.item.clone();
+                        updated.phase = OperationPhase::Failed;
+                        updated.error = Some("sandbox preempted via emergency checkpoint".into());
+                        Operation::Insert(Arc::new(Ordered {
+                            order: current.order,
+                            item: updated,
+                        }))
+                    }
+                    _ => Operation::Abort(()),
+                });
+                if let Compute::Updated {
+                    old: (_, prev_op),
+                    new: (_, next_op),
+                } = res
+                {
+                    transitioned.push((op_id, Arc::clone(prev_op), Arc::clone(next_op)));
+                }
+            }
+            transitioned
+        };
         let cp_key = (
             key.tenant.clone(),
             report.checkpoint.source_sandbox.clone(),
             report.checkpoint.checkpoint_id.clone(),
         );
+        let durable_unix_ms = (!report.local_only_peer_handoff).then_some(report.at_unix_ms);
         let cp_rec = Arc::new(CheckpointRecord {
             tenant: key.tenant.clone(),
             sandbox: report.checkpoint.source_sandbox.clone(),
@@ -2360,7 +2540,7 @@ impl LsmStore {
             } else {
                 CheckpointRemoteState::Durable
             },
-            durable_unix_ms: None,
+            durable_unix_ms,
         });
         let audit_seq = self.inner.alloc_seq();
         let audit_order = self.inner.alloc_order();
@@ -2382,10 +2562,26 @@ impl LsmStore {
         };
         let _ = self.inner.bump_store_revision();
         let mut batch = self.inner.new_batch();
-        batch.put_sandbox(&key, new_sb.as_ref())?;
-        batch.put_checkpoint(cp_rec.as_ref())?;
-        batch.put_audit_event(audit_order, &audit)?;
-        self.inner.commit_batch(batch)?;
+        let persist_result = (|| -> Result<(), StoreError> {
+            batch.put_sandbox(&key, new_sb.as_ref())?;
+            for (op_id, _, next_op) in &failed_ops {
+                batch.put_operation(op_id, next_op.as_ref())?;
+            }
+            batch.put_checkpoint(cp_rec.as_ref())?;
+            batch.put_audit_event(audit_order, &audit)?;
+            self.inner.commit_batch(batch)
+        })();
+        if let Err(err) = persist_result {
+            self.revert_sandbox(&key, &new_sb, &old_sb);
+            for (op_id, prev_op, next_op) in &failed_ops {
+                self.revert_operation(op_id, next_op, prev_op);
+            }
+            return Err(ControlError::Store(err));
+        }
+        self.inner.sync_autopause_index(&key, &new_sb.item);
+        for (_, _, next_op) in &failed_ops {
+            self.inner.sync_running_op_index(&next_op.item);
+        }
         self.inner.checkpoints.pin().insert(cp_key, cp_rec);
         self.inner.cache_audit_event(audit_order, audit);
         Ok(public)
@@ -2463,6 +2659,7 @@ impl LsmStore {
                 continue;
             }
             drop(idem_g);
+            let idem_guard = IdemGuard::new(self, &idem_key, &slot);
 
             let sandbox_name = request.key.sandbox.as_str().to_owned();
             if self
@@ -2472,7 +2669,6 @@ impl LsmStore {
                 .try_insert(sandbox_name.clone(), request.key.clone())
                 .is_err()
             {
-                self.abort_idem(&idem_key, &slot);
                 return Err(ControlError::AlreadyExists(request.key.clone()));
             }
 
@@ -2486,7 +2682,6 @@ impl LsmStore {
                 Ok(public) => public,
                 Err(error) => {
                     self.inner.sandbox_ids.pin().remove(&sandbox_name);
-                    self.abort_idem(&idem_key, &slot);
                     return Err(error);
                 }
             };
@@ -2505,7 +2700,6 @@ impl LsmStore {
                 Ok(public) => public,
                 Err(error) => {
                     self.inner.sandbox_ids.pin().remove(&sandbox_name);
-                    self.abort_idem(&idem_key, &slot);
                     return Err(error);
                 }
             };
@@ -2539,7 +2733,6 @@ impl LsmStore {
             })();
             if let Err(error) = persist_result {
                 self.inner.sandbox_ids.pin().remove(&sandbox_name);
-                self.abort_idem(&idem_key, &slot);
                 return Err(ControlError::Store(error));
             }
 
@@ -2555,7 +2748,7 @@ impl LsmStore {
                 .insert(op_id.clone(), Arc::clone(&ordered_op));
             self.inner.sync_running_op_index(&ordered_op.item);
             self.inner.cache_audit_event(order, audit);
-            slot.state.store(IDEM_COMMITTED, Ordering::Release);
+            idem_guard.commit();
 
             return Ok(OperationRef {
                 operation_id: op_id,
@@ -2594,6 +2787,15 @@ impl LsmStore {
                         expected: expected_revision,
                         actual: current.item.revision,
                     });
+                }
+                if matches!(
+                    current.item.observed,
+                    SandboxStateWire::Stopped | SandboxStateWire::Failed
+                ) {
+                    return Operation::Abort(ControlError::InvalidNodeState(format!(
+                        "cannot renew lease for terminal sandbox in state {:?}",
+                        current.item.observed
+                    )));
                 }
                 let mut updated = current.item.clone();
                 if let Err(error) = updated.lease.renew(extension_ms, now_unix_ms) {
@@ -2703,22 +2905,38 @@ impl LsmStore {
                 continue;
             }
             drop(idem_g);
+            let idem_guard = IdemGuard::new(self, &idem_key, &slot);
 
-            let Some(target_pool) = self
+            let Some((target_pool, target_lifecycle)) = self
                 .inner
                 .nodes
                 .pin()
                 .get(&node.0)
-                .map(|entry| entry.item.pool_id().to_owned())
+                .map(|entry| (entry.item.pool_id().to_owned(), entry.item.lifecycle_state))
             else {
-                self.abort_idem(&idem_key, &slot);
                 return Err(ControlError::NodeNotFound(node.clone()));
             };
+            if matches!(
+                target_lifecycle,
+                crate::NodeLifecycleState::Drained | crate::NodeLifecycleState::Retired
+            ) {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "node {} is {} and cannot accept sandbox assignments",
+                    node.0,
+                    target_lifecycle.as_str()
+                )));
+            }
 
             let sb_g = self.inner.sandboxes.pin();
             let compute = sb_g.compute(key.clone(), |entry| match entry {
                 None => Operation::Abort(ControlError::NotFound(key.clone())),
                 Some((_, current)) => {
+                    if !is_assignable_sandbox_state(current.item.observed) {
+                        return Operation::Abort(ControlError::InvalidNodeState(format!(
+                            "cannot assign sandbox {} in state {:?}",
+                            key.sandbox, current.item.observed
+                        )));
+                    }
                     if !current.item.allows_pool(&target_pool) {
                         return Operation::Abort(ControlError::InvalidNodeState(format!(
                             "cross-pool assignment rejected: sandbox {} requires pool {}, node {} belongs to pool {target_pool}",
@@ -2763,12 +2981,10 @@ impl LsmStore {
                 Compute::Updated { old, new } => (Arc::clone(old.1), Arc::clone(new.1)),
                 Compute::Aborted(error) => {
                     drop(sb_g);
-                    self.abort_idem(&idem_key, &slot);
                     return Err(error);
                 }
                 Compute::Inserted(_, _) | Compute::Removed(_, _) => {
                     drop(sb_g);
-                    self.abort_idem(&idem_key, &slot);
                     return Err(ControlError::NotFound(key.clone()));
                 }
             };
@@ -2824,7 +3040,6 @@ impl LsmStore {
             })();
             if let Err(error) = persist_result {
                 self.revert_sandbox(key, &new_arc, &old_arc);
-                self.abort_idem(&idem_key, &slot);
                 return Err(ControlError::Store(error));
             }
 
@@ -2835,7 +3050,7 @@ impl LsmStore {
                 .insert(op_id.clone(), Arc::clone(&ordered_op));
             self.inner.sync_running_op_index(&ordered_op.item);
             self.inner.cache_audit_event(order, audit);
-            slot.state.store(IDEM_COMMITTED, Ordering::Release);
+            idem_guard.commit();
 
             return Ok(NodeCommand {
                 operation_id: op_id,
@@ -2961,7 +3176,8 @@ impl LsmStore {
                 && cur.checkpoint_id == req_id
             {
                 let is_deleting = cp_g.values().any(|cp| {
-                    cp.sandbox == cur.source_sandbox
+                    cp.tenant == key.tenant
+                        && cp.sandbox == cur.source_sandbox
                         && cp.checkpoint_id == cur.checkpoint_id
                         && cp.status == CheckpointStatus::Deleting
                 });
@@ -2980,7 +3196,8 @@ impl LsmStore {
             return Err(ControlError::MissingCheckpoint(key.clone()));
         };
         let is_deleting = cp_g.values().any(|cp| {
-            cp.sandbox == cur.source_sandbox
+            cp.tenant == key.tenant
+                && cp.sandbox == cur.source_sandbox
                 && cp.checkpoint_id == cur.checkpoint_id
                 && cp.status == CheckpointStatus::Deleting
         });
@@ -3047,6 +3264,7 @@ impl LsmStore {
                 continue;
             }
             drop(idem_g);
+            let idem_guard = IdemGuard::new(self, &idem_key, &slot);
 
             let sb_g = self.inner.sandboxes.pin();
             let compute = sb_g.compute(key.clone(), |entry| match entry {
@@ -3069,6 +3287,23 @@ impl LsmStore {
                             "sandbox has not been assigned to a node".into(),
                         ));
                     }
+                    let has_conflicting = self.inner.operations.pin().values().any(|op| {
+                        op.item.tenant == key.tenant
+                            && op.item.sandbox == key.sandbox.as_str()
+                            && op.item.generation == current.item.runtime_generation
+                            && op.item.fence_token == current.item.fence_token
+                            && matches!(
+                                op.item.phase,
+                                OperationPhase::Pending | OperationPhase::Running
+                            )
+                            && is_lifecycle_command_op(op.item.kind)
+                    });
+                    if has_conflicting {
+                        return Operation::Abort(ControlError::InvalidNodeState(
+                            "conflicting lifecycle operation is already in flight for sandbox"
+                                .into(),
+                        ));
+                    }
                     let mut updated = current.item.clone();
                     updated.desired = desired;
                     updated.revision = updated.revision.saturating_add(1);
@@ -3082,18 +3317,22 @@ impl LsmStore {
                 Compute::Updated { old, new } => (Arc::clone(old.1), Arc::clone(new.1)),
                 Compute::Aborted(error) => {
                     drop(sb_g);
-                    self.abort_idem(&idem_key, &slot);
                     return Err(error);
                 }
                 Compute::Inserted(_, _) | Compute::Removed(_, _) => {
                     drop(sb_g);
-                    self.abort_idem(&idem_key, &slot);
                     return Err(ControlError::NotFound(key.clone()));
                 }
             };
             drop(sb_g);
 
-            let public_sandbox = new_arc.item.to_public()?;
+            let public_sandbox = match new_arc.item.to_public() {
+                Ok(public) => public,
+                Err(error) => {
+                    self.revert_sandbox(key, &new_arc, &old_arc);
+                    return Err(error);
+                }
+            };
             let generation = new_arc.item.runtime_generation;
             let fence_token = new_arc.item.fence_token;
             let operation = PersistedOperation {
@@ -3107,7 +3346,13 @@ impl LsmStore {
                 command: Some(command_kind.clone()),
                 error: None,
             };
-            let public_operation = operation.to_public()?;
+            let public_operation = match operation.to_public() {
+                Ok(public) => public,
+                Err(error) => {
+                    self.revert_sandbox(key, &new_arc, &old_arc);
+                    return Err(error);
+                }
+            };
             let audit_seq = self.inner.alloc_seq();
             let audit = make_op_requested_audit(audit_seq, &operation);
             let ordered_op = Arc::new(Ordered {
@@ -3134,7 +3379,6 @@ impl LsmStore {
             })();
             if let Err(error) = persist_result {
                 self.revert_sandbox(key, &new_arc, &old_arc);
-                self.abort_idem(&idem_key, &slot);
                 return Err(ControlError::Store(error));
             }
 
@@ -3144,7 +3388,7 @@ impl LsmStore {
                 .insert(op_id.clone(), Arc::clone(&ordered_op));
             self.inner.sync_running_op_index(&ordered_op.item);
             self.inner.cache_audit_event(order, audit);
-            slot.state.store(IDEM_COMMITTED, Ordering::Release);
+            idem_guard.commit();
 
             return Ok(OperationRef {
                 operation_id: op_id.clone(),
@@ -3216,6 +3460,8 @@ impl LsmStore {
             .ok_or_else(|| ControlError::NotFound(key.clone()))?;
         if current_sb.runtime_generation != event.generation
             || current_sb.fence_token != event.fence_token
+            || existing_op.item.generation != event.generation
+            || existing_op.item.fence_token != event.fence_token
         {
             return Err(ControlError::StaleFence {
                 expected_generation: current_sb.runtime_generation,
@@ -3261,7 +3507,6 @@ impl LsmStore {
         };
         drop(op_g);
 
-        let is_destroy = new_op.item.kind == OperationKind::Destroy;
         let is_wake = matches!(
             new_op.item.kind,
             OperationKind::Resume | OperationKind::Restore
@@ -3278,13 +3523,10 @@ impl LsmStore {
                         expected_fence: current.item.fence_token,
                     });
                 }
-                if current.item.observed == SandboxStateWire::Paused
-                    && event.observed == SandboxStateWire::Dormant
+                if let Err(error) =
+                    validate_node_event_transition(current.item.observed, event.observed)
                 {
-                    return Operation::Abort(ControlError::InvalidNodeState(
-                        "cannot transition directly from Paused to Dormant; resume or discard memory checkpoint first"
-                            .into(),
-                    ));
+                    return Operation::Abort(error);
                 }
                 let mut updated = current.item.clone();
                 updated.observed = event.observed;
@@ -3305,7 +3547,7 @@ impl LsmStore {
                 if event.checkpoint.is_some() {
                     updated.checkpoint.clone_from(&event.checkpoint);
                 }
-                if event.observed == SandboxStateWire::Stopped && is_destroy {
+                if event.observed == SandboxStateWire::Stopped {
                     updated.assigned_node = None;
                 }
                 updated.revision = updated.revision.saturating_add(1);
@@ -3330,7 +3572,14 @@ impl LsmStore {
         };
         drop(sb_g);
 
-        let public = new_sb.item.to_public()?;
+        let public = match new_sb.item.to_public() {
+            Ok(public) => public,
+            Err(error) => {
+                self.revert_sandbox(key, &new_sb, &old_sb);
+                self.revert_operation(&event.operation_id, &new_op, &old_op);
+                return Err(error);
+            }
+        };
         let audit_seq = self.inner.alloc_seq();
         let order = self.inner.alloc_order();
         let audit = make_op_transitioned_audit_at(audit_seq, &new_op.item, at_unix_ms);
@@ -3543,6 +3792,7 @@ impl LsmStore {
                 continue;
             }
             drop(idem_g);
+            let idem_guard = IdemGuard::new(self, &idem_key, &slot);
 
             let sb_g = self.inner.sandboxes.pin();
             let compute = sb_g.compute(key.clone(), |entry| match entry {
@@ -3577,18 +3827,22 @@ impl LsmStore {
                 Compute::Updated { old, new } => (Arc::clone(old.1), Arc::clone(new.1)),
                 Compute::Aborted(error) => {
                     drop(sb_g);
-                    self.abort_idem(&idem_key, &slot);
                     return Err(error);
                 }
                 Compute::Inserted(_, _) | Compute::Removed(_, _) => {
                     drop(sb_g);
-                    self.abort_idem(&idem_key, &slot);
                     return Err(ControlError::NotFound(key.clone()));
                 }
             };
             drop(sb_g);
 
-            let public_sandbox = new_arc.item.to_public()?;
+            let public_sandbox = match new_arc.item.to_public() {
+                Ok(public) => public,
+                Err(error) => {
+                    self.revert_sandbox(key, &new_arc, &old_arc);
+                    return Err(error);
+                }
+            };
             let generation = new_arc.item.runtime_generation;
             let fence_token = new_arc.item.fence_token;
             let operation = PersistedOperation {
@@ -3602,7 +3856,13 @@ impl LsmStore {
                 command: None,
                 error: None,
             };
-            let public_operation = operation.to_public()?;
+            let public_operation = match operation.to_public() {
+                Ok(public) => public,
+                Err(error) => {
+                    self.revert_sandbox(key, &new_arc, &old_arc);
+                    return Err(error);
+                }
+            };
             let exec_req = PersistedExecRequest {
                 operation_id: op_id.clone(),
                 tenant: key.tenant.clone(),
@@ -3640,7 +3900,6 @@ impl LsmStore {
             })();
             if let Err(error) = persist_result {
                 self.revert_sandbox(key, &new_arc, &old_arc);
-                self.abort_idem(&idem_key, &slot);
                 return Err(ControlError::Store(error));
             }
 
@@ -3654,7 +3913,7 @@ impl LsmStore {
                 .insert(op_id.clone(), Arc::clone(&ordered_op));
             self.inner.sync_running_op_index(&ordered_op.item);
             self.inner.cache_audit_event(order, audit);
-            slot.state.store(IDEM_COMMITTED, Ordering::Release);
+            idem_guard.commit();
 
             return Ok(ExecOperationRef {
                 operation_id: op_id.clone(),
@@ -3732,37 +3991,68 @@ impl LsmStore {
                 error: result.error.clone(),
             },
         });
-
-        let res_g = self.inner.exec_results.pin();
-        if let Err(occupied) =
-            res_g.try_insert(result.operation_id.clone(), Arc::clone(&persisted_res))
+        // Publish exec_result BEFORE transitioning operation phase so concurrent
+        // readers (e.g. live exec streams) can never observe a Succeeded operation
+        // with a missing ExecRecord.
+        if let Err(occupied) = self
+            .inner
+            .exec_results
+            .pin()
+            .try_insert(result.operation_id.clone(), Arc::clone(&persisted_res))
         {
             let existing = &occupied.current.item;
-            let record = ExecRecord {
+            let _ = self.inner.bump_store_revision();
+            return Ok(ExecRecord {
                 operation_id: existing.operation_id.clone(),
                 request_id: existing.request_id,
                 stdout: existing.stdout.clone(),
                 stderr: existing.stderr.clone(),
                 exit_code: existing.exit_code,
                 error: existing.error.clone(),
-            };
-            drop(res_g);
-            let _ = self.inner.bump_store_revision();
-            return Ok(record);
+            });
         }
-        drop(res_g);
 
-        let mut updated_op = op_entry.item.clone();
-        updated_op.phase = if result.error.is_some() {
+        let target_phase = if result.error.is_some() {
             OperationPhase::Failed
         } else {
             OperationPhase::Succeeded
         };
-        updated_op.error.clone_from(&result.error);
-        let new_op = Arc::new(Ordered {
-            order: op_entry.order,
-            item: updated_op,
+        let op_g = self.inner.operations.pin();
+        let op_compute = op_g.compute(result.operation_id.clone(), |entry| match entry {
+            None => Operation::Abort(None),
+            Some((_, current)) => {
+                if current.item.phase != OperationPhase::Running {
+                    return Operation::Abort(Some(current.item.phase));
+                }
+                let mut updated = current.item.clone();
+                updated.phase = target_phase;
+                updated.error.clone_from(&result.error);
+                Operation::Insert(Arc::new(Ordered {
+                    order: current.order,
+                    item: updated,
+                }))
+            }
         });
+        let (old_op, new_op) = match op_compute {
+            Compute::Updated { old, new } => (Arc::clone(old.1), Arc::clone(new.1)),
+            Compute::Aborted(Some(phase)) => {
+                drop(op_g);
+                self.inner.exec_results.pin().remove(&result.operation_id);
+                return Err(ControlError::InvalidNodeState(format!(
+                    "exec operation {} is no longer running ({phase:?})",
+                    result.operation_id
+                )));
+            }
+            Compute::Aborted(None) | Compute::Inserted(_, _) | Compute::Removed(_, _) => {
+                drop(op_g);
+                self.inner.exec_results.pin().remove(&result.operation_id);
+                return Err(ControlError::InvalidNodeState(
+                    "exec result references an unknown operation".into(),
+                ));
+            }
+        };
+        drop(op_g);
+
         let audit_seq = self.inner.alloc_seq();
         let audit = make_op_transitioned_audit(audit_seq, &new_op.item);
         let _ = self.inner.bump_store_revision();
@@ -3775,14 +4065,11 @@ impl LsmStore {
             self.inner.commit_batch(batch)
         })();
         if let Err(error) = persist_result {
+            self.revert_operation(&result.operation_id, &new_op, &old_op);
             self.inner.exec_results.pin().remove(&result.operation_id);
             return Err(ControlError::Store(error));
         }
 
-        self.inner
-            .operations
-            .pin()
-            .insert(new_op.item.id.clone(), Arc::clone(&new_op));
         self.inner.sync_running_op_index(&new_op.item);
         self.inner.cache_audit_event(order, audit);
         // Refresh last_activity_unix_ms on exec completion (without bumping revision)
@@ -3955,6 +4242,7 @@ impl LsmStore {
                 continue;
             }
             drop(idem_g);
+            let idem_guard = IdemGuard::new(self, &idem_key, &slot);
 
             let child_name = child.sandbox.as_str().to_owned();
             if self
@@ -3964,13 +4252,18 @@ impl LsmStore {
                 .try_insert(child_name.clone(), child.clone())
                 .is_err()
             {
-                self.abort_idem(&idem_key, &slot);
                 return Err(ControlError::AlreadyExists(child.clone()));
+            }
+            if source.tenant != child.tenant {
+                self.inner.sandbox_ids.pin().remove(&child_name);
+                return Err(ControlError::InvalidNodeState(format!(
+                    "cross-tenant fork is forbidden: source tenant {:?} != child tenant {:?}",
+                    source.tenant, child.tenant
+                )));
             }
 
             let Some(source_record) = self.get_sandbox_ref(source) else {
                 self.inner.sandbox_ids.pin().remove(&child_name);
-                self.abort_idem(&idem_key, &slot);
                 return Err(ControlError::NotFound(source.clone()));
             };
             let checkpoint = match self.resolve_checkpoint_for_sandbox(
@@ -3981,7 +4274,6 @@ impl LsmStore {
                 Ok(cp) => cp,
                 Err(error) => {
                     self.inner.sandbox_ids.pin().remove(&child_name);
-                    self.abort_idem(&idem_key, &slot);
                     return Err(error);
                 }
             };
@@ -3994,6 +4286,8 @@ impl LsmStore {
             child_record.runtime_generation = child_record.runtime_generation.saturating_add(1);
             child_record.fence_token = 0;
             child_record.assigned_node = None;
+            child_record.pending_assignment = false;
+            child_record.restore_outcome = None;
             child_record.revision = 1;
             child_record.checkpoint = Some(checkpoint);
             if let Some(mut override_policy) = normalized_override.clone() {
@@ -4003,20 +4297,20 @@ impl LsmStore {
                     override_policy.pool.clone_from(&child_record.policy.pool);
                 }
                 child_record.policy = override_policy;
+            } else {
+                strip_rw_volume_mounts(&mut child_record.policy);
             }
             if !options.is_empty()
                 && let Err(error) =
                     options.validate_and_apply(&mut child_record.spec, &mut child_record.policy)
             {
                 self.inner.sandbox_ids.pin().remove(&child_name);
-                self.abort_idem(&idem_key, &slot);
                 return Err(error);
             }
             let spec = match child_record.spec.to_spec() {
                 Ok(spec) => spec,
                 Err(error) => {
                     self.inner.sandbox_ids.pin().remove(&child_name);
-                    self.abort_idem(&idem_key, &slot);
                     return Err(error);
                 }
             };
@@ -4026,7 +4320,6 @@ impl LsmStore {
                 Ok(public) => public,
                 Err(error) => {
                     self.inner.sandbox_ids.pin().remove(&child_name);
-                    self.abort_idem(&idem_key, &slot);
                     return Err(error);
                 }
             };
@@ -4042,7 +4335,13 @@ impl LsmStore {
                 command: None,
                 error: None,
             };
-            let public_operation = operation.to_public()?;
+            let public_operation = match operation.to_public() {
+                Ok(public) => public,
+                Err(error) => {
+                    self.inner.sandbox_ids.pin().remove(&child_name);
+                    return Err(error);
+                }
+            };
             let audit_seq = self.inner.alloc_seq();
             let audit = make_op_requested_audit(audit_seq, &operation);
             let ordered_sb = Arc::new(Ordered {
@@ -4073,7 +4372,6 @@ impl LsmStore {
             })();
             if let Err(error) = persist_result {
                 self.inner.sandbox_ids.pin().remove(&child_name);
-                self.abort_idem(&idem_key, &slot);
                 return Err(ControlError::Store(error));
             }
 
@@ -4088,7 +4386,7 @@ impl LsmStore {
                 .insert(op_id.clone(), Arc::clone(&ordered_op));
             self.inner.sync_running_op_index(&ordered_op.item);
             self.inner.cache_audit_event(order, audit);
-            slot.state.store(IDEM_COMMITTED, Ordering::Release);
+            idem_guard.commit();
 
             return Ok(OperationRef {
                 operation_id: op_id,
@@ -4319,8 +4617,29 @@ impl LsmStore {
             }
         }
 
+        let detached_volumes =
+            self.detach_volumes_for_sandboxes_in_batch(&affected, at_unix_ms, &mut batch)?;
+        let failed_templates = self.fail_building_templates_for_node_in_batch(
+            node.0.as_str(),
+            "builder node restarted before template build completed",
+            at_unix_ms,
+            &mut batch,
+        )?;
+
         let _ = self.inner.bump_store_revision();
         self.inner.commit_batch(batch)?;
+        if !detached_volumes.is_empty() {
+            let vol_g = self.inner.volumes.pin();
+            for (vkey, vol) in detached_volumes {
+                vol_g.insert(vkey, vol);
+            }
+        }
+        if !failed_templates.is_empty() {
+            let tmpl_g = self.inner.templates.pin();
+            for (tkey, tmpl) in failed_templates {
+                tmpl_g.insert(tkey, tmpl);
+            }
+        }
         Ok(NodeRestartReconcileReport {
             failed_sandboxes: affected.len() as u64,
             preserved_sandboxes: preserved,
@@ -4591,6 +4910,15 @@ impl LsmStore {
             }
         }
 
+        let detached_volumes =
+            self.detach_volumes_for_sandboxes_in_batch(&affected, at_unix_ms, &mut batch)?;
+        let failed_templates = self.fail_building_templates_for_node_in_batch(
+            node.0.as_str(),
+            "builder node restarted before template build completed",
+            at_unix_ms,
+            &mut batch,
+        )?;
+
         let failed_closed_count = affected.len() as u64;
         if preserved_count > 0 || failed_closed_count > 0 {
             let audit_seq = self.inner.alloc_seq();
@@ -4611,8 +4939,26 @@ impl LsmStore {
             };
             batch.put_audit_event(audit_order, &audit)?;
             self.inner.cache_audit_event(audit_order, audit);
+        }
+        if preserved_count > 0
+            || failed_closed_count > 0
+            || !detached_volumes.is_empty()
+            || !failed_templates.is_empty()
+        {
             let _ = self.inner.bump_store_revision();
             self.inner.commit_batch(batch)?;
+            if !detached_volumes.is_empty() {
+                let vol_g = self.inner.volumes.pin();
+                for (vkey, vol) in detached_volumes {
+                    vol_g.insert(vkey, vol);
+                }
+            }
+            if !failed_templates.is_empty() {
+                let tmpl_g = self.inner.templates.pin();
+                for (tkey, tmpl) in failed_templates {
+                    tmpl_g.insert(tkey, tmpl);
+                }
+            }
         }
 
         Ok(crate::ReattachReconciliationReport {
@@ -5109,11 +5455,17 @@ impl LsmStore {
             let Some((_, current)) = existing else {
                 return Operation::Abort(());
             };
-            if current.lease_holder != holder {
+            if current.lease_holder != holder
+                || (!release_lease && current.lease_expires_at_unix_ms == 0)
+            {
                 return Operation::Abort(());
             }
             Operation::Insert(Arc::new(crate::autoscaler::PersistedAutoscalerState {
-                lease_holder: current.lease_holder.clone(),
+                lease_holder: if release_lease {
+                    String::new()
+                } else {
+                    current.lease_holder.clone()
+                },
                 lease_expires_at_unix_ms: if release_lease {
                     0
                 } else {
@@ -5123,12 +5475,28 @@ impl LsmStore {
             }))
         });
         if let Compute::Updated {
-            new: (_, updated), ..
+            old: (_, prev),
+            new: (_, updated),
         } = outcome
         {
+            let prev_arc = Arc::clone(prev);
+            let updated_arc = Arc::clone(updated);
+            drop(guard);
             let mut batch = self.inner.new_batch();
-            batch.put_autoscaler_state(updated.as_ref())?;
-            self.inner.commit_batch(batch)?;
+            let persist_result = (|| -> Result<(), StoreError> {
+                batch.put_autoscaler_state(updated_arc.as_ref())?;
+                self.inner.commit_batch(batch)
+            })();
+            if let Err(err) = persist_result {
+                let _ = self.inner.autoscaler_state.pin().compute(0, |entry| {
+                    if entry.is_some_and(|(_, cur)| Arc::ptr_eq(cur, &updated_arc)) {
+                        Operation::Insert(Arc::clone(&prev_arc))
+                    } else {
+                        Operation::Abort(())
+                    }
+                });
+                return Err(ControlError::Store(err));
+            }
         }
         Ok(())
     }
@@ -5296,7 +5664,9 @@ impl LsmStore {
             if sandbox.assigned_node.is_some()
                 && matches!(
                     sandbox.observed,
-                    mabox_core::SandboxState::Running | mabox_core::SandboxState::Paused
+                    mabox_core::SandboxState::Running
+                        | mabox_core::SandboxState::Paused
+                        | mabox_core::SandboxState::Dormant
                 )
             {
                 match self.request_node_command(
@@ -5364,6 +5734,7 @@ impl LsmStore {
         {
             return Ok(None);
         }
+        let idem_guard = IdemGuard::new(self, &idem_key, &slot);
 
         let sb_g = self.inner.sandboxes.pin();
         let compute = sb_g.compute(key.clone(), |entry| match entry {
@@ -5388,7 +5759,6 @@ impl LsmStore {
             _ => Operation::Abort(()),
         });
         let Compute::Updated { old, new } = compute else {
-            self.abort_idem(&idem_key, &slot);
             return Ok(None);
         };
         let prev_arc = Arc::clone(old.1);
@@ -5401,7 +5771,6 @@ impl LsmStore {
             Ok(public) => public,
             Err(error) => {
                 self.revert_sandbox(key, &new_arc, &prev_arc);
-                self.abort_idem(&idem_key, &slot);
                 return Err(error);
             }
         };
@@ -5420,7 +5789,6 @@ impl LsmStore {
             Ok(public) => public,
             Err(error) => {
                 self.revert_sandbox(key, &new_arc, &prev_arc);
-                self.abort_idem(&idem_key, &slot);
                 return Err(error);
             }
         };
@@ -5439,13 +5807,13 @@ impl LsmStore {
             },
         };
 
+        // Scan all operations (not only running_ops) so Pending ops like Create
+        // are also failed closed on hard lease expiry.
         let mut failed_ops = Vec::new();
         {
-            let run_g = self.inner.running_ops.pin();
             let op_g = self.inner.operations.pin();
-            for op_id in run_g.keys() {
-                if let Some(op) = op_g.get(op_id)
-                    && op.item.tenant == key.tenant
+            for op in op_g.values() {
+                if op.item.tenant == key.tenant
                     && op.item.sandbox == key.sandbox.as_str()
                     && matches!(
                         op.item.phase,
@@ -5462,9 +5830,21 @@ impl LsmStore {
                 }
             }
         }
+        let mut expire_keys = HashSet::new();
+        expire_keys.insert((key.tenant.clone(), key.sandbox.as_str().to_owned()));
+        let detached_at = unix_now_ms();
 
         let _ = self.inner.bump_store_revision();
         let mut batch = self.inner.new_batch();
+        let detached_volumes =
+            match self.detach_volumes_for_sandboxes_in_batch(&expire_keys, detached_at, &mut batch)
+            {
+                Ok(updates) => updates,
+                Err(error) => {
+                    self.revert_sandbox(key, &new_arc, &prev_arc);
+                    return Err(ControlError::Store(error));
+                }
+            };
         let persist_result = (|| -> Result<(), StoreError> {
             batch.put_sandbox(key, new_arc.as_ref())?;
             batch.put_operation(&op_id, ordered_op.as_ref())?;
@@ -5477,8 +5857,13 @@ impl LsmStore {
         })();
         if let Err(error) = persist_result {
             self.revert_sandbox(key, &new_arc, &prev_arc);
-            self.abort_idem(&idem_key, &slot);
             return Err(ControlError::Store(error));
+        }
+        if !detached_volumes.is_empty() {
+            let vol_g = self.inner.volumes.pin();
+            for (vkey, vol) in detached_volumes {
+                vol_g.insert(vkey, vol);
+            }
         }
         for failed in failed_ops {
             self.inner
@@ -5495,7 +5880,7 @@ impl LsmStore {
             .insert(op_id.clone(), Arc::clone(&ordered_op));
         self.inner.sync_running_op_index(&ordered_op.item);
         self.inner.cache_audit_event(order, audit);
-        slot.state.store(IDEM_COMMITTED, Ordering::Release);
+        idem_guard.commit();
 
         Ok(Some(OperationRef {
             operation_id: op_id,
@@ -5555,6 +5940,24 @@ impl LsmStore {
 
             if !aged_ops.is_empty() {
                 let op_set: HashSet<String> = aged_ops.into_iter().map(|(_, id)| id).collect();
+                // Remove idempotency keys BEFORE operations so concurrent retries
+                // never observe a committed IdemSlot referencing a pruned operation.
+                let idem_g = self.inner.idempotency.pin();
+                let aged_idem: Vec<(String, String)> = idem_g
+                    .iter()
+                    .filter(|(_, slot)| {
+                        slot.state.load(Ordering::Acquire) == IDEM_COMMITTED
+                            && op_set.contains(&slot.op_id)
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for (tenant, key) in aged_idem {
+                    if idem_g.remove(&(tenant.clone(), key.clone())).is_some() {
+                        batch.remove_idempotency(&tenant, &key);
+                        stats.idempotency_keys_deleted += 1;
+                        dirty = true;
+                    }
+                }
                 let op_g = self.inner.operations.pin();
                 let req_g = self.inner.exec_requests.pin();
                 let exec_result_g = self.inner.exec_results.pin();
@@ -5572,22 +5975,6 @@ impl LsmStore {
                     if exec_result_g.remove(op_id).is_some() {
                         batch.remove_exec_result(op_id);
                         stats.exec_results_deleted += 1;
-                        dirty = true;
-                    }
-                }
-                let idem_g = self.inner.idempotency.pin();
-                let aged_idem: Vec<(String, String)> = idem_g
-                    .iter()
-                    .filter(|(_, slot)| {
-                        slot.state.load(Ordering::Acquire) == IDEM_COMMITTED
-                            && op_set.contains(&slot.op_id)
-                    })
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                for (tenant, key) in aged_idem {
-                    if idem_g.remove(&(tenant.clone(), key.clone())).is_some() {
-                        batch.remove_idempotency(&tenant, &key);
-                        stats.idempotency_keys_deleted += 1;
                         dirty = true;
                     }
                 }
@@ -5616,6 +6003,63 @@ impl LsmStore {
             self.inner.commit_batch(batch)?;
         }
         Ok(stats)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn detach_volumes_for_sandboxes_in_batch(
+        &self,
+        keys: &HashSet<(String, String)>,
+        at_unix_ms: u64,
+        batch: &mut PersistenceBatch<'_>,
+    ) -> Result<Vec<((String, String), Arc<VolumeRecord>)>, StoreError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let vol_g = self.inner.volumes.pin();
+        let mut updates = Vec::new();
+        for (vkey, vol) in &vol_g {
+            if vol
+                .attachments
+                .iter()
+                .any(|att| keys.contains(&(vol.tenant.clone(), att.sandbox.clone())))
+            {
+                let mut next = vol.as_ref().clone();
+                next.attachments
+                    .retain(|att| !keys.contains(&(next.tenant.clone(), att.sandbox.clone())));
+                if next.attachments.is_empty() && next.status == VolumeStatus::Attached {
+                    next.status = VolumeStatus::Available;
+                }
+                next.updated_unix_ms = at_unix_ms;
+                batch.put_volume(&next)?;
+                updates.push((vkey.clone(), Arc::new(next)));
+            }
+        }
+        Ok(updates)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn fail_building_templates_for_node_in_batch(
+        &self,
+        node_id: &str,
+        reason: &str,
+        at_unix_ms: u64,
+        batch: &mut PersistenceBatch<'_>,
+    ) -> Result<Vec<((String, String), Arc<TemplateRecord>)>, StoreError> {
+        let tmpl_g = self.inner.templates.pin();
+        let mut updates = Vec::new();
+        for (tkey, tmpl) in &tmpl_g {
+            if tmpl.status == TemplateStatus::Building
+                && tmpl.assigned_builder_node.as_deref() == Some(node_id)
+            {
+                let mut next = tmpl.as_ref().clone();
+                next.status = TemplateStatus::Failed;
+                next.error = Some(reason.to_owned());
+                next.updated_unix_ms = at_unix_ms;
+                batch.put_template(&next)?;
+                updates.push((tkey.clone(), Arc::new(next)));
+            }
+        }
+        Ok(updates)
     }
 
     fn abort_idem(&self, key: &(String, String), slot: &Arc<IdemSlot>) {
@@ -5937,16 +6381,53 @@ impl LsmStore {
             }
         }
 
+        batch.put_autoscaler_state(&state.autoscaler)?;
+        self.inner
+            .autoscaler_state
+            .pin()
+            .insert(0, Arc::new(state.autoscaler.clone()));
+
         let releases_g = self.inner.releases.pin();
+        let existing_releases: Vec<String> = releases_g.keys().cloned().collect();
+        let mut next_releases = HashSet::with_capacity(state.releases.len());
         for rel in &state.releases {
+            next_releases.insert(rel.release_id.clone());
             batch.put_release(rel)?;
             releases_g.insert(rel.release_id.clone(), Arc::new(rel.clone()));
         }
+        for stale in existing_releases {
+            if !next_releases.contains(&stale) {
+                batch.remove_release(&stale);
+                releases_g.remove(&stale);
+            }
+        }
 
         let ro_g = self.inner.rollouts.pin();
+        let pool_g = self.inner.active_pool_rollouts.pin();
+        let existing_rollouts: Vec<String> = ro_g.keys().cloned().collect();
+        let existing_pools: Vec<String> = pool_g.keys().cloned().collect();
+        let mut next_rollouts = HashSet::with_capacity(state.rollouts.len());
+        let mut next_active_pools = HashSet::new();
         for ro in &state.rollouts {
+            next_rollouts.insert(ro.rollout_id.clone());
             batch.put_rollout(ro)?;
             ro_g.insert(ro.rollout_id.clone(), Arc::new(ro.clone()));
+            if !ro.status.is_terminal() {
+                let norm_pool = normalize_pool_id(&ro.pool).to_owned();
+                pool_g.insert(norm_pool.clone(), ro.rollout_id.clone());
+                next_active_pools.insert(norm_pool);
+            }
+        }
+        for stale in existing_rollouts {
+            if !next_rollouts.contains(&stale) {
+                batch.remove_rollout(&stale);
+                ro_g.remove(&stale);
+            }
+        }
+        for stale_pool in existing_pools {
+            if !next_active_pools.contains(&stale_pool) {
+                pool_g.remove(&stale_pool);
+            }
         }
 
         let max_len = [
@@ -6221,13 +6702,20 @@ impl LsmStore {
         now_unix_ms: u64,
     ) -> Result<CheckpointRecord, ControlError> {
         validate_checkpoint_id(checkpoint_id)?;
-        // Fail-closed pin safety checks across templates, sandboxes, and in-flight restores.
+        // Fail-closed tenant-scoped pin safety checks across templates, sandboxes, and in-flight restores.
         for tmpl in self.inner.templates.pin().values() {
-            if tmpl.status != TemplateStatus::Deleting
-                && let Some(golden) = &tmpl.golden_snapshot
-                && golden.source_sandbox == sandbox
-                && golden.checkpoint_id == checkpoint_id
-            {
+            if tmpl.status == TemplateStatus::Deleting || tmpl.tenant != tenant {
+                continue;
+            }
+            let pinned_primary = tmpl
+                .golden_snapshot
+                .as_ref()
+                .is_some_and(|g| g.source_sandbox == sandbox && g.checkpoint_id == checkpoint_id);
+            let pinned_compat = tmpl
+                .golden_snapshots_by_compat
+                .values()
+                .any(|g| g.source_sandbox == sandbox && g.checkpoint_id == checkpoint_id);
+            if pinned_primary || pinned_compat {
                 return Err(ControlError::InvalidNodeState(format!(
                     "checkpoint {sandbox}/{checkpoint_id} is pinned by template {}",
                     tmpl.template_id
@@ -6235,7 +6723,7 @@ impl LsmStore {
             }
         }
         for sb in self.inner.sandboxes.pin().values() {
-            if sb.item.observed == SandboxStateWire::Stopped {
+            if sb.item.tenant != tenant || sb.item.observed == SandboxStateWire::Stopped {
                 continue;
             }
             if let Some(cp) = &sb.item.checkpoint
@@ -6258,8 +6746,8 @@ impl LsmStore {
             }
         }
         let ops_g = self.inner.operations.pin();
-        for op_id in self.inner.running_ops.pin().keys() {
-            if let Some(op) = ops_g.get(op_id)
+        for op in ops_g.values() {
+            if op.item.tenant == tenant
                 && matches!(
                     op.item.phase,
                     OperationPhase::Pending | OperationPhase::Running
@@ -6335,13 +6823,21 @@ impl LsmStore {
                     && normalize_pool_id(&cp.pool) == target_pool
             })
             .take(max_items)
-            .map(|cp| NodeCheckpointDeleteDispatch {
-                tenant: cp.tenant.clone(),
-                source_sandbox: cp.sandbox.clone(),
-                checkpoint_id: cp.checkpoint_id.clone(),
-                pool: cp.pool.clone(),
-                target_node_id: None,
-                local_only: false,
+            .map(|cp| {
+                let (target_node_id, local_only) = match &cp.remote_state {
+                    CheckpointRemoteState::LocalOnly { owner_node_id } => {
+                        (Some(owner_node_id.clone()), true)
+                    }
+                    _ => (None, false),
+                };
+                NodeCheckpointDeleteDispatch {
+                    tenant: cp.tenant.clone(),
+                    source_sandbox: cp.sandbox.clone(),
+                    checkpoint_id: cp.checkpoint_id.clone(),
+                    pool: cp.pool.clone(),
+                    target_node_id,
+                    local_only,
+                }
             })
             .collect()
     }
@@ -6366,6 +6862,12 @@ impl LsmStore {
             let Some(prev) = cp_g.get(&key).cloned() else {
                 return Ok(None);
             };
+            if prev.status != CheckpointStatus::Deleting {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "cannot finalize delete for checkpoint {}/{}/{} in status {:?}",
+                    event.tenant, event.source_sandbox, event.checkpoint_id, prev.status
+                )));
+            }
             let mut removed = prev.as_ref().clone();
             removed.deleted_unix_ms = Some(event.at_unix_ms);
             removed.error = None;
@@ -6454,39 +6956,72 @@ impl LsmStore {
             })
             .unwrap_or_else(default_pool_id);
         let mut regressed = false;
-        let updated = match cp_g.get(&key).cloned() {
-            Some(existing) => {
-                let mut next = existing.as_ref().clone();
-                if next.durable_unix_ms.is_some()
-                    && matches!(
-                        event.remote_state,
-                        CheckpointRemoteState::Uploading { .. }
-                            | CheckpointRemoteState::LocalOnly { .. }
-                    )
-                {
-                    regressed = true;
-                    next
-                } else {
-                    next.remote_state = event.remote_state.clone();
-                    match &event.remote_state {
-                        CheckpointRemoteState::Durable => {
-                            next.durable_unix_ms = Some(event.at_unix_ms);
-                            next.error = None;
-                        }
-                        CheckpointRemoteState::Failed { reason } => {
-                            next.error = Some(reason.clone());
-                        }
-                        CheckpointRemoteState::Uploading { owner_node_id }
-                        | CheckpointRemoteState::LocalOnly { owner_node_id } => {
-                            if next.node_id.is_none() {
-                                next.node_id = Some(owner_node_id.clone());
-                            }
+        let updated = if let Some(existing) = cp_g.get(&key).cloned() {
+            let transition =
+                mabox_core::fsm::checkpoint::evaluate_checkpoint_durability_transition(
+                    existing.status.as_fsm_status(),
+                    existing.durable_unix_ms.is_some(),
+                    event.remote_state.as_fsm_kind(),
+                )
+                .map_err(|_| {
+                    ControlError::InvalidNodeState(format!(
+                        "cannot update durability for deleting checkpoint {}/{}/{}",
+                        existing.tenant, existing.sandbox, existing.checkpoint_id
+                    ))
+                })?;
+            let mut next = existing.as_ref().clone();
+            if matches!(
+                transition,
+                mabox_core::fsm::checkpoint::DurabilityTransition::IgnoreMonotonicRegression
+            ) {
+                regressed = true;
+                next
+            } else {
+                next.remote_state = event.remote_state.clone();
+                match &event.remote_state {
+                    CheckpointRemoteState::Durable => {
+                        next.durable_unix_ms = Some(event.at_unix_ms);
+                        next.error = None;
+                    }
+                    CheckpointRemoteState::Failed { reason } => {
+                        next.error = Some(reason.clone());
+                    }
+                    CheckpointRemoteState::Uploading { owner_node_id }
+                    | CheckpointRemoteState::LocalOnly { owner_node_id } => {
+                        if next.node_id.is_none() {
+                            next.node_id = Some(owner_node_id.clone());
                         }
                     }
-                    next
                 }
+                next
             }
-            None => CheckpointRecord {
+        } else {
+            // Never resurrect deleted or unknown checkpoints; only allow upsert
+            // during the narrow race where a fast background upload finishes
+            // before an in-flight Pause/Snapshot event arrives.
+            let has_inflight_snapshot = self.inner.operations.pin().values().any(|op| {
+                op.item.tenant == resolved_tenant
+                    && op.item.sandbox == event.source_sandbox
+                    && matches!(
+                        op.item.phase,
+                        OperationPhase::Pending | OperationPhase::Running
+                    )
+                    && matches!(op.item.kind, OperationKind::Pause | OperationKind::Snapshot)
+            });
+            let already_deleted = self.inner.audit_events.pin().values().any(|audit| {
+                audit.tenant == resolved_tenant
+                    && audit.sandbox == event.source_sandbox
+                    && audit.action == "checkpoint.deleted"
+                    && audit
+                        .details
+                        .get("checkpoint_id")
+                        .and_then(serde_json::Value::as_str)
+                        == Some(event.checkpoint_id.as_str())
+            });
+            if !has_inflight_snapshot || already_deleted {
+                return Ok(None);
+            }
+            CheckpointRecord {
                 tenant: resolved_tenant,
                 sandbox: event.source_sandbox.clone(),
                 checkpoint_id: event.checkpoint_id.clone(),
@@ -6503,7 +7038,7 @@ impl LsmStore {
                 },
                 durable_unix_ms: event.remote_state.is_durable().then_some(event.at_unix_ms),
                 remote_state: event.remote_state.clone(),
-            },
+            }
         };
         if regressed {
             return Ok(Some(updated));
@@ -6714,8 +7249,12 @@ impl LsmStore {
         let res = vol_g.compute(key.clone(), |entry| match entry {
             Some((_, current)) => {
                 let mut next = current.as_ref().clone();
+                let was_rw_writer = next
+                    .attachments
+                    .iter()
+                    .any(|a| a.sandbox == sandbox && !a.read_only && !a.ephemeral);
                 next.attachments.retain(|a| a.sandbox != sandbox);
-                if let Some(digest) = storage_digest {
+                if was_rw_writer && let Some(digest) = storage_digest {
                     next.storage_digest = Some(digest.to_owned());
                 }
                 if next.attachments.is_empty() && next.status == VolumeStatus::Attached {
@@ -6871,6 +7410,15 @@ impl LsmStore {
             let Some(existing) = vol_g.get(&key) else {
                 return Ok(None);
             };
+            if existing.status != VolumeStatus::Deleting || !existing.attachments.is_empty() {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "cannot finalize delete for volume {}/{} in status {:?} with {} attachment(s)",
+                    event.tenant,
+                    event.volume_id,
+                    existing.status,
+                    existing.attachments.len()
+                )));
+            }
             let mut removed = existing.as_ref().clone();
             removed.updated_unix_ms = event.at_unix_ms;
             removed.error = None;
@@ -6898,6 +7446,9 @@ impl LsmStore {
         } else {
             let res = vol_g.compute(key.clone(), |entry| match entry {
                 Some((_, current)) => {
+                    if event.at_unix_ms < current.updated_unix_ms {
+                        return Operation::Abort(Some(Arc::clone(current)));
+                    }
                     let mut next = current.as_ref().clone();
                     if let Some(digest) = &event.storage_digest {
                         next.storage_digest = Some(digest.clone());
@@ -6906,7 +7457,7 @@ impl LsmStore {
                     next.updated_unix_ms = event.at_unix_ms;
                     Operation::Insert(Arc::new(next))
                 }
-                None => Operation::Abort(()),
+                None => Operation::Abort(None),
             });
             match res {
                 Compute::Updated {
@@ -6923,6 +7474,7 @@ impl LsmStore {
                     }
                     Ok(Some(updated.as_ref().clone()))
                 }
+                Compute::Aborted(Some(existing)) => Ok(Some(existing.as_ref().clone())),
                 _ => Ok(None),
             }
         }
@@ -7140,20 +7692,30 @@ impl LsmStore {
                 rollout.target_release_id
             )));
         }
-        let norm_pool = normalize_pool_id(&rollout.pool);
+        let norm_pool = normalize_pool_id(&rollout.pool).to_owned();
         let ro_g = self.inner.rollouts.pin();
-        if ro_g.get(&rollout.rollout_id).is_some() {
-            return Err(ControlError::InvalidSpec(format!(
-                "rollout_id {:?} already exists",
-                rollout.rollout_id
-            )));
-        }
-        if ro_g
-            .values()
-            .any(|r| normalize_pool_id(&r.pool) == norm_pool && !r.status.is_terminal())
+        let pool_g = self.inner.active_pool_rollouts.pin();
+        let claimed_pool = !rollout.status.is_terminal();
+        if claimed_pool
+            && pool_g
+                .try_insert(norm_pool.clone(), rollout.rollout_id.clone())
+                .is_err()
         {
             return Err(ControlError::InvalidSpec(format!(
                 "pool {norm_pool:?} already has an active non-terminal rollout"
+            )));
+        }
+        let next_arc = Arc::new(rollout.clone());
+        if ro_g
+            .try_insert(rollout.rollout_id.clone(), Arc::clone(&next_arc))
+            .is_err()
+        {
+            if claimed_pool {
+                let _ = pool_g.remove_if(&norm_pool, |_, cur| cur == &rollout.rollout_id);
+            }
+            return Err(ControlError::InvalidSpec(format!(
+                "rollout_id {:?} already exists",
+                rollout.rollout_id
             )));
         }
         let audit_seq = self.inner.alloc_seq();
@@ -7175,10 +7737,18 @@ impl LsmStore {
             }),
         };
         let mut batch = self.inner.new_batch();
-        batch.put_rollout(rollout)?;
-        batch.put_audit_event(audit_order, &audit)?;
-        self.inner.commit_batch_with_meta(batch)?;
-        ro_g.insert(rollout.rollout_id.clone(), Arc::new(rollout.clone()));
+        let persist_result = (|| -> Result<(), StoreError> {
+            batch.put_rollout(rollout)?;
+            batch.put_audit_event(audit_order, &audit)?;
+            self.inner.commit_batch_with_meta(batch)
+        })();
+        if let Err(err) = persist_result {
+            let _ = ro_g.remove_if(&rollout.rollout_id, |_, cur| Arc::ptr_eq(cur, &next_arc));
+            if claimed_pool {
+                let _ = pool_g.remove_if(&norm_pool, |_, cur| cur == &rollout.rollout_id);
+            }
+            return Err(ControlError::Store(err));
+        }
         self.inner.cache_audit_event(audit_order, audit);
         Ok(rollout.clone())
     }
@@ -7218,17 +7788,47 @@ impl LsmStore {
     /// # Errors
     ///
     /// Returns [`ControlError`] if the rollout does not exist or commit fails.
+    #[allow(clippy::too_many_lines)]
     pub fn update_rollout(
         &self,
         rollout: &crate::RolloutRecord,
     ) -> Result<crate::RolloutRecord, ControlError> {
         let ro_g = self.inner.rollouts.pin();
-        if ro_g.get(&rollout.rollout_id).is_none() {
+        let mut abort_err: Option<ControlError> = None;
+        let outcome = ro_g.compute(rollout.rollout_id.clone(), |entry| {
+            let Some((_, existing)) = entry else {
+                abort_err = Some(ControlError::InvalidSpec(format!(
+                    "rollout {:?} not found",
+                    rollout.rollout_id
+                )));
+                return Operation::Abort(());
+            };
+            if existing.status.is_terminal() && rollout.status != existing.status {
+                abort_err = Some(ControlError::InvalidSpec(format!(
+                    "cannot transition terminal rollout {:?} from {} to {}",
+                    rollout.rollout_id,
+                    existing.status.as_str(),
+                    rollout.status.as_str()
+                )));
+                return Operation::Abort(());
+            }
+            Operation::Insert(Arc::new(rollout.clone()))
+        });
+        if let Some(err) = abort_err {
+            return Err(err);
+        }
+        let Compute::Updated {
+            old: (_, prev),
+            new: (_, updated),
+        } = outcome
+        else {
             return Err(ControlError::InvalidSpec(format!(
                 "rollout {:?} not found",
                 rollout.rollout_id
             )));
-        }
+        };
+        let prev_arc = Arc::clone(prev);
+        let updated_arc = Arc::clone(updated);
         let action = if rollout.status == crate::RolloutStatus::RolledBack {
             "rollout.rolled_back"
         } else if rollout.status == crate::RolloutStatus::Succeeded {
@@ -7256,10 +7856,29 @@ impl LsmStore {
             }),
         };
         let mut batch = self.inner.new_batch();
-        batch.put_rollout(rollout)?;
-        batch.put_audit_event(audit_order, &audit)?;
-        self.inner.commit_batch_with_meta(batch)?;
-        ro_g.insert(rollout.rollout_id.clone(), Arc::new(rollout.clone()));
+        let persist_result = (|| -> Result<(), StoreError> {
+            batch.put_rollout(rollout)?;
+            batch.put_audit_event(audit_order, &audit)?;
+            self.inner.commit_batch_with_meta(batch)
+        })();
+        if let Err(err) = persist_result {
+            let _ = ro_g.compute(rollout.rollout_id.clone(), |entry| {
+                if entry.is_some_and(|(_, cur)| Arc::ptr_eq(cur, &updated_arc)) {
+                    Operation::Insert(Arc::clone(&prev_arc))
+                } else {
+                    Operation::Abort(())
+                }
+            });
+            return Err(ControlError::Store(err));
+        }
+        if rollout.status.is_terminal() {
+            let norm_pool = normalize_pool_id(&rollout.pool);
+            let _ = self
+                .inner
+                .active_pool_rollouts
+                .pin()
+                .remove_if(norm_pool, |_, cur| cur == &rollout.rollout_id);
+        }
         self.inner.cache_audit_event(audit_order, audit);
         Ok(rollout.clone())
     }
@@ -7954,6 +8573,118 @@ mod tests {
                 .len(),
             1
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn lsm_store_guards_autoscaler_release_pending_expiry_and_replace_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-lsm-guards-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = LsmStore::open(&dir).expect("open lsm");
+
+        // 1. Autoscaler release clears lease_holder and blocks stale-holder ABA commits.
+        assert!(
+            store
+                .try_acquire_autoscaler_lease("h1", 1_000, 30_000)
+                .expect("acquire")
+                .is_some()
+        );
+        let mut idle = std::collections::BTreeMap::new();
+        idle.insert("node-1".to_owned(), 1_000);
+        store
+            .commit_autoscaler_state("h1", &idle, true)
+            .expect("release");
+        let mut stale = std::collections::BTreeMap::new();
+        stale.insert("node-stale".to_owned(), 9_999);
+        store
+            .commit_autoscaler_state("h1", &stale, false)
+            .expect("stale ignored");
+        let loaded = store.load_state().expect("load");
+        assert_eq!(loaded.autoscaler.lease_holder, "");
+        assert_eq!(loaded.autoscaler.idle_since_ms, idle);
+
+        // 2. Unassigned hard-expired sandbox fails Pending Create op and detaches attached volumes.
+        let sb_key = SandboxKey::new(
+            "t1",
+            mabox_core::SandboxId::new("sb-exp-pending").expect("id"),
+        )
+        .expect("key");
+        let spec = mabox_core::SandboxSpec {
+            image_ref: "oci://example/base".into(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            hard_ttl: Some(std::time::Duration::from_millis(500)),
+            lease_ttl: Some(std::time::Duration::from_millis(500)),
+            renewal_window: std::time::Duration::from_millis(100),
+        };
+        let created = store
+            .create_with_policy(
+                &CreateRequest {
+                    key: sb_key.clone(),
+                    spec,
+                    idempotency_key: IdempotencyKey::new("c-exp-p").expect("idem"),
+                    now_unix_ms: 1_000,
+                },
+                &SandboxPolicy::default(),
+            )
+            .expect("create");
+        store
+            .create_volume(&VolumeRecord {
+                tenant: "t1".into(),
+                volume_id: "vol-exp".into(),
+                size_mib: 128,
+                pool: "default".into(),
+                status: VolumeStatus::Available,
+                storage_digest: None,
+                attachments: Vec::new(),
+                created_unix_ms: 1_000,
+                updated_unix_ms: 1_000,
+                error: None,
+            })
+            .expect("create vol");
+        store
+            .attach_volume(
+                "t1",
+                "vol-exp",
+                &VolumeAttachment {
+                    sandbox: "sb-exp-pending".into(),
+                    mount_path: "/mnt/data".into(),
+                    read_only: false,
+                    ephemeral: false,
+                    attached_unix_ms: 1_050,
+                },
+                "default",
+                1_050,
+            )
+            .expect("attach");
+        let reaped = store.reconcile_expired_leases(2_000).expect("reap");
+        assert_eq!(reaped.len(), 1);
+        let (create_op, _) = store
+            .get_operation_ref(&created.operation_id)
+            .expect("create op");
+        assert_eq!(create_op.phase, OperationPhase::Failed);
+        let vol_after = store.get_volume("t1", "vol-exp").expect("vol");
+        assert_eq!(vol_after.attachments.len(), 0);
+        assert_eq!(vol_after.status, VolumeStatus::Available);
+
+        // 3. replace_full_state restores autoscaler_state cleanly.
+        let current_rev = store.load_state().expect("state").store_revision;
+        let mut replacement = store.load_state().expect("base state");
+        replacement.store_revision = current_rev + 1;
+        replacement.autoscaler.lease_holder = "h2".into();
+        replacement.autoscaler.lease_expires_at_unix_ms = 50_000;
+        store
+            .replace_full_state(current_rev, &replacement, false)
+            .expect("replace");
+        let after_replace = store.load_state().expect("after replace");
+        assert_eq!(after_replace.autoscaler.lease_holder, "h2");
+        assert_eq!(after_replace.autoscaler.lease_expires_at_unix_ms, 50_000);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -175,12 +175,34 @@ impl ServiceLogRing {
 #[derive(Debug, Default)]
 struct SupervisedServiceState {
     state: ServiceProcessState,
+    starting: bool,
+    stop_requested: bool,
     pid: Option<u32>,
     exit_code: Option<i32>,
     oom_killed: bool,
     started_unix_ms: Option<u64>,
     exited_unix_ms: Option<u64>,
     logs: ServiceLogRing,
+}
+
+struct ServiceStartingGuard {
+    service: Arc<Mutex<SupervisedServiceState>>,
+    armed: bool,
+}
+
+impl ServiceStartingGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ServiceStartingGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut svc = self.service.lock().unwrap_or_else(PoisonError::into_inner);
+            svc.starting = false;
+        }
+    }
 }
 
 /// Guest agent implementation with bounded streaming command output,
@@ -660,8 +682,8 @@ impl GuestAgent {
         writer: &mut W,
     ) -> io::Result<()> {
         {
-            let svc = self.service.lock().unwrap_or_else(PoisonError::into_inner);
-            if svc.state == ServiceProcessState::Running {
+            let mut svc = self.service.lock().unwrap_or_else(PoisonError::into_inner);
+            if svc.state == ServiceProcessState::Running || svc.starting {
                 return write_and_flush(
                     writer,
                     &Frame::new(
@@ -669,14 +691,19 @@ impl GuestAgent {
                         Payload::Error {
                             code: "service_already_running".to_owned(),
                             message: format!(
-                                "supervised service process is already running (pid {:?})",
+                                "supervised service process is already running or starting (pid {:?})",
                                 svc.pid
                             ),
                         },
                     ),
                 );
             }
+            svc.starting = true;
         }
+        let mut starting_guard = ServiceStartingGuard {
+            service: Arc::clone(&self.service),
+            armed: true,
+        };
 
         let oci_defaults = load_guest_image_defaults();
         let (resolved_program, resolved_args): (String, Vec<String>) = if program.trim().is_empty()
@@ -758,12 +785,15 @@ impl GuestAgent {
         {
             let mut svc = self.service.lock().unwrap_or_else(PoisonError::into_inner);
             svc.state = ServiceProcessState::Running;
+            svc.starting = false;
+            svc.stop_requested = false;
             svc.pid = Some(pid);
             svc.exit_code = None;
             svc.oom_killed = false;
             svc.started_unix_ms = Some(started_unix_ms);
             svc.exited_unix_ms = None;
             svc.logs.clear();
+            starting_guard.disarm();
         }
 
         if let Some(stdout) = child.stdout.take() {
@@ -788,7 +818,7 @@ impl GuestAgent {
             if svc.pid == Some(pid) {
                 svc.state = ServiceProcessState::Exited;
                 svc.exit_code = exit_code;
-                svc.oom_killed = exit_code == Some(137);
+                svc.oom_killed = exit_code == Some(137) && !svc.stop_requested;
                 svc.exited_unix_ms = Some(exited_unix_ms);
             }
         });
@@ -834,8 +864,9 @@ impl GuestAgent {
         writer: &mut W,
     ) -> io::Result<()> {
         let running_pid = {
-            let svc = self.service.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut svc = self.service.lock().unwrap_or_else(PoisonError::into_inner);
             if svc.state == ServiceProcessState::Running {
+                svc.stop_requested = true;
                 svc.pid
             } else {
                 None
@@ -1128,7 +1159,7 @@ impl GuestAgent {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn handle_interactive_buffered<R: Read, W: Write>(
         &self,
         request_id: u64,
@@ -1175,6 +1206,27 @@ impl GuestAgent {
             kill_and_reap(&mut child);
             return Err(err);
         }
+
+        // Drain stdout and stderr concurrently with stdin writes so commands
+        // producing >64 KiB output while reading stdin never deadlock on full pipes.
+        let collected = Arc::new(Mutex::new((0_usize, Vec::new())));
+        let stdout_handle = child.stdout.take().map(|stdout| {
+            spawn_buffered_pipe_drainer(
+                stdout,
+                OutputStream::Stdout,
+                Arc::clone(&collected),
+                self.max_output_bytes,
+            )
+        });
+        let stderr_handle = child.stderr.take().map(|stderr| {
+            spawn_buffered_pipe_drainer(
+                stderr,
+                OutputStream::Stderr,
+                Arc::clone(&collected),
+                self.max_output_bytes,
+            )
+        });
+
         if let Some(mut stdin) = child.stdin.take() {
             while let Ok(frame) = read_frame(reader) {
                 match frame.payload {
@@ -1190,14 +1242,26 @@ impl GuestAgent {
             let _ = stdin.flush();
         }
 
-        let _ = stream_child_output(
-            &mut child,
-            request_id,
-            self.max_output_bytes,
-            None,
-            None,
-            writer,
-        )?;
+        if let Some(handle) = stdout_handle {
+            let _ = handle.join();
+        }
+        if let Some(handle) = stderr_handle {
+            let _ = handle.join();
+        }
+        let chunks = {
+            let mut guard = collected.lock().unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut guard.1)
+        };
+        for (stream, data) in chunks {
+            if let Err(err) = write_and_flush(
+                writer,
+                &Frame::new(request_id, Payload::ExecOutput { stream, data }),
+            ) {
+                kill_and_reap(&mut child);
+                return Err(err);
+            }
+        }
+
         let status = match child.wait() {
             Ok(status) => status,
             Err(error) => {
@@ -1546,6 +1610,35 @@ fn recv_chunk(
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => ChunkRecv::Closed,
     }
+}
+
+type BufferedPipeOutput = Arc<Mutex<(usize, Vec<(OutputStream, Vec<u8>)>)>>;
+
+fn spawn_buffered_pipe_drainer<R: Read + Send + 'static>(
+    mut pipe: R,
+    stream: OutputStream,
+    collected: BufferedPipeOutput,
+    max_output_bytes: usize,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut buf = [0_u8; STREAM_CHUNK_BYTES];
+        loop {
+            match pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let mut guard = collected.lock().unwrap_or_else(PoisonError::into_inner);
+                    let remaining = max_output_bytes.saturating_sub(guard.0);
+                    if remaining > 0 {
+                        let take = n.min(remaining);
+                        guard.0 = guard.0.saturating_add(take);
+                        guard.1.push((stream, buf[..take].to_vec()));
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+    })
 }
 
 fn spawn_stream_reader<R: Read + Send + 'static>(
@@ -3797,5 +3890,157 @@ mod tests {
             b"hello-dormant-flush"
         );
         assert!(!target.join("app/old.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_service_sigkill_escalation_is_not_classified_as_oom_killed() {
+        use mabox_protocol::ExecSignal;
+
+        let agent = GuestAgent::default();
+        // Trap SIGTERM so StopServiceProcess must escalate to SIGKILL after grace_ms.
+        let mut start_wire = Vec::new();
+        write_frame(
+            &mut start_wire,
+            &Frame::new(
+                401,
+                Payload::StartServiceProcess {
+                    program: "/bin/sh".to_owned(),
+                    args: vec![
+                        "-c".to_owned(),
+                        "trap '' TERM; while true; do sleep 0.1; done".to_owned(),
+                    ],
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    port: None,
+                },
+            ),
+        )
+        .expect("encode start");
+        let mut start_out = Vec::new();
+        agent
+            .serve_connection(&mut Cursor::new(start_wire), &mut start_out)
+            .expect("serve start");
+        let start_frames = decode_all_frames(start_out);
+        assert!(matches!(
+            start_frames[0].payload,
+            Payload::ServiceProcessStarted { .. }
+        ));
+
+        // Let the shell install its SIGTERM trap.
+        std::thread::sleep(Duration::from_millis(80));
+
+        let mut stop_wire = Vec::new();
+        write_frame(
+            &mut stop_wire,
+            &Frame::new(
+                402,
+                Payload::StopServiceProcess {
+                    signal: ExecSignal::Terminate,
+                    grace_ms: 50,
+                },
+            ),
+        )
+        .expect("encode stop");
+        let mut stop_out = Vec::new();
+        agent
+            .serve_connection(&mut Cursor::new(stop_wire), &mut stop_out)
+            .expect("serve stop");
+        let stop_frames = decode_all_frames(stop_out);
+        assert!(matches!(
+            stop_frames[0].payload,
+            Payload::ServiceProcessExited {
+                exit_code: Some(137),
+                oom_killed: false,
+            }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn handle_start_service_rejects_concurrent_start_while_starting() {
+        let agent = GuestAgent::default();
+        {
+            let mut svc = agent.service.lock().unwrap();
+            svc.starting = true;
+        }
+        let mut wire = Vec::new();
+        write_frame(
+            &mut wire,
+            &Frame::new(
+                403,
+                Payload::StartServiceProcess {
+                    program: "/bin/sh".to_owned(),
+                    args: vec!["-c".to_owned(), "exit 0".to_owned()],
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    port: None,
+                },
+            ),
+        )
+        .expect("encode start");
+        let mut out = Vec::new();
+        agent
+            .serve_connection(&mut Cursor::new(wire), &mut out)
+            .expect("serve start");
+        let frames = decode_all_frames(out);
+        assert!(matches!(
+            &frames[0].payload,
+            Payload::Error { code, .. } if code == "service_already_running"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interactive_buffered_drains_large_output_without_pipe_deadlock() {
+        let agent = GuestAgent::default();
+        let payload = vec![b'x'; 256 * 1024]; // 256 KiB (> 64 KiB OS pipe buffer)
+        let mut wire = Vec::new();
+        write_frame(
+            &mut wire,
+            &Frame::new(
+                404,
+                Payload::InteractiveStart {
+                    program: "/bin/cat".to_owned(),
+                    args: Vec::new(),
+                    cwd: None,
+                    env: BTreeMap::new(),
+                },
+            ),
+        )
+        .expect("encode start");
+        for chunk in payload.chunks(32 * 1024) {
+            write_frame(
+                &mut wire,
+                &Frame::new(
+                    404,
+                    Payload::InteractiveInput {
+                        data: chunk.to_vec(),
+                    },
+                ),
+            )
+            .expect("encode input");
+        }
+        write_frame(&mut wire, &Frame::new(404, Payload::InteractiveEof)).expect("encode eof");
+
+        let mut out = Vec::new();
+        agent
+            .serve_connection(&mut Cursor::new(wire), &mut out)
+            .expect("buffered interactive with >64 KiB echoed output must not deadlock");
+        let frames = decode_all_frames(out);
+        let mut received = Vec::new();
+        let mut saw_finished = false;
+        for frame in frames {
+            match frame.payload {
+                Payload::ExecOutput {
+                    stream: OutputStream::Stdout,
+                    data,
+                } => received.extend_from_slice(&data),
+                Payload::ExecFinished { exit_code: 0 } => saw_finished = true,
+                _ => {}
+            }
+        }
+        assert!(saw_finished);
+        assert_eq!(received.len(), payload.len());
     }
 }

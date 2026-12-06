@@ -240,7 +240,7 @@ impl DormantRootfsStore {
                 mode: 0o040_755,
             });
         }
-        if self.is_hidden_by_upper_whiteout(&segs) {
+        if self.is_hidden_by_upper_whiteout(&segs) || self.has_non_dir_upper_ancestor(&segs) {
             return Ok(DormantPathStat {
                 exists: false,
                 is_dir: false,
@@ -280,7 +280,7 @@ impl DormantRootfsStore {
         if segs.is_empty() {
             return Err(DormantFsError::IsADirectory("/".to_owned()));
         }
-        if self.is_hidden_by_upper_whiteout(&segs) {
+        if self.is_hidden_by_upper_whiteout(&segs) || self.has_non_dir_upper_ancestor(&segs) {
             return Err(DormantFsError::NotFound(format_segments(&segs)));
         }
         let upper_path = self.upper_path_for(&segs);
@@ -319,7 +319,18 @@ impl DormantRootfsStore {
         self.ensure_parent_dir_exists(parent_segs, create_parents)?;
 
         let upper_path = self.upper_path_for(&segs);
-        if upper_path.is_dir() {
+        let upper_meta = fs::symlink_metadata(&upper_path).ok();
+        if upper_meta
+            .as_ref()
+            .is_some_and(|meta| meta.file_type().is_dir())
+        {
+            return Err(DormantFsError::IsADirectory(format_segments(&segs)));
+        }
+        if upper_meta.is_none()
+            && !self.is_hidden_by_upper_whiteout(&segs)
+            && !self.is_masked_from_lower(&segs)
+            && self.lower_stat(&segs)?.is_dir
+        {
             return Err(DormantFsError::IsADirectory(format_segments(&segs)));
         }
         let current_total = self.upper_usage_bytes()?;
@@ -574,6 +585,12 @@ impl DormantRootfsStore {
         if !self.upper_dir.is_dir() {
             return Ok(stats);
         }
+        if fs::symlink_metadata(target_rootfs).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(DormantFsError::ArchiveEscape(
+                target_rootfs.display().to_string(),
+            ));
+        }
+        fs::create_dir_all(target_rootfs)?;
         apply_upper_recursive(&self.upper_dir, target_rootfs, &mut stats)?;
         self.clear_upper()?;
         Ok(stats)
@@ -664,11 +681,27 @@ impl DormantRootfsStore {
         false
     }
 
-    fn is_masked_from_lower(&self, segs: &[String]) -> bool {
-        // Any ancestor directory marked opaque in upper hides all lower descendants.
+    fn has_non_dir_upper_ancestor(&self, segs: &[String]) -> bool {
+        // If any proper ancestor in `dormant_upper/` is a regular file or symlink
+        // (not a directory), child paths beneath it cannot exist even if lower has
+        // a directory at that ancestor.
         for depth in 1..segs.len() {
             let ancestor = self.upper_path_for(&segs[..depth]);
-            if ancestor.join(OCI_OPAQUE_MARKER).exists() {
+            if fs::symlink_metadata(&ancestor).is_ok_and(|meta| !meta.file_type().is_dir()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_masked_from_lower(&self, segs: &[String]) -> bool {
+        // Any ancestor directory marked opaque in upper, or replaced by a non-dir
+        // entry in upper, hides all lower descendants.
+        for depth in 1..segs.len() {
+            let ancestor = self.upper_path_for(&segs[..depth]);
+            if fs::symlink_metadata(&ancestor).is_ok_and(|meta| !meta.file_type().is_dir())
+                || ancestor.join(OCI_OPAQUE_MARKER).exists()
+            {
                 return true;
             }
         }
@@ -938,22 +971,52 @@ fn append_upper_tree_to_tar<W: io::Write>(
     Ok(())
 }
 
+fn remove_symlink_path(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        fs::remove_file(path).or_else(|_| fs::remove_dir(path))
+    }
+    #[cfg(not(windows))]
+    {
+        fs::remove_file(path)
+    }
+}
+
+fn remove_without_following_symlink(path: &Path) -> Result<bool, DormantFsError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                remove_symlink_path(path)?;
+            } else if meta.file_type().is_dir() {
+                fs::remove_dir_all(path)?;
+            } else {
+                fs::remove_file(path)?;
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(DormantFsError::Io(err)),
+    }
+}
+
 fn apply_upper_recursive(
     upper_dir: &Path,
     target_dir: &Path,
     stats: &mut DormantFlushStats,
 ) -> Result<(), DormantFsError> {
-    fs::create_dir_all(target_dir)?;
+    if fs::symlink_metadata(target_dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        remove_symlink_path(target_dir)?;
+        fs::create_dir(target_dir)?;
+    } else {
+        fs::create_dir_all(target_dir)?;
+    }
     // Pass 1: handle opaque marker first so recreating a directory wipes stale lower entries.
     if upper_dir.join(OCI_OPAQUE_MARKER).exists() {
         for item in fs::read_dir(target_dir)? {
             let item = item?;
-            if item.path().is_dir() {
-                fs::remove_dir_all(item.path())?;
-            } else {
-                fs::remove_file(item.path())?;
+            if remove_without_following_symlink(&item.path())? {
+                stats.entries_deleted = stats.entries_deleted.saturating_add(1);
             }
-            stats.entries_deleted = stats.entries_deleted.saturating_add(1);
         }
     }
 
@@ -973,17 +1036,13 @@ fn apply_upper_recursive(
         }
         if let Some(target_name) = name.strip_prefix(OCI_WHITEOUT_PREFIX) {
             let dst = target_dir.join(target_name);
-            if dst.is_dir() {
-                fs::remove_dir_all(&dst)?;
-                stats.entries_deleted = stats.entries_deleted.saturating_add(1);
-            } else if dst.exists() || fs::symlink_metadata(&dst).is_ok() {
-                fs::remove_file(&dst)?;
+            if remove_without_following_symlink(&dst)? {
                 stats.entries_deleted = stats.entries_deleted.saturating_add(1);
             }
         }
     }
 
-    // Pass 3: copy dirs and files.
+    // Pass 3: copy dirs and files, never following symlinks inside target_rootfs.
     for path in entries {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
@@ -993,16 +1052,35 @@ fn apply_upper_recursive(
         }
         let dst = target_dir.join(name);
         let meta = fs::symlink_metadata(&path)?;
-        if meta.is_dir() {
-            if dst.is_file() {
-                fs::remove_file(&dst)?;
+        if meta.file_type().is_dir() {
+            match fs::symlink_metadata(&dst) {
+                Ok(dst_meta) if dst_meta.file_type().is_dir() => {}
+                Ok(dst_meta) if dst_meta.file_type().is_symlink() => {
+                    remove_symlink_path(&dst)?;
+                    fs::create_dir(&dst)?;
+                }
+                Ok(_) => {
+                    fs::remove_file(&dst)?;
+                    fs::create_dir(&dst)?;
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    fs::create_dir(&dst)?;
+                }
+                Err(err) => return Err(DormantFsError::Io(err)),
             }
-            fs::create_dir_all(&dst)?;
             stats.dirs_created = stats.dirs_created.saturating_add(1);
             apply_upper_recursive(&path, &dst, stats)?;
-        } else if meta.is_file() {
-            if dst.is_dir() {
-                fs::remove_dir_all(&dst)?;
+        } else if meta.file_type().is_file() {
+            match fs::symlink_metadata(&dst) {
+                Ok(dst_meta) if dst_meta.file_type().is_symlink() => {
+                    remove_symlink_path(&dst)?;
+                }
+                Ok(dst_meta) if dst_meta.file_type().is_dir() => {
+                    fs::remove_dir_all(&dst)?;
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(DormantFsError::Io(err)),
             }
             let bytes = fs::copy(&path, &dst)?;
             stats.files_written = stats.files_written.saturating_add(1);
@@ -1177,6 +1255,117 @@ mod tests {
         assert_eq!(
             fs::read(lower_dir.join("app/keep.txt")).expect("keep untouched"),
             b"keep"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_file_rejects_lower_dir_and_upper_file_masks_lower_descendants() {
+        let root = temp_dir("mabox-dormant-dir-mask");
+        let lower_dir = root.join("rootfs");
+        fs::create_dir_all(lower_dir.join("app/sub")).expect("mkdir");
+        fs::write(lower_dir.join("app/sub/secret.txt"), b"lower-secret").expect("write");
+
+        let store = DormantRootfsStore::open(
+            DormantRootfsBacking::Directory(lower_dir),
+            root.join("upper"),
+        )
+        .expect("open dir store");
+
+        // Writing a regular file directly over an existing lower directory must fail.
+        let err = store
+            .write_file("/app/sub", b"overwrite-dir", Some(0o644), false)
+            .expect_err("cannot overwrite lower directory with file");
+        assert!(matches!(err, DormantFsError::IsADirectory(_)));
+
+        // After explicitly removing the directory, replacing it with a regular file
+        // must hide all lower descendants under `/app/sub/*`.
+        assert!(store.remove("/app/sub", true).expect("rm -rf"));
+        store
+            .write_file("/app/sub", b"now-a-file", Some(0o644), false)
+            .expect("write replacement file");
+        assert!(store.stat("/app/sub").expect("stat file").is_file);
+        assert!(
+            !store
+                .stat("/app/sub/secret.txt")
+                .expect("stat shadowed child")
+                .exists
+        );
+        assert!(matches!(
+            store.read_file("/app/sub/secret.txt", None),
+            Err(DormantFsError::NotFound(_))
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_upper_to_dir_replaces_symlinks_without_following_outside_rootfs() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_dir("mabox-dormant-symlink");
+        let outside = root.join("outside");
+        let clean_lower = root.join("clean_lower");
+        let target_rootfs = root.join("rootfs");
+        fs::create_dir_all(&outside).expect("mkdir outside");
+        fs::create_dir_all(&clean_lower).expect("mkdir clean_lower");
+        fs::create_dir_all(target_rootfs.join("etc")).expect("mkdir etc");
+
+        let outside_file = outside.join("victim.txt");
+        fs::write(&outside_file, b"untouched").expect("write victim");
+        let outside_dir = outside.join("victim_dir");
+        fs::create_dir_all(&outside_dir).expect("mkdir victim_dir");
+
+        // Plant both a file symlink and a directory symlink inside target_rootfs.
+        symlink(&outside_file, target_rootfs.join("etc/target.txt")).expect("symlink file");
+        symlink(&outside_dir, target_rootfs.join("linked_dir")).expect("symlink dir");
+
+        let store = DormantRootfsStore::open(
+            DormantRootfsBacking::Directory(clean_lower),
+            root.join("upper"),
+        )
+        .expect("open store");
+        store
+            .write_file("/etc/target.txt", b"replaced", Some(0o644), true)
+            .expect("write upper file");
+        store
+            .write_file("/linked_dir/inside.txt", b"contained", Some(0o644), true)
+            .expect("write upper nested file");
+
+        store
+            .apply_upper_to_dir(&target_rootfs)
+            .expect("apply upper safely");
+
+        assert_eq!(
+            fs::read(&outside_file).expect("read victim"),
+            b"untouched",
+            "apply_upper_to_dir must never follow a symlink to overwrite host files"
+        );
+        assert!(
+            !outside_dir.join("inside.txt").exists(),
+            "apply_upper_to_dir must never follow a directory symlink outside rootfs"
+        );
+        assert!(
+            !fs::symlink_metadata(target_rootfs.join("etc/target.txt"))
+                .expect("meta file")
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read(target_rootfs.join("etc/target.txt")).expect("read replaced"),
+            b"replaced"
+        );
+        assert!(
+            fs::symlink_metadata(target_rootfs.join("linked_dir"))
+                .expect("meta dir")
+                .file_type()
+                .is_dir()
+        );
+        assert_eq!(
+            fs::read(target_rootfs.join("linked_dir/inside.txt")).expect("read contained"),
+            b"contained"
         );
 
         let _ = fs::remove_dir_all(&root);

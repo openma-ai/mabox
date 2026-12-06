@@ -649,6 +649,13 @@ impl DormantFsHandler {
                 to: DormantLocalState::Running,
             });
         }
+        if new_fence_token < entry.fence_token {
+            return Err(DormantHandlerError::StaleFence {
+                sandbox_id: sandbox_id.to_owned(),
+                expected: entry.fence_token,
+                actual: new_fence_token,
+            });
+        }
         entry.store.clear_upper().map_err(DormantHandlerError::Fs)?;
         if matches!(entry.store.backing(), DormantRootfsBacking::Ext4Image(_)) {
             entry.dirty_since_last_wake = true;
@@ -723,6 +730,13 @@ impl DormantFsHandler {
                 sandbox_id: sandbox_id.to_owned(),
                 from: entry.state,
                 to: DormantLocalState::Running,
+            });
+        }
+        if new_fence_token < entry.fence_token {
+            return Err(DormantHandlerError::StaleFence {
+                sandbox_id: sandbox_id.to_owned(),
+                expected: entry.fence_token,
+                actual: new_fence_token,
             });
         }
         entry.fence_token = new_fence_token;
@@ -1706,6 +1720,50 @@ mod tests {
         let flushed = vfs_mgr.flush_mount("sb-dorm-vfs", "memory", 9).unwrap();
         assert_eq!(flushed.uploaded_files, 1);
         assert_eq!(memory_store.get_raw("note.md").unwrap(), b"remembered");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn finish_wake_rejects_stale_fence_and_preserves_upper() {
+        let tmp = unique_temp_dir("stale-finish-wake");
+        let lower = tmp.join("lower");
+        let upper = tmp.join("upper");
+        fs::create_dir_all(&lower).expect("mkdir lower");
+        let store = DormantRootfsStore::open(DormantRootfsBacking::Directory(lower), upper)
+            .expect("open store");
+        let handler = DormantFsHandler::new();
+        handler
+            .register_dormant("sb-stale-wake", "t1", 5, store)
+            .expect("register");
+        handler
+            .write_file(
+                "sb-stale-wake",
+                5,
+                "/workspace/keep.txt",
+                b"safe",
+                None,
+                true,
+            )
+            .expect("write dormant");
+
+        let plan = handler.begin_wake("sb-stale-wake", 5).expect("begin wake");
+        assert!(plan.pending_upper_tar.is_some());
+
+        // Stale finish_wake with fence < 5 must fail AND preserve dormant_upper/.
+        assert!(matches!(
+            handler.finish_wake("sb-stale-wake", 4),
+            Err(DormantHandlerError::StaleFence {
+                expected: 5,
+                actual: 4,
+                ..
+            })
+        ));
+        handler.abort_wake("sb-stale-wake").expect("abort wake");
+        let read_back = handler
+            .read_file("sb-stale-wake", 5, "/workspace/keep.txt", None)
+            .expect("read preserved upper");
+        assert_eq!(read_back.data, b"safe");
 
         let _ = fs::remove_dir_all(&tmp);
     }

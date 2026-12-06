@@ -2,7 +2,8 @@
 //! processing, `ZipSlip` / symlink escape defense, and `mabox-guest-agent`
 //! runtime injection.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
@@ -22,6 +23,12 @@ pub const GUEST_IMAGE_CONFIG_PATH: &str = "/etc/mabox/image-config.json";
 
 const WHITEOUT_PREFIX: &str = ".wh.";
 const OPAQUE_WHITEOUT: &str = ".wh..wh..opq";
+const MAX_SYMLINK_DEPTH: usize = 40;
+
+enum PathStep {
+    Parent,
+    Normal(OsString),
+}
 
 /// Supported OCI layer archive compression formats.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -123,6 +130,10 @@ fn apply_tar_layer<R: Read>(
             continue;
         };
 
+        // Ensure no ancestor inside `dest_dir` is an absolute or escaping symlink
+        // BEFORE processing whiteouts or extracting entries.
+        verify_no_symlink_escape(dest_dir, &rel_path)?;
+
         let file_name = rel_path
             .file_name()
             .and_then(|n| n.to_str())
@@ -165,8 +176,6 @@ fn apply_tar_layer<R: Read>(
             continue;
         }
 
-        // Ensure no ancestor inside `dest_dir` is a symlink that escapes `dest_dir`.
-        verify_no_symlink_escape(dest_dir, &rel_path)?;
         let target_abs = dest_dir.join(&rel_path);
         if let Some(parent) = target_abs.parent() {
             fs::create_dir_all(parent)?;
@@ -183,7 +192,7 @@ fn apply_tar_layer<R: Read>(
                 if let Some(m) = mode {
                     deferred_dir_modes.push((target_abs, m));
                 }
-                created_in_layer.insert(rel_path);
+                record_created_with_ancestors(&mut created_in_layer, &rel_path);
             }
             EntryType::Regular | EntryType::Continuous => {
                 if target_abs.symlink_metadata().is_ok() {
@@ -199,7 +208,7 @@ fn apply_tar_layer<R: Read>(
                 if let Some(m) = mode {
                     set_unix_mode(&target_abs, m);
                 }
-                created_in_layer.insert(rel_path);
+                record_created_with_ancestors(&mut created_in_layer, &rel_path);
                 report.files_extracted += 1;
             }
             EntryType::Symlink => {
@@ -213,7 +222,7 @@ fn apply_tar_layer<R: Read>(
                     remove_any(&target_abs)?;
                 }
                 create_symlink(&link_target, &target_abs)?;
-                created_in_layer.insert(rel_path);
+                record_created_with_ancestors(&mut created_in_layer, &rel_path);
                 report.files_extracted += 1;
             }
             EntryType::Link => {
@@ -229,6 +238,7 @@ fn apply_tar_layer<R: Read>(
                         rel_path.display()
                     )));
                 };
+                verify_path_no_symlink_escape(dest_dir, &clean_link)?;
                 let src_abs = dest_dir.join(&clean_link);
                 if target_abs.symlink_metadata().is_ok() {
                     remove_any(&target_abs)?;
@@ -236,7 +246,7 @@ fn apply_tar_layer<R: Read>(
                 if src_abs.symlink_metadata().is_ok() {
                     fs::hard_link(&src_abs, &target_abs)?;
                 }
-                created_in_layer.insert(rel_path);
+                record_created_with_ancestors(&mut created_in_layer, &rel_path);
                 report.files_extracted += 1;
             }
             // Device nodes, FIFOs, PAX headers, GNU longname headers:
@@ -276,35 +286,51 @@ pub fn inject_mabox_guest_runtime(
         "etc/mabox",
         "sbin",
     ] {
+        verify_path_no_symlink_escape(rootfs_dir, Path::new(rel))?;
         let dir = rootfs_dir.join(rel);
         if dir.symlink_metadata().is_err() {
             fs::create_dir_all(&dir)?;
         }
     }
-    set_unix_mode(&rootfs_dir.join("tmp"), 0o1777);
+    let tmp_dir = rootfs_dir.join("tmp");
+    if tmp_dir
+        .symlink_metadata()
+        .is_ok_and(|meta| !meta.file_type().is_symlink())
+    {
+        set_unix_mode(&tmp_dir, 0o1777);
+    }
 
-    let cfg_path = rootfs_dir.join(GUEST_IMAGE_CONFIG_PATH.trim_start_matches('/'));
+    let cfg_rel = Path::new(GUEST_IMAGE_CONFIG_PATH.trim_start_matches('/'));
+    verify_no_symlink_escape(rootfs_dir, cfg_rel)?;
+    let cfg_path = rootfs_dir.join(cfg_rel);
     if let Some(parent) = cfg_path.parent() {
         fs::create_dir_all(parent)?;
+    }
+    if cfg_path.symlink_metadata().is_ok() {
+        remove_any(&cfg_path)?;
     }
     let encoded = serde_json::to_vec_pretty(config)?;
     fs::write(&cfg_path, encoded)?;
     set_unix_mode(&cfg_path, 0o644);
 
     if let Some(agent_src) = guest_agent_bin {
-        let dest = rootfs_dir.join(GUEST_INIT_PATH.trim_start_matches('/'));
+        let init_rel = Path::new(GUEST_INIT_PATH.trim_start_matches('/'));
+        verify_no_symlink_escape(rootfs_dir, init_rel)?;
+        let dest = rootfs_dir.join(init_rel);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
             make_dir_writable(parent);
         }
         if dest.symlink_metadata().is_ok() {
-            let _ = fs::remove_file(&dest);
+            remove_any(&dest)?;
         }
         fs::copy(agent_src, &dest)?;
         set_unix_mode(&dest, 0o755);
     }
 
-    let resolv = rootfs_dir.join("etc/resolv.conf");
+    let resolv_rel = Path::new("etc/resolv.conf");
+    verify_no_symlink_escape(rootfs_dir, resolv_rel)?;
+    let resolv = rootfs_dir.join(resolv_rel);
     if resolv.symlink_metadata().is_err() {
         fs::write(&resolv, b"nameserver 1.1.1.1\nnameserver 8.8.8.8\n")?;
         set_unix_mode(&resolv, 0o644);
@@ -334,50 +360,115 @@ fn sanitize_relative_path(raw: &Path) -> Result<Option<PathBuf>, OciError> {
     }
 }
 
+fn record_created_with_ancestors(created_in_layer: &mut HashSet<PathBuf>, rel_path: &Path) {
+    let mut cur = Some(rel_path);
+    while let Some(path) = cur {
+        if path.as_os_str().is_empty() {
+            break;
+        }
+        if !created_in_layer.insert(path.to_path_buf()) {
+            break;
+        }
+        cur = path.parent();
+    }
+}
+
 fn verify_no_symlink_escape(dest_dir: &Path, rel_path: &Path) -> Result<(), OciError> {
-    let mut current = dest_dir.to_path_buf();
+    verify_symlink_containment(dest_dir, rel_path, false)
+}
+
+fn verify_path_no_symlink_escape(dest_dir: &Path, rel_path: &Path) -> Result<(), OciError> {
+    verify_symlink_containment(dest_dir, rel_path, true)
+}
+
+fn verify_symlink_containment(
+    dest_dir: &Path,
+    rel_path: &Path,
+    check_leaf: bool,
+) -> Result<(), OciError> {
     let components: Vec<_> = rel_path.components().collect();
-    if components.len() <= 1 {
+    let end = if check_leaf {
+        components.len()
+    } else {
+        components.len().saturating_sub(1)
+    };
+    if end == 0 {
         return Ok(());
     }
-    for comp in &components[..components.len() - 1] {
-        current.push(comp);
-        if let Ok(meta) = fs::symlink_metadata(&current)
-            && meta.file_type().is_symlink()
-        {
-            let target = fs::read_link(&current)?;
-            let resolved = if target.is_absolute() {
-                dest_dir.join(target.strip_prefix("/").unwrap_or(&target))
-            } else {
-                current.parent().unwrap_or(dest_dir).join(&target)
-            };
-            // Ensure normalized path stays within `dest_dir`.
-            let normalized = normalize_lexical(&resolved);
-            let norm_root = normalize_lexical(dest_dir);
-            if !normalized.starts_with(&norm_root) {
+
+    let mut queue: VecDeque<PathStep> = VecDeque::with_capacity(end);
+    for comp in &components[..end] {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => queue.push_back(PathStep::Normal((*part).to_os_string())),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(OciError::UnsafeLayerEntry(format!(
-                    "symlink ancestor {} escapes rootfs via {}",
-                    current.display(),
-                    target.display()
+                    "disallowed path component in {}",
+                    rel_path.display()
                 )));
             }
         }
     }
-    Ok(())
-}
 
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::ParentDir => {
-                out.pop();
+    let mut current_rel = PathBuf::new();
+    let mut depth = 0_usize;
+    while let Some(step) = queue.pop_front() {
+        match step {
+            PathStep::Parent => {
+                if !current_rel.pop() {
+                    return Err(OciError::UnsafeLayerEntry(format!(
+                        "symlink ancestor for {} escapes rootfs",
+                        rel_path.display()
+                    )));
+                }
             }
-            Component::CurDir => {}
-            other => out.push(other),
+            PathStep::Normal(part) => {
+                current_rel.push(&part);
+                let candidate = dest_dir.join(&current_rel);
+                if let Ok(meta) = fs::symlink_metadata(&candidate)
+                    && meta.file_type().is_symlink()
+                {
+                    depth += 1;
+                    if depth > MAX_SYMLINK_DEPTH {
+                        return Err(OciError::UnsafeLayerEntry(format!(
+                            "symlink chain depth exceeded for {}",
+                            rel_path.display()
+                        )));
+                    }
+                    let target = fs::read_link(&candidate)?;
+                    if target.is_absolute() {
+                        return Err(OciError::UnsafeLayerEntry(format!(
+                            "absolute symlink ancestor {} -> {} escapes rootfs",
+                            candidate.display(),
+                            target.display()
+                        )));
+                    }
+                    current_rel.pop();
+                    let mut target_steps = Vec::new();
+                    for comp in target.components() {
+                        match comp {
+                            Component::CurDir => {}
+                            Component::ParentDir => target_steps.push(PathStep::Parent),
+                            Component::Normal(p) => {
+                                target_steps.push(PathStep::Normal(p.to_os_string()));
+                            }
+                            Component::RootDir | Component::Prefix(_) => {
+                                return Err(OciError::UnsafeLayerEntry(format!(
+                                    "absolute symlink ancestor {} -> {} escapes rootfs",
+                                    candidate.display(),
+                                    target.display()
+                                )));
+                            }
+                        }
+                    }
+                    for s in target_steps.into_iter().rev() {
+                        queue.push_front(s);
+                    }
+                }
+            }
         }
     }
-    out
+    Ok(())
 }
 
 fn remove_any(path: &Path) -> io::Result<()> {
@@ -558,6 +649,190 @@ mod tests {
             Some("production")
         );
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn rejects_absolute_symlink_escape_in_unpack_whiteout_hardlink_and_guest_injection() {
+        let base =
+            std::env::temp_dir().join(format!("mabox-oci-symlink-escape-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("mkdir");
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).expect("mkdir outside");
+        let victim = outside.join("victim.txt");
+        fs::write(&victim, b"precious").expect("write victim");
+
+        // 1. Absolute symlink ancestor followed by regular file write.
+        let mut tar_abs = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar_abs);
+            let mut h1 = tar::Header::new_gnu();
+            h1.set_entry_type(EntryType::Symlink);
+            h1.set_size(0);
+            h1.set_mode(0o777);
+            h1.set_cksum();
+            b.append_link(&mut h1, "escape", &outside).expect("symlink");
+
+            let data = b"pwned";
+            let mut h2 = tar::Header::new_gnu();
+            h2.set_size(data.len() as u64);
+            h2.set_mode(0o644);
+            h2.set_cksum();
+            b.append_data(&mut h2, "escape/pwn.txt", &data[..])
+                .expect("file");
+            b.finish().expect("finish");
+        }
+        let l_abs = base.join("abs.tar");
+        fs::write(&l_abs, &tar_abs).expect("write");
+        let rootfs1 = base.join("rootfs1");
+        let err = unpack_oci_layers(
+            &[PulledLayer {
+                digest: "sha256:aa".to_owned(),
+                media_type: "application/vnd.oci.image.layer.v1.tar".to_owned(),
+                path: l_abs,
+                size_bytes: 0,
+                cache_hit: false,
+            }],
+            &rootfs1,
+        )
+        .expect_err("absolute symlink ancestor must be rejected");
+        assert!(matches!(err, OciError::UnsafeLayerEntry(_)));
+        assert!(!outside.join("pwn.txt").exists());
+
+        // 2. Whiteout through absolute symlink ancestor must NOT delete host files.
+        let mut tar_wh = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar_wh);
+            let mut h1 = tar::Header::new_gnu();
+            h1.set_entry_type(EntryType::Symlink);
+            h1.set_size(0);
+            h1.set_mode(0o777);
+            h1.set_cksum();
+            b.append_link(&mut h1, "escape", &outside).expect("symlink");
+
+            let mut h2 = tar::Header::new_gnu();
+            h2.set_size(0);
+            h2.set_mode(0o644);
+            h2.set_cksum();
+            b.append_data(&mut h2, "escape/.wh.victim.txt", &[][..])
+                .expect("whiteout");
+            b.finish().expect("finish");
+        }
+        let l_wh = base.join("wh.tar");
+        fs::write(&l_wh, &tar_wh).expect("write");
+        let rootfs2 = base.join("rootfs2");
+        let err = unpack_oci_layers(
+            &[PulledLayer {
+                digest: "sha256:bb".to_owned(),
+                media_type: "application/vnd.oci.image.layer.v1.tar".to_owned(),
+                path: l_wh,
+                size_bytes: 0,
+                cache_hit: false,
+            }],
+            &rootfs2,
+        )
+        .expect_err("whiteout through escaping symlink must be rejected");
+        assert!(matches!(err, OciError::UnsafeLayerEntry(_)));
+        assert!(victim.exists());
+
+        // 3. Hardlink targeting a path through an absolute symlink must be rejected.
+        let mut tar_hl = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar_hl);
+            let mut h1 = tar::Header::new_gnu();
+            h1.set_entry_type(EntryType::Symlink);
+            h1.set_size(0);
+            h1.set_mode(0o777);
+            h1.set_cksum();
+            b.append_link(&mut h1, "escape", &outside).expect("symlink");
+
+            let mut h2 = tar::Header::new_gnu();
+            h2.set_entry_type(EntryType::Link);
+            h2.set_size(0);
+            h2.set_mode(0o644);
+            h2.set_cksum();
+            b.append_link(&mut h2, "stolen.txt", "escape/victim.txt")
+                .expect("hardlink");
+            b.finish().expect("finish");
+        }
+        let l_hl = base.join("hl.tar");
+        fs::write(&l_hl, &tar_hl).expect("write");
+        let rootfs3 = base.join("rootfs3");
+        let err = unpack_oci_layers(
+            &[PulledLayer {
+                digest: "sha256:cc".to_owned(),
+                media_type: "application/vnd.oci.image.layer.v1.tar".to_owned(),
+                path: l_hl,
+                size_bytes: 0,
+                cache_hit: false,
+            }],
+            &rootfs3,
+        )
+        .expect_err("hardlink through escaping symlink must be rejected");
+        assert!(matches!(err, OciError::UnsafeLayerEntry(_)));
+
+        // 4. Guest runtime injection must reject escaping `etc` / `sbin` symlinks.
+        let rootfs4 = base.join("rootfs4");
+        fs::create_dir_all(&rootfs4).expect("mkdir rootfs4");
+        std::os::unix::fs::symlink(&outside, rootfs4.join("etc")).expect("symlink etc");
+        let err = inject_mabox_guest_runtime(&rootfs4, None, &OciImageConfig::default())
+            .expect_err("guest injection through escaping etc symlink must fail");
+        assert!(matches!(err, OciError::UnsafeLayerEntry(_)));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn same_layer_opaque_whiteout_preserves_implicitly_created_parent_dirs() {
+        let base =
+            std::env::temp_dir().join(format!("mabox-oci-opaque-implicit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("mkdir");
+
+        let l1 = base.join("l1.tar.gz");
+        let l2 = base.join("l2.tar.gz");
+        fs::write(&l1, make_tar_gz(&[("etc/conf/old.conf", b"old")])).expect("l1");
+        // Notice: `etc/conf/sub/new.conf` appears BEFORE `etc/conf/.wh..wh..opq`
+        // without an explicit `etc/conf/sub/` directory entry.
+        fs::write(
+            &l2,
+            make_tar_gz(&[
+                ("etc/conf/sub/new.conf", b"fresh"),
+                ("etc/conf/.wh..wh..opq", b""),
+            ]),
+        )
+        .expect("l2");
+
+        let rootfs = base.join("rootfs");
+        unpack_oci_layers(
+            &[
+                PulledLayer {
+                    digest: "sha256:01".to_owned(),
+                    media_type: "application/vnd.oci.image.layer.v1.tar+gzip".to_owned(),
+                    path: l1,
+                    size_bytes: 0,
+                    cache_hit: false,
+                },
+                PulledLayer {
+                    digest: "sha256:02".to_owned(),
+                    media_type: "application/vnd.oci.image.layer.v1.tar+gzip".to_owned(),
+                    path: l2,
+                    size_bytes: 0,
+                    cache_hit: false,
+                },
+            ],
+            &rootfs,
+        )
+        .expect("unpack");
+
+        assert!(!rootfs.join("etc/conf/old.conf").exists());
+        assert_eq!(
+            fs::read_to_string(rootfs.join("etc/conf/sub/new.conf")).unwrap(),
+            "fresh"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -309,6 +309,43 @@ struct InFlightBlob {
     cv: Condvar,
 }
 
+struct InFlightLeaderGuard<'a> {
+    in_flight_blobs: &'a Mutex<HashMap<Digest, Arc<InFlightBlob>>>,
+    digest: Digest,
+    entry: Arc<InFlightBlob>,
+    outcome: Option<InFlightBlobState>,
+}
+
+impl InFlightLeaderGuard<'_> {
+    fn set_ready(&mut self, file: Arc<File>, blob: BlobRef) {
+        self.outcome = Some(InFlightBlobState::Ready { file, blob });
+    }
+}
+
+impl Drop for InFlightLeaderGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut map = self
+                .in_flight_blobs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if map
+                .get(&self.digest)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.entry))
+            {
+                map.remove(&self.digest);
+            }
+        }
+        let mut guard = self
+            .entry
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = self.outcome.take().unwrap_or(InFlightBlobState::Failed);
+        self.entry.cv.notify_all();
+    }
+}
+
 impl InFlightBlob {
     fn new() -> Self {
         Self {
@@ -613,31 +650,19 @@ impl ArtifactBackend for PeerFallbackBackend {
             return self.fetch_blob_uncached(digest, destination);
         }
 
-        let result = self.fetch_blob_uncached(digest, destination);
-        let opened = match &result {
-            Ok(blob) => File::open(destination)
-                .ok()
-                .map(|file| (Arc::new(file), blob.clone())),
-            Err(_) => None,
+        let mut leader_guard = InFlightLeaderGuard {
+            in_flight_blobs: &self.in_flight_blobs,
+            digest: digest.clone(),
+            entry,
+            outcome: None,
         };
+        let result = self.fetch_blob_uncached(digest, destination);
+        if let Ok(blob) = &result
+            && let Ok(file) = File::open(destination)
         {
-            let mut map = self
-                .in_flight_blobs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            map.remove(digest);
+            leader_guard.set_ready(Arc::new(file), blob.clone());
         }
-        {
-            let mut guard = entry
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *guard = match opened {
-                Some((file, blob)) => InFlightBlobState::Ready { file, blob },
-                None => InFlightBlobState::Failed,
-            };
-            entry.cv.notify_all();
-        }
+        drop(leader_guard);
         result
     }
 
@@ -1140,14 +1165,37 @@ struct HttpResponseHead {
     chunked: bool,
 }
 
-fn read_http_response_head(
-    reader: &mut BufReader<PeerStream>,
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    out: &mut String,
+    max_bytes: usize,
+    limit_message: &str,
+) -> Result<usize, PeerAttemptError> {
+    let cap = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+    let n = reader
+        .by_ref()
+        .take(cap)
+        .read_line(out)
+        .map_err(|e| PeerAttemptError::Other(StorageError::Io(e)))?;
+    if n > max_bytes {
+        return Err(PeerAttemptError::Other(StorageError::Backend(
+            limit_message.to_owned(),
+        )));
+    }
+    Ok(n)
+}
+
+fn read_http_response_head<R: BufRead>(
+    reader: &mut R,
 ) -> Result<HttpResponseHead, PeerAttemptError> {
     let mut total_header_bytes = 0_usize;
     let mut status_line = String::new();
-    let n = reader
-        .read_line(&mut status_line)
-        .map_err(|e| PeerAttemptError::Other(StorageError::Io(e)))?;
+    let n = read_bounded_line(
+        reader,
+        &mut status_line,
+        MAX_PEER_RESPONSE_HEADER_BYTES,
+        "peer HTTP response headers exceed limit",
+    )?;
     if n == 0 {
         return Err(PeerAttemptError::Other(StorageError::Backend(
             "peer closed connection before HTTP status line".into(),
@@ -1170,9 +1218,13 @@ fn read_http_response_head(
     let mut chunked = false;
     loop {
         let mut line = String::new();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|e| PeerAttemptError::Other(StorageError::Io(e)))?;
+        let remaining = MAX_PEER_RESPONSE_HEADER_BYTES.saturating_sub(total_header_bytes);
+        let read = read_bounded_line(
+            reader,
+            &mut line,
+            remaining,
+            "peer HTTP response headers exceed limit",
+        )?;
         if read == 0 {
             return Err(PeerAttemptError::Other(StorageError::Backend(
                 "peer closed connection inside HTTP headers".into(),
@@ -1266,8 +1318,8 @@ fn copy_http_body<W: Write>(
     Ok(total)
 }
 
-fn copy_chunked_body<W: Write>(
-    reader: &mut BufReader<PeerStream>,
+fn copy_chunked_body<R: BufRead, W: Write>(
+    reader: &mut R,
     out: &mut W,
     max_bytes: Option<u64>,
 ) -> Result<u64, PeerAttemptError> {
@@ -1275,9 +1327,12 @@ fn copy_chunked_body<W: Write>(
     let mut buf = vec![0_u8; STREAM_COPY_BUFFER_BYTES];
     loop {
         let mut size_line = String::new();
-        let n = reader
-            .read_line(&mut size_line)
-            .map_err(|e| PeerAttemptError::Other(StorageError::Io(e)))?;
+        let n = read_bounded_line(
+            reader,
+            &mut size_line,
+            MAX_PEER_RESPONSE_HEADER_BYTES,
+            "peer HTTP chunk size line exceeds limit",
+        )?;
         if n == 0 {
             return Err(PeerAttemptError::Other(StorageError::Backend(
                 "unexpected EOF reading chunked peer body".into(),
@@ -1381,5 +1436,71 @@ mod tests {
             dir.peers_for_blob(&d3),
             vec!["http://10.0.0.4:9201".to_owned()]
         );
+    }
+
+    #[test]
+    fn bounded_http_line_reads_reject_oversized_status_header_and_chunk_lines() {
+        use std::io::Cursor;
+
+        use super::{MAX_PEER_RESPONSE_HEADER_BYTES, copy_chunked_body, read_http_response_head};
+
+        let oversized_status = format!(
+            "HTTP/1.1 200 {}\r\n\r\n",
+            "A".repeat(MAX_PEER_RESPONSE_HEADER_BYTES + 64)
+        );
+        let mut status_reader = Cursor::new(oversized_status.as_bytes());
+        assert!(read_http_response_head(&mut status_reader).is_err());
+
+        let oversized_header = format!(
+            "HTTP/1.1 200 OK\r\nX-Big: {}\r\n\r\n",
+            "B".repeat(MAX_PEER_RESPONSE_HEADER_BYTES + 64)
+        );
+        let mut header_reader = Cursor::new(oversized_header.as_bytes());
+        assert!(read_http_response_head(&mut header_reader).is_err());
+
+        let oversized_chunk = format!("{}\r\n", "0".repeat(MAX_PEER_RESPONSE_HEADER_BYTES + 64));
+        let mut chunk_reader = Cursor::new(oversized_chunk.as_bytes());
+        let mut out = Vec::new();
+        assert!(copy_chunked_body(&mut chunk_reader, &mut out, Some(1024)).is_err());
+    }
+
+    #[test]
+    fn in_flight_leader_drop_guard_wakes_followers_on_panic() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        use super::{InFlightBlob, InFlightBlobState, InFlightLeaderGuard};
+
+        let map = Arc::new(Mutex::new(HashMap::new()));
+        let digest = Digest::parse("a".repeat(64)).expect("digest");
+        let entry = Arc::new(InFlightBlob::new());
+        map.lock()
+            .expect("lock")
+            .insert(digest.clone(), Arc::clone(&entry));
+
+        let follower_entry = Arc::clone(&entry);
+        let follower = std::thread::spawn(move || {
+            let mut guard = follower_entry.state.lock().expect("state");
+            while matches!(*guard, InFlightBlobState::Pending) {
+                guard = follower_entry.cv.wait(guard).expect("wait");
+            }
+            matches!(*guard, InFlightBlobState::Failed)
+        });
+
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _leader_guard = InFlightLeaderGuard {
+                in_flight_blobs: &map,
+                digest: digest.clone(),
+                entry: Arc::clone(&entry),
+                outcome: None,
+            };
+            panic!("simulated backend panic");
+        }));
+        assert!(panic_res.is_err());
+        assert!(
+            follower.join().expect("follower joined"),
+            "follower must wake with Failed state instead of deadlocking"
+        );
+        assert!(!map.lock().expect("lock").contains_key(&digest));
     }
 }

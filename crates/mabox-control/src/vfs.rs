@@ -474,7 +474,7 @@ pub fn validate_object_store_mount_config(
         ));
     }
     if cfg.prefix.chars().any(char::is_control)
-        || cfg.prefix.split('/').any(|seg| seg == "..")
+        || cfg.prefix.split('/').any(|seg| seg == ".." || seg == ".")
         || cfg.prefix.len() > MAX_OBJECT_KEY_BYTES
     {
         return Err(ControlError::InvalidSpec(format!(
@@ -486,7 +486,8 @@ pub fn validate_object_store_mount_config(
         let trimmed = soft_prefix.trim();
         if trimmed.is_empty()
             || trimmed.chars().any(char::is_control)
-            || trimmed.split('/').any(|seg| seg == "..")
+            || trimmed.split('/').any(|seg| seg == ".." || seg == ".")
+            || trimmed.len() > MAX_OBJECT_KEY_BYTES
         {
             return Err(ControlError::InvalidSpec(format!(
                 "invalid object_store soft_delete_prefix {soft_prefix:?}"
@@ -642,6 +643,18 @@ mod tests {
         let mut bad_prefix = minimal.clone();
         bad_prefix.prefix = "ok/../escape".to_owned();
         assert!(validate_object_store_mount_config(&bad_prefix).is_err());
+
+        let mut dot_prefix = minimal.clone();
+        dot_prefix.prefix = "ok/./current".to_owned();
+        assert!(validate_object_store_mount_config(&dot_prefix).is_err());
+
+        let mut dot_soft_delete = minimal.clone();
+        dot_soft_delete.soft_delete_prefix = Some("trash/./deleted".to_owned());
+        assert!(validate_object_store_mount_config(&dot_soft_delete).is_err());
+
+        let mut long_soft_delete = minimal.clone();
+        long_soft_delete.soft_delete_prefix = Some("a".repeat(MAX_OBJECT_KEY_BYTES + 1));
+        assert!(validate_object_store_mount_config(&long_soft_delete).is_err());
 
         let mut zero_inodes = minimal;
         zero_inodes.quotas.max_inodes = 0;

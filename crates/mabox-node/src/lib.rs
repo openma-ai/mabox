@@ -8,6 +8,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -161,10 +162,10 @@ pub use worker::{
     ControlTransport, DEFAULT_DRAIN_CONCURRENCY, DEFAULT_DRAIN_HANDOFF_TIMEOUT,
     DEFAULT_WORKER_SHARDS, MAX_DRAIN_CONCURRENCY, NodeShard, PeerHandoffStatus,
     ShardedWorkerConfig, WorkerDrainReport, WorkerPollRequest, WorkerPollResponse,
-    auto_worker_concurrency, auto_worker_shards, compute_worker_advertised_capacity,
-    compute_worker_physical_capacity, drain_all_shards, drain_all_shards_bounded,
-    prepare_for_upgrade_all_shards, reattach_sharded_sandboxes, reclaim_across_shards,
-    run_sharded_worker, worker_shard_index,
+    auto_worker_concurrency, auto_worker_shards, cleanup_sharded_orphans,
+    compute_worker_advertised_capacity, compute_worker_physical_capacity, drain_all_shards,
+    drain_all_shards_bounded, prepare_for_upgrade_all_shards, reattach_sharded_sandboxes,
+    reclaim_across_shards, run_sharded_worker, worker_shard_index,
 };
 pub use wsl::{
     WslCapabilities, WslRuntime, WslRuntimeConfig, WslRuntimeError, probe_wsl_capabilities,
@@ -177,6 +178,7 @@ const POLL_BACKOFF_INITIAL: Duration = Duration::from_millis(1);
 const POLL_BACKOFF_MAX: Duration = Duration::from_millis(16);
 const TERMINATE_GRACE_PERIOD: Duration = Duration::from_millis(500);
 const MAX_COMPLETED_RECORDS: usize = 1024;
+const MAX_FENCE_TOMBSTONES: usize = 65_536;
 const MAX_ROOTFS_CACHE_ENTRIES: usize = 1024;
 
 /// Default guest-agent vsock port used by the first runtime milestone.
@@ -1028,6 +1030,7 @@ where
 {
     agent: NodeAgent<R>,
     fences: HashMap<SandboxId, (u64, u64)>,
+    fence_order: VecDeque<SandboxId>,
     completed: HashMap<String, NodeEvent>,
     completed_order: VecDeque<String>,
     completed_execs: HashMap<String, NodeExecResult>,
@@ -2308,6 +2311,35 @@ impl FirecrackerRuntime {
         self.tap_pool.clone()
     }
 
+    /// Returns a cloned handle to the shared physical CPU core allocator.
+    #[must_use]
+    pub fn shared_cpu_allocator(&self) -> PhysicalCoreAllocator {
+        self.cpu_allocator.clone()
+    }
+
+    /// Overrides the physical CPU core allocator so all worker shards share
+    /// one node-wide core pool (preventing cross-shard core oversubscription).
+    #[must_use]
+    pub fn with_shared_cpu_allocator(mut self, cpu_allocator: PhysicalCoreAllocator) -> Self {
+        self.cpu_allocator = cpu_allocator;
+        self
+    }
+
+    /// Returns all TAP slot IDs owned by live sandboxes in this runtime plus any
+    /// pre-warmed, reused, in-use, or cooling slots inside its shared [`TapSlotPool`].
+    #[must_use]
+    pub fn active_tap_slots(&self) -> Vec<u32> {
+        let mut slots: std::collections::BTreeSet<u32> = self
+            .sandboxes
+            .values()
+            .filter_map(|record| record.tap_attachment.as_ref().map(|att| att.slot))
+            .collect();
+        if let Some(pool) = &self.tap_pool {
+            slots.extend(pool.active_slots());
+        }
+        slots.into_iter().collect()
+    }
+
     /// Returns current queue depths and counters for the pre-allocated TAP slot pool.
     #[must_use]
     pub fn tap_pool_stats(&self) -> Option<TapSlotPoolStats> {
@@ -2858,17 +2890,20 @@ impl FirecrackerRuntime {
     #[allow(clippy::too_many_lines)]
     pub fn build_template(
         &mut self,
-        _tenant: &str,
+        tenant: &str,
         template_id: &str,
         version: u64,
         spec: &TemplateSpec,
     ) -> Result<TemplateBuildOutcome, FirecrackerRuntimeError> {
         let mut logs = Vec::new();
+        let safe_tenant = template_builder::sanitize_template_path_segment(tenant);
+        let safe_template = template_builder::sanitize_template_path_segment(template_id);
         let staging_dir = self
             .config
             .state_dir
             .join("template-builds")
-            .join(format!("{template_id}-v{version}-{}", unix_now_ms()));
+            .join(&safe_tenant)
+            .join(format!("{safe_template}-v{version}-{}", unix_now_ms()));
         fs::create_dir_all(&staging_dir).map_err(FirecrackerRuntimeError::Io)?;
 
         let result: Result<TemplateBuildOutcome, FirecrackerRuntimeError> = (|| {
@@ -2985,8 +3020,7 @@ impl FirecrackerRuntime {
             let mut golden_memory_mib = None;
             let mut golden_tap_enabled = None;
             if needs_vm_build {
-                let bake_sandbox_name =
-                    format!("tmpl-{}-v{version}", template_id.replace('.', "-"));
+                let bake_sandbox_name = format!("tmpl-{safe_tenant}-{safe_template}-v{version}");
                 let bake_id = SandboxId::new(bake_sandbox_name.clone())
                     .map_err(|e| FirecrackerRuntimeError::Policy(e.to_string()))?;
                 let checkpoint_id = format!("golden-v{version}");
@@ -3155,6 +3189,59 @@ impl FirecrackerRuntime {
             proxy_env: base_env,
             default_cwd: record.policy.template_workdir.clone(),
         })
+    }
+
+    /// Returns the live sandbox policy metadata when `id` is currently tracked.
+    #[must_use]
+    pub fn sandbox_policy(&self, id: &SandboxId) -> Option<&SandboxPolicy> {
+        self.sandboxes.get(id).map(|record| &record.policy)
+    }
+
+    /// Persists the latest committed `(generation, fence_token)` into the live
+    /// sandbox record's policy labels and `reattach.json` manifest so direct
+    /// reattach restores the exact fence across rolling restarts.
+    pub fn update_sandbox_fence_metadata(
+        &mut self,
+        id: &SandboxId,
+        generation: u64,
+        fence_token: u64,
+    ) {
+        if let Some(record) = self.sandboxes.get_mut(id) {
+            record
+                .policy
+                .labels
+                .insert("mabox.generation".to_owned(), generation.to_string());
+            record
+                .policy
+                .labels
+                .insert("mabox.fence_token".to_owned(), fence_token.to_string());
+        }
+        if let Some(record) = self.sandboxes.get(id) {
+            let _ = self.write_reattach_manifest(id, record);
+        }
+    }
+
+    /// Flushes a `dormant_upper/` OCI-whiteout `tar` delta into the live guest
+    /// rootfs via `Payload::ApplyDormantUpperTar` (ADR-014 §4.2).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError::NotFound`] if `id` is absent, or
+    /// [`FirecrackerRuntimeError::Guest`] if the guest agent fails to apply the tar.
+    pub fn apply_dormant_upper_tar(
+        &self,
+        id: &SandboxId,
+        tar_bytes: Vec<u8>,
+    ) -> Result<(), FirecrackerRuntimeError> {
+        let record = self
+            .sandboxes
+            .get(id)
+            .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
+        record
+            .guest_agent
+            .apply_dormant_upper_tar(0, None, tar_bytes)
+            .map(|_| ())
+            .map_err(FirecrackerRuntimeError::Guest)
     }
 
     /// Returns the underlying node-local layer store for cache inspection and GC.
@@ -4176,7 +4263,8 @@ impl FirecrackerRuntime {
         let record = FirecrackerRecord {
             process: FirecrackerProcess::Spawned(child),
             session,
-            guest_agent: GuestAgentClient::new(&vsock_path, GUEST_AGENT_PORT),
+            guest_agent: GuestAgentClient::new(&vsock_path, GUEST_AGENT_PORT)
+                .with_boot_ready_window(Duration::from_secs(10)),
             socket_path,
             vsock_path,
             base_layer: base_blob.digest,
@@ -4203,6 +4291,7 @@ impl FirecrackerRuntime {
             state: SandboxStateWire::Running,
         };
         let _ = self.write_reattach_manifest(id, &record);
+        self.evicted_paused.remove(id);
         self.sandboxes.insert(id.clone(), record);
         if let Some(outcome) = restore_outcome {
             self.last_restore_outcome.insert(id.clone(), outcome);
@@ -4474,6 +4563,25 @@ impl FirecrackerRuntime {
         &self,
         skip_sandboxes: &HashSet<String>,
     ) -> Result<u32, FirecrackerRuntimeError> {
+        self.cleanup_orphaned_processes_skipping_with_slots(
+            skip_sandboxes,
+            &std::collections::BTreeSet::new(),
+        )
+    }
+
+    /// Terminates orphaned Firecracker processes and reclaims orphaned host
+    /// network slots while preserving every sandbox in `skip_sandboxes`, every
+    /// TAP slot in `extra_preserve_slots` (collected across all worker shards),
+    /// and every active/pre-warmed slot inside [`TapSlotPool`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the sandbox directory cannot be read.
+    pub fn cleanup_orphaned_processes_skipping_with_slots(
+        &self,
+        skip_sandboxes: &HashSet<String>,
+        extra_preserve_slots: &std::collections::BTreeSet<u32>,
+    ) -> Result<u32, FirecrackerRuntimeError> {
         let root = self.config.state_dir.join("sandboxes");
         if !root.is_dir() {
             return Ok(0);
@@ -4503,16 +4611,16 @@ impl FirecrackerRuntime {
             }
             fs::remove_file(pid_path).map_err(FirecrackerRuntimeError::Io)?;
         }
-        let preserve_slots: std::collections::BTreeSet<u32> = self
-            .sandboxes
-            .iter()
-            .filter_map(|(id, record)| {
-                skip_sandboxes
-                    .contains(id.as_str())
-                    .then_some(record.tap_attachment.as_ref().map(|att| att.slot))
-                    .flatten()
-            })
-            .collect();
+        let mut preserve_slots = extra_preserve_slots.clone();
+        preserve_slots.extend(self.sandboxes.iter().filter_map(|(id, record)| {
+            skip_sandboxes
+                .contains(id.as_str())
+                .then_some(record.tap_attachment.as_ref().map(|att| att.slot))
+                .flatten()
+        }));
+        if let Some(pool) = &self.tap_pool {
+            preserve_slots.extend(pool.active_slots());
+        }
         let _ = tap_network::reclaim_orphaned_host_network_slots(
             self.config.tap_network.backend,
             &preserve_slots,
@@ -4772,10 +4880,13 @@ impl FirecrackerRuntime {
             if let Some(mut proxy) = record.egress_proxy.take() {
                 proxy.shutdown();
             }
-            if record.uffd_server.is_some() {
+            if record.uffd_server.is_some() || record.ublk_rootfs.is_some() {
                 let _ = self.write_reattach_manifest(&id, &record);
                 if let Some(mut uffd) = record.uffd_server.take() {
                     uffd.shutdown();
+                }
+                if let Some(mut ublk) = record.ublk_rootfs.take() {
+                    ublk.shutdown_and_cleanup();
                 }
                 report.marked_fail_closed.push(id.as_str().to_owned());
             } else {
@@ -5648,17 +5759,23 @@ impl RuntimeControl for FirecrackerRuntime {
         // Fail-closed egress fencing BEFORE pausing the vCPUs so no external
         // HTTP/TLS or L3 packet can escape while the VM is draining into Paused.
         self.fence_sandbox_egress(id)?;
-        {
+        let pause_res = {
             let record = self
                 .sandboxes
                 .get_mut(id)
                 .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
             record.guest_agent.clear_pool();
-            record
-                .session
-                .pause()
-                .map_err(FirecrackerRuntimeError::Api)?;
-            record.state = SandboxStateWire::Paused;
+            match record.session.pause().map_err(FirecrackerRuntimeError::Api) {
+                Ok(()) => {
+                    record.state = SandboxStateWire::Paused;
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            }
+        };
+        if let Err(err) = pause_res {
+            let _ = self.unfence_sandbox_egress(id);
+            return Err(err);
         }
         if let Some(record) = self.sandboxes.get(id) {
             let _ = self.write_reattach_manifest(id, record);
@@ -6105,61 +6222,72 @@ impl RuntimeControl for FirecrackerRuntime {
 
     #[allow(clippy::too_many_lines)]
     fn destroy(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
-        if self.evicted_paused.contains_key(id) {
-            self.storage
-                .unpin_owner(id.as_str())
-                .map_err(FirecrackerRuntimeError::Storage)?;
-            self.evicted_paused.remove(id);
-            self.last_telemetry.insert(
-                id.clone(),
-                SandboxTelemetrySnapshot {
-                    proxy_egress_bytes: None,
-                    paused_storage_bytes: Some(0),
-                },
-            );
-            let writable_rootfs = self.storage.writable_rootfs_path(id.as_str());
-            self.cleanup_writable_rootfs(&writable_rootfs);
-            let _ = remove_dir_all_if_exists(&self.sandbox_dir(id));
-            return Ok(());
-        }
-        let mut destroy_proxy_egress: Option<u64> = None;
+        // Check `self.sandboxes` FIRST so a live Firecracker VM is NEVER leaked
+        // behind a stale ghost record in `self.evicted_paused`.
         if !self.sandboxes.contains_key(id) {
+            if self.evicted_paused.remove(id).is_some() {
+                if let Err(error) = self.storage.unpin_owner(id.as_str()) {
+                    eprintln!(
+                        "mabox destroy (evicted_paused) failed to unpin storage owner sandbox_id={} error={error}",
+                        id.as_str()
+                    );
+                }
+                self.last_telemetry.insert(
+                    id.clone(),
+                    SandboxTelemetrySnapshot {
+                        proxy_egress_bytes: None,
+                        paused_storage_bytes: Some(0),
+                    },
+                );
+                let writable_rootfs = self.storage.writable_rootfs_path(id.as_str());
+                self.cleanup_writable_rootfs(&writable_rootfs);
+                let _ = remove_dir_all_if_exists(&self.sandbox_dir(id));
+                return Ok(());
+            }
             return Err(FirecrackerRuntimeError::NotFound(id.clone()));
         }
+
         // Cut off all outbound proxy + TAP egress BEFORE sending SIGTERM/SIGKILL
         // so the terminating VM cannot emit external side effects during teardown.
         let _ = self.fence_sandbox_egress(id);
-        {
-            let record = self
-                .sandboxes
-                .get_mut(id)
-                .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
-            record
-                .process
-                .terminate()
-                .map_err(FirecrackerRuntimeError::Io)?;
-            if let Some(mut ublk) = record.ublk_rootfs.take() {
-                emit_ublk_rootfs_stats(id.as_str(), "destroy", ublk.device.stats());
-                ublk.shutdown_and_cleanup();
-            }
-            if let Some(mut uffd) = record.uffd_server.take() {
-                emit_uffd_stats(id.as_str(), "destroy", uffd.stats());
-                uffd.shutdown();
-            }
-            if let Some(view) = record.lazy_memory_view.take() {
-                emit_lazy_memory_stats(
-                    id.as_str(),
-                    "destroy",
-                    view.is_lazy_remote(),
-                    view.lazy_stats(),
-                );
-            }
-            if let Some(mut proxy) = record.egress_proxy.take() {
-                let stats = proxy.stats();
-                destroy_proxy_egress = Some(stats.bytes_tx.saturating_add(stats.bytes_rx));
-                emit_proxy_stats(id.as_str(), "destroy", stats);
-                proxy.shutdown();
-            }
+
+        // Remove from `self.sandboxes` (and clear any stale `evicted_paused` ghost)
+        // unconditionally BEFORE fallible cleanup steps so TAP slots, CPU pin leases,
+        // and sandbox records are NEVER leaked if storage/provider cleanup errors.
+        let mut record = self
+            .sandboxes
+            .remove(id)
+            .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
+        self.evicted_paused.remove(id);
+
+        let mut destroy_proxy_egress: Option<u64> = None;
+        if let Err(error) = record.process.terminate() {
+            eprintln!(
+                "mabox destroy failed to terminate Firecracker process sandbox_id={} error={error}",
+                id.as_str()
+            );
+        }
+        if let Some(mut ublk) = record.ublk_rootfs.take() {
+            emit_ublk_rootfs_stats(id.as_str(), "destroy", ublk.device.stats());
+            ublk.shutdown_and_cleanup();
+        }
+        if let Some(mut uffd) = record.uffd_server.take() {
+            emit_uffd_stats(id.as_str(), "destroy", uffd.stats());
+            uffd.shutdown();
+        }
+        if let Some(view) = record.lazy_memory_view.take() {
+            emit_lazy_memory_stats(
+                id.as_str(),
+                "destroy",
+                view.is_lazy_remote(),
+                view.lazy_stats(),
+            );
+        }
+        if let Some(mut proxy) = record.egress_proxy.take() {
+            let stats = proxy.stats();
+            destroy_proxy_egress = Some(stats.bytes_tx.saturating_add(stats.bytes_rx));
+            emit_proxy_stats(id.as_str(), "destroy", stats);
+            proxy.shutdown();
         }
         self.last_telemetry.insert(
             id.clone(),
@@ -6168,30 +6296,30 @@ impl RuntimeControl for FirecrackerRuntime {
                 paused_storage_bytes: Some(0),
             },
         );
-        if let Some(record) = self.sandboxes.get(id)
-            && let (Some(provider), Some(lease)) = (
-                record.lazy_memory_provider.as_ref(),
-                record.lazy_memory_lease.as_ref(),
-            )
+        if let (Some(provider), Some(lease)) = (
+            record.lazy_memory_provider.as_ref(),
+            record.lazy_memory_lease.as_ref(),
+        ) && let Err(error) = provider.release(lease)
         {
-            provider
-                .release(lease)
-                .map_err(FirecrackerRuntimeError::LazyMemory)?;
+            eprintln!(
+                "mabox destroy failed to release lazy memory lease sandbox_id={} error={error}",
+                id.as_str()
+            );
         }
-        self.storage
-            .unpin_owner(id.as_str())
-            .map_err(FirecrackerRuntimeError::Storage)?;
-        let mut record = self
-            .sandboxes
-            .remove(id)
-            .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
+        if let Err(error) = self.storage.unpin_owner(id.as_str()) {
+            eprintln!(
+                "mabox destroy failed to unpin storage owner sandbox_id={} error={error}",
+                id.as_str()
+            );
+        }
         let sandbox_dir = self.sandbox_dir(id);
         if let Some(att) = record.tap_attachment.take() {
             self.release_sandbox_tap(&att, &sandbox_dir);
         }
+        drop(record.cpu_pin_lease.take());
         let async_volume_sync = self.resolve_vm_settings(&record.policy).async_volume_sync;
         self.sync_and_record_volumes(id, &record.attached_writable_volumes, async_volume_sync);
-        remove_file_if_exists(&record.socket_path).map_err(FirecrackerRuntimeError::Io)?;
+        let _ = remove_file_if_exists(&record.socket_path);
         let _ = remove_file_if_exists(&sandbox_dir.join("guest.vsock"));
         let _ = remove_file_if_exists(
             &sandbox_dir.join(format!("guest.vsock_{GUEST_EGRESS_PROXY_PORT}")),
@@ -6763,7 +6891,8 @@ impl FirecrackerRuntime {
         let _ = self
             .storage
             .release_migration_pin(source_sandbox, checkpoint.id.as_str());
-        let guest_agent = GuestAgentClient::new(&vsock_path, GUEST_AGENT_PORT);
+        let guest_agent = GuestAgentClient::new(&vsock_path, GUEST_AGENT_PORT)
+            .with_boot_ready_window(Duration::from_secs(2));
         // Best-effort wall-clock resync after snapshot load so TLS/JWT/SigV4
         // inside restored microVMs do not fail with stale snapshot timestamps.
         // On cold cross-node lazy remote restores, run this asynchronously so
@@ -6857,6 +6986,7 @@ impl FirecrackerRuntime {
             state: SandboxStateWire::Running,
         };
         let _ = self.write_reattach_manifest(id, &record);
+        self.evicted_paused.remove(id);
         self.sandboxes.insert(id.clone(), record);
         self.last_restore_outcome
             .insert(id.clone(), mabox_control::RestoreOutcome::memory());
@@ -7474,6 +7604,8 @@ pub struct GuestAgentClient {
     timeout: Duration,
     max_idle: usize,
     pool: Arc<Mutex<Vec<GuestAgentConnection>>>,
+    boot_ready_deadline: Option<Instant>,
+    connected_once: Arc<AtomicBool>,
 }
 
 impl GuestAgentClient {
@@ -7486,7 +7618,21 @@ impl GuestAgentClient {
             timeout: Duration::from_secs(5),
             max_idle: DEFAULT_VSOCK_POOL_MAX_IDLE,
             pool: Arc::new(Mutex::new(Vec::new())),
+            boot_ready_deadline: None,
+            connected_once: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Retries transient vsock handshake errors (such as empty `CONNECT` EOF
+    /// while a cold-booting Linux microVM kernel has not yet started PID 1
+    /// `mabox-guest-agent`) until `window` elapses or the guest answers once.
+    ///
+    /// Once the first handshake succeeds, subsequent failures fail fast without
+    /// waiting for the boot window.
+    #[must_use]
+    pub fn with_boot_ready_window(mut self, window: Duration) -> Self {
+        self.boot_ready_deadline = Instant::now().checked_add(window);
+        self
     }
 
     /// Overrides the host-side connect and read/write timeout.
@@ -8075,7 +8221,75 @@ impl GuestAgentClient {
         }
     }
 
+    /// Applies a `dormant_upper/` OCI-whiteout `tar` delta into `target_root`
+    /// (default `"/"`) inside the live guest kernel (ADR-014 §4.2).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the vsock bridge fails, the frame exceeds protocol
+    /// bounds, or the guest agent rejects or fails to unpack the archive.
+    pub fn apply_dormant_upper_tar(
+        &self,
+        request_id: u64,
+        target_root: Option<String>,
+        tar_bytes: Vec<u8>,
+    ) -> Result<(u64, u64, u64), GuestAgentError> {
+        let mut connection = self.connect()?;
+        let _ = connection.set_read_timeout(self.timeout.max(Duration::from_secs(60)));
+        connection.send_frame(&Frame::new(
+            request_id,
+            Payload::ApplyDormantUpperTar {
+                target_root,
+                tar_bytes,
+            },
+        ))?;
+        let response = connection.recv_frame()?;
+        if response.request_id != request_id {
+            return Err(GuestAgentError::Protocol(
+                "guest-agent apply_dormant_upper_tar response request id mismatch".to_owned(),
+            ));
+        }
+        match response.payload {
+            Payload::DormantUpperApplied {
+                files_written,
+                dirs_created,
+                entries_deleted,
+            } => Ok((files_written, dirs_created, entries_deleted)),
+            Payload::Error { code, message } => Err(GuestAgentError::Remote { code, message }),
+            _ => Err(GuestAgentError::Protocol(
+                "unexpected guest-agent response to apply_dormant_upper_tar".to_owned(),
+            )),
+        }
+    }
+
     fn connect(&self) -> Result<GuestAgentConnection, GuestAgentError> {
+        const BOOT_RETRY_INTERVAL: Duration = Duration::from_millis(25);
+        loop {
+            match self.connect_once() {
+                Ok(conn) => {
+                    self.connected_once.store(true, Ordering::Release);
+                    return Ok(conn);
+                }
+                Err(err)
+                    if !self.connected_once.load(Ordering::Acquire)
+                        && is_transient_boot_connect_error(&err) =>
+                {
+                    let Some(deadline) = self.boot_ready_deadline else {
+                        return Err(err);
+                    };
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(err);
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    thread::sleep(remaining.min(BOOT_RETRY_INTERVAL));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn connect_once(&self) -> Result<GuestAgentConnection, GuestAgentError> {
         #[cfg(unix)]
         {
             let mut stream = std::os::unix::net::UnixStream::connect(&self.socket_path)
@@ -8105,6 +8319,22 @@ impl GuestAgentClient {
                 "Firecracker guest-agent Unix vsock bridge requires Linux/Unix",
             )))
         }
+    }
+}
+
+fn is_transient_boot_connect_error(error: &GuestAgentError) -> bool {
+    match error {
+        GuestAgentError::Handshake(ack) => ack.trim().is_empty(),
+        GuestAgentError::Io(io_err) => matches!(
+            io_err.kind(),
+            io::ErrorKind::NotFound
+                | io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::BrokenPipe
+        ),
+        _ => false,
     }
 }
 
@@ -8308,13 +8538,17 @@ where
         );
     }
 
-    /// Returns identifiers of sandboxes currently in a running or paused state.
+    /// Returns identifiers of sandboxes currently in a running, paused, or failed state
+    /// (failed sandboxes may still hold live VMs, TAP slots, CPUs, or proxies needing teardown).
     #[must_use]
     pub fn active_sandbox_ids(&self) -> Vec<SandboxId> {
         self.sandboxes
             .iter()
             .filter(|(_, record)| {
-                matches!(record.state, SandboxState::Running | SandboxState::Paused)
+                matches!(
+                    record.state,
+                    SandboxState::Running | SandboxState::Paused | SandboxState::Failed
+                )
             })
             .map(|(id, _)| id.clone())
             .collect()
@@ -8711,7 +8945,10 @@ where
     /// runtime rejects the destroy operation.
     pub fn destroy(&mut self, id: &SandboxId) -> Result<SandboxStatus, NodeError<R::Error>> {
         let record = self.record(id)?;
-        if !matches!(record.state, SandboxState::Running | SandboxState::Paused) {
+        if !matches!(
+            record.state,
+            SandboxState::Running | SandboxState::Paused | SandboxState::Failed
+        ) {
             return Err(NodeError::InvalidTransition {
                 id: id.clone(),
                 state: record.state,
@@ -8795,11 +9032,53 @@ where
         Self {
             agent,
             fences: HashMap::new(),
+            fence_order: VecDeque::new(),
             completed: HashMap::new(),
             completed_order: VecDeque::new(),
             completed_execs: HashMap::new(),
             completed_exec_order: VecDeque::new(),
         }
+    }
+
+    /// Seeds or monotonically advances the persisted `(generation, fence_token)`
+    /// for a sandbox (used during startup direct-reattach so stale commands and
+    /// shutdown checkpoints observe the sandbox's true fence).
+    pub fn seed_fence(&mut self, id: SandboxId, generation: u64, fence_token: u64) {
+        self.record_fence(id, generation, fence_token);
+    }
+
+    /// Returns the currently recorded `(generation, fence_token)` for `id`, if any.
+    #[must_use]
+    pub fn fence_for(&self, id: &SandboxId) -> Option<(u64, u64)> {
+        self.fences.get(id).copied()
+    }
+
+    /// Removes `operation_id` from the idempotency cache (used when a post-boot
+    /// step such as dormant `dormant_upper/` flush fails and rolls back the boot).
+    pub fn invalidate_completed_op(&mut self, operation_id: &str) {
+        self.completed.remove(operation_id);
+    }
+
+    fn record_fence(&mut self, id: SandboxId, generation: u64, fence_token: u64) {
+        if let Some(existing) = self.fences.get_mut(&id) {
+            existing.0 = existing.0.max(generation);
+            existing.1 = existing.1.max(fence_token);
+            return;
+        }
+        let mut checked = 0_usize;
+        while self.fences.len() >= MAX_FENCE_TOMBSTONES && checked < self.fence_order.len() {
+            let Some(oldest) = self.fence_order.pop_front() else {
+                break;
+            };
+            checked += 1;
+            if self.agent.status(&oldest).is_some() {
+                self.fence_order.push_back(oldest);
+            } else {
+                self.fences.remove(&oldest);
+            }
+        }
+        self.fence_order.push_back(id.clone());
+        self.fences.insert(id, (generation, fence_token));
     }
 
     /// Applies one fenced command and returns a durable-looking node event.
@@ -8880,8 +9159,6 @@ where
                 expected_fence: fence,
             });
         }
-        self.fences
-            .insert(id.clone(), (command.generation, command.fence_token));
 
         let status = match &command.kind {
             NodeCommandKind::Start => {
@@ -8915,15 +9192,13 @@ where
                     )
                 })
             }
-            NodeCommandKind::Destroy => {
-                let res = self.agent.destroy(&id);
-                if res.is_ok() {
-                    self.fences.remove(&id);
-                }
-                res
-            }
+            NodeCommandKind::Destroy => self.agent.destroy(&id),
         }
         .map_err(LoopbackError::Runtime)?;
+        // Record the monotonic fence (including Destroy tombstones) ONLY after
+        // NodeAgent validates sandbox state and succeeds so out-of-order commands
+        // cannot poison `fences` and replayed Start cannot resurrect a destroyed VM.
+        self.record_fence(id, command.generation, command.fence_token);
         let checkpoint = status.checkpoint.map(|checkpoint| ControlCheckpointRef {
             source_sandbox: checkpoint
                 .source_sandbox
@@ -8975,11 +9250,10 @@ where
                 expected_fence: fence,
             });
         }
-        self.fences
-            .insert(id.clone(), (request.generation, request.fence_token));
         self.agent
             .validate_exec_ready(&id)
             .map_err(LoopbackError::Runtime)?;
+        self.record_fence(id.clone(), request.generation, request.fence_token);
         let guest_request = ExecRequest {
             request_id: request.request.request_id,
             program: request.request.program.clone(),
@@ -9031,8 +9305,6 @@ where
                 expected_fence: fence,
             });
         }
-        self.fences
-            .insert(id.clone(), (request.generation, request.fence_token));
         let guest_request = ExecRequest {
             request_id: request.request.request_id,
             program: request.request.program.clone(),
@@ -9045,6 +9317,7 @@ where
             .agent
             .exec(&id, &guest_request)
             .map_err(LoopbackError::Runtime)?;
+        self.record_fence(id, request.generation, request.fence_token);
         let result = NodeExecResult {
             operation_id: request.operation_id.clone(),
             sandbox: request.sandbox.clone(),
@@ -9902,6 +10175,83 @@ mod tests {
 
         client.clear_pool();
         server.join().expect("server exit");
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guest_agent_client_retries_cold_boot_handshake_until_ready_then_fails_fast() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::thread;
+
+        use mabox_guest_agent::GuestAgent;
+
+        let sock = short_unix_temp_dir().join(format!(
+            "mabox-boot-retry-{}-{}.sock",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+                % 1_000_000
+        ));
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).expect("bind boot-retry sock");
+        let server = thread::spawn(move || {
+            let agent = GuestAgent::default();
+            // First two connections simulate Firecracker closing the hybrid vsock UDS
+            // before guest PID 1 binds port 1024 (`Handshake("")`).
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().expect("accept early boot attempt");
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                drop(reader);
+            }
+            // Third connection succeeds once guest PID 1 is listening.
+            let (stream, _) = listener.accept().expect("accept ready boot attempt");
+            let mut writer = stream.try_clone().expect("clone ready stream");
+            let mut reader = BufReader::new(stream);
+            let mut handshake = String::new();
+            reader.read_line(&mut handshake).expect("read handshake");
+            assert_eq!(handshake, "CONNECT 1024\n");
+            writeln!(writer, "OK 1024").expect("write OK");
+            agent.serve_one(&mut reader, &mut writer).expect("serve 1");
+            drop(writer);
+            drop(reader);
+
+            // Fourth connection simulates a post-ready guest failure: must NOT retry.
+            let (stream, _) = listener.accept().expect("accept post-ready failure");
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+        });
+
+        let client = GuestAgentClient::new(&sock, 1024)
+            .with_pool_size(0)
+            .with_boot_ready_window(Duration::from_secs(5));
+        let res = client
+            .exec(1, "/bin/echo", vec!["ready".to_owned()], None)
+            .expect("cold-boot transient Handshake(\"\") should retry until PID 1 is ready");
+        assert_eq!(res.exit_code, 0);
+        assert_eq!(String::from_utf8_lossy(&res.stdout), "ready\n");
+
+        let started = std::time::Instant::now();
+        let err = client
+            .exec(2, "/bin/echo", vec!["fail-fast".to_owned()], None)
+            .expect_err("post-ready Handshake(\"\") must fail fast without retrying");
+        assert!(matches!(
+            err,
+            super::GuestAgentError::Handshake(ref s) if s.is_empty()
+        ));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "post-ready failure should fail fast, took {:?}",
+            started.elapsed()
+        );
+
+        server.join().expect("server thread exit");
         let _ = std::fs::remove_file(&sock);
     }
 
@@ -11768,5 +12118,115 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
             Err("vcpu_mismatch")
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn loopback_fences_ignore_failed_out_of_order_commands_and_keep_destroy_tombstone() {
+        use crate::LoopbackError;
+
+        let mut loopback = LoopbackNode::new(NodeAgent::new(FakeRuntime::default()));
+        let sb = SandboxId::new("sb-fence-order").expect("id");
+
+        // 1. Out-of-order Pause(gen=2, fence=2) on non-existent sandbox fails and MUST NOT poison fences.
+        let early_pause = NodeCommand {
+            operation_id: "op-pause-early".to_owned(),
+            sandbox: sb.to_string(),
+            generation: 2,
+            fence_token: 2,
+            kind: NodeCommandKind::Pause,
+        };
+        assert!(matches!(
+            loopback.apply(&early_pause, &spec()),
+            Err(LoopbackError::Runtime(NodeError::NotFound(_)))
+        ));
+
+        // 2. Valid Start(gen=1, fence=1) MUST still succeed!
+        let start_v1 = NodeCommand {
+            operation_id: "op-start-1".to_owned(),
+            sandbox: sb.to_string(),
+            generation: 1,
+            fence_token: 1,
+            kind: NodeCommandKind::Start,
+        };
+        assert!(loopback.apply(&start_v1, &spec()).is_ok());
+
+        // 3. Destroy(gen=2, fence=2) keeps a monotonic tombstone in fences.
+        let destroy_v2 = NodeCommand {
+            operation_id: "op-destroy-2".to_owned(),
+            sandbox: sb.to_string(),
+            generation: 2,
+            fence_token: 2,
+            kind: NodeCommandKind::Destroy,
+        };
+        assert!(loopback.apply(&destroy_v2, &spec()).is_ok());
+
+        // 4. Stale/replayed Start(gen=1, fence=1) with a new op id MUST be rejected with StaleFence!
+        let replayed_start = NodeCommand {
+            operation_id: "op-start-stale".to_owned(),
+            sandbox: sb.to_string(),
+            generation: 1,
+            fence_token: 1,
+            kind: NodeCommandKind::Start,
+        };
+        assert!(matches!(
+            loopback.apply(&replayed_start, &spec()),
+            Err(LoopbackError::StaleFence {
+                expected_generation: 2,
+                expected_fence: 2,
+            })
+        ));
+    }
+
+    #[test]
+    fn node_agent_destroy_succeeds_on_failed_sandbox_and_lists_it_as_active() {
+        let runtime = FakeRuntime {
+            fail_snapshot: true,
+            fail_recovery_resume: true,
+            ..FakeRuntime::default()
+        };
+        let mut agent = NodeAgent::new(runtime);
+        let id = SandboxId::new("sb-failed-destroy").expect("id");
+        agent.create(&id, &spec()).expect("create");
+        let _ = agent
+            .pause(&id, CheckpointRef::new("cp-fail"))
+            .expect_err("snapshot+resume failure transitions to Failed");
+        assert_eq!(agent.status(&id).unwrap().state, SandboxState::Failed);
+        assert_eq!(agent.active_sandbox_ids(), vec![id.clone()]);
+
+        let destroyed = agent
+            .destroy(&id)
+            .expect("destroy must be permitted on Failed sandboxes");
+        assert_eq!(destroyed.state, SandboxState::Stopped);
+        assert!(agent.status(&id).is_none());
+        assert_eq!(agent.active_sandbox_ids().len(), 0);
+    }
+
+    #[test]
+    fn firecracker_shared_cpu_allocator_prevents_cross_shard_core_oversubscription() {
+        use crate::{FirecrackerRuntimeConfig, HostCpuTopology, PhysicalCoreAllocator};
+
+        let topo = HostCpuTopology::from_entries(&[(0, 0, 0), (1, 0, 1)]);
+        let shared_alloc = PhysicalCoreAllocator::new(topo);
+        let dir = std::env::temp_dir().join(format!("mbx-fc-cpu-alloc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = FirecrackerRuntimeConfig::new("/bin/true", "/bin/true", &dir);
+        let rt0 =
+            FirecrackerRuntime::new(cfg.clone()).with_shared_cpu_allocator(shared_alloc.clone());
+        let rt1 = FirecrackerRuntime::new(cfg).with_shared_cpu_allocator(shared_alloc);
+
+        let lease0 = rt0
+            .shared_cpu_allocator()
+            .allocate(1)
+            .expect("shard 0 allocates core 0");
+        assert_eq!(lease0.logical_cpus(), &[0]);
+        let lease1 = rt1
+            .shared_cpu_allocator()
+            .allocate(1)
+            .expect("shard 1 allocates disjoint core 1");
+        assert_eq!(lease1.logical_cpus(), &[1]);
+        assert!(rt0.shared_cpu_allocator().allocate(1).is_none());
+        drop(lease0);
+        drop(lease1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

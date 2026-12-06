@@ -1,0 +1,24 @@
+# Slot 6a: `cargo-mutants` Mutation Testing Configuration (ADR-017)
+# Focuses mutation testing on pure Sans-I/O FSMs, security decision policies,
+# and monotonic fencing guards so every mutated branch MUST be killed by tests.
+
+examine_globs = [
+    "crates/mabox-core/src/fsm/policy.rs",
+    "crates/mabox-core/src/fsm/tunnel.rs",
+    "crates/mabox-core/src/fsm/guest_vfs.rs",
+    "crates/mabox-core/src/fsm/checkpoint.rs",
+    "crates/mabox-core/src/fsm/rollout.rs",
+    "crates/mabox-core/src/fsm/vfs.rs",
+    "crates/mabox-core/src/fsm/sandbox.rs",
+    "crates/mabox-core/src/isolation.rs",
+]
+
+exclude_re = [
+    # Formatting / Display impls and debug-only helpers do not guard safety invariants.
+    "impl.*Display for",
+    "fn fmt\\(",
+    "fn as_str\\(",
+]
+
+timeout_multiplier = 3.0
+minimum_test_timeout = 30

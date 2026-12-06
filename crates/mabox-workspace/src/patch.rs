@@ -74,7 +74,11 @@ pub fn validate_patch(
     let mut current_is_symlink = false;
     let mut current_rename_from: Option<String> = None;
     let mut current_rename_to: Option<String> = None;
+    let mut saw_plus = false;
+    let mut saw_hunk = false;
     let mut in_hunk = false;
+    let mut old_rem: usize = 0;
+    let mut new_rem: usize = 0;
     let mut seen_files: BTreeSet<String> = BTreeSet::new();
 
     let flush_file = |summary: &mut PatchSummary,
@@ -111,6 +115,53 @@ pub fn validate_patch(
     for raw_line in text.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
 
+        if in_hunk {
+            if line.starts_with('\\') {
+                // `\ No newline at end of file` marker does not consume hunk counts.
+                continue;
+            }
+            if let Some(added) = line.strip_prefix('+') {
+                if new_rem == 0 {
+                    return Err(WorkspaceError::UnsafePatch(format!(
+                        "unexpected `+` line past declared hunk bounds: `{line}`"
+                    )));
+                }
+                new_rem -= 1;
+                summary.insertions += 1;
+                if current_is_symlink {
+                    let link_path = current_new
+                        .as_deref()
+                        .or(current_old.as_deref())
+                        .unwrap_or("<unknown>");
+                    validate_symlink_target_with_hide_paths(link_path, added, hide_paths)?;
+                }
+            } else if line.starts_with('-') {
+                if old_rem == 0 {
+                    return Err(WorkspaceError::UnsafePatch(format!(
+                        "unexpected `-` line past declared hunk bounds: `{line}`"
+                    )));
+                }
+                old_rem -= 1;
+                summary.deletions += 1;
+            } else if line.starts_with(' ') || line.is_empty() {
+                if old_rem == 0 || new_rem == 0 {
+                    return Err(WorkspaceError::UnsafePatch(
+                        "unexpected context line past declared hunk bounds".to_owned(),
+                    ));
+                }
+                old_rem -= 1;
+                new_rem -= 1;
+            } else {
+                return Err(WorkspaceError::UnsafePatch(format!(
+                    "malformed line inside unfinished hunk (old_rem={old_rem}, new_rem={new_rem}): `{line}`"
+                )));
+            }
+            if old_rem == 0 && new_rem == 0 {
+                in_hunk = false;
+            }
+            continue;
+        }
+
         if let Some(rest) = line.strip_prefix("diff --git ") {
             flush_file(
                 &mut summary,
@@ -123,7 +174,8 @@ pub fn validate_patch(
                 &mut current_rename_to,
             );
             current_is_symlink = false;
-            in_hunk = false;
+            saw_plus = false;
+            saw_hunk = false;
 
             let (a_path, b_path) = parse_diff_git_paths(rest)?;
             validate_repo_relative_path(&a_path, hide_paths)?;
@@ -133,96 +185,106 @@ pub fn validate_patch(
             continue;
         }
 
-        if in_hunk {
-            if line.starts_with("@@ ") {
-                continue;
+        if let Some(mode) = line
+            .strip_prefix("new file mode ")
+            .or_else(|| line.strip_prefix("new mode "))
+        {
+            if line.starts_with("new file mode ") {
+                current_is_new = true;
             }
-            if let Some(added) = line.strip_prefix('+') {
-                summary.insertions += 1;
-                if current_is_symlink {
-                    let link_path = current_new
-                        .as_deref()
-                        .or(current_old.as_deref())
-                        .unwrap_or("<unknown>");
-                    validate_symlink_target(link_path, added)?;
-                }
-            } else if line.starts_with('-') {
-                summary.deletions += 1;
-            }
-        } else {
-            if let Some(mode) = line
-                .strip_prefix("new file mode ")
-                .or_else(|| line.strip_prefix("new mode "))
-            {
-                if line.starts_with("new file mode ") {
-                    current_is_new = true;
-                }
-                if mode.trim() == "120000" {
-                    current_is_symlink = true;
-                }
-                continue;
-            }
-            if line.starts_with("index ") && line.trim_end().ends_with(" 120000") {
+            if mode.trim() == "120000" {
                 current_is_symlink = true;
-                continue;
             }
-            if line.starts_with("deleted file mode ") {
-                current_is_deleted = true;
-                continue;
-            }
-            if let Some(from_raw) = line
-                .strip_prefix("rename from ")
-                .or_else(|| line.strip_prefix("copy from "))
-            {
-                let path = unquote_git_path(from_raw.trim())?;
-                validate_repo_relative_path(&path, hide_paths)?;
-                current_rename_from = Some(path);
-                continue;
-            }
-            if let Some(to_raw) = line
-                .strip_prefix("rename to ")
-                .or_else(|| line.strip_prefix("copy to "))
-            {
-                let path = unquote_git_path(to_raw.trim())?;
-                validate_repo_relative_path(&path, hide_paths)?;
-                current_rename_to = Some(path);
-                continue;
-            }
-            if let Some(old_raw) = line.strip_prefix("--- ") {
-                let cleaned = strip_header_timestamp(old_raw);
-                if cleaned == "/dev/null" {
-                    current_is_new = true;
-                } else {
-                    let path = strip_git_prefix(&unquote_git_path(cleaned)?, 'a');
-                    validate_repo_relative_path(&path, hide_paths)?;
-                    current_old = Some(path);
-                }
-                continue;
-            }
-            if let Some(new_raw) = line.strip_prefix("+++ ") {
-                let cleaned = strip_header_timestamp(new_raw);
-                if cleaned == "/dev/null" {
-                    current_is_deleted = true;
-                } else {
-                    let path = strip_git_prefix(&unquote_git_path(cleaned)?, 'b');
-                    validate_repo_relative_path(&path, hide_paths)?;
-                    current_new = Some(path);
-                }
-                continue;
-            }
-            if line.starts_with("@@ ") {
-                in_hunk = true;
-                continue;
-            }
-            if line == "GIT binary patch" {
-                if current_is_symlink {
-                    return Err(WorkspaceError::UnsafePatch(
-                        "binary patch for symlink mode 120000 is not permitted".to_owned(),
-                    ));
-                }
-                in_hunk = false;
-            }
+            continue;
         }
+        if line.starts_with("index ") && line.trim_end().ends_with(" 120000") {
+            current_is_symlink = true;
+            continue;
+        }
+        if line.starts_with("deleted file mode ") {
+            current_is_deleted = true;
+            continue;
+        }
+        if let Some(from_raw) = line
+            .strip_prefix("rename from ")
+            .or_else(|| line.strip_prefix("copy from "))
+        {
+            let path = unquote_git_path(from_raw.trim())?;
+            validate_repo_relative_path(&path, hide_paths)?;
+            current_rename_from = Some(path);
+            continue;
+        }
+        if let Some(to_raw) = line
+            .strip_prefix("rename to ")
+            .or_else(|| line.strip_prefix("copy to "))
+        {
+            let path = unquote_git_path(to_raw.trim())?;
+            validate_repo_relative_path(&path, hide_paths)?;
+            current_rename_to = Some(path);
+            continue;
+        }
+        if let Some(old_raw) = line.strip_prefix("--- ") {
+            if saw_plus || saw_hunk {
+                flush_file(
+                    &mut summary,
+                    &mut seen_files,
+                    &mut current_old,
+                    &mut current_new,
+                    &mut current_is_new,
+                    &mut current_is_deleted,
+                    &mut current_rename_from,
+                    &mut current_rename_to,
+                );
+                current_is_symlink = false;
+                saw_plus = false;
+                saw_hunk = false;
+            }
+            let cleaned = strip_header_timestamp(old_raw);
+            if cleaned == "/dev/null" {
+                current_is_new = true;
+            } else {
+                let path = strip_git_prefix(&unquote_git_path(cleaned)?, 'a');
+                validate_repo_relative_path(&path, hide_paths)?;
+                current_old = Some(path);
+            }
+            continue;
+        }
+        if let Some(new_raw) = line.strip_prefix("+++ ") {
+            let cleaned = strip_header_timestamp(new_raw);
+            if cleaned == "/dev/null" {
+                current_is_deleted = true;
+            } else {
+                let path = strip_git_prefix(&unquote_git_path(cleaned)?, 'b');
+                validate_repo_relative_path(&path, hide_paths)?;
+                current_new = Some(path);
+            }
+            saw_plus = true;
+            continue;
+        }
+        if line.starts_with("@@ ") {
+            let (old_len, new_len) = parse_hunk_header_counts(line)?;
+            old_rem = old_len;
+            new_rem = new_len;
+            in_hunk = old_rem > 0 || new_rem > 0;
+            saw_hunk = true;
+            continue;
+        }
+        if line == "GIT binary patch" {
+            if current_is_symlink {
+                return Err(WorkspaceError::UnsafePatch(
+                    "binary patch for symlink mode 120000 is not permitted".to_owned(),
+                ));
+            }
+            in_hunk = false;
+            old_rem = 0;
+            new_rem = 0;
+        }
+    }
+
+    if in_hunk {
+        return Err(WorkspaceError::UnsafePatch(format!(
+            "truncated hunk at end of patch (old_rem={old_rem}, new_rem={new_rem})"
+        )));
     }
 
     flush_file(
@@ -323,6 +385,14 @@ pub fn is_path_hidden(rel_path: &str, hide_paths: &[String]) -> bool {
 /// Returns [`WorkspaceError::UnsafePatch`] if the symlink target is absolute
 /// or escapes the repository root.
 pub fn validate_symlink_target(link_rel_path: &str, target: &str) -> Result<(), WorkspaceError> {
+    validate_symlink_target_with_hide_paths(link_rel_path, target, &[])
+}
+
+fn validate_symlink_target_with_hide_paths(
+    link_rel_path: &str,
+    target: &str,
+    hide_paths: &[String],
+) -> Result<(), WorkspaceError> {
     if target.is_empty() || target.contains('\0') {
         return Err(WorkspaceError::UnsafePatch(format!(
             "symlink `{link_rel_path}` has empty or NUL target"
@@ -331,6 +401,11 @@ pub fn validate_symlink_target(link_rel_path: &str, target: &str) -> Result<(), 
     if target.starts_with('/') || target.starts_with('\\') {
         return Err(WorkspaceError::UnsafePatch(format!(
             "symlink `{link_rel_path}` points to absolute target `{target}`"
+        )));
+    }
+    if target.contains('\\') {
+        return Err(WorkspaceError::UnsafePatch(format!(
+            "symlink `{link_rel_path}` target contains backslash `{target}`"
         )));
     }
     if target.len() >= 2
@@ -372,7 +447,58 @@ pub fn validate_symlink_target(link_rel_path: &str, target: &str) -> Result<(), 
         }
     }
 
+    let resolved = stack.join("/");
+    if !resolved.is_empty() && is_path_hidden(&resolved, hide_paths) {
+        return Err(WorkspaceError::UnsafePatch(format!(
+            "symlink `{link_rel_path}` points to hidden/protected path `{resolved}` via `{target}`"
+        )));
+    }
+
     Ok(())
+}
+
+fn parse_hunk_header_counts(line: &str) -> Result<(usize, usize), WorkspaceError> {
+    let rest = line
+        .strip_prefix("@@ ")
+        .ok_or_else(|| WorkspaceError::UnsafePatch(format!("malformed hunk header: `{line}`")))?;
+    let end = rest.find(" @@").ok_or_else(|| {
+        WorkspaceError::UnsafePatch(format!("unterminated hunk header: `{line}`"))
+    })?;
+    let ranges = rest[..end].trim();
+    let mut parts = ranges.split_whitespace();
+    let old_spec = parts
+        .next()
+        .and_then(|s| s.strip_prefix('-'))
+        .ok_or_else(|| {
+            WorkspaceError::UnsafePatch(format!("malformed old hunk range in `{line}`"))
+        })?;
+    let new_spec = parts
+        .next()
+        .and_then(|s| s.strip_prefix('+'))
+        .ok_or_else(|| {
+            WorkspaceError::UnsafePatch(format!("malformed new hunk range in `{line}`"))
+        })?;
+    if parts.next().is_some() {
+        return Err(WorkspaceError::UnsafePatch(format!(
+            "unexpected extra tokens in hunk header: `{line}`"
+        )));
+    }
+    let parse_len = |spec: &str| -> Result<usize, WorkspaceError> {
+        if let Some((start_str, len_str)) = spec.split_once(',') {
+            start_str.parse::<usize>().map_err(|_| {
+                WorkspaceError::UnsafePatch(format!("invalid hunk start `{start_str}` in `{line}`"))
+            })?;
+            len_str.parse::<usize>().map_err(|_| {
+                WorkspaceError::UnsafePatch(format!("invalid hunk length `{len_str}` in `{line}`"))
+            })
+        } else {
+            spec.parse::<usize>().map_err(|_| {
+                WorkspaceError::UnsafePatch(format!("invalid hunk start `{spec}` in `{line}`"))
+            })?;
+            Ok(1)
+        }
+    };
+    Ok((parse_len(old_spec)?, parse_len(new_spec)?))
 }
 
 fn matches_hide_pattern(path: &str, raw_pattern: &str) -> bool {
@@ -586,4 +712,89 @@ fn unquote_git_path(token: &str) -> Result<String, WorkspaceError> {
     String::from_utf8(bytes).map_err(|_| {
         WorkspaceError::UnsafePatch("quoted Git path contains invalid UTF-8".to_owned())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unified_diff_smuggled_after_completed_hunk_without_diff_git() {
+        let hides = vec![".env".to_owned(), ".env.*".to_owned(), "*.pem".to_owned()];
+        let smuggled_env = concat!(
+            "diff --git a/README.md b/README.md\n",
+            "--- a/README.md\n",
+            "+++ b/README.md\n",
+            "@@ -1,1 +1,1 @@\n",
+            "-old\n",
+            "+new\n",
+            "--- /dev/null\n",
+            "+++ b/.env\n",
+            "@@ -0,0 +1,1 @@\n",
+            "+SECRET=pwned\n",
+        );
+        assert!(matches!(
+            validate_patch(smuggled_env.as_bytes(), &hides, 65536),
+            Err(WorkspaceError::UnsafePatch(_))
+        ));
+
+        let smuggled_git_hook = concat!(
+            "diff --git a/README.md b/README.md\n",
+            "--- a/README.md\n",
+            "+++ b/README.md\n",
+            "@@ -1 +1 @@\n",
+            "-a\n",
+            "+b\n",
+            "\\ No newline at end of file\n",
+            "--- /dev/null\n",
+            "+++ b/.git/hooks/post-checkout\n",
+            "@@ -0,0 +1 @@\n",
+            "+#!/bin/sh\n",
+        );
+        assert!(matches!(
+            validate_patch(smuggled_git_hook.as_bytes(), &hides, 65536),
+            Err(WorkspaceError::UnsafePatch(_))
+        ));
+    }
+
+    #[test]
+    fn allows_multi_hunk_diff_and_rejects_hidden_or_backslash_symlinks() {
+        let hides = vec![".env".to_owned(), ".env.*".to_owned(), "*.pem".to_owned()];
+        let multi_hunk = concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1,2 +1,2 @@\n",
+            " fn a() {}\n",
+            "-fn b() {}\n",
+            "+fn b_new() {}\n",
+            "@@ -10,1 +10,2 @@\n",
+            " fn c() {}\n",
+            "+fn d() {}\n",
+        );
+        let summary = validate_patch(multi_hunk.as_bytes(), &hides, 65536).expect("valid patch");
+        assert_eq!(summary.files_changed, 1);
+        assert_eq!(summary.insertions, 2);
+        assert_eq!(summary.deletions, 1);
+
+        // Symlink pointing to hidden `.env` must be rejected.
+        let hidden_symlink = concat!(
+            "diff --git a/src/env_link b/src/env_link\n",
+            "new file mode 120000\n",
+            "--- /dev/null\n",
+            "+++ b/src/env_link\n",
+            "@@ -0,0 +1 @@\n",
+            "+../.env\n",
+        );
+        assert!(matches!(
+            validate_patch(hidden_symlink.as_bytes(), &hides, 65536),
+            Err(WorkspaceError::UnsafePatch(_))
+        ));
+
+        // Symlink containing backslash separator must be rejected.
+        assert!(matches!(
+            validate_symlink_target("src/link", "..\\..\\.git\\config"),
+            Err(WorkspaceError::UnsafePatch(_))
+        ));
+    }
 }

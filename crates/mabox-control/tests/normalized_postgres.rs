@@ -89,6 +89,7 @@ fn reset_tables(dsn: &str) {
     client
         .batch_execute(
             "DROP TABLE IF EXISTS \
+             mabox_schema_migrations, \
              mabox_control_state, \
              mabox_control_meta, \
              mabox_sandboxes, \
@@ -99,7 +100,17 @@ fn reset_tables(dsn: &str) {
              mabox_exec_results, \
              mabox_audit_events, \
              mabox_autoscaler_state, \
-             mabox_edges CASCADE;\
+             mabox_edges, \
+             mabox_templates, \
+             mabox_checkpoints, \
+             mabox_volumes, \
+             mabox_api_keys, \
+             mabox_releases, \
+             mabox_rollouts, \
+             mabox_services, \
+             mabox_service_revisions, \
+             mabox_service_domains, \
+             mabox_service_replicas CASCADE;\
              DROP SEQUENCE IF EXISTS \
              mabox_control_seq, \
              mabox_order_seq, \
@@ -1004,7 +1015,8 @@ fn normalized_store_reclaims_expired_leases_and_prunes_aged_history() {
         .heartbeat(node_a.clone(), 8, 16_384, 1_000)
         .expect("hb");
 
-    // Verify PG17 schema cost optimizations (UNLOGGED mabox_nodes, fillfactor=70 on mabox_sandboxes).
+    // Verify PG17 schema durability (permanent/logged mabox_nodes so Cordoned/Draining/Retired
+    // lifecycle states survive crash/failover; fillfactor=70 on mabox_sandboxes).
     let mut raw = PostgresStore::connect_dsn(&dsn).expect("raw pg");
     let node_persistence: String = raw
         .query_one(
@@ -1014,7 +1026,7 @@ fn normalized_store_reclaims_expired_leases_and_prunes_aged_history() {
         )
         .expect("nodes catalog")
         .get(0);
-    assert_eq!(node_persistence, "u");
+    assert_eq!(node_persistence, "p");
 
     let sb_assigned = key("t-reap", "sb-pg-assigned");
     plane

@@ -1,6 +1,7 @@
 //! Stable domain types shared by the mabox control plane and node agent.
 
 pub mod cache;
+pub mod fsm;
 pub mod isolation;
 
 pub use isolation::{
@@ -12,6 +13,8 @@ pub use isolation::{
 
 use std::fmt;
 use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
 
 /// Stable identifier for one sandbox instance.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -58,7 +61,7 @@ impl fmt::Display for InvalidSandboxId {
 impl std::error::Error for InvalidSandboxId {}
 
 /// Lifecycle states exposed by the first public runtime contract.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum SandboxState {
     Creating,
     /// Zero-compute whole-rootfs dormant state (ADR-014 Decision 4): `0` vCPU,
@@ -90,6 +93,7 @@ impl SandboxState {
                     Self::Dormant | Self::Paused | Self::Stopping | Self::Failed
                 )
                 | (Self::Stopping, Self::Stopped | Self::Failed)
+                | (Self::Failed, Self::Stopping | Self::Stopped)
         )
     }
 }
@@ -229,6 +233,17 @@ mod tests {
         assert!(!SandboxState::Paused.can_transition_to(SandboxState::Dormant));
         assert!(!SandboxState::Dormant.can_transition_to(SandboxState::Paused));
         assert!(!SandboxState::Stopped.can_transition_to(SandboxState::Dormant));
+    }
+
+    #[test]
+    fn failed_state_allows_reaping_but_forbids_direct_resume() {
+        assert!(SandboxState::Failed.can_transition_to(SandboxState::Stopping));
+        assert!(SandboxState::Failed.can_transition_to(SandboxState::Stopped));
+        assert!(!SandboxState::Failed.can_transition_to(SandboxState::Running));
+        assert!(!SandboxState::Failed.can_transition_to(SandboxState::Paused));
+        assert!(!SandboxState::Failed.can_transition_to(SandboxState::Dormant));
+        assert!(!SandboxState::Stopped.can_transition_to(SandboxState::Stopping));
+        assert!(!SandboxState::Stopped.can_transition_to(SandboxState::Failed));
     }
 
     #[test]

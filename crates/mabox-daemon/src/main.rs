@@ -23,7 +23,7 @@ use mabox_control::{
     IdempotencyKey, LsmStore, NodeCommand, NodeCommandKind, NodeEvent, NodeExecResult, NodeId,
     NodeSpec, OperationKind, OperationRef, PersistedExecRequest, PersistedExecResult,
     PersistedOperation, PersistedSandbox, ProfileCatalog, SandboxKey, SandboxPolicy, SandboxRecord,
-    SqliteStore, StoreError,
+    SandboxStateWire, SqliteStore, StoreError,
 };
 use mabox_core::{SandboxId, SandboxSpec};
 use mabox_node::{
@@ -863,15 +863,48 @@ impl Daemon {
         policy: &SandboxPolicy,
         command: &NodeCommand,
     ) -> Result<Value, String> {
-        let event = self
-            .node
-            .apply_with_policy(command, spec, policy)
-            .map_err(|error| error.to_string())?;
-        let record = self
-            .control
-            .apply_node_event(&key(tenant, sandbox).map_err(display_error)?, event)
-            .map_err(display_error)?;
-        Ok(record_json(&record))
+        let sandbox_key = key(tenant, sandbox).map_err(display_error)?;
+        match self.node.apply_with_policy(command, spec, policy) {
+            Ok(event) => {
+                let record = self
+                    .control
+                    .apply_node_event(&sandbox_key, event)
+                    .map_err(display_error)?;
+                Ok(record_json(&record))
+            }
+            Err(error) => {
+                let error_text = error.to_string();
+                let observed = match SandboxId::new(command.sandbox.clone())
+                    .ok()
+                    .and_then(|id| self.node.agent().sandbox_state(&id))
+                    .map(SandboxStateWire::from)
+                {
+                    Some(SandboxStateWire::Creating | SandboxStateWire::Stopping) | None => {
+                        SandboxStateWire::Failed
+                    }
+                    Some(state) => state,
+                };
+                let failure_event = NodeEvent {
+                    operation_id: command.operation_id.clone(),
+                    sandbox: command.sandbox.clone(),
+                    generation: command.generation,
+                    fence_token: command.fence_token,
+                    observed,
+                    checkpoint: None,
+                    error: Some(error_text.clone()),
+                };
+                if let Err(apply_err) = self.control.apply_node_event(&sandbox_key, failure_event) {
+                    tracing::warn!(
+                        tenant = %tenant,
+                        sandbox = %sandbox,
+                        operation_id = %command.operation_id,
+                        error = %apply_err,
+                        "failed to record failure node event in control plane"
+                    );
+                }
+                Err(error_text)
+            }
+        }
     }
 }
 
@@ -912,19 +945,77 @@ fn serve_stdio(mut daemon: Daemon) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[cfg(unix)]
+fn socket_lock_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+#[cfg(unix)]
+fn bind_unix_listener(path: &Path) -> io::Result<(UnixListener, fs::File)> {
+    let lock_path = socket_lock_path(path);
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)?;
+    let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+    match lock_file.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!(
+                    "unix socket {} is already locked by another mabox-daemon",
+                    path.display()
+                ),
+            ));
+        }
+        Err(fs::TryLockError::Error(err)) => return Err(err),
+    }
+
+    if path.exists() {
+        if UnixStream::connect(path).is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!(
+                    "unix socket {} is already served by an active daemon",
+                    path.display()
+                ),
+            ));
+        }
+        fs::remove_file(path)?;
+    }
+
+    let listener = UnixListener::bind(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok((listener, lock_file))
+}
+
+#[cfg(unix)]
+fn accept_and_handle_stream(daemon: &mut Daemon, incoming: io::Result<UnixStream>, path: &Path) {
+    let stream = match incoming {
+        Ok(stream) => stream,
+        Err(err) => {
+            tracing::warn!(socket = %path.display(), error = %err, "unix accept failed");
+            return;
+        }
+    };
+    if let Err(err) = handle_stream(daemon, stream) {
+        tracing::warn!(socket = %path.display(), error = %err, "unix client session failed");
+    }
+}
+
+#[cfg(unix)]
 fn serve_unix(
     mut daemon: Daemon,
     path: &std::path::Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if path.exists() {
-        fs::remove_file(path)?;
-    }
-    let listener = UnixListener::bind(path)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    let (listener, _lock_file) = bind_unix_listener(path)?;
     tracing::info!(socket = %path.display(), "mabox-daemon listening");
-    for stream in listener.incoming() {
-        let stream = stream?;
-        handle_stream(&mut daemon, stream)?;
+    for incoming in listener.incoming() {
+        accept_and_handle_stream(&mut daemon, incoming, path);
     }
     Ok(())
 }
@@ -1144,5 +1235,169 @@ mod tests {
             let reopened = ControlPlane::new(DaemonStore::open(&dir.0, kind).expect("reopen"));
             assert_eq!(reopened.get(&sb_key).expect("get").revision, 1);
         }
+    }
+
+    fn test_in_memory_daemon(dir: &Path) -> Daemon {
+        let store = DaemonStore::open(dir, DaemonStoreKind::File).expect("open test store");
+        let control = ControlPlane::new(store);
+        let runtime = ManagedRuntime::InMemory(Box::new(InMemoryRuntime::new(
+            InMemoryRuntimeConfig::default(),
+        )));
+        let node = LoopbackNode::new(NodeAgent::new(runtime));
+        Daemon {
+            control,
+            node,
+            node_id: NodeId::new("single-node").expect("node id"),
+        }
+    }
+
+    #[test]
+    fn apply_command_records_failure_node_event_when_runtime_fails() {
+        let dir = TempDir::new("apply-failure-event");
+        let mut daemon = test_in_memory_daemon(&dir.0);
+        let sb_key = key("tenant-a", "sb-fail").expect("key");
+        let spec = SandboxSpec {
+            image_ref: "/rootfs.ext4".into(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(5),
+        };
+        let created = daemon
+            .control
+            .create(CreateRequest {
+                key: sb_key.clone(),
+                spec: spec.clone(),
+                idempotency_key: IdempotencyKey::new("fail-create-1").expect("idem"),
+                now_unix_ms: 1_000,
+            })
+            .expect("create");
+        daemon
+            .control
+            .heartbeat(daemon.node_id.clone(), 4, 4096, 1_000)
+            .expect("heartbeat");
+        let start_cmd = daemon
+            .control
+            .assign_node(
+                &sb_key,
+                &daemon.node_id,
+                created.sandbox.revision,
+                IdempotencyKey::new("fail-assign-1").expect("idem"),
+            )
+            .expect("assign");
+        daemon
+            .apply_command(
+                "tenant-a",
+                "sb-fail",
+                &spec,
+                &SandboxPolicy::default(),
+                &start_cmd,
+            )
+            .expect("start succeeds");
+
+        // Remove the sandbox directly from the runtime so the subsequent Pause fails.
+        let id = SandboxId::new("sb-fail").expect("id");
+        daemon
+            .node
+            .agent_mut()
+            .destroy(&id)
+            .expect("destroy directly in node agent");
+
+        let running_rev = daemon.control.get(&sb_key).expect("get").revision;
+        let pause_res = daemon.handle(Request::Pause {
+            tenant: "tenant-a".to_owned(),
+            sandbox: "sb-fail".to_owned(),
+            expected_revision: running_rev,
+            idempotency_key: "fail-pause-1".to_owned(),
+            checkpoint_id: "cp-fail-1".to_owned(),
+        });
+        assert!(pause_res.is_err(), "pause should fail when VM is missing");
+
+        // Control plane must have received a failure NodeEvent instead of remaining wedged.
+        let after = daemon.control.get(&sb_key).expect("get after failed pause");
+        assert_eq!(after.observed, mabox_core::SandboxState::Failed);
+    }
+
+    #[cfg(unix)]
+    struct ShortSockDir(PathBuf);
+
+    #[cfg(unix)]
+    impl ShortSockDir {
+        fn new(tag: &str) -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Keep Unix socket path well under macOS SUN_LEN (104 bytes) even when TMPDIR is long.
+            let dir = PathBuf::from(format!("/tmp/mbx-d-{tag}-{}-{n}", std::process::id()));
+            fs::create_dir_all(&dir).expect("create short sock dir");
+            Self(dir)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for ShortSockDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bind_unix_listener_rejects_active_socket_and_recovers_stale_socket() {
+        let dir = ShortSockDir::new("lk");
+        let sock_path = dir.0.join("d.sock");
+
+        let (listener, lock_file) = bind_unix_listener(&sock_path).expect("first bind");
+        let second = bind_unix_listener(&sock_path);
+        assert!(second.is_err(), "second bind must fail while first is held");
+        assert_eq!(second.expect_err("err").kind(), io::ErrorKind::AddrInUse);
+        assert!(
+            sock_path.exists(),
+            "failed second bind must not unlink live socket"
+        );
+
+        drop(listener);
+        drop(lock_file);
+
+        // Stale socket file left on disk without a holder should be cleaned up and rebound.
+        let (rebound, _rebound_lock) =
+            bind_unix_listener(&sock_path).expect("rebind over stale socket");
+        drop(rebound);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_client_error_does_not_terminate_subsequent_requests() {
+        let dir = TempDir::new("unix-resilience");
+        let sock_dir = ShortSockDir::new("rs");
+        let sock_path = sock_dir.0.join("d.sock");
+        let mut daemon = test_in_memory_daemon(&dir.0);
+        let (listener, _lock_file) = bind_unix_listener(&sock_path).expect("bind");
+
+        // Client 1 writes invalid UTF-8 so `reader.lines()` returns an I/O InvalidData error.
+        let mut bad_client = UnixStream::connect(&sock_path).expect("connect bad client");
+        bad_client
+            .write_all(&[0xff, 0xfe, b'\n'])
+            .expect("write invalid utf8");
+        drop(bad_client);
+
+        let first = listener.accept().map(|(stream, _)| stream);
+        accept_and_handle_stream(&mut daemon, first, &sock_path);
+
+        // Client 2 should still be served cleanly on the same daemon.
+        let mut good_client = UnixStream::connect(&sock_path).expect("connect good client");
+        good_client
+            .write_all(b"{\"op\":\"health\"}\n")
+            .expect("write health");
+        good_client
+            .shutdown(std::net::Shutdown::Write)
+            .expect("shutdown write");
+
+        let second = listener.accept().map(|(stream, _)| stream);
+        accept_and_handle_stream(&mut daemon, second, &sock_path);
+
+        let mut response = String::new();
+        io::Read::read_to_string(&mut good_client, &mut response).expect("read health response");
+        assert!(response.contains("\"ok\":true"), "got response: {response}");
     }
 }

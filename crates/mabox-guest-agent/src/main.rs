@@ -33,6 +33,8 @@ use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use vsock::{VMADDR_CID_ANY, VMADDR_CID_HOST, VsockAddr, VsockListener, VsockStream};
 
 const DEFAULT_GUEST_PROXY_ADDR: &str = "127.0.0.1:8118";
+#[cfg(unix)]
+const MAX_PTY_OPEN_LINE_BYTES: usize = 16 * 1024;
 
 #[cfg_attr(not(unix), allow(dead_code))]
 fn should_run_pid1_bootstrap(pid: u32, args: &[String]) -> bool {
@@ -690,6 +692,26 @@ fn spawn_ingress_listener() {
 }
 
 #[cfg(unix)]
+fn read_bounded_pty_open_line<R: BufRead>(reader: &mut R) -> Result<Option<String>, String> {
+    let mut open_buf = Vec::new();
+    let max_read = u64::try_from(MAX_PTY_OPEN_LINE_BYTES + 1).unwrap_or(u64::MAX);
+    match reader
+        .by_ref()
+        .take(max_read)
+        .read_until(b'\n', &mut open_buf)
+    {
+        Ok(0) => Ok(None),
+        Ok(n) if n > MAX_PTY_OPEN_LINE_BYTES || !open_buf.ends_with(b"\n") => Err(format!(
+            "PTY open request exceeded {MAX_PTY_OPEN_LINE_BYTES} bytes or missed newline"
+        )),
+        Ok(_) => String::from_utf8(open_buf)
+            .map(Some)
+            .map_err(|err| format!("invalid UTF-8 in PTY open request: {err}")),
+        Err(err) => Err(format!("failed to read PTY open request: {err}")),
+    }
+}
+
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 fn handle_pty_connection(stream: VsockStream, agent: &GuestAgent) {
     let Ok(writer_stream) = stream.try_clone() else {
@@ -698,11 +720,16 @@ fn handle_pty_connection(stream: VsockStream, agent: &GuestAgent) {
     let writer = Arc::new(Mutex::new(writer_stream));
     let mut reader = BufReader::new(stream);
 
-    let mut open_line = String::new();
-    match reader.read_line(&mut open_line) {
-        Ok(0) | Err(_) => return,
-        Ok(_) => {}
-    }
+    let open_line = match read_bounded_pty_open_line(&mut reader) {
+        Ok(Some(line)) => line,
+        Ok(None) => return,
+        Err(err) => {
+            if let Ok(mut w) = writer.lock() {
+                let _ = write_pty_frame(&mut *w, &PtyFrame::Error(err));
+            }
+            return;
+        }
+    };
     let req: PtyOpenRequest = match serde_json::from_str(open_line.trim()) {
         Ok(req) => req,
         Err(err) => {
@@ -1071,5 +1098,19 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pty_open_line_is_bounded_to_16_kib() {
+        let mut ok_reader = std::io::Cursor::new(b"{\"program\":\"/bin/sh\"}\nrest".to_vec());
+        let line = super::read_bounded_pty_open_line(&mut ok_reader)
+            .expect("valid open line")
+            .expect("non-eof");
+        assert_eq!(line, "{\"program\":\"/bin/sh\"}\n");
+
+        let oversized = vec![b'a'; super::MAX_PTY_OPEN_LINE_BYTES + 128];
+        let mut bad_reader = std::io::Cursor::new(oversized);
+        assert!(super::read_bounded_pty_open_line(&mut bad_reader).is_err());
     }
 }

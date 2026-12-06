@@ -568,14 +568,42 @@ pub fn validate_template_id(name: &str) -> Result<(), ControlError> {
     Ok(())
 }
 
-/// Applies a [`TemplateBuildEvent`] onto an existing [`TemplateRecord`], ignoring
-/// stale versions fail-closed.
+/// Applies a [`TemplateBuildEvent`] onto an existing [`TemplateRecord`],
+/// rejecting mismatched versions, terminal regressions, deleting templates,
+/// and non-owner builder reports fail-closed.
 pub fn apply_template_build_event(record: &mut TemplateRecord, event: &TemplateBuildEvent) -> bool {
-    if event.version < record.version {
+    if event.version != record.version {
+        return false;
+    }
+    if record.status == TemplateStatus::Deleting || event.status == TemplateStatus::Deleting {
+        return false;
+    }
+    if record.status == TemplateStatus::Failed {
+        return false;
+    }
+    if record.status == TemplateStatus::Ready && event.status != TemplateStatus::Ready {
+        return false;
+    }
+    if record.status == TemplateStatus::Building && event.status == TemplateStatus::Pending {
+        return false;
+    }
+    // Enforce single-builder ownership while a build is in progress.
+    // Ready -> Ready events remain open to other nodes for ADR-012 multi-compat
+    // Golden Snapshot re-bakes.
+    if record.status != TemplateStatus::Ready
+        && let Some(assigned) = record
+            .assigned_builder_node
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        && !event.node_id.is_empty()
+        && assigned != event.node_id
+    {
         return false;
     }
     record.status = event.status;
-    record.assigned_builder_node = Some(event.node_id.clone());
+    if !event.node_id.is_empty() {
+        record.assigned_builder_node = Some(event.node_id.clone());
+    }
     record.updated_unix_ms = event.at_unix_ms;
     if let Some(digest) = &event.resolved_oci_digest {
         record.resolved_oci_digest = Some(digest.clone());
@@ -733,5 +761,118 @@ mod tests {
             decoded.artifacts_by_format.get("erofs").map(String::as_str),
             Some("c".repeat(64).as_str())
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn apply_template_build_event_enforces_version_terminal_and_builder_guards() {
+        let mut record = TemplateRecord {
+            tenant: "t1".to_owned(),
+            template_id: "tmpl-guard".to_owned(),
+            alias: None,
+            version: 2,
+            status: TemplateStatus::Building,
+            spec: TemplateSpec {
+                base_image: "/rootfs.ext4".to_owned(),
+                steps: Vec::new(),
+                vcpu_count: 1,
+                memory_mib: 512,
+                disk_size_mib: None,
+                arch: "amd64".to_owned(),
+                pool: "default".to_owned(),
+                build_network_allowed_hosts: Vec::new(),
+                registry_auth_ref: None,
+                bake_snapshot: false,
+                profile: None,
+                auto_prewarm: false,
+                prewarm_replicas: None,
+            },
+            resolved_oci_digest: None,
+            rootfs_digest: None,
+            canonical_rootfs_digest: None,
+            artifacts_by_format: BTreeMap::new(),
+            golden_snapshot: None,
+            golden_snapshots_by_compat: BTreeMap::new(),
+            golden_vcpu_count: None,
+            golden_memory_mib: None,
+            golden_tap_enabled: None,
+            init_path: None,
+            oci_metadata: TemplateOciMetadata::default(),
+            cache_key: None,
+            assigned_builder_node: Some("builder-1".to_owned()),
+            build_logs: Vec::new(),
+            error: None,
+            created_unix_ms: 100,
+            updated_unix_ms: 100,
+        };
+
+        let make_event = |version: u64, node: &str, status: TemplateStatus| TemplateBuildEvent {
+            tenant: "t1".to_owned(),
+            template_id: "tmpl-guard".to_owned(),
+            version,
+            node_id: node.to_owned(),
+            status,
+            resolved_oci_digest: None,
+            rootfs_digest: None,
+            golden_snapshot: None,
+            compat_class_id: None,
+            golden_vcpu_count: None,
+            golden_memory_mib: None,
+            golden_tap_enabled: None,
+            init_path: None,
+            oci_metadata: None,
+            cache_key: None,
+            logs: Vec::new(),
+            error: None,
+            at_unix_ms: 200,
+        };
+
+        // Version mismatch (both stale and future) rejected.
+        assert!(!apply_template_build_event(
+            &mut record,
+            &make_event(1, "builder-1", TemplateStatus::Ready)
+        ));
+        assert!(!apply_template_build_event(
+            &mut record,
+            &make_event(3, "builder-1", TemplateStatus::Ready)
+        ));
+        // Wrong builder node rejected during active Building.
+        assert!(!apply_template_build_event(
+            &mut record,
+            &make_event(2, "builder-2", TemplateStatus::Ready)
+        ));
+        // Regressing Building -> Pending rejected.
+        assert!(!apply_template_build_event(
+            &mut record,
+            &make_event(2, "builder-1", TemplateStatus::Pending)
+        ));
+        // Owner completing Ready succeeds.
+        assert!(apply_template_build_event(
+            &mut record,
+            &make_event(2, "builder-1", TemplateStatus::Ready)
+        ));
+        assert_eq!(record.status, TemplateStatus::Ready);
+
+        // Regressing Ready -> Building / Pending / Failed rejected.
+        assert!(!apply_template_build_event(
+            &mut record,
+            &make_event(2, "builder-1", TemplateStatus::Building)
+        ));
+        assert!(!apply_template_build_event(
+            &mut record,
+            &make_event(2, "builder-1", TemplateStatus::Failed)
+        ));
+        // Ready -> Ready multi-compat rebake from canary node succeeds.
+        assert!(apply_template_build_event(
+            &mut record,
+            &make_event(2, "canary-v2", TemplateStatus::Ready)
+        ));
+
+        // Deleting rejects all events.
+        record.status = TemplateStatus::Deleting;
+        assert!(!apply_template_build_event(
+            &mut record,
+            &make_event(2, "builder-1", TemplateStatus::Ready)
+        ));
     }
 }

@@ -102,7 +102,10 @@ mod tests {
         let root = unique_temp_dir("mabox-ublk-e2e");
         let storage_root = root.join("storage");
         let cache_dir = root.join("cache");
-        let socket_path = root.join("lazy-memory.sock");
+        // Keep Unix socket path short for macOS SUN_LEN (104 bytes) when TMPDIR is deep.
+        let sock_dir = std::path::PathBuf::from(format!("/tmp/mbx-ublk-{}", std::process::id()));
+        fs::create_dir_all(&sock_dir).expect("mkdir sock dir");
+        let socket_path = sock_dir.join("p.sock");
         fs::create_dir_all(&storage_root).expect("mkdir");
 
         let storage = LayerStore::new(&storage_root);
@@ -213,6 +216,7 @@ mod tests {
 
         server.shutdown();
         let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&sock_dir);
     }
 
     #[test]

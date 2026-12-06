@@ -8,6 +8,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+mabox-core = { path = "../mabox-core", version = "0.1.0" }
 mabox-protocol = { path = "../mabox-protocol", version = "0.1.0" }
 tar = "0.4"
 

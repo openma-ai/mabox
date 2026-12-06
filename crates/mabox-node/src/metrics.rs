@@ -242,6 +242,7 @@ impl NodeMetrics {
 pub struct NodeMetricsServerHandle {
     local_addr: SocketAddr,
     stop: Arc<AtomicBool>,
+    join: Option<thread::JoinHandle<()>>,
 }
 
 impl NodeMetricsServerHandle {
@@ -250,13 +251,27 @@ impl NodeMetricsServerHandle {
     pub const fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
+
+    /// Stops accepting connections and joins the listener thread so the bound
+    /// TCP socket is released immediately (critical for Track A `SIGUSR2` handover).
+    pub fn shutdown(&mut self) {
+        if !self.stop.swap(true, Ordering::SeqCst) {
+            let wake_addr = if self.local_addr.ip().is_unspecified() {
+                SocketAddr::from(([127, 0, 0, 1], self.local_addr.port()))
+            } else {
+                self.local_addr
+            };
+            let _ = TcpStream::connect_timeout(&wake_addr, Duration::from_millis(200));
+        }
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl Drop for NodeMetricsServerHandle {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        // Unblock accept() quickly on drop.
-        let _ = TcpStream::connect_timeout(&self.local_addr, Duration::from_millis(50));
+        self.shutdown();
     }
 }
 
@@ -277,24 +292,28 @@ pub fn start_node_metrics_server(
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = Arc::clone(&stop);
 
-    thread::Builder::new()
+    let join = thread::Builder::new()
         .name("mabox-node-metrics".to_owned())
         .spawn(move || {
             for incoming in listener.incoming() {
-                if stop_flag.load(Ordering::Relaxed) {
+                if stop_flag.load(Ordering::Acquire) {
                     break;
                 }
                 let Ok(mut stream) = incoming else {
                     continue;
                 };
-                if stop_flag.load(Ordering::Relaxed) {
+                if stop_flag.load(Ordering::Acquire) {
                     break;
                 }
                 handle_metrics_connection(&mut stream, &node_id, &pool, &metrics);
             }
         })?;
 
-    Ok(NodeMetricsServerHandle { local_addr, stop })
+    Ok(NodeMetricsServerHandle {
+        local_addr,
+        stop,
+        join: Some(join),
+    })
 }
 
 fn handle_metrics_connection(

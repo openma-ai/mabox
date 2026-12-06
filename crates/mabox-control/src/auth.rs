@@ -245,27 +245,40 @@ impl AuthPrincipal {
         self.tenant.as_deref()
     }
 
+    fn as_policy_principal(&self) -> mabox_core::fsm::policy::PolicyPrincipal {
+        let role = match self.role {
+            Role::Admin => mabox_core::fsm::policy::PolicyRole::Admin,
+            Role::Tenant => mabox_core::fsm::policy::PolicyRole::Tenant,
+            Role::Builder => mabox_core::fsm::policy::PolicyRole::Builder,
+            Role::ReadOnly => mabox_core::fsm::policy::PolicyRole::ReadOnly,
+        };
+        mabox_core::fsm::policy::PolicyPrincipal {
+            authenticated: true,
+            role,
+            bound_tenant: self.tenant.clone(),
+        }
+    }
+
     /// Resolves the effective tenant for an inbound request, strictly enforcing
-    /// server-side tenant binding for non-admin callers.
+    /// server-side tenant binding for non-admin callers via the formally
+    /// verified `mabox_core::fsm::policy::evaluate_authorization` kernel.
     ///
     /// # Errors
     ///
     /// Returns [`AuthError::Forbidden`] if a tenant-scoped caller specifies a
     /// different tenant than the one cryptographically bound to their credential.
     pub fn resolve_tenant(&self, requested: Option<&str>) -> Result<String, AuthError> {
-        let requested_clean = requested.map(str::trim).filter(|s| !s.is_empty());
-        if let Some(bound) = self.bound_tenant() {
-            if let Some(req) = requested_clean
-                && req != bound
-            {
-                return Err(AuthError::Forbidden(format!(
-                    "tenant mismatch: principal {} ({}) is bound to tenant {bound:?}, cannot access tenant {req:?}",
-                    self.subject, self.role
-                )));
+        use mabox_core::fsm::policy::{AuthDecision, PolicyAction, evaluate_authorization};
+
+        match evaluate_authorization(&self.as_policy_principal(), PolicyAction::Read, requested) {
+            AuthDecision::Allow { effective_tenant } => {
+                Ok(effective_tenant.unwrap_or_else(|| crate::DEFAULT_TENANT.to_owned()))
             }
-            return Ok(bound.to_owned());
+            AuthDecision::Deny(_) => Err(AuthError::Forbidden(format!(
+                "tenant mismatch: principal {} ({}) is bound to tenant {:?}, cannot access tenant {:?}",
+                self.subject, self.role, self.tenant, requested
+            ))),
         }
-        Ok(requested_clean.unwrap_or(crate::DEFAULT_TENANT).to_owned())
     }
 
     /// Resolves an optional list filter tenant: returns `Some(bound)` for scoped
@@ -279,19 +292,15 @@ impl AuthPrincipal {
         &self,
         requested: Option<&str>,
     ) -> Result<Option<String>, AuthError> {
-        let requested_clean = requested.map(str::trim).filter(|s| !s.is_empty());
-        if let Some(bound) = self.bound_tenant() {
-            if let Some(req) = requested_clean
-                && req != bound
-            {
-                return Err(AuthError::Forbidden(format!(
-                    "tenant mismatch: principal {} ({}) is bound to tenant {bound:?}, cannot list tenant {req:?}",
-                    self.subject, self.role
-                )));
-            }
-            return Ok(Some(bound.to_owned()));
+        use mabox_core::fsm::policy::{AuthDecision, PolicyAction, evaluate_authorization};
+
+        match evaluate_authorization(&self.as_policy_principal(), PolicyAction::Read, requested) {
+            AuthDecision::Allow { effective_tenant } => Ok(effective_tenant),
+            AuthDecision::Deny(_) => Err(AuthError::Forbidden(format!(
+                "tenant mismatch: principal {} ({}) is bound to tenant {:?}, cannot list tenant {:?}",
+                self.subject, self.role, self.tenant, requested
+            ))),
         }
-        Ok(requested_clean.map(ToOwned::to_owned))
     }
 
     /// Verifies that the caller is permitted to access an existing resource
@@ -301,15 +310,19 @@ impl AuthPrincipal {
     ///
     /// Returns [`AuthError::Forbidden`] when a scoped caller accesses another tenant's resource.
     pub fn check_tenant_access(&self, resource_tenant: &str) -> Result<(), AuthError> {
-        if let Some(bound) = self.bound_tenant()
-            && resource_tenant != bound
-        {
-            return Err(AuthError::Forbidden(format!(
-                "cross-tenant access denied: principal {} is bound to tenant {bound:?}",
-                self.subject
-            )));
+        use mabox_core::fsm::policy::{AuthDecision, PolicyAction, evaluate_authorization};
+
+        match evaluate_authorization(
+            &self.as_policy_principal(),
+            PolicyAction::Read,
+            Some(resource_tenant),
+        ) {
+            AuthDecision::Allow { .. } => Ok(()),
+            AuthDecision::Deny(_) => Err(AuthError::Forbidden(format!(
+                "cross-tenant access denied: principal {} is bound to tenant {:?}",
+                self.subject, self.tenant
+            ))),
         }
-        Ok(())
     }
 }
 
@@ -666,6 +679,8 @@ pub fn authorize_route(
         || route_path == "/v1/schedule"
         || route_path == "/v1/node/poll"
         || route_path == "/v1/node/emergency-checkpoint"
+        || route_path == "/v1/node/handoff-status"
+        || (method == "POST" && route_path == "/v1/audit")
         || route_path == "/v1/releases"
         || route_path.starts_with("/v1/releases/")
         || route_path == "/v1/rollouts"
@@ -914,5 +929,16 @@ mod tests {
         assert!(authorize_route(&readonly, "POST", "/v1/command", Some("get")).is_ok());
         assert!(authorize_route(&readonly, "POST", "/v1/command", Some("create")).is_err());
         assert!(authorize_route(&readonly, "DELETE", "/v1/volumes/v1", None).is_err());
+
+        // POST /v1/audit and POST /v1/node/handoff-status are strictly admin-only.
+        assert!(authorize_route(&admin, "POST", "/v1/audit", None).is_ok());
+        assert!(authorize_route(&admin, "POST", "/v1/node/handoff-status", None).is_ok());
+        assert!(authorize_route(&tenant, "POST", "/v1/audit", None).is_err());
+        assert!(authorize_route(&tenant, "POST", "/v1/node/handoff-status", None).is_err());
+        assert!(authorize_route(&builder, "POST", "/v1/audit", None).is_err());
+        assert!(authorize_route(&readonly, "POST", "/v1/audit", None).is_err());
+        // Tenants and read_only may still read their own scoped audit log via GET /v1/audit.
+        assert!(authorize_route(&tenant, "GET", "/v1/audit", None).is_ok());
+        assert!(authorize_route(&readonly, "GET", "/v1/audit", None).is_ok());
     }
 }

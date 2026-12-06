@@ -373,30 +373,40 @@ pub fn export_host_working_tree_delta(
             .env("GIT_INDEX_FILE", &tmp_index)
             .args(["ls-files", "-z"])
             .output()?;
-        if ls.status.success() {
-            let mut to_remove = Vec::new();
-            for raw in ls.stdout.split(|b| *b == 0) {
-                if raw.is_empty() {
-                    continue;
-                }
-                let p = String::from_utf8_lossy(raw);
-                if is_path_hidden(&p, hide_paths) {
-                    to_remove.push(p.into_owned());
-                }
+        if !ls.status.success() {
+            let stderr = String::from_utf8_lossy(&ls.stderr).trim().to_owned();
+            return Err(WorkspaceError::Git(format!(
+                "git ls-files (hide_paths scrub) failed: {stderr}"
+            )));
+        }
+        let mut to_remove = Vec::new();
+        for raw in ls.stdout.split(|b| *b == 0) {
+            if raw.is_empty() {
+                continue;
             }
-            if !to_remove.is_empty() {
-                let mut rm = git_cmd(repo_root);
-                rm.env("GIT_INDEX_FILE", &tmp_index).args([
-                    "rm",
-                    "--cached",
-                    "--quiet",
-                    "--ignore-unmatch",
-                    "--",
-                ]);
-                for path in &to_remove {
-                    rm.arg(path);
-                }
-                let _ = rm.output();
+            let p = String::from_utf8_lossy(raw);
+            if is_path_hidden(&p, hide_paths) {
+                to_remove.push(p.into_owned());
+            }
+        }
+        if !to_remove.is_empty() {
+            let mut rm = git_cmd(repo_root);
+            rm.env("GIT_INDEX_FILE", &tmp_index).args([
+                "rm",
+                "--cached",
+                "--quiet",
+                "--ignore-unmatch",
+                "--",
+            ]);
+            for path in &to_remove {
+                rm.arg(path);
+            }
+            let rm_out = rm.output()?;
+            if !rm_out.status.success() {
+                let stderr = String::from_utf8_lossy(&rm_out.stderr).trim().to_owned();
+                return Err(WorkspaceError::Git(format!(
+                    "git rm --cached (hide_paths scrub) failed: {stderr}"
+                )));
             }
         }
     }
@@ -623,13 +633,34 @@ fn run_git_with_stdin(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(stdin_bytes).map_err(|e| e.to_string())?;
-    }
-    let output = child.wait_with_output().map_err(|e| e.to_string())?;
+    let stdin_pipe = child.stdin.take();
+    let (write_res, output_res) = std::thread::scope(|scope| {
+        let writer = stdin_pipe.map(|mut stdin| {
+            scope.spawn(move || {
+                let res = stdin.write_all(stdin_bytes);
+                drop(stdin);
+                res
+            })
+        });
+        let output_res = child.wait_with_output();
+        let write_res = match writer {
+            Some(handle) => match handle.join() {
+                Ok(res) => res,
+                Err(_) => Err(std::io::Error::other("git stdin writer thread panicked")),
+            },
+            None => Ok(()),
+        };
+        (write_res, output_res)
+    });
+    let output = output_res.map_err(|e| e.to_string())?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         return Err(stderr);
+    }
+    if let Err(err) = write_res
+        && err.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        return Err(err.to_string());
     }
     Ok(output.stdout)
 }
@@ -972,22 +1003,24 @@ fn scrub_hidden_paths(root: &Path, hide_paths: &[String]) -> Result<(), Workspac
 }
 
 fn match_basename_pattern(name: &str, pattern: &str) -> bool {
-    if pattern == name {
+    let name_lower = name.to_ascii_lowercase();
+    let pattern_lower = pattern.to_ascii_lowercase();
+    if pattern_lower == name_lower {
         return true;
     }
-    if let Some(prefix) = pattern.strip_suffix('*')
+    if let Some(prefix) = pattern_lower.strip_suffix('*')
         && !prefix.contains('*')
         && !prefix.contains('?')
     {
-        return name.starts_with(prefix);
+        return name_lower.starts_with(prefix);
     }
-    if let Some(suffix) = pattern.strip_prefix('*')
+    if let Some(suffix) = pattern_lower.strip_prefix('*')
         && !suffix.contains('*')
         && !suffix.contains('?')
     {
-        return name.ends_with(suffix);
+        return name_lower.ends_with(suffix);
     }
-    is_path_hidden(name, std::slice::from_ref(&pattern.to_owned()))
+    is_path_hidden(&name_lower, std::slice::from_ref(&pattern_lower))
 }
 
 fn all_parents_are_real_dirs(root: &Path, rel: &Path) -> bool {
@@ -1232,9 +1265,15 @@ impl StageStore {
         fs::create_dir_all(&self.root)?;
         let encoded = serde_json::to_vec_pretty(manifest)
             .map_err(|e| WorkspaceError::Registry(format!("encode stage manifest: {e}")))?;
-        let tmp = self.manifest_path().with_extension("json.tmp");
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = self
+            .root
+            .join(format!("manifest.json.tmp.{}.{seq}", std::process::id()));
         fs::write(&tmp, encoded)?;
-        fs::rename(&tmp, self.manifest_path())?;
+        if let Err(err) = fs::rename(&tmp, self.manifest_path()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
         Ok(())
     }
 
@@ -1278,9 +1317,15 @@ impl StageStore {
         fs::create_dir_all(self.blobs_dir())?;
         let blob_path = self.blobs_dir().join(&digest);
         if !blob_path.exists() {
-            let tmp = blob_path.with_extension("tmp");
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = self
+                .blobs_dir()
+                .join(format!("{digest}.tmp.{}.{seq}", std::process::id()));
             fs::write(&tmp, bytes)?;
-            fs::rename(&tmp, &blob_path)?;
+            if let Err(err) = fs::rename(&tmp, &blob_path) {
+                let _ = fs::remove_file(&tmp);
+                return Err(err.into());
+            }
         }
 
         let mut manifest = self.load_manifest()?;
@@ -1350,7 +1395,20 @@ impl StageStore {
         }
 
         let lower_path = frozen_lowerdir.join(&normalized);
-        Ok(fs::read(lower_path)?)
+        let canon_root = fs::canonicalize(frozen_lowerdir)?;
+        let canon_file = fs::canonicalize(&lower_path)?;
+        if !canon_file.starts_with(&canon_root) {
+            return Err(WorkspaceError::UnsafePatch(format!(
+                "path `{normalized}` escapes frozen worktree via symlink"
+            )));
+        }
+        if let Ok(resolved_rel) = canon_file.strip_prefix(&canon_root) {
+            let resolved_str = resolved_rel.to_string_lossy().replace('\\', "/");
+            if !resolved_str.is_empty() {
+                validate_repo_relative_path(&resolved_str, hide_paths)?;
+            }
+        }
+        Ok(fs::read(canon_file)?)
     }
 
     /// Reads the raw payload of a staged write blob by SHA-256.
@@ -1440,29 +1498,38 @@ fn rewrite_no_index_header(
     old_exists: bool,
     new_exists: bool,
 ) -> Vec<u8> {
+    use std::fmt::Write as _;
+
     if raw.is_empty() {
         return Vec::new();
     }
     let text = String::from_utf8_lossy(raw);
     let mut out = String::with_capacity(text.len() + 64);
+    let mut in_header = true;
+    let mut rewrote_diff = false;
+    let mut rewrote_old = false;
+    let mut rewrote_new = false;
     for line in text.lines() {
-        if line.starts_with("diff --git ") {
-            use std::fmt::Write as _;
+        if in_header && (line.starts_with("@@ ") || line == "GIT binary patch") {
+            in_header = false;
+        }
+        if in_header && !rewrote_diff && line.starts_with("diff --git ") {
             let _ = writeln!(out, "diff --git a/{rel_path} b/{rel_path}");
-        } else if line.starts_with("--- ") {
+            rewrote_diff = true;
+        } else if in_header && !rewrote_old && line.starts_with("--- ") {
             if old_exists {
-                use std::fmt::Write as _;
                 let _ = writeln!(out, "--- a/{rel_path}");
             } else {
                 out.push_str("--- /dev/null\n");
             }
-        } else if line.starts_with("+++ ") {
+            rewrote_old = true;
+        } else if in_header && !rewrote_new && line.starts_with("+++ ") {
             if new_exists {
-                use std::fmt::Write as _;
                 let _ = writeln!(out, "+++ b/{rel_path}");
             } else {
                 out.push_str("+++ /dev/null\n");
             }
+            rewrote_new = true;
         } else {
             out.push_str(line);
             out.push('\n');
@@ -1486,4 +1553,73 @@ fn hex_encode(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{byte:02x}");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn match_basename_pattern_is_case_insensitive() {
+        assert!(match_basename_pattern(".ENV", ".env"));
+        assert!(match_basename_pattern(".Env.Local", ".env.*"));
+        assert!(match_basename_pattern("CERT.PEM", "*.pem"));
+        assert!(!match_basename_pattern("readme.md", "*.pem"));
+    }
+
+    #[test]
+    fn rewrite_no_index_header_preserves_hunk_lines_starting_with_dashes_or_pluses() {
+        let raw = concat!(
+            "diff --git a/tmp/old b/tmp/new\n",
+            "index 111..222 100644\n",
+            "--- a/tmp/old\n",
+            "+++ b/tmp/new\n",
+            "@@ -1,2 +1,2 @@\n",
+            "--- sql comment removed\n",
+            "+++ sql comment added\n",
+            " context\n",
+        );
+        let rewritten = String::from_utf8(rewrite_no_index_header(
+            raw.as_bytes(),
+            "query.sql",
+            true,
+            true,
+        ))
+        .expect("utf8");
+        assert!(rewritten.contains("diff --git a/query.sql b/query.sql\n"));
+        assert!(rewritten.contains("--- a/query.sql\n"));
+        assert!(rewritten.contains("+++ b/query.sql\n"));
+        assert!(
+            rewritten.contains("--- sql comment removed\n"),
+            "hunk body `--- ` line must not be rewritten: {rewritten}"
+        );
+        assert!(
+            rewritten.contains("+++ sql comment added\n"),
+            "hunk body `+++ ` line must not be rewritten: {rewritten}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_store_read_file_rejects_symlink_escaping_frozen_lowerdir() {
+        use std::os::unix::fs::symlink;
+
+        let base =
+            std::env::temp_dir().join(format!("mabox-ws-stage-symlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let outside = base.join("outside.txt");
+        let lower = base.join("lower");
+        let stage_dir = base.join("stage");
+        fs::create_dir_all(&lower).expect("mkdir lower");
+        fs::write(&outside, b"top-secret").expect("write outside");
+        symlink(&outside, lower.join("escape.txt")).expect("symlink");
+
+        let store = StageStore::new(stage_dir);
+        let res = store.read_file(&lower, "escape.txt", &[]);
+        assert!(
+            matches!(res, Err(WorkspaceError::UnsafePatch(_))),
+            "escaping symlink read must fail with UnsafePatch, got: {res:?}"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
 }

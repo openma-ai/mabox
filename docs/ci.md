@@ -10,11 +10,17 @@ The same commands used by GitHub Actions are available through `scripts/ci.sh`.
 ```bash
 scripts/ci.sh all
 scripts/ci.sh full
+scripts/ci.sh fvdd
+scripts/ci.sh verify
 scripts/ci.sh helm
+scripts/ci.sh tla
+scripts/ci.sh lean
+scripts/ci.sh miri
+scripts/ci.sh mutants
 ```
 
-`all` runs formatting, compilation, Clippy, documentation, local-link checks,
-the complete workspace test suite, and executable help-path smoke checks. `full` adds cargo-deny, a coverage report,
+`all` runs formatting, compilation, FVDD structural purity checks (`scripts/check_fvdd.py`), Clippy, documentation, local-link checks,
+the complete workspace test suite (including built-in exhaustive FSM BFS proofs, the 4-backend differential oracle, async cancel-safety tests, and all 9 Ring-4 `mabox-verify` suites: Bolero parsers, Kani symbolic mirrors, Shuttle concurrency, CrashFs power-loss recovery, Elle Write-Skew isolation checks, Live Trace Validation, Anvil-style ESR liveness, and OS/Linux kernel escape red-team contracts), and executable help-path smoke checks. `full` adds cargo-deny, a coverage report,
 and benchmark target compilation.
 
 The Helm job runs `helm lint`, renders single-node, cloud, and control-only
@@ -22,6 +28,33 @@ profiles, and checks the rendered cloud worker for the KVM device, privileged
 isolation, worker label, and control-polling node-agent command. GitHub CI also runs
 kubeconform against Kubernetes 1.37.1 schemas. It runs independently from the Rust jobs so
 local development can continue without Helm installed.
+
+The TLA+ formal verification job (`tla-formal-verification`, `scripts/ci.sh tla`) runs
+Leslie Lamport's SANY parser and TLC model checker against all auto-discovered specifications under
+[formal/tla/](../formal/tla/README.md) using a SHA-256-pinned `tla2tools.jar` release. It
+verifies both that every hardened model passes with zero invariant, liveness, or deadlock
+violations and that every pre-fix regression configuration reproduces its counterexample.
+Like `helm`, it runs as an independent parallel CI job so local Rust development does not
+require a JVM installed.
+
+The Lean 4 formal verification job (`lean4-formal-verification`, `scripts/ci.sh lean`)
+downloads a SHA-256-pinned Lean 4 `v4.16.0` toolchain, proves all 21 unbounded theorems under
+[formal/lean/](../formal/lean/MaboxProofs.lean) with zero `sorryAx` and zero custom axioms,
+confirms anti-vacuity by rejecting `NegativeCheck.lean`, and executes 4,000-vector Differential
+Random Testing (DRT) comparing the Rust pure policy core (`crates/mabox-core/src/fsm/policy.rs`)
+bit-for-bit against the Lean 4 executable oracle.
+
+The Miri UB gate (`miri-ub-check`, `scripts/ci.sh miri`) runs Rust Nightly Miri with strict
+Stacked Borrows and leak detection over `mabox-core`, `mabox-protocol`, and `mabox-verify`
+Kani mirror harnesses. The mutation testing gate (`fvdd-mutants-core`, `scripts/ci.sh mutants`)
+runs `cargo-mutants` over the core policy, tunnel, and guest-VFS FSMs to prove every mutated
+security guard is killed by tests.
+
+Nightly and manual deep verification runs in `.github/workflows/fvdd-deep.yml`, covering
+coverage-guided `Bolero` + `libFuzzer` parser fuzzing, `Kani` bounded symbolic model checking,
+full `.cargo/mutants.toml` mutation testing across all 8 FSM/isolation files, and live
+PostgreSQL 16 normalized-schema repository TCK tests. All numbered invariants are tracked in
+[formal/invariants.md](../formal/invariants.md) and [ADR-017](adr/ADR-017-fvdd-sans-io-core-and-verification-matrix.md).
 
 For local coverage runs, install the pinned tools and LLVM support first.
 

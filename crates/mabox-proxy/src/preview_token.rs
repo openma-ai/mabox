@@ -169,7 +169,6 @@ pub fn verify_preview_token(
     }
     if let Some(pool) = expected_pool
         && !pool.is_empty()
-        && !claims.pool.is_empty()
         && claims.pool != pool
     {
         return Err(PreviewTokenError::PoolMismatch);
@@ -203,7 +202,6 @@ pub fn verify_agent_token(
     }
     if let Some(pool) = expected_pool
         && !pool.is_empty()
-        && !claims.pool.is_empty()
         && claims.pool != pool
     {
         return Err(PreviewTokenError::PoolMismatch);
@@ -216,6 +214,11 @@ fn decode_and_verify_claims(
     token: &str,
     now_unix_s: u64,
 ) -> Result<PreviewTokenClaims, PreviewTokenError> {
+    if secret.is_empty() {
+        return Err(PreviewTokenError::Crypto(
+            "preview signing secret must not be empty".to_owned(),
+        ));
+    }
     let mut parts = token.trim().split('.');
     let version = parts.next().ok_or(PreviewTokenError::InvalidFormat)?;
     let payload_b64 = parts.next().ok_or(PreviewTokenError::InvalidFormat)?;
@@ -465,6 +468,71 @@ mod tests {
                 1_500
             ),
             Err(PreviewTokenError::SandboxMismatch)
+        );
+    }
+
+    #[test]
+    fn preview_and_agent_tokens_reject_empty_secret_and_empty_pool() {
+        let secret = "super-secret-preview-signing-key-2026";
+        let preview_tok = sign_preview_token(
+            secret,
+            &PreviewTokenClaims::preview("acme", "sb-vnc-1", 6080, "gcp-us-central1", 2_000),
+        )
+        .expect("sign preview");
+        let agent_tok = sign_preview_token(
+            secret,
+            &PreviewTokenClaims::agent("acme", "sb-vnc-1", "gcp-us-central1", 2_000),
+        )
+        .expect("sign agent");
+
+        // Empty secret must fail closed.
+        assert!(matches!(
+            verify_preview_token(
+                "",
+                &preview_tok,
+                "sb-vnc-1",
+                6080,
+                Some("gcp-us-central1"),
+                1_500
+            ),
+            Err(PreviewTokenError::Crypto(_))
+        ));
+        assert!(matches!(
+            verify_agent_token("", &agent_tok, "sb-vnc-1", Some("gcp-us-central1"), 1_500),
+            Err(PreviewTokenError::Crypto(_))
+        ));
+
+        // Empty `claims.pool` must not bypass a non-empty `expected_pool`.
+        let empty_pool_preview = sign_preview_token(
+            secret,
+            &PreviewTokenClaims::preview("acme", "sb-vnc-1", 6080, "", 2_000),
+        )
+        .expect("sign empty pool preview");
+        assert_eq!(
+            verify_preview_token(
+                secret,
+                &empty_pool_preview,
+                "sb-vnc-1",
+                6080,
+                Some("gcp-us-central1"),
+                1_500
+            ),
+            Err(PreviewTokenError::PoolMismatch)
+        );
+        let empty_pool_agent = sign_preview_token(
+            secret,
+            &PreviewTokenClaims::agent("acme", "sb-vnc-1", "", 2_000),
+        )
+        .expect("sign empty pool agent");
+        assert_eq!(
+            verify_agent_token(
+                secret,
+                &empty_pool_agent,
+                "sb-vnc-1",
+                Some("gcp-us-central1"),
+                1_500
+            ),
+            Err(PreviewTokenError::PoolMismatch)
         );
     }
 }

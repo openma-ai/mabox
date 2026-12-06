@@ -13,6 +13,7 @@ members = [
     "crates/mabox-storage",
     "crates/mabox-ublk",
     "crates/mabox-uffd",
+    "crates/mabox-verify",
     "crates/mabox-vfs",
     "crates/mabox-vm-shim",
     "crates/mabox-workspace",

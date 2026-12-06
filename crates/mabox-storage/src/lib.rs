@@ -2374,13 +2374,39 @@ impl<S> CompressedObjectStore<S> {
         let source = source.to_owned();
         let level = self.level;
         let compression_thread = thread::spawn(move || -> io::Result<u64> {
-            let mut input = File::open(source)?;
-            let writer = ChannelWriter { sender, bytes: 0 };
-            let mut encoder =
-                zstd::stream::write::Encoder::new(writer, level).map_err(io::Error::other)?;
-            io::copy(&mut input, &mut encoder)?;
-            let writer = encoder.finish().map_err(io::Error::other)?;
-            Ok(writer.bytes)
+            struct StreamAbortGuard {
+                sender: mpsc::SyncSender<io::Result<Vec<u8>>>,
+                completed: bool,
+            }
+            impl Drop for StreamAbortGuard {
+                fn drop(&mut self) {
+                    if !self.completed {
+                        let _ = self.sender.send(Err(io::Error::other(
+                            "streaming compression thread aborted unexpectedly",
+                        )));
+                    }
+                }
+            }
+            let mut abort_guard = StreamAbortGuard {
+                sender: sender.clone(),
+                completed: false,
+            };
+            let result = (|| -> io::Result<u64> {
+                let mut input = File::open(source)?;
+                let writer = ChannelWriter { sender, bytes: 0 };
+                let mut encoder =
+                    zstd::stream::write::Encoder::new(writer, level).map_err(io::Error::other)?;
+                io::copy(&mut input, &mut encoder)?;
+                let writer = encoder.finish().map_err(io::Error::other)?;
+                Ok(writer.bytes)
+            })();
+            abort_guard.completed = true;
+            if let Err(error) = &result {
+                let _ = abort_guard
+                    .sender
+                    .send(Err(io::Error::new(error.kind(), error.to_string())));
+            }
+            result
         });
         let reader = ChannelReader {
             receiver,
@@ -3787,8 +3813,25 @@ impl ObjectStore for GcsObjectStore {
         let (sender, receiver) = tokio::sync::mpsc::channel::<io::Result<bytes::Bytes>>(8);
         std::thread::scope(|scope| {
             let producer = scope.spawn(move || -> io::Result<u64> {
+                struct GcsStreamAbortGuard {
+                    sender: tokio::sync::mpsc::Sender<io::Result<bytes::Bytes>>,
+                    completed: bool,
+                }
+                impl Drop for GcsStreamAbortGuard {
+                    fn drop(&mut self) {
+                        if !self.completed {
+                            let _ = self.sender.blocking_send(Err(io::Error::other(
+                                "GCS streaming producer aborted unexpectedly",
+                            )));
+                        }
+                    }
+                }
+                let mut abort_guard = GcsStreamAbortGuard {
+                    sender: sender.clone(),
+                    completed: false,
+                };
                 let mut reader = reader;
-                with_io_buf(|buffer| {
+                let result: Result<u64, io::Error> = with_io_buf(|buffer| {
                     let mut bytes = 0_u64;
                     loop {
                         let read = reader.read(buffer)?;
@@ -3803,7 +3846,14 @@ impl ObjectStore for GcsObjectStore {
                         bytes = bytes.saturating_add(read as u64);
                     }
                     Ok(bytes)
-                })
+                });
+                abort_guard.completed = true;
+                if let Err(error) = &result {
+                    let _ = abort_guard
+                        .sender
+                        .blocking_send(Err(io::Error::new(error.kind(), error.to_string())));
+                }
+                result
             });
             let client = self.storage.clone();
             let bucket = self.bucket.clone();
@@ -4456,6 +4506,8 @@ impl<S: ObjectStore> ArtifactBackend for ObjectArtifactBackend<S> {
         let _ = fs::remove_file(temporary);
         if result.is_ok() {
             self.store.delete(&lease_key)?;
+        } else {
+            let _ = self.store.delete(&lease_key);
         }
         result
     }
@@ -4752,6 +4804,10 @@ pub struct LayerStore {
     verified_cache: Arc<LockFreeMap<Digest, VerifiedFingerprint>>,
     source_import_cache: Arc<LockFreeMap<PathBuf, PersistedSourceImport>>,
     verified_persist_lock: Arc<Mutex<()>>,
+    /// Serializes read-modify-write updates to `pins/<owner>.json` so concurrent
+    /// `pin(owner, d1)` / `pin(owner, d2)` / `unpin_owner(owner)` calls never
+    /// lose a pinned digest.
+    pin_lock: Arc<Mutex<()>>,
     /// Node-level lock-free shared lazy-memory cache keyed by `chunked_blob` digest.
     ///
     /// Concurrent sandboxes restoring from the same Golden Snapshot or checkpoint
@@ -4874,6 +4930,7 @@ impl LayerStore {
             verified_cache: Arc::new(verified_cache),
             source_import_cache: Arc::new(source_import_cache),
             verified_persist_lock: Arc::new(Mutex::new(())),
+            pin_lock: Arc::new(Mutex::new(())),
             lazy_memory_cache: Arc::new(LockFreeMap::new()),
             cache_frequency: Arc::new(Mutex::new(FrequencySketch::new(4096))),
             lazy_cache_frequency: Arc::new(Mutex::new(FrequencySketch::new(1024))),
@@ -4942,6 +4999,7 @@ impl LayerStore {
             verified_cache: Arc::new(verified_cache),
             source_import_cache: Arc::new(source_import_cache),
             verified_persist_lock: Arc::new(Mutex::new(())),
+            pin_lock: Arc::new(Mutex::new(())),
             lazy_memory_cache: Arc::new(LockFreeMap::new()),
             cache_frequency: Arc::new(Mutex::new(FrequencySketch::new(4096))),
             lazy_cache_frequency: Arc::new(Mutex::new(FrequencySketch::new(1024))),
@@ -5440,6 +5498,11 @@ impl LayerStore {
                 self.write_pending_remote_upload(&pending)?;
                 Some(pending)
             } else {
+                self.record_local_only_manifest(
+                    sandbox_id,
+                    checkpoint_id,
+                    &manifest_digests(&manifest),
+                )?;
                 None
             };
             Ok(CheckpointLocalCommit {
@@ -5648,7 +5711,9 @@ impl LayerStore {
         self.ensure_layout()?;
         let digest = Digest::from_bytes(bytes);
         let object = self.object_path(&digest);
-        if !object.is_file() {
+        if object.is_file() {
+            touch_object_mtime(&object);
+        } else {
             let temp = self.temp_path("blob")?;
             let mut file = File::create(&temp).map_err(StorageError::Io)?;
             file.write_all(bytes).map_err(StorageError::Io)?;
@@ -5808,6 +5873,7 @@ impl LayerStore {
         };
         let object = self.object_path(&digest);
         if object.is_file() {
+            touch_object_mtime(&object);
             let _ = fs::remove_file(&temp);
         } else {
             if reflinked {
@@ -5936,7 +6002,9 @@ impl LayerStore {
             None
         };
         let object = self.object_path(&digest);
-        if !object.is_file() {
+        if object.is_file() {
+            touch_object_mtime(&object);
+        } else {
             let parent = object
                 .parent()
                 .ok_or_else(|| StorageError::InvalidPath(object.clone()))?;
@@ -5947,7 +6015,9 @@ impl LayerStore {
                         sync_parent(&object)?;
                     }
                 }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    touch_object_mtime(&object);
+                }
                 Err(_) => copy_atomic(source, &object)?,
             }
         }
@@ -6381,8 +6451,8 @@ impl LayerStore {
             let blob = self.put_bytes_unlocked_with_options(
                 &packed_bytes,
                 false,
-                self.remote.is_none(),
-                self.remote.is_none(),
+                !self.has_remote(),
+                !self.has_remote(),
             )?;
             return Ok(ImportedBlob {
                 blob,
@@ -7039,8 +7109,14 @@ impl LayerStore {
                     enqueued_at_unix_ms: unix_now_ms(),
                 };
                 self.write_pending_remote_upload(&pending)?;
+                self.clear_local_only_manifest(sandbox_id, checkpoint_id);
                 Some(pending)
             } else {
+                self.record_local_only_manifest(
+                    sandbox_id,
+                    checkpoint_id,
+                    &manifest_digests(&manifest),
+                )?;
                 None
             };
             Ok(CheckpointLocalCommit {
@@ -7154,13 +7230,88 @@ impl LayerStore {
         sandbox_id: &str,
         checkpoint_id: &str,
     ) -> Result<(), StorageError> {
+        self.remove_pending_remote_upload_checked(sandbox_id, checkpoint_id)
+            .map(|_| ())
+    }
+
+    pub(crate) fn remove_pending_remote_upload_checked(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<bool, StorageError> {
         validate_component(sandbox_id)?;
         validate_component(checkpoint_id)?;
         match fs::remove_file(self.pending_upload_path(sandbox_id, checkpoint_id)) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(StorageError::Io(error)),
         }
+    }
+
+    pub(crate) fn is_checkpoint_remote_durable(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+    ) -> bool {
+        if validate_component(sandbox_id).is_err() || validate_component(checkpoint_id).is_err() {
+            return false;
+        }
+        match self.writable_remote() {
+            Some(remote) => remote.fetch_manifest(sandbox_id, checkpoint_id).is_ok(),
+            None => self.manifest_path(sandbox_id, checkpoint_id).is_file(),
+        }
+    }
+
+    fn local_only_manifests_dir(&self) -> PathBuf {
+        self.root.join("local_only_manifests")
+    }
+
+    fn local_only_manifest_path(&self, sandbox_id: &str, checkpoint_id: &str) -> PathBuf {
+        let mut hasher = Sha256::new();
+        hasher.update(sandbox_id.as_bytes());
+        hasher.update(b"/");
+        hasher.update(checkpoint_id.as_bytes());
+        let sum = hex_encode(&hasher.finalize());
+        let short = &sum[..8];
+        self.local_only_manifests_dir()
+            .join(format!("{sandbox_id}_{checkpoint_id}_{short}.json"))
+    }
+
+    fn record_local_only_manifest(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        digests: &[Digest],
+    ) -> Result<(), StorageError> {
+        fs::create_dir_all(self.local_only_manifests_dir()).map_err(StorageError::Io)?;
+        let encoded = serde_json::to_vec(digests).map_err(StorageError::Json)?;
+        write_atomic(
+            &self.local_only_manifest_path(sandbox_id, checkpoint_id),
+            &encoded,
+        )
+    }
+
+    fn clear_local_only_manifest(&self, sandbox_id: &str, checkpoint_id: &str) {
+        let _ = fs::remove_file(self.local_only_manifest_path(sandbox_id, checkpoint_id));
+    }
+
+    fn load_local_only_manifest_digests(&self) -> BTreeSet<Digest> {
+        let mut digests = BTreeSet::new();
+        let Ok(entries) = fs::read_dir(self.local_only_manifests_dir()) else {
+            return digests;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(raw) = fs::read(&path)
+                && let Ok(list) = serde_json::from_slice::<Vec<Digest>>(&raw)
+            {
+                digests.extend(list);
+            }
+        }
+        digests
     }
 
     /// Scans `<root>/pending_remote_uploads/*.json` and returns all persisted
@@ -7434,8 +7585,14 @@ impl LayerStore {
                     enqueued_at_unix_ms: unix_now_ms(),
                 };
                 self.write_pending_remote_upload(&pending)?;
+                self.clear_local_only_manifest(sandbox_id, checkpoint_id);
                 Some(pending)
             } else {
+                self.record_local_only_manifest(
+                    sandbox_id,
+                    checkpoint_id,
+                    &manifest_digests(&manifest),
+                )?;
                 None
             };
             Ok(CheckpointLocalCommit {
@@ -7773,8 +7930,14 @@ impl LayerStore {
                     enqueued_at_unix_ms: unix_now_ms(),
                 };
                 self.write_pending_remote_upload(&pending)?;
+                self.clear_local_only_manifest(sandbox_id, checkpoint_id);
                 Some(pending)
             } else {
+                self.record_local_only_manifest(
+                    sandbox_id,
+                    checkpoint_id,
+                    &manifest_digests(&manifest),
+                )?;
                 None
             };
             Ok(CheckpointLocalCommit {
@@ -7824,10 +7987,10 @@ impl LayerStore {
         validate_manifest(&manifest, sandbox_id, checkpoint_id, &manifest_path)?;
 
         let wal_path = self.pending_upload_path(sandbox_id, checkpoint_id);
-        let pin_digests = fs::read(&wal_path)
+        let wal_digests = fs::read(&wal_path)
             .ok()
             .and_then(|raw| serde_json::from_slice::<PendingRemoteUpload>(&raw).ok())
-            .map_or_else(|| manifest_digests(&manifest), |wal| wal.blobs);
+            .map(|wal| wal.blobs);
 
         if let Some(remote) = self.writable_remote() {
             let mut manifest_updated = false;
@@ -7962,9 +8125,12 @@ impl LayerStore {
             }
         }
 
-        self.remove_pending_remote_upload(sandbox_id, checkpoint_id)?;
-        self.unpin_upload_digests(&pin_digests);
-        if self.remote.is_some() {
+        if self.remove_pending_remote_upload_checked(sandbox_id, checkpoint_id)? {
+            let pin_digests = wal_digests.unwrap_or_else(|| manifest_digests(&manifest));
+            self.unpin_upload_digests(&pin_digests);
+        }
+        self.clear_local_only_manifest(sandbox_id, checkpoint_id);
+        if self.has_remote() {
             self.enforce_cache_capacity(
                 CacheTier::Hot,
                 self.config.hot_cache_capacity_bytes,
@@ -8199,6 +8365,7 @@ impl LayerStore {
             if self.chunked_lazy_rootfs && self.object_path(&manifest.base_layer.digest).is_file() {
                 let _ = self.build_and_publish_rootfs_chunk_index(&manifest.base_layer.digest);
             }
+            self.clear_local_only_manifest(sandbox_id, checkpoint_id);
             self.enforce_cache_capacity(
                 CacheTier::Hot,
                 self.config.hot_cache_capacity_bytes,
@@ -8207,6 +8374,11 @@ impl LayerStore {
             )?;
         } else {
             drop(temp_cleanup);
+            self.record_local_only_manifest(
+                sandbox_id,
+                checkpoint_id,
+                &manifest_digests(&manifest),
+            )?;
         }
         let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
         let manifest_started_at = Instant::now();
@@ -8605,6 +8777,7 @@ impl LayerStore {
             if self.chunked_lazy_rootfs && self.object_path(&manifest.base_layer.digest).is_file() {
                 let _ = self.build_and_publish_rootfs_chunk_index(&manifest.base_layer.digest);
             }
+            self.clear_local_only_manifest(sandbox_id, checkpoint_id);
             self.enforce_cache_capacity(
                 CacheTier::Hot,
                 self.config.hot_cache_capacity_bytes,
@@ -8613,6 +8786,11 @@ impl LayerStore {
             )?;
         } else {
             drop(temp_cleanup);
+            self.record_local_only_manifest(
+                sandbox_id,
+                checkpoint_id,
+                &manifest_digests(&manifest),
+            )?;
         }
         let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
         let manifest_started_at = Instant::now();
@@ -10077,12 +10255,18 @@ impl LayerStore {
         validate_component(checkpoint_id)?;
         self.release_migration_pin(sandbox_id, checkpoint_id)?;
         let wal_path = self.pending_upload_path(sandbox_id, checkpoint_id);
-        if let Ok(raw) = fs::read(&wal_path)
-            && let Ok(pending) = serde_json::from_slice::<PendingRemoteUpload>(&raw)
+        let pending_blobs = fs::read(&wal_path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<PendingRemoteUpload>(&raw).ok())
+            .map(|pending| pending.blobs);
+        if self
+            .remove_pending_remote_upload_checked(sandbox_id, checkpoint_id)
+            .unwrap_or(false)
+            && let Some(blobs) = pending_blobs
         {
-            self.unpin_upload_digests(&pending.blobs);
+            self.unpin_upload_digests(&blobs);
         }
-        let _ = self.remove_pending_remote_upload(sandbox_id, checkpoint_id);
+        self.clear_local_only_manifest(sandbox_id, checkpoint_id);
         match fs::remove_file(self.manifest_path(sandbox_id, checkpoint_id)) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -10122,6 +10306,21 @@ impl LayerStore {
         })?;
         let manifest: CheckpointManifest =
             serde_json::from_slice(&raw).map_err(StorageError::Json)?;
+        let mut raw_digests = BTreeSet::new();
+        if let Some(chunk_index) = &manifest.memory_chunk_index {
+            raw_digests.insert(chunk_index.chunked_blob.digest.clone());
+        }
+        let local_rootfs_index =
+            fs::read(self.rootfs_chunk_index_path(&manifest.base_layer.digest))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<RootfsChunkIndex>(&bytes).ok())
+                .filter(|idx| {
+                    idx.rootfs_digest == manifest.base_layer.digest
+                        && validate_rootfs_chunk_index(idx).is_ok()
+                });
+        if let Some(rootfs_idx) = &local_rootfs_index {
+            raw_digests.insert(rootfs_idx.chunk_index.chunked_blob.digest.clone());
+        }
         let mut uploads = Vec::new();
         for digest in manifest_digests(&manifest) {
             let source = self.object_path(&digest);
@@ -10129,16 +10328,32 @@ impl LayerStore {
                 return Err(StorageError::BlobNotFound(digest));
             }
             let bytes = fs::metadata(&source).map_err(StorageError::Io)?.len();
+            let raw_transport = raw_digests.contains(&digest);
             uploads.push(BlobUpload {
                 digest,
                 source,
                 bytes,
                 precompressed_source: None,
                 precompression_attempted: false,
-                raw_transport: false,
+                raw_transport,
             });
         }
         remote.publish_checkpoint(&manifest, &uploads)?;
+        if let Some(rootfs_idx) = local_rootfs_index
+            && remote.supports_range_fetch()
+        {
+            let chunked_digest = &rootfs_idx.chunk_index.chunked_blob.digest;
+            let chunked_path = self.object_path(chunked_digest);
+            if chunked_path.is_file() {
+                remote.publish_raw_blob(
+                    chunked_digest,
+                    &chunked_path,
+                    rootfs_idx.chunk_index.chunked_blob.bytes,
+                )?;
+                remote.publish_rootfs_chunk_index(&rootfs_idx)?;
+            }
+        }
+        self.clear_local_only_manifest(sandbox_id, checkpoint_id);
         Ok(true)
     }
 
@@ -10256,6 +10471,7 @@ impl LayerStore {
                 let _ = fs::remove_file(&path);
                 let _ =
                     fs::remove_file(self.manifest_path(&lease.sandbox_id, &lease.checkpoint_id));
+                self.clear_local_only_manifest(&lease.sandbox_id, &lease.checkpoint_id);
                 swept += 1;
             }
         }
@@ -10281,12 +10497,16 @@ impl LayerStore {
             remote.remove_manifest(sandbox_id, checkpoint_id)?;
         }
         let wal_path = self.pending_upload_path(sandbox_id, checkpoint_id);
-        if let Ok(raw) = fs::read(&wal_path)
-            && let Ok(pending) = serde_json::from_slice::<PendingRemoteUpload>(&raw)
+        let pending_blobs = fs::read(&wal_path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<PendingRemoteUpload>(&raw).ok())
+            .map(|pending| pending.blobs);
+        if self.remove_pending_remote_upload_checked(sandbox_id, checkpoint_id)?
+            && let Some(blobs) = pending_blobs
         {
-            self.unpin_upload_digests(&pending.blobs);
+            self.unpin_upload_digests(&blobs);
         }
-        let _ = self.remove_pending_remote_upload(sandbox_id, checkpoint_id);
+        self.clear_local_only_manifest(sandbox_id, checkpoint_id);
         // refs.json is a derived GC index rebuilt by `gc()` and explicit
         // `rebuild_refs()`, so avoid scanning all manifests/pins on remove.
         match fs::remove_file(self.manifest_path(sandbox_id, checkpoint_id)) {
@@ -10326,12 +10546,17 @@ impl LayerStore {
 
     fn pin_verified_unlocked(&self, owner: &str, digests: &[Digest]) -> Result<(), StorageError> {
         validate_component(owner)?;
+        let _pin_guard = self
+            .pin_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let path = self.pin_path(owner);
-        let mut pins = if path.is_file() {
-            serde_json::from_slice::<BTreeSet<Digest>>(&fs::read(&path).map_err(StorageError::Io)?)
-                .map_err(StorageError::Json)?
-        } else {
-            BTreeSet::new()
+        let mut pins = match fs::read(&path) {
+            Ok(bytes) => {
+                serde_json::from_slice::<BTreeSet<Digest>>(&bytes).map_err(StorageError::Json)?
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => BTreeSet::new(),
+            Err(error) => return Err(StorageError::Io(error)),
         };
         pins.extend(digests.iter().cloned());
         let encoded = serde_json::to_vec(&pins).map_err(StorageError::Json)?;
@@ -10354,6 +10579,10 @@ impl LayerStore {
 
     fn unpin_owner_unlocked(&self, owner: &str) -> Result<(), StorageError> {
         validate_component(owner)?;
+        let _pin_guard = self
+            .pin_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Defer rebuilding the derived `refs.json` GC index to `gc()` and
         // explicit `rebuild_refs()` calls so unpin stays O(1).
         match fs::remove_file(self.pin_path(owner)) {
@@ -10376,9 +10605,13 @@ impl LayerStore {
         self.ensure_layout()?;
         let mut refs = RefIndex::default();
         for path in self.manifest_paths()? {
+            let raw = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(StorageError::Io(error)),
+            };
             let manifest: CheckpointManifest =
-                serde_json::from_slice(&fs::read(path).map_err(StorageError::Io)?)
-                    .map_err(StorageError::Json)?;
+                serde_json::from_slice(&raw).map_err(StorageError::Json)?;
             for digest in manifest_digests(&manifest) {
                 *refs.blobs.entry(digest).or_default() += 1;
             }
@@ -10425,6 +10658,11 @@ impl LayerStore {
             serde_json::from_slice(&fs::read(self.refs_path()).map_err(StorageError::Io)?)
                 .map_err(StorageError::Json)?;
         let pinned = self.load_pinned_digests()?;
+        let template_protected = self
+            .template_protected_digests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let cutoff = now.checked_sub(self.config.gc_grace).unwrap_or(UNIX_EPOCH);
         let mut report = GcReport {
             scanned_blobs: 0,
@@ -10439,11 +10677,27 @@ impl LayerStore {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(StorageError::Io(error)),
             };
-            if refs.blobs.contains_key(&digest) || pinned.contains(&digest) || modified > cutoff {
+            if refs.blobs.contains_key(&digest)
+                || pinned.contains(&digest)
+                || template_protected.contains(&digest)
+                || modified > cutoff
+            {
                 report.retained_blobs += 1;
             } else {
+                // Re-check mtime right before unlink so a concurrent `commit_object`
+                // that resurrected this digest cannot have its blob deleted out from under it.
+                let fresh_modified =
+                    match fs::metadata(&object).and_then(|metadata| metadata.modified()) {
+                        Ok(fresh) => fresh,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                        Err(error) => return Err(StorageError::Io(error)),
+                    };
+                if fresh_modified > cutoff {
+                    report.retained_blobs += 1;
+                    continue;
+                }
                 self.invalidate_verified(&digest);
-                match fs::remove_file(object) {
+                match fs::remove_file(&object) {
                     Ok(()) => report.deleted_blobs += 1,
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => return Err(StorageError::Io(error)),
@@ -10622,9 +10876,20 @@ impl LayerStore {
     }
 
     fn commit_object(temp: &Path, object: &Path) -> Result<(), StorageError> {
-        if object.is_file() {
-            let _ = fs::remove_file(temp);
-            return Ok(());
+        match OpenOptions::new().write(true).open(object) {
+            Ok(existing) => {
+                // Refresh mtime on deduplication so concurrent lock-free `gc()`
+                // passes treat the resurrected blob as freshly written.
+                let _ = existing.set_modified(SystemTime::now());
+                let _ = fs::remove_file(temp);
+                return Ok(());
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) if object.is_file() => {
+                let _ = fs::remove_file(temp);
+                return Ok(());
+            }
+            Err(error) => return Err(StorageError::Io(error)),
         }
         let parent = object
             .parent()
@@ -10712,6 +10977,7 @@ impl LayerStore {
         Ok(pinned)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn enforce_cache_capacity(
         &self,
         tier: CacheTier,
@@ -10727,6 +10993,11 @@ impl LayerStore {
         let mut total = entries.iter().map(|entry| entry.bytes).sum::<u64>();
         if total > capacity {
             let pinned = self.load_pinned_digests()?;
+            let local_only_digests = if !demote_to_warm && self.has_remote() {
+                self.load_local_only_manifest_digests()
+            } else {
+                BTreeSet::new()
+            };
             let template_protected = self
                 .template_protected_digests
                 .lock()
@@ -10745,12 +11016,12 @@ impl LayerStore {
             entries.sort_by(|left, right| {
                 let left_class = (
                     is_protected(&left.digest),
-                    pinned.contains(&left.digest),
+                    pinned.contains(&left.digest) || local_only_digests.contains(&left.digest),
                     template_protected.contains(&left.digest),
                 );
                 let right_class = (
                     is_protected(&right.digest),
-                    pinned.contains(&right.digest),
+                    pinned.contains(&right.digest) || local_only_digests.contains(&right.digest),
                     template_protected.contains(&right.digest),
                 );
                 let class_order = left_class.cmp(&right_class);
@@ -10782,9 +11053,10 @@ impl LayerStore {
                     Err(error) => return Err(StorageError::Io(error)),
                 }
                 if !demote_to_warm
-                    && self.remote.is_some()
+                    && self.has_remote()
                     && !is_protected(&entry.digest)
                     && !pinned.contains(&entry.digest)
+                    && !local_only_digests.contains(&entry.digest)
                     && entry.modified <= in_flight_cutoff
                     && !self.cache_path(CacheTier::Hot, &entry.digest).is_file()
                 {
@@ -12303,9 +12575,16 @@ fn unix_now_ms() -> u64 {
     .unwrap_or(u64::MAX)
 }
 
+fn touch_object_mtime(object: &Path) {
+    if let Ok(existing) = OpenOptions::new().write(true).open(object) {
+        let _ = existing.set_modified(SystemTime::now());
+    }
+}
+
 struct GcGuard<'a> {
     in_process: &'a AtomicBool,
     marker_path: PathBuf,
+    token: String,
 }
 
 impl<'a> GcGuard<'a> {
@@ -12321,16 +12600,30 @@ impl<'a> GcGuard<'a> {
             return Err(StorageError::GcInProgress);
         }
         let marker_path = root.join("gc.active");
+        let token = format!(
+            "{}-{}-{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed),
+            unix_now_ms()
+        );
         for attempt in 0..2 {
             match OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&marker_path)
             {
-                Ok(_) => {
+                Ok(mut file) => {
+                    if let Err(error) = file.write_all(token.as_bytes()).and_then(|()| file.flush())
+                    {
+                        drop(file);
+                        let _ = fs::remove_file(&marker_path);
+                        in_process.store(false, Ordering::Release);
+                        return Err(StorageError::Io(error));
+                    }
                     return Ok(Self {
                         in_process,
                         marker_path,
+                        token,
                     });
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -12359,7 +12652,11 @@ impl<'a> GcGuard<'a> {
 
 impl Drop for GcGuard<'_> {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.marker_path);
+        if let Ok(contents) = fs::read(&self.marker_path)
+            && contents == self.token.as_bytes()
+        {
+            let _ = fs::remove_file(&self.marker_path);
+        }
         self.in_process.store(false, Ordering::Release);
     }
 }
@@ -19625,5 +19922,351 @@ mod tests {
         store3
             .abort_prepared_disk_restore(&prepared_lazy)
             .expect("abort lazy");
+    }
+
+    #[test]
+    fn commit_object_refreshes_mtime_and_gc_retains_template_protected_digests() {
+        let dir = TestDirectory::new("gc-mtime-template");
+        let store = LayerStore::with_config(
+            &dir.path,
+            LayerStoreConfig {
+                hot_cache_capacity_bytes: 1024 * 1024,
+                warm_cache_capacity_bytes: 1024 * 1024,
+                gc_grace: Duration::from_secs(60),
+            },
+        );
+        let blob1 = store.put_bytes(b"resurrected-blob").expect("put blob1");
+        let blob2 = store.put_bytes(b"template-blob").expect("put blob2");
+        store.mark_template_protected(std::slice::from_ref(&blob2.digest));
+
+        let old_time = SystemTime::now() - Duration::from_secs(3600);
+        for digest in [&blob1.digest, &blob2.digest] {
+            let f = OpenOptions::new()
+                .write(true)
+                .open(store.object_path(digest))
+                .expect("open cas object");
+            f.set_modified(old_time).expect("backdate mtime");
+        }
+
+        // Deduplicating an existing CAS object via `commit_object` refreshes its mtime.
+        let temp = dir.path.join("dup.tmp");
+        fs::write(&temp, b"resurrected-blob").expect("write temp");
+        LayerStore::commit_object(&temp, &store.object_path(&blob1.digest))
+            .expect("commit_object dedup");
+        assert!(!temp.exists());
+
+        let report = store.gc(SystemTime::now()).expect("gc");
+        assert_eq!(report.deleted_blobs, 0);
+        assert!(store.has_local_blob(&blob1.digest));
+        assert!(store.has_local_blob(&blob2.digest));
+    }
+
+    #[test]
+    fn enforce_cache_capacity_protects_readonly_peer_store_and_local_only_manifests() {
+        let dir = TestDirectory::new("cache-cap-protection");
+        let tiny_cfg = LayerStoreConfig {
+            hot_cache_capacity_bytes: 4096,
+            warm_cache_capacity_bytes: 4096,
+            gc_grace: Duration::from_secs(60),
+        };
+        let old_time = SystemTime::now() - Duration::from_secs(60);
+
+        // 1) Read-only PeerFallbackBackend (`remote = None`, `has_remote() == false`):
+        // warm cache eviction must NEVER delete canonical `objects/sha256/*`.
+        let peer_only: Arc<dyn ArtifactBackend> = Arc::new(PeerFallbackBackend::new(
+            None,
+            PeerHintDirectory::new(8),
+            PeerClientConfig::default(),
+        ));
+        let peer_store =
+            LayerStore::with_backend(dir.path.join("peer-node"), tiny_cfg.clone(), peer_only);
+        assert!(!peer_store.has_remote());
+        let first = peer_store
+            .put_bytes(&vec![0x11_u8; 3072])
+            .expect("put first");
+        let second = peer_store
+            .put_bytes(&vec![0x22_u8; 3072])
+            .expect("put second");
+        let warm_first = peer_store.cache_path(CacheTier::Warm, &first.digest);
+        if let Ok(f) = OpenOptions::new().write(true).open(&warm_first) {
+            let _ = f.set_modified(old_time);
+        }
+        let _third = peer_store
+            .put_bytes(&vec![0x33_u8; 3072])
+            .expect("put third");
+        assert!(
+            peer_store.has_local_blob(&first.digest),
+            "read-only peer backend must never delete canonical local CAS blobs"
+        );
+        assert!(peer_store.has_local_blob(&second.digest));
+
+        // 2) Writable remote backend with a `publish_remote = false` local-only checkpoint:
+        // cache eviction must never delete blobs owned by local-only manifests.
+        let remote_obj = FilesystemObjectStore::new(dir.path.join("remote-obj"));
+        let remote_backend: Arc<dyn ArtifactBackend> =
+            Arc::new(ObjectArtifactBackend::new(remote_obj));
+        let local_store =
+            LayerStore::with_backend(dir.path.join("local-only-node"), tiny_cfg, remote_backend);
+        let base_file = dir.path.join("base.ext4");
+        let rw_file = dir.path.join("rw.ext4");
+        let vm_file = dir.path.join("vm.snap");
+        let mem_file = dir.path.join("mem.bin");
+        fs::write(&base_file, vec![0x41_u8; 4096]).expect("base");
+        fs::write(&rw_file, vec![0x42_u8; 4096]).expect("rw");
+        fs::write(&vm_file, vec![0x43_u8; 4096]).expect("vm");
+        fs::write(&mem_file, vec![0x44_u8; 4096]).expect("mem");
+        let base = local_store
+            .put_file_local_only(&base_file)
+            .expect("put base");
+        let local_commit = local_store
+            .commit_checkpoint_local_only_with_compat(
+                "sb-local-only",
+                "cp-1",
+                &base.digest,
+                &rw_file,
+                &vm_file,
+                &mem_file,
+                None,
+            )
+            .expect("commit local only");
+
+        // Age warm cache entries past `in_flight_cutoff` and flood cache with remote blobs.
+        let warm_dir = dir.path.join("local-only-node/cache/warm/sha256");
+        for idx in 0..4_u8 {
+            let _ = local_store
+                .put_bytes(&vec![0x80 + idx; 4096])
+                .expect("put flood");
+            if let Ok(entries) = fs::read_dir(&warm_dir) {
+                for entry in entries.flatten() {
+                    if let Ok(f) = OpenOptions::new().write(true).open(entry.path()) {
+                        let _ = f.set_modified(old_time);
+                    }
+                }
+            }
+        }
+        for digest in manifest_digests(&local_commit.manifest) {
+            assert!(
+                local_store.has_local_blob(&digest),
+                "local-only checkpoint blob {digest} must survive cache eviction"
+            );
+        }
+    }
+
+    #[test]
+    fn compressed_stream_upload_propagates_producer_error_without_committing_empty_object() {
+        #[derive(Clone, Debug, Default)]
+        struct StreamingCaptureStore {
+            committed: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+        }
+
+        impl ObjectStore for StreamingCaptureStore {
+            fn contains(&self, key: &str) -> Result<bool, StorageError> {
+                Ok(self.committed.lock().expect("lock").contains_key(key))
+            }
+
+            fn put(&self, key: &str, source: &Path) -> Result<u64, StorageError> {
+                let bytes = fs::read(source).map_err(StorageError::Io)?;
+                let len = bytes.len() as u64;
+                self.committed
+                    .lock()
+                    .expect("lock")
+                    .insert(key.to_owned(), bytes);
+                Ok(len)
+            }
+
+            fn supports_streaming_put(&self) -> bool {
+                true
+            }
+
+            fn put_reader(
+                &self,
+                key: &str,
+                mut reader: Box<dyn Read + Send>,
+            ) -> Result<u64, StorageError> {
+                let mut out = Vec::new();
+                let n = io::copy(&mut reader, &mut out).map_err(StorageError::Io)?;
+                self.committed
+                    .lock()
+                    .expect("lock")
+                    .insert(key.to_owned(), out);
+                Ok(n)
+            }
+
+            fn get(&self, _key: &str, _destination: &Path) -> Result<u64, StorageError> {
+                Err(StorageError::ObjectNotFound("unsupported".into()))
+            }
+
+            fn delete(&self, _key: &str) -> Result<(), StorageError> {
+                Ok(())
+            }
+
+            fn list(&self, _prefix: &str) -> Result<Vec<String>, StorageError> {
+                Ok(Vec::new())
+            }
+        }
+
+        let dir = TestDirectory::new("compressed-stream-err");
+        let capture = StreamingCaptureStore::default();
+        let store = CompressedObjectStore::with_min_bytes_and_level(capture.clone(), 1, 1);
+        let missing = dir.path.join("does-not-exist.bin");
+        let err = store
+            .put_compressed_stream("zstd/blobs/sha256/missing", &missing)
+            .expect_err("missing source must error");
+        assert!(matches!(err, StorageError::Io(_)));
+        assert!(
+            capture.committed.lock().expect("lock").is_empty(),
+            "streaming sink must NOT observe clean EOF and commit a 0-byte corrupt object"
+        );
+    }
+
+    #[test]
+    fn publish_local_checkpoint_to_remote_uploads_chunked_memory_raw_under_compressed_store() {
+        let dir = TestDirectory::new("publish-local-raw-chunk");
+        let fs_store = FilesystemObjectStore::new(dir.path.join("remote"));
+        let compressed = CompressedObjectStore::with_min_bytes_and_level(fs_store, 1, 1);
+        let remote: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(compressed));
+        let store = LayerStore::with_backend(
+            dir.path.join("local"),
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        )
+        .with_chunked_lazy_memory(true);
+
+        let base_file = dir.path.join("base.ext4");
+        let rw_file = dir.path.join("rw.ext4");
+        let vm_file = dir.path.join("vm.snap");
+        let mem_file = dir.path.join("mem.bin");
+        fs::write(&base_file, vec![0x11_u8; 8192]).expect("base");
+        fs::write(&rw_file, vec![0x22_u8; 8192]).expect("rw");
+        fs::write(&vm_file, b"vmstate-bytes").expect("vm");
+        let mut mem_bytes = vec![0_u8; 64 * 1024];
+        mem_bytes[0..256].fill(0xCD);
+        fs::write(&mem_file, &mem_bytes).expect("mem");
+
+        let base = store.put_file_local_only(&base_file).expect("put base");
+        let manifest = store
+            .commit_checkpoint_with_options(
+                "sb-promote",
+                "cp-1",
+                &base.digest,
+                &rw_file,
+                &vm_file,
+                &mem_file,
+                None,
+                false,
+            )
+            .expect("commit local only");
+        let chunk_idx = manifest
+            .memory_chunk_index
+            .as_ref()
+            .expect("memory chunk index built");
+
+        assert!(
+            store
+                .publish_local_checkpoint_to_remote("sb-promote", "cp-1")
+                .expect("promote to remote")
+        );
+        // Range-GET on the chunked memory blob MUST succeed under CompressedObjectStore
+        // (proving it was uploaded with `raw_transport: true`).
+        let range_len = chunk_idx.chunked_blob.bytes.min(16);
+        assert!(range_len > 0);
+        let range = remote
+            .fetch_blob_range(&chunk_idx.chunked_blob.digest, 0, range_len)
+            .expect("range get raw chunked blob");
+        assert_eq!(range.len() as u64, range_len);
+    }
+
+    #[test]
+    fn gc_guard_token_prevents_deleting_another_owners_lockfile() {
+        let dir = TestDirectory::new("gc-guard-token");
+        let flag = AtomicBool::new(false);
+        let guard =
+            GcGuard::try_acquire(&flag, &dir.path, Duration::from_secs(60)).expect("acquire");
+        let marker = dir.path.join("gc.active");
+        assert!(marker.is_file());
+        // Simulate another live process taking over the lockfile with its own token.
+        fs::write(&marker, b"other-live-owner-token").expect("overwrite token");
+        drop(guard);
+        assert_eq!(
+            fs::read(&marker).expect("lockfile preserved"),
+            b"other-live-owner-token"
+        );
+    }
+
+    #[test]
+    fn concurrent_pin_calls_for_same_owner_preserve_all_digests() {
+        let dir = TestDirectory::new("concurrent-pin-rmw");
+        let store = LayerStore::new(&dir.path);
+        let digests: Vec<Digest> = (0..16_u8)
+            .map(|i| store.put_bytes(&[i; 64]).expect("put").digest)
+            .collect();
+
+        let mut handles = Vec::new();
+        for chunk in digests.chunks(2) {
+            let s = store.clone();
+            let pair = chunk.to_vec();
+            handles.push(thread::spawn(move || {
+                for digest in pair {
+                    s.pin("shared-owner", &digest).expect("pin");
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("join");
+        }
+        let persisted: BTreeSet<Digest> =
+            serde_json::from_slice(&fs::read(store.pin_path("shared-owner")).expect("read pins"))
+                .expect("parse pins");
+        for digest in &digests {
+            assert!(
+                persisted.contains(digest),
+                "concurrent pin lost digest {digest}"
+            );
+        }
+    }
+
+    #[test]
+    fn object_artifact_backend_cleans_up_staging_lease_on_failed_publish() {
+        let dir = TestDirectory::new("staging-lease-cleanup");
+        let obj = FilesystemObjectStore::new(dir.path.join("remote"));
+        let backend = ObjectArtifactBackend::new(obj);
+        let dummy = BlobRef {
+            digest: Digest::from_bytes(b"dummy"),
+            bytes: 5,
+        };
+        let manifest = CheckpointManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            sandbox_id: "sb-fail".to_owned(),
+            checkpoint_id: "cp-fail".to_owned(),
+            base_layer: dummy.clone(),
+            writable_layer: dummy.clone(),
+            writable_delta: None,
+            vm_state: dummy.clone(),
+            memory: dummy.clone(),
+            memory_chunk_index: None,
+            memory_layers: Vec::new(),
+            runtime_compat: None,
+            created_at_unix_ms: 1,
+        };
+        let missing_upload = BlobUpload {
+            digest: dummy.digest,
+            source: dir.path.join("missing.bin"),
+            bytes: 5,
+            precompressed_source: None,
+            precompression_attempted: false,
+            raw_transport: false,
+        };
+        assert!(
+            backend
+                .publish_checkpoint(&manifest, &[missing_upload])
+                .is_err()
+        );
+        assert!(
+            backend
+                .list_pending_manifests()
+                .expect("list pending")
+                .is_empty(),
+            "failed publish_checkpoint must clean up remote staging lease"
+        );
     }
 }

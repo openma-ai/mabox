@@ -230,13 +230,18 @@ struct IdlePoolEntry<S> {
     parked_at: Instant,
 }
 
+struct PoolInner<S> {
+    buckets: HashMap<TenantPoolKey, VecDeque<IdlePoolEntry<S>>>,
+    draining: HashSet<String>,
+}
+
 /// Generic upstream Keep-Alive connection pool keyed strictly by
 /// [`TenantPoolKey`] (`(tenant, revision_id, sandbox_id)`), with instant
 /// per-sandbox eviction on `FRAME_REPLICA_DRAINING`.
 pub struct TenantKeepAlivePool<S> {
     max_idle_per_key: usize,
     idle_timeout: Duration,
-    buckets: Mutex<HashMap<TenantPoolKey, VecDeque<IdlePoolEntry<S>>>>,
+    inner: Mutex<PoolInner<S>>,
 }
 
 impl<S> Default for TenantKeepAlivePool<S> {
@@ -252,33 +257,43 @@ impl<S> TenantKeepAlivePool<S> {
         Self {
             max_idle_per_key: max_idle_per_key.max(1),
             idle_timeout,
-            buckets: Mutex::new(HashMap::new()),
+            inner: Mutex::new(PoolInner {
+                buckets: HashMap::new(),
+                draining: HashSet::new(),
+            }),
         }
     }
 
     /// Checks out a fresh idle connection matching the exact `(tenant, revision_id, sandbox_id)`.
     #[must_use]
     pub fn checkout(&self, key: &TenantPoolKey) -> Option<S> {
-        let mut guard = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
-        let queue = guard.get_mut(key)?;
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.draining.contains(&key.sandbox_id) {
+            return None;
+        }
+        let queue = guard.buckets.get_mut(key)?;
         let now = Instant::now();
         while let Some(entry) = queue.pop_back() {
             if now.duration_since(entry.parked_at) <= self.idle_timeout {
                 if queue.is_empty() {
-                    guard.remove(key);
+                    guard.buckets.remove(key);
                 }
                 return Some(entry.stream);
             }
         }
-        guard.remove(key);
+        guard.buckets.remove(key);
         None
     }
 
     /// Returns a healthy Keep-Alive connection to its tenant-scoped bucket.
-    /// Drops the oldest idle connection when the per-replica cap is exceeded.
+    /// Drops the stream immediately if the replica is draining, or drops the
+    /// oldest idle connection when the per-replica cap is exceeded.
     pub fn checkin(&self, key: TenantPoolKey, stream: S) {
-        let mut guard = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
-        let queue = guard.entry(key).or_default();
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.draining.contains(&key.sandbox_id) {
+            return;
+        }
+        let queue = guard.buckets.entry(key).or_default();
         while queue.len() >= self.max_idle_per_key {
             queue.pop_front();
         }
@@ -288,12 +303,35 @@ impl<S> TenantKeepAlivePool<S> {
         });
     }
 
+    /// Marks `sandbox_id` draining (rejecting any subsequent checkins/checkouts)
+    /// and immediately evicts all currently parked idle connections for it.
+    pub fn mark_draining(&self, sandbox_id: &str) -> usize {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.draining.insert(sandbox_id.to_owned());
+        let mut evicted = 0_usize;
+        guard.buckets.retain(|key, queue| {
+            if key.sandbox_id == sandbox_id {
+                evicted = evicted.saturating_add(queue.len());
+                false
+            } else {
+                true
+            }
+        });
+        evicted
+    }
+
+    /// Clears a draining mark on `sandbox_id`.
+    pub fn clear_draining(&self, sandbox_id: &str) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.draining.remove(sandbox_id);
+    }
+
     /// Immediately evicts and drops all idle connections belonging to `sandbox_id`
     /// (called upon receiving `FRAME_REPLICA_DRAINING` from a worker).
     pub fn evict_sandbox(&self, sandbox_id: &str) -> usize {
-        let mut guard = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let mut evicted = 0_usize;
-        guard.retain(|key, queue| {
+        guard.buckets.retain(|key, queue| {
             if key.sandbox_id == sandbox_id {
                 evicted = evicted.saturating_add(queue.len());
                 false
@@ -307,8 +345,8 @@ impl<S> TenantKeepAlivePool<S> {
     /// Total number of currently parked idle connections across all tenants.
     #[must_use]
     pub fn idle_count(&self) -> usize {
-        let guard = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.values().map(VecDeque::len).sum()
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.buckets.values().map(VecDeque::len).sum()
     }
 }
 
@@ -386,7 +424,7 @@ impl ServiceRouter {
         self.draining
             .pin()
             .insert(sandbox_id.to_owned(), Instant::now());
-        self.pool.evict_sandbox(sandbox_id)
+        self.pool.mark_draining(sandbox_id)
     }
 
     /// Returns `true` if `sandbox_id` was marked draining locally.
@@ -398,6 +436,7 @@ impl ServiceRouter {
     /// Clears a drain mark for `sandbox_id`.
     pub fn clear_replica_draining(&self, sandbox_id: &str) {
         self.draining.pin().remove(sandbox_id);
+        self.pool.clear_draining(sandbox_id);
     }
 
     /// Returns current local in-flight request count for `sandbox_id`.
@@ -446,40 +485,66 @@ impl ServiceRouter {
 
         // Pick the best candidate using P2C when >2 replicas exist, or exact
         // Least-Inflight when <=2 replicas exist, preferring replicas under soft_cap.
-        let mut under_soft: Vec<(&ServiceReplicaTarget, u32)> = Vec::new();
-        let mut under_hard: Vec<(&ServiceReplicaTarget, u32)> = Vec::new();
-        for rep in candidates {
-            let load = self.replica_inflight(&rep.sandbox_id);
-            if load < soft_cap && load < hard_cap {
-                under_soft.push((rep, load));
-            } else if load < hard_cap {
-                under_hard.push((rep, load));
+        // Reserve the concurrency slot via CAS so concurrent callers can NEVER
+        // overshoot `hard_cap`.
+        let mut saturated: HashSet<&str> = HashSet::new();
+        loop {
+            let mut under_soft: Vec<(&ServiceReplicaTarget, u32)> = Vec::new();
+            let mut under_hard: Vec<(&ServiceReplicaTarget, u32)> = Vec::new();
+            for &rep in &candidates {
+                if saturated.contains(rep.sandbox_id.as_str()) {
+                    continue;
+                }
+                let load = self.replica_inflight(&rep.sandbox_id);
+                if load < soft_cap && load < hard_cap {
+                    under_soft.push((rep, load));
+                } else if load < hard_cap {
+                    under_hard.push((rep, load));
+                }
             }
-        }
 
-        let chosen = if !under_soft.is_empty() {
-            self.pick_p2c(&under_soft)
-        } else if !under_hard.is_empty() {
-            self.pick_p2c(&under_hard)
-        } else {
-            return ReplicaSelectionOutcome::NeedScaleUp {
-                revision_id: revision.revision_id.clone(),
-                reason: ScaleUpReason::AllReplicasSaturated,
+            let chosen = if !under_soft.is_empty() {
+                self.pick_p2c(&under_soft)
+            } else if !under_hard.is_empty() {
+                self.pick_p2c(&under_hard)
+            } else {
+                return ReplicaSelectionOutcome::NeedScaleUp {
+                    revision_id: revision.revision_id.clone(),
+                    reason: ScaleUpReason::AllReplicasSaturated,
+                };
             };
-        };
 
-        let counter = self
-            .inflight
-            .pin()
-            .get_or_insert_with(chosen.sandbox_id.clone(), || Arc::new(AtomicU32::new(0)))
-            .clone();
-        counter.fetch_add(1, Ordering::AcqRel);
+            let counter = self
+                .inflight
+                .pin()
+                .get_or_insert_with(chosen.sandbox_id.clone(), || Arc::new(AtomicU32::new(0)))
+                .clone();
 
-        ReplicaSelectionOutcome::Selected {
-            replica: chosen.clone(),
-            lease: ReplicaLeaseGuard { counter },
-            guest_port: revision.port,
-            hard_concurrency: hard_cap,
+            let mut acquired = false;
+            let mut cur = counter.load(Ordering::Acquire);
+            while cur < hard_cap {
+                match counter.compare_exchange_weak(
+                    cur,
+                    cur + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        acquired = true;
+                        break;
+                    }
+                    Err(actual) => cur = actual,
+                }
+            }
+            if acquired {
+                return ReplicaSelectionOutcome::Selected {
+                    replica: chosen.clone(),
+                    lease: ReplicaLeaseGuard { counter },
+                    guest_port: revision.port,
+                    hard_concurrency: hard_cap,
+                };
+            }
+            saturated.insert(chosen.sandbox_id.as_str());
         }
     }
 
@@ -796,5 +861,71 @@ mod tests {
         let _ = shutdown_tx.send(true);
         edge_task.abort();
         worker_task.abort();
+    }
+
+    #[test]
+    fn select_replica_cas_never_overshoots_hard_cap_and_rejects_draining_checkin() {
+        let router = Arc::new(ServiceRouter::default());
+        let revision = Arc::new(ServiceRevisionTarget {
+            revision_id: "rev-cas".to_owned(),
+            port: 8080,
+            target_concurrency: 2,
+            hard_concurrency: 3,
+            min_replicas: 1,
+            max_replicas: 1,
+            cold_start_timeout_ms: 5_000,
+            request_timeout_ms: 5_000,
+            replicas: vec![ServiceReplicaTarget {
+                sandbox_id: "sb-cas-1".to_owned(),
+                node_id: Some("worker-1".to_owned()),
+                isolation_class: "micro_vm".to_owned(),
+                health_state: "ready".to_owned(),
+                last_active_unix_ms: 1_000,
+            }],
+        });
+
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let r = Arc::clone(&router);
+            let rev = Arc::clone(&revision);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let excluded: HashSet<String> = HashSet::new();
+                let outcome = r.select_replica(&rev, 1, &excluded);
+                // Hold the lease briefly while other threads race.
+                std::thread::sleep(Duration::from_millis(20));
+                assert!(
+                    r.replica_inflight("sb-cas-1") <= 3,
+                    "inflight must never exceed hard_cap"
+                );
+                matches!(outcome, ReplicaSelectionOutcome::Selected { .. })
+            }));
+        }
+        let selected_count = handles
+            .into_iter()
+            .map(|h| h.join().expect("thread join"))
+            .filter(|ok| *ok)
+            .count();
+        assert_eq!(selected_count, 3);
+        assert_eq!(router.replica_inflight("sb-cas-1"), 0);
+
+        // Draining replica rejects pool checkin immediately.
+        let pool: TenantKeepAlivePool<u32> = TenantKeepAlivePool::new(4, Duration::from_secs(30));
+        let key = TenantPoolKey::new("acme", "rev-cas", "sb-drain-1");
+        pool.checkin(key.clone(), 1);
+        assert_eq!(pool.idle_count(), 1);
+        assert_eq!(pool.mark_draining("sb-drain-1"), 1);
+        pool.checkin(key.clone(), 2);
+        assert_eq!(
+            pool.idle_count(),
+            0,
+            "checkin for draining replica must be dropped"
+        );
+        assert_eq!(pool.checkout(&key), None);
+        pool.clear_draining("sb-drain-1");
+        pool.checkin(key.clone(), 3);
+        assert_eq!(pool.checkout(&key), Some(3));
     }
 }

@@ -25,6 +25,7 @@ use std::fs;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -51,6 +52,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 
 const LOCAL_LONG_POLL_WAIT_MS: u64 = 1_500;
+static METADATA_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Default local CPU oversubscription multiplier (maximizes local sandbox density).
 pub const DEFAULT_LOCAL_CPU_OVERCOMMIT: f64 = 8.0;
@@ -587,6 +589,12 @@ pub async fn start_dev_server(
         .resolve(&host_report, false)
         .map_err(|error| io::Error::new(io::ErrorKind::Unsupported, error))?;
 
+    // Bind the HTTP listener BEFORE opening state stores or cleaning up orphan
+    // runtimes so a second `mabox dev` instance fails fast with `AddrInUse`
+    // instead of terminating live sandboxes owned by the first instance.
+    let listener = TcpListener::bind(&options.addr).await?;
+    let local_addr = listener.local_addr()?;
+
     fs::create_dir_all(&options.state_dir)?;
     let console_dir = options
         .console_dir
@@ -742,9 +750,6 @@ pub async fn start_dev_server(
     }
     let shards = Arc::new(shard_vec);
 
-    let listener = TcpListener::bind(&options.addr).await?;
-    let local_addr = listener.local_addr()?;
-
     let meta = LocalNodeMetadata {
         endpoint: format!("http://{local_addr}"),
         node_id: options.node_id.clone(),
@@ -752,9 +757,7 @@ pub async fn start_dev_server(
         store: options.store,
         container_engine: container_engine_name.clone(),
     };
-    if let Ok(encoded) = serde_json::to_vec_pretty(&meta) {
-        let _ = fs::write(options.state_dir.join("local-node.json"), encoded);
-    }
+    let _ = write_local_node_metadata_atomic(&options.state_dir, &meta);
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -876,8 +879,26 @@ pub async fn run_dev_foreground(
     Ok(())
 }
 
-/// Polls embedded control state until zero non-`Stopped` sandboxes remain and
-/// no new control operations arrive for `idle_duration`.
+fn write_local_node_metadata_atomic(state_dir: &Path, meta: &LocalNodeMetadata) -> io::Result<()> {
+    let encoded = serde_json::to_vec_pretty(meta).map_err(io::Error::other)?;
+    let dest = state_dir.join("local-node.json");
+    let seq = METADATA_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = state_dir.join(format!("local-node.json.tmp.{}.{seq}", std::process::id()));
+    fs::write(&tmp, encoded)?;
+    if let Err(err) = fs::rename(&tmp, &dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn is_sandbox_idle_state(observed: Option<&str>) -> bool {
+    matches!(observed, Some("Stopped" | "Failed" | "Paused"))
+}
+
+/// Polls embedded control state until zero active sandboxes remain (treating
+/// `Stopped`, `Failed`, and `Paused` as idle) and no new control operations
+/// arrive for `idle_duration`.
 pub async fn wait_for_auto_exit_idle(server: Arc<ControlServer>, idle_duration: Duration) {
     let poll_interval = if idle_duration <= Duration::from_secs(2) {
         Duration::from_millis(50)
@@ -895,7 +916,7 @@ pub async fn wait_for_auto_exit_idle(server: Arc<ControlServer>, idle_duration: 
         };
         let active_sandboxes = state["sandboxes"].as_array().map_or(0, |list| {
             list.iter()
-                .filter(|sb| sb["observed"].as_str() != Some("Stopped"))
+                .filter(|sb| !is_sandbox_idle_state(sb["observed"].as_str()))
                 .count()
         });
         let ops_count = state["operations"].as_array().map_or(0, Vec::len);
@@ -2107,5 +2128,66 @@ mod tests {
         );
 
         running.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn start_dev_server_fails_fast_when_port_is_in_use_without_touching_state_dir() {
+        let occupied = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind occupied port");
+        let addr = occupied.local_addr().expect("local addr");
+
+        let parent = TempDir::new("port-in-use");
+        let missing_state_dir = parent.0.join("must-not-be-created");
+        let opts = DevServerOptions::local_defaults(
+            addr.to_string(),
+            missing_state_dir.clone(),
+            "dup-dev-node".to_owned(),
+            RuntimeSelection::InMemory,
+            LocalStoreKind::Sqlite,
+        );
+        let Err(err) = start_dev_server(opts).await else {
+            panic!("second server binding occupied port must fail");
+        };
+        assert!(
+            err.downcast_ref::<io::Error>()
+                .is_some_and(|io_err| io_err.kind() == io::ErrorKind::AddrInUse),
+            "expected AddrInUse, got: {err}"
+        );
+        assert!(
+            !missing_state_dir.exists(),
+            "state dir must not be initialized or orphans cleaned when bind fails"
+        );
+        drop(occupied);
+    }
+
+    #[test]
+    fn auto_exit_idle_state_classification_and_atomic_metadata_write() {
+        assert!(is_sandbox_idle_state(Some("Stopped")));
+        assert!(is_sandbox_idle_state(Some("Failed")));
+        assert!(is_sandbox_idle_state(Some("Paused")));
+        assert!(!is_sandbox_idle_state(Some("Running")));
+        assert!(!is_sandbox_idle_state(Some("Creating")));
+        assert!(!is_sandbox_idle_state(Some("Stopping")));
+        assert!(!is_sandbox_idle_state(None));
+
+        let dir = TempDir::new("atomic-meta");
+        let meta = LocalNodeMetadata {
+            endpoint: "http://127.0.0.1:8080".to_owned(),
+            node_id: "node-atomic".to_owned(),
+            runtime: RuntimeBackendKind::InMemory,
+            store: LocalStoreKind::Sqlite,
+            container_engine: None,
+        };
+        write_local_node_metadata_atomic(&dir.0, &meta).expect("write atomic meta");
+        let read_back = read_local_node_metadata(&dir.0).expect("read back meta");
+        assert_eq!(read_back.endpoint, meta.endpoint);
+        assert_eq!(read_back.node_id, meta.node_id);
+        let leftovers: Vec<_> = fs::read_dir(&dir.0)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "no temp files should remain");
     }
 }

@@ -170,6 +170,9 @@ pub struct GVisorRuntimeConfig {
     pub profiles: ProfileCatalog,
     /// Optional host-managed VFS manager for zero-credential `ObjectStore` mounts.
     pub vfs_manager: Option<Arc<SandboxVfsManager>>,
+    /// Optional shared node-wide physical GPU allocation set so sharded
+    /// [`GVisorRuntime`] instances never double-allocate the same physical GPU.
+    pub shared_allocated_gpus: Option<Arc<Mutex<BTreeSet<String>>>>,
 }
 
 impl GVisorRuntimeConfig {
@@ -200,6 +203,7 @@ impl GVisorRuntimeConfig {
             startup_timeout: Duration::from_secs(10),
             profiles: ProfileCatalog::builtin(),
             vfs_manager: None,
+            shared_allocated_gpus: None,
         }
     }
 
@@ -207,6 +211,16 @@ impl GVisorRuntimeConfig {
     #[must_use]
     pub fn with_vfs_manager(mut self, manager: Arc<SandboxVfsManager>) -> Self {
         self.vfs_manager = Some(manager);
+        self
+    }
+
+    /// Attaches a node-wide shared physical GPU allocator across worker shards.
+    #[must_use]
+    pub fn with_shared_gpu_allocator(
+        mut self,
+        allocated_gpus: Arc<Mutex<BTreeSet<String>>>,
+    ) -> Self {
+        self.shared_allocated_gpus = Some(allocated_gpus);
         self
     }
 
@@ -1250,7 +1264,7 @@ pub struct GVisorRuntime {
     sandboxes: HashMap<SandboxId, GVisorRecord>,
     used_cpu_millicores: u64,
     used_memory_mib: u64,
-    allocated_gpu_devices: BTreeSet<String>,
+    allocated_gpu_devices: Arc<Mutex<BTreeSet<String>>>,
     last_telemetry: HashMap<SandboxId, SandboxTelemetrySnapshot>,
 }
 
@@ -1259,13 +1273,17 @@ impl GVisorRuntime {
     #[must_use]
     pub fn new(config: GVisorRuntimeConfig) -> Self {
         let storage = LayerStore::open_local_fs(config.state_dir.join("storage"));
+        let allocated_gpu_devices = config
+            .shared_allocated_gpus
+            .clone()
+            .unwrap_or_else(|| Arc::new(Mutex::new(BTreeSet::new())));
         Self {
             config,
             storage,
             sandboxes: HashMap::new(),
             used_cpu_millicores: 0,
             used_memory_mib: 0,
-            allocated_gpu_devices: BTreeSet::new(),
+            allocated_gpu_devices,
             last_telemetry: HashMap::new(),
         }
     }
@@ -1286,13 +1304,25 @@ impl GVisorRuntime {
     #[must_use]
     pub fn available_gpus(&self) -> u32 {
         let total = u32::try_from(self.config.effective_gpu_devices().len()).unwrap_or(u32::MAX);
-        let used = u32::try_from(self.allocated_gpu_devices.len()).unwrap_or(u32::MAX);
+        let used = u32::try_from(
+            self.allocated_gpu_devices
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len(),
+        )
+        .unwrap_or(u32::MAX);
         total.saturating_sub(used)
     }
 
     /// Takes and clears the most recent lifecycle metering telemetry for `id`.
     pub fn take_last_telemetry(&mut self, id: &SandboxId) -> Option<SandboxTelemetrySnapshot> {
         self.last_telemetry.remove(id)
+    }
+
+    /// Returns the host-side `rootfs/` directory for a running sandbox, if tracked.
+    #[must_use]
+    pub fn sandbox_rootfs_dir(&self, id: &SandboxId) -> Option<PathBuf> {
+        self.sandboxes.get(id).map(|rec| rec.rootfs_dir.clone())
     }
 
     /// Returns a lock-free [`GVisorExecHandle`] for concurrent `exec` and
@@ -1372,6 +1402,7 @@ impl GVisorRuntime {
             .join(checkpoint_id)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn prepare_bundle(
         &self,
         id: &SandboxId,
@@ -1464,9 +1495,17 @@ impl GVisorRuntime {
             &extra_vfs_binds,
         );
         let rendered = serde_json::to_vec_pretty(&spec_json).map_err(|err| {
+            if let Some(vfs_mgr) = &self.config.vfs_manager {
+                vfs_mgr.teardown_sandbox(id.as_str(), None);
+            }
             GVisorRuntimeError::InvalidBundle(format!("failed to serialize OCI config.json: {err}"))
         })?;
-        fs::write(bundle_dir.join("config.json"), rendered)?;
+        if let Err(err) = fs::write(bundle_dir.join("config.json"), rendered) {
+            if let Some(vfs_mgr) = &self.config.vfs_manager {
+                vfs_mgr.teardown_sandbox(id.as_str(), None);
+            }
+            return Err(GVisorRuntimeError::Io(err));
+        }
         Ok((bundle_dir, rootfs_dir, true))
     }
 
@@ -1520,9 +1559,13 @@ impl GVisorRuntime {
                 });
             }
             let pool = self.config.effective_gpu_devices();
+            let mut gpu_guard = self
+                .allocated_gpu_devices
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let free: Vec<String> = pool
                 .into_iter()
-                .filter(|dev| !self.allocated_gpu_devices.contains(dev))
+                .filter(|dev| !gpu_guard.contains(dev))
                 .collect();
             let available_gpus = u32::try_from(free.len()).unwrap_or(u32::MAX);
             if available_gpus < requested_gpus {
@@ -1535,7 +1578,7 @@ impl GVisorRuntime {
             let take_count = usize::try_from(requested_gpus).unwrap_or(0);
             allocated_gpus.extend(free.into_iter().take(take_count));
             for dev in &allocated_gpus {
-                self.allocated_gpu_devices.insert(dev.clone());
+                gpu_guard.insert(dev.clone());
             }
         }
 
@@ -1547,8 +1590,14 @@ impl GVisorRuntime {
     fn release_resources(&mut self, cpu_millicores: u64, memory_mib: u64, gpus: &[String]) {
         self.used_cpu_millicores = self.used_cpu_millicores.saturating_sub(cpu_millicores);
         self.used_memory_mib = self.used_memory_mib.saturating_sub(memory_mib);
-        for dev in gpus {
-            self.allocated_gpu_devices.remove(dev);
+        if !gpus.is_empty() {
+            let mut gpu_guard = self
+                .allocated_gpu_devices
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for dev in gpus {
+                gpu_guard.remove(dev);
+            }
         }
     }
 
@@ -1646,6 +1695,9 @@ impl RuntimeControl for GVisorRuntime {
             .arg(id.as_str());
         let log_path = bundle_dir.join("runtime.log");
         if let Err(error) = Self::run_detached_command("launch", command, &log_path) {
+            if let Some(vfs_mgr) = &self.config.vfs_manager {
+                vfs_mgr.teardown_sandbox(id.as_str(), None);
+            }
             self.release_resources(cpu_millicores, memory_mib, &allocated_gpus);
             if owns_bundle {
                 let _ = fs::remove_dir_all(&bundle_dir);
@@ -1795,55 +1847,58 @@ impl RuntimeControl for GVisorRuntime {
         let (cpu_millicores, reserved_mem, allocated_gpus) =
             self.reserve_with_policy(&synthetic_spec, &effective_policy)?;
         let bundle_dir = self.config.state_dir.join("bundles").join(id.as_str());
-        if bundle_dir.exists() {
-            fs::remove_dir_all(&bundle_dir)?;
-        }
         let rootfs_dir = bundle_dir.join("rootfs");
-        fs::create_dir_all(&rootfs_dir)?;
-
-        if meta.has_rootfs_archive {
-            let tar_file = fs::File::open(cp_dir.join("rootfs.tar"))?;
-            let mut archive = tar::Archive::new(tar_file);
-            if let Err(err) = archive.unpack(&rootfs_dir) {
-                self.release_resources(cpu_millicores, reserved_mem, &allocated_gpus);
-                let _ = fs::remove_dir_all(&bundle_dir);
-                return Err(GVisorRuntimeError::Io(err));
-            }
-        }
-        let spec_json = build_oci_runtime_spec_json(
-            id.as_str(),
-            &synthetic_spec,
-            &effective_policy,
-            &allocated_gpus,
-            self.config.network_mode,
-            self.config.pids_limit,
-        );
-        let rendered = serde_json::to_vec_pretty(&spec_json).map_err(|err| {
-            GVisorRuntimeError::InvalidBundle(format!("failed to encode OCI config.json: {err}"))
-        })?;
-        fs::write(bundle_dir.join("config.json"), rendered)?;
-
         let nvproxy_enabled = self.config.nvproxy || !allocated_gpus.is_empty();
-        let mut command = self.command(nvproxy_enabled);
-        if meta.has_runsc_image {
-            command
-                .arg("restore")
-                .arg("--detach")
-                .arg("--image-path")
-                .arg(cp_dir.join("runsc-image").as_os_str())
-                .arg("--bundle")
-                .arg(bundle_dir.as_os_str())
-                .arg(id.as_str());
-        } else {
-            command
-                .arg("run")
-                .arg("--detach")
-                .arg("--bundle")
-                .arg(bundle_dir.as_os_str())
-                .arg(id.as_str());
-        }
-        let log_path = bundle_dir.join("runtime.log");
-        if let Err(err) = Self::run_detached_command("restore", command, &log_path) {
+
+        let restore_res: Result<(), GVisorRuntimeError> = (|| {
+            if bundle_dir.exists() {
+                fs::remove_dir_all(&bundle_dir)?;
+            }
+            fs::create_dir_all(&rootfs_dir)?;
+
+            if meta.has_rootfs_archive {
+                let tar_file = fs::File::open(cp_dir.join("rootfs.tar"))?;
+                let mut archive = tar::Archive::new(tar_file);
+                archive.unpack(&rootfs_dir)?;
+            }
+            let spec_json = build_oci_runtime_spec_json(
+                id.as_str(),
+                &synthetic_spec,
+                &effective_policy,
+                &allocated_gpus,
+                self.config.network_mode,
+                self.config.pids_limit,
+            );
+            let rendered = serde_json::to_vec_pretty(&spec_json).map_err(|err| {
+                GVisorRuntimeError::InvalidBundle(format!(
+                    "failed to encode OCI config.json: {err}"
+                ))
+            })?;
+            fs::write(bundle_dir.join("config.json"), rendered)?;
+
+            let mut command = self.command(nvproxy_enabled);
+            if meta.has_runsc_image {
+                command
+                    .arg("restore")
+                    .arg("--detach")
+                    .arg("--image-path")
+                    .arg(cp_dir.join("runsc-image").as_os_str())
+                    .arg("--bundle")
+                    .arg(bundle_dir.as_os_str())
+                    .arg(id.as_str());
+            } else {
+                command
+                    .arg("run")
+                    .arg("--detach")
+                    .arg("--bundle")
+                    .arg(bundle_dir.as_os_str())
+                    .arg(id.as_str());
+            }
+            let log_path = bundle_dir.join("runtime.log");
+            Self::run_detached_command("restore", command, &log_path)
+        })();
+
+        if let Err(err) = restore_res {
             self.release_resources(cpu_millicores, reserved_mem, &allocated_gpus);
             let _ = fs::remove_dir_all(&bundle_dir);
             return Err(err);
@@ -1878,16 +1933,14 @@ impl RuntimeControl for GVisorRuntime {
     fn destroy(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
         let record = self
             .sandboxes
-            .get(id)
-            .cloned()
+            .remove(id)
             .ok_or_else(|| GVisorRuntimeError::NotFound(id.clone()))?;
         let mut kill = self.command(record.nvproxy_enabled);
         kill.arg("kill").arg(id.as_str()).arg("KILL");
         let _ = kill.output();
         let mut delete = self.command(record.nvproxy_enabled);
         delete.arg("delete").arg("--force").arg(id.as_str());
-        Self::run_command("delete", delete)?;
-        self.sandboxes.remove(id);
+        let delete_res = Self::run_command("delete", delete);
         if let Some(vfs_mgr) = &self.config.vfs_manager {
             vfs_mgr.teardown_sandbox(id.as_str(), None);
         }
@@ -1899,7 +1952,7 @@ impl RuntimeControl for GVisorRuntime {
         if record.owns_bundle {
             let _ = fs::remove_dir_all(&record.bundle_dir);
         }
-        Ok(())
+        delete_res.map(|_| ())
     }
 }
 
@@ -2149,5 +2202,91 @@ mod tests {
         }));
         let devs = oci["linux"]["devices"].as_array().unwrap();
         assert!(devs.iter().any(|d| d["path"] == "/dev/fuse"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_gpu_allocator_prevents_cross_shard_double_allocation_and_releases_on_errors() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = temp_dir("mabox-gvisor-shared-gpu");
+        let mock_bin = root.join("mock-runsc.sh");
+        // Fail on `delete` to verify destroy still releases GPUs & removes sandbox record.
+        let script = "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"delete\" ]; then echo \"already gone\" >&2; exit 1; fi\ndone\nexit 0\n";
+        fs::write(&mock_bin, script).expect("write mock runsc");
+        fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let base_rootfs = root.join("base-rootfs");
+        fs::create_dir_all(&base_rootfs).expect("mkdir rootfs");
+
+        let shared_gpus = Arc::new(Mutex::new(BTreeSet::new()));
+        let mut cfg = GVisorRuntimeConfig::new(&mock_bin, &root, root.join("state"))
+            .with_capacity(4, 4096)
+            .with_gpus(1, vec!["0".to_owned()])
+            .with_shared_gpu_allocator(Arc::clone(&shared_gpus));
+        cfg.default_rootfs_dir = Some(base_rootfs);
+
+        let mut shard0 = GVisorRuntime::new(cfg.clone());
+        let mut shard1 = GVisorRuntime::new(cfg);
+
+        let spec = SandboxSpec {
+            image_ref: "python:3.12".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 512,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        let gpu_policy = SandboxPolicy {
+            gpu_count: 1,
+            ..SandboxPolicy::default()
+        };
+        let sb0 = SandboxId::new("sb-shard-0").expect("id");
+        let sb1 = SandboxId::new("sb-shard-1").expect("id");
+
+        shard0
+            .launch_with_policy(&sb0, &spec, &gpu_policy)
+            .expect("shard0 gets GPU 0");
+        assert_eq!(shard1.available_gpus(), 0);
+        let err = shard1
+            .launch_with_policy(&sb1, &spec, &gpu_policy)
+            .expect_err("shard1 must not double-allocate GPU 0");
+        assert!(matches!(err, GVisorRuntimeError::GpuUnavailable { .. }));
+
+        // destroy fails on `runsc delete`, yet must still remove sb0 and free GPU 0!
+        assert!(shard0.destroy(&sb0).is_err());
+        assert!(!shard0.sandboxes.contains_key(&sb0));
+        assert_eq!(shard0.available_gpus(), 1);
+        assert_eq!(shard1.available_gpus(), 1);
+
+        // restore_with_policy early error (missing rootfs.tar) must also release GPU 0!
+        let cp_dir = shard1.checkpoint_dir("sb-shard-0", "cp-corrupt");
+        fs::create_dir_all(&cp_dir).expect("mkdir cp");
+        let meta = GVisorCheckpointMeta {
+            source_sandbox: "sb-shard-0".to_owned(),
+            checkpoint_id: "cp-corrupt".to_owned(),
+            cpu_millicores: 1000,
+            memory_mib: 512,
+            gpu_count: 1,
+            has_runsc_image: false,
+            has_rootfs_archive: true,
+        };
+        fs::write(
+            cp_dir.join("metadata.json"),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .expect("write meta");
+        let cp = CheckpointRef {
+            id: "cp-corrupt".to_owned(),
+            source_sandbox: Some("sb-shard-0".to_owned()),
+            local_only: false,
+            eager_handoff: false,
+        };
+        assert!(shard1.restore_with_policy(&sb1, &cp, &gpu_policy).is_err());
+        assert_eq!(shard1.available_gpus(), 1);
+        assert_eq!(shard1.used_cpu_millicores, 0);
+        assert_eq!(shard1.used_memory_mib, 0);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

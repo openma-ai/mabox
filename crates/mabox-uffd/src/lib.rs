@@ -51,6 +51,11 @@ const MAX_EAGAIN_IDLE_RETRIES: u16 = 250;
 #[cfg(any(target_os = "linux", test))]
 const MAX_EAGAIN_TOTAL_RETRIES: u16 = 512;
 
+/// Maximum bounded retries for transient `PageSource` / `uffd` I/O errors
+/// before failing fast and terminating the dispatcher.
+#[cfg(any(target_os = "linux", test))]
+const MAX_TRANSIENT_IO_RETRIES: u16 = 3;
+
 /// Linux `UFFD_EVENT_PAGEFAULT` event tag.
 #[cfg(any(target_os = "linux", test))]
 const UFFD_EVENT_PAGEFAULT: u8 = 0x12;
@@ -150,11 +155,36 @@ pub struct GuestRegionUffdMapping {
 
 impl From<GuestRegionUffdMappingWire> for GuestRegionUffdMapping {
     fn from(wire: GuestRegionUffdMappingWire) -> Self {
+        let page_size = match (wire.page_size, wire.page_size_kib) {
+            (Some(bytes), _) => Some(bytes),
+            (None, Some(kib)) if kib > 0 && kib.is_power_of_two() => {
+                if kib < DEFAULT_PAGE_SIZE {
+                    Some(kib)
+                } else if let Some(as_bytes) = kib.checked_mul(1024)
+                    && as_bytes.is_power_of_two()
+                    && let Ok(as_bytes_u64) = u64::try_from(as_bytes)
+                    && wire.size > 0
+                    && wire.size.is_multiple_of(as_bytes)
+                    && wire.base_host_virt_addr.is_multiple_of(as_bytes_u64)
+                    && wire.offset.is_multiple_of(as_bytes_u64)
+                {
+                    // `page_size_kib >= 4096` (e.g. 4 MiB or 1 GiB hugepages in KiB)
+                    // aligned with the region geometry: convert explicitly to bytes
+                    // so `effective_page_size_bytes()` never misparses it by 1024x.
+                    Some(as_bytes)
+                } else {
+                    // Historical Firecracker quirk where `page_size_kib` carried raw
+                    // bytes (e.g. `4096` for 4 KiB pages on a smaller region).
+                    Some(kib)
+                }
+            }
+            (None, other) => other,
+        };
         Self {
             base_host_virt_addr: wire.base_host_virt_addr,
             size: wire.size,
             offset: wire.offset,
-            page_size: wire.page_size.or(wire.page_size_kib),
+            page_size,
         }
     }
 }
@@ -1250,6 +1280,20 @@ struct PendingFault {
     addr: u64,
     idle_retries: u16,
     total_retries: u16,
+    io_retries: u16,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_transient_io_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+    )
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1326,11 +1370,18 @@ impl UffdEventDispatcher {
         !self.pending_faults.is_empty()
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg(test)]
     fn front_idle_retries(&self) -> u16 {
         self.pending_faults
             .front()
             .map_or(0, |fault| fault.idle_retries)
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn front_should_yield_fast(&self, fast_limit: u16) -> bool {
+        self.pending_faults
+            .front()
+            .is_some_and(|fault| fault.io_retries == 0 && fault.idle_retries <= fast_limit)
     }
 
     fn drain_available<R>(
@@ -1351,6 +1402,7 @@ impl UffdEventDispatcher {
                             addr: msg.arg[1],
                             idle_retries: 0,
                             total_retries: 0,
+                            io_retries: 0,
                         });
                     } else {
                         if matches!(msg.event, UFFD_EVENT_REMOVE | UFFD_EVENT_UNMAP) {
@@ -1400,6 +1452,7 @@ impl UffdEventDispatcher {
             };
 
             match resolve_fault_in_context(ctx, ops, fault.addr) {
+                Ok(_) => {}
                 Err(UffdError::ProcessExited) => return DispatchStep::Exit,
                 Err(UffdError::RetryPendingEvents) => {
                     let control_events = match self.drain_available(&mut read_msg, ctx, shutdown) {
@@ -1430,8 +1483,25 @@ impl UffdEventDispatcher {
 
                     ctx.stats.faults_total.fetch_add(1, Ordering::Relaxed);
                     ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
+                    // Fail fast and close the UFFD descriptor rather than silently
+                    // dropping the fault and wedging the guest vCPU forever.
+                    return DispatchStep::Exit;
                 }
-                Ok(_) | Err(_) => {}
+                Err(UffdError::Io(ref err))
+                    if is_transient_io_error(err)
+                        && fault.io_retries < MAX_TRANSIENT_IO_RETRIES =>
+                {
+                    fault.io_retries = fault.io_retries.saturating_add(1);
+                    self.pending_faults.push_front(fault);
+                    return DispatchStep::WaitForEvents;
+                }
+                Err(_) => {
+                    // Unrecoverable fault error (permanent I/O failure, exhausted
+                    // transient retries, unmapped address): terminate the UFFD
+                    // dispatcher so closing the fd wakes/fails the guest instead
+                    // of silently hanging vCPUs forever.
+                    return DispatchStep::Exit;
+                }
             }
         }
 
@@ -1892,7 +1962,14 @@ mod linux {
                 continue;
             }
             match err.raw_os_error() {
-                Some(libc::EEXIST) => return Err(UffdOpError::AlreadyMapped),
+                Some(libc::EEXIST) => {
+                    if arg.copy > 0
+                        && let Ok(bytes) = usize::try_from(arg.copy)
+                    {
+                        return Err(UffdOpError::Partial { bytes });
+                    }
+                    return Err(UffdOpError::AlreadyMapped);
+                }
                 Some(libc::ENOENT | libc::ESRCH) => return Err(UffdOpError::ProcessExited),
                 Some(libc::EAGAIN) => {
                     if arg.copy > 0
@@ -1949,7 +2026,14 @@ mod linux {
                 continue;
             }
             match err.raw_os_error() {
-                Some(libc::EEXIST) => return Err(UffdOpError::AlreadyMapped),
+                Some(libc::EEXIST) => {
+                    if arg.zeropage > 0
+                        && let Ok(bytes) = usize::try_from(arg.zeropage)
+                    {
+                        return Err(UffdOpError::Partial { bytes });
+                    }
+                    return Err(UffdOpError::AlreadyMapped);
+                }
                 Some(libc::ENOENT | libc::ESRCH) => return Err(UffdOpError::ProcessExited),
                 Some(libc::EAGAIN) => {
                     if arg.zeropage > 0
@@ -2112,7 +2196,7 @@ mod linux {
 
         while !shutdown.load(Ordering::Acquire) {
             if dispatcher.has_pending_faults() {
-                if dispatcher.front_idle_retries() <= FAST_EAGAIN_YIELD_RETRIES {
+                if dispatcher.front_should_yield_fast(FAST_EAGAIN_YIELD_RETRIES) {
                     thread::yield_now();
                 } else {
                     let mut pollfds = [PollFd::new(uffd_fd, PollFlags::POLLIN)];
@@ -3887,20 +3971,157 @@ mod tests {
             assert_eq!(dispatcher.front_idle_retries(), expected_idle);
         }
 
-        // Next idle EAGAIN exceeds budget -> records one fault error and moves on cleanly.
+        // Next idle EAGAIN exceeds budget -> records one fault error and exits
+        // cleanly so closing `uffd_fd` fails the guest instead of wedging vCPUs.
         let final_step = dispatcher.step(|| Ok(pop_event(&queue)), &mut ctx, &mut ops, &shutdown);
-        assert_eq!(final_step, DispatchStep::Continue);
+        assert_eq!(final_step, DispatchStep::Exit);
         assert!(!dispatcher.has_pending_faults());
         let snap = stats.snapshot();
         assert_eq!(snap.errors, 1);
         assert_eq!(snap.faults_total, 1);
 
-        // EOF terminates the dispatcher cleanly without counting an extra error.
+        // EOF terminates a fresh dispatcher cleanly without counting an error.
+        let mut eof_dispatcher = UffdEventDispatcher::new(map.len());
         queue.borrow_mut().push_back(UffdReadStatus::Eof);
         assert_eq!(
-            dispatcher.step(|| Ok(pop_event(&queue)), &mut ctx, &mut ops, &shutdown),
+            eof_dispatcher.step(|| Ok(pop_event(&queue)), &mut ctx, &mut ops, &shutdown),
             DispatchStep::Exit
         );
         assert_eq!(stats.snapshot().errors, 1);
+    }
+
+    struct FlakyPageSource {
+        logical_bytes: u64,
+        fail_remaining: std::sync::atomic::AtomicUsize,
+        kind: io::ErrorKind,
+    }
+
+    impl PageSource for FlakyPageSource {
+        fn logical_bytes(&self) -> u64 {
+            self.logical_bytes
+        }
+
+        fn read_range(&self, _offset: u64, buf: &mut [u8]) -> io::Result<PageContent> {
+            let prev = self.fail_remaining.try_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |cur| cur.checked_sub(1),
+            );
+            if prev.is_ok() {
+                return Err(io::Error::new(self.kind, "injected page source error"));
+            }
+            buf.fill(0xAB);
+            Ok(PageContent::Data)
+        }
+    }
+
+    #[test]
+    fn dispatcher_retries_transient_io_errors_and_exits_on_permanent_or_exhausted_errors() {
+        let map = UffdRegionMap::new(vec![GuestRegionUffdMapping {
+            base_host_virt_addr: BASE_A,
+            size: 4 * DEFAULT_PAGE_SIZE,
+            offset: 0,
+            page_size: Some(DEFAULT_PAGE_SIZE),
+        }])
+        .expect("valid mapping");
+        let shutdown = AtomicBool::new(false);
+
+        // 1) Transient TimedOut error recovers within bounded retry budget.
+        let bitmaps = RegionBitmap::for_regions(&map);
+        let source = FlakyPageSource {
+            logical_bytes: 4 * 4096,
+            fail_remaining: std::sync::atomic::AtomicUsize::new(2),
+            kind: io::ErrorKind::TimedOut,
+        };
+        let stats = UffdStats::new();
+        let queue = Rc::new(RefCell::new(VecDeque::from([UffdReadStatus::Message(
+            UffdMsg {
+                event: UFFD_EVENT_PAGEFAULT,
+                arg: [0, BASE_A, 0],
+                ..UffdMsg::default()
+            },
+        )])));
+        let mut ops = MockUffdOps::default();
+        let mut scratch = Vec::new();
+        let mut ctx = FaultContext {
+            region_map: &map,
+            bitmaps: &bitmaps,
+            removed_bitmaps: None,
+            source: &source,
+            stats: &stats,
+            max_batch_pages: 1,
+            scratch: &mut scratch,
+        };
+        let mut dispatcher = UffdEventDispatcher::new(map.len());
+        assert_eq!(
+            dispatcher.step(|| Ok(pop_event(&queue)), &mut ctx, &mut ops, &shutdown),
+            DispatchStep::WaitForEvents
+        );
+        assert_eq!(
+            dispatcher.step(|| Ok(pop_event(&queue)), &mut ctx, &mut ops, &shutdown),
+            DispatchStep::WaitForEvents
+        );
+        assert_eq!(
+            dispatcher.step(|| Ok(pop_event(&queue)), &mut ctx, &mut ops, &shutdown),
+            DispatchStep::Continue
+        );
+        assert!(bitmaps[0].is_set(0));
+        assert_eq!(ops.copies.len(), 1);
+
+        // 2) Permanent NotFound error immediately exits instead of silently dropping fault.
+        let bitmaps2 = RegionBitmap::for_regions(&map);
+        let perm_source = FlakyPageSource {
+            logical_bytes: 4 * 4096,
+            fail_remaining: std::sync::atomic::AtomicUsize::new(10),
+            kind: io::ErrorKind::NotFound,
+        };
+        let stats2 = UffdStats::new();
+        let queue2 = Rc::new(RefCell::new(VecDeque::from([UffdReadStatus::Message(
+            UffdMsg {
+                event: UFFD_EVENT_PAGEFAULT,
+                arg: [0, BASE_A, 0],
+                ..UffdMsg::default()
+            },
+        )])));
+        let mut ops2 = MockUffdOps::default();
+        let mut scratch2 = Vec::new();
+        let mut ctx2 = FaultContext {
+            region_map: &map,
+            bitmaps: &bitmaps2,
+            removed_bitmaps: None,
+            source: &perm_source,
+            stats: &stats2,
+            max_batch_pages: 1,
+            scratch: &mut scratch2,
+        };
+        let mut dispatcher2 = UffdEventDispatcher::new(map.len());
+        assert_eq!(
+            dispatcher2.step(|| Ok(pop_event(&queue2)), &mut ctx2, &mut ops2, &shutdown),
+            DispatchStep::Exit
+        );
+        assert_eq!(stats2.snapshot().errors, 1);
+    }
+
+    #[test]
+    fn parses_large_hugepage_page_size_kib_without_1024x_underestimation() {
+        // 4 MiB hugepages expressed as `page_size_kib: 4096`
+        let four_mib_mapping: GuestRegionUffdMapping = serde_json::from_str(
+            r#"{"base_host_virt_addr": 4194304, "size": 8388608, "offset": 0, "page_size_kib": 4096}"#,
+        )
+        .expect("4 MiB page_size_kib JSON should parse");
+        assert_eq!(
+            four_mib_mapping.effective_page_size_bytes(),
+            4 * 1024 * 1024
+        );
+
+        // 1 GiB hugepages expressed as `page_size_kib: 1048576`
+        let one_gib_mapping: GuestRegionUffdMapping = serde_json::from_str(
+            r#"{"base_host_virt_addr": 1073741824, "size": 2147483648, "offset": 0, "page_size_kib": 1048576}"#,
+        )
+        .expect("1 GiB page_size_kib JSON should parse");
+        assert_eq!(
+            one_gib_mapping.effective_page_size_bytes(),
+            1024 * 1024 * 1024
+        );
     }
 }

@@ -566,12 +566,27 @@ pub mod linux_impl {
                 ptr::copy_nonoverlapping(cmd_bytes.add(16), sqe.ext_cmd.as_mut_ptr(), 16);
             }
             self.push_sqe128(sqe);
-            self.enter(1, 1)?;
-            let (_, res) = self.pop_cqe()?;
-            if res < 0 {
-                Err(io::Error::from_raw_os_error(-res))
-            } else {
-                Ok(res)
+            let mut submitted = 0_u32;
+            loop {
+                let remaining = 1_u32.saturating_sub(submitted);
+                match self.enter(remaining, 1) {
+                    Ok(n) => {
+                        submitted = submitted.saturating_add(n);
+                        match self.pop_cqe() {
+                            Ok((_, res)) => {
+                                return if res < 0 {
+                                    Err(io::Error::from_raw_os_error(-res))
+                                } else {
+                                    Ok(res)
+                                };
+                            }
+                            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                    Err(err) => return Err(err),
+                }
             }
         }
 
@@ -656,6 +671,25 @@ pub mod linux_impl {
             }
         }
 
+        fn enter_submit_all(&self, mut to_submit: u32) -> io::Result<()> {
+            while to_submit > 0 {
+                match self.enter(to_submit, 0) {
+                    Ok(0) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "io_uring_enter submitted zero SQEs",
+                        ));
+                    }
+                    Ok(n) => {
+                        to_submit = to_submit.saturating_sub(n);
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok(())
+        }
+
         fn pop_cqe(&self) -> io::Result<(u64, i32)> {
             // SAFETY: offsets come from kernel `io_uring_setup`.
             unsafe {
@@ -733,6 +767,7 @@ pub mod linux_impl {
         ctrl_ring: MiniUring,
         stop_flag: Arc<AtomicBool>,
         worker: Option<JoinHandle<()>>,
+        stopped: AtomicBool,
     }
 
     // SAFETY: `LinuxUblkBackend` is accessed exclusively through `&mut self` or
@@ -820,9 +855,9 @@ pub mod linux_impl {
                 Ok(Ok(())) => {}
                 Ok(Err(msg)) => {
                     stop_flag.store(true, Ordering::Release);
+                    let _ = worker.join();
                     let _ =
                         delete_ublk_device(&mut ctrl_ring, ctrl_fd.as_raw_fd(), dev_info.dev_id);
-                    let _ = worker.join();
                     return Err(UblkError::Backend(msg));
                 }
                 Err(_) => {
@@ -845,8 +880,9 @@ pub mod linux_impl {
                 ctrl_ring.submit_ctrl_cmd(ctrl_fd.as_raw_fd(), UBLK_CMD_START_DEV, &start_cmd)
             {
                 stop_flag.store(true, Ordering::Release);
-                let _ = delete_ublk_device(&mut ctrl_ring, ctrl_fd.as_raw_fd(), dev_info.dev_id);
+                let _ = stop_ublk_device(&mut ctrl_ring, ctrl_fd.as_raw_fd(), dev_info.dev_id);
                 let _ = worker.join();
+                let _ = del_ublk_device_only(&mut ctrl_ring, ctrl_fd.as_raw_fd(), dev_info.dev_id);
                 return Err(UblkError::Backend(format!(
                     "UBLK_CMD_START_DEV failed: {err}"
                 )));
@@ -866,6 +902,7 @@ pub mod linux_impl {
                 ctrl_ring,
                 stop_flag,
                 worker: Some(worker),
+                stopped: AtomicBool::new(false),
             })
         }
     }
@@ -950,7 +987,7 @@ pub mod linux_impl {
             };
             ring.push_io_cmd(char_fd, UBLK_IO_FETCH_REQ, &io_cmd, tag as u64);
         }
-        if let Err(e) = ring.enter(u32::from(queue_depth), 0) {
+        if let Err(e) = ring.enter_submit_all(u32::from(queue_depth)) {
             // SAFETY: unmapping `desc_ptr`.
             unsafe {
                 libc::munmap(desc_ptr, cmd_buf_len);
@@ -961,8 +998,10 @@ pub mod linux_impl {
         let _ = ready_tx.send(Ok(()));
 
         while !stop_flag.load(Ordering::Acquire) {
-            if ring.enter(0, 1).is_err() {
-                break;
+            match ring.enter(0, 1) {
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
             }
             let mut to_submit = 0_u32;
             while let Ok((user_data, cqe_res)) = ring.pop_cqe() {
@@ -1003,7 +1042,7 @@ pub mod linux_impl {
                 );
                 to_submit += 1;
             }
-            if to_submit > 0 && ring.enter(to_submit, 0).is_err() {
+            if to_submit > 0 && ring.enter_submit_all(to_submit).is_err() {
                 break;
             }
         }
@@ -1032,15 +1071,16 @@ pub mod linux_impl {
         }
 
         fn shutdown(&mut self) {
+            if self.stopped.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let raw_dev_id = u32::try_from(self.dev_id).unwrap_or(0);
             self.stop_flag.store(true, Ordering::Release);
-            let _ = delete_ublk_device(
-                &mut self.ctrl_ring,
-                self.ctrl_fd.as_raw_fd(),
-                u32::try_from(self.dev_id).unwrap_or(0),
-            );
+            let _ = stop_ublk_device(&mut self.ctrl_ring, self.ctrl_fd.as_raw_fd(), raw_dev_id);
             if let Some(handle) = self.worker.take() {
                 let _ = handle.join();
             }
+            let _ = del_ublk_device_only(&mut self.ctrl_ring, self.ctrl_fd.as_raw_fd(), raw_dev_id);
         }
     }
 
@@ -1338,7 +1378,7 @@ pub mod linux_impl {
             };
             ring.push_io_cmd(char_fd, UBLK_IO_FETCH_REQ, &io_cmd, tag as u64);
         }
-        if let Err(e) = ring.enter(u32::from(queue_depth), 0) {
+        if let Err(e) = ring.enter_submit_all(u32::from(queue_depth)) {
             // SAFETY: unmapping `desc_ptr`.
             unsafe {
                 libc::munmap(desc_ptr, cmd_buf_len);
@@ -1349,8 +1389,10 @@ pub mod linux_impl {
         let _ = ready_tx.send(Ok(()));
 
         while !stop_flag.load(Ordering::Acquire) {
-            if ring.enter(0, 1).is_err() {
-                break;
+            match ring.enter(0, 1) {
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
             }
             let mut to_submit = 0_u32;
             while let Ok((user_data, cqe_res)) = ring.pop_cqe() {
@@ -1418,7 +1460,7 @@ pub mod linux_impl {
                 );
                 to_submit += 1;
             }
-            if to_submit > 0 && ring.enter(to_submit, 0).is_err() {
+            if to_submit > 0 && ring.enter_submit_all(to_submit).is_err() {
                 break;
             }
         }

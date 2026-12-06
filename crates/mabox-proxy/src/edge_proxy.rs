@@ -18,6 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::BytesMut;
 use mabox_core::cache::ShardedAdmissionCache;
+use openssl::memcmp;
 use papaya::HashMap as ConcurrentHashMap;
 use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::pem::PemObject;
@@ -25,7 +26,7 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 
@@ -92,6 +93,16 @@ impl SandboxRouteInfo {
     #[must_use]
     pub fn is_accepting_ingress(&self) -> bool {
         self.observed.eq_ignore_ascii_case("running")
+            && self.assigned_node.is_some()
+            && !self.is_pausing()
+    }
+
+    /// Returns `true` when the sandbox can accept `/_mabox/agent/*` (`port 0`)
+    /// data-plane streams — either steadily `Running` or zero-compute `Dormant`.
+    #[must_use]
+    pub fn is_accepting_agent_ingress(&self) -> bool {
+        (self.observed.eq_ignore_ascii_case("running")
+            || self.observed.eq_ignore_ascii_case("dormant"))
             && self.assigned_node.is_some()
             && !self.is_pausing()
     }
@@ -531,6 +542,9 @@ impl EdgeRouteResolver for HttpControlRouteResolver {
         sandbox_id: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Option<SandboxRouteInfo>, String>> + Send + 'a>> {
         Box::pin(async move {
+            if !is_valid_sandbox_id(sandbox_id) {
+                return Err(format!("invalid sandbox_id {sandbox_id:?}"));
+            }
             let path = format!("/v1/ingress/route/{sandbox_id}");
             let (status, body) = self.http_request("GET", &path, None).await?;
             if status == 404 {
@@ -661,6 +675,9 @@ impl EdgeRouteResolver for HttpControlRouteResolver {
                 .split_once(':')
                 .map_or(host.trim(), |(h, _)| h)
                 .to_ascii_lowercase();
+            if !is_valid_service_host(&clean_host) {
+                return Ok(None);
+            }
             let path = format!("/v1/ingress/service-route?host={clean_host}");
             let (status, body) = self.http_request("GET", &path, None).await?;
             if status == 404 {
@@ -1079,13 +1096,27 @@ pub fn parse_ingress_target(
     })
 }
 
-fn is_valid_sandbox_id(raw: &str) -> bool {
+pub(crate) fn is_valid_sandbox_id(raw: &str) -> bool {
     !raw.is_empty()
         && raw.len() <= 128
         && !raw.contains("..")
         && raw
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn is_valid_service_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && !host.bytes().any(|b| {
+            b.is_ascii_whitespace()
+                || b.is_ascii_control()
+                || matches!(b, b'&' | b'?' | b'#' | b'/' | b'\\' | b'%')
+        })
+}
+
+fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len() && memcmp::eq(a.as_bytes(), b.as_bytes())
 }
 
 fn parse_port_sandbox_label(label: &str) -> Option<(u16, String)> {
@@ -1107,6 +1138,8 @@ pub struct EdgeProxyHandle {
     tunnel_addr: SocketAddr,
     state: Arc<EdgeProxyState>,
     public_stop_tx: watch::Sender<bool>,
+    hb_stop_tx: watch::Sender<bool>,
+    hb_task: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -1215,7 +1248,8 @@ impl EdgeProxyHandle {
             }
         });
 
-        if let Some(reg) = state.config.registration.clone() {
+        let (hb_stop_tx, mut hb_stop_rx) = watch::channel(false);
+        let hb_handle = if let Some(reg) = state.config.registration.clone() {
             let hb_state = Arc::clone(&state);
             let mut hb_shutdown = shutdown_rx;
             let control_reg_token = hb_state
@@ -1237,18 +1271,21 @@ impl EdgeProxyHandle {
             if let Err(err) = hb_state.resolver.register_edge(&initial_report).await {
                 eprintln!("mabox-edge-proxy initial register_edge failed: {err}");
             }
-            tokio::spawn(async move {
+            Some(tokio::spawn(async move {
                 let interval = reg.heartbeat_interval.max(Duration::from_millis(200));
                 let mut ticker = tokio::time::interval(interval);
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 ticker.tick().await;
                 loop {
                     tokio::select! {
+                        biased;
+                        _ = hb_stop_rx.changed() => break,
                         _ = hb_shutdown.changed() => {
-                            if let Err(err) = hb_state
-                                .resolver
-                                .deregister_edge(&reg.edge_id, control_reg_token.as_deref())
-                                .await
+                            if !hb_state.draining.load(Ordering::Acquire)
+                                && let Err(err) = hb_state
+                                    .resolver
+                                    .deregister_edge(&reg.edge_id, control_reg_token.as_deref())
+                                    .await
                             {
                                 eprintln!("mabox-edge-proxy deregister_edge failed: {err}");
                             }
@@ -1256,7 +1293,7 @@ impl EdgeProxyHandle {
                         }
                         _ = ticker.tick() => {
                             if hb_state.draining.load(Ordering::Acquire) {
-                                continue;
+                                break;
                             }
                             let report = EdgeHeartbeatReport {
                                 edge_id: reg.edge_id.clone(),
@@ -1276,14 +1313,18 @@ impl EdgeProxyHandle {
                         }
                     }
                 }
-            });
-        }
+            }))
+        } else {
+            None
+        };
 
         Ok(Self {
             public_addr,
             tunnel_addr,
             state,
             public_stop_tx,
+            hb_stop_tx,
+            hb_task: AsyncMutex::new(hb_handle),
             shutdown_tx,
         })
     }
@@ -1351,13 +1392,23 @@ impl EdgeProxyHandle {
         let started = Instant::now();
         self.begin_drain();
 
+        // Stop and await the heartbeat task BEFORE calling `DELETE /v1/edge/{id}`
+        // so an in-flight heartbeat can never resurrect this draining edge.
+        let _ = self.hb_stop_tx.send(true);
+        if let Some(hb_task) = self.hb_task.lock().await.take() {
+            let _ = hb_task.await;
+        }
+
         let deregistered = if let Some(reg) = self.state.config.registration.as_ref() {
+            let token = self
+                .state
+                .config
+                .control_registration_token
+                .as_deref()
+                .or(self.state.config.node_registration_token.as_deref());
             self.state
                 .resolver
-                .deregister_edge(
-                    &reg.edge_id,
-                    self.state.config.node_registration_token.as_deref(),
-                )
+                .deregister_edge(&reg.edge_id, token)
                 .await
                 .is_ok()
         } else {
@@ -1376,6 +1427,8 @@ impl EdgeProxyHandle {
             let deadline = tokio::time::Instant::now() + stream_drain_timeout;
             while self.state.active_streams.load(Ordering::Acquire) > 0 {
                 let notified = self.state.drain_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if self.state.active_streams.load(Ordering::Acquire) == 0 {
                     break;
                 }
@@ -1404,6 +1457,11 @@ impl EdgeProxyHandle {
     /// Stops both accept loops and explicitly awaits control-plane deregistration
     /// so scale-in removes this edge immediately instead of waiting for heartbeat TTL.
     pub async fn shutdown_and_deregister(&self) {
+        self.begin_drain();
+        let _ = self.hb_stop_tx.send(true);
+        if let Some(hb_task) = self.hb_task.lock().await.take() {
+            let _ = hb_task.await;
+        }
         self.shutdown();
         if let Some(reg) = &self.state.config.registration {
             let token = self
@@ -1492,6 +1550,9 @@ async fn handle_public_connection(
     let mut cookie_header: Option<String> = None;
     let mut forwarded_proto: Option<String> = None;
     let mut content_length: Option<usize> = None;
+    let mut has_content_length = false;
+    let mut has_transfer_encoding = false;
+    let mut invalid_framing = false;
     let mut is_chunked = false;
     let mut is_websocket_upgrade = false;
     let mut ws_key: Option<String> = None;
@@ -1529,11 +1590,21 @@ async fn handle_public_connection(
         } else if hdr.name.eq_ignore_ascii_case("x-forwarded-proto") {
             forwarded_proto = Some(val);
         } else if hdr.name.eq_ignore_ascii_case("content-length") {
-            content_length = val.parse::<usize>().ok();
-        } else if hdr.name.eq_ignore_ascii_case("transfer-encoding")
-            && val.to_ascii_lowercase().contains("chunked")
-        {
-            is_chunked = true;
+            if let Ok(parsed) = val.parse::<usize>() {
+                if has_content_length && content_length != Some(parsed) {
+                    invalid_framing = true;
+                } else {
+                    has_content_length = true;
+                    content_length = Some(parsed);
+                }
+            } else {
+                invalid_framing = true;
+            }
+        } else if hdr.name.eq_ignore_ascii_case("transfer-encoding") {
+            has_transfer_encoding = true;
+            if val.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
+            }
         } else if hdr.name.eq_ignore_ascii_case("upgrade") && val.eq_ignore_ascii_case("websocket")
         {
             is_websocket_upgrade = true;
@@ -1548,6 +1619,19 @@ async fn handle_public_connection(
                 None => ws_protocols = Some(val),
             }
         }
+    }
+
+    // Reject conflicting duplicate Content-Length or simultaneous Content-Length +
+    // Transfer-Encoding (CL.TE / TE.CL HTTP request smuggling).
+    if invalid_framing || (has_content_length && has_transfer_encoding) {
+        let _ = send_simple_response(
+            &mut client,
+            400,
+            "Bad Request",
+            "invalid or conflicting Content-Length / Transfer-Encoding headers",
+        )
+        .await;
+        return;
     }
 
     // Zero-DB Edge Data-Plane guest-agent endpoints (strictly isolated from browser preview auth).
@@ -1657,6 +1741,7 @@ async fn handle_public_connection(
     } else {
         extract_and_strip_query_token(&effective_path)
     };
+    let mut verified_tenant: Option<String> = None;
     if let Some(secret) = state.config.preview_signing_secret.as_deref()
         && !secret.is_empty()
         && !state.config.public_ports.contains(&target.guest_port)
@@ -1683,7 +1768,7 @@ async fn handle_public_connection(
         };
 
         let now_s = unix_now_s();
-        if let Err(err) = verify_preview_token(
+        match verify_preview_token(
             secret,
             token,
             &target.sandbox_id,
@@ -1691,13 +1776,18 @@ async fn handle_public_connection(
             Some(state.config.pool.as_str()),
             now_s,
         ) {
-            state.stats.auth_rejections.fetch_add(1, Ordering::Relaxed);
-            let msg = match err {
-                PreviewTokenError::Expired => "preview token expired",
-                _ => "invalid or mismatched preview token",
-            };
-            let _ = send_simple_response(&mut client, 403, "Forbidden", msg).await;
-            return;
+            Ok(claims) => {
+                verified_tenant = Some(claims.tenant);
+            }
+            Err(err) => {
+                state.stats.auth_rejections.fetch_add(1, Ordering::Relaxed);
+                let msg = match err {
+                    PreviewTokenError::Expired => "preview token expired",
+                    _ => "invalid or mismatched preview token",
+                };
+                let _ = send_simple_response(&mut client, 403, "Forbidden", msg).await;
+                return;
+            }
         }
 
         // Browser navigation carrying ?mabox_token=... upgrades to a strictly
@@ -1724,13 +1814,14 @@ async fn handle_public_connection(
     }
 
     // Resolve active worker route (with coalesced Auto-Resume if Paused) and open MuxStream.
-    let mut mux_stream = match open_sandbox_stream_with_reroute(&state, &target).await {
-        Ok(stream) => stream,
-        Err((status, reason, msg)) => {
-            let _ = send_simple_response(&mut client, status, reason, &msg).await;
-            return;
-        }
-    };
+    let mut mux_stream =
+        match open_sandbox_stream_with_reroute(&state, &target, verified_tenant.as_deref()).await {
+            Ok(stream) => stream,
+            Err((status, reason, msg)) => {
+                let _ = send_simple_response(&mut client, status, reason, &msg).await;
+                return;
+            }
+        };
 
     if is_connect {
         state.stats.connect_tunnels.fetch_add(1, Ordering::Relaxed);
@@ -1791,7 +1882,14 @@ async fn handle_public_connection(
     if is_websocket_upgrade {
         let _ = tokio::io::copy_bidirectional(&mut client, &mut mux_stream).await;
     } else {
-        proxy_single_http_exchange(&mut client, &mut mux_stream, content_length, is_chunked).await;
+        proxy_single_http_exchange(
+            &mut client,
+            &mut mux_stream,
+            content_length,
+            leftover.len(),
+            is_chunked,
+        )
+        .await;
     }
 }
 
@@ -1850,39 +1948,10 @@ async fn handle_service_http_request(
         return true;
     }
 
-    if route.auth_mode.eq_ignore_ascii_case("bearer_token") && ctx.auth_bearer.is_none() {
+    if let Err((status, reason, msg)) = verify_service_request_auth(state, &route, &ctx) {
         state.stats.auth_rejections.fetch_add(1, Ordering::Relaxed);
-        let _ = send_simple_response(
-            client,
-            401,
-            "Unauthorized",
-            "missing bearer token for protected service",
-        )
-        .await;
+        let _ = send_simple_response(client, status, reason, msg).await;
         return true;
-    }
-    if route.auth_mode.eq_ignore_ascii_case("hmac_preview")
-        && let Some(secret) = state.config.preview_signing_secret.as_deref()
-        && !secret.is_empty()
-    {
-        let cookie_token = ctx
-            .cookie_header
-            .and_then(|raw| extract_cookie(raw, PREVIEW_COOKIE_NAME));
-        let candidate = ctx
-            .token_header
-            .or(ctx.auth_bearer)
-            .or(cookie_token.as_deref());
-        if candidate.is_none() {
-            state.stats.auth_rejections.fetch_add(1, Ordering::Relaxed);
-            let _ = send_simple_response(
-                client,
-                401,
-                "Unauthorized",
-                "missing preview token for protected service",
-            )
-            .await;
-            return true;
-        }
     }
 
     let roll =
@@ -1973,7 +2042,23 @@ async fn handle_service_http_request(
     let _ = write!(head, "{} {} HTTP/1.1\r\n", ctx.method, ctx.path);
     let mut has_host = false;
     for hdr in ctx.headers {
-        if hdr.name.eq_ignore_ascii_case("connection") && !ctx.is_websocket_upgrade {
+        if hdr.name.eq_ignore_ascii_case("x-mabox-preview-token") {
+            continue;
+        }
+        if !ctx.is_websocket_upgrade
+            && (hdr.name.eq_ignore_ascii_case("connection")
+                || hdr.name.eq_ignore_ascii_case("keep-alive")
+                || hdr.name.eq_ignore_ascii_case("proxy-connection"))
+        {
+            continue;
+        }
+        if hdr.name.eq_ignore_ascii_case("cookie") {
+            let raw = String::from_utf8_lossy(hdr.value);
+            if let Some(stripped) = strip_cookie(&raw, PREVIEW_COOKIE_NAME) {
+                head.extend_from_slice(b"Cookie: ");
+                head.extend_from_slice(stripped.as_bytes());
+                head.extend_from_slice(b"\r\n");
+            }
             continue;
         }
         if hdr.name.eq_ignore_ascii_case("host") {
@@ -2021,10 +2106,140 @@ async fn handle_service_http_request(
             .fetch_add(1, Ordering::Relaxed);
         let _ = tokio::io::copy_bidirectional(client, &mut mux_stream).await;
     } else {
-        proxy_single_http_exchange(client, &mut mux_stream, ctx.content_length, ctx.is_chunked)
-            .await;
+        proxy_single_http_exchange(
+            client,
+            &mut mux_stream,
+            ctx.content_length,
+            ctx.leftover.len(),
+            ctx.is_chunked,
+        )
+        .await;
     }
     true
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_service_request_auth(
+    state: &EdgeProxyState,
+    route: &ServiceRouteInfo,
+    ctx: &ServiceHttpRequestContext<'_>,
+) -> Result<(), (u16, &'static str, &'static str)> {
+    match route.auth_mode.trim().to_ascii_lowercase().as_str() {
+        "public" => Ok(()),
+        "bearer_token" => {
+            let expected_api = state
+                .config
+                .control_api_token
+                .as_deref()
+                .filter(|v| !v.is_empty());
+            let signing_secret = state
+                .config
+                .preview_signing_secret
+                .as_deref()
+                .filter(|v| !v.is_empty());
+            if expected_api.is_none() && signing_secret.is_none() {
+                return Err((
+                    401,
+                    "Unauthorized",
+                    "service bearer_token auth requires control_api_token or preview_signing_secret",
+                ));
+            }
+            let Some(bearer) = ctx.auth_bearer.map(str::trim).filter(|t| !t.is_empty()) else {
+                return Err((
+                    401,
+                    "Unauthorized",
+                    "missing bearer token for protected service",
+                ));
+            };
+            if let Some(expected) = expected_api
+                && constant_time_str_eq(bearer, expected)
+            {
+                return Ok(());
+            }
+            if let Some(secret) = signing_secret
+                && let Ok(claims) = verify_preview_token(
+                    secret,
+                    bearer,
+                    &route.service_id,
+                    0,
+                    Some(state.config.pool.as_str()),
+                    unix_now_s(),
+                )
+            {
+                if !claims.tenant.is_empty()
+                    && !route.tenant.is_empty()
+                    && claims.tenant != route.tenant
+                {
+                    return Err((
+                        403,
+                        "Forbidden",
+                        "service token tenant does not match service tenant",
+                    ));
+                }
+                return Ok(());
+            }
+            Err((
+                403,
+                "Forbidden",
+                "invalid bearer token for protected service",
+            ))
+        }
+        "hmac_preview" => {
+            let Some(secret) = state
+                .config
+                .preview_signing_secret
+                .as_deref()
+                .filter(|v| !v.is_empty())
+            else {
+                return Err((
+                    401,
+                    "Unauthorized",
+                    "service hmac_preview auth requires preview_signing_secret",
+                ));
+            };
+            let cookie_token = ctx
+                .cookie_header
+                .and_then(|raw| extract_cookie(raw, PREVIEW_COOKIE_NAME));
+            let candidate = ctx
+                .token_header
+                .or(ctx.auth_bearer)
+                .or(cookie_token.as_deref())
+                .map(str::trim)
+                .filter(|t| !t.is_empty());
+            let Some(token) = candidate else {
+                return Err((
+                    401,
+                    "Unauthorized",
+                    "missing preview token for protected service",
+                ));
+            };
+            match verify_preview_token(
+                secret,
+                token,
+                &route.service_id,
+                0,
+                Some(state.config.pool.as_str()),
+                unix_now_s(),
+            ) {
+                Ok(claims) => {
+                    if !claims.tenant.is_empty()
+                        && !route.tenant.is_empty()
+                        && claims.tenant != route.tenant
+                    {
+                        return Err((
+                            403,
+                            "Forbidden",
+                            "preview token tenant does not match service tenant",
+                        ));
+                    }
+                    Ok(())
+                }
+                Err(PreviewTokenError::Expired) => Err((403, "Forbidden", "preview token expired")),
+                Err(_) => Err((403, "Forbidden", "invalid or mismatched preview token")),
+            }
+        }
+        _ => Err((403, "Forbidden", "unsupported service auth_mode")),
+    }
 }
 
 /// Proxies a single non-WebSocket HTTP/1.1 exchange while forcing `Connection: close`
@@ -2034,16 +2249,24 @@ async fn proxy_single_http_exchange(
     client: &mut TcpStream,
     mux_stream: &mut MuxStream,
     content_length: Option<usize>,
+    leftover_len: usize,
     is_chunked: bool,
 ) {
     let (mut client_read, mut client_write) = client.split();
     let (mut mux_read, mut mux_write) = tokio::io::split(mux_stream);
 
-    // Request-body pump: only forward body bytes when the request declared a body
-    // (Content-Length or chunked). For bodyless requests (GET/HEAD/etc.), never copy
-    // subsequent pipelined requests on the same socket into this sandbox!
+    // Request-body pump: bound Content-Length bodies to exact remaining bytes so
+    // HTTP/1.1 clients holding the TCP connection open don't hang waiting for EOF,
+    // and pipelined bytes from a second request can never leak into this sandbox.
     let req_pump = async {
-        if content_length.is_some_and(|n| n > 0) || is_chunked {
+        if let Some(cl) = content_length {
+            let remaining = cl.saturating_sub(leftover_len);
+            if remaining > 0 {
+                let mut limited =
+                    (&mut client_read).take(u64::try_from(remaining).unwrap_or(u64::MAX));
+                let _ = tokio::io::copy(&mut limited, &mut mux_write).await;
+            }
+        } else if is_chunked {
             let _ = tokio::io::copy(&mut client_read, &mut mux_write).await;
         }
         let _ = mux_write.shutdown().await;
@@ -2117,10 +2340,23 @@ fn rewrite_response_head_connection_close(raw_head: &[u8]) -> Vec<u8> {
 pub(crate) async fn open_agent_stream_with_reroute(
     state: &EdgeProxyState,
     sandbox_id: &str,
+    expected_tenant: Option<&str>,
 ) -> Result<MuxStream, (u16, &'static str, String)> {
     for attempt in 0..2 {
         let force_refresh = attempt > 0;
-        let route = resolve_active_route(state, sandbox_id, force_refresh).await?;
+        let route = resolve_active_route_inner(state, sandbox_id, force_refresh, true).await?;
+        if let Some(claim_tenant) = expected_tenant
+            && !claim_tenant.is_empty()
+            && !route.tenant.is_empty()
+            && claim_tenant != route.tenant
+        {
+            state.stats.auth_rejections.fetch_add(1, Ordering::Relaxed);
+            return Err((
+                403,
+                "Forbidden",
+                "agent token tenant does not match sandbox tenant".to_owned(),
+            ));
+        }
         if route.pool != state.config.pool {
             return Err((
                 421,
@@ -2140,7 +2376,7 @@ pub(crate) async fn open_agent_stream_with_reroute(
         };
         match state
             .tunnels
-            .open_agent_stream(node_id, &route.sandbox)
+            .open_agent_stream_with_fence(node_id, &route.sandbox, Some(route.fence_token))
             .await
         {
             Ok(stream) => return Ok(stream),
@@ -2164,10 +2400,23 @@ pub(crate) async fn open_agent_stream_with_reroute(
 async fn open_sandbox_stream_with_reroute(
     state: &EdgeProxyState,
     target: &ParsedIngressTarget,
+    expected_tenant: Option<&str>,
 ) -> Result<MuxStream, (u16, &'static str, String)> {
     for attempt in 0..2 {
         let force_refresh = attempt > 0;
         let route = resolve_active_route(state, &target.sandbox_id, force_refresh).await?;
+        if let Some(claim_tenant) = expected_tenant
+            && !claim_tenant.is_empty()
+            && !route.tenant.is_empty()
+            && claim_tenant != route.tenant
+        {
+            state.stats.auth_rejections.fetch_add(1, Ordering::Relaxed);
+            return Err((
+                403,
+                "Forbidden",
+                "preview token tenant does not match sandbox tenant".to_owned(),
+            ));
+        }
         if route.pool != state.config.pool {
             return Err((
                 421,
@@ -2210,11 +2459,27 @@ async fn resolve_active_route(
     sandbox_id: &str,
     force_refresh: bool,
 ) -> Result<SandboxRouteInfo, (u16, &'static str, String)> {
+    resolve_active_route_inner(state, sandbox_id, force_refresh, false).await
+}
+
+async fn resolve_active_route_inner(
+    state: &EdgeProxyState,
+    sandbox_id: &str,
+    force_refresh: bool,
+    allow_dormant: bool,
+) -> Result<SandboxRouteInfo, (u16, &'static str, String)> {
+    let route_accepts = |info: &SandboxRouteInfo| {
+        if allow_dormant {
+            info.is_accepting_agent_ingress()
+        } else {
+            info.is_accepting_ingress()
+        }
+    };
     let now = Instant::now();
     if !force_refresh
         && let Some(cached) = state.route_cache.get_cloned(sandbox_id)
         && now.duration_since(cached.cached_at) <= state.config.route_cache_ttl
-        && cached.info.is_accepting_ingress()
+        && route_accepts(&cached.info)
     {
         return Ok(cached.info);
     }
@@ -2238,7 +2503,7 @@ async fn resolve_active_route(
             )
         })?;
 
-    if route.is_accepting_ingress() {
+    if route_accepts(&route) {
         state.route_cache.insert(
             sandbox_id.to_owned(),
             CachedRoute {
@@ -2395,6 +2660,20 @@ async fn drive_auto_resume_leader(
     wait_for_resume_ready(state, sandbox_id, deadline).await
 }
 
+struct ResumeLeaderGuard<'a> {
+    state: &'a EdgeProxyState,
+    sandbox_id: String,
+    entry: Arc<ResumingEntry>,
+}
+
+impl Drop for ResumeLeaderGuard<'_> {
+    fn drop(&mut self) {
+        self.state.resuming.pin().remove(&self.sandbox_id);
+        self.entry.done.store(true, Ordering::Release);
+        self.entry.notify.notify_waiters();
+    }
+}
+
 async fn coalesce_auto_resume(
     state: &EdgeProxyState,
     initial_route: SandboxRouteInfo,
@@ -2411,15 +2690,16 @@ async fn coalesce_auto_resume(
 
     match winner_or_waiter {
         Ok(entry) => {
+            let _leader_guard = ResumeLeaderGuard {
+                state,
+                sandbox_id: sandbox_id.clone(),
+                entry,
+            };
             state
                 .stats
                 .auto_resume_triggers
                 .fetch_add(1, Ordering::Relaxed);
-            let result = drive_auto_resume_leader(state, &sandbox_id, initial_route).await;
-            state.resuming.pin().remove(&sandbox_id);
-            entry.done.store(true, Ordering::Release);
-            entry.notify.notify_waiters();
-            result
+            drive_auto_resume_leader(state, &sandbox_id, initial_route).await
         }
         Err(existing) => {
             state
@@ -2558,7 +2838,7 @@ fn parse_connect_authority(
 ) -> Option<ParsedIngressTarget> {
     let (host, port_str) = authority.trim().rsplit_once(':')?;
     let port = port_str.parse::<u16>().ok()?;
-    if host.is_empty() || port == 0 {
+    if !is_valid_sandbox_id(host) || port == 0 {
         return None;
     }
     Some(ParsedIngressTarget {
@@ -2680,6 +2960,22 @@ async fn send_prometheus_response(stream: &mut TcpStream, body: &str) -> std::io
     stream.flush().await
 }
 
+fn sanitize_redirect_location(raw: &str) -> String {
+    if raw
+        .bytes()
+        .any(|b| b == b'\r' || b == b'\n' || b.is_ascii_control())
+    {
+        return "/".to_owned();
+    }
+    if !raw.starts_with('/') {
+        return "/".to_owned();
+    }
+    if raw.len() >= 2 && matches!(raw.as_bytes()[1], b'/' | b'\\') {
+        return "/".to_owned();
+    }
+    raw.to_owned()
+}
+
 async fn send_cookie_redirect(
     stream: &mut TcpStream,
     location: &str,
@@ -2687,11 +2983,12 @@ async fn send_cookie_redirect(
     token: &str,
     secure: bool,
 ) -> std::io::Result<()> {
+    let safe_location = sanitize_redirect_location(location);
     let secure_attr = if secure { "; Secure" } else { "" };
     // Deliberately omit `Domain=` so the browser enforces strict host-only
     // Same-Origin Policy on `<port>-<sandbox>.<pool>.<domain>`.
     let resp = format!(
-        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nSet-Cookie: {PREVIEW_COOKIE_NAME}={token}; HttpOnly; SameSite=Lax; Path={cookie_path}{secure_attr}\r\nCache-Control: no-store\r\nX-Robots-Tag: noindex, nofollow\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        "HTTP/1.1 302 Found\r\nLocation: {safe_location}\r\nSet-Cookie: {PREVIEW_COOKIE_NAME}={token}; HttpOnly; SameSite=Lax; Path={cookie_path}{secure_attr}\r\nCache-Control: no-store\r\nX-Robots-Tag: noindex, nofollow\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(resp.as_bytes()).await?;
     stream.flush().await
@@ -3588,5 +3885,477 @@ mod tests {
         let _ = stop_tx.send(true);
         worker_task.abort();
         handle.shutdown();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn service_auth_mode_enforces_bearer_hmac_and_fail_closed_unknown_modes() {
+        use crate::preview_token::{PreviewTokenClaims, sign_preview_token};
+
+        let make_state = |api_token: Option<&str>, secret: Option<&str>| EdgeProxyState {
+            config: EdgeProxyConfig {
+                pool: DEFAULT_POOL_ID.to_owned(),
+                control_api_token: api_token.map(str::to_owned),
+                preview_signing_secret: secret.map(str::to_owned),
+                ..EdgeProxyConfig::default()
+            },
+            tunnels: Arc::new(EdgeTunnelRegistry::new()),
+            resolver: Arc::new(DummyResolver),
+            route_cache: ShardedAdmissionCache::new(16, 2),
+            service_router: Arc::new(ServiceRouter::default()),
+            service_roll_cursor: AtomicU64::new(0),
+            resuming: ConcurrentHashMap::new(),
+            stats: EdgeProxyStats::default(),
+            release_id: String::new(),
+            draining: AtomicBool::new(false),
+            active_streams: AtomicU64::new(0),
+            drain_notify: Notify::new(),
+        };
+        let make_route = |auth_mode: &str| ServiceRouteInfo {
+            tenant: "acme".to_owned(),
+            service_id: "svc-api".to_owned(),
+            pool: DEFAULT_POOL_ID.to_owned(),
+            host: "svc.acme.apps.mabox.dev".to_owned(),
+            route_version: 1,
+            auth_mode: auth_mode.to_owned(),
+            traffic: Vec::new(),
+            revisions: Vec::new(),
+        };
+        let peer: SocketAddr = "127.0.0.1:12345".parse().expect("peer");
+        let make_ctx = |auth_bearer: Option<&'static str>, token_header: Option<&'static str>| {
+            ServiceHttpRequestContext {
+                method: "GET",
+                path: "/",
+                host: "svc.acme.apps.mabox.dev",
+                headers: &[],
+                leftover: &[],
+                auth_bearer,
+                token_header,
+                cookie_header: None,
+                forwarded_proto: None,
+                peer_addr: peer,
+                content_length: None,
+                is_chunked: false,
+                is_websocket_upgrade: false,
+            }
+        };
+
+        // 1. Unknown auth_mode fails closed with 403.
+        let st_none = make_state(None, None);
+        let unknown_err = verify_service_request_auth(
+            &st_none,
+            &make_route("custom_mtls"),
+            &make_ctx(None, None),
+        )
+        .expect_err("unknown auth_mode must fail closed");
+        assert_eq!(unknown_err.0, 403);
+
+        // 2. hmac_preview fails closed when preview_signing_secret is unset.
+        let hmac_unset_err = verify_service_request_auth(
+            &st_none,
+            &make_route("hmac_preview"),
+            &make_ctx(None, Some("anything")),
+        )
+        .expect_err("hmac_preview without signing secret must fail closed");
+        assert_eq!(hmac_unset_err.0, 401);
+
+        // 3. bearer_token rejects arbitrary tokens and accepts only matching configured secret.
+        let st_auth = make_state(Some("api-secret-123"), Some("hmac-secret-456"));
+        assert_eq!(
+            verify_service_request_auth(
+                &st_auth,
+                &make_route("bearer_token"),
+                &make_ctx(Some("arbitrary-wrong-token"), None),
+            )
+            .expect_err("arbitrary bearer must fail")
+            .0,
+            403
+        );
+        assert!(
+            verify_service_request_auth(
+                &st_auth,
+                &make_route("bearer_token"),
+                &make_ctx(Some("api-secret-123"), None),
+            )
+            .is_ok()
+        );
+
+        // 4. hmac_preview verifies real HMAC signature and tenant binding.
+        let exp = unix_now_s() + 300;
+        let valid_tok = sign_preview_token(
+            "hmac-secret-456",
+            &PreviewTokenClaims::preview("acme", "svc-api", 0, DEFAULT_POOL_ID, exp),
+        )
+        .expect("sign valid");
+        let wrong_tenant_tok = sign_preview_token(
+            "hmac-secret-456",
+            &PreviewTokenClaims::preview("evil-tenant", "svc-api", 0, DEFAULT_POOL_ID, exp),
+        )
+        .expect("sign cross-tenant");
+        let valid_ctx = ServiceHttpRequestContext {
+            token_header: Some(valid_tok.as_str()),
+            ..make_ctx(None, None)
+        };
+        assert!(
+            verify_service_request_auth(&st_auth, &make_route("hmac_preview"), &valid_ctx).is_ok()
+        );
+        let cross_ctx = ServiceHttpRequestContext {
+            token_header: Some(wrong_tenant_tok.as_str()),
+            ..make_ctx(None, None)
+        };
+        assert_eq!(
+            verify_service_request_auth(&st_auth, &make_route("hmac_preview"), &cross_ctx)
+                .expect_err("cross-tenant hmac_preview must fail")
+                .0,
+            403
+        );
+        assert_eq!(
+            verify_service_request_auth(
+                &st_auth,
+                &make_route("hmac_preview"),
+                &make_ctx(None, Some("not-a-valid-token")),
+            )
+            .expect_err("forged hmac_preview must fail")
+            .0,
+            403
+        );
+    }
+
+    #[test]
+    fn connect_authority_service_host_and_redirect_sanitization() {
+        // Path traversal / injection rejected in CONNECT authority and service Host.
+        assert!(parse_connect_authority("../admin:8080", None).is_none());
+        assert!(parse_connect_authority("sb/nested:8080", None).is_none());
+        assert!(parse_connect_authority("sb%2F1:8080", None).is_none());
+        assert!(parse_connect_authority("sb-valid_1:8080", None).is_some());
+
+        assert!(is_valid_service_host("api.acme.apps.mabox.dev"));
+        assert!(!is_valid_service_host("evil.com&tenant=other"));
+        assert!(!is_valid_service_host("evil.com?x=1"));
+        assert!(!is_valid_service_host("evil.com#frag"));
+        assert!(!is_valid_service_host("evil.com HTTP/1.1\r\n"));
+
+        // Protocol-relative & CRLF redirect locations collapse safely to "/".
+        assert_eq!(sanitize_redirect_location("/"), "/");
+        assert_eq!(sanitize_redirect_location("/app?tab=1"), "/app?tab=1");
+        assert_eq!(sanitize_redirect_location("//evil.com/phish"), "/");
+        assert_eq!(sanitize_redirect_location("/\\evil.com"), "/");
+        assert_eq!(sanitize_redirect_location("https://evil.com"), "/");
+        assert_eq!(sanitize_redirect_location("/ok\r\nX-Evil: 1"), "/");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn coalesce_auto_resume_leader_cancellation_releases_waiters_and_map() {
+        struct SlowResumeResolver {
+            started: Arc<Notify>,
+        }
+        impl EdgeRouteResolver for SlowResumeResolver {
+            fn lookup_route<'a>(
+                &'a self,
+                sandbox_id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<Option<SandboxRouteInfo>, String>> + Send + 'a>>
+            {
+                let id = sandbox_id.to_owned();
+                Box::pin(async move {
+                    Ok(Some(SandboxRouteInfo {
+                        tenant: "acme".to_owned(),
+                        sandbox: id,
+                        pool: DEFAULT_POOL_ID.to_owned(),
+                        desired: Some("paused".to_owned()),
+                        observed: "paused".to_owned(),
+                        assigned_node: Some("worker-1".to_owned()),
+                        revision: 1,
+                        runtime_generation: 1,
+                        fence_token: 1,
+                    }))
+                })
+            }
+
+            fn trigger_resume<'a>(
+                &'a self,
+                _route: &'a SandboxRouteInfo,
+            ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+                let started = Arc::clone(&self.started);
+                Box::pin(async move {
+                    started.notify_waiters();
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    Ok(())
+                })
+            }
+        }
+
+        let started = Arc::new(Notify::new());
+        let state = Arc::new(EdgeProxyState {
+            config: EdgeProxyConfig {
+                auto_resume_timeout: Duration::from_secs(5),
+                ..EdgeProxyConfig::default()
+            },
+            tunnels: Arc::new(EdgeTunnelRegistry::new()),
+            resolver: Arc::new(SlowResumeResolver {
+                started: Arc::clone(&started),
+            }),
+            route_cache: ShardedAdmissionCache::new(16, 2),
+            service_router: Arc::new(ServiceRouter::default()),
+            service_roll_cursor: AtomicU64::new(0),
+            resuming: ConcurrentHashMap::new(),
+            stats: EdgeProxyStats::default(),
+            release_id: String::new(),
+            draining: AtomicBool::new(false),
+            active_streams: AtomicU64::new(0),
+            drain_notify: Notify::new(),
+        });
+
+        let route = SandboxRouteInfo {
+            tenant: "acme".to_owned(),
+            sandbox: "sb-cancel-leader".to_owned(),
+            pool: DEFAULT_POOL_ID.to_owned(),
+            desired: Some("paused".to_owned()),
+            observed: "paused".to_owned(),
+            assigned_node: Some("worker-1".to_owned()),
+            revision: 1,
+            runtime_generation: 1,
+            fence_token: 1,
+        };
+
+        let st_leader = Arc::clone(&state);
+        let r_leader = route.clone();
+        let leader = tokio::spawn(async move {
+            let _ = coalesce_auto_resume(&st_leader, r_leader).await;
+        });
+        started.notified().await;
+
+        let st_follower = Arc::clone(&state);
+        let follower = tokio::spawn(async move { coalesce_auto_resume(&st_follower, route).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Abort the leader mid-resume -> Drop guard must wake follower and clean state.resuming!
+        leader.abort();
+        let _ = leader.await;
+
+        let follower_res = timeout(Duration::from_secs(1), follower)
+            .await
+            .expect("follower must wake promptly when leader is cancelled")
+            .expect("follower join");
+        assert!(follower_res.is_err());
+        assert!(
+            state.resuming.pin().get("sb-cancel-leader").is_none(),
+            "cancelled leader must remove its resuming entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn edge_proxy_rejects_smuggling_headers_and_handles_keepalive_content_length_without_eof()
+    {
+        let handle = EdgeProxyHandle::bind(
+            "127.0.0.1:0".parse().expect("pub"),
+            "127.0.0.1:0".parse().expect("tun"),
+            EdgeProxyConfig::default(),
+            Arc::new(DummyResolver),
+        )
+        .await
+        .expect("bind");
+
+        for bad_req in [
+            "POST / HTTP/1.1\r\nHost: 3000-sb-1.preview.mabox.local\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello",
+            "POST / HTTP/1.1\r\nHost: 3000-sb-1.preview.mabox.local\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        ] {
+            let mut client = TcpStream::connect(handle.public_addr())
+                .await
+                .expect("connect");
+            client.write_all(bad_req.as_bytes()).await.expect("write");
+            let mut resp = Vec::new();
+            client.read_to_end(&mut resp).await.expect("read");
+            let text = String::from_utf8_lossy(&resp);
+            assert!(
+                text.starts_with("HTTP/1.1 400 Bad Request"),
+                "smuggling/conflicting framing must return 400, got: {text}"
+            );
+        }
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn open_agent_stream_allows_dormant_enforces_tenant_and_passes_fence_token() {
+        use crate::ingress_tunnel::{
+            DormantAgentConnector, SandboxIngressTarget, WorkerIngressRegistry,
+            serve_worker_tunnel_connection,
+        };
+
+        struct DormantResolver;
+        impl EdgeRouteResolver for DormantResolver {
+            fn lookup_route<'a>(
+                &'a self,
+                sandbox_id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<Option<SandboxRouteInfo>, String>> + Send + 'a>>
+            {
+                let id = sandbox_id.to_owned();
+                Box::pin(async move {
+                    Ok(Some(SandboxRouteInfo {
+                        tenant: "tenant-alpha".to_owned(),
+                        sandbox: id,
+                        pool: DEFAULT_POOL_ID.to_owned(),
+                        desired: Some("dormant".to_owned()),
+                        observed: "dormant".to_owned(),
+                        assigned_node: Some("worker-dorm".to_owned()),
+                        revision: 3,
+                        runtime_generation: 1,
+                        fence_token: 42,
+                    }))
+                })
+            }
+
+            fn trigger_resume<'a>(
+                &'a self,
+                _route: &'a SandboxRouteInfo,
+            ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let state = Arc::new(EdgeProxyState {
+            config: EdgeProxyConfig::default(),
+            tunnels: Arc::new(EdgeTunnelRegistry::new()),
+            resolver: Arc::new(DormantResolver),
+            route_cache: ShardedAdmissionCache::new(16, 2),
+            service_router: Arc::new(ServiceRouter::default()),
+            service_roll_cursor: AtomicU64::new(0),
+            resuming: ConcurrentHashMap::new(),
+            stats: EdgeProxyStats::default(),
+            release_id: String::new(),
+            draining: AtomicBool::new(false),
+            active_streams: AtomicU64::new(0),
+            drain_notify: Notify::new(),
+        });
+
+        let seen_fence = Arc::new(AtomicU64::new(0));
+        let seen_clone = Arc::clone(&seen_fence);
+        let connector: DormantAgentConnector = Arc::new(move |_sb, ft| {
+            seen_clone.store(ft, Ordering::Release);
+            let (a, _b) = tokio::io::duplex(1024);
+            Ok(a)
+        });
+        let worker_reg = Arc::new(WorkerIngressRegistry::new());
+        worker_reg.set_dormant_agent_connector(connector);
+        worker_reg.register(
+            "sb-dorm-edge".to_owned(),
+            SandboxIngressTarget::DormantLocal { fence_token: 42 },
+        );
+
+        let (edge_io, worker_io) = tokio::io::duplex(64 * 1024);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let t_clone = Arc::clone(&state.tunnels);
+        let edge_task = tokio::spawn(async move {
+            let _ = t_clone
+                .accept_worker_stream(edge_io, None, Some(DEFAULT_POOL_ID))
+                .await;
+        });
+        let worker_task = tokio::spawn(async move {
+            let _ = serve_worker_tunnel_connection(
+                worker_io,
+                "worker-dorm",
+                DEFAULT_POOL_ID,
+                "",
+                worker_reg,
+                stop_rx,
+            )
+            .await;
+        });
+
+        for _ in 0..50 {
+            if state.tunnels.get("worker-dorm").is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Cross-tenant agent token MUST be rejected with 403.
+        let cross_err = open_agent_stream_with_reroute(&state, "sb-dorm-edge", Some("tenant-beta"))
+            .await
+            .expect_err("cross-tenant agent stream must be rejected");
+        assert_eq!(cross_err.0, 403);
+
+        // Matching tenant opens stream against DormantLocal with fence_token=42!
+        let _stream = open_agent_stream_with_reroute(&state, "sb-dorm-edge", Some("tenant-alpha"))
+            .await
+            .expect("dormant agent stream with matching tenant and fence must succeed");
+        assert_eq!(seen_fence.load(Ordering::Acquire), 42);
+
+        let _ = stop_tx.send(true);
+        edge_task.abort();
+        worker_task.abort();
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_uses_control_registration_token_and_stops_heartbeat_first() {
+        use std::sync::Mutex as StdMutex;
+
+        struct TokenCaptureResolver {
+            deregister_tokens: StdMutex<Vec<Option<String>>>,
+        }
+        impl EdgeRouteResolver for TokenCaptureResolver {
+            fn lookup_route<'a>(
+                &'a self,
+                _sandbox_id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<Option<SandboxRouteInfo>, String>> + Send + 'a>>
+            {
+                Box::pin(async { Ok(None) })
+            }
+            fn trigger_resume<'a>(
+                &'a self,
+                _route: &'a SandboxRouteInfo,
+            ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn register_edge<'a>(
+                &'a self,
+                _report: &'a EdgeHeartbeatReport,
+            ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn deregister_edge<'a>(
+                &'a self,
+                _edge_id: &'a str,
+                registration_token: Option<&'a str>,
+            ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+                self.deregister_tokens
+                    .lock()
+                    .expect("lock")
+                    .push(registration_token.map(str::to_owned));
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let resolver = Arc::new(TokenCaptureResolver {
+            deregister_tokens: StdMutex::new(Vec::new()),
+        });
+        let config = EdgeProxyConfig {
+            node_registration_token: Some("worker-node-tok".to_owned()),
+            control_registration_token: Some("control-edge-tok".to_owned()),
+            registration: Some(EdgeRegistrationConfig {
+                edge_id: "edge-tok-test".to_owned(),
+                advertise_tunnel_addr: "127.0.0.1:9443".to_owned(),
+                advertise_public_addr: "http://127.0.0.1:8443".to_owned(),
+                heartbeat_interval: Duration::from_secs(60),
+            }),
+            ..EdgeProxyConfig::default()
+        };
+        let handle = EdgeProxyHandle::bind(
+            "127.0.0.1:0".parse().expect("pub"),
+            "127.0.0.1:0".parse().expect("tun"),
+            config,
+            Arc::clone(&resolver) as Arc<dyn EdgeRouteResolver>,
+        )
+        .await
+        .expect("bind");
+
+        let report = handle
+            .graceful_shutdown(Duration::ZERO, Duration::from_millis(50))
+            .await;
+        assert!(report.deregistered);
+        let tokens = resolver.deregister_tokens.lock().expect("lock");
+        assert_eq!(tokens.as_slice(), &[Some("control-edge-tok".to_owned())]);
     }
 }

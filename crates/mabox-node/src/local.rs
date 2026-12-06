@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use mabox_control::SandboxPolicy;
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use mabox_storage::{LayerStore, manifest_digests};
 use serde::{Deserialize, Serialize};
@@ -649,6 +650,100 @@ impl InMemoryExecHandle {
             entries: entries_count,
         })
     }
+
+    /// Applies a `dormant_upper/` OCI-whiteout `tar` delta (files, directories,
+    /// `.wh.<name>`, and `.wh..wh..opq`) into the virtual filesystem.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InMemoryRuntimeError::Fs`] on malformed tar entries or unsafe paths.
+    pub fn apply_dormant_upper_tar(&self, tar_bytes: &[u8]) -> Result<u64, InMemoryRuntimeError> {
+        let mut archive = tar::Archive::new(io::Cursor::new(tar_bytes));
+        let entries_iter = archive
+            .entries()
+            .map_err(|e| InMemoryRuntimeError::Fs(e.to_string()))?;
+        let mut applied = 0_u64;
+        let mut guard = self.data.lock().unwrap_or_else(PoisonError::into_inner);
+        for entry_res in entries_iter {
+            let mut entry = entry_res.map_err(|e| InMemoryRuntimeError::Fs(e.to_string()))?;
+            let entry_path = entry
+                .path()
+                .map_err(|e| InMemoryRuntimeError::Fs(e.to_string()))?
+                .into_owned();
+            let mut clean = PathBuf::new();
+            for comp in entry_path.components() {
+                match comp {
+                    Component::Normal(p) => clean.push(p),
+                    Component::CurDir => {}
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                        return Err(InMemoryRuntimeError::Fs(format!(
+                            "unsafe dormant_upper tar entry {:?} rejected",
+                            entry_path.display()
+                        )));
+                    }
+                }
+            }
+            if clean.as_os_str().is_empty() {
+                continue;
+            }
+            let file_name = clean
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            let parent = clean.parent().map_or_else(
+                || "/".to_owned(),
+                |p| {
+                    if p.as_os_str().is_empty() {
+                        "/".to_owned()
+                    } else {
+                        format!("/{}", p.display())
+                    }
+                },
+            );
+            if file_name == ".wh..wh..opq" {
+                let prefix = if parent == "/" {
+                    "/".to_owned()
+                } else {
+                    format!("{parent}/")
+                };
+                guard.files.retain(|k, _| !k.starts_with(&prefix));
+                guard.dirs.retain(|d| d == "/" || !d.starts_with(&prefix));
+                applied = applied.saturating_add(1);
+                continue;
+            }
+            if let Some(target_name) = file_name.strip_prefix(".wh.") {
+                let target = if parent == "/" {
+                    format!("/{target_name}")
+                } else {
+                    format!("{parent}/{target_name}")
+                };
+                let target = normalize_virtual_path(&target)?;
+                let target_prefix = format!("{target}/");
+                guard.files.remove(&target);
+                guard.files.retain(|k, _| !k.starts_with(&target_prefix));
+                guard.dirs.remove(&target);
+                guard.dirs.retain(|d| !d.starts_with(&target_prefix));
+                applied = applied.saturating_add(1);
+                continue;
+            }
+            let full = normalize_virtual_path(&format!("/{}", clean.display()))?;
+            if entry.header().entry_type().is_dir() {
+                ensure_virtual_parent_dirs(&mut guard.dirs, &full);
+                guard.dirs.insert(full);
+                applied = applied.saturating_add(1);
+            } else if entry.header().entry_type().is_file() {
+                let mode = entry.header().mode().unwrap_or(0o644);
+                let mut content = Vec::new();
+                entry
+                    .read_to_end(&mut content)
+                    .map_err(|e| InMemoryRuntimeError::Fs(e.to_string()))?;
+                ensure_virtual_parent_dirs(&mut guard.dirs, &full);
+                guard.files.insert(full, (content, mode));
+                applied = applied.saturating_add(1);
+            }
+        }
+        Ok(applied)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -657,6 +752,8 @@ struct InMemoryRecord {
     vcpus: u32,
     memory_mib: u64,
     data: Arc<Mutex<InMemorySandboxData>>,
+    last_checkpoint_id: Option<String>,
+    policy: SandboxPolicy,
 }
 
 /// Errors returned by the in-memory runtime.
@@ -728,6 +825,7 @@ pub struct InMemoryRuntime {
     checkpoints: HashMap<String, InMemoryCheckpoint>,
     layer_store: Option<LayerStore>,
     fail_restores: bool,
+    fail_dormant_flush: bool,
     used_vcpus: u32,
     used_memory_mib: u64,
     operation_count: usize,
@@ -744,6 +842,7 @@ impl InMemoryRuntime {
             checkpoints: HashMap::new(),
             layer_store: None,
             fail_restores: false,
+            fail_dormant_flush: false,
             used_vcpus: 0,
             used_memory_mib: 0,
             operation_count: 0,
@@ -762,6 +861,55 @@ impl InMemoryRuntime {
     /// Configures whether restore operations inject a failure (for chaos testing).
     pub fn set_fail_restores(&mut self, fail: bool) {
         self.fail_restores = fail;
+    }
+
+    /// Configures whether `apply_dormant_upper_tar` injects a failure (for testing wake rollback).
+    pub fn set_fail_dormant_flush(&mut self, fail: bool) {
+        self.fail_dormant_flush = fail;
+    }
+
+    /// Returns the stored [`SandboxPolicy`] for `id`, if tracked.
+    #[must_use]
+    pub fn sandbox_policy(&self, id: &SandboxId) -> Option<&SandboxPolicy> {
+        self.sandboxes.get(id).map(|rec| &rec.policy)
+    }
+
+    /// Updates persisted `mabox.generation` / `mabox.fence_token` labels on `id`.
+    pub fn update_sandbox_fence_metadata(
+        &mut self,
+        id: &SandboxId,
+        generation: u64,
+        fence_token: u64,
+    ) {
+        if let Some(rec) = self.sandboxes.get_mut(id) {
+            rec.policy
+                .labels
+                .insert("mabox.generation".to_owned(), generation.to_string());
+            rec.policy
+                .labels
+                .insert("mabox.fence_token".to_owned(), fence_token.to_string());
+        }
+    }
+
+    /// Applies a `dormant_upper/` OCI-whiteout `tar` delta to a running in-memory sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InMemoryRuntimeError`] when `id` is absent, not running, failure is injected,
+    /// or the tar archive is invalid.
+    pub fn apply_dormant_upper_tar(
+        &self,
+        id: &SandboxId,
+        tar_bytes: &[u8],
+    ) -> Result<(), InMemoryRuntimeError> {
+        if self.fail_dormant_flush {
+            return Err(InMemoryRuntimeError::InjectedFailure {
+                operation: "apply_dormant_upper_tar",
+            });
+        }
+        let handle = self.exec_handle(id)?;
+        let _ = handle.apply_dormant_upper_tar(tar_bytes)?;
+        Ok(())
     }
 
     /// Returns a cloned handle to the attached [`LayerStore`], if any.
@@ -826,10 +974,10 @@ impl InMemoryRuntime {
             let _ = store.remove_checkpoint_local_only(source_sandbox, checkpoint_id);
         }
         if let Ok(sb_id) = SandboxId::new(source_sandbox.to_owned())
-            && self
-                .sandboxes
-                .get(&sb_id)
-                .is_some_and(|rec| rec.state == InMemoryState::Paused)
+            && self.sandboxes.get(&sb_id).is_some_and(|rec| {
+                rec.state == InMemoryState::Paused
+                    && rec.last_checkpoint_id.as_deref() == Some(checkpoint_id)
+            })
             && let Some(removed) = self.sandboxes.remove(&sb_id)
         {
             self.release(&removed);
@@ -985,6 +1133,9 @@ impl InMemoryRuntime {
             let _ = manifest;
             let _ = std::fs::remove_dir_all(&staging);
         }
+        if let Some(rec) = self.sandboxes.get_mut(id) {
+            rec.last_checkpoint_id = Some(checkpoint.id.clone());
+        }
         self.checkpoints.insert(checkpoint_key(checkpoint), cp_data);
         Ok(())
     }
@@ -1012,8 +1163,23 @@ impl RuntimeControl for InMemoryRuntime {
                 vcpus,
                 memory_mib,
                 data: Arc::new(Mutex::new(InMemorySandboxData::default())),
+                last_checkpoint_id: None,
+                policy: SandboxPolicy::default(),
             },
         );
+        Ok(())
+    }
+
+    fn launch_with_policy(
+        &mut self,
+        id: &SandboxId,
+        spec: &SandboxSpec,
+        policy: &SandboxPolicy,
+    ) -> Result<(), Self::Error> {
+        self.launch(id, spec)?;
+        if let Some(rec) = self.sandboxes.get_mut(id) {
+            rec.policy = policy.clone();
+        }
         Ok(())
     }
 
@@ -1124,6 +1290,8 @@ impl RuntimeControl for InMemoryRuntime {
                 vcpus,
                 memory_mib,
                 data: Arc::new(Mutex::new(restored_data)),
+                last_checkpoint_id: None,
+                policy: SandboxPolicy::default(),
             },
         );
         if let Some(store) = &self.layer_store {
@@ -1132,6 +1300,33 @@ impl RuntimeControl for InMemoryRuntime {
                 .as_deref()
                 .unwrap_or_else(|| id.as_str());
             let _ = store.release_migration_pin(source_sandbox, &checkpoint.id);
+        }
+        Ok(())
+    }
+
+    fn restore_with_policy(
+        &mut self,
+        id: &SandboxId,
+        checkpoint: &CheckpointRef,
+        policy: &SandboxPolicy,
+    ) -> Result<(), Self::Error> {
+        self.restore(id, checkpoint)?;
+        if let Some(rec) = self.sandboxes.get_mut(id) {
+            rec.policy = policy.clone();
+        }
+        Ok(())
+    }
+
+    fn restore_from_with_policy(
+        &mut self,
+        id: &SandboxId,
+        source_sandbox: &str,
+        checkpoint: &CheckpointRef,
+        policy: &SandboxPolicy,
+    ) -> Result<(), Self::Error> {
+        self.restore_from(id, source_sandbox, checkpoint)?;
+        if let Some(rec) = self.sandboxes.get_mut(id) {
+            rec.policy = policy.clone();
         }
         Ok(())
     }
@@ -1149,6 +1344,7 @@ impl RuntimeControl for InMemoryRuntime {
             });
         }
         record.state = InMemoryState::Running;
+        record.last_checkpoint_id = None;
         self.fenced_egress.remove(id);
         Ok(())
     }

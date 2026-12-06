@@ -37,6 +37,9 @@ impl HttpEndpoint {
     ///
     /// Returns a descriptive error when the URL scheme, host, or port is invalid.
     pub fn parse(raw: &str) -> Result<Self, String> {
+        if raw.contains(['\r', '\n']) {
+            return Err("control endpoint must not contain CR or LF".to_owned());
+        }
         let trimmed = raw.trim().trim_end_matches('/');
         if trimmed.is_empty() {
             return Err("control endpoint must not be empty".to_owned());
@@ -463,6 +466,7 @@ pub fn request_with_headers_and_tls(
     timeout: Duration,
     tls_options: &TlsClientOptions,
 ) -> Result<(u16, Vec<u8>), String> {
+    validate_http_request_parts(endpoint, bearer_token, extra_headers, method, path)?;
     let addr_str = endpoint.socket_addr_string();
     let addrs: Vec<SocketAddr> = addr_str
         .to_socket_addrs()
@@ -543,6 +547,43 @@ pub fn request_with_headers_and_ca(
     )
 }
 
+fn validate_http_request_parts(
+    endpoint: &HttpEndpoint,
+    bearer_token: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    method: &str,
+    path: &str,
+) -> Result<(), String> {
+    if method.is_empty()
+        || method.contains(['\r', '\n', ' ', '\t'])
+        || method.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err(format!("invalid HTTP method: {method:?}"));
+    }
+    if endpoint.host_header.contains(['\r', '\n']) || endpoint.base_path.contains(['\r', '\n']) {
+        return Err("invalid HTTP endpoint containing CR/LF".to_owned());
+    }
+    if path.contains(['\r', '\n']) {
+        return Err("invalid HTTP path containing CR/LF".to_owned());
+    }
+    if let Some(bearer) = bearer_token
+        && bearer.contains(['\r', '\n'])
+    {
+        return Err("invalid HTTP bearer token containing CR/LF".to_owned());
+    }
+    for (name, value) in extra_headers {
+        if name.is_empty() || name.contains(['\r', '\n', ':']) {
+            return Err(format!("invalid HTTP header name: {name:?}"));
+        }
+        if value.contains(['\r', '\n']) {
+            return Err(format!(
+                "invalid HTTP header value for {name:?} containing CR/LF"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn send_request_on_stream(
     stream: &mut TransportStream,
     endpoint: &HttpEndpoint,
@@ -552,6 +593,7 @@ fn send_request_on_stream(
     path: &str,
     body: Option<&[u8]>,
 ) -> Result<(u16, Vec<u8>), String> {
+    validate_http_request_parts(endpoint, bearer_token, extra_headers, method, path)?;
     let full_path = format!("{}{}", endpoint.base_path, path);
     let payload = body.unwrap_or(&[]);
     let mut req = format!(
@@ -734,5 +776,27 @@ mod tests {
 
         assert!(HttpEndpoint::parse("ftp://example.com").is_err());
         assert!(HttpEndpoint::parse("").is_err());
+        assert!(HttpEndpoint::parse("http://127.0.0.1:8080/api\r\nX-Injected: 1").is_err());
+    }
+
+    #[test]
+    fn http_client_rejects_crlf_injection_in_request_line_bearer_and_headers() {
+        let ep = HttpEndpoint::parse("http://127.0.0.1:8080").expect("endpoint");
+        assert!(
+            validate_http_request_parts(&ep, Some("tok"), &[("X-Ok", "1")], "GET", "/v1").is_ok()
+        );
+        assert!(validate_http_request_parts(&ep, None, &[], "GET\r\nEvil", "/v1").is_err());
+        assert!(validate_http_request_parts(&ep, None, &[], "GET", "/v1\r\nX-Evil: 1").is_err());
+        assert!(validate_http_request_parts(&ep, None, &[], "GET", "/v1\nX-Evil: 1").is_err());
+        assert!(
+            validate_http_request_parts(&ep, Some("tok\r\nX-Evil: 1"), &[], "GET", "/v1").is_err()
+        );
+        assert!(
+            validate_http_request_parts(&ep, None, &[("X-Bad\r\n", "1")], "GET", "/v1").is_err()
+        );
+        assert!(
+            validate_http_request_parts(&ep, None, &[("X-Bad", "ok\r\nX-Evil: 1")], "GET", "/v1")
+                .is_err()
+        );
     }
 }

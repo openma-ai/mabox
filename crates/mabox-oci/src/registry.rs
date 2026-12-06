@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
+use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -353,6 +354,9 @@ impl OciRegistryClient {
         let (mut manifest_bytes, mut content_type, mut manifest_digest) = self
             .fetch_manifest_bytes(&manifest_url, auth, &mut bearer_token)
             .await?;
+        if let crate::OciReferenceKind::Digest(pinned) = &image_ref.reference {
+            verify_bytes_sha256(&manifest_bytes, pinned)?;
+        }
 
         // Resolve multi-arch Image Index / Docker Manifest List if returned.
         if is_index_media_type(content_type.as_deref()) || looks_like_index(&manifest_bytes) {
@@ -560,6 +564,14 @@ impl OciRegistryClient {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            if let crate::OciReferenceKind::Digest(pinned) = &image_ref.reference
+                && !digest.eq_ignore_ascii_case(pinned)
+            {
+                return Err(OciError::DigestMismatch {
+                    expected: pinned.clone(),
+                    actual: digest.to_ascii_lowercase(),
+                });
+            }
             return Ok(digest.to_ascii_lowercase());
         }
         if let crate::OciReferenceKind::Digest(digest) = &image_ref.reference {
@@ -611,7 +623,7 @@ impl OciRegistryClient {
                 .and_then(|v| v.to_str().ok())
                 .map(ToOwned::to_owned);
             if let Some(hdr) = challenge
-                && let Some(token) = self.exchange_bearer_token(&hdr, auth).await?
+                && let Some(token) = self.exchange_bearer_token(url, &hdr, auth).await?
             {
                 *bearer_token = Some(token.clone());
                 let retry = self
@@ -633,6 +645,7 @@ impl OciRegistryClient {
 
     async fn exchange_bearer_token(
         &self,
+        request_url: &str,
         www_authenticate: &str,
         auth: &RegistryAuth,
     ) -> Result<Option<String>, OciError> {
@@ -642,10 +655,7 @@ impl OciRegistryClient {
         let Some(realm) = params.get("realm") else {
             return Ok(None);
         };
-        let mut token_url = reqwest::Url::parse(realm).map_err(|err| OciError::Registry {
-            status: None,
-            message: format!("invalid Bearer realm URL {realm:?}: {err}"),
-        })?;
+        let (mut token_url, send_credentials) = validate_bearer_realm(request_url, realm)?;
         {
             let mut pairs = token_url.query_pairs_mut();
             if let Some(service) = params.get("service") {
@@ -656,7 +666,7 @@ impl OciRegistryClient {
             }
         }
         let mut req = self.client.get(token_url.clone());
-        if let Some(hdr) = auth.authorization_header() {
+        if send_credentials && let Some(hdr) = auth.authorization_header() {
             req = req.header(AUTHORIZATION, hdr);
         }
         let resp = req.send().await.map_err(|err| OciError::Registry {
@@ -671,6 +681,196 @@ impl OciRegistryClient {
         let body: TokenResponse = serde_json::from_slice(&raw_body)?;
         Ok(body.token.or(body.access_token))
     }
+}
+
+fn validate_bearer_realm(request_url: &str, realm: &str) -> Result<(reqwest::Url, bool), OciError> {
+    let registry_url = reqwest::Url::parse(request_url).map_err(|err| OciError::Registry {
+        status: None,
+        message: format!("invalid registry URL {request_url:?}: {err}"),
+    })?;
+    let token_url = reqwest::Url::parse(realm).map_err(|err| OciError::Registry {
+        status: None,
+        message: format!("invalid Bearer realm URL {realm:?}: {err}"),
+    })?;
+    let Some(registry_host) = registry_url.host_str() else {
+        return Err(OciError::Registry {
+            status: None,
+            message: format!("registry URL missing host: {request_url:?}"),
+        });
+    };
+    let Some(token_host) = token_url.host_str() else {
+        return Err(OciError::Registry {
+            status: None,
+            message: format!("Bearer realm URL missing host: {realm:?}"),
+        });
+    };
+
+    match token_url.scheme() {
+        "https" => {}
+        "http" => {
+            let allow_http = registry_url.scheme() == "http"
+                && (is_loopback_host(token_host) || token_host.eq_ignore_ascii_case(registry_host));
+            if !allow_http {
+                return Err(OciError::Registry {
+                    status: None,
+                    message: format!(
+                        "refusing non-HTTPS Bearer realm URL {realm:?} for registry {registry_host:?}"
+                    ),
+                });
+            }
+        }
+        scheme => {
+            return Err(OciError::Registry {
+                status: None,
+                message: format!("unsupported Bearer realm scheme {scheme:?} in {realm:?}"),
+            });
+        }
+    }
+
+    if is_link_local_or_metadata_host(token_host) && !token_host.eq_ignore_ascii_case(registry_host)
+    {
+        return Err(OciError::Registry {
+            status: None,
+            message: format!(
+                "refusing link-local/metadata Bearer realm host {token_host:?} for registry {registry_host:?}"
+            ),
+        });
+    }
+
+    if !is_local_or_private_host(registry_host) && is_local_or_private_host(token_host) {
+        return Err(OciError::Registry {
+            status: None,
+            message: format!(
+                "refusing loopback/private Bearer realm host {token_host:?} for remote registry {registry_host:?}"
+            ),
+        });
+    }
+
+    let send_credentials = is_trusted_credential_realm(registry_host, token_host);
+    Ok((token_url, send_credentials))
+}
+
+fn parse_host_ip(host: &str) -> Option<IpAddr> {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.parse::<IpAddr>().ok()
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return true;
+    }
+    match parse_host_ip(&lower) {
+        Some(IpAddr::V4(v4)) => v4.is_loopback(),
+        Some(IpAddr::V6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        None => false,
+    }
+}
+
+fn is_link_local_or_metadata_host(host: &str) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower == "metadata.google.internal" || lower == "metadata" {
+        return true;
+    }
+    match parse_host_ip(&lower) {
+        Some(IpAddr::V4(v4)) => v4.is_link_local(),
+        Some(IpAddr::V6(v6)) => {
+            (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_link_local())
+        }
+        None => false,
+    }
+}
+
+fn is_local_or_private_host(host: &str) -> bool {
+    if is_loopback_host(host) || is_link_local_or_metadata_host(host) {
+        return true;
+    }
+    match parse_host_ip(host) {
+        Some(IpAddr::V4(v4)) => is_non_global_v4(v4),
+        Some(IpAddr::V6(v6)) => {
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || v6.to_ipv4_mapped().is_some_and(is_non_global_v4)
+        }
+        None => false,
+    }
+}
+
+fn is_non_global_v4(v4: std::net::Ipv4Addr) -> bool {
+    let octets = v4.octets();
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || is_cgnat
+}
+
+fn is_trusted_credential_realm(registry_host: &str, realm_host: &str) -> bool {
+    let reg = registry_host.trim_end_matches('.').to_ascii_lowercase();
+    let rlm = realm_host.trim_end_matches('.').to_ascii_lowercase();
+    if reg == rlm {
+        return true;
+    }
+    if parse_host_ip(&reg).is_some() || parse_host_ip(&rlm).is_some() {
+        return false;
+    }
+    if reg.contains('.') && rlm.ends_with(&format!(".{reg}")) {
+        return true;
+    }
+    if rlm.contains('.') && reg.ends_with(&format!(".{rlm}")) {
+        return true;
+    }
+    if let (Some((_, reg_parent)), Some((_, rlm_parent))) =
+        (reg.split_once('.'), rlm.split_once('.'))
+        && reg_parent == rlm_parent
+        && reg_parent.contains('.')
+        && !is_shared_multi_tenant_suffix(reg_parent)
+    {
+        return true;
+    }
+    false
+}
+
+fn is_shared_multi_tenant_suffix(domain: &str) -> bool {
+    matches!(
+        domain,
+        "co.uk"
+            | "org.uk"
+            | "gov.uk"
+            | "ac.uk"
+            | "com.au"
+            | "net.au"
+            | "org.au"
+            | "co.jp"
+            | "ne.jp"
+            | "or.jp"
+            | "com.cn"
+            | "net.cn"
+            | "org.cn"
+            | "com.br"
+            | "co.nz"
+            | "co.in"
+            | "amazonaws.com"
+            | "azurecr.io"
+            | "pkg.dev"
+            | "gcr.io"
+            | "googleusercontent.com"
+            | "github.io"
+            | "cloudfront.net"
+            | "herokuapp.com"
+            | "pages.dev"
+            | "workers.dev"
+    )
 }
 
 async fn check_response_status(url: &str, resp: Response) -> Result<Response, OciError> {
@@ -1145,6 +1345,109 @@ mod tests {
             .await
             .expect("second pull");
         assert!(pulled2.layers[0].cache_hit);
+
+        server_task.abort();
+        let _ = fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn validates_bearer_realm_scheme_ssrf_and_credential_origin() {
+        // Docker Hub sibling realm over HTTPS is trusted for credentials.
+        let (_, send_creds) = validate_bearer_realm(
+            "https://registry-1.docker.io/v2/library/alpine/manifests/latest",
+            "https://auth.docker.io/token",
+        )
+        .expect("docker hub realm");
+        assert!(send_creds);
+
+        // Cleartext HTTP realm for an HTTPS registry is rejected.
+        assert!(
+            validate_bearer_realm(
+                "https://registry-1.docker.io/v2/library/alpine/manifests/latest",
+                "http://auth.docker.io/token",
+            )
+            .is_err()
+        );
+
+        // Metadata / loopback realms for a remote registry are rejected (SSRF).
+        assert!(
+            validate_bearer_realm(
+                "https://ghcr.io/v2/org/app/manifests/latest",
+                "https://169.254.169.254/latest/meta-data/",
+            )
+            .is_err()
+        );
+        assert!(
+            validate_bearer_realm(
+                "https://ghcr.io/v2/org/app/manifests/latest",
+                "https://127.0.0.1:8080/token",
+            )
+            .is_err()
+        );
+
+        // Unrelated external HTTPS realm does NOT receive Basic/Bearer credentials.
+        let (_, send_creds) = validate_bearer_realm(
+            "https://registry.example.com/v2/app/manifests/latest",
+            "https://attacker.evil.test/token",
+        )
+        .expect("external public https realm allowed anonymously");
+        assert!(!send_creds);
+
+        // Explicit loopback HTTP registry allows loopback HTTP realm.
+        let (_, send_creds) = validate_bearer_realm(
+            "http://127.0.0.1:5000/v2/demo/manifests/latest",
+            "http://127.0.0.1:5000/token",
+        )
+        .expect("loopback http realm");
+        assert!(send_creds);
+    }
+
+    #[tokio::test]
+    async fn rejects_tampered_manifest_for_pinned_digest_without_header() {
+        let tampered_manifest = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                "size": 2
+            },
+            "layers": []
+        }))
+        .expect("manifest");
+        let pinned = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let body = tampered_manifest.clone();
+        let server_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req_buf = vec![0_u8; 2048];
+                let _ = stream.read(&mut req_buf).await;
+                // Deliberately omit Docker-Content-Digest header.
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.oci.image.manifest.v1+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            }
+        });
+
+        let cache = std::env::temp_dir().join(format!(
+            "mabox-oci-pinned-digest-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&cache);
+        let client = OciRegistryClient::new(&cache).expect("client");
+        let source = OciSource::parse(&format!("{addr}/demo/app@{pinned}")).expect("parse");
+        let platform = OciPlatform::linux_for_arch("amd64").expect("arch");
+
+        let err = client
+            .pull_image(&source, &platform, &RegistryAuth::Anonymous)
+            .await
+            .expect_err("tampered pinned manifest must fail digest verification");
+        assert!(matches!(err, OciError::DigestMismatch { .. }));
 
         server_task.abort();
         let _ = fs::remove_dir_all(&cache);

@@ -591,6 +591,23 @@ impl LazyCowRootfsDevice {
     /// `(offset_bytes, length_bytes)` extents clamped to `logical_bytes`.
     #[must_use]
     pub fn export_dirty_extents(&self) -> Vec<(u64, u64)> {
+        let _write_guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.export_dirty_extents_locked()
+    }
+
+    fn flush_and_export_dirty_extents(&self) -> io::Result<Vec<(u64, u64)>> {
+        let _write_guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.flush()?;
+        Ok(self.export_dirty_extents_locked())
+    }
+
+    fn export_dirty_extents_locked(&self) -> Vec<(u64, u64)> {
         let bitmap = self
             .dirty_bitmap
             .read()
@@ -1067,17 +1084,7 @@ impl UblkCowWritableCloneBackend {
         sandbox_id: &str,
         base_source: &Path,
     ) -> Result<WritableLayerHandle, StorageError> {
-        let safe_id: String = sandbox_id
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let overlay_path = self.overlay_root.join(format!("{safe_id}.cow.overlay"));
+        let overlay_path = self.overlay_root.join(cow_overlay_filename(sandbox_id));
         let dev = Arc::new(
             LazyCowRootfsDevice::from_local_file_cached(
                 base_source,
@@ -1211,16 +1218,15 @@ impl WritableCloneBackend for UblkCowWritableCloneBackend {
     }
 
     fn export_cow_dirty_extents(&self, writable_path: &Path) -> Option<(PathBuf, Vec<(u64, u64)>)> {
-        let guard = self
-            .active_leases
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let lease = guard.get(writable_path)?;
-        let _ = lease.device.flush();
-        Some((
-            lease.device.overlay_path().to_path_buf(),
-            lease.device.export_dirty_extents(),
-        ))
+        let device = {
+            let guard = self
+                .active_leases
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(&guard.get(writable_path)?.device)
+        };
+        let extents = device.flush_and_export_dirty_extents().ok()?;
+        Some((device.overlay_path().to_path_buf(), extents))
     }
 
     fn release_cow_device(&self, writable_path: &Path) -> bool {
@@ -1246,6 +1252,29 @@ impl WritableCloneBackend for UblkCowWritableCloneBackend {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .len()
     }
+}
+
+fn cow_overlay_filename(sandbox_id: &str) -> String {
+    let safe_id: String = sandbox_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    // FNV-1a 64-bit hash of the raw `sandbox_id` ensures distinct IDs that
+    // sanitize identically (e.g. `"a/b"` vs `"a:b"`) never collide and
+    // truncate each other's live `.cow.overlay`.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in sandbox_id.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{safe_id}-{hash:016x}.cow.overlay")
 }
 
 #[cfg(test)]
@@ -1716,5 +1745,55 @@ mod tests {
             base_bytes
         );
         assert_eq!(store.active_cow_device_count(), 0);
+    }
+
+    #[test]
+    fn distinct_sandbox_ids_with_same_sanitized_prefix_get_unique_overlays() {
+        let dir = TestDir::new("overlay-hash-collision");
+        let base_path = dir.path().join("base.ext4");
+        fs::write(&base_path, vec![0x11_u8; 64 * 1024]).expect("write base");
+
+        let counter = Arc::new(AtomicU64::new(0));
+        let cnt = Arc::clone(&counter);
+        let backend = Arc::new(UblkCowWritableCloneBackend::with_hooks(
+            dir.path().join("store"),
+            Arc::new(PosixBaseReadCache::with_defaults()),
+            Arc::new(|| true),
+            Arc::new(move |_dev| {
+                let id = cnt.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(MockMountedDevice {
+                    block_path: PathBuf::from(format!("/dev/ublkb-hash-{id}")),
+                    shutdown_called: Arc::new(AtomicBool::new(false)),
+                }))
+            }),
+            Arc::new(|_src, _dst, _| WritableCloneStrategy::UblkCow),
+        ));
+
+        let store = LayerStore::with_config(dir.path().join("store"), LayerStoreConfig::default())
+            .with_writable_clone_backend(Arc::clone(&backend) as Arc<dyn WritableCloneBackend>);
+
+        let h1 = store
+            .create_writable_layer_from_path("sb:1", &base_path, false)
+            .expect("mount sb:1");
+        let dev1 = backend.get_cow_device(&h1.path).expect("dev1");
+        dev1.write_at(0, b"FIRST-SANDBOX").expect("write 1");
+
+        let h2 = store
+            .create_writable_layer_from_path("sb_1", &base_path, false)
+            .expect("mount sb_1");
+        let dev2 = backend.get_cow_device(&h2.path).expect("dev2");
+        dev2.write_at(0, b"SECOND-SANDBOX").expect("write 2");
+
+        assert_ne!(
+            h1.cow_overlay_path, h2.cow_overlay_path,
+            "sandboxes `sb:1` and `sb_1` must not share or truncate the same overlay file"
+        );
+        let mut buf1 = [0_u8; 13];
+        dev1.read_at(0, &mut buf1).expect("read 1");
+        assert_eq!(&buf1, b"FIRST-SANDBOX");
+
+        let mut buf2 = [0_u8; 14];
+        dev2.read_at(0, &mut buf2).expect("read 2");
+        assert_eq!(&buf2, b"SECOND-SANDBOX");
     }
 }

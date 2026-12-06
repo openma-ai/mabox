@@ -115,6 +115,8 @@ pub struct PreparedDrive {
 pub struct AttachedWritableVolume {
     pub volume_id: String,
     pub host_path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
 }
 
 /// One host-managed VFS mount prepared for Firecracker `FUSE-over-vsock` (`port 1028`).
@@ -356,6 +358,26 @@ pub fn volume_backing_path(storage: &LayerStore, volume_id: &str) -> PathBuf {
         .join(format!("{volume_id}.ext4"))
 }
 
+/// Returns the tenant-scoped node-local persistent volume image path inside
+/// `LayerStore` (falling back to [`volume_backing_path`] when `tenant` is unset).
+#[must_use]
+pub fn tenant_volume_backing_path(
+    storage: &LayerStore,
+    tenant: Option<&str>,
+    volume_id: &str,
+) -> PathBuf {
+    if let Some(tenant_raw) = tenant.map(str::trim).filter(|s| !s.is_empty()) {
+        let safe_tenant = crate::template_builder::sanitize_template_path_segment(tenant_raw);
+        storage
+            .root()
+            .join("volumes")
+            .join(safe_tenant)
+            .join(format!("{volume_id}.ext4"))
+    } else {
+        volume_backing_path(storage, volume_id)
+    }
+}
+
 /// Returns the node-local directory path for directory-backed local runtimes
 /// (`AppleVzRuntime`, `ContainerRuntime`, `LinuxNamespaceRuntime`, `WslRuntime`).
 #[must_use]
@@ -551,8 +573,36 @@ fn unique_temp_dir(parent: &Path, prefix: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+fn atomic_clone_to_backing(src: &Path, backing: &Path, volume_id: &str) -> Result<(), String> {
+    let parent = backing
+        .parent()
+        .ok_or_else(|| format!("volume {volume_id} backing path has no parent"))?;
+    fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+    let seq = PUBLISH_SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        ".init-{volume_id}-{}-{seq}.ext4",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&tmp);
+    clone_file_cow(src, &tmp).map_err(|err| {
+        format!(
+            "failed to stage volume {volume_id} backing {}: {err}",
+            tmp.display()
+        )
+    })?;
+    fs::rename(&tmp, backing).map_err(|err| {
+        let _ = fs::remove_file(&tmp);
+        format!(
+            "failed to atomically replace volume {volume_id} backing {}: {err}",
+            backing.display()
+        )
+    })?;
+    Ok(())
+}
+
 fn materialize_volume_image(
     storage: &LayerStore,
+    tenant: Option<&str>,
     volume_id: &str,
     size_mib: u32,
     storage_digest: Option<&str>,
@@ -561,7 +611,7 @@ fn materialize_volume_image(
 ) -> Result<(), String> {
     validate_volume_id(volume_id).map_err(|e| e.to_string())?;
     let size_mib = size_mib.max(MIN_DISK_SIZE_MIB);
-    let backing = volume_backing_path(storage, volume_id);
+    let backing = tenant_volume_backing_path(storage, tenant, volume_id);
     if let Some(parent) = backing.parent() {
         fs::create_dir_all(parent).map_err(|err| err.to_string())?;
     }
@@ -583,7 +633,7 @@ fn materialize_volume_image(
                 target_path.display()
             )
         })?;
-        let _ = clone_file_cow(&local_blob_path, &backing);
+        let _ = atomic_clone_to_backing(&local_blob_path, &backing, volume_id);
         return Ok(());
     }
 
@@ -598,15 +648,19 @@ fn materialize_volume_image(
     }
 
     // First-time volume provisioning: format an empty ext4 filesystem image of
-    // `size_mib` MiB in `volumes/<volume_id>.ext4`, then CoW-clone it into the
-    // sandbox's private mount directory.
-    let empty_stage = unique_temp_dir(
-        backing.parent().unwrap_or_else(|| Path::new(".")),
-        "vol-init",
-    )?;
+    // `size_mib` MiB atomically into the tenant-scoped backing path, then
+    // CoW-clone it into the sandbox's private mount directory.
+    let backing_parent = backing.parent().unwrap_or_else(|| Path::new("."));
+    let empty_stage = unique_temp_dir(backing_parent, "vol-init")?;
+    let seq = PUBLISH_SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_backing = backing_parent.join(format!(
+        ".init-{volume_id}-{}-{seq}.ext4",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&tmp_backing);
     let pack_res = pack_ext4_rootfs(
         &empty_stage,
-        &backing,
+        &tmp_backing,
         &Ext4PackOptions {
             size_mib: Some(size_mib),
             min_size_mib: size_mib.min(MIN_DISK_SIZE_MIB),
@@ -617,7 +671,16 @@ fn materialize_volume_image(
         },
     );
     let _ = fs::remove_dir_all(&empty_stage);
-    pack_res.map_err(|err| format!("failed to initialize ext4 volume {volume_id}: {err}"))?;
+    if let Err(err) = pack_res {
+        let _ = fs::remove_file(&tmp_backing);
+        return Err(format!(
+            "failed to initialize ext4 volume {volume_id}: {err}"
+        ));
+    }
+    fs::rename(&tmp_backing, &backing).map_err(|err| {
+        let _ = fs::remove_file(&tmp_backing);
+        format!("failed to atomically commit initialized volume {volume_id}: {err}")
+    })?;
 
     clone_file_cow(&backing, target_path).map_err(|err| {
         format!(
@@ -749,12 +812,19 @@ pub fn prepare_firecracker_mounts(
                     needs_mounts_dir = true;
                 }
                 validate_volume_id(&mount.source).map_err(|e| e.to_string())?;
+                let tenant = policy
+                    .labels
+                    .get("mabox.tenant")
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 let filename = format!("vol_{}.ext4", mount.source);
                 let host_path = mounts_dir.join(&filename);
                 let relative_path = format!("mounts/{filename}");
                 let size_mib = mount.volume_size_mib.unwrap_or(DEFAULT_VOLUME_SIZE_MIB);
                 materialize_volume_image(
                     storage,
+                    tenant,
                     &mount.source,
                     size_mib,
                     mount.volume_digest.as_deref(),
@@ -784,6 +854,7 @@ pub fn prepare_firecracker_mounts(
                     out.writable_volumes.push(AttachedWritableVolume {
                         volume_id: mount.source.clone(),
                         host_path,
+                        tenant: tenant.map(ToOwned::to_owned),
                     });
                 }
             }
@@ -938,7 +1009,8 @@ pub fn stage_writable_volumes_locally(
             continue;
         }
         let outcome = (|| -> Result<StagedVolumePublish, String> {
-            let backing = volume_backing_path(storage, &vol.volume_id);
+            let backing =
+                tenant_volume_backing_path(storage, vol.tenant.as_deref(), &vol.volume_id);
             let parent = backing
                 .parent()
                 .ok_or_else(|| format!("volume {} backing path has no parent", vol.volume_id))?;
@@ -1011,20 +1083,35 @@ pub fn publish_staged_volume_to_cas(
     result.map(|blob| blob.digest.as_str().to_owned())
 }
 
-/// Best-effort cleanup of orphaned `.publish-*.ext4` or `.sync-*.ext4` staging
-/// files left behind under `<storage>/volumes/` after an abrupt crash.
-pub fn cleanup_stale_volume_staging_files(storage: &LayerStore) {
-    let volumes_dir = storage.root().join("volumes");
-    let Ok(entries) = fs::read_dir(&volumes_dir) else {
+fn cleanup_volume_staging_dir(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if (name_str.starts_with(".publish-") || name_str.starts_with(".sync-"))
+        if (name_str.starts_with(".publish-")
+            || name_str.starts_with(".sync-")
+            || name_str.starts_with(".init-"))
             && name_str.ends_with(".ext4")
         {
             let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Best-effort cleanup of orphaned `.publish-*.ext4`, `.sync-*.ext4`, or
+/// `.init-*.ext4` staging files left behind under `<storage>/volumes/` (and
+/// tenant subdirectories) after an abrupt crash.
+pub fn cleanup_stale_volume_staging_files(storage: &LayerStore) {
+    let volumes_dir = storage.root().join("volumes");
+    cleanup_volume_staging_dir(&volumes_dir);
+    let Ok(entries) = fs::read_dir(&volumes_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.path().is_dir() {
+            cleanup_volume_staging_dir(&entry.path());
         }
     }
 }
@@ -1067,6 +1154,20 @@ pub fn remove_volume_storage(
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(StorageError::Io(err)),
+    }
+    let volumes_dir = storage.root().join("volumes");
+    if let Ok(entries) = fs::read_dir(&volumes_dir) {
+        let filename = format!("{volume_id}.ext4");
+        for entry in entries.flatten() {
+            let candidate = entry.path().join(&filename);
+            if candidate.is_file() {
+                match fs::remove_file(&candidate) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(StorageError::Io(err)),
+                }
+            }
+        }
     }
     match storage.gc(SystemTime::now()) {
         Ok(report) => Ok(Some(report)),
@@ -1455,6 +1556,7 @@ done
             &[AttachedWritableVolume {
                 volume_id: "ci-cache".to_owned(),
                 host_path: sb_vol.clone(),
+                tenant: None,
             }],
         );
         assert_eq!(staged.len(), 1);
@@ -1569,6 +1671,71 @@ done
             cmdline,
             "mabox.mount=vfs:1:/mnt/data:ro mabox.mount=vfs:2:/mnt/skills:rw"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tenant_scoped_volumes_isolate_same_volume_id_and_write_atomically() {
+        let dir = temp_test_dir("tenant-vol");
+        let storage = LayerStore::new(dir.join("storage"));
+        let first_blob_src = dir.join("blob-a.ext4");
+        let second_blob_src = dir.join("blob-b.ext4");
+        fs::write(&first_blob_src, b"TENANT_A_VOLUME_BYTES").expect("write blob a");
+        fs::write(&second_blob_src, b"TENANT_B_VOLUME_BYTES").expect("write blob b");
+        let blob_a = storage.put_file(&first_blob_src).expect("put a");
+        let blob_b = storage.put_file(&second_blob_src).expect("put b");
+
+        let make_policy = |tenant: &str, digest: &str| {
+            let mut labels = BTreeMap::new();
+            labels.insert("mabox.tenant".to_owned(), tenant.to_owned());
+            SandboxPolicy {
+                labels,
+                mounts: vec![MountSpec {
+                    name: "data".into(),
+                    kind: MountKind::Volume,
+                    source: "shared-name".into(),
+                    mount_path: "/data".into(),
+                    read_only: false,
+                    write_mode: MountWriteMode::ReadWrite,
+                    volume_size_mib: Some(64),
+                    volume_digest: Some(digest.to_owned()),
+                    ..MountSpec::default()
+                }],
+                ..SandboxPolicy::default()
+            }
+        };
+
+        let prep_a = prepare_firecracker_mounts(
+            &storage,
+            &dir.join("sb-a"),
+            &make_policy("tenant-a", blob_a.digest.as_str()),
+            &BTreeMap::new(),
+            &PrepareMountsOptions::default(),
+        )
+        .expect("prep a");
+        let prep_b = prepare_firecracker_mounts(
+            &storage,
+            &dir.join("sb-b"),
+            &make_policy("tenant-b", blob_b.digest.as_str()),
+            &BTreeMap::new(),
+            &PrepareMountsOptions::default(),
+        )
+        .expect("prep b");
+
+        let path_a = tenant_volume_backing_path(&storage, Some("tenant-a"), "shared-name");
+        let path_b = tenant_volume_backing_path(&storage, Some("tenant-b"), "shared-name");
+        assert_ne!(path_a, path_b);
+        assert_eq!(fs::read(&path_a).unwrap(), b"TENANT_A_VOLUME_BYTES");
+        assert_eq!(fs::read(&path_b).unwrap(), b"TENANT_B_VOLUME_BYTES");
+        assert_eq!(
+            prep_a.writable_volumes[0].tenant.as_deref(),
+            Some("tenant-a")
+        );
+        assert_eq!(
+            prep_b.writable_volumes[0].tenant.as_deref(),
+            Some("tenant-b")
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

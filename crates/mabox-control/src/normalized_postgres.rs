@@ -116,7 +116,7 @@ CREATE TABLE IF NOT EXISTS mabox_idempotency_keys (\
     insert_order BIGINT NOT NULL,\
     PRIMARY KEY (tenant_id, idempotency_key)\
 );\
-CREATE UNLOGGED TABLE IF NOT EXISTS mabox_nodes (\
+CREATE TABLE IF NOT EXISTS mabox_nodes (\
     node_id TEXT PRIMARY KEY,\
     last_heartbeat_unix_ms BIGINT NOT NULL,\
     capacity_cpu BIGINT NOT NULL,\
@@ -174,7 +174,7 @@ CREATE TABLE IF NOT EXISTS mabox_autoscaler_state (\
     lease_expires_at_unix_ms BIGINT NOT NULL DEFAULT 0,\
     idle_since_ms JSONB NOT NULL DEFAULT '{}'::jsonb\
 );\
-CREATE UNLOGGED TABLE IF NOT EXISTS mabox_edges (\
+CREATE TABLE IF NOT EXISTS mabox_edges (\
     edge_id TEXT PRIMARY KEY,\
     pool TEXT NOT NULL DEFAULT 'default',\
     tunnel_addr TEXT NOT NULL,\
@@ -1799,7 +1799,9 @@ impl NormalizedPostgresStore {
         let active_on_node: i64 = client
             .query_one(
                 "SELECT COUNT(*) FROM mabox_sandboxes \
-                 WHERE assigned_node = $1 AND observed IN ('Creating', 'Running')",
+                 WHERE assigned_node = $1 \
+                   AND (observed IN ('Creating', 'Running', 'Stopping', 'Dormant') \
+                        OR (observed = 'Paused' AND checkpoint IS NULL))",
                 &[&node.0],
             )
             .await
@@ -1873,12 +1875,13 @@ impl NormalizedPostgresStore {
             mabox_core::SandboxId::new(report.sandbox.clone())
                 .map_err(|e| ControlError::InvalidIdentity(e.to_string()))?,
         )?;
-        let client = self.get_client().await?;
-        let current = client
+        let mut client = self.get_client().await?;
+        let tx = client.transaction().await.map_err(backend_err)?;
+        let current = tx
             .query_opt(
                 &format!(
                     "SELECT {SELECT_SANDBOX_COLS} FROM mabox_sandboxes \
-                     WHERE tenant_id = $1 AND sandbox_id = $2"
+                     WHERE tenant_id = $1 AND sandbox_id = $2 FOR UPDATE"
                 ),
                 &[&key.tenant, &key.sandbox.as_str()],
             )
@@ -1887,14 +1890,33 @@ impl NormalizedPostgresStore {
             .map(|row| decode_sandbox(&row, 0))
             .transpose()?
             .ok_or_else(|| ControlError::NotFound(key.clone()))?;
-        if current.runtime_generation != report.generation
-            || current.fence_token != report.fence_token
-        {
-            return Err(ControlError::StaleFence {
-                expected_generation: current.runtime_generation,
-                expected_fence: current.fence_token,
-            });
-        }
+        let _next_fence = match mabox_core::fsm::sandbox::validate_emergency_checkpoint(
+            current.observed.into(),
+            current.assigned_node.as_deref(),
+            &report.node_id,
+            mabox_core::fsm::FenceStamp::new(current.runtime_generation, current.fence_token),
+            mabox_core::fsm::FenceStamp::new(report.generation, report.fence_token),
+        ) {
+            Ok(bumped) => bumped,
+            Err(mabox_core::fsm::sandbox::SandboxFsmError::StaleFence { expected, .. }) => {
+                return Err(ControlError::StaleFence {
+                    expected_generation: expected.generation,
+                    expected_fence: expected.fence_token,
+                });
+            }
+            Err(mabox_core::fsm::sandbox::SandboxFsmError::WrongOwnerNode) => {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "emergency checkpoint node {:?} does not own sandbox {}",
+                    report.node_id, key.sandbox
+                )));
+            }
+            Err(_) => {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "cannot emergency-checkpoint terminal sandbox in state {:?}",
+                    current.observed
+                )));
+            }
+        };
         let mut policy = current.policy.clone();
         if let Some(compat) = report.compat_class_id.as_deref().filter(|s| !s.is_empty()) {
             policy.required_compat_class = Some(compat.to_owned());
@@ -1905,12 +1927,14 @@ impl NormalizedPostgresStore {
         let activity = u64_to_i64(report.at_unix_ms, "sandbox.last_activity_unix_ms")?;
         let cp_json = Json(&report.checkpoint);
         let policy_json = Json(&policy);
-        let updated_row = client
+        let updated_row = tx
             .query_opt(
                 &format!(
                     "UPDATE mabox_sandboxes SET \
                          desired = 'Paused', observed = 'Paused', checkpoint = $5, \
                          assigned_node = NULL, pending_assignment = FALSE, \
+                         autopause_due_at_unix_ms = NULL, \
+                         fence_token = fence_token + 1, \
                          policy = $6, revision = $7, last_activity_unix_ms = $8 \
                      WHERE tenant_id = $1 AND sandbox_id = $2 \
                        AND runtime_generation = $3 AND fence_token = $4 \
@@ -1934,6 +1958,16 @@ impl NormalizedPostgresStore {
                 expected_fence: current.fence_token,
             })?;
         let persisted = decode_sandbox(&updated_row, 0)?;
+        let _ = tx
+            .execute(
+                "UPDATE mabox_operations \
+                 SET phase = 'Failed', error = 'sandbox preempted via emergency checkpoint' \
+                 WHERE tenant_id = $1 AND sandbox_id = $2 AND phase IN ('Pending', 'Running')",
+                &[&key.tenant, &key.sandbox.as_str()],
+            )
+            .await
+            .map_err(backend_err)?;
+        let durable_unix_ms = (!report.local_only_peer_handoff).then_some(report.at_unix_ms);
         let cp_rec = CheckpointRecord {
             tenant: key.tenant.clone(),
             sandbox: report.checkpoint.source_sandbox.clone(),
@@ -1956,10 +1990,10 @@ impl NormalizedPostgresStore {
             } else {
                 crate::CheckpointRemoteState::Durable
             },
-            durable_unix_ms: None,
+            durable_unix_ms,
         };
         let cp_payload = Json(&cp_rec);
-        let _ = client
+        let _ = tx
             .execute(
                 "INSERT INTO mabox_checkpoints \
                  (tenant_id, sandbox_id, checkpoint_id, status, pool, created_unix_ms, payload) \
@@ -1977,6 +2011,7 @@ impl NormalizedPostgresStore {
             )
             .await
             .map_err(backend_err)?;
+        tx.commit().await.map_err(backend_err)?;
         let details = json!({
             "node_id": report.node_id,
             "generation": report.generation,
@@ -2107,12 +2142,22 @@ impl NormalizedPostgresStore {
     /// # Errors
     ///
     /// Returns [`ControlError`] on missing release, active pool rollout, or DB error.
+    #[allow(clippy::too_many_lines)]
     pub async fn create_rollout_async(
         &self,
         rollout: &crate::RolloutRecord,
     ) -> Result<crate::RolloutRecord, ControlError> {
-        let client = self.get_client().await?;
-        let has_rel = client
+        let mut client = self.get_client().await?;
+        let norm_pool = crate::normalize_pool_id(&rollout.pool);
+        let tx = client.transaction().await.map_err(backend_err)?;
+        let _ = tx
+            .execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended('mabox_rollout:' || $1, 0))",
+                &[&norm_pool],
+            )
+            .await
+            .map_err(backend_err)?;
+        let has_rel = tx
             .query_opt(
                 "SELECT 1 FROM mabox_releases WHERE release_id = $1",
                 &[&rollout.target_release_id],
@@ -2126,8 +2171,21 @@ impl NormalizedPostgresStore {
                 rollout.target_release_id
             )));
         }
-        let norm_pool = crate::normalize_pool_id(&rollout.pool);
-        let has_active = client
+        let has_dup_id = tx
+            .query_opt(
+                "SELECT 1 FROM mabox_rollouts WHERE rollout_id = $1",
+                &[&rollout.rollout_id],
+            )
+            .await
+            .map_err(backend_err)?
+            .is_some();
+        if has_dup_id {
+            return Err(ControlError::InvalidSpec(format!(
+                "rollout_id {:?} already exists",
+                rollout.rollout_id
+            )));
+        }
+        let has_active = tx
             .query_opt(
                 "SELECT rollout_id FROM mabox_rollouts \
                  WHERE pool = $1 AND status NOT IN ('succeeded', 'rolled_back', 'failed') LIMIT 1",
@@ -2144,7 +2202,7 @@ impl NormalizedPostgresStore {
         let updated_i64 = u64_to_i64(rollout.updated_unix_ms, "rollout.updated_unix_ms")?;
         let status_str = rollout.status.as_str();
         let payload = Json(rollout);
-        let _ = client
+        let _ = tx
             .execute(
                 "INSERT INTO mabox_rollouts \
                  (rollout_id, pool, status, from_release_id, target_release_id, updated_unix_ms, payload) \
@@ -2161,6 +2219,7 @@ impl NormalizedPostgresStore {
             )
             .await
             .map_err(backend_err)?;
+        tx.commit().await.map_err(backend_err)?;
         let details = json!({
             "rollout_id": rollout.rollout_id,
             "pool": norm_pool,
@@ -2253,11 +2312,36 @@ impl NormalizedPostgresStore {
         &self,
         rollout: &crate::RolloutRecord,
     ) -> Result<crate::RolloutRecord, ControlError> {
-        let client = self.get_client().await?;
+        let mut client = self.get_client().await?;
+        let tx = client.transaction().await.map_err(backend_err)?;
         let updated_i64 = u64_to_i64(rollout.updated_unix_ms, "rollout.updated_unix_ms")?;
         let status_str = rollout.status.as_str();
         let payload = Json(rollout);
-        let updated = client
+        let Some(existing_row) = tx
+            .query_opt(
+                "SELECT status FROM mabox_rollouts WHERE rollout_id = $1 FOR UPDATE",
+                &[&rollout.rollout_id],
+            )
+            .await
+            .map_err(backend_err)?
+        else {
+            return Err(ControlError::InvalidSpec(format!(
+                "rollout {:?} not found",
+                rollout.rollout_id
+            )));
+        };
+        let existing_status: String = existing_row.try_get(0).map_err(backend_err)?;
+        if matches!(
+            existing_status.as_str(),
+            "succeeded" | "rolled_back" | "failed"
+        ) && existing_status != status_str
+        {
+            return Err(ControlError::InvalidSpec(format!(
+                "cannot transition terminal rollout {:?} from {existing_status} to {status_str}",
+                rollout.rollout_id
+            )));
+        }
+        let _ = tx
             .execute(
                 "UPDATE mabox_rollouts SET status = $2, updated_unix_ms = $3, payload = $4 \
                  WHERE rollout_id = $1",
@@ -2265,12 +2349,7 @@ impl NormalizedPostgresStore {
             )
             .await
             .map_err(backend_err)?;
-        if updated == 0 {
-            return Err(ControlError::InvalidSpec(format!(
-                "rollout {:?} not found",
-                rollout.rollout_id
-            )));
-        }
+        tx.commit().await.map_err(backend_err)?;
         let action = if rollout.status == crate::RolloutStatus::RolledBack {
             "rollout.rolled_back"
         } else if rollout.status == crate::RolloutStatus::Succeeded {
@@ -2524,8 +2603,11 @@ impl NormalizedPostgresStore {
             .prepare_cached(
                 "UPDATE mabox_autoscaler_state \
                  SET idle_since_ms = $2, \
+                     lease_holder = CASE WHEN $3 THEN '' ELSE lease_holder END, \
                      lease_expires_at_unix_ms = CASE WHEN $3 THEN 0 ELSE lease_expires_at_unix_ms END \
-                 WHERE id = 1 AND lease_holder = $1",
+                 WHERE id = 1 \
+                   AND lease_holder = $1 \
+                   AND ($3 OR lease_expires_at_unix_ms > 0)",
             )
             .await
             .map_err(backend_err)?;
@@ -3022,16 +3104,37 @@ impl NormalizedPostgresStore {
         id_or_alias: &str,
     ) -> Result<Option<TemplateRecord>, ControlError> {
         let client = self.get_client().await?;
-        let stmt = client
+        let by_id_stmt = client
             .prepare_cached(
                 "DELETE FROM mabox_templates \
-                 WHERE tenant_id = $1 AND (template_id = $2 OR alias = $2) \
+                 WHERE tenant_id = $1 AND template_id = $2 \
+                 RETURNING payload",
+            )
+            .await
+            .map_err(backend_err)?;
+        if let Some(row) = client
+            .query_opt(&by_id_stmt, &[&tenant, &id_or_alias])
+            .await
+            .map_err(backend_err)?
+        {
+            let payload: Json<TemplateRecord> = row.try_get(0).map_err(backend_err)?;
+            return Ok(Some(payload.0));
+        }
+        let by_alias_stmt = client
+            .prepare_cached(
+                "DELETE FROM mabox_templates \
+                 WHERE ctid = (\
+                     SELECT ctid FROM mabox_templates \
+                     WHERE tenant_id = $1 AND alias = $2 \
+                     ORDER BY template_id ASC \
+                     LIMIT 1\
+                 ) \
                  RETURNING payload",
             )
             .await
             .map_err(backend_err)?;
         let row = client
-            .query_opt(&stmt, &[&tenant, &id_or_alias])
+            .query_opt(&by_alias_stmt, &[&tenant, &id_or_alias])
             .await
             .map_err(backend_err)?;
         match row {
@@ -3298,15 +3401,24 @@ impl NormalizedPostgresStore {
         let tmpl_pin = client
             .prepare_cached(
                 "SELECT template_id FROM mabox_templates \
-                 WHERE status <> 'deleting' \
-                   AND payload->'golden_snapshot'->>'source_sandbox' = $1 \
-                   AND payload->'golden_snapshot'->>'checkpoint_id' = $2 \
+                 WHERE tenant_id = $1 \
+                   AND status <> 'deleting' \
+                   AND (\
+                     (payload->'golden_snapshot'->>'source_sandbox' = $2 \
+                      AND payload->'golden_snapshot'->>'checkpoint_id' = $3) \
+                     OR EXISTS (\
+                         SELECT 1 \
+                         FROM jsonb_each(COALESCE(payload->'golden_snapshots_by_compat', '{}'::jsonb)) kv \
+                         WHERE kv.value->>'source_sandbox' = $2 \
+                           AND kv.value->>'checkpoint_id' = $3\
+                     )\
+                   ) \
                  LIMIT 1",
             )
             .await
             .map_err(backend_err)?;
         if let Some(row) = client
-            .query_opt(&tmpl_pin, &[&sandbox, &checkpoint_id])
+            .query_opt(&tmpl_pin, &[&tenant, &sandbox, &checkpoint_id])
             .await
             .map_err(backend_err)?
         {
@@ -3319,18 +3431,19 @@ impl NormalizedPostgresStore {
         let sb_pin = client
             .prepare_cached(
                 "SELECT sandbox_id FROM mabox_sandboxes \
-                 WHERE observed <> 'Stopped' \
+                 WHERE tenant_id = $1 \
+                   AND observed <> 'Stopped' \
                    AND (\
-                     (checkpoint->>'source_sandbox' = $1 AND checkpoint->>'checkpoint_id' = $2) \
-                     OR (policy->'template_snapshot'->>'source_sandbox' = $1 \
-                         AND policy->'template_snapshot'->>'checkpoint_id' = $2)\
+                     (checkpoint->>'source_sandbox' = $2 AND checkpoint->>'checkpoint_id' = $3) \
+                     OR (policy->'template_snapshot'->>'source_sandbox' = $2 \
+                         AND policy->'template_snapshot'->>'checkpoint_id' = $3)\
                    ) \
                  LIMIT 1",
             )
             .await
             .map_err(backend_err)?;
         if let Some(row) = client
-            .query_opt(&sb_pin, &[&sandbox, &checkpoint_id])
+            .query_opt(&sb_pin, &[&tenant, &sandbox, &checkpoint_id])
             .await
             .map_err(backend_err)?
         {
@@ -3343,15 +3456,16 @@ impl NormalizedPostgresStore {
         let op_pin = client
             .prepare_cached(
                 "SELECT operation_id FROM mabox_operations \
-                 WHERE phase IN ('Pending', 'Running') \
-                   AND command->'Restore'->'checkpoint'->>'source_sandbox' = $1 \
-                   AND command->'Restore'->'checkpoint'->>'checkpoint_id' = $2 \
+                 WHERE tenant_id = $1 \
+                   AND phase IN ('Pending', 'Running') \
+                   AND command->'Restore'->'checkpoint'->>'source_sandbox' = $2 \
+                   AND command->'Restore'->'checkpoint'->>'checkpoint_id' = $3 \
                  LIMIT 1",
             )
             .await
             .map_err(backend_err)?;
         if let Some(row) = client
-            .query_opt(&op_pin, &[&sandbox, &checkpoint_id])
+            .query_opt(&op_pin, &[&tenant, &sandbox, &checkpoint_id])
             .await
             .map_err(backend_err)?
         {
@@ -3401,7 +3515,7 @@ impl NormalizedPostgresStore {
         let client = self.get_client().await?;
         let stmt = client
             .prepare_cached(
-                "SELECT tenant_id, sandbox_id, checkpoint_id, pool FROM mabox_checkpoints \
+                "SELECT payload FROM mabox_checkpoints \
                  WHERE status = 'deleting' AND pool = $1 \
                  ORDER BY created_unix_ms ASC \
                  LIMIT $2",
@@ -3414,13 +3528,23 @@ impl NormalizedPostgresStore {
             .map_err(backend_err)?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
+            let rec: CheckpointRecord = row
+                .try_get::<_, Json<CheckpointRecord>>(0)
+                .map_err(backend_err)?
+                .0;
+            let (target_node_id, local_only) = match rec.remote_state {
+                crate::CheckpointRemoteState::LocalOnly { owner_node_id } => {
+                    (Some(owner_node_id), true)
+                }
+                _ => (None, false),
+            };
             out.push(NodeCheckpointDeleteDispatch {
-                tenant: row.try_get(0).map_err(backend_err)?,
-                source_sandbox: row.try_get(1).map_err(backend_err)?,
-                checkpoint_id: row.try_get(2).map_err(backend_err)?,
-                pool: row.try_get(3).map_err(backend_err)?,
-                target_node_id: None,
-                local_only: false,
+                tenant: rec.tenant,
+                source_sandbox: rec.sandbox,
+                checkpoint_id: rec.checkpoint_id,
+                pool: rec.pool,
+                target_node_id,
+                local_only,
             });
         }
         Ok(out)
@@ -3441,6 +3565,7 @@ impl NormalizedPostgresStore {
                 .prepare_cached(
                     "DELETE FROM mabox_checkpoints \
                      WHERE tenant_id = $1 AND sandbox_id = $2 AND checkpoint_id = $3 \
+                       AND status = 'deleting' \
                      RETURNING payload",
                 )
                 .await
@@ -3453,6 +3578,19 @@ impl NormalizedPostgresStore {
                 .await
                 .map_err(backend_err)?
             else {
+                if let Some(existing) = self
+                    .get_checkpoint_async(
+                        &event.tenant,
+                        &event.source_sandbox,
+                        &event.checkpoint_id,
+                    )
+                    .await?
+                {
+                    return Err(ControlError::InvalidNodeState(format!(
+                        "cannot finalize delete for checkpoint {}/{}/{} in status {:?}",
+                        event.tenant, event.source_sandbox, event.checkpoint_id, existing.status
+                    )));
+                }
                 return Ok(None);
             };
             let mut removed: CheckpointRecord = row
@@ -3494,6 +3632,7 @@ impl NormalizedPostgresStore {
     /// # Errors
     ///
     /// Returns [`ControlError::Store`] on PostgreSQL error.
+    #[allow(clippy::too_many_lines)]
     pub async fn apply_checkpoint_durability_event_async(
         &self,
         event: &crate::CheckpointDurabilityEvent,
@@ -3523,14 +3662,71 @@ impl NormalizedPostgresStore {
             self.get_checkpoint_async(&event.tenant, &event.source_sandbox, &event.checkpoint_id)
                 .await?
         };
-        let mut rec = match existing {
-            Some(existing) => existing,
-            None => CheckpointRecord {
+        let mut rec = if let Some(existing) = existing {
+            if existing.status == CheckpointStatus::Deleting {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "cannot update durability for deleting checkpoint {}/{}/{}",
+                    existing.tenant, existing.sandbox, existing.checkpoint_id
+                )));
+            }
+            existing
+        } else {
+            let client = self.get_client().await?;
+            let inflight_stmt = client
+                .prepare_cached(
+                    "SELECT 1 FROM mabox_operations \
+                     WHERE tenant_id = $1 AND sandbox_id = $2 \
+                       AND phase IN ('Pending', 'Running') \
+                       AND kind IN ('Pause', 'Snapshot') \
+                     LIMIT 1",
+                )
+                .await
+                .map_err(backend_err)?;
+            let has_inflight = client
+                .query_opt(&inflight_stmt, &[&event.tenant, &event.source_sandbox])
+                .await
+                .map_err(backend_err)?
+                .is_some();
+            let deleted_stmt = client
+                .prepare_cached(
+                    "SELECT 1 FROM mabox_audit_events \
+                     WHERE tenant_id = $1 AND sandbox_id = $2 \
+                       AND action = 'checkpoint.deleted' \
+                       AND details->>'checkpoint_id' = $3 \
+                     LIMIT 1",
+                )
+                .await
+                .map_err(backend_err)?;
+            let already_deleted = client
+                .query_opt(
+                    &deleted_stmt,
+                    &[&event.tenant, &event.source_sandbox, &event.checkpoint_id],
+                )
+                .await
+                .map_err(backend_err)?
+                .is_some();
+            if !has_inflight || already_deleted {
+                return Ok(None);
+            }
+            let pool_stmt = client
+                .prepare_cached(
+                    "SELECT COALESCE(NULLIF(BTRIM(policy->>'pool'), ''), 'default') \
+                     FROM mabox_sandboxes WHERE tenant_id = $1 AND sandbox_id = $2",
+                )
+                .await
+                .map_err(backend_err)?;
+            let pool = client
+                .query_opt(&pool_stmt, &[&event.tenant, &event.source_sandbox])
+                .await
+                .map_err(backend_err)?
+                .and_then(|r| r.try_get::<_, String>(0).ok())
+                .unwrap_or_else(crate::default_pool_id);
+            CheckpointRecord {
                 tenant: event.tenant.clone(),
                 sandbox: event.source_sandbox.clone(),
                 checkpoint_id: event.checkpoint_id.clone(),
                 status: CheckpointStatus::Active,
-                pool: crate::default_pool_id(),
+                pool,
                 node_id: Some(event.node_id.clone()),
                 storage_bytes: None,
                 compat_class_id: None,
@@ -3539,16 +3735,23 @@ impl NormalizedPostgresStore {
                 error: None,
                 remote_state: event.remote_state.clone(),
                 durable_unix_ms: event.remote_state.is_durable().then_some(event.at_unix_ms),
-            },
+            }
         };
-        if rec.durable_unix_ms.is_some()
-            && matches!(
-                event.remote_state,
-                crate::CheckpointRemoteState::Uploading { .. }
-                    | crate::CheckpointRemoteState::LocalOnly { .. }
-            )
-        {
-            return Ok(Some(rec));
+        match mabox_core::fsm::checkpoint::evaluate_checkpoint_durability_transition(
+            rec.status.as_fsm_status(),
+            rec.durable_unix_ms.is_some(),
+            event.remote_state.as_fsm_kind(),
+        ) {
+            Err(_) => {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "cannot update durability for deleting checkpoint {}/{}/{}",
+                    rec.tenant, rec.sandbox, rec.checkpoint_id
+                )));
+            }
+            Ok(mabox_core::fsm::checkpoint::DurabilityTransition::IgnoreMonotonicRegression) => {
+                return Ok(Some(rec));
+            }
+            Ok(mabox_core::fsm::checkpoint::DurabilityTransition::Apply) => {}
         }
         rec.remote_state = event.remote_state.clone();
         match &event.remote_state {
@@ -3836,8 +4039,12 @@ impl NormalizedPostgresStore {
             .try_get::<_, Json<VolumeRecord>>(0)
             .map_err(backend_err)?
             .0;
+        let was_rw_writer = vol
+            .attachments
+            .iter()
+            .any(|a| a.sandbox == sandbox && !a.read_only && !a.ephemeral);
         vol.attachments.retain(|a| a.sandbox != sandbox);
-        if let Some(digest) = storage_digest {
+        if was_rw_writer && let Some(digest) = storage_digest {
             vol.storage_digest = Some(digest.to_owned());
         }
         if vol.attachments.is_empty() && vol.status == VolumeStatus::Attached {
@@ -3987,32 +4194,54 @@ impl NormalizedPostgresStore {
     /// # Errors
     ///
     /// Returns [`ControlError::Store`] on PostgreSQL error.
+    #[allow(clippy::too_many_lines)]
     pub async fn apply_volume_event_async(
         &self,
         event: &VolumeSyncEvent,
     ) -> Result<Option<VolumeRecord>, ControlError> {
-        let client = self.get_client().await?;
+        let mut client = self.get_client().await?;
+        let tx = client.transaction().await.map_err(backend_err)?;
+        let sel = tx
+            .prepare_cached(
+                "SELECT payload FROM mabox_volumes \
+                 WHERE tenant_id = $1 AND volume_id = $2 FOR UPDATE",
+            )
+            .await
+            .map_err(backend_err)?;
+        let Some(row) = tx
+            .query_opt(&sel, &[&event.tenant, &event.volume_id])
+            .await
+            .map_err(backend_err)?
+        else {
+            return Ok(None);
+        };
+        let mut rec: VolumeRecord = row
+            .try_get::<_, Json<VolumeRecord>>(0)
+            .map_err(backend_err)?
+            .0;
         if event.deleted {
-            let del_stmt = client
+            if rec.status != VolumeStatus::Deleting || !rec.attachments.is_empty() {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "cannot finalize delete for volume {}/{} in status {:?} with {} attachment(s)",
+                    event.tenant,
+                    event.volume_id,
+                    rec.status,
+                    rec.attachments.len()
+                )));
+            }
+            let del_stmt = tx
                 .prepare_cached(
                     "DELETE FROM mabox_volumes \
-                     WHERE tenant_id = $1 AND volume_id = $2 RETURNING payload",
+                     WHERE tenant_id = $1 AND volume_id = $2",
                 )
                 .await
                 .map_err(backend_err)?;
-            let Some(row) = client
-                .query_opt(&del_stmt, &[&event.tenant, &event.volume_id])
+            tx.execute(&del_stmt, &[&event.tenant, &event.volume_id])
                 .await
-                .map_err(backend_err)?
-            else {
-                return Ok(None);
-            };
-            let mut removed: VolumeRecord = row
-                .try_get::<_, Json<VolumeRecord>>(0)
-                .map_err(backend_err)?
-                .0;
-            removed.updated_unix_ms = event.at_unix_ms;
-            removed.error = None;
+                .map_err(backend_err)?;
+            tx.commit().await.map_err(backend_err)?;
+            rec.updated_unix_ms = event.at_unix_ms;
+            rec.error = None;
             let details = json!({ "volume_id": event.volume_id });
             let _ = self
                 .record_audit_async(
@@ -4025,34 +4254,31 @@ impl NormalizedPostgresStore {
                     &details,
                 )
                 .await?;
-            Ok(Some(removed))
+            Ok(Some(rec))
         } else {
-            let Some(mut rec) = self
-                .get_volume_async(&event.tenant, &event.volume_id)
-                .await?
-            else {
-                return Ok(None);
-            };
+            if event.at_unix_ms < rec.updated_unix_ms {
+                return Ok(Some(rec));
+            }
             if let Some(digest) = &event.storage_digest {
                 rec.storage_digest = Some(digest.clone());
             }
             rec.error.clone_from(&event.error);
             rec.updated_unix_ms = event.at_unix_ms;
             let updated_i64 = u64_to_i64(event.at_unix_ms, "volume.updated_unix_ms")?;
-            let upd = client
+            let upd = tx
                 .prepare_cached(
                     "UPDATE mabox_volumes SET updated_unix_ms = $3, payload = $4 \
                      WHERE tenant_id = $1 AND volume_id = $2",
                 )
                 .await
                 .map_err(backend_err)?;
-            client
-                .execute(
-                    &upd,
-                    &[&event.tenant, &event.volume_id, &updated_i64, &Json(&rec)],
-                )
-                .await
-                .map_err(backend_err)?;
+            tx.execute(
+                &upd,
+                &[&event.tenant, &event.volume_id, &updated_i64, &Json(&rec)],
+            )
+            .await
+            .map_err(backend_err)?;
+            tx.commit().await.map_err(backend_err)?;
             Ok(Some(rec))
         }
     }
@@ -4117,7 +4343,7 @@ impl NormalizedPostgresStore {
             let audit_stmt = client
                 .prepare_cached(
                     "INSERT INTO mabox_audit_events \
-                     (order_seq, event_id, at_unix_ms, tenant_id, sandbox_id, action, actor, operation_id, details) \
+                     (insert_order, event_id, at_unix_ms, tenant_id, sandbox_id, action, actor, operation_id, details) \
                      VALUES (nextval('mabox_order_seq'), 'audit-' || nextval('mabox_control_seq'), $1, $2, $3, 'api_key.created', 'control-plane', NULL, $4)",
                 )
                 .await
@@ -4246,7 +4472,7 @@ impl NormalizedPostgresStore {
             let audit_stmt = client
                 .prepare_cached(
                     "INSERT INTO mabox_audit_events \
-                     (order_seq, event_id, at_unix_ms, tenant_id, sandbox_id, action, actor, operation_id, details) \
+                     (insert_order, event_id, at_unix_ms, tenant_id, sandbox_id, action, actor, operation_id, details) \
                      VALUES (nextval('mabox_order_seq'), 'audit-' || nextval('mabox_control_seq'), $1, $2, $3, 'api_key.revoked', 'control-plane', NULL, $4)",
                 )
                 .await
@@ -4405,7 +4631,9 @@ impl NormalizedPostgresStore {
             if sandbox.assigned_node.is_some()
                 && matches!(
                     sandbox.observed,
-                    mabox_core::SandboxState::Running | mabox_core::SandboxState::Paused
+                    mabox_core::SandboxState::Running
+                        | mabox_core::SandboxState::Paused
+                        | mabox_core::SandboxState::Dormant
                 )
             {
                 match self

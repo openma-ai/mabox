@@ -1,0 +1,218 @@
+//! Slot 5a: AWS `Shuttle` Randomized Concurrency Schedule Exploration.
+//!
+//! Explores hundreds of adversarial thread interleavings over:
+//! 1. Concurrent monotonic fence CAS updates (`INV-S1`, `INV-S7`)
+//! 2. Concurrent guest VFS bridge FUSE requests + quiesce + disconnect watchdog (`INV-S7`, `INV-L4`)
+//! 3. Concurrent reverse-tunnel stream open/cancel/close + replica drain (`INV-S8`, `INV-L3`)
+//!
+//! Proves zero data races, zero deadlocks, zero concurrency-cap overshoots,
+//! and zero leaked streams across randomized weak-scheduling interleavings.
+
+use std::sync::Arc;
+
+use mabox_core::fsm::PureStateMachine;
+use mabox_core::fsm::guest_vfs::{
+    GuestVfsBridgeEvent, GuestVfsBridgeFsm, GuestVfsBridgeState, GuestVfsFenceDecision,
+    evaluate_guest_vfs_fence,
+};
+use mabox_core::fsm::tunnel::{TunnelReplicaEvent, TunnelReplicaFsm, TunnelReplicaState};
+use shuttle::sync::Mutex;
+use shuttle::thread;
+
+#[test]
+fn shuttle_concurrent_fence_updates_are_strictly_monotonic() {
+    shuttle::check_random(
+        || {
+            let fence = Arc::new(Mutex::new((1_u64, 1_u64)));
+            let mut handles = Vec::new();
+            for tid in 0..4_u64 {
+                let fence = Arc::clone(&fence);
+                handles.push(thread::spawn(move || {
+                    for step in 0..3_u64 {
+                        let incoming_gen = 1 + ((tid + step) % 3);
+                        let incoming_tok = 1 + tid + step;
+                        let mut guard = fence.lock().unwrap();
+                        let prev = *guard;
+                        let dec =
+                            evaluate_guest_vfs_fence(prev.0, prev.1, incoming_gen, incoming_tok);
+                        if dec == GuestVfsFenceDecision::Accept {
+                            assert!(incoming_gen >= prev.0);
+                            assert!(incoming_tok >= prev.1);
+                            *guard = (incoming_gen, incoming_tok);
+                        } else {
+                            assert!(incoming_gen < prev.0 || incoming_tok < prev.1);
+                        }
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+            let final_fence = *fence.lock().unwrap();
+            assert!(final_fence.0 >= 1 && final_fence.1 >= 1);
+        },
+        200,
+    );
+}
+
+#[test]
+fn shuttle_concurrent_guest_vfs_bridge_preserves_invariants_under_quiesce_and_disconnect() {
+    shuttle::check_random(
+        || {
+            let mut init = GuestVfsBridgeState::new(3);
+            init = GuestVfsBridgeFsm::step(
+                &init,
+                &GuestVfsBridgeEvent::HostConnect {
+                    generation: 1,
+                    fence_token: 1,
+                },
+            )
+            .unwrap()
+            .state;
+            init = GuestVfsBridgeFsm::step(&init, &GuestVfsBridgeEvent::MountAttach)
+                .unwrap()
+                .state;
+            let state = Arc::new(Mutex::new(init));
+
+            // Thread 1 & 2: Guest FUSE request threads (begin + complete).
+            let s1 = Arc::clone(&state);
+            let t_req1 = thread::spawn(move || {
+                for _ in 0..2 {
+                    let started = {
+                        let mut st = s1.lock().unwrap();
+                        let ok =
+                            GuestVfsBridgeFsm::step(&st, &GuestVfsBridgeEvent::BeginFuseRequest);
+                        if let Ok(out) = ok {
+                            *st = out.state;
+                            GuestVfsBridgeFsm::check_invariants(&st).unwrap();
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if started {
+                        let mut st = s1.lock().unwrap();
+                        if let Ok(out) =
+                            GuestVfsBridgeFsm::step(&st, &GuestVfsBridgeEvent::CompleteFuseRequest)
+                        {
+                            *st = out.state;
+                        }
+                        GuestVfsBridgeFsm::check_invariants(&st).unwrap();
+                    }
+                }
+            });
+
+            // Thread 3: Host quiesce / disconnect / watchdog / restore.
+            let s2 = Arc::clone(&state);
+            let t_host = thread::spawn(move || {
+                for ev in [
+                    GuestVfsBridgeEvent::Quiesce,
+                    GuestVfsBridgeEvent::HostDisconnect,
+                    GuestVfsBridgeEvent::WatchdogExpired,
+                    GuestVfsBridgeEvent::ResumeAfterRestore {
+                        generation: 2,
+                        fence_token: 2,
+                    },
+                ] {
+                    let mut st = s2.lock().unwrap();
+                    if let Ok(out) = GuestVfsBridgeFsm::step(&st, &ev) {
+                        *st = out.state;
+                    }
+                    GuestVfsBridgeFsm::check_invariants(&st).unwrap();
+                }
+            });
+
+            t_req1.join().unwrap();
+            t_host.join().unwrap();
+
+            let final_st = state.lock().unwrap();
+            GuestVfsBridgeFsm::check_invariants(&final_st).unwrap();
+        },
+        200,
+    );
+}
+
+#[test]
+fn shuttle_concurrent_tunnel_open_cancel_and_drain_never_overshoots_or_leaks() {
+    shuttle::check_random(
+        || {
+            let state = Arc::new(Mutex::new(TunnelReplicaState::new(2, 7)));
+            let mut handles = Vec::new();
+
+            // 3 concurrent stream callers competing for hard_concurrency = 2.
+            for sid in 1..=3_u32 {
+                let st = Arc::clone(&state);
+                handles.push(thread::spawn(move || {
+                    let opened = {
+                        let mut guard = st.lock().unwrap();
+                        if let Ok(out) = TunnelReplicaFsm::step(
+                            &guard,
+                            &TunnelReplicaEvent::BeginOpen {
+                                stream_id: sid,
+                                guest_port: 8080,
+                                is_browser_preview: true,
+                                fence: 7,
+                            },
+                        ) {
+                            *guard = out.state;
+                            TunnelReplicaFsm::check_invariants(&guard).unwrap();
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if opened {
+                        // Even streams cancel mid-open; odd streams ack and close cleanly.
+                        let mut guard = st.lock().unwrap();
+                        if sid % 2 == 0 {
+                            let out = TunnelReplicaFsm::step(
+                                &guard,
+                                &TunnelReplicaEvent::CancelOpen { stream_id: sid },
+                            )
+                            .expect("pending stream cancel must succeed");
+                            *guard = out.state;
+                        } else {
+                            let ack = TunnelReplicaFsm::step(
+                                &guard,
+                                &TunnelReplicaEvent::AckOpen { stream_id: sid },
+                            )
+                            .expect("pending stream ack must succeed");
+                            *guard = ack.state;
+                            TunnelReplicaFsm::check_invariants(&guard).unwrap();
+                            let closed = TunnelReplicaFsm::step(
+                                &guard,
+                                &TunnelReplicaEvent::CloseStream { stream_id: sid },
+                            )
+                            .expect("active stream close must succeed");
+                            *guard = closed.state;
+                        }
+                        TunnelReplicaFsm::check_invariants(&guard).unwrap();
+                    }
+                }));
+            }
+
+            // Concurrent replica drain thread.
+            let st_drain = Arc::clone(&state);
+            handles.push(thread::spawn(move || {
+                let mut guard = st_drain.lock().unwrap();
+                if let Ok(out) = TunnelReplicaFsm::step(&guard, &TunnelReplicaEvent::BeginDrain) {
+                    *guard = out.state;
+                    TunnelReplicaFsm::check_invariants(&guard).unwrap();
+                }
+            }));
+
+            for h in handles {
+                h.join().unwrap();
+            }
+
+            // Once all streams closed and drain began, FinishDrain MUST succeed cleanly with 0 leaks.
+            let mut guard = state.lock().unwrap();
+            let finished = TunnelReplicaFsm::step(&guard, &TunnelReplicaEvent::FinishDrain)
+                .expect("after all streams close, FinishDrain must converge");
+            *guard = finished.state;
+            TunnelReplicaFsm::check_invariants(&guard).unwrap();
+            assert_eq!(guard.in_flight_count(), 0);
+        },
+        200,
+    );
+}

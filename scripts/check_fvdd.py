@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+"""Enforce Formal-Verification-Driven Design (FVDD) architectural invariants.
+
+Checks all 5 FVDD rings and 6 orthogonal verification slots (ADR-017):
+1. Pure Sans-I/O boundary inside `crates/mabox-core/src/fsm/`:
+   Forbids wall-clock time, filesystem/network/process/env I/O, async/await,
+   non-deterministic hash maps (`HashMap`/`HashSet`/`RandomState`), locks/interior
+   mutability, and `unsafe` outside `#[cfg(test)]`.
+2. Verification completeness:
+   Every FSM module under `crates/mabox-core/src/fsm/` (other than `mod.rs`) must
+   implement `PureStateMachine` (`check_invariants`) and run `bfs_verify` in tests.
+3. Master Invariant Ledger (`formal/invariants.md`):
+   Verifies Safety (`INV-S*`), Liveness (`INV-L*`), and Security (`INV-SEC*`)
+   invariants are documented and non-empty.
+4. Paired TLA+ model discipline:
+   Every `formal/tla/*.tla` specification must have both a hardened `<Model>.cfg`
+   (`Buggy = FALSE`) and a pre-fix counterexample config `bugs/<Model>_Buggy.cfg`
+   (`Buggy = TRUE`).
+5. Lean 4 unbounded proof hygiene (`formal/lean/`):
+   Verifies `MaboxProofs.lean`, all `MaboxProofs/*.lean`, and `NegativeCheck.lean`
+   exist and contain zero `sorry` or custom `axiom` declarations.
+6. Ring 4 verification crate (`crates/mabox-verify/`):
+   Verifies `publish = false` and all 6 verification slot test suites exist.
+7. Production delegation:
+   Verifies production shells across `mabox-core`, `mabox-control`, `mabox-proxy`,
+   `mabox-guest-agent`, and `mabox-vfs` actively delegate to the pure `fsm` kernel
+   so verified transitions remain the single source of truth.
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parent.parent
+FSM_DIR = ROOT / "crates" / "mabox-core" / "src" / "fsm"
+TLA_DIR = ROOT / "formal" / "tla"
+LEAN_DIR = ROOT / "formal" / "lean"
+INVARIANTS_LEDGER = ROOT / "formal" / "invariants.md"
+VERIFY_CRATE = ROOT / "crates" / "mabox-verify"
+
+FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("wall-clock SystemTime", re.compile(r"\bSystemTime\b")),
+    ("monotonic Instant", re.compile(r"\bInstant\b")),
+    ("filesystem I/O (std::fs)", re.compile(r"\bstd::fs\b")),
+    ("network I/O (std::net)", re.compile(r"\bstd::net\b")),
+    ("process spawning (std::process)", re.compile(r"\bstd::process\b")),
+    ("OS threads (std::thread)", re.compile(r"\bstd::thread\b")),
+    ("process env (std::env)", re.compile(r"\bstd::env\b")),
+    ("async runtime (tokio)", re.compile(r"\btokio::")),
+    ("non-deterministic HashMap", re.compile(r"\bHashMap\b")),
+    ("non-deterministic HashSet", re.compile(r"\bHashSet\b")),
+    ("randomized hasher RandomState", re.compile(r"\bRandomState\b")),
+    ("unsafe block/fn", re.compile(r"\bunsafe\b")),
+    ("async fn", re.compile(r"\basync\s+fn\b")),
+    ("await point", re.compile(r"\.await\b")),
+    ("mutable global static", re.compile(r"\bstatic\s+mut\b")),
+    ("locking Mutex", re.compile(r"\bMutex\b")),
+    ("locking RwLock", re.compile(r"\bRwLock\b")),
+    ("interior mutability RefCell", re.compile(r"\bRefCell\b")),
+    (
+        "atomic interior mutability",
+        re.compile(r"\bAtomic(?:Bool|U8|U16|U32|U64|Usize|I8|I16|I32|I64|Isize|Ptr)\b"),
+    ),
+)
+
+
+def strip_comments_and_strings(source: str) -> str:
+    """Remove // and /* */ comments and string literals to avoid false positives."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and source[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if i + 1 < n and source[i] == "/" and source[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif i + 1 < n and source[i] == "*" and source[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    if source[i] == "\n":
+                        out.append("\n")
+                    i += 1
+            continue
+        if ch == '"':
+            out.append('"')
+            i += 1
+            while i < n:
+                if source[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if source[i] == '"':
+                    out.append('"')
+                    i += 1
+                    break
+                if source[i] == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def split_prod_code(source: str) -> str:
+    """Return the portion of a Rust file before `#[cfg(test)]`."""
+    match = re.search(r"^\s*#\[cfg\(test\)\]", source, flags=re.MULTILINE)
+    if match:
+        return source[: match.start()]
+    return source
+
+
+def check_fsm_purity(errors: list[str]) -> int:
+    if not FSM_DIR.is_dir():
+        errors.append(f"missing FVDD pure FSM directory: {FSM_DIR.relative_to(ROOT)}")
+        return 0
+    files = sorted(FSM_DIR.glob("*.rs"))
+    if not files:
+        errors.append("no Rust modules found under crates/mabox-core/src/fsm/")
+        return 0
+
+    for path in files:
+        rel = path.relative_to(ROOT)
+        raw = path.read_text(encoding="utf-8")
+        prod = strip_comments_and_strings(split_prod_code(raw))
+        for label, pattern in FORBIDDEN_PATTERNS:
+            for hit in pattern.finditer(prod):
+                line_no = prod.count("\n", 0, hit.start()) + 1
+                errors.append(
+                    f"{rel}:{line_no}: forbidden impure construct ({label}) inside pure FVDD core"
+                )
+        if path.name != "mod.rs":
+            if "impl PureStateMachine for" not in prod:
+                errors.append(f"{rel}: FSM module must implement PureStateMachine")
+            if "fn check_invariants(" not in prod:
+                errors.append(f"{rel}: FSM module must define check_invariants()")
+            if "bfs_verify::" not in raw:
+                errors.append(f"{rel}: FSM module must include an exhaustive bfs_verify test")
+    return len(files)
+
+
+def check_invariants_ledger(errors: list[str]) -> int:
+    if not INVARIANTS_LEDGER.is_file():
+        errors.append("missing master invariant ledger: formal/invariants.md")
+        return 0
+    text = INVARIANTS_LEDGER.read_text(encoding="utf-8")
+    ids = set(re.findall(r"\bINV-(?:S|L|SEC)\d+\b", text))
+    for prefix in ("INV-S", "INV-L", "INV-SEC"):
+        if not any(i.startswith(prefix) for i in ids):
+            errors.append(f"formal/invariants.md: missing any {prefix}* invariants")
+    return len(ids)
+
+
+def check_tla_pairs(errors: list[str]) -> int:
+    if not TLA_DIR.is_dir():
+        errors.append(f"missing TLA+ directory: {TLA_DIR.relative_to(ROOT)}")
+        return 0
+    tla_files = sorted(TLA_DIR.glob("*.tla"))
+    if not tla_files:
+        errors.append("no .tla specifications found under formal/tla/")
+        return 0
+    for tla in tla_files:
+        stem = tla.stem
+        fixed_cfg = TLA_DIR / f"{stem}.cfg"
+        buggy_cfg = TLA_DIR / "bugs" / f"{stem}_Buggy.cfg"
+        if not fixed_cfg.is_file():
+            errors.append(
+                f"formal/tla/{stem}.tla: missing hardened config {fixed_cfg.relative_to(ROOT)}"
+            )
+        elif not re.search(
+            r"^\s*Buggy\s*=\s*FALSE\b", fixed_cfg.read_text(encoding="utf-8"), flags=re.MULTILINE
+        ):
+            errors.append(f"{fixed_cfg.relative_to(ROOT)}: hardened config must set Buggy = FALSE")
+        if not buggy_cfg.is_file():
+            errors.append(
+                f"formal/tla/{stem}.tla: missing counterexample config {buggy_cfg.relative_to(ROOT)}"
+            )
+        elif not re.search(
+            r"^\s*Buggy\s*=\s*TRUE\b", buggy_cfg.read_text(encoding="utf-8"), flags=re.MULTILINE
+        ):
+            errors.append(
+                f"{buggy_cfg.relative_to(ROOT)}: counterexample config must set Buggy = TRUE"
+            )
+    return len(tla_files)
+
+
+def check_lean_proofs(errors: list[str]) -> int:
+    proof_root = LEAN_DIR / "MaboxProofs.lean"
+    proof_dir = LEAN_DIR / "MaboxProofs"
+    neg_file = LEAN_DIR / "NegativeCheck.lean"
+    if not proof_root.is_file() or not proof_dir.is_dir():
+        errors.append("missing Lean 4 unbounded proof suite under formal/lean/MaboxProofs/")
+        return 0
+    if not neg_file.is_file():
+        errors.append("missing Lean 4 anti-vacuity check: formal/lean/NegativeCheck.lean")
+
+    lean_files = sorted(proof_dir.glob("*.lean"))
+    if not lean_files:
+        errors.append("no .lean proof modules found under formal/lean/MaboxProofs/")
+        return 0
+    for lf in [proof_root, *lean_files]:
+        text = lf.read_text(encoding="utf-8")
+        if re.search(r"(?:^\s*axiom\b|\bsorry\b)", text, flags=re.MULTILINE):
+            errors.append(
+                f"{lf.relative_to(ROOT)}: forbidden 'sorry' or custom 'axiom' in Lean 4 proof"
+            )
+    return len(lean_files)
+
+
+def check_verify_crate(errors: list[str]) -> int:
+    cargo_toml = VERIFY_CRATE / "Cargo.toml"
+    if not cargo_toml.is_file():
+        errors.append("missing Ring 4 verification crate: crates/mabox-verify/Cargo.toml")
+        return 0
+    toml_text = cargo_toml.read_text(encoding="utf-8")
+    if "publish = false" not in toml_text:
+        errors.append("crates/mabox-verify/Cargo.toml must set `publish = false`")
+
+    required_suites = (
+        "bolero_parsers.rs",
+        "kani_proofs.rs",
+        "lean4_drt.rs",
+        "shuttle_concurrency.rs",
+        "crash_fs.rs",
+        "db_isolation_elle.rs",
+        "cancel_safety_and_trace.rs",
+        "esr_liveness.rs",
+        "kernel_escape_contracts.rs",
+    )
+    for suite in required_suites:
+        path = VERIFY_CRATE / "tests" / suite
+        if not path.is_file():
+            errors.append(f"missing Ring 4 verification suite: {path.relative_to(ROOT)}")
+    return len(required_suites)
+
+
+def check_production_delegation(errors: list[str]) -> None:
+    expected_refs = (
+        ("crates/mabox-core/src/isolation.rs", "fsm::policy::"),
+        ("crates/mabox-control/src/lib.rs", "mabox_core::fsm::"),
+        ("crates/mabox-control/src/auth.rs", "mabox_core::fsm::policy::"),
+        ("crates/mabox-control/src/lsm_store.rs", "mabox_core::fsm::"),
+        ("crates/mabox-control/src/normalized_postgres.rs", "mabox_core::fsm::"),
+        ("crates/mabox-control/src/releases.rs", "mabox_core::fsm::rollout::"),
+        ("crates/mabox-control/src/k8s_rollout.rs", "mabox_core::fsm::rollout::"),
+        ("crates/mabox-proxy/src/lib.rs", "mabox_core::fsm::policy::"),
+        ("crates/mabox-proxy/src/ingress_tunnel.rs", "mabox_core::fsm::tunnel::"),
+        ("crates/mabox-guest-agent/src/vfs_bridge.rs", "mabox_core::fsm::guest_vfs::"),
+        ("crates/mabox-vfs/src/engine.rs", "mabox_control::fsm::vfs::"),
+    )
+    for rel_path, token in expected_refs:
+        full = ROOT / rel_path
+        if not full.is_file() or token not in full.read_text(encoding="utf-8"):
+            errors.append(f"{rel_path}: expected production delegation to `{token}`")
+
+
+def main() -> int:
+    errors: list[str] = []
+    fsm_count = check_fsm_purity(errors)
+    inv_count = check_invariants_ledger(errors)
+    tla_count = check_tla_pairs(errors)
+    lean_count = check_lean_proofs(errors)
+    suite_count = check_verify_crate(errors)
+    check_production_delegation(errors)
+    if errors:
+        for err in errors:
+            print(f"error: {err}", file=sys.stderr)
+        return 1
+    print(
+        f"FVDD structural check passed: {fsm_count} pure Sans-I/O FSM modules, "
+        f"{inv_count} numbered invariants, {tla_count} paired TLA+ models, "
+        f"{lean_count} Lean 4 proof modules, {suite_count} Ring-4 verify suites, "
+        f"11 production delegations verified"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,7 +1,7 @@
 //! Native release manifests, progressive multi-plane rollouts, Golden Snapshot
 //! ABI re-bake gates, and cohort-scoped SLO auto-rollback engine (ADR-012).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -541,6 +541,16 @@ pub fn evaluate_rollout_slo(
         }
     }
 
+    let mut op_latest_at: HashMap<&str, u64> = HashMap::new();
+    for event in &state.audit_events {
+        if let Some(op_id) = event.operation_id.as_deref() {
+            op_latest_at
+                .entry(op_id)
+                .and_modify(|ts| *ts = (*ts).max(event.at_unix_ms))
+                .or_insert(event.at_unix_ms);
+        }
+    }
+
     let mut v_new_ops_total = 0_u64;
     let mut v_new_ops_failed = 0_u64;
     for op in &state.operations {
@@ -551,6 +561,13 @@ pub fn evaluate_rollout_slo(
             continue;
         }
         if !matches!(op.phase, OperationPhase::Succeeded | OperationPhase::Failed) {
+            continue;
+        }
+        // Exclude historical operations that completed before this rollout started when
+        // audit timestamps are available for the operation.
+        if let Some(&op_at) = op_latest_at.get(op.id.as_str())
+            && op_at < rollout.created_unix_ms
+        {
             continue;
         }
         let on_v_new = v_new_sandboxes.contains(&(op.tenant.as_str(), op.sandbox.as_str()));
@@ -597,7 +614,7 @@ pub fn evaluate_rollout_slo(
                 continue;
             }
             match tpl.status {
-                TemplateStatus::Ready => {
+                TemplateStatus::Ready | TemplateStatus::Pending | TemplateStatus::Building => {
                     if !tpl.golden_snapshots_by_compat.contains_key(compat_id) {
                         pending_golden_rebakes += 1;
                     }
@@ -605,7 +622,7 @@ pub fn evaluate_rollout_slo(
                 TemplateStatus::Failed => {
                     failed_golden_rebakes += 1;
                 }
-                TemplateStatus::Pending | TemplateStatus::Building | TemplateStatus::Deleting => {}
+                TemplateStatus::Deleting => {}
             }
         }
     }
@@ -678,19 +695,25 @@ pub fn select_wave_drain_nodes(
     target_percent: u8,
 ) -> Vec<String> {
     let norm_pool = normalize_pool_id(&rollout.pool);
-    let mut old_active: Vec<String> = state
-        .node_capacities()
-        .into_iter()
-        .filter(|n| {
-            n.pool == norm_pool
-                && n.release_id != rollout.target_release_id
-                && matches!(
-                    n.lifecycle_state,
-                    NodeLifecycleState::Active | NodeLifecycleState::Cordoned
-                )
-        })
-        .map(|n| n.id)
-        .collect();
+    let mut old_active: Vec<String> = Vec::new();
+    let mut already_draining_or_drained: usize = 0;
+    for n in state.node_capacities() {
+        if n.pool != norm_pool
+            || n.release_id == rollout.target_release_id
+            || n.lifecycle_state == NodeLifecycleState::Retired
+        {
+            continue;
+        }
+        match n.lifecycle_state {
+            NodeLifecycleState::Active | NodeLifecycleState::Cordoned => {
+                old_active.push(n.id);
+            }
+            NodeLifecycleState::Draining | NodeLifecycleState::Drained => {
+                already_draining_or_drained += 1;
+            }
+            NodeLifecycleState::Retired => {}
+        }
+    }
     old_active.sort();
     if old_active.is_empty() || target_percent == 0 {
         return Vec::new();
@@ -698,12 +721,13 @@ pub fn select_wave_drain_nodes(
     if target_percent >= 100 {
         return old_active;
     }
-    let total_old = old_active.len();
-    let count = (total_old
-        .saturating_mul(usize::from(target_percent))
-        .saturating_add(99))
-        / 100;
-    old_active.truncate(count.max(1).min(total_old));
+    let total_v_old = old_active.len().saturating_add(already_draining_or_drained);
+    let remaining = mabox_core::fsm::rollout::compute_remaining_wave_drain_budget(
+        total_v_old,
+        already_draining_or_drained,
+        target_percent,
+    );
+    old_active.truncate(remaining.min(old_active.len()));
     old_active
 }
 
@@ -865,6 +889,12 @@ pub async fn promote_rollout(
             "rollout {rollout_id:?} is paused; resume it before promoting"
         )));
     }
+    if rollout.status != RolloutStatus::Running {
+        return Err(ControlError::InvalidSpec(format!(
+            "rollout {rollout_id:?} is in state {}; cannot promote",
+            rollout.status.as_str()
+        )));
+    }
     let target_manifest = repo.get_release(&rollout.target_release_id).await?;
     let state = repo.load_state().await?;
     let slo = evaluate_rollout_slo(&state, &rollout, target_manifest.as_ref(), now_unix_ms);
@@ -903,8 +933,10 @@ pub async fn promote_rollout(
                 rollout.current_wave_index += 1;
                 let target_pct = rollout.waves[rollout.current_wave_index].target_percent;
                 rollout.waves[rollout.current_wave_index].started_unix_ms = Some(now_unix_ms);
-                drained_nodes =
-                    drain_wave_nodes(repo, &state, &rollout, target_pct, now_unix_ms).await?;
+                if rollout.effective_strategy != RolloutStrategy::InPlaceReattach {
+                    drained_nodes =
+                        drain_wave_nodes(repo, &state, &rollout, target_pct, now_unix_ms).await?;
+                }
             } else {
                 rollout.phase = RolloutPhase::Finalize;
             }
@@ -920,8 +952,11 @@ pub async fn promote_rollout(
                     rollout.current_wave_index = 0;
                     let target_pct = rollout.waves[0].target_percent;
                     rollout.waves[0].started_unix_ms = Some(now_unix_ms);
-                    drained_nodes =
-                        drain_wave_nodes(repo, &state, &rollout, target_pct, now_unix_ms).await?;
+                    if rollout.effective_strategy != RolloutStrategy::InPlaceReattach {
+                        drained_nodes =
+                            drain_wave_nodes(repo, &state, &rollout, target_pct, now_unix_ms)
+                                .await?;
+                    }
                 }
             }
         }
@@ -1021,8 +1056,8 @@ pub async fn resume_rollout(
 }
 
 /// Executes the `<10s` instant rollback path (ADR-012 Section 5.3):
-/// 1. Immediately cordons all `v_new` nodes in the pool.
-/// 2. Immediately uncordons all healthy `v_old` nodes (`Cordoned`/`Draining` -> `Active`).
+/// 1. Immediately cordons all `Active` `v_new` nodes in the pool (never regressing `Draining`/`Drained`).
+/// 2. Immediately uncordons all healthy `v_old` nodes (`Cordoned`/`Draining`/`Drained` -> `Active`).
 /// 3. Marks the rollout `RolledBack` and appends a `rollout.rolled_back` audit event.
 ///
 /// # Errors
@@ -1058,19 +1093,23 @@ pub async fn rollback_rollout(
             continue;
         };
         if node.release_id == rollout.target_release_id {
-            let _ = repo
-                .set_node_lifecycle_state(
-                    &node_id,
-                    NodeLifecycleState::Cordoned,
-                    Some(format!("rollback {}: {reason_text}", rollout.rollout_id)),
-                    None,
-                    now_unix_ms,
-                )
-                .await?;
-            cordoned_new_nodes.push(node.id);
+            if node.lifecycle_state == NodeLifecycleState::Active {
+                let _ = repo
+                    .set_node_lifecycle_state(
+                        &node_id,
+                        NodeLifecycleState::Cordoned,
+                        Some(format!("rollback {}: {reason_text}", rollout.rollout_id)),
+                        None,
+                        now_unix_ms,
+                    )
+                    .await?;
+                cordoned_new_nodes.push(node.id);
+            }
         } else if matches!(
             node.lifecycle_state,
-            NodeLifecycleState::Cordoned | NodeLifecycleState::Draining
+            NodeLifecycleState::Cordoned
+                | NodeLifecycleState::Draining
+                | NodeLifecycleState::Drained
         ) {
             let _ = repo
                 .set_node_lifecycle_state(
@@ -1095,4 +1134,306 @@ pub async fn rollback_rollout(
         uncordoned_old_nodes,
         cordoned_new_nodes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ControlPlane, ControlRepository, ControlStoreRepository, MemoryStore, NodeHeartbeatMetrics,
+        NodeId, TemplateOciMetadata, TemplateRecord, TemplateSpec,
+    };
+
+    fn sample_rollout_record(strategy: RolloutStrategy) -> RolloutRecord {
+        RolloutRecord {
+            rollout_id: "ro-unit-1".to_owned(),
+            pool: "default".to_owned(),
+            from_release_id: "v1".to_owned(),
+            target_release_id: "v2".to_owned(),
+            requested_strategy: strategy,
+            effective_strategy: strategy,
+            phase: RolloutPhase::WorkerWaves,
+            status: RolloutStatus::Running,
+            waves: RolloutRecord::default_waves(0),
+            current_wave_index: 0,
+            slo_guardrails: SloGuardrails::default(),
+            auto_promote: true,
+            auto_rollback: true,
+            max_surge: 1,
+            drain_deadline_ms: 60_000,
+            last_slo_report: None,
+            rollback_reason: None,
+            created_unix_ms: 10_000,
+            updated_unix_ms: 10_000,
+            completed_unix_ms: None,
+        }
+    }
+
+    #[test]
+    fn select_wave_drain_nodes_subtracts_already_draining_or_drained_delta() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        for idx in 1..=4 {
+            let nid = NodeId::new(format!("w-old-{idx}")).expect("nid");
+            plane
+                .heartbeat_with_metrics(
+                    nid,
+                    NodeHeartbeatMetrics {
+                        capacity_cpu: 8,
+                        capacity_memory_mib: 16_384,
+                        pool: "default".to_owned(),
+                        release_id: "v1".to_owned(),
+                        ..NodeHeartbeatMetrics::default()
+                    },
+                    1_000,
+                )
+                .expect("hb");
+        }
+        let rollout = sample_rollout_record(RolloutStrategy::SurgeAndDrain);
+
+        // Wave 1 @ 25% of 4 nodes -> selects 1 node (w-old-1).
+        let state1 = plane.state().expect("state1");
+        let w1 = select_wave_drain_nodes(&state1, &rollout, 25);
+        assert_eq!(w1, vec!["w-old-1".to_owned()]);
+
+        // Once w-old-1 is Draining/Drained, calling wave 1 @ 25% again returns EMPTY (no runaway!).
+        plane
+            .set_node_lifecycle_state(
+                &NodeId::new("w-old-1").expect("nid"),
+                NodeLifecycleState::Draining,
+                Some("wave1".to_owned()),
+                Some(60_000),
+                1_100,
+            )
+            .expect("drain w1");
+        let state2 = plane.state().expect("state2");
+        assert_eq!(select_wave_drain_nodes(&state2, &rollout, 25).len(), 0);
+
+        // Advancing to wave 2 @ 50% selects only the remaining delta (1 more node: w-old-2).
+        let w2 = select_wave_drain_nodes(&state2, &rollout, 50);
+        assert_eq!(w2, vec!["w-old-2".to_owned()]);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn rollback_uncordons_drained_v_old_and_preserves_draining_v_new() {
+        let repo = ControlStoreRepository::spawn("memory", MemoryStore::default()).expect("repo");
+        let old_drained = NodeId::new("node-old-drained").expect("old");
+        let new_active = NodeId::new("node-new-active").expect("new active");
+        let new_draining = NodeId::new("node-new-draining").expect("new draining");
+
+        for (nid, rel) in [
+            (&old_drained, "v1"),
+            (&new_active, "v2"),
+            (&new_draining, "v2"),
+        ] {
+            repo.heartbeat_with_metrics(
+                nid,
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 16_384,
+                    pool: "default".to_owned(),
+                    release_id: rel.to_owned(),
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .await
+            .expect("hb");
+        }
+        // Empty nodes transition immediately to Drained on set_node_lifecycle_state(Draining).
+        repo.set_node_lifecycle_state(
+            &old_drained,
+            NodeLifecycleState::Draining,
+            Some("wave1".to_owned()),
+            Some(60_000),
+            1_100,
+        )
+        .await
+        .expect("drain old");
+        repo.set_node_lifecycle_state(
+            &new_draining,
+            NodeLifecycleState::Draining,
+            Some("maintenance".to_owned()),
+            Some(60_000),
+            1_100,
+        )
+        .await
+        .expect("drain new");
+
+        repo.register_release(&ReleaseManifest {
+            release_id: "v2".to_owned(),
+            created_unix_ms: 1_000,
+            git_sha: "abc".to_owned(),
+            schema_version: 2,
+            min_protocol_version: 1,
+            max_protocol_version: 2,
+            artifacts: ReleaseArtifacts::default(),
+            images: ReleaseImages::default(),
+            runtime_compat: ReleaseCompatSpec::default(),
+            notes: None,
+        })
+        .await
+        .expect("reg v2");
+        let ro = sample_rollout_record(RolloutStrategy::SurgeAndDrain);
+        repo.create_rollout(&ro).await.expect("create rollout");
+
+        let outcome = rollback_rollout(&repo, &ro.rollout_id, Some("slo".to_owned()), 1_200)
+            .await
+            .expect("rollback");
+        assert_eq!(
+            outcome.uncordoned_old_nodes,
+            vec!["node-old-drained".to_owned()]
+        );
+        assert_eq!(
+            outcome.cordoned_new_nodes,
+            vec!["node-new-active".to_owned()]
+        );
+
+        let st = repo.load_state().await.expect("state");
+        let caps = st.node_capacities();
+        assert_eq!(
+            caps.iter()
+                .find(|n| n.id == "node-old-drained")
+                .expect("old")
+                .lifecycle_state,
+            NodeLifecycleState::Active
+        );
+        assert_eq!(
+            caps.iter()
+                .find(|n| n.id == "node-new-active")
+                .expect("new active")
+                .lifecycle_state,
+            NodeLifecycleState::Cordoned
+        );
+        assert_eq!(
+            caps.iter()
+                .find(|n| n.id == "node-new-draining")
+                .expect("new draining")
+                .lifecycle_state,
+            NodeLifecycleState::Drained
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn promote_rejects_rolling_back_skips_drain_on_track_a_and_counts_building_rebakes() {
+        let repo = ControlStoreRepository::spawn("memory", MemoryStore::default()).expect("repo");
+        let v1_node = NodeId::new("track-a-v1").expect("n1");
+        repo.heartbeat_with_metrics(
+            &v1_node,
+            NodeHeartbeatMetrics {
+                capacity_cpu: 8,
+                capacity_memory_mib: 16_384,
+                pool: "default".to_owned(),
+                release_id: "v1".to_owned(),
+                reattach_capable: true,
+                ..NodeHeartbeatMetrics::default()
+            },
+            1_000,
+        )
+        .await
+        .expect("hb");
+        let v2_manifest = ReleaseManifest {
+            release_id: "v2".to_owned(),
+            created_unix_ms: 1_000,
+            git_sha: "abc".to_owned(),
+            schema_version: 2,
+            min_protocol_version: 1,
+            max_protocol_version: 2,
+            artifacts: ReleaseArtifacts::default(),
+            images: ReleaseImages::default(),
+            runtime_compat: ReleaseCompatSpec {
+                compat_class_id: "compat-v2".to_owned(),
+                ..ReleaseCompatSpec::default()
+            },
+            notes: None,
+        };
+        repo.register_release(&v2_manifest).await.expect("reg v2");
+
+        // Building template with bake_snapshot=true counts toward pending_golden_rebakes in CanaryWorker.
+        repo.upsert_template(&TemplateRecord {
+            tenant: "acme".to_owned(),
+            template_id: "tpl-building".to_owned(),
+            alias: None,
+            version: 1,
+            spec: TemplateSpec {
+                base_image: "alpine:3.20".to_owned(),
+                steps: Vec::new(),
+                vcpu_count: 1,
+                memory_mib: 512,
+                disk_size_mib: None,
+                arch: "amd64".to_owned(),
+                pool: "default".to_owned(),
+                build_network_allowed_hosts: Vec::new(),
+                registry_auth_ref: None,
+                bake_snapshot: true,
+                profile: None,
+                auto_prewarm: false,
+                prewarm_replicas: None,
+            },
+            status: TemplateStatus::Building,
+            resolved_oci_digest: None,
+            rootfs_digest: None,
+            canonical_rootfs_digest: None,
+            artifacts_by_format: std::collections::BTreeMap::new(),
+            golden_snapshot: None,
+            golden_vcpu_count: None,
+            golden_memory_mib: None,
+            golden_tap_enabled: None,
+            golden_snapshots_by_compat: std::collections::BTreeMap::new(),
+            init_path: None,
+            oci_metadata: TemplateOciMetadata::default(),
+            cache_key: None,
+            assigned_builder_node: None,
+            created_unix_ms: 1_000,
+            updated_unix_ms: 1_000,
+            build_logs: Vec::new(),
+            error: None,
+        })
+        .await
+        .expect("upsert tpl");
+
+        let mut canary_ro = sample_rollout_record(RolloutStrategy::InPlaceReattach);
+        canary_ro.phase = RolloutPhase::CanaryWorker;
+        let state = repo.load_state().await.expect("state");
+        let slo = evaluate_rollout_slo(&state, &canary_ro, Some(&v2_manifest), 2_000);
+        assert_eq!(slo.pending_golden_rebakes, 1);
+        assert!(!slo.healthy);
+
+        // RollingBack status cannot be promoted.
+        let mut rb_ro = sample_rollout_record(RolloutStrategy::InPlaceReattach);
+        rb_ro.rollout_id = "ro-rolling-back".to_owned();
+        rb_ro.pool = "rb-pool".to_owned();
+        rb_ro.status = RolloutStatus::RollingBack;
+        repo.create_rollout(&rb_ro).await.expect("create rb");
+        assert!(
+            promote_rollout(&repo, "ro-rolling-back", true, 2_000)
+                .await
+                .is_err()
+        );
+
+        // Track A (InPlaceReattach) promotion into WorkerWaves must NOT drain v_old nodes.
+        let mut track_a_ro = sample_rollout_record(RolloutStrategy::InPlaceReattach);
+        track_a_ro.rollout_id = "ro-track-a-promote".to_owned();
+        track_a_ro.phase = RolloutPhase::CanaryWorker;
+        track_a_ro.slo_guardrails.require_golden_rebake = false;
+        repo.create_rollout(&track_a_ro)
+            .await
+            .expect("create track a");
+        let promoted = promote_rollout(&repo, "ro-track-a-promote", false, 2_100)
+            .await
+            .expect("promote track a");
+        assert_eq!(promoted.rollout.phase, RolloutPhase::WorkerWaves);
+        assert_eq!(promoted.drained_nodes.len(), 0);
+        let st_after = repo.load_state().await.expect("st after");
+        assert_eq!(
+            st_after
+                .node_capacities()
+                .iter()
+                .find(|n| n.id == "track-a-v1")
+                .expect("v1")
+                .lifecycle_state,
+            NodeLifecycleState::Active
+        );
+    }
 }

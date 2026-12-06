@@ -401,7 +401,7 @@ impl MacosVmSlotCoordinator {
                 if let Some(ctl) = &ctl_socket
                     && ctl.exists()
                 {
-                    let _ = send_ctl_command(ctl, r#"{"cmd":"pause"}"#);
+                    send_ctl_command(ctl, r#"{"cmd":"pause"}"#)?;
                     if let Some(state_path) = &vmstate_path {
                         if let Some(parent) = state_path.parent() {
                             let _ = fs::create_dir_all(parent);
@@ -411,9 +411,15 @@ impl MacosVmSlotCoordinator {
                             "state_path": state_path.display().to_string(),
                         })
                         .to_string();
-                        send_ctl_command(ctl, &save_cmd)?;
+                        if let Err(err) = send_ctl_command(ctl, &save_cmd) {
+                            let _ = send_ctl_command(ctl, r#"{"cmd":"resume"}"#);
+                            return Err(err);
+                        }
                     }
-                    let _ = send_ctl_command(ctl, r#"{"cmd":"stop"}"#);
+                    if let Err(err) = send_ctl_command(ctl, r#"{"cmd":"stop"}"#) {
+                        let _ = send_ctl_command(ctl, r#"{"cmd":"resume"}"#);
+                        return Err(err);
+                    }
                 }
                 if let Some(flag) = &evicted_flag {
                     flag.store(true, Ordering::Release);
@@ -1349,41 +1355,62 @@ impl AppleVzRuntime {
     /// Returns [`AppleVzRuntimeError`] if acquiring a physical macOS slot or
     /// restoring the VM fails.
     pub fn ensure_slot_resident(&mut self, id: &SandboxId) -> Result<bool, AppleVzRuntimeError> {
-        let needs_swap_in = self.sandboxes.get(id).is_some_and(|sandbox| {
-            sandbox.guest_os == VzGuestOs::MacOs
-                && !sandbox.paused
-                && sandbox.slot_evicted.load(Ordering::Acquire)
-        });
-        if !needs_swap_in {
-            return Ok(false);
-        }
+        self.ensure_slot_resident_inner(id, false)
+    }
 
-        let mut old = self
-            .sandboxes
-            .remove(id)
-            .ok_or_else(|| AppleVzRuntimeError::NotFound(id.clone()))?;
+    #[allow(clippy::too_many_lines)]
+    fn ensure_slot_resident_inner(
+        &mut self,
+        id: &SandboxId,
+        allow_paused: bool,
+    ) -> Result<bool, AppleVzRuntimeError> {
+        let (hardware_model_path, auxiliary_storage_path, eviction_vmstate_path, settings) = {
+            let Some(sandbox) = self.sandboxes.get(id) else {
+                return Ok(false);
+            };
+            let needs_swap_in = sandbox.guest_os == VzGuestOs::MacOs
+                && (allow_paused || !sandbox.paused)
+                && sandbox.slot_evicted.load(Ordering::Acquire);
+            if !needs_swap_in {
+                return Ok(false);
+            }
+            let hardware_model_path = sandbox.hardware_model_path.clone().ok_or_else(|| {
+                AppleVzRuntimeError::Control(format!(
+                    "macOS sandbox {id} missing hardware_model_path for slot swap-in"
+                ))
+            })?;
+            let auxiliary_storage_path =
+                sandbox.auxiliary_storage_path.clone().ok_or_else(|| {
+                    AppleVzRuntimeError::Control(format!(
+                        "macOS sandbox {id} missing auxiliary_storage_path for slot swap-in"
+                    ))
+                })?;
+            let eviction_vmstate_path = sandbox
+                .eviction_vmstate_path
+                .clone()
+                .unwrap_or_else(|| sandbox.sandbox_dir.join("slot-evict.vz"));
+            let settings = self.resolve_vz_settings(&sandbox.policy, &sandbox.spec);
+            (
+                hardware_model_path,
+                auxiliary_storage_path,
+                eviction_vmstate_path,
+                settings,
+            )
+        };
+
+        // Reserve the physical macOS slot BEFORE removing `id` from `self.sandboxes`
+        // so a busy-slot timeout never drops the sandbox record.
+        self.config.macos_slot_coordinator.reserve_slot(id)?;
+
+        let Some(mut old) = self.sandboxes.remove(id) else {
+            self.config.macos_slot_coordinator.release_slot(id);
+            return Err(AppleVzRuntimeError::NotFound(id.clone()));
+        };
         stop_managed_vm(&mut old);
 
-        let hardware_model_path = old.hardware_model_path.clone().ok_or_else(|| {
-            AppleVzRuntimeError::Control(format!(
-                "macOS sandbox {id} missing hardware_model_path for slot swap-in"
-            ))
-        })?;
-        let auxiliary_storage_path = old.auxiliary_storage_path.clone().ok_or_else(|| {
-            AppleVzRuntimeError::Control(format!(
-                "macOS sandbox {id} missing auxiliary_storage_path for slot swap-in"
-            ))
-        })?;
-        let eviction_vmstate_path = old
-            .eviction_vmstate_path
-            .clone()
-            .unwrap_or_else(|| old.sandbox_dir.join("slot-evict.vz"));
-        let settings = self.resolve_vz_settings(&old.policy, &old.spec);
         let restore_state = eviction_vmstate_path
             .is_file()
             .then_some(eviction_vmstate_path.as_path());
-
-        self.config.macos_slot_coordinator.reserve_slot(id)?;
         let guest_boot = VzGuestBootMode::MacOs {
             hardware_model_path,
             auxiliary_storage_path,
@@ -1447,6 +1474,29 @@ impl AppleVzRuntime {
                 Err(error)
             }
         }
+    }
+
+    /// Flushes a `dormant_upper/` OCI-whiteout `tar` delta into the live guest
+    /// rootfs via `Payload::ApplyDormantUpperTar` (ADR-014 §4.2).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppleVzRuntimeError::NotFound`] if `id` is absent or
+    /// [`AppleVzRuntimeError::GuestAgent`] if the guest agent fails.
+    pub fn apply_dormant_upper_tar(
+        &self,
+        id: &SandboxId,
+        tar_bytes: Vec<u8>,
+    ) -> Result<(), AppleVzRuntimeError> {
+        let sandbox = self
+            .sandboxes
+            .get(id)
+            .ok_or_else(|| AppleVzRuntimeError::NotFound(id.clone()))?;
+        sandbox
+            .guest_agent
+            .apply_dormant_upper_tar(0, None, tar_bytes)
+            .map(|_| ())
+            .map_err(AppleVzRuntimeError::GuestAgent)
     }
 
     /// Returns a cloneable, lock-free [`VzExecHandle`] for a running sandbox so
@@ -1985,17 +2035,20 @@ impl AppleVzRuntime {
     #[allow(clippy::too_many_lines)]
     pub fn build_template(
         &mut self,
-        _tenant: &str,
+        tenant: &str,
         template_id: &str,
         version: u64,
         spec: &TemplateSpec,
     ) -> Result<TemplateBuildOutcome, AppleVzRuntimeError> {
         let mut logs = Vec::new();
+        let safe_tenant = template_builder::sanitize_template_path_segment(tenant);
+        let safe_template = template_builder::sanitize_template_path_segment(template_id);
         let staging_dir = self
             .config
             .work_dir
             .join("template-builds")
-            .join(format!("{template_id}-v{version}"));
+            .join(&safe_tenant)
+            .join(format!("{safe_template}-v{version}"));
         let _ = fs::remove_dir_all(&staging_dir);
         fs::create_dir_all(&staging_dir).map_err(AppleVzRuntimeError::Io)?;
 
@@ -2051,8 +2104,7 @@ impl AppleVzRuntime {
 
             let mut golden_snapshot = None;
             if spec.bake_snapshot || !spec.steps.is_empty() {
-                let bake_sandbox_name =
-                    format!("tmpl-{}-v{version}", template_id.replace('.', "-"));
+                let bake_sandbox_name = format!("tmpl-{safe_tenant}-{safe_template}-v{version}");
                 let bake_id = SandboxId::new(bake_sandbox_name.clone())
                     .map_err(|e| AppleVzRuntimeError::Control(e.to_string()))?;
                 let checkpoint_id = format!("golden-v{version}");
@@ -3374,8 +3426,13 @@ impl RuntimeControl for AppleVzRuntime {
             handle.fence();
         }
         sandbox.guest_agent.clear_pool();
-        if !sandbox.slot_evicted.load(Ordering::Acquire) {
-            send_ctl_command(&sandbox.ctl_socket, r#"{"cmd":"pause"}"#)?;
+        if !sandbox.slot_evicted.load(Ordering::Acquire)
+            && let Err(err) = send_ctl_command(&sandbox.ctl_socket, r#"{"cmd":"pause"}"#)
+        {
+            if let Some(handle) = sandbox.proxy_handle.as_ref() {
+                handle.unfence();
+            }
+            return Err(err);
         }
         sandbox.paused = true;
         Ok(())
@@ -3582,19 +3639,21 @@ impl RuntimeControl for AppleVzRuntime {
         let was_slot_evicted = {
             let sandbox = self
                 .sandboxes
-                .get_mut(id)
+                .get(id)
                 .ok_or_else(|| AppleVzRuntimeError::NotFound(id.clone()))?;
             if !sandbox.paused && !sandbox.slot_evicted.load(Ordering::Acquire) {
                 return Ok(());
             }
-            let evicted = sandbox.slot_evicted.load(Ordering::Acquire);
-            if evicted {
-                sandbox.paused = false;
-            }
-            evicted
+            sandbox.slot_evicted.load(Ordering::Acquire)
         };
         if was_slot_evicted {
-            let _ = self.ensure_slot_resident(id)?;
+            let _ = self.ensure_slot_resident_inner(id, true)?;
+            if let Some(sandbox) = self.sandboxes.get_mut(id) {
+                if let Some(handle) = sandbox.proxy_handle.as_ref() {
+                    handle.unfence();
+                }
+                sandbox.paused = false;
+            }
             return Ok(());
         }
         let sandbox = self
@@ -4616,6 +4675,103 @@ mod tests {
             &linux_spec,
             &SandboxPolicy::default()
         ));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn macos_slot_coordinator_resumes_victim_when_save_or_stop_fails() {
+        use std::os::unix::net::UnixListener;
+
+        fn spawn_failing_ctl(sock_path: &Path, fail_cmd: &'static str) -> Arc<Mutex<Vec<String>>> {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let log_clone = Arc::clone(&log);
+            let listener = UnixListener::bind(sock_path).expect("bind mock ctl socket");
+            thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let mut reader = BufReader::new(&stream);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                        continue;
+                    }
+                    let cmd_json: serde_json::Value =
+                        serde_json::from_str(line.trim()).expect("valid ctl json");
+                    let cmd = cmd_json["cmd"].as_str().unwrap_or("").to_owned();
+                    log_clone.lock().expect("lock log").push(cmd.clone());
+                    let mut writer = &stream;
+                    if cmd == fail_cmd {
+                        let _ =
+                            writer.write_all(b"{\"ok\":false,\"error\":\"injected failure\"}\n");
+                    } else {
+                        let _ = writer.write_all(b"{\"ok\":true}\n");
+                    }
+                    if cmd == "resume" {
+                        break;
+                    }
+                }
+            });
+            log
+        }
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_micros());
+        let root = PathBuf::from(format!("/tmp/mb2f-{}-{stamp}", std::process::id()));
+        fs::create_dir_all(&root).expect("create short sock root");
+
+        // Case 1: save fails after pause -> coordinator MUST send resume & keep victim active!
+        let coord1 =
+            MacosVmSlotCoordinator::new(1).with_slot_wait_timeout(Duration::from_millis(80));
+        let sb_a = SandboxId::new("mac-fail-a").expect("id a");
+        let sb_b = SandboxId::new("mac-fail-b").expect("id b");
+        let ctl_a = root.join("fa.ctl");
+        let log_a = spawn_failing_ctl(&ctl_a, "save");
+        let evicted_a = Arc::new(AtomicBool::new(false));
+        assert_eq!(coord1.reserve_slot(&sb_a).expect("slot a"), None);
+        coord1.commit_slot(
+            &sb_a,
+            ctl_a,
+            root.join("fa.vz"),
+            Arc::clone(&evicted_a),
+            false,
+        );
+
+        assert!(coord1.reserve_slot(&sb_b).is_err());
+        assert!(!evicted_a.load(Ordering::Acquire));
+        assert_eq!(coord1.stats().active_slots, 1);
+        assert_eq!(
+            *log_a.lock().expect("log a"),
+            vec!["pause".to_owned(), "save".to_owned(), "resume".to_owned()]
+        );
+
+        // Case 2: stop fails after save -> coordinator MUST send resume & keep victim active!
+        let coord2 =
+            MacosVmSlotCoordinator::new(1).with_slot_wait_timeout(Duration::from_millis(80));
+        let ctl_c = root.join("fc.ctl");
+        let log_c = spawn_failing_ctl(&ctl_c, "stop");
+        let evicted_c = Arc::new(AtomicBool::new(false));
+        assert_eq!(coord2.reserve_slot(&sb_a).expect("slot a2"), None);
+        coord2.commit_slot(
+            &sb_a,
+            ctl_c,
+            root.join("fc.vz"),
+            Arc::clone(&evicted_c),
+            false,
+        );
+
+        assert!(coord2.reserve_slot(&sb_b).is_err());
+        assert!(!evicted_c.load(Ordering::Acquire));
+        assert_eq!(coord2.stats().active_slots, 1);
+        assert_eq!(
+            *log_c.lock().expect("log c"),
+            vec![
+                "pause".to_owned(),
+                "save".to_owned(),
+                "stop".to_owned(),
+                "resume".to_owned()
+            ]
+        );
+
         let _ = fs::remove_dir_all(&root);
     }
 }

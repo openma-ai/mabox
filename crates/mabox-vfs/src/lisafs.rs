@@ -295,20 +295,28 @@ impl LisafsSession {
     ///
     /// Returns [`io::Error`] on stream read/write failure.
     pub fn serve_stream<R: Read, W: Write>(&self, mut reader: R, mut writer: W) -> io::Result<()> {
+        struct OpenFdCleanup<'a>(&'a LisafsSession);
+
+        impl Drop for OpenFdCleanup<'_> {
+            fn drop(&mut self) {
+                let dangling: Vec<u64> = self
+                    .0
+                    .open_fds
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .drain()
+                    .map(|(_, fh)| fh)
+                    .collect();
+                for fh in dangling {
+                    let _ = self.0.engine.finalize_handle(fh, true);
+                }
+            }
+        }
+
+        let _cleanup = OpenFdCleanup(self);
         while let Some(msg) = read_lisafs_message_opt(&mut reader)? {
             let (reply_id, reply_payload) = self.dispatch(msg.msg_id, &msg.payload);
             write_lisafs_message(&mut writer, reply_id, &reply_payload)?;
-        }
-        // Finalize any open handles still attached on disconnect.
-        let dangling: Vec<u64> = self
-            .open_fds
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .drain()
-            .map(|(_, fh)| fh)
-            .collect();
-        for fh in dangling {
-            let _ = self.engine.finalize_handle(fh, true);
         }
         Ok(())
     }

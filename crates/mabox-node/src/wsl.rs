@@ -21,7 +21,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use mabox_control::{MountKind, MountWriteMode, NetworkAction, SandboxPolicy};
+use mabox_control::{MountKind, MountSpec, MountWriteMode, NetworkAction, SandboxPolicy};
 use mabox_core::{SandboxId, SandboxSpec};
 use mabox_proxy::{
     AuditCallback, EgressProxyPolicy, EgressProxyServer, ProxyAuditEvent, ProxyDecision,
@@ -96,6 +96,13 @@ struct WslPersistentAgent {
     child: Child,
     port: u16,
     token: String,
+}
+
+#[derive(Debug)]
+enum PersistentExecAttempt {
+    Executed(GuestExecResult),
+    ConnectFailed,
+    FailedAfterDispatch(WslRuntimeError),
 }
 
 #[derive(Debug, Deserialize)]
@@ -341,7 +348,7 @@ impl WslRuntime {
         token: &str,
         sandbox: &ManagedWslSandbox,
         request: &ExecRequest,
-    ) -> Result<GuestExecResult, WslRuntimeError> {
+    ) -> PersistentExecAttempt {
         let mut env_map = sandbox.proxy_env.clone();
         for (k, v) in &request.env {
             env_map.insert(k.clone(), v.clone());
@@ -361,25 +368,42 @@ impl WslRuntime {
             || Duration::from_secs(65),
             |ms| Duration::from_millis(ms.saturating_add(5_000)),
         );
-        let mut stream = TcpStream::connect(("127.0.0.1", port))?;
-        stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(timeout))?;
-        stream.set_write_timeout(Some(Duration::from_secs(10)))?;
-        stream.write_all(payload.as_bytes())?;
-        stream.write_all(b"\n")?;
-        stream.flush()?;
+        let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
+            return PersistentExecAttempt::ConnectFailed;
+        };
+        if stream.set_nodelay(true).is_err()
+            || stream.set_read_timeout(Some(timeout)).is_err()
+            || stream
+                .set_write_timeout(Some(Duration::from_secs(10)))
+                .is_err()
+        {
+            return PersistentExecAttempt::ConnectFailed;
+        }
+        if let Err(err) = stream
+            .write_all(payload.as_bytes())
+            .and_then(|()| stream.write_all(b"\n"))
+            .and_then(|()| stream.flush())
+        {
+            return PersistentExecAttempt::FailedAfterDispatch(WslRuntimeError::Io(err));
+        }
 
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
-        reader.read_line(&mut line)?;
-        let reply: WslAgentReply = serde_json::from_str(line.trim()).map_err(|error| {
-            WslRuntimeError::CommandFailed(format!("invalid WSL persistent agent reply: {error}"))
-        })?;
-        Ok(GuestExecResult {
-            stdout: decode_hex(&reply.stdout_hex),
-            stderr: decode_hex(&reply.stderr_hex),
-            exit_code: reply.exit_code,
-        })
+        if let Err(err) = reader.read_line(&mut line) {
+            return PersistentExecAttempt::FailedAfterDispatch(WslRuntimeError::Io(err));
+        }
+        match serde_json::from_str::<WslAgentReply>(line.trim()) {
+            Ok(reply) => PersistentExecAttempt::Executed(GuestExecResult {
+                stdout: decode_hex(&reply.stdout_hex),
+                stderr: decode_hex(&reply.stderr_hex),
+                exit_code: reply.exit_code,
+            }),
+            Err(error) => {
+                PersistentExecAttempt::FailedAfterDispatch(WslRuntimeError::CommandFailed(format!(
+                    "invalid WSL persistent agent reply: {error}"
+                )))
+            }
+        }
     }
 
     /// Returns the backing `LocalFS` [`LayerStore`].
@@ -715,23 +739,7 @@ impl RuntimeControl for WslRuntime {
 
         for mount in &policy.mounts {
             if mount.kind == MountKind::Shadow {
-                let target_rel = mount.mount_path.trim_start_matches('/');
-                let wsl_src = windows_path_to_wsl(&mount.source);
-                let mut script = format!(
-                    "mkdir -p '{guest_dir}/work/{target_rel}' && cp -a '{wsl_src}/.' '{guest_dir}/work/{target_rel}/'"
-                );
-                for hidden in &mount.hide_paths {
-                    let clean = hidden.trim().trim_start_matches("./");
-                    if !clean.contains("..") && !clean.starts_with('/') {
-                        use std::fmt::Write as _;
-                        let _ =
-                            write!(script, " && rm -rf '{guest_dir}/work/{target_rel}/{clean}'");
-                    }
-                }
-                if mount.read_only || mount.write_mode == MountWriteMode::ReadOnly {
-                    use std::fmt::Write as _;
-                    let _ = write!(script, " && chmod -R a-w '{guest_dir}/work/{target_rel}'");
-                }
+                let script = build_wsl_shadow_mount_script(&guest_dir, mount)?;
                 self.run_wsl_sh(&script)?;
             }
         }
@@ -769,10 +777,14 @@ impl RuntimeControl for WslRuntime {
             )));
         }
 
-        if let Some((port, token)) = persistent
-            && let Ok(result) = Self::exec_via_persistent_agent(port, &token, sandbox, request)
-        {
-            return Ok(result);
+        if let Some((port, token)) = persistent {
+            match Self::exec_via_persistent_agent(port, &token, sandbox, request) {
+                PersistentExecAttempt::Executed(result) => return Ok(result),
+                // Do NOT fall back and silently double-execute a command that was
+                // already dispatched (e.g. timed out while running in WSL2).
+                PersistentExecAttempt::FailedAfterDispatch(err) => return Err(err),
+                PersistentExecAttempt::ConnectFailed => {}
+            }
         }
 
         let mut cmd = self.wsl_command();
@@ -979,6 +991,85 @@ fn decode_hex(hex: &str) -> Vec<u8> {
     out
 }
 
+fn shell_single_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+fn validate_wsl_relative_subpath(
+    label: &str,
+    raw: &str,
+    strip_leading_slash: bool,
+) -> Result<String, WslRuntimeError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.as_bytes().contains(&0) || trimmed.contains(['\r', '\n']) {
+        return Err(WslRuntimeError::Policy(format!(
+            "invalid WSL {label} {raw:?}"
+        )));
+    }
+    if !strip_leading_slash && trimmed.starts_with('/') {
+        return Err(WslRuntimeError::Policy(format!(
+            "WSL {label} {raw:?} must be relative"
+        )));
+    }
+    let mut parts = Vec::new();
+    for seg in trimmed.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(WslRuntimeError::Policy(format!(
+                "WSL {label} {raw:?} must not contain '..' traversal"
+            )));
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        return Err(WslRuntimeError::Policy(format!(
+            "WSL {label} {raw:?} must not resolve to root"
+        )));
+    }
+    Ok(parts.join("/"))
+}
+
+fn validate_wsl_source_path(raw: &str) -> Result<String, WslRuntimeError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.as_bytes().contains(&0)
+        || trimmed.contains(['\r', '\n'])
+        || trimmed.split(['/', '\\']).any(|seg| seg == "..")
+    {
+        return Err(WslRuntimeError::Policy(format!(
+            "invalid WSL shadow mount source {raw:?}"
+        )));
+    }
+    Ok(windows_path_to_wsl(trimmed))
+}
+
+fn build_wsl_shadow_mount_script(
+    guest_dir: &str,
+    mount: &MountSpec,
+) -> Result<String, WslRuntimeError> {
+    use std::fmt::Write as _;
+
+    let target_rel = validate_wsl_relative_subpath("mount_path", &mount.mount_path, true)?;
+    let wsl_src = validate_wsl_source_path(&mount.source)?;
+    let target_dir = format!("{guest_dir}/work/{target_rel}");
+    let q_target = shell_single_quote(&target_dir);
+    let q_src_dot = shell_single_quote(&format!("{wsl_src}/."));
+    let q_target_slash = shell_single_quote(&format!("{target_dir}/"));
+    let mut script = format!("mkdir -p {q_target} && cp -a {q_src_dot} {q_target_slash}");
+
+    for hidden in &mount.hide_paths {
+        let clean = validate_wsl_relative_subpath("hide_path", hidden, false)?;
+        let q_hide = shell_single_quote(&format!("{target_dir}/{clean}"));
+        let _ = write!(script, " && rm -rf {q_hide}");
+    }
+    if mount.read_only || mount.write_mode == MountWriteMode::ReadOnly {
+        let _ = write!(script, " && chmod -R a-w {q_target}");
+    }
+    Ok(script)
+}
+
 fn windows_path_to_wsl(raw: &str) -> String {
     let normalized = raw.replace('\\', "/");
     let bytes = normalized.as_bytes();
@@ -993,7 +1084,19 @@ fn windows_path_to_wsl(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::windows_path_to_wsl;
+    use std::collections::BTreeMap;
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::Duration;
+
+    use mabox_control::{MountKind, MountSpec, MountWriteMode, SandboxPolicy};
+    use mabox_core::SandboxSpec;
+
+    use super::{
+        ManagedWslSandbox, PersistentExecAttempt, WslRuntime, build_wsl_shadow_mount_script,
+        shell_single_quote, windows_path_to_wsl,
+    };
+    use crate::ExecRequest;
 
     #[test]
     fn converts_windows_drive_paths_to_wsl_mnt() {
@@ -1002,5 +1105,93 @@ mod tests {
             "/mnt/c/Users/dev/repo"
         );
         assert_eq!(windows_path_to_wsl("/home/dev/repo"), "/home/dev/repo");
+    }
+
+    #[test]
+    fn wsl_shadow_mount_script_escapes_quotes_and_rejects_traversal() {
+        assert_eq!(shell_single_quote("it's/a'b"), "'it'\\''s/a'\\''b'");
+
+        let safe_mount = MountSpec {
+            name: "repo".to_owned(),
+            kind: MountKind::Shadow,
+            source: "/mnt/c/Users/o'connor/repo".to_owned(),
+            mount_path: "/work/my'app".to_owned(),
+            read_only: true,
+            write_mode: MountWriteMode::ReadOnly,
+            hide_paths: vec![".env'secret".to_owned()],
+            ..MountSpec::default()
+        };
+        let script = build_wsl_shadow_mount_script("/var/lib/mabox/sandboxes/sb1", &safe_mount)
+            .expect("valid mount script");
+        assert!(script.contains("'\\''"));
+        assert!(!script.contains("o'connor"));
+
+        let bad_target = MountSpec {
+            mount_path: "/../../etc".to_owned(),
+            ..safe_mount.clone()
+        };
+        assert!(
+            build_wsl_shadow_mount_script("/var/lib/mabox/sandboxes/sb1", &bad_target).is_err()
+        );
+
+        let bad_source = MountSpec {
+            source: "/mnt/c/../../etc".to_owned(),
+            ..safe_mount.clone()
+        };
+        assert!(
+            build_wsl_shadow_mount_script("/var/lib/mabox/sandboxes/sb1", &bad_source).is_err()
+        );
+
+        let bad_hide = MountSpec {
+            hide_paths: vec!["../escape".to_owned()],
+            ..safe_mount
+        };
+        assert!(build_wsl_shadow_mount_script("/var/lib/mabox/sandboxes/sb1", &bad_hide).is_err());
+    }
+
+    #[test]
+    fn persistent_agent_timeout_does_not_fall_back_to_double_execute() {
+        // Bind a server that accepts and reads the request, then closes without reply
+        // (simulating timeout/failure AFTER command dispatch).
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind tcp");
+        let port = listener.local_addr().expect("addr").port();
+        let srv = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let mut reader = std::io::BufReader::new(stream);
+            let mut req = String::new();
+            let _ = std::io::BufRead::read_line(&mut reader, &mut req);
+            // Close without responding -> triggers FailedAfterDispatch!
+        });
+
+        let sandbox = ManagedWslSandbox {
+            guest_dir: "/tmp/sb".to_owned(),
+            spec: SandboxSpec {
+                image_ref: "default".to_owned(),
+                vcpu_count: 1,
+                memory_mib: 256,
+                hard_ttl: None,
+                lease_ttl: None,
+                renewal_window: Duration::from_secs(30),
+            },
+            policy: SandboxPolicy::default(),
+            airgapped: true,
+            proxy_handle: None,
+            proxy_env: BTreeMap::new(),
+            paused: false,
+        };
+        let req = ExecRequest {
+            request_id: 1,
+            program: "/bin/true".to_owned(),
+            args: Vec::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+            timeout_ms: Some(100),
+        };
+        let attempt = WslRuntime::exec_via_persistent_agent(port, "tok", &sandbox, &req);
+        srv.join().expect("server");
+        assert!(
+            matches!(attempt, PersistentExecAttempt::FailedAfterDispatch(_)),
+            "post-dispatch failure must not silently fall back and double-execute"
+        );
     }
 }

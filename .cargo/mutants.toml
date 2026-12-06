@@ -3,13 +3,28 @@
 # and monotonic fencing guards so every mutated branch MUST be killed by tests.
 
 examine_globs = [
+    "crates/mabox-core/src/fsm/checkpoint/lifecycle.rs",
+    "crates/mabox-core/src/fsm/checkpoint/peer_fetch.rs",
+    "crates/mabox-core/src/fsm/checkpoint/upload_queue.rs",
+    "crates/mabox-core/src/fsm/guest_vfs/bridge.rs",
+    "crates/mabox-core/src/fsm/guest_vfs/service_proc.rs",
+    "crates/mabox-core/src/fsm/node/dormant.rs",
+    "crates/mabox-core/src/fsm/node/resource_pool.rs",
+    "crates/mabox-core/src/fsm/node/vz_slots.rs",
+    "crates/mabox-core/src/fsm/node/worker.rs",
     "crates/mabox-core/src/fsm/policy.rs",
-    "crates/mabox-core/src/fsm/tunnel.rs",
-    "crates/mabox-core/src/fsm/guest_vfs.rs",
-    "crates/mabox-core/src/fsm/checkpoint.rs",
     "crates/mabox-core/src/fsm/rollout.rs",
-    "crates/mabox-core/src/fsm/vfs.rs",
     "crates/mabox-core/src/fsm/sandbox.rs",
+    "crates/mabox-core/src/fsm/service/control.rs",
+    "crates/mabox-core/src/fsm/service/relay.rs",
+    "crates/mabox-core/src/fsm/shim/lifecycle.rs",
+    "crates/mabox-core/src/fsm/shim/supervisor.rs",
+    "crates/mabox-core/src/fsm/tunnel.rs",
+    "crates/mabox-core/src/fsm/ublk_uffd.rs",
+    "crates/mabox-core/src/fsm/vfs/cache.rs",
+    "crates/mabox-core/src/fsm/vfs/fence.rs",
+    "crates/mabox-core/src/fsm/vfs/staging.rs",
+    "crates/mabox-core/src/fsm/workspace.rs",
     "crates/mabox-core/src/isolation.rs",
 ]
 

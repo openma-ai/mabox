@@ -1,5 +1,6 @@
 //! Pure Sans-I/O Lock-Free Packed Graceful-Drain Barrier FSM
-//! (`crates/mabox-proxy/src/edge_proxy.rs` `EdgeProxyState` and
+//! (`crates/mabox-proxy/src/edge_proxy.rs` `EdgeProxyState`,
+//! `crates/mabox-proxy/src/ingress_tunnel.rs` `WorkerIngressRegistry`, and
 //! `crates/mabox-control/src/http_server.rs` `ServerRuntime`, `INV-S8`, `INV-L3`).
 //!
 //! Packs `(draining: bool, active: u64)` into a single 64-bit word

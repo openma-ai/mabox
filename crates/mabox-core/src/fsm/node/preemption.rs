@@ -1,7 +1,7 @@
 //! Pure Sans-I/O Host Preemption Monotonic Latch & Network Poll-Throttle FSM
 //! (`crates/mabox-node/src/preemption.rs`, `INV-S7`).
 //!
-//! Directly embedded by [`PreemptionProbeChain`] in `mabox-node` as its single
+//! Directly embedded by `PreemptionProbeChain` in `mabox-node` as its single
 //! source of truth, guaranteeing by construction:
 //! 1. Monotonic severity latching (`None < RebalanceRecommended < Imminent`):
 //!    once latched, severity can never regress, and [`PreemptionSeverity::None`]

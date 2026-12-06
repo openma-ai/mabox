@@ -1,5 +1,5 @@
 //! Shared SMT/NUMA CPU pinning, `cgroup v2` soft overcommit (`memory.high` +
-//! `memory.reclaim`), and zero-config semantic [`EngineHostPreset`] profiles
+//! `memory.reclaim`), and zero-config semantic [`HostPreset`] profiles
 //! (migrating ADR-013 PR B & `cpu_pinning.rs` to every non-KVM engine).
 
 use std::fs;

@@ -257,7 +257,7 @@ impl From<&VethSlotAttachment> for GVisorNetworkAttachment {
 ///
 /// # Errors
 ///
-/// Returns an error if `slot` is zero or exceeds [`MAX_GVISOR_NET_SLOTS`].
+/// Returns an error if `slot` is zero or exceeds `MAX_GVISOR_NET_SLOTS`.
 pub fn allocate_gvisor_slot_ips(slot: u32) -> Result<(Ipv4Addr, Ipv4Addr), String> {
     if slot == 0 || slot > MAX_GVISOR_NET_SLOTS {
         return Err(format!(

@@ -318,6 +318,7 @@ def check_production_delegation(errors: list[str]) -> int:
         ("crates/mabox-proxy/src/ingress_tunnel.rs", "EdgeStreamOpenFsm::step"),
         ("crates/mabox-proxy/src/ingress_tunnel.rs", "evaluate_tunnel_stream_open"),
         ("crates/mabox-proxy/src/ingress_tunnel.rs", "MuxStreamFlowState"),
+        ("crates/mabox-proxy/src/ingress_tunnel.rs", "DrainBarrierFsm::transition"),
         ("crates/mabox-proxy/src/service_router.rs", "select_weighted_revision_index"),
         ("crates/mabox-proxy/src/service_router.rs", "compute_local_soft_cap"),
         ("crates/mabox-proxy/src/service_router.rs", "TenantKeepAlivePoolState"),

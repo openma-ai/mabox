@@ -126,7 +126,7 @@ pub const fn validate_exec_completion(already_terminal: bool) -> Result<(), Sand
 }
 
 /// Validates that an exec operation is still in `Running` phase before
-/// committing its terminal [`ExecRecord`] (`lib.rs`, `lsm_store.rs`).
+/// committing its terminal `ExecRecord` (`lib.rs`, `lsm_store.rs`).
 ///
 /// # Errors
 ///

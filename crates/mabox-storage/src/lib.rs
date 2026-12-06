@@ -119,6 +119,19 @@ const DISK_DELTA_COMPARE_CHUNK_BYTES: usize = 1024 * 1024;
 /// before automatic compaction merges them into a single delta layer while
 /// keeping the base memory blob (and its chunk index) pinned to the parent.
 pub const DEFAULT_MAX_MEMORY_LAYERS: usize = 8;
+/// Minimax-regret dead-page absorption threshold (`3/4 = 75%`, `lambda = 3`)
+/// for `shared` ancestor memory layers inherited across forks or pinned at
+/// snapshot boundaries (see ADR-019).
+const SHARED_LAYER_DEAD_RATIO_NUM: u64 = 3;
+const SHARED_LAYER_DEAD_RATIO_DEN: u64 = 4;
+/// Minimax-regret dead-page absorption threshold (`1/2 = 50%`, `lambda = 1`)
+/// for private unpinned memory layers (see ADR-019).
+const PRIVATE_LAYER_DEAD_RATIO_NUM: u64 = 1;
+const PRIVATE_LAYER_DEAD_RATIO_DEN: u64 = 2;
+/// Geometric size ratio `R = 4` for unpinned size-tiered suffix compaction,
+/// bounding unpinned read amplification to `R / (R - 1) = 4/3 (1.33x)` and
+/// amortized write amplification to `O(log_4 N)` (see ADR-019).
+const UNPINNED_SIZE_TIER_RATIO: u64 = 4;
 /// Default chunk size (256 KiB) for seekable chunked base-memory blobs.
 pub const DEFAULT_MEMORY_CHUNK_BYTES: u32 = 256 * 1024;
 /// Default number of logical look-ahead chunk slots (4 MiB at 256 KiB/chunk)
@@ -579,6 +592,17 @@ pub struct MemoryLayerRef {
     /// `chunk.blob_offset_bytes` inside `packed_blob`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub packed_blob: Option<BlobRef>,
+    /// Whether this layer belongs to a shared ancestor/snapshot prefix (set
+    /// automatically on cross-sandbox forks or explicitly via
+    /// [`LayerStore::pin_checkpoint_memory_layers`] /
+    /// [`LayerStore::compact_memory_layer_range`]).
+    ///
+    /// Automatic compaction preserves `shared` prefix layers unless their
+    /// shadowed dead-page ratio reaches the ADR-019 escape threshold (`>= 75%`)
+    /// or the shared prefix itself fills `max_memory_layers` (in which case the
+    /// shared prefix is deterministically compacted into one shared CAS blob).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub shared: bool,
 }
 
 /// One content-addressed range in a dirty-memory layer.
@@ -1552,6 +1576,167 @@ fn finish_coalesced_extents(map: BTreeMap<u64, MemoryExtent>) -> Vec<MemoryExten
         }
     }
     extents
+}
+
+fn coalesce_sorted_intervals(intervals: &mut Vec<(u64, u64)>) {
+    if intervals.len() <= 1 {
+        return;
+    }
+    intervals.sort_unstable_by_key(|&(start, _)| start);
+    let mut write_idx = 0_usize;
+    for read_idx in 1..intervals.len() {
+        let (start, end) = intervals[read_idx];
+        if start <= intervals[write_idx].1 {
+            intervals[write_idx].1 = intervals[write_idx].1.max(end);
+        } else {
+            write_idx += 1;
+            intervals[write_idx] = (start, end);
+        }
+    }
+    intervals.truncate(write_idx + 1);
+}
+
+fn layer_covered_intervals(layer: &MemoryLayerRef) -> Vec<(u64, u64)> {
+    let mut intervals: Vec<(u64, u64)> = layer
+        .chunks
+        .iter()
+        .filter_map(|chunk| {
+            let start = chunk.offset_bytes;
+            let end = start.saturating_add(chunk.blob.bytes);
+            (end > start).then_some((start, end))
+        })
+        .collect();
+    coalesce_sorted_intervals(&mut intervals);
+    intervals
+}
+
+fn layers_union_intervals(layers: &[MemoryLayerRef]) -> Vec<(u64, u64)> {
+    let cap: usize = layers.iter().map(|layer| layer.chunks.len()).sum();
+    let mut intervals = Vec::with_capacity(cap);
+    for layer in layers {
+        for chunk in &layer.chunks {
+            let start = chunk.offset_bytes;
+            let end = start.saturating_add(chunk.blob.bytes);
+            if end > start {
+                intervals.push((start, end));
+            }
+        }
+    }
+    coalesce_sorted_intervals(&mut intervals);
+    intervals
+}
+
+fn union_intervals(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut merged = Vec::with_capacity(a.len().saturating_add(b.len()));
+    merged.extend_from_slice(a);
+    merged.extend_from_slice(b);
+    coalesce_sorted_intervals(&mut merged);
+    merged
+}
+
+fn intervals_total_bytes(intervals: &[(u64, u64)]) -> u64 {
+    intervals
+        .iter()
+        .fold(0_u64, |acc, &(start, end)| acc.saturating_add(end - start))
+}
+
+fn intervals_intersection_bytes(a: &[(u64, u64)], b: &[(u64, u64)]) -> u64 {
+    let mut i = 0_usize;
+    let mut j = 0_usize;
+    let mut overlap = 0_u64;
+    while i < a.len() && j < b.len() {
+        let (a_start, a_end) = a[i];
+        let (b_start, b_end) = b[j];
+        let lo = a_start.max(b_start);
+        let hi = a_end.min(b_end);
+        if hi > lo {
+            overlap = overlap.saturating_add(hi - lo);
+        }
+        if a_end <= b_end {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    overlap
+}
+
+fn ratio_at_least(num: u64, den: u64, thresh_num: u64, thresh_den: u64) -> bool {
+    u128::from(num) * u128::from(thresh_den) >= u128::from(den) * u128::from(thresh_num)
+}
+
+fn should_absorb_layer_into_suffix(
+    layer: &MemoryLayerRef,
+    layer_bytes: u64,
+    dead_bytes: u64,
+    suffix_bytes: u64,
+) -> bool {
+    if layer_bytes == 0 {
+        return true;
+    }
+    if layer.shared {
+        ratio_at_least(
+            dead_bytes,
+            layer_bytes,
+            SHARED_LAYER_DEAD_RATIO_NUM,
+            SHARED_LAYER_DEAD_RATIO_DEN,
+        )
+    } else {
+        ratio_at_least(
+            dead_bytes,
+            layer_bytes,
+            PRIVATE_LAYER_DEAD_RATIO_NUM,
+            PRIVATE_LAYER_DEAD_RATIO_DEN,
+        ) || u128::from(layer_bytes)
+            < u128::from(suffix_bytes) * u128::from(UNPINNED_SIZE_TIER_RATIO)
+    }
+}
+
+fn scan_suffix_cut_left(layers: &[MemoryLayerRef], initial_cut: usize) -> usize {
+    let mut cut = initial_cut;
+    let mut suffix_union = layers_union_intervals(&layers[cut..]);
+    let mut suffix_bytes = intervals_total_bytes(&suffix_union);
+    while cut > 0 {
+        let layer = &layers[cut - 1];
+        let layer_iv = layer_covered_intervals(layer);
+        let s = intervals_total_bytes(&layer_iv);
+        let d = intervals_intersection_bytes(&layer_iv, &suffix_union);
+        if should_absorb_layer_into_suffix(layer, s, d, suffix_bytes) {
+            cut -= 1;
+            suffix_union = union_intervals(&suffix_union, &layer_iv);
+            suffix_bytes = intervals_total_bytes(&suffix_union);
+        } else {
+            break;
+        }
+    }
+    cut
+}
+
+fn plan_delta_auto_compaction(layers: &[MemoryLayerRef], max_layers: usize) -> DeltaCompactionPlan {
+    debug_assert!(max_layers >= 1 && layers.len() > max_layers);
+    if max_layers == 1 {
+        return DeltaCompactionPlan::CompactSuffix { suffix_start: 0 };
+    }
+
+    let shared_prefix_len = layers
+        .iter()
+        .rposition(|layer| layer.shared)
+        .map_or(0, |idx| idx + 1);
+
+    if shared_prefix_len >= max_layers {
+        let cut = scan_suffix_cut_left(layers, shared_prefix_len);
+        if cut < max_layers {
+            return DeltaCompactionPlan::CompactSuffix { suffix_start: cut };
+        }
+        let tail_len = layers.len().saturating_sub(shared_prefix_len);
+        return DeltaCompactionPlan::CompactSharedPrefix {
+            prefix_end: shared_prefix_len,
+            compact_tail: 1 + tail_len > max_layers,
+        };
+    }
+
+    let cut = scan_suffix_cut_left(layers, max_layers - 1);
+    DeltaCompactionPlan::CompactSuffix { suffix_start: cut }
 }
 
 /// Mechanism used to materialize a private writable rootfs from an immutable base.
@@ -4887,8 +5072,19 @@ struct AutoCompactMemoryOutcome {
     memory_layers: Vec<MemoryLayerRef>,
     new_memory_bytes: u64,
     compacted_base_precompressed: Option<(Option<PathBuf>, bool)>,
-    newest_layer_precompressed: (Option<PathBuf>, bool),
-    new_temp_precompressed: Option<PathBuf>,
+    layer_precompressed: BTreeMap<Digest, (Option<PathBuf>, bool)>,
+    new_temp_precompressed: Vec<PathBuf>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum DeltaCompactionPlan {
+    CompactSuffix {
+        suffix_start: usize,
+    },
+    CompactSharedPrefix {
+        prefix_end: usize,
+        compact_tail: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -4909,6 +5105,10 @@ impl TempFileCleanup {
         if let Some(path) = path {
             self.paths.push(path);
         }
+    }
+
+    fn track_all(&mut self, paths: Vec<PathBuf>) {
+        self.paths.extend(paths);
     }
 }
 
@@ -5115,12 +5315,19 @@ impl LayerStore {
     /// Configures the maximum number of incremental memory layers retained on a
     /// checkpoint before incremental commits automatically compact them.
     ///
-    /// When `max >= 1` and `memory_layers.len() > max`, all incremental layers
-    /// are merged into a single packed delta layer while keeping
-    /// `manifest.memory` and `manifest.memory_chunk_index` pinned to the
-    /// parent/template base. Pass `Some(0)` to flatten into a standalone base
-    /// memory blob on every incremental commit, or `None` to disable automatic
-    /// compaction.
+    /// When `max >= 1` and `memory_layers.len() > max`, automatic compaction
+    /// keeps `manifest.memory` and `manifest.memory_chunk_index` pinned to the
+    /// parent/template base and follows the ADR-019 Pareto frontier:
+    /// - Preserves `shared` ancestor layers inherited across forks or pinned at
+    ///   milestone snapshots unless their dead-page ratio reaches `>= 75%`
+    ///   (or deterministically compacts the shared prefix into one shared CAS
+    ///   blob when the shared prefix itself fills `max`).
+    /// - Preserves unpinned cold layers that are `>= 4x` larger than the merged
+    ///   suffix and `< 50%` shadowed, bounding unpinned read amplification to
+    ///   `<= 1.33x` and amortized write amplification to `O(log_4 N)`.
+    ///
+    /// Pass `Some(0)` to flatten into a standalone base memory blob on every
+    /// incremental commit, or `None` to disable automatic compaction.
     #[must_use]
     pub fn with_max_memory_layers(mut self, max: Option<usize>) -> Self {
         self.max_memory_layers = max;
@@ -6121,6 +6328,7 @@ impl LayerStore {
                     logical_bytes,
                     chunks: Vec::new(),
                     packed_blob: None,
+                    shared: false,
                 },
                 packed_precompressed_source: None,
                 packed_precompression_attempted: false,
@@ -6154,6 +6362,7 @@ impl LayerStore {
                 logical_bytes,
                 chunks,
                 packed_blob: Some(packed_blob),
+                shared: false,
             },
             packed_precompressed_source: imported.precompressed_source,
             packed_precompression_attempted: imported.precompression_attempted,
@@ -6309,6 +6518,7 @@ impl LayerStore {
                     logical_bytes,
                     chunks: Vec::new(),
                     packed_blob: None,
+                    shared: false,
                 },
                 packed_precompressed_source: None,
                 packed_precompression_attempted: false,
@@ -6352,12 +6562,14 @@ impl LayerStore {
                 logical_bytes,
                 chunks,
                 packed_blob: Some(packed_blob),
+                shared: false,
             },
             packed_precompressed_source: imported.precompressed_source,
             packed_precompression_attempted: imported.precompression_attempted,
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn maybe_auto_compact_memory_layers_unlocked(
         &self,
         params: AutoCompactMemoryParams<'_>,
@@ -6368,57 +6580,142 @@ impl LayerStore {
                 |b| b.bytes,
             )
         });
+        let imported_layer_digest = params
+            .memory_layers
+            .last()
+            .and_then(|layer| layer.packed_blob.as_ref())
+            .map(|blob| blob.digest.clone());
         match self.max_memory_layers {
             Some(0) if !params.memory_layers.is_empty() => {
                 self.flatten_memory_layers_to_base_unlocked(params)
             }
             Some(max) if params.memory_layers.len() > max => {
                 let compact_started_at = Instant::now();
-                let compacted = self.compact_memory_layers_to_delta_unlocked(
-                    &params.memory_layers,
-                    params.parent_memory.bytes,
-                )?;
+                let plan = plan_delta_auto_compaction(&params.memory_layers, max);
+                let mut layer_precompressed = BTreeMap::new();
+                let mut new_temp_precompressed = Vec::new();
+                let (memory_layers, new_memory_bytes) = match plan {
+                    DeltaCompactionPlan::CompactSuffix { suffix_start } => {
+                        let compacted = self.compact_memory_layers_to_delta_unlocked(
+                            &params.memory_layers[suffix_start..],
+                            params.parent_memory.bytes,
+                        )?;
+                        let mut out = params.memory_layers[..suffix_start].to_vec();
+                        let bytes = if compacted.layer.chunks.is_empty() {
+                            0
+                        } else {
+                            let packed_bytes =
+                                compacted.layer.packed_blob.as_ref().map_or(0, |b| b.bytes);
+                            if let Some(packed) = &compacted.layer.packed_blob {
+                                layer_precompressed.insert(
+                                    packed.digest.clone(),
+                                    (
+                                        compacted.packed_precompressed_source.clone(),
+                                        compacted.packed_precompression_attempted,
+                                    ),
+                                );
+                            }
+                            if let Some(path) = compacted.packed_precompressed_source {
+                                new_temp_precompressed.push(path);
+                            }
+                            out.push(compacted.layer);
+                            packed_bytes
+                        };
+                        (out, bytes)
+                    }
+                    DeltaCompactionPlan::CompactSharedPrefix {
+                        prefix_end,
+                        compact_tail,
+                    } => {
+                        let mut compacted_prefix = self.compact_memory_layers_to_delta_unlocked(
+                            &params.memory_layers[..prefix_end],
+                            params.parent_memory.bytes,
+                        )?;
+                        compacted_prefix.layer.shared = true;
+                        let mut out = Vec::with_capacity(
+                            1 + params.memory_layers.len().saturating_sub(prefix_end),
+                        );
+                        let mut new_bytes = 0_u64;
+                        if !compacted_prefix.layer.chunks.is_empty() {
+                            if let Some(packed) = &compacted_prefix.layer.packed_blob {
+                                new_bytes = new_bytes.saturating_add(packed.bytes);
+                                layer_precompressed.insert(
+                                    packed.digest.clone(),
+                                    (
+                                        compacted_prefix.packed_precompressed_source.clone(),
+                                        compacted_prefix.packed_precompression_attempted,
+                                    ),
+                                );
+                            }
+                            if let Some(path) = compacted_prefix.packed_precompressed_source {
+                                new_temp_precompressed.push(path);
+                            }
+                            out.push(compacted_prefix.layer);
+                        }
+                        let tail = &params.memory_layers[prefix_end..];
+                        if compact_tail {
+                            let compacted_tail = self.compact_memory_layers_to_delta_unlocked(
+                                tail,
+                                params.parent_memory.bytes,
+                            )?;
+                            if !compacted_tail.layer.chunks.is_empty() {
+                                if let Some(packed) = &compacted_tail.layer.packed_blob {
+                                    new_bytes = new_bytes.saturating_add(packed.bytes);
+                                    layer_precompressed.insert(
+                                        packed.digest.clone(),
+                                        (
+                                            compacted_tail.packed_precompressed_source.clone(),
+                                            compacted_tail.packed_precompression_attempted,
+                                        ),
+                                    );
+                                }
+                                if let Some(path) = compacted_tail.packed_precompressed_source {
+                                    new_temp_precompressed.push(path);
+                                }
+                                out.push(compacted_tail.layer);
+                            }
+                        } else {
+                            out.extend_from_slice(tail);
+                            new_bytes = new_bytes.saturating_add(imported_layer_bytes);
+                            if let Some(digest) = imported_layer_digest {
+                                layer_precompressed
+                                    .insert(digest, params.imported_layer_precompressed);
+                            }
+                        }
+                        (out, new_bytes)
+                    }
+                };
                 emit_checkpoint_timing(
                     params.sandbox_id,
                     params.checkpoint_id,
                     "memory_compact",
                     compact_started_at.elapsed(),
                 );
-                let (memory_layers, new_memory_bytes, newest_layer_precompressed, new_temp) =
-                    if compacted.layer.chunks.is_empty() {
-                        (Vec::new(), 0, (None, false), None)
-                    } else {
-                        let bytes = compacted.layer.packed_blob.as_ref().map_or(0, |b| b.bytes);
-                        let temp = compacted.packed_precompressed_source.clone();
-                        (
-                            vec![compacted.layer],
-                            bytes,
-                            (
-                                compacted.packed_precompressed_source,
-                                compacted.packed_precompression_attempted,
-                            ),
-                            temp,
-                        )
-                    };
                 Ok(AutoCompactMemoryOutcome {
                     memory: params.parent_memory,
                     memory_chunk_index: params.parent_memory_chunk_index,
                     memory_layers,
                     new_memory_bytes,
                     compacted_base_precompressed: None,
-                    newest_layer_precompressed,
-                    new_temp_precompressed: new_temp,
+                    layer_precompressed,
+                    new_temp_precompressed,
                 })
             }
-            _ => Ok(AutoCompactMemoryOutcome {
-                memory: params.parent_memory,
-                memory_chunk_index: params.parent_memory_chunk_index,
-                memory_layers: params.memory_layers,
-                new_memory_bytes: imported_layer_bytes,
-                compacted_base_precompressed: None,
-                newest_layer_precompressed: params.imported_layer_precompressed,
-                new_temp_precompressed: None,
-            }),
+            _ => {
+                let mut layer_precompressed = BTreeMap::new();
+                if let Some(digest) = imported_layer_digest {
+                    layer_precompressed.insert(digest, params.imported_layer_precompressed);
+                }
+                Ok(AutoCompactMemoryOutcome {
+                    memory: params.parent_memory,
+                    memory_chunk_index: params.parent_memory_chunk_index,
+                    memory_layers: params.memory_layers,
+                    new_memory_bytes: imported_layer_bytes,
+                    compacted_base_precompressed: None,
+                    layer_precompressed,
+                    new_temp_precompressed: Vec::new(),
+                })
+            }
         }
     }
 
@@ -6447,8 +6744,8 @@ impl LayerStore {
                 memory_layers: Vec::new(),
                 new_memory_bytes: 0,
                 compacted_base_precompressed: None,
-                newest_layer_precompressed: (None, false),
-                new_temp_precompressed: None,
+                layer_precompressed: BTreeMap::new(),
+                new_temp_precompressed: Vec::new(),
             });
         }
         let candidate = CheckpointManifest {
@@ -6490,7 +6787,7 @@ impl LayerStore {
             None
         };
         let new_memory_bytes = compacted.blob.bytes;
-        let new_temp_precompressed = compacted.precompressed_source.clone();
+        let new_temp_precompressed = compacted.precompressed_source.clone().into_iter().collect();
         Ok(AutoCompactMemoryOutcome {
             memory: compacted.blob,
             memory_chunk_index: chunk_index,
@@ -6500,7 +6797,7 @@ impl LayerStore {
                 compacted.precompressed_source,
                 compacted.precompression_attempted,
             )),
-            newest_layer_precompressed: (None, false),
+            layer_precompressed: BTreeMap::new(),
             new_temp_precompressed,
         })
     }
@@ -8170,6 +8467,11 @@ impl LayerStore {
                 self.default_runtime_compat.as_ref(),
             );
             let mut memory_layers = parent.memory_layers;
+            if sandbox_id != parent_sandbox_id {
+                for layer in &mut memory_layers {
+                    layer.shared = true;
+                }
+            }
             memory_layers.push(imported_layer.layer);
 
             let auto_compacted =
@@ -8191,7 +8493,7 @@ impl LayerStore {
                     // Defer `build_memory_chunk_index_unlocked` to Phase 2 background upload.
                     build_chunk_index_now: false,
                 })?;
-            temp_cleanup.track(auto_compacted.new_temp_precompressed);
+            temp_cleanup.track_all(auto_compacted.new_temp_precompressed);
 
             let manifest = CheckpointManifest {
                 schema_version: MANIFEST_SCHEMA_VERSION,
@@ -8892,6 +9194,11 @@ impl LayerStore {
             self.default_runtime_compat.as_ref(),
         );
         let mut memory_layers = parent.memory_layers;
+        if sandbox_id != parent_sandbox_id {
+            for layer in &mut memory_layers {
+                layer.shared = true;
+            }
+        }
         memory_layers.push(imported_layer.layer);
         let auto_compacted =
             self.maybe_auto_compact_memory_layers_unlocked(AutoCompactMemoryParams {
@@ -8911,9 +9218,9 @@ impl LayerStore {
                 runtime_compat: inherited_compat.as_ref(),
                 build_chunk_index_now: publish_remote && self.chunked_lazy_memory,
             })?;
-        temp_cleanup.track(auto_compacted.new_temp_precompressed);
+        temp_cleanup.track_all(auto_compacted.new_temp_precompressed);
         let compacted_memory_precompressed = auto_compacted.compacted_base_precompressed;
-        let newest_layer_precompressed = auto_compacted.newest_layer_precompressed;
+        let layer_precompressed = auto_compacted.layer_precompressed;
 
         let manifest = CheckpointManifest {
             schema_version: MANIFEST_SCHEMA_VERSION,
@@ -9001,18 +9308,11 @@ impl LayerStore {
                 precompression_attempted: vm_state.precompression_attempted,
                 raw_transport: false,
             });
-            let new_layer_idx = manifest.memory_layers.len().saturating_sub(1);
-            for (layer_idx, layer) in manifest.memory_layers.iter().enumerate() {
+            for layer in &manifest.memory_layers {
                 if let Some(packed) = &layer.packed_blob {
-                    let (precompressed_source, precompression_attempted) =
-                        if layer_idx == new_layer_idx {
-                            (
-                                newest_layer_precompressed.0.clone(),
-                                newest_layer_precompressed.1,
-                            )
-                        } else {
-                            (None, false)
-                        };
+                    let (precompressed_source, precompression_attempted) = layer_precompressed
+                        .get(&packed.digest)
+                        .map_or((None, false), |(src, attempted)| (src.clone(), *attempted));
                     blobs.push(BlobUpload {
                         digest: packed.digest.clone(),
                         source: self.object_path(&packed.digest),
@@ -9207,6 +9507,171 @@ impl LayerStore {
             manifest_started_at.elapsed(),
         );
         Ok(updated_manifest)
+    }
+
+    /// Marks all current incremental `memory_layers` on a checkpoint as
+    /// `shared = true` (metadata-only manifest update, zero blob copies).
+    ///
+    /// Use this on a milestone snapshot so subsequent pauses on the *same*
+    /// sandbox (as well as future forks) preserve the snapshot's ancestor
+    /// prefix instead of absorbing it into later private delta layers (ADR-019).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the manifest cannot be loaded, published remotely,
+    /// or written locally.
+    pub fn pin_checkpoint_memory_layers(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<CheckpointManifest, StorageError> {
+        validate_component(sandbox_id)?;
+        validate_component(checkpoint_id)?;
+        let mut manifest = self.load_checkpoint(sandbox_id, checkpoint_id)?;
+        if manifest.memory_layers.iter().all(|layer| layer.shared) {
+            return Ok(manifest);
+        }
+        for layer in &mut manifest.memory_layers {
+            layer.shared = true;
+        }
+        if let Some(remote) = self.writable_remote() {
+            remote.publish_checkpoint(&manifest, &[])?;
+        }
+        let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
+        write_atomic(&self.manifest_path(sandbox_id, checkpoint_id), &encoded)?;
+        Ok(manifest)
+    }
+
+    /// Compacts a contiguous slice `range` of `manifest.memory_layers` into a
+    /// single packed delta layer while keeping `manifest.memory`,
+    /// `manifest.memory_chunk_index`, and all layers outside `range` intact.
+    ///
+    /// When `mark_shared` is `true` (or any input layer in `range` was already
+    /// `shared`), the resulting compacted layer is marked `shared = true` so
+    /// subsequent pauses and sibling forks reuse it as a single compact CAS
+    /// segment (ADR-019).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `range` is out of bounds, any blob referenced by
+    /// `range` is missing or corrupted, or compaction / publication fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn compact_memory_layer_range(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        range: std::ops::Range<usize>,
+        mark_shared: bool,
+    ) -> Result<CheckpointManifest, StorageError> {
+        validate_component(sandbox_id)?;
+        validate_component(checkpoint_id)?;
+        let mut manifest = self.load_checkpoint(sandbox_id, checkpoint_id)?;
+        if range.start > range.end || range.end > manifest.memory_layers.len() {
+            return Err(StorageError::Backend(format!(
+                "memory layer compaction range {}..{} out of bounds for {} layers",
+                range.start,
+                range.end,
+                manifest.memory_layers.len()
+            )));
+        }
+        if range.is_empty() {
+            return Ok(manifest);
+        }
+        if range.len() == 1 {
+            if !mark_shared || manifest.memory_layers[range.start].shared {
+                return Ok(manifest);
+            }
+            manifest.memory_layers[range.start].shared = true;
+            if let Some(remote) = self.writable_remote() {
+                remote.publish_checkpoint(&manifest, &[])?;
+            }
+            let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
+            write_atomic(&self.manifest_path(sandbox_id, checkpoint_id), &encoded)?;
+            return Ok(manifest);
+        }
+
+        let mut range_digests = Vec::new();
+        for layer in &manifest.memory_layers[range.clone()] {
+            if let Some(packed) = &layer.packed_blob {
+                range_digests.push(packed.digest.clone());
+            } else {
+                for chunk in &layer.chunks {
+                    range_digests.push(chunk.blob.digest.clone());
+                }
+            }
+        }
+        self.prefetch_missing_remote_blobs(&range_digests)?;
+
+        let mut temp_cleanup = TempFileCleanup::default();
+        let compact_started_at = Instant::now();
+        let any_shared = manifest.memory_layers[range.clone()]
+            .iter()
+            .any(|layer| layer.shared);
+        let mut compacted = self.compact_memory_layers_to_delta_unlocked(
+            &manifest.memory_layers[range.clone()],
+            manifest.memory.bytes,
+        )?;
+        temp_cleanup.track(compacted.packed_precompressed_source.clone());
+        compacted.layer.shared = mark_shared || any_shared;
+        emit_checkpoint_timing(
+            sandbox_id,
+            checkpoint_id,
+            "memory_compact",
+            compact_started_at.elapsed(),
+        );
+
+        let upload_layer = if compacted.layer.chunks.is_empty() {
+            manifest.memory_layers.splice(range, std::iter::empty());
+            None
+        } else {
+            let packed_blob = compacted.layer.packed_blob.clone();
+            manifest
+                .memory_layers
+                .splice(range, std::iter::once(compacted.layer));
+            packed_blob
+        };
+
+        if let Some(remote) = self.writable_remote() {
+            let mut blobs = Vec::new();
+            if let Some(packed) = upload_layer {
+                blobs.push(BlobUpload {
+                    digest: packed.digest.clone(),
+                    source: self.object_path(&packed.digest),
+                    bytes: packed.bytes,
+                    precompressed_source: compacted.packed_precompressed_source.clone(),
+                    precompression_attempted: compacted.packed_precompression_attempted,
+                    raw_transport: false,
+                });
+            }
+            let remote_started_at = Instant::now();
+            let result = remote.publish_checkpoint(&manifest, &blobs);
+            drop(temp_cleanup);
+            result?;
+            emit_checkpoint_timing(
+                sandbox_id,
+                checkpoint_id,
+                "remote_publish",
+                remote_started_at.elapsed(),
+            );
+            self.enforce_cache_capacity(
+                CacheTier::Hot,
+                self.config.hot_cache_capacity_bytes,
+                true,
+                &[],
+            )?;
+        } else {
+            drop(temp_cleanup);
+        }
+        let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
+        let manifest_started_at = Instant::now();
+        write_atomic(&self.manifest_path(sandbox_id, checkpoint_id), &encoded)?;
+        emit_checkpoint_timing(
+            sandbox_id,
+            checkpoint_id,
+            "manifest_commit",
+            manifest_started_at.elapsed(),
+        );
+        Ok(manifest)
     }
 
     /// Loads a committed checkpoint manifest.
@@ -17791,6 +18256,828 @@ mod tests {
         assert_eq!(
             fs::read(&zero_restored.memory_path).expect("read restored zero"),
             zero_oracle
+        );
+    }
+
+    #[test]
+    fn plan_delta_auto_compaction_satisfies_adr019_pareto_bounds() {
+        let make_layer = |ranges: &[(u64, u64)], shared: bool| MemoryLayerRef {
+            logical_bytes: 1024 * 1024,
+            chunks: ranges
+                .iter()
+                .map(|&(off, len)| MemoryChunkRef {
+                    offset_bytes: off,
+                    blob: BlobRef {
+                        digest: Digest::from_bytes(&off.to_le_bytes()),
+                        bytes: len,
+                    },
+                    blob_offset_bytes: 0,
+                })
+                .collect(),
+            packed_blob: None,
+            shared,
+        };
+
+        // Shared layer at 74% dead (< 75%) stays preserved; 75% dead is absorbed.
+        let shared_keep = [
+            make_layer(&[(0, 100)], true),
+            make_layer(&[(0, 74)], false),
+            make_layer(&[(200, 10)], false),
+        ];
+        assert_eq!(
+            plan_delta_auto_compaction(&shared_keep, 2),
+            DeltaCompactionPlan::CompactSuffix { suffix_start: 1 }
+        );
+        let shared_absorb = [
+            make_layer(&[(0, 100)], true),
+            make_layer(&[(0, 75)], false),
+            make_layer(&[(200, 10)], false),
+        ];
+        assert_eq!(
+            plan_delta_auto_compaction(&shared_absorb, 2),
+            DeltaCompactionPlan::CompactSuffix { suffix_start: 0 }
+        );
+
+        // Right-to-left selective absorption: L0 (5% dead) kept, L1 (80% dead) absorbed!
+        let selective_shared = [
+            make_layer(&[(0, 1000)], true),
+            make_layer(&[(2000, 100)], true),
+            make_layer(&[(0, 50), (2000, 80)], false),
+            make_layer(&[(4000, 10)], false),
+        ];
+        assert_eq!(
+            plan_delta_auto_compaction(&selective_shared, 3),
+            DeltaCompactionPlan::CompactSuffix { suffix_start: 1 }
+        );
+
+        // Unpinned geometric tiering (R = 4) + private dead ratio (50%):
+        // L0 = 400, suffix = 100 (disjoint -> 400 >= 4*100 and 0% dead) => kept!
+        let tiered_keep = [
+            make_layer(&[(0, 400)], false),
+            make_layer(&[(1000, 50)], false),
+            make_layer(&[(1050, 50)], false),
+        ];
+        assert_eq!(
+            plan_delta_auto_compaction(&tiered_keep, 2),
+            DeltaCompactionPlan::CompactSuffix { suffix_start: 1 }
+        );
+        // L0 = 399 < 4*100 => absorbed to maintain geometric pyramid.
+        let tiered_absorb_size = [
+            make_layer(&[(0, 399)], false),
+            make_layer(&[(1000, 50)], false),
+            make_layer(&[(1050, 50)], false),
+        ];
+        assert_eq!(
+            plan_delta_auto_compaction(&tiered_absorb_size, 2),
+            DeltaCompactionPlan::CompactSuffix { suffix_start: 0 }
+        );
+        // L0 = 400 >= 4*100, but 50% shadowed (200 bytes dead) => absorbed!
+        let tiered_absorb_dead = [
+            make_layer(&[(0, 400)], false),
+            make_layer(&[(0, 100)], false),
+            make_layer(&[(100, 100)], false),
+        ];
+        assert_eq!(
+            plan_delta_auto_compaction(&tiered_absorb_dead, 2),
+            DeltaCompactionPlan::CompactSuffix { suffix_start: 0 }
+        );
+
+        // Deep shared prefix filling max_layers => deterministic shared-prefix compaction!
+        let full_shared = [
+            make_layer(&[(0, 100)], true),
+            make_layer(&[(200, 100)], true),
+            make_layer(&[(400, 100)], true),
+            make_layer(&[(600, 10)], false),
+        ];
+        assert_eq!(
+            plan_delta_auto_compaction(&full_shared, 3),
+            DeltaCompactionPlan::CompactSharedPrefix {
+                prefix_end: 3,
+                compact_tail: false,
+            }
+        );
+        // When max_layers == 1, only 1 total layer fits.
+        assert_eq!(
+            plan_delta_auto_compaction(&shared_keep, 1),
+            DeltaCompactionPlan::CompactSuffix { suffix_start: 0 }
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn fork_shared_prefix_preserved_across_siblings_and_dead_page_escape_hatch() {
+        const MEM_BYTES: usize = 1024 * 1024;
+        const BLOCK: usize = 16 * 1024;
+
+        let directory = TestDirectory::new("fork-shared-prefix");
+        let remote = UploadTrackingObjectStore::new(directory.path.join("remote"));
+        let backend: Arc<dyn ArtifactBackend> =
+            Arc::new(ObjectArtifactBackend::new(remote.clone()).with_positive_existence_cache());
+        let writer = LayerStore::with_backend(
+            directory.path.join("writer"),
+            LayerStoreConfig::default(),
+            Arc::clone(&backend),
+        )
+        .with_max_memory_layers(Some(4));
+
+        let rootfs = writer
+            .put_bytes(&vec![0x21_u8; 64 * 1024])
+            .expect("put rootfs");
+        let parent_writable = writer
+            .create_writable_layer("sb-parent", &rootfs.digest)
+            .expect("parent writable");
+        let mut parent_oracle = vec![0x10_u8; MEM_BYTES];
+        let snap = directory.path.join("vm.snap");
+        let mem0 = directory.path.join("mem0.bin");
+        fs::write(&snap, b"vm-state-0").expect("write snap");
+        fs::write(&mem0, &parent_oracle).expect("write mem0");
+
+        let template_cp = writer
+            .commit_checkpoint(
+                "sb-parent",
+                "cp-0",
+                &rootfs.digest,
+                &parent_writable.path,
+                &snap,
+                &mem0,
+            )
+            .expect("commit template cp");
+
+        // Parent adds L0 ([0..10*BLOCK) = 160 KiB shared dependency cache) and
+        // L1 ([20*BLOCK..24*BLOCK) = 64 KiB scratch heap).
+        let l0_data = vec![0xA1_u8; 10 * BLOCK];
+        parent_oracle[0..10 * BLOCK].copy_from_slice(&l0_data);
+        let diff_p1 = directory.path.join("diff-p1.mem");
+        write_sparse_diff_file(&diff_p1, MEM_BYTES as u64, &[(0, &l0_data)]);
+        let parent_cp1 = writer
+            .commit_incremental_checkpoint(
+                "sb-parent",
+                "cp-1",
+                "sb-parent",
+                "cp-0",
+                &rootfs.digest,
+                &parent_writable.path,
+                &snap,
+                &diff_p1,
+            )
+            .expect("commit parent cp-1");
+        assert!(!parent_cp1.memory_layers[0].shared);
+
+        let l1_data = vec![0xB2_u8; 4 * BLOCK];
+        parent_oracle[20 * BLOCK..24 * BLOCK].copy_from_slice(&l1_data);
+        let diff_p2 = directory.path.join("diff-p2.mem");
+        write_sparse_diff_file(&diff_p2, MEM_BYTES as u64, &[(20 * BLOCK as u64, &l1_data)]);
+        let parent_cp2 = writer
+            .commit_incremental_checkpoint(
+                "sb-parent",
+                "cp-2",
+                "sb-parent",
+                "cp-1",
+                &rootfs.digest,
+                &parent_writable.path,
+                &snap,
+                &diff_p2,
+            )
+            .expect("commit parent cp-2");
+        assert_eq!(parent_cp2.memory_layers.len(), 2);
+        let parent_l0_digest = parent_cp2.memory_layers[0]
+            .packed_blob
+            .as_ref()
+            .expect("L0 packed")
+            .digest
+            .clone();
+        let parent_l1_digest = parent_cp2.memory_layers[1]
+            .packed_blob
+            .as_ref()
+            .expect("L1 packed")
+            .digest
+            .clone();
+
+        // Sibling 1 forks from sb-parent/cp-2 and pauses 3 times on disjoint pages (30..36 BLOCK),
+        // triggering compaction at 2 shared + 3 private = 5 > max(4).
+        // Both L0 and L1 MUST stay shared and untouched!
+        let sib1_writable = writer
+            .create_writable_layer("sb-fork-keep", &rootfs.digest)
+            .expect("sib1 writable");
+        let mut sib1_oracle = parent_oracle.clone();
+        let mut sib1_parent_sb = "sb-parent";
+        let mut sib1_parent_cp = String::from("cp-2");
+        let mut sib1_final = parent_cp2.clone();
+        for step in 1..=3_usize {
+            let off = (30 + step * 2) * BLOCK;
+            let payload = vec![0xC0_u8 + u8::try_from(step).expect("u8"); BLOCK];
+            sib1_oracle[off..off + BLOCK].copy_from_slice(&payload);
+            let diff_path = directory.path.join(format!("sib1-{step}.mem"));
+            write_sparse_diff_file(&diff_path, MEM_BYTES as u64, &[(off as u64, &payload)]);
+            let snap_step = directory.path.join(format!("sib1-snap-{step}"));
+            fs::write(&snap_step, format!("sib1-vm-{step}")).expect("write sib1 snap");
+            let cp_id = format!("cp-{step}");
+            remote.reset_uploads();
+            let m = writer
+                .commit_incremental_checkpoint(
+                    "sb-fork-keep",
+                    &cp_id,
+                    sib1_parent_sb,
+                    &sib1_parent_cp,
+                    &rootfs.digest,
+                    &sib1_writable.path,
+                    &snap_step,
+                    &diff_path,
+                )
+                .expect("commit sib1 step");
+            assert_eq!(m.memory, template_cp.memory);
+            assert!(m.memory_layers[0].shared);
+            assert!(m.memory_layers[1].shared);
+            assert_eq!(
+                m.memory_layers[0].packed_blob.as_ref().expect("L0").digest,
+                parent_l0_digest
+            );
+            assert_eq!(
+                m.memory_layers[1].packed_blob.as_ref().expect("L1").digest,
+                parent_l1_digest
+            );
+            if step == 3 {
+                assert_eq!(
+                    m.memory_layers.len(),
+                    3,
+                    "sib1 must preserve [L0(shared), L1(shared)] and merge 3 private layers into 1"
+                );
+                assert!(!m.memory_layers[2].shared);
+                let uploaded = remote.uploaded_keys.pin();
+                assert!(!uploaded.contains_key(&blob_key(&parent_l0_digest)));
+                assert!(!uploaded.contains_key(&blob_key(&parent_l1_digest)));
+                assert_eq!(remote.blob_puts.load(AtomicOrdering::SeqCst), 2);
+            }
+            sib1_parent_sb = "sb-fork-keep";
+            sib1_parent_cp = cp_id;
+            sib1_final = m;
+        }
+
+        // Sibling 2 forks from sb-parent/cp-2 and overwrites 3 of 4 blocks of L1 (75% dead ->
+        // triggers dead-page escape hatch on L1!) while leaving L0 100% live (0% dead -> stops at L0!).
+        let sib2_writable = writer
+            .create_writable_layer("sb-fork-escape", &rootfs.digest)
+            .expect("sib2 writable");
+        let mut sib2_oracle = parent_oracle;
+        let mut sib2_parent_sb = "sb-parent";
+        let mut sib2_parent_cp = String::from("cp-2");
+        let mut sib2_final = parent_cp2;
+        for step in 1..=3_usize {
+            let off = (20 + (step - 1)) * BLOCK;
+            // Include an explicit zero overwrite on step 2 over non-zero L1 bytes!
+            let payload = if step == 2 {
+                vec![0_u8; BLOCK]
+            } else {
+                vec![0xD0_u8 + u8::try_from(step).expect("u8"); BLOCK]
+            };
+            sib2_oracle[off..off + BLOCK].copy_from_slice(&payload);
+            let diff_path = directory.path.join(format!("sib2-{step}.mem"));
+            write_sparse_diff_file(&diff_path, MEM_BYTES as u64, &[(off as u64, &payload)]);
+            let snap_step = directory.path.join(format!("sib2-snap-{step}"));
+            fs::write(&snap_step, format!("sib2-vm-{step}")).expect("write sib2 snap");
+            let cp_id = format!("cp-{step}");
+            let m = writer
+                .commit_incremental_checkpoint(
+                    "sb-fork-escape",
+                    &cp_id,
+                    sib2_parent_sb,
+                    &sib2_parent_cp,
+                    &rootfs.digest,
+                    &sib2_writable.path,
+                    &snap_step,
+                    &diff_path,
+                )
+                .expect("commit sib2 step");
+            sib2_parent_sb = "sb-fork-escape";
+            sib2_parent_cp = cp_id;
+            sib2_final = m;
+        }
+        assert_eq!(sib2_final.memory, template_cp.memory);
+        assert_eq!(
+            sib2_final.memory_layers.len(),
+            2,
+            "sib2 must absorb 75%-dead L1 into private tail while keeping live L0 shared"
+        );
+        assert!(sib2_final.memory_layers[0].shared);
+        assert_eq!(
+            sib2_final.memory_layers[0]
+                .packed_blob
+                .as_ref()
+                .expect("L0")
+                .digest,
+            parent_l0_digest
+        );
+        assert!(!sib2_final.memory_layers[1].shared);
+        // L1's surviving 1 block + 3 overwritten blocks = 4 blocks (no dead-byte duplication!).
+        assert_eq!(
+            sib2_final.memory_layers[1]
+                .packed_blob
+                .as_ref()
+                .expect("sib2 merged")
+                .bytes,
+            (4 * BLOCK) as u64
+        );
+
+        let reader = LayerStore::with_backend(
+            directory.path.join("reader"),
+            LayerStoreConfig::default(),
+            backend,
+        );
+        let restored_sib1 = reader
+            .restore_checkpoint_as("owner-sib1", "sb-fork-keep", &sib1_final.checkpoint_id)
+            .expect("restore sib1");
+        assert_eq!(
+            fs::read(&restored_sib1.memory_path).expect("read sib1 mem"),
+            sib1_oracle
+        );
+        let restored_sib2 = reader
+            .restore_checkpoint_as("owner-sib2", "sb-fork-escape", &sib2_final.checkpoint_id)
+            .expect("restore sib2");
+        assert_eq!(
+            fs::read(&restored_sib2.memory_path).expect("read sib2 mem"),
+            sib2_oracle
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn deep_fork_shared_prefix_compacts_deterministically_across_siblings_for_cas_dedup() {
+        const MEM_BYTES: usize = 512 * 1024;
+        const BLOCK: usize = 16 * 1024;
+
+        let directory = TestDirectory::new("deep-fork-cas-dedup");
+        let remote = UploadTrackingObjectStore::new(directory.path.join("remote"));
+        let backend: Arc<dyn ArtifactBackend> =
+            Arc::new(ObjectArtifactBackend::new(remote.clone()).with_positive_existence_cache());
+        let writer = LayerStore::with_backend(
+            directory.path.join("writer"),
+            LayerStoreConfig::default(),
+            Arc::clone(&backend),
+        )
+        .with_max_memory_layers(Some(3));
+
+        let rootfs = writer
+            .put_bytes(&vec![0x31_u8; 64 * 1024])
+            .expect("put rootfs");
+        let parent_writable = writer
+            .create_writable_layer("sb-parent", &rootfs.digest)
+            .expect("parent writable");
+        let mut parent_oracle = vec![0x05_u8; MEM_BYTES];
+        let snap = directory.path.join("snap");
+        let mem0 = directory.path.join("mem0");
+        fs::write(&snap, b"vm-0").expect("write snap");
+        fs::write(&mem0, &parent_oracle).expect("write mem0");
+
+        let base_cp = writer
+            .commit_checkpoint(
+                "sb-parent",
+                "cp-0",
+                &rootfs.digest,
+                &parent_writable.path,
+                &snap,
+                &mem0,
+            )
+            .expect("commit base");
+
+        // Parent fills all 3 slots (at max_memory_layers = 3) with live disjoint deltas.
+        let mut parent_cp = String::from("cp-0");
+        for gen_idx in 1..=3_usize {
+            let off = gen_idx * 4 * BLOCK;
+            let payload = vec![0x40_u8 + u8::try_from(gen_idx).expect("u8"); 2 * BLOCK];
+            parent_oracle[off..off + 2 * BLOCK].copy_from_slice(&payload);
+            let diff = directory.path.join(format!("p-{gen_idx}.mem"));
+            write_sparse_diff_file(&diff, MEM_BYTES as u64, &[(off as u64, &payload)]);
+            let cp_id = format!("cp-{gen_idx}");
+            let m = writer
+                .commit_incremental_checkpoint(
+                    "sb-parent",
+                    &cp_id,
+                    "sb-parent",
+                    &parent_cp,
+                    &rootfs.digest,
+                    &parent_writable.path,
+                    &snap,
+                    &diff,
+                )
+                .expect("commit parent gen");
+            assert_eq!(m.memory_layers.len(), gen_idx);
+            parent_cp = cp_id;
+        }
+
+        // Two siblings fork from sb-parent/cp-3 (3 layers == max).
+        // Each commits a distinct private diff -> triggers deterministic shared-prefix compaction!
+        let mut sibling_prefix_digests = Vec::new();
+        let mut sibling_oracles = Vec::new();
+        for (sib_idx, sib_id) in ["sb-sib-alpha", "sb-sib-beta"].iter().enumerate() {
+            let writable = writer
+                .create_writable_layer(sib_id, &rootfs.digest)
+                .expect("sib writable");
+            let mut oracle = parent_oracle.clone();
+            let off = (20 + sib_idx * 3) * BLOCK;
+            let payload = vec![0xE0_u8 + u8::try_from(sib_idx).expect("u8"); BLOCK];
+            oracle[off..off + BLOCK].copy_from_slice(&payload);
+            let diff = directory.path.join(format!("{sib_id}.mem"));
+            write_sparse_diff_file(&diff, MEM_BYTES as u64, &[(off as u64, &payload)]);
+            let sib_snap = directory.path.join(format!("{sib_id}.snap"));
+            fs::write(&sib_snap, format!("vm-{sib_id}")).expect("write sib snap");
+
+            remote.reset_uploads();
+            let m = writer
+                .commit_incremental_checkpoint(
+                    sib_id,
+                    "cp-1",
+                    "sb-parent",
+                    "cp-3",
+                    &rootfs.digest,
+                    &writable.path,
+                    &sib_snap,
+                    &diff,
+                )
+                .expect("commit sibling fork");
+            assert_eq!(m.memory, base_cp.memory);
+            assert_eq!(
+                m.memory_layers.len(),
+                2,
+                "{sib_id} must compact 3 shared ancestor layers into 1 + keep 1 private layer"
+            );
+            assert!(m.memory_layers[0].shared);
+            assert!(!m.memory_layers[1].shared);
+            let prefix_digest = m.memory_layers[0]
+                .packed_blob
+                .as_ref()
+                .expect("prefix packed")
+                .digest
+                .clone();
+            if sib_idx == 0 {
+                // First sibling uploads vm_state + compacted prefix + its own private delta = 3 puts.
+                assert_eq!(remote.blob_puts.load(AtomicOrdering::SeqCst), 3);
+            } else {
+                // Second sibling computes IDENTICAL prefix digest -> CAS dedup skips re-uploading it!
+                let uploaded = remote.uploaded_keys.pin();
+                assert!(!uploaded.contains_key(&blob_key(&prefix_digest)));
+                assert_eq!(remote.blob_puts.load(AtomicOrdering::SeqCst), 2);
+            }
+            sibling_prefix_digests.push(prefix_digest);
+            sibling_oracles.push(((*sib_id).to_owned(), oracle));
+        }
+        assert_eq!(
+            sibling_prefix_digests[0], sibling_prefix_digests[1],
+            "deterministic prefix compaction must produce the identical CAS digest across siblings"
+        );
+
+        let reader = LayerStore::with_backend(
+            directory.path.join("reader"),
+            LayerStoreConfig::default(),
+            backend,
+        );
+        for (sib_id, oracle) in sibling_oracles {
+            let restored = reader
+                .restore_checkpoint_as(&format!("owner-{sib_id}"), &sib_id, "cp-1")
+                .expect("restore sibling");
+            assert_eq!(
+                fs::read(&restored.memory_path).expect("read sibling mem"),
+                oracle
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn snapshot_pin_and_segment_range_compaction_maximize_reuse_without_touching_base() {
+        const MEM_BYTES: usize = 512 * 1024;
+        const BLOCK: usize = 16 * 1024;
+
+        let directory = TestDirectory::new("snapshot-segment-compact");
+        let remote = UploadTrackingObjectStore::new(directory.path.join("remote"));
+        let backend: Arc<dyn ArtifactBackend> =
+            Arc::new(ObjectArtifactBackend::new(remote.clone()).with_positive_existence_cache());
+        let writer = LayerStore::with_backend(
+            directory.path.join("writer"),
+            LayerStoreConfig::default(),
+            Arc::clone(&backend),
+        )
+        .with_max_memory_layers(Some(3));
+
+        let rootfs = writer
+            .put_bytes(&vec![0x51_u8; 64 * 1024])
+            .expect("put rootfs");
+        let writable = writer
+            .create_writable_layer("sb-seg", &rootfs.digest)
+            .expect("writable");
+        let mut oracle = vec![0x12_u8; MEM_BYTES];
+        let snap = directory.path.join("snap");
+        let mem0 = directory.path.join("mem0");
+        fs::write(&snap, b"vm-seg-0").expect("write snap");
+        fs::write(&mem0, &oracle).expect("write mem0");
+
+        let base_cp = writer
+            .commit_checkpoint(
+                "sb-seg",
+                "cp-0",
+                &rootfs.digest,
+                &writable.path,
+                &snap,
+                &mem0,
+            )
+            .expect("commit base");
+
+        // Commit 3 incremental layers (cp-1, cp-2, cp-3).
+        let mut prev_cp = String::from("cp-0");
+        for gen_idx in 1..=3_usize {
+            let off = gen_idx * 4 * BLOCK;
+            let payload = vec![0x60_u8 + u8::try_from(gen_idx).expect("u8"); 2 * BLOCK];
+            oracle[off..off + 2 * BLOCK].copy_from_slice(&payload);
+            let diff = directory.path.join(format!("seg-{gen_idx}.mem"));
+            write_sparse_diff_file(&diff, MEM_BYTES as u64, &[(off as u64, &payload)]);
+            let cp_id = format!("cp-{gen_idx}");
+            let _ = writer
+                .commit_incremental_checkpoint(
+                    "sb-seg",
+                    &cp_id,
+                    "sb-seg",
+                    &prev_cp,
+                    &rootfs.digest,
+                    &writable.path,
+                    &snap,
+                    &diff,
+                )
+                .expect("commit seg gen");
+            prev_cp = cp_id;
+        }
+        let cp3_before = writer.load_checkpoint("sb-seg", "cp-3").expect("load cp3");
+        let untouched_layer2_digest = cp3_before.memory_layers[2]
+            .packed_blob
+            .as_ref()
+            .expect("layer 2")
+            .digest
+            .clone();
+
+        // Out-of-bounds range must fail closed.
+        assert!(
+            writer
+                .compact_memory_layer_range("sb-seg", "cp-3", 1..5, true)
+                .is_err()
+        );
+
+        // Compact time-segment 0..2 into 1 shared layer without touching base or layer 2!
+        remote.reset_uploads();
+        let seg_compacted = writer
+            .compact_memory_layer_range("sb-seg", "cp-3", 0..2, true)
+            .expect("compact segment 0..2");
+        assert_eq!(seg_compacted.memory, base_cp.memory);
+        assert_eq!(seg_compacted.memory_layers.len(), 2);
+        assert!(seg_compacted.memory_layers[0].shared);
+        assert!(!seg_compacted.memory_layers[1].shared);
+        assert_eq!(
+            seg_compacted.memory_layers[1]
+                .packed_blob
+                .as_ref()
+                .expect("layer 2")
+                .digest,
+            untouched_layer2_digest
+        );
+        assert_eq!(
+            remote.blob_puts.load(AtomicOrdering::SeqCst),
+            1,
+            "segment compaction should upload only the 1 new compacted segment blob"
+        );
+        let segment01_digest = seg_compacted.memory_layers[0]
+            .packed_blob
+            .as_ref()
+            .expect("seg 0..2")
+            .digest
+            .clone();
+
+        // Pin all layers on milestone cp-3 (0 blob uploads, metadata-only!).
+        remote.reset_uploads();
+        let pinned_cp3 = writer
+            .pin_checkpoint_memory_layers("sb-seg", "cp-3")
+            .expect("pin cp-3");
+        assert!(pinned_cp3.memory_layers.iter().all(|layer| layer.shared));
+        assert_eq!(remote.blob_puts.load(AtomicOrdering::SeqCst), 0);
+
+        // Same sandbox continues past pinned milestone cp-3 -> cp-4, cp-5 (4 > max=3):
+        // auto-compaction preserves BOTH pinned milestone layers and compacts only [cp-4, cp-5]!
+        let mut next_parent = String::from("cp-3");
+        let mut final_cp = pinned_cp3;
+        for step in 4..=5_usize {
+            let off = (18 + step) * BLOCK;
+            let payload = vec![0x90_u8 + u8::try_from(step).expect("u8"); BLOCK];
+            oracle[off..off + BLOCK].copy_from_slice(&payload);
+            let diff = directory.path.join(format!("seg-{step}.mem"));
+            write_sparse_diff_file(&diff, MEM_BYTES as u64, &[(off as u64, &payload)]);
+            let cp_id = format!("cp-{step}");
+            final_cp = writer
+                .commit_incremental_checkpoint(
+                    "sb-seg",
+                    &cp_id,
+                    "sb-seg",
+                    &next_parent,
+                    &rootfs.digest,
+                    &writable.path,
+                    &snap,
+                    &diff,
+                )
+                .expect("commit post-milestone gen");
+            next_parent = cp_id;
+        }
+        assert_eq!(final_cp.memory, base_cp.memory);
+        assert_eq!(final_cp.memory_layers.len(), 3);
+        assert_eq!(
+            final_cp.memory_layers[0]
+                .packed_blob
+                .as_ref()
+                .expect("seg01")
+                .digest,
+            segment01_digest
+        );
+        assert_eq!(
+            final_cp.memory_layers[1]
+                .packed_blob
+                .as_ref()
+                .expect("layer2")
+                .digest,
+            untouched_layer2_digest
+        );
+        assert!(!final_cp.memory_layers[2].shared);
+
+        let reader = LayerStore::with_backend(
+            directory.path.join("reader"),
+            LayerStoreConfig::default(),
+            backend,
+        );
+        let restored = reader
+            .restore_checkpoint_as("owner-seg", "sb-seg", "cp-5")
+            .expect("restore post-milestone");
+        assert_eq!(
+            fs::read(&restored.memory_path).expect("read restored seg"),
+            oracle
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn size_tiered_geometric_suffix_compaction_preserves_cold_large_layer_and_merges_hot_overwrites()
+     {
+        const MEM_BYTES: usize = 1024 * 1024;
+        const BLOCK: usize = 16 * 1024;
+
+        let directory = TestDirectory::new("size-tiered-suffix");
+        let remote = UploadTrackingObjectStore::new(directory.path.join("remote"));
+        let backend: Arc<dyn ArtifactBackend> =
+            Arc::new(ObjectArtifactBackend::new(remote.clone()).with_positive_existence_cache());
+        let writer = LayerStore::with_backend(
+            directory.path.join("writer"),
+            LayerStoreConfig::default(),
+            Arc::clone(&backend),
+        )
+        .with_max_memory_layers(Some(3));
+
+        let rootfs = writer
+            .put_bytes(&vec![0x71_u8; 64 * 1024])
+            .expect("put rootfs");
+        let writable = writer
+            .create_writable_layer("sb-tier", &rootfs.digest)
+            .expect("writable");
+        let mut oracle = vec![0x01_u8; MEM_BYTES];
+        let snap = directory.path.join("snap");
+        let mem0 = directory.path.join("mem0");
+        fs::write(&snap, b"vm-tier").expect("write snap");
+        fs::write(&mem0, &oracle).expect("write mem0");
+
+        let base_cp = writer
+            .commit_checkpoint(
+                "sb-tier",
+                "cp-0",
+                &rootfs.digest,
+                &writable.path,
+                &snap,
+                &mem0,
+            )
+            .expect("commit base");
+
+        // Gen 1: large cold warmup layer L0 = 16 * BLOCK (256 KiB) at [0..256 KiB).
+        let warmup = vec![0xAA_u8; 16 * BLOCK];
+        oracle[0..16 * BLOCK].copy_from_slice(&warmup);
+        let diff_warmup = directory.path.join("diff-warmup.mem");
+        write_sparse_diff_file(&diff_warmup, MEM_BYTES as u64, &[(0, &warmup)]);
+        let cp1 = writer
+            .commit_incremental_checkpoint(
+                "sb-tier",
+                "cp-1",
+                "sb-tier",
+                "cp-0",
+                &rootfs.digest,
+                &writable.path,
+                &snap,
+                &diff_warmup,
+            )
+            .expect("commit warmup");
+        let warmup_digest = cp1.memory_layers[0]
+            .packed_blob
+            .as_ref()
+            .expect("warmup packed")
+            .digest
+            .clone();
+
+        // Gens 2..=4: three tiny disjoint 1-block (16 KiB) hot pauses (total suffix = 48 KiB;
+        // 256 KiB >= 4 * 48 KiB = 192 KiB and 0% dead => L0 MUST stay untouched!).
+        let mut prev = String::from("cp-1");
+        let mut cp4 = cp1;
+        for step in 2..=4_usize {
+            let off = (30 + step) * BLOCK;
+            let payload = vec![0xB0_u8 + u8::try_from(step).expect("u8"); BLOCK];
+            oracle[off..off + BLOCK].copy_from_slice(&payload);
+            let diff = directory.path.join(format!("hot-{step}.mem"));
+            write_sparse_diff_file(&diff, MEM_BYTES as u64, &[(off as u64, &payload)]);
+            let cp_id = format!("cp-{step}");
+            remote.reset_uploads();
+            cp4 = writer
+                .commit_incremental_checkpoint(
+                    "sb-tier",
+                    &cp_id,
+                    "sb-tier",
+                    &prev,
+                    &rootfs.digest,
+                    &writable.path,
+                    &snap,
+                    &diff,
+                )
+                .expect("commit hot step");
+            prev = cp_id;
+        }
+        assert_eq!(cp4.memory, base_cp.memory);
+        assert_eq!(
+            cp4.memory_layers.len(),
+            2,
+            "size-tiered compaction must preserve 256 KiB L0 and compact tiny 48 KiB suffix into 1 layer"
+        );
+        assert_eq!(
+            cp4.memory_layers[0]
+                .packed_blob
+                .as_ref()
+                .expect("L0")
+                .digest,
+            warmup_digest
+        );
+        assert_eq!(
+            cp4.memory_layers[1]
+                .packed_blob
+                .as_ref()
+                .expect("merged tail")
+                .bytes,
+            (3 * BLOCK) as u64
+        );
+        assert!(
+            !remote
+                .uploaded_keys
+                .pin()
+                .contains_key(&blob_key(&warmup_digest)),
+            "cold warmup L0 must never be rewritten or re-uploaded"
+        );
+
+        // Gens 5..=6: two more disjoint 1-block deltas bring suffix to 5*BLOCK = 80 KiB
+        // (256 KiB < 4 * 80 KiB = 320 KiB -> geometric ratio crossed, L0 is now absorbed!).
+        let mut cp6 = cp4;
+        for step in 5..=6_usize {
+            let off = (40 + step) * BLOCK;
+            let payload = vec![0xC0_u8 + u8::try_from(step).expect("u8"); BLOCK];
+            oracle[off..off + BLOCK].copy_from_slice(&payload);
+            let diff = directory.path.join(format!("grow-{step}.mem"));
+            write_sparse_diff_file(&diff, MEM_BYTES as u64, &[(off as u64, &payload)]);
+            let cp_id = format!("cp-{step}");
+            cp6 = writer
+                .commit_incremental_checkpoint(
+                    "sb-tier",
+                    &cp_id,
+                    "sb-tier",
+                    &prev,
+                    &rootfs.digest,
+                    &writable.path,
+                    &snap,
+                    &diff,
+                )
+                .expect("commit grow step");
+            prev = cp_id;
+        }
+        assert_eq!(cp6.memory, base_cp.memory);
+        assert_eq!(
+            cp6.memory_layers.len(),
+            1,
+            "once suffix exceeds L0 / 4, geometric tiering absorbs L0 to bound read amp <= 1.33x"
+        );
+
+        let reader = LayerStore::with_backend(
+            directory.path.join("reader"),
+            LayerStoreConfig::default(),
+            backend,
+        );
+        let restored = reader
+            .restore_checkpoint_as("owner-tier", "sb-tier", "cp-6")
+            .expect("restore tiered final");
+        assert_eq!(
+            fs::read(&restored.memory_path).expect("read restored tier"),
+            oracle
         );
     }
 

@@ -11030,6 +11030,7 @@ mod tests {
             logical_bytes: 4096,
             chunks: Vec::new(),
             packed_blob: Some(blob),
+            shared: false,
         });
         assert!(!super::should_use_shared_local_memory_file(
             true, &manifest, true

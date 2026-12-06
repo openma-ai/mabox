@@ -2,11 +2,12 @@
 """Validate Mabox benchmark result JSON files and enforce production integrity rules.
 
 Usage:
-    python3 benchmarks/harness/validate_result.py benchmarks/results/*.json
+    python3 benchmarks/harness/validate_result.py [--require-public-internet] [--max-client-rtt-ms 80] <result.json> [...]
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 from pathlib import Path
@@ -51,7 +52,13 @@ VALID_OBJECT_STORES = {"s3", "gcs", "local", "mixed_none"}
 VALID_CLIENT_NETWORK_ORIGINS = {"public_internet", "vpc_internal"}
 
 
-def validate_result_dict(data: dict[str, Any], label: str) -> list[str]:
+def validate_result_dict(
+    data: dict[str, Any],
+    label: str,
+    *,
+    require_public_internet: bool = False,
+    max_client_rtt_ms: float | None = None,
+) -> list[str]:
     errors: list[str] = []
 
     for key in REQUIRED_TOP_LEVEL:
@@ -88,6 +95,28 @@ def validate_result_dict(data: dict[str, Any], label: str) -> list[str]:
         if client_origin is not None and client_origin not in VALID_CLIENT_NETWORK_ORIGINS:
             errors.append(
                 f"{label}: environment.client_network_origin must be one of {sorted(VALID_CLIENT_NETWORK_ORIGINS)}"
+            )
+        public_rtt = env.get("public_https_rtt_ms")
+        if public_rtt is not None and (not isinstance(public_rtt, (int, float)) or public_rtt < 0):
+            errors.append(f"{label}: environment.public_https_rtt_ms must be a non-negative number")
+        if require_public_internet and profile == "production":
+            if client_origin != "public_internet":
+                errors.append(
+                    f"{label}: --require-public-internet REJECTED client_network_origin={client_origin!r} "
+                    "(must be 'public_internet' from an external US cloud host)"
+                )
+            if not env.get("client_region"):
+                errors.append(
+                    f"{label}: --require-public-internet requires non-empty environment.client_region"
+                )
+        if (
+            max_client_rtt_ms is not None
+            and isinstance(public_rtt, (int, float))
+            and public_rtt > max_client_rtt_ms
+        ):
+            errors.append(
+                f"{label}: environment.public_https_rtt_ms={public_rtt:.2f}ms exceeds "
+                f"max_client_rtt_ms={max_client_rtt_ms:.2f}ms (likely non-US / residential link)"
             )
 
     checks = data.get("production_checks")
@@ -142,13 +171,24 @@ def validate_baseline_json(path: Path) -> list[str]:
 
 
 def main(argv: list[str]) -> int:
-    if not argv:
-        print("Usage: validate_result.py <result.json> [...]", file=sys.stderr)
-        return 2
+    parser = argparse.ArgumentParser(description="Validate Mabox benchmark result JSON files.")
+    parser.add_argument(
+        "--require-public-internet",
+        action="store_true",
+        help="Require production results to have environment.client_network_origin=='public_internet' and client_region.",
+    )
+    parser.add_argument(
+        "--max-client-rtt-ms",
+        type=float,
+        default=None,
+        help="Optional upper bound on environment.public_https_rtt_ms (e.g. 80 for US public vantage).",
+    )
+    parser.add_argument("files", nargs="+", help="Result JSON file path(s) to validate")
+    args = parser.parse_args(argv)
 
     all_errors: list[str] = []
     checked = 0
-    for arg in argv:
+    for arg in args.files:
         path = Path(arg)
         if not path.is_file():
             all_errors.append(f"{path}: file not found")
@@ -158,7 +198,14 @@ def main(argv: list[str]) -> int:
         except Exception as exc:
             all_errors.append(f"{path}: invalid JSON: {exc}")
             continue
-        all_errors.extend(validate_result_dict(data, str(path)))
+        all_errors.extend(
+            validate_result_dict(
+                data,
+                str(path),
+                require_public_internet=args.require_public_internet,
+                max_client_rtt_ms=args.max_client_rtt_ms,
+            )
+        )
         checked += 1
 
     # Also sanity-check baselines when invoked from the repo

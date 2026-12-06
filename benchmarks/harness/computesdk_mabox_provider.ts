@@ -1,23 +1,29 @@
 /**
  * ComputeSDK-compatible Mabox provider adapter for running official
  * `computesdk/benchmarks` suites (`tti.bench.ts`, `dax.bench.ts`, `cpu.bench.ts`,
- * `sandbox-fs-io.bench.ts`, `sandbox-pause-resume.bench.ts`, etc.) directly
- * against a live Mabox control plane over HTTPS + rustls mTLS + Bearer Token.
+ * `sandbox-fs-io.bench.ts`, `sandbox-pause-resume.bench.ts`,
+ * `sandbox-snapshot.bench.ts`, `sandbox-snapshot-fanout.bench.ts`) directly
+ * against a live Mabox public HTTPS Edge + Control Plane front-door.
  *
  * Environment variables:
- *   MABOX_CONTROL_URL          e.g. https://172.31.0.198:8443
- *   MABOX_EDGE_URL             Optional zero-DB edge data-plane URL (e.g. http://127.0.0.1:8080)
- *                              When set, runCommand and filesystem use /_mabox/agent/<id>/* directly
- *                              over MaboxMux -> vsock with zero PG writes!
- *   MABOX_CONTROL_API_TOKEN    Bearer API token
- *   MABOX_TLS_CA_FILE          CA certificate PEM path
- *   MABOX_TLS_CLIENT_CERT_FILE Client certificate PEM path (mTLS)
- *   MABOX_TLS_CLIENT_KEY_FILE  Client private key PEM path (mTLS)
- *   MABOX_IMAGE_REF            Rootfs image ref (e.g. /mnt/mabox/images/ubuntu2404-prod-8g.ext4)
- *   MABOX_NODE_IDS             Comma-separated worker node IDs for placement (optional)
- *   MABOX_TENANT               Tenant name (default: computesdk-bench)
- *   MABOX_DEFAULT_VCPU         Default vCPUs (default: 2)
- *   MABOX_DEFAULT_MEM_MIB      Default memory MiB (default: 2048)
+ *   MABOX_CONTROL_URL             Public HTTPS front-door (e.g. https://bench.mabox.dev)
+ *                                 or internal control URL (https://172.31.10.10:8443)
+ *   MABOX_EDGE_URL                Optional explicit zero-DB edge data-plane URL.
+ *                                 Auto-defaults to MABOX_CONTROL_URL when hitting a public
+ *                                 HTTPS front-door (non-:8443) that serves both /v1/* and /_mabox/*.
+ *   MABOX_DISABLE_EDGE            Set "true" to force PG /v1/exec instead of /_mabox/agent/*.
+ *   MABOX_CONTROL_API_TOKEN       Bearer API token (required in production)
+ *   MABOX_TLS_CA_FILE             Optional custom CA PEM (for IP-TLS or private PKI)
+ *   MABOX_TLS_CLIENT_CERT_FILE    Optional client cert PEM (only needed for direct :8443 mTLS)
+ *   MABOX_TLS_CLIENT_KEY_FILE     Optional client key PEM (only needed for direct :8443 mTLS)
+ *   MABOX_IMAGE_REF               Rootfs image ref (e.g. /mnt/mabox/artifacts/dev-rootfs.ext4)
+ *   MABOX_PROFILE                 Optional golden runtime profile (default: "default" when shape
+ *                                 matches defaultVcpu/defaultMemMib; set "" to disable)
+ *   MABOX_NODE_IDS                Comma-separated worker node IDs for placement (optional)
+ *   MABOX_TENANT                  Tenant name (default: computesdk-bench)
+ *   MABOX_DEFAULT_VCPU            Default vCPUs (default: 2)
+ *   MABOX_DEFAULT_MEM_MIB         Default memory MiB (default: 2048)
+ *   MABOX_WAIT_SNAPSHOT_DURABLE   Set "true" to wait for S3/GCS durability in snapshot.create()
  */
 
 import fs from 'node:fs';
@@ -33,10 +39,12 @@ export interface MaboxProviderOptions {
   clientCertFile?: string;
   clientKeyFile?: string;
   imageRef?: string;
+  profile?: string;
   nodeIds?: string[];
   tenant?: string;
   defaultVcpu?: number;
   defaultMemMib?: number;
+  waitSnapshotDurable?: boolean;
 }
 
 class MaboxHttpClient {
@@ -47,9 +55,11 @@ class MaboxHttpClient {
   private readonly edgeAgent?: http.Agent | https.Agent;
   readonly tenant: string;
   readonly imageRef: string;
+  readonly profile?: string;
   readonly nodeIds: string[];
   readonly defaultVcpu: number;
   readonly defaultMemMib: number;
+  readonly waitSnapshotDurable: boolean;
   private rrCounter = 0;
 
   constructor(opts: MaboxProviderOptions = {}) {
@@ -58,10 +68,20 @@ class MaboxHttpClient {
       throw new Error('MABOX_CONTROL_URL is required');
     }
     this.baseUrl = new URL(rawUrl);
-    const rawEdgeUrl = (opts.edgeUrl ?? process.env.MABOX_EDGE_URL ?? '').trim().replace(/\/+$/, '');
+
+    const disableEdge = (process.env.MABOX_DISABLE_EDGE ?? '').toLowerCase() === 'true';
+    let rawEdgeUrl = (opts.edgeUrl ?? process.env.MABOX_EDGE_URL ?? '').trim().replace(/\/+$/, '');
+    if (!rawEdgeUrl && !disableEdge && this.baseUrl.protocol === 'https:' && this.baseUrl.port !== '8443') {
+      // Unified public HTTPS front-door (Caddy :443) routes both /v1/* and /_mabox/*.
+      rawEdgeUrl = rawUrl;
+    }
+
     this.apiToken = opts.apiToken ?? process.env.MABOX_CONTROL_API_TOKEN;
     this.tenant = opts.tenant ?? process.env.MABOX_TENANT ?? 'computesdk-bench';
-    this.imageRef = opts.imageRef ?? process.env.MABOX_IMAGE_REF ?? '/rootfs.ext4';
+    this.imageRef = opts.imageRef ?? process.env.MABOX_IMAGE_REF ?? '/mnt/mabox/artifacts/dev-rootfs.ext4';
+    const rawProfile = opts.profile !== undefined ? opts.profile : (process.env.MABOX_PROFILE ?? 'default');
+    this.profile = rawProfile.trim() ? rawProfile.trim() : undefined;
+
     const envNodes = (process.env.MABOX_NODE_IDS ?? '')
       .split(',')
       .map((s) => s.trim())
@@ -69,13 +89,17 @@ class MaboxHttpClient {
     this.nodeIds = opts.nodeIds ?? envNodes;
     this.defaultVcpu = opts.defaultVcpu ?? Number(process.env.MABOX_DEFAULT_VCPU ?? '2');
     this.defaultMemMib = opts.defaultMemMib ?? Number(process.env.MABOX_DEFAULT_MEM_MIB ?? '2048');
+    this.waitSnapshotDurable =
+      opts.waitSnapshotDurable ??
+      (process.env.MABOX_WAIT_SNAPSHOT_DURABLE ?? '').toLowerCase() === 'true';
 
     const caFile = opts.caFile ?? process.env.MABOX_TLS_CA_FILE;
     const certFile = opts.clientCertFile ?? process.env.MABOX_TLS_CLIENT_CERT_FILE;
     const keyFile = opts.clientKeyFile ?? process.env.MABOX_TLS_CLIENT_KEY_FILE;
-    const tlsOpts = {
+    const tlsOpts: https.AgentOptions = {
       keepAlive: true,
-      maxSockets: 64,
+      maxSockets: 256,
+      maxFreeSockets: 128,
       ca: caFile ? fs.readFileSync(caFile) : undefined,
       cert: certFile ? fs.readFileSync(certFile) : undefined,
       key: keyFile ? fs.readFileSync(keyFile) : undefined,
@@ -84,7 +108,7 @@ class MaboxHttpClient {
     if (this.baseUrl.protocol === 'https:') {
       this.agent = new https.Agent(tlsOpts);
     } else {
-      this.agent = new http.Agent({ keepAlive: true, maxSockets: 64 });
+      this.agent = new http.Agent({ keepAlive: true, maxSockets: 256, maxFreeSockets: 128 });
     }
 
     if (rawEdgeUrl) {
@@ -92,7 +116,7 @@ class MaboxHttpClient {
       this.edgeAgent =
         this.edgeBaseUrl.protocol === 'https:'
           ? new https.Agent(tlsOpts)
-          : new http.Agent({ keepAlive: true, maxSockets: 128 });
+          : new http.Agent({ keepAlive: true, maxSockets: 256, maxFreeSockets: 128 });
     }
   }
 
@@ -157,11 +181,15 @@ class MaboxHttpClient {
             if (code >= 200 && code < 300) {
               try {
                 resolve((raw.trim() ? JSON.parse(raw) : {}) as T);
-              } catch (err) {
+              } catch {
                 reject(new Error(`Invalid JSON from ${method} ${reqPath}: ${raw.slice(0, 200)}`));
               }
             } else {
-              reject(new Error(`HTTP ${code} ${method} ${reqPath}: ${raw.slice(0, 500)}`));
+              const err = new Error(`HTTP ${code} ${method} ${reqPath}: ${raw.slice(0, 500)}`) as Error & {
+                statusCode?: number;
+              };
+              err.statusCode = code;
+              reject(err);
             }
           });
         },
@@ -175,9 +203,20 @@ class MaboxHttpClient {
     });
   }
 
+  /** O(1) sandbox lookup via `POST /v1/command {op: "get"}` (never dumps full cluster `/v1/state`). */
   async getSandbox(sbId: string): Promise<any | undefined> {
-    const st = await this.req<{ sandboxes?: any[] }>('GET', '/v1/state');
-    return (st.sandboxes ?? []).find((s) => s.sandbox === sbId && s.tenant === this.tenant);
+    try {
+      return await this.req<any>('POST', '/v1/command', {
+        op: 'get',
+        tenant: this.tenant,
+        sandbox: sbId,
+      });
+    } catch (err: any) {
+      if (err?.statusCode === 404 || String(err?.message ?? '').includes('HTTP 404')) {
+        return undefined;
+      }
+      throw err;
+    }
   }
 
   async waitObserved(sbId: string, expected: string, timeoutMs = 180_000): Promise<any> {
@@ -190,9 +229,39 @@ class MaboxHttpClient {
           throw new Error(`Sandbox ${sbId} entered Failed while waiting for ${expected}: ${JSON.stringify(rec)}`);
         }
       }
-      await new Promise((r) => setTimeout(r, 10));
+      await new Promise((r) => setTimeout(r, 15));
     }
     throw new Error(`Timed out waiting for ${sbId} -> ${expected}`);
+  }
+
+  /** Wait until background async object-store upload marks the checkpoint `Durable`. */
+  async waitCheckpointDurable(sbId: string, ckptId: string, timeoutMs = 180_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    const qs = `?tenant=${encodeURIComponent(this.tenant)}`;
+    const path = `/v1/sandboxes/${encodeURIComponent(sbId)}/checkpoints/${encodeURIComponent(ckptId)}${qs}`;
+    while (Date.now() < deadline) {
+      try {
+        const rec = await this.req<any>('GET', path);
+        const rs = rec?.remote_state;
+        // `CheckpointRecord::remote_state` uses `skip_serializing_if = "CheckpointRemoteState::is_durable"`,
+        // so omitted or `{ state: "durable" }` means remote S3/GCS durability is confirmed.
+        if (rs === undefined || rs === null || rs?.state === 'durable') {
+          return;
+        }
+        if (rs?.state === 'failed') {
+          throw new Error(`Checkpoint ${ckptId} remote upload failed: ${rs.reason ?? 'unknown'}`);
+        }
+        if (rs?.state === 'local_only') {
+          throw new Error(`Checkpoint ${ckptId} is local_only (not durable to remote object store)`);
+        }
+      } catch (err: any) {
+        if (err?.statusCode !== 404) {
+          throw err;
+        }
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    throw new Error(`Timed out waiting for checkpoint ${ckptId} on ${sbId} to become durable`);
   }
 }
 
@@ -276,7 +345,6 @@ function makeSandboxHandle(client: MaboxHttpClient, sbId: string, assignedNodeId
     }
 
     let attempt = 0;
-
     while (Date.now() < deadline) {
       attempt += 1;
       const rec = await client.getSandbox(sbId);
@@ -294,7 +362,12 @@ function makeSandboxHandle(client: MaboxHttpClient, sbId: string, assignedNodeId
       let retryVsock = false;
       while (Date.now() < deadline) {
         const pollWait = Math.min(10_000, Math.max(500, deadline - Date.now()));
-        const st = await client.req<any>('GET', `/v1/exec/${op.operation_id}?wait_ms=${pollWait}`, undefined, pollWait + 10_000);
+        const st = await client.req<any>(
+          'GET',
+          `/v1/exec/${op.operation_id}?wait_ms=${pollWait}`,
+          undefined,
+          pollWait + 10_000,
+        );
         if (st.phase === 'Succeeded') {
           const r = st.result ?? {};
           const stdout = Buffer.from(r.stdout ?? []).toString('utf8');
@@ -485,7 +558,7 @@ export function mabox(opts: MaboxProviderOptions = {}) {
           return makeSandboxHandle(client, sbId, nodeId);
         }
 
-        const created = await client.req<any>('POST', '/v1/command', {
+        const createPayload: Record<string, any> = {
           op: 'create',
           tenant: client.tenant,
           sandbox: sbId,
@@ -505,7 +578,13 @@ export function mabox(opts: MaboxProviderOptions = {}) {
           },
           idempotency_key: `create-${sbId}-${nowMs}`,
           now_unix_ms: nowMs,
-        });
+        };
+        // Apply Golden Snapshot profile only when shape matches the baked default profile
+        if (client.profile && vcpu === client.defaultVcpu && memMib === client.defaultMemMib) {
+          createPayload.profile = client.profile;
+        }
+
+        const created = await client.req<any>('POST', '/v1/command', createPayload);
 
         if (nodeId) {
           await client.req('POST', '/v1/command', {
@@ -527,8 +606,11 @@ export function mabox(opts: MaboxProviderOptions = {}) {
     snapshot: {
       async create(sbId: string) {
         const handle = makeSandboxHandle(client, sbId);
-        await handle.getInstance().pauseAndWait();
-        return { id: sbId };
+        const ckptId = await handle.getInstance().pauseAndWait();
+        if (client.waitSnapshotDurable) {
+          await client.waitCheckpointDurable(sbId, ckptId, 180_000);
+        }
+        return { id: sbId, checkpointId: ckptId };
       },
       async delete(_id: string) {},
     },

@@ -2,29 +2,35 @@
 """Unified Mabox Production & Exploratory Benchmark Harness.
 
 Features:
-- Speaks live mabox-control-server HTTP(S) + rustls mTLS + Bearer Token API.
-- Enforces the 7-point production compliance contract before writing profile="production".
-- Implements ComputeSDK-aligned TTI (Sequential / Staggered / Burst) + DAX dev loop
-  alongside Mabox cross-node cold remote restore (+64 MiB live RAM scan + 8 GiB snapshot)
-  and RL 1->N parallel fork fan-out.
+- Speaks live Mabox public HTTPS Edge + Control Plane front-door (or internal CN-mTLS :8443)
+  using O(1) `op: "get"` lookups and zero-DB Edge Data Plane (`/_mabox/agent/{id}/*`).
+- Enforces the 7-point production compliance contract AND external US public-internet
+  vantage preflight (rejecting private/loopback targets and >80ms trans-Pacific laptop links).
+- Measures true **first-exec TTI** everywhere (never `InstanceStart` / `observed == Running`).
+- Waits for explicit remote S3/GCS durability (`wait_checkpoint_durable`) before cold
+  cross-node UFFD restores.
 - Emits schema-validated JSON matching benchmarks/schema/result.schema.json.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import concurrent.futures
 import datetime as dt
+import ipaddress
 import json
 import math
 import platform
 import shutil
+import socket
 import ssl
 import statistics
 import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -136,6 +142,76 @@ def computesdk_tti_score(samples_ms: list[float], total_attempts: int, ceiling_m
     }
 
 
+def preflight_public_vantage(
+    url: str,
+    *,
+    client_network_origin: str,
+    ca_cert: str | None = None,
+    client_cert: str | None = None,
+    client_key: str | None = None,
+    max_rtt_ms: float = 80.0,
+    allow_high_rtt: bool = False,
+) -> dict[str, Any]:
+    """Verify target DNS visibility and measure real HTTPS /readyz RTT from this client vantage."""
+    parsed = urllib.parse.urlparse(url.rstrip("/"))
+    if not parsed.hostname:
+        raise RuntimeError(f"Invalid target URL: {url}")
+
+    if client_network_origin == "public_internet" and parsed.scheme != "https":
+        raise RuntimeError(
+            f"Refusing client_network_origin='public_internet' with non-HTTPS URL: {url}"
+        )
+
+    addrs = sorted(
+        {info[4][0] for info in socket.getaddrinfo(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)}
+    )
+    if client_network_origin == "public_internet":
+        for addr in addrs:
+            ip = ipaddress.ip_address(addr)
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+                raise RuntimeError(
+                    f"FAIL-CLOSED: target '{parsed.hostname}' resolved to non-public address {addr}. "
+                    "Public-internet benchmarks MUST hit a public HTTPS/TLS Edge Proxy outside the VPC "
+                    "(pass --client-network-origin vpc_internal only for exploratory internal profiling)."
+                )
+
+    ssl_ctx: ssl.SSLContext | None = None
+    if parsed.scheme == "https":
+        ssl_ctx = ssl.create_default_context(cafile=ca_cert)
+        if client_cert and client_key:
+            ssl_ctx.load_cert_chain(certfile=client_cert, keyfile=client_key)
+
+    samples: list[float] = []
+    ready_url = f"{url.rstrip('/')}/readyz"
+    for _ in range(5):
+        t0 = time.perf_counter()
+        req = urllib.request.Request(ready_url, method="GET")
+        with urllib.request.urlopen(req, timeout=15.0, context=ssl_ctx) as resp:
+            resp.read()
+            if resp.status != 200:
+                raise RuntimeError(f"Preflight {ready_url} returned HTTP {resp.status}")
+        samples.append((time.perf_counter() - t0) * 1000.0)
+
+    median_rtt_ms = round(statistics.median(samples), 2)
+    if (
+        client_network_origin == "public_internet"
+        and not allow_high_rtt
+        and median_rtt_ms > max_rtt_ms
+    ):
+        raise RuntimeError(
+            f"FAIL-CLOSED: median public HTTPS RTT to {ready_url} is {median_rtt_ms:.2f}ms "
+            f"(exceeds --max-client-rtt-ms={max_rtt_ms:.1f}ms). "
+            "Do NOT benchmark from an overseas/residential laptop — run from an external US cloud VM "
+            "(matching ComputeSDK Ashburn VA / StarSling Azure US runners), or pass --allow-high-rtt explicitly."
+        )
+
+    return {
+        "resolved_ips": addrs,
+        "readyz_rtt_samples_ms": [round(x, 2) for x in samples],
+        "public_https_rtt_ms": median_rtt_ms,
+    }
+
+
 class MaboxClient:
     def __init__(
         self,
@@ -145,40 +221,77 @@ class MaboxClient:
         ca_cert: str | None = None,
         client_cert: str | None = None,
         client_key: str | None = None,
+        edge_url: str | None = None,
+        disable_edge: bool = False,
+        profile_name: str | None = "default",
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.tenant = tenant
         self.api_token = api_token
+        self.profile_name = profile_name.strip() if profile_name and profile_name.strip() else None
+
+        parsed = urllib.parse.urlparse(self.base_url)
+        if edge_url:
+            self.edge_url: str | None = edge_url.rstrip("/")
+        elif not disable_edge and parsed.scheme == "https" and parsed.port != 8443:
+            # Unified public Caddy :443 front-door serves both /v1/* and /_mabox/*
+            self.edge_url = self.base_url
+        else:
+            self.edge_url = None
+
         self.ssl_ctx: ssl.SSLContext | None = None
-        if self.base_url.startswith("https://"):
+        if self.base_url.startswith("https://") or (self.edge_url and self.edge_url.startswith("https://")):
             self.ssl_ctx = ssl.create_default_context(cafile=ca_cert)
             if client_cert and client_key:
                 self.ssl_ctx.load_cert_chain(certfile=client_cert, keyfile=client_key)
 
-    def req(self, method: str, path: str, body: dict[str, Any] | None = None, timeout: float = 180.0) -> dict[str, Any]:
+    def _raw_req(
+        self,
+        origin: str,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        timeout: float = 180.0,
+    ) -> dict[str, Any]:
         data = json.dumps(body).encode("utf-8") if body is not None else None
         headers = {"Accept": "application/json"}
         if data is not None:
             headers["Content-Type"] = "application/json"
         if self.api_token:
             headers["Authorization"] = f"Bearer {self.api_token}"
-        request = urllib.request.Request(self.base_url + path, data=data, headers=headers, method=method)
+        request = urllib.request.Request(origin + path, data=data, headers=headers, method=method)
+        ctx = self.ssl_ctx if origin.startswith("https://") else None
         try:
-            with urllib.request.urlopen(request, timeout=timeout, context=self.ssl_ctx) as resp:
+            with urllib.request.urlopen(request, timeout=timeout, context=ctx) as resp:
                 raw = resp.read().decode("utf-8")
                 return json.loads(raw) if raw.strip() else {}
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"HTTP {exc.code} {method} {path}: {detail}") from exc
+            err = RuntimeError(f"HTTP {exc.code} {method} {path}: {detail}")
+            setattr(err, "status_code", exc.code)
+            raise err from exc
+
+    def req(self, method: str, path: str, body: dict[str, Any] | None = None, timeout: float = 180.0) -> dict[str, Any]:
+        return self._raw_req(self.base_url, method, path, body=body, timeout=timeout)
+
+    def edge_req(
+        self, method: str, path: str, body: dict[str, Any] | None = None, timeout: float = 180.0
+    ) -> dict[str, Any]:
+        if not self.edge_url:
+            raise RuntimeError("Edge proxy URL is not configured")
+        return self._raw_req(self.edge_url, method, path, body=body, timeout=timeout)
 
     def state(self) -> dict[str, Any]:
         return self.req("GET", "/v1/state")
 
     def get_sandbox(self, sb_id: str) -> dict[str, Any] | None:
-        for item in self.state().get("sandboxes", []):
-            if item.get("sandbox") == sb_id and item.get("tenant") == self.tenant:
-                return item
-        return None
+        """O(1) single-sandbox lookup via POST /v1/command {op: 'get'}."""
+        try:
+            return self.req("POST", "/v1/command", {"op": "get", "tenant": self.tenant, "sandbox": sb_id})
+        except RuntimeError as exc:
+            if getattr(exc, "status_code", None) == 404 or "HTTP 404" in str(exc):
+                return None
+            raise
 
     def wait_observed(self, sb_id: str, expected: str, timeout_s: float = 240.0) -> tuple[dict[str, Any], float]:
         t0 = time.perf_counter()
@@ -191,64 +304,150 @@ class MaboxClient:
                     return rec, (time.perf_counter() - t0) * 1000.0
                 if obs == "Failed" and expected != "Failed":
                     raise RuntimeError(f"Sandbox {sb_id} entered Failed while waiting for {expected}: {rec}")
-            time.sleep(0.01)
+            time.sleep(0.015)
         raise TimeoutError(f"Timed out waiting for {sb_id} -> {expected}")
+
+    def wait_checkpoint_durable(self, sb_id: str, checkpoint_id: str, timeout_s: float = 240.0) -> float:
+        """Wait until async remote object-store upload confirms `Durable` state."""
+        t0 = time.perf_counter()
+        deadline = t0 + timeout_s
+        qs = urllib.parse.urlencode({"tenant": self.tenant})
+        path = f"/v1/sandboxes/{urllib.parse.quote(sb_id, safe='')}/checkpoints/{urllib.parse.quote(checkpoint_id, safe='')}?{qs}"
+        while time.perf_counter() < deadline:
+            try:
+                rec = self.req("GET", path, timeout=30.0)
+                rs = rec.get("remote_state")
+                # `CheckpointRecord::remote_state` omits when Durable (skip_serializing_if = is_durable)
+                if rs is None or (isinstance(rs, dict) and rs.get("state") == "durable"):
+                    return (time.perf_counter() - t0) * 1000.0
+                if isinstance(rs, dict) and rs.get("state") == "failed":
+                    raise RuntimeError(
+                        f"Checkpoint {checkpoint_id} remote upload failed: {rs.get('reason', 'unknown')}"
+                    )
+                if isinstance(rs, dict) and rs.get("state") == "local_only":
+                    raise RuntimeError(f"Checkpoint {checkpoint_id} is local_only (not remote durable)")
+            except RuntimeError as exc:
+                if getattr(exc, "status_code", None) != 404:
+                    raise
+            time.sleep(0.05)
+        raise TimeoutError(f"Timed out waiting for checkpoint {checkpoint_id} on {sb_id} to reach remote Durable")
 
     def create_and_assign(
         self,
         sb_id: str,
-        node_id: str,
+        node_id: str | None,
         image_ref: str,
         vcpu: int = 2,
         mem_mib: int = 2048,
+        profile_name: str | None = None,
+        use_default_profile: bool = True,
     ) -> tuple[dict[str, Any], float]:
         t0 = time.perf_counter()
         now_ms = int(time.time() * 1000)
-        created = self.req(
-            "POST",
-            "/v1/command",
-            {
-                "op": "create",
-                "tenant": self.tenant,
-                "sandbox": sb_id,
-                "spec": {
-                    "image_ref": image_ref,
-                    "vcpu_count": vcpu,
-                    "memory_mib": mem_mib,
-                    "hard_ttl_ms": 3_600_000,
-                    "lease_ttl_ms": 600_000,
-                    "renewal_window_ms": 30_000,
-                },
-                "policy": {
-                    "autopause": {"enabled": False, "idle_ttl_ms": 600_000, "grace_period_ms": 30_000},
-                    "network": {"default_ingress": "Deny", "default_egress": "Allow", "mode": "tap", "rules": []},
-                    "vaults": [],
-                    "mounts": [],
-                },
-                "idempotency_key": f"create-{sb_id}-{now_ms}",
-                "now_unix_ms": now_ms,
+        payload: dict[str, Any] = {
+            "op": "create",
+            "tenant": self.tenant,
+            "sandbox": sb_id,
+            "spec": {
+                "image_ref": image_ref,
+                "vcpu_count": vcpu,
+                "memory_mib": mem_mib,
+                "hard_ttl_ms": 3_600_000,
+                "lease_ttl_ms": 600_000,
+                "renewal_window_ms": 30_000,
             },
-        )
-        rev = created["sandbox"]["revision"]
-        self.req(
-            "POST",
-            "/v1/command",
-            {
-                "op": "assign",
-                "tenant": self.tenant,
-                "sandbox": sb_id,
-                "node_id": node_id,
-                "expected_revision": rev,
-                "idempotency_key": f"assign-{sb_id}-{now_ms}",
+            "policy": {
+                "autopause": {"enabled": False, "idle_ttl_ms": 600_000, "grace_period_ms": 30_000},
+                "network": {"default_ingress": "Deny", "default_egress": "Allow", "mode": "tap", "rules": []},
+                "vaults": [],
+                "mounts": [],
             },
+            "idempotency_key": f"create-{sb_id}-{now_ms}",
+            "now_unix_ms": now_ms,
+        }
+        chosen_profile = profile_name if profile_name is not None else (
+            self.profile_name if (use_default_profile and vcpu == 2 and mem_mib == 2048) else None
         )
+        if chosen_profile:
+            payload["profile"] = chosen_profile
+
+        created = self.req("POST", "/v1/command", payload)
+        if node_id:
+            rev = created["sandbox"]["revision"]
+            self.req(
+                "POST",
+                "/v1/command",
+                {
+                    "op": "assign",
+                    "tenant": self.tenant,
+                    "sandbox": sb_id,
+                    "node_id": node_id,
+                    "expected_revision": rev,
+                    "idempotency_key": f"assign-{sb_id}-{now_ms}",
+                },
+            )
         rec, _ = self.wait_observed(sb_id, "Running", timeout_s=180.0)
         return rec, (time.perf_counter() - t0) * 1000.0
 
-    def exec_cmd(self, sb_id: str, req_id: int, script: str, timeout_s: float = 120.0) -> tuple[str, float]:
+    def exec_full(
+        self, sb_id: str, req_id: int, script: str, timeout_s: float = 120.0
+    ) -> tuple[int, str, str, float]:
+        """Run a shell command via Zero-DB Edge Proxy when configured, else /v1/exec."""
         t0 = time.perf_counter()
         overall_deadline = t0 + timeout_s
         attempt = 0
+
+        if self.edge_url:
+            path = f"/_mabox/agent/{urllib.parse.quote(sb_id, safe='')}/exec"
+            while time.perf_counter() < overall_deadline:
+                attempt += 1
+                rem_ms = max(1000, int((overall_deadline - time.perf_counter()) * 1000))
+                try:
+                    res = self.edge_req(
+                        "POST",
+                        path,
+                        {
+                            "program": "/bin/sh",
+                            "args": ["-c", script],
+                            "timeout_ms": rem_ms,
+                            "request_id": req_id * 1000 + attempt,
+                        },
+                        timeout=max(15.0, rem_ms / 1000.0 + 10.0),
+                    )
+                    if res.get("error") and int(res.get("exit_code", -1)) == -1:
+                        raise RuntimeError(f"edge exec {sb_id} error: {res.get('error')}")
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    stdout = (
+                        res["stdout_text"]
+                        if isinstance(res.get("stdout_text"), str)
+                        else bytes(res.get("stdout", [])).decode("utf-8", errors="replace")
+                    )
+                    stderr = (
+                        res["stderr_text"]
+                        if isinstance(res.get("stderr_text"), str)
+                        else bytes(res.get("stderr", [])).decode("utf-8", errors="replace")
+                    )
+                    return int(res.get("exit_code", 0)), stdout, stderr, elapsed_ms
+                except Exception as exc:
+                    msg = str(exc)
+                    transient = any(
+                        tok in msg
+                        for tok in (
+                            "HTTP 502",
+                            "HTTP 503",
+                            "HTTP 504",
+                            "vsock",
+                            "Broken pipe",
+                            "Connection reset",
+                            "RemoteDisconnected",
+                        )
+                    )
+                    if transient and (time.perf_counter() - t0) < 25.0:
+                        time.sleep(0.04)
+                        continue
+                    raise
+            raise TimeoutError(f"edge exec {sb_id} timed out after {timeout_s}s")
+
         while time.perf_counter() < overall_deadline:
             attempt += 1
             rec = self.get_sandbox(sb_id)
@@ -276,19 +475,69 @@ class MaboxClient:
                     res = st.get("result", {})
                     stdout = bytes(res.get("stdout", [])).decode("utf-8", errors="replace")
                     stderr = bytes(res.get("stderr", [])).decode("utf-8", errors="replace")
-                    if res.get("exit_code", 0) != 0:
-                        raise RuntimeError(f"exec {sb_id} rc={res.get('exit_code')} stdout={stdout} stderr={stderr}")
-                    return stdout, elapsed_ms
+                    return int(res.get("exit_code", 0)), stdout, stderr, elapsed_ms
                 if phase == "Failed":
                     err_txt = str(st.get("error", ""))
                     if any(
                         tok in err_txt
                         for tok in ("vsock handshake", "Broken pipe", "Connection reset", "guest-agent I/O failed")
-                    ) and (time.perf_counter() - t0) < 20.0:
+                    ) and (time.perf_counter() - t0) < 25.0:
                         time.sleep(0.05)
                         break
                     raise RuntimeError(f"exec {sb_id} failed: {st}")
         raise TimeoutError(f"exec {sb_id} timed out after {timeout_s}s")
+
+    def exec_cmd(self, sb_id: str, req_id: int, script: str, timeout_s: float = 120.0) -> tuple[str, float]:
+        rc, stdout, stderr, elapsed_ms = self.exec_full(sb_id, req_id, script, timeout_s=timeout_s)
+        if rc != 0:
+            raise RuntimeError(f"exec {sb_id} rc={rc} stdout={stdout[:400]} stderr={stderr[:400]}")
+        return stdout, elapsed_ms
+
+    def fs_write(self, sb_id: str, path: str, content: str) -> float:
+        t0 = time.perf_counter()
+        if self.edge_url:
+            self.edge_req(
+                "POST",
+                f"/_mabox/agent/{urllib.parse.quote(sb_id, safe='')}/fs/write",
+                {"path": path, "content": content, "create_parents": True},
+            )
+            return (time.perf_counter() - t0) * 1000.0
+        b64 = base64.b64encode(content.encode("utf-8")).decode("ascii")
+        self.exec_cmd(
+            sb_id,
+            9001,
+            f"mkdir -p \"$(dirname {json.dumps(path)})\" && printf '%s' '{b64}' | base64 -d > {json.dumps(path)}",
+        )
+        return (time.perf_counter() - t0) * 1000.0
+
+    def fs_read(self, sb_id: str, path: str) -> tuple[str, float]:
+        t0 = time.perf_counter()
+        if self.edge_url:
+            res = self.edge_req(
+                "POST",
+                f"/_mabox/agent/{urllib.parse.quote(sb_id, safe='')}/fs/read",
+                {"path": path},
+            )
+            text = (
+                res["text"]
+                if isinstance(res.get("text"), str)
+                else bytes(res.get("data", [])).decode("utf-8", errors="replace")
+            )
+            return text, (time.perf_counter() - t0) * 1000.0
+        out, _ = self.exec_cmd(sb_id, 9002, f"cat {json.dumps(path)}")
+        return out, (time.perf_counter() - t0) * 1000.0
+
+    def fs_stat(self, sb_id: str, path: str) -> tuple[bool, float]:
+        t0 = time.perf_counter()
+        if self.edge_url:
+            res = self.edge_req(
+                "POST",
+                f"/_mabox/agent/{urllib.parse.quote(sb_id, safe='')}/fs/stat",
+                {"path": path},
+            )
+            return bool(res.get("exists")), (time.perf_counter() - t0) * 1000.0
+        out, _ = self.exec_cmd(sb_id, 9003, f"[ -e {json.dumps(path)} ] && echo 1 || echo 0")
+        return out.strip() == "1", (time.perf_counter() - t0) * 1000.0
 
     def pause(self, sb_id: str, checkpoint_id: str) -> tuple[dict[str, Any], float]:
         rec = self.get_sandbox(sb_id)
@@ -310,36 +559,106 @@ class MaboxClient:
         rec, _ = self.wait_observed(sb_id, "Paused", timeout_s=240.0)
         return rec, (time.perf_counter() - t0) * 1000.0
 
-    def fork_and_assign(self, source_sb: str, child_sb: str, target_node: str) -> tuple[dict[str, Any], float]:
+    def resume(self, sb_id: str) -> tuple[dict[str, Any], float]:
+        rec = self.get_sandbox(sb_id)
+        if rec is None:
+            raise RuntimeError(f"Sandbox {sb_id} not found")
         t0 = time.perf_counter()
-        now_ms = int(time.time() * 1000)
-        fk = self.req(
-            "POST",
-            "/v1/command",
-            {
-                "op": "fork",
-                "source_tenant": self.tenant,
-                "source_sandbox": source_sb,
-                "child_tenant": self.tenant,
-                "child_sandbox": child_sb,
-                "idempotency_key": f"fork-{child_sb}-{now_ms}",
-                "now_unix_ms": now_ms,
-            },
-        )
-        rev = fk["sandbox"]["revision"]
         self.req(
             "POST",
             "/v1/command",
             {
-                "op": "assign",
+                "op": "resume",
                 "tenant": self.tenant,
-                "sandbox": child_sb,
-                "node_id": target_node,
-                "expected_revision": rev,
-                "idempotency_key": f"assign-{child_sb}-{now_ms}",
+                "sandbox": sb_id,
+                "expected_revision": rec["revision"],
+                "idempotency_key": f"resume-{sb_id}-{int(time.time() * 1000)}",
             },
         )
-        rec, _ = self.wait_observed(child_sb, "Running", timeout_s=180.0)
+        rec, _ = self.wait_observed(sb_id, "Running", timeout_s=240.0)
+        return rec, (time.perf_counter() - t0) * 1000.0
+
+    def restore(
+        self,
+        sb_id: str,
+        target_node: str,
+        *,
+        checkpoint_id: str | None = None,
+        restore_mode: str | None = None,
+        vcpu: int | None = None,
+        mem_mib: int | None = None,
+    ) -> tuple[dict[str, Any], float]:
+        rec = self.get_sandbox(sb_id)
+        if rec is None:
+            raise RuntimeError(f"Sandbox {sb_id} not found")
+        t0 = time.perf_counter()
+        payload: dict[str, Any] = {
+            "op": "restore",
+            "tenant": self.tenant,
+            "sandbox": sb_id,
+            "node_id": target_node,
+            "expected_revision": rec["revision"],
+            "idempotency_key": f"restore-{sb_id}-{int(time.time() * 1000)}",
+        }
+        if checkpoint_id:
+            payload["checkpoint_id"] = checkpoint_id
+        if restore_mode:
+            payload["restore_mode"] = restore_mode
+        if vcpu is not None:
+            payload["vcpu_count"] = vcpu
+        if mem_mib is not None:
+            payload["memory_mib"] = mem_mib
+        self.req("POST", "/v1/command", payload)
+        rec, _ = self.wait_observed(sb_id, "Running", timeout_s=240.0)
+        return rec, (time.perf_counter() - t0) * 1000.0
+
+    def fork_and_assign(
+        self,
+        source_sb: str,
+        child_sb: str,
+        target_node: str | None,
+        *,
+        checkpoint_id: str | None = None,
+        restore_mode: str | None = None,
+        vcpu: int | None = None,
+        mem_mib: int | None = None,
+    ) -> tuple[dict[str, Any], float]:
+        t0 = time.perf_counter()
+        now_ms = int(time.time() * 1000)
+        payload: dict[str, Any] = {
+            "op": "fork",
+            "source_tenant": self.tenant,
+            "source_sandbox": source_sb,
+            "child_tenant": self.tenant,
+            "child_sandbox": child_sb,
+            "idempotency_key": f"fork-{child_sb}-{now_ms}",
+            "now_unix_ms": now_ms,
+        }
+        if checkpoint_id:
+            payload["checkpoint_id"] = checkpoint_id
+        if restore_mode:
+            payload["restore_mode"] = restore_mode
+        if vcpu is not None:
+            payload["vcpu_count"] = vcpu
+        if mem_mib is not None:
+            payload["memory_mib"] = mem_mib
+
+        fk = self.req("POST", "/v1/command", payload)
+        if target_node:
+            rev = fk["sandbox"]["revision"]
+            self.req(
+                "POST",
+                "/v1/command",
+                {
+                    "op": "assign",
+                    "tenant": self.tenant,
+                    "sandbox": child_sb,
+                    "node_id": target_node,
+                    "expected_revision": rev,
+                    "idempotency_key": f"assign-{child_sb}-{now_ms}",
+                },
+            )
+        rec, _ = self.wait_observed(child_sb, "Running", timeout_s=240.0)
         return rec, (time.perf_counter() - t0) * 1000.0
 
     def destroy(self, sb_id: str) -> None:
@@ -472,12 +791,13 @@ def run_exec_rtt_suite(client: MaboxClient, node_id: str, image_ref: str) -> dic
     sh_samples: list[float] = []
     try:
         client.create_and_assign(sb_id, node_id, image_ref, vcpu=2, mem_mib=2048)
+        client.exec_cmd(sb_id, 999, "echo warmup", timeout_s=30.0)
         for i in range(50):
             _, elapsed_ms = client.exec_cmd(sb_id, 1000 + i, "echo ok", timeout_s=15.0)
             sh_samples.append(elapsed_ms)
     finally:
         client.destroy(sb_id)
-    return {"sh_echo_ok": summarize_ms(sh_samples)}
+    return {"sh_echo_ok": summarize_ms(sh_samples), "via_edge_proxy": bool(client.edge_url)}
 
 
 def run_remote_restore_suite(
@@ -496,6 +816,7 @@ def run_remote_restore_suite(
         ready_out, _ = client.exec_cmd(src_sb, 2001, LIVE_RAM_64MIB_SCRIPT, timeout_s=60.0)
         expected_digest = ready_out.strip().split()[-1]
         _, pause_ms = client.pause(src_sb, ckpt_id)
+        durability_wait_ms = client.wait_checkpoint_durable(src_sb, ckpt_id, timeout_s=240.0)
 
         cold_results: list[dict[str, Any]] = []
         for idx in range(cold_runs):
@@ -504,7 +825,7 @@ def run_remote_restore_suite(
             child_sb = f"bench-cold-{tag}-{idx}"
             try:
                 t_start = time.perf_counter()
-                _, restore_api_ms = client.fork_and_assign(src_sb, child_sb, node_b)
+                _, restore_api_ms = client.fork_and_assign(src_sb, child_sb, node_b, checkpoint_id=ckpt_id)
                 _, first_shell_ms = client.exec_cmd(child_sb, 2100 + idx, "echo ok", timeout_s=60.0)
                 e2e_shell_ms = (time.perf_counter() - t_start) * 1000.0
                 scan_out, scan_ms = client.exec_cmd(child_sb, 2200 + idx, SCAN_LIVE_RAM_SCRIPT, timeout_s=120.0)
@@ -530,7 +851,9 @@ def run_remote_restore_suite(
                 client.destroy(child_sb)
 
         return {
-            "pause_upload_s": round(pause_ms / 1000.0, 3),
+            "pause_api_ms": round(pause_ms, 2),
+            "remote_durability_wait_ms": round(durability_wait_ms, 2),
+            "pause_upload_s": round((pause_ms + durability_wait_ms) / 1000.0, 3),
             "cold_runs": cold_results,
             "cold_p50": {
                 "restore_api_ms": percentile([r["restore_api_ms"] for r in cold_results], 50),
@@ -547,6 +870,7 @@ def run_remote_restore_suite(
 
 
 def run_rl_fanout_suite(client: MaboxClient, node_id: str, image_ref: str, fanout_n: int) -> dict[str, Any]:
+    """True first-exec RL 1->N parallel fork fan-out with disk isolation check."""
     tag = int(time.time())
     parent_sb = f"bench-rl-parent-{tag}"
     children = [f"bench-rl-child-{tag}-{i}" for i in range(fanout_n)]
@@ -558,17 +882,19 @@ def run_rl_fanout_suite(client: MaboxClient, node_id: str, image_ref: str, fanou
         t_fan0 = time.perf_counter()
 
         def fork_one(idx: int) -> float:
-            _, ms = client.fork_and_assign(parent_sb, children[idx], node_id)
+            t0 = time.perf_counter()
+            client.fork_and_assign(parent_sb, children[idx], node_id)
             out, _ = client.exec_cmd(
                 children[idx],
                 3100 + idx,
                 f"cat /tmp/rl_marker && echo child-{idx} > /tmp/rl_marker && cat /tmp/rl_marker",
-                timeout_s=30.0,
+                timeout_s=45.0,
             )
+            e2e_ms = (time.perf_counter() - t0) * 1000.0
             lines = [ln.strip() for ln in out.strip().splitlines()]
             if lines != ["parent-state", f"child-{idx}"]:
                 raise RuntimeError(f"RL isolation failure in {children[idx]}: {lines}")
-            return ms
+            return e2e_ms
 
         fork_samples: list[float] = []
         with concurrent.futures.ThreadPoolExecutor(max_workers=fanout_n) as pool:
@@ -579,7 +905,7 @@ def run_rl_fanout_suite(client: MaboxClient, node_id: str, image_ref: str, fanou
         return {
             "fanout_n": fanout_n,
             "parent_pause_commit_ms": round(parent_pause_ms, 2),
-            "fork_latency": summarize_ms(fork_samples),
+            "fork_first_exec_tti": summarize_ms(fork_samples),
             "fanout_wall_s": round(fanout_wall_s, 3),
             "forks_per_sec": round(fanout_n / fanout_wall_s, 2) if fanout_wall_s > 0 else 0.0,
             "isolation_verified": f"{len(fork_samples)}/{fanout_n}",
@@ -593,12 +919,26 @@ def run_rl_fanout_suite(client: MaboxClient, node_id: str, image_ref: str, fanou
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Run Mabox standardized benchmark suites.")
     p.add_argument("--profile", choices=["production", "exploratory"], required=True)
-    p.add_argument("--control-url", required=True, help="Control-server base URL (https://... for production)")
+    p.add_argument("--control-url", required=True, help="Public HTTPS front-door (https://...) or internal control URL")
+    p.add_argument("--edge-url", default=None, help="Explicit Edge Proxy URL (auto-defaults to --control-url on :443 HTTPS)")
+    p.add_argument("--disable-edge", action="store_true", help="Disable Edge Proxy fast path and force PG /v1/exec")
+    p.add_argument("--profile-name", default="default", help="Golden Snapshot profile name for 2C/2G creates ('' to disable)")
     p.add_argument("--tenant", default="bench")
     p.add_argument("--api-token", default=None)
     p.add_argument("--ca-cert", default=None)
     p.add_argument("--client-cert", default=None)
     p.add_argument("--client-key", default=None)
+    p.add_argument("--mtls-internal", action="store_true", help="Assert internal worker/control CN-mTLS behind public TLS front-door")
+    p.add_argument(
+        "--client-network-origin",
+        choices=["public_internet", "vpc_internal"],
+        default="public_internet",
+        help="Client network vantage point (default: public_internet; rejects private/loopback targets)",
+    )
+    p.add_argument("--client-region", default="us-east", help="External client geographic region (e.g. us-east-2, github-actions-us)")
+    p.add_argument("--client-provider", default="external-us-vm", help="External client host class (e.g. aws-separate-vpc, vultr-ewr, github-actions)")
+    p.add_argument("--max-client-rtt-ms", type=float, default=80.0, help="Fail-closed max median HTTPS RTT in ms for US public vantage")
+    p.add_argument("--allow-high-rtt", action="store_true", help="Override --max-client-rtt-ms check explicitly")
     p.add_argument("--node-a", required=True, help="Primary worker node_id")
     p.add_argument("--node-b", default=None, help="Cold secondary worker node_id (required for remote_restore)")
     p.add_argument("--node-b-purge-cmd", default=None, help="Optional shell command to purge Node B checkpoint cache")
@@ -607,6 +947,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--region", required=True)
     p.add_argument("--instance-type", required=True)
     p.add_argument("--virtualization", choices=["l0_bare_metal", "l1_nested_kvm"], required=True)
+    p.add_argument("--cpu-model", default=None, help="Target worker CPU model (defaults to local detect when omitted)")
     p.add_argument("--vcpus", type=int, required=True)
     p.add_argument("--memory-gib", type=float, required=True)
     p.add_argument("--local-nvme", default="unknown")
@@ -630,22 +971,23 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
-    mtls_ok = bool(
-        args.control_url.startswith("https://")
-        and args.ca_cert
-        and args.client_cert
-        and args.client_key
+    direct_mtls = bool(args.ca_cert and args.client_cert and args.client_key)
+    public_tls_with_internal_mtls = bool(
+        args.client_network_origin == "public_internet"
+        and args.control_url.startswith("https://")
         and args.api_token
+        and (args.mtls_internal or direct_mtls)
     )
+    mtls_ok = bool(args.control_url.startswith("https://") and args.api_token and (direct_mtls or public_tls_with_internal_mtls))
+
     prod_checks = {
         "postgres_normalized": bool(args.postgres_normalized),
         "mtls_and_token_auth": mtls_ok,
         "tap_and_nftables_firewall": bool(args.tap_nftables),
         "memory_guardrail_85pct": bool(args.memory_guardrail_85pct),
         "real_remote_object_store": args.object_store_provider in {"s3", "gcs"} and bool(args.object_store_bucket),
-        "multi_node_private_network": bool(args.multi_node_private_network) and not any(
-            h in args.control_url for h in ("127.0.0.1", "localhost")
-        ),
+        "multi_node_private_network": bool(args.multi_node_private_network)
+        and not any(h in args.control_url for h in ("127.0.0.1", "localhost")),
         "single_hardware_profile": True,
     }
 
@@ -655,6 +997,16 @@ def main() -> int:
             print(f"ERROR: Refusing to start profile=production; missing checks: {', '.join(failed)}", file=sys.stderr)
             return 2
 
+    vantage = preflight_public_vantage(
+        args.control_url,
+        client_network_origin=args.client_network_origin,
+        ca_cert=args.ca_cert,
+        client_cert=args.client_cert,
+        client_key=args.client_key,
+        max_rtt_ms=args.max_client_rtt_ms,
+        allow_high_rtt=args.allow_high_rtt,
+    )
+
     client = MaboxClient(
         base_url=args.control_url,
         tenant=args.tenant,
@@ -662,8 +1014,10 @@ def main() -> int:
         ca_cert=args.ca_cert,
         client_cert=args.client_cert,
         client_key=args.client_key,
+        edge_url=args.edge_url,
+        disable_edge=args.disable_edge,
+        profile_name=args.profile_name,
     )
-    # Connectivity preflight
     st = client.state()
     registered_nodes = {n.get("node_id") for n in st.get("nodes", [])}
     if args.node_a not in registered_nodes:
@@ -703,7 +1057,7 @@ def main() -> int:
             "region": args.region,
             "instance_type": args.instance_type,
             "virtualization": args.virtualization,
-            "cpu_model": detect_cpu_model(),
+            "cpu_model": args.cpu_model or detect_cpu_model(),
             "vcpus": args.vcpus,
             "memory_gib": args.memory_gib,
             "local_nvme": args.local_nvme,
@@ -712,6 +1066,10 @@ def main() -> int:
             "object_store_provider": args.object_store_provider,
             "object_store_bucket": args.object_store_bucket,
             "control_plane_topology": args.control_url,
+            "client_network_origin": args.client_network_origin,
+            "client_region": args.client_region,
+            "client_provider": args.client_provider,
+            "public_https_rtt_ms": vantage["public_https_rtt_ms"],
         },
         "production_checks": prod_checks,
         "pricing": {
@@ -725,7 +1083,12 @@ def main() -> int:
         "suites": suites_out,
     }
 
-    errors = validate_result_dict(result, args.output)
+    errors = validate_result_dict(
+        result,
+        args.output,
+        require_public_internet=(args.profile == "production" and args.client_network_origin == "public_internet"),
+        max_client_rtt_ms=(None if args.allow_high_rtt else args.max_client_rtt_ms),
+    )
     if errors:
         for err in errors:
             print(f"VALIDATION ERROR: {err}", file=sys.stderr)

@@ -11,13 +11,20 @@
 use std::sync::Arc;
 
 use mabox_core::fsm::PureStateMachine;
+use mabox_core::fsm::checkpoint::UploadQueueState;
 use mabox_core::fsm::guest_vfs::{
     GuestVfsBridgeEvent, GuestVfsBridgeFsm, GuestVfsBridgeState, GuestVfsFenceDecision,
     evaluate_guest_vfs_fence,
 };
-use mabox_core::fsm::node::{CompletedOpCacheState, VzReserveDecision, VzSlotTableState};
+use mabox_core::fsm::node::{
+    CompletedOpCacheState, NetworkSlotPoolState, TapSlotSecurityPhase, VzReserveDecision,
+    VzSlotTableState,
+};
 use mabox_core::fsm::tunnel::{TunnelReplicaEvent, TunnelReplicaFsm, TunnelReplicaState};
-use mabox_core::fsm::vfs::TenantChunkLruState;
+use mabox_core::fsm::vfs::{
+    PureVfsDiffKind, TenantChunkLruState, VfsStagingState, WriteHandleFinalizeAction,
+    WriteHandlePhase,
+};
 use shuttle::sync::Mutex;
 use shuttle::thread;
 
@@ -320,6 +327,229 @@ fn shuttle_concurrent_vfs_lru_and_completed_op_cache_preserve_bijection() {
             }
             lru.lock().unwrap().check_invariants().unwrap();
             ops.lock().unwrap().check_invariants().unwrap();
+        },
+        200,
+    );
+}
+
+#[test]
+fn shuttle_concurrent_upload_queue_conserves_bytes_across_duplicates_and_shutdown() {
+    shuttle::check_random(
+        || {
+            let mut init = UploadQueueState::<u8>::new(12, 4);
+            init.set_workers_alive(true);
+            let queue = Arc::new(Mutex::new(init));
+            let mut handles = Vec::new();
+
+            // 3 concurrent producers admitting reservations and enqueueing colliding keys
+            // (verifies Bug #4 reservation leaks are impossible under any interleaving).
+            for pid in 1..=3_u8 {
+                let q = Arc::clone(&queue);
+                handles.push(thread::spawn(move || {
+                    let key = 1 + (pid % 2);
+                    {
+                        let mut g = q.lock().unwrap();
+                        let _ = g.admit(100, 4, 50);
+                        g.check_invariants().unwrap();
+                    }
+                    let mut g = q.lock().unwrap();
+                    let _ = g.enqueue(110, key, 4);
+                    g.check_invariants().unwrap();
+                }));
+            }
+
+            // 1 background worker claiming and completing queued uploads.
+            let q_worker = Arc::clone(&queue);
+            handles.push(thread::spawn(move || {
+                for _ in 0..3 {
+                    let claimed = {
+                        let mut g = q_worker.lock().unwrap();
+                        let c = g.claim_next();
+                        g.check_invariants().unwrap();
+                        c
+                    };
+                    if let Some(key) = claimed {
+                        let mut g = q_worker.lock().unwrap();
+                        let _ = g.complete(&key, true, None);
+                        g.check_invariants().unwrap();
+                    }
+                }
+            }));
+
+            // 1 concurrent shutdown thread.
+            let q_shut = Arc::clone(&queue);
+            handles.push(thread::spawn(move || {
+                let mut g = q_shut.lock().unwrap();
+                g.request_shutdown();
+                g.check_invariants().unwrap();
+            }));
+
+            for h in handles {
+                h.join().unwrap();
+            }
+            let mut g = queue.lock().unwrap();
+            g.prune_expired_reservations(200);
+            g.check_invariants().unwrap();
+            assert_eq!(g.reserved_bytes, 0);
+        },
+        200,
+    );
+}
+
+#[test]
+fn shuttle_concurrent_network_slot_pool_and_tap_security_prevent_double_alloc_and_residue() {
+    shuttle::check_random(
+        || {
+            let pool = Arc::new(Mutex::new(NetworkSlotPoolState::new(2)));
+            let mut handles = Vec::new();
+
+            // 2 concurrent acquire/fence/release workers + 1 recycle worker + 1 reattach racer
+            // (verifies Bug #16 mid-recycle double-alloc and cross-tenant firewall residue are impossible).
+            for tid in 0..2_u8 {
+                let p = Arc::clone(&pool);
+                handles.push(thread::spawn(move || {
+                    let acquired = {
+                        let mut g = p.lock().unwrap();
+                        let slot = g
+                            .pop_ready_for_use()
+                            .or_else(|| g.allocate_cold_skipping(|_| false));
+                        g.check_invariants().unwrap();
+                        slot
+                    };
+                    if let Some(slot) = acquired {
+                        let mut sec = TapSlotSecurityPhase::CleanReady;
+                        assert!(sec.begin_acquire());
+                        if tid == 0 {
+                            sec.mark_custom_firewall();
+                            sec.mark_fenced(false);
+                        }
+                        sec.release_for_sanitize();
+                        // Failed firewall reset MUST destroy rather than re-enter CleanReady.
+                        if tid == 0 {
+                            sec.complete_firewall_reset(false);
+                            sec.complete_unfence(true);
+                            assert!(!sec.finish_sanitize(true, true));
+                            assert!(!sec.is_clean_ready());
+                        }
+                        let mut g = p.lock().unwrap();
+                        let _ = g.release_to_recycle(slot, true);
+                        g.check_invariants().unwrap();
+                    }
+                }));
+            }
+
+            let p_rec = Arc::clone(&pool);
+            handles.push(thread::spawn(move || {
+                for _ in 0..2 {
+                    let slot = {
+                        let mut g = p_rec.lock().unwrap();
+                        let s = g.begin_recycle();
+                        g.check_invariants().unwrap();
+                        s
+                    };
+                    if let Some(s) = slot {
+                        // Mid-recycle: slot MUST remain in active_slot_ids so no cold alloc steals it.
+                        {
+                            let g = p_rec.lock().unwrap();
+                            assert!(g.active_slot_ids().contains(&s));
+                        }
+                        let mut g = p_rec.lock().unwrap();
+                        let _ = g.finish_recycle(s, true, true);
+                        g.check_invariants().unwrap();
+                    }
+                }
+            }));
+
+            let p_reattach = Arc::clone(&pool);
+            handles.push(thread::spawn(move || {
+                let mut g = p_reattach.lock().unwrap();
+                let _ = g.reserve_reattached(1);
+                g.check_invariants().unwrap();
+            }));
+
+            for h in handles {
+                h.join().unwrap();
+            }
+            pool.lock().unwrap().check_invariants().unwrap();
+        },
+        200,
+    );
+}
+
+#[test]
+fn shuttle_concurrent_vfs_staging_rename_flush_and_write_handle_preserve_quotas() {
+    shuttle::check_random(
+        || {
+            let staging = Arc::new(Mutex::new(VfsStagingState::<u8, u8>::new(12, 2)));
+            let handle_phase = Arc::new(Mutex::new(WriteHandlePhase::Open));
+            let mut handles = Vec::new();
+
+            // Writer thread: charges open handle bytes, checks phase, commits or aborts.
+            let s1 = Arc::clone(&staging);
+            let hp1 = Arc::clone(&handle_phase);
+            handles.push(thread::spawn(move || {
+                let charged = {
+                    let mut st = s1.lock().unwrap();
+                    let ok = st.charge_open_handle_bytes(6).is_ok();
+                    st.check_invariants().unwrap();
+                    ok
+                };
+                if charged {
+                    let mut st = s1.lock().unwrap();
+                    let mut ph = hp1.lock().unwrap();
+                    match ph.begin_finalize(false) {
+                        WriteHandleFinalizeAction::Commit => {
+                            if st
+                                .commit_write_handle(
+                                    1,
+                                    PureVfsDiffKind::Create,
+                                    10,
+                                    6,
+                                    6,
+                                    None,
+                                    true,
+                                    100,
+                                )
+                                .is_err()
+                            {
+                                st.release_open_handle_bytes(6);
+                            }
+                        }
+                        WriteHandleFinalizeAction::AbortFailed
+                        | WriteHandleFinalizeAction::AbortStaleFence => {
+                            st.release_open_handle_bytes(6);
+                        }
+                        WriteHandleFinalizeAction::AlreadyFinalizedNoOp => {}
+                    }
+                    st.check_invariants().unwrap();
+                }
+            }));
+
+            // Concurrent rename + unlink + flush-ack thread (Bug #7 quota/TOCTOU check).
+            let s2 = Arc::clone(&staging);
+            let hp2 = Arc::clone(&handle_phase);
+            handles.push(thread::spawn(move || {
+                {
+                    let mut ph = hp2.lock().unwrap();
+                    ph.mark_failed();
+                }
+                let mut st = s2.lock().unwrap();
+                let _ = st.stage_rename_staged_source(&1, 2, false, None);
+                st.check_invariants().unwrap();
+                let seq = st.next_mutation_seq.saturating_sub(1);
+                let _ = st.ack_flushed_entry(&2, seq);
+                st.check_invariants().unwrap();
+                let _ = st.rollback_all();
+                st.check_invariants().unwrap();
+            }));
+
+            for h in handles {
+                h.join().unwrap();
+            }
+            let st = staging.lock().unwrap();
+            st.check_invariants().unwrap();
+            assert!(st.used_staging_bytes() <= st.max_staging_bytes);
+            assert!(st.staged.len() <= 2);
         },
         200,
     );

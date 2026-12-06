@@ -778,15 +778,117 @@ impl PureStateMachine for SandboxFsm {
     }
 }
 
+/// Pure lock-free idempotency slot state (`StorageLsmIdemTransaction.tla`
+/// `NoIdemSlotLivelock`, `INV-S9`), serialized as a single `u8` in `LsmStore`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum IdemSlotState {
+    #[default]
+    Pending = 0,
+    Committed = 1,
+    Aborted = 2,
+}
+
+impl IdemSlotState {
+    /// Encodes the state into its canonical `AtomicU8` representation.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decodes a stored `AtomicU8` value, failing closed to [`Self::Aborted`] on
+    /// any unexpected wire byte so waiters never spin-livelock forever.
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => Self::Pending,
+            1 => Self::Committed,
+            _ => Self::Aborted,
+        }
+    }
+
+    /// Returns `true` once the slot is settled (`Committed` or `Aborted`).
+    #[must_use]
+    pub const fn is_settled(self) -> bool {
+        !matches!(self, Self::Pending)
+    }
+}
+
+/// Input event driving an in-flight idempotency slot guard.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum IdemSlotEvent {
+    /// Durable commit succeeded; publish `Committed` and disarm drop abort.
+    Commit,
+    /// RAII guard dropped (normal exit after commit, or early `?` / panic abort).
+    DropGuard,
+}
+
+/// Side-effect emitted by [`IdemSlotFsm`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IdemSlotEffect {
+    /// Store `Committed` (`Release`) so waiting callers replay the committed op.
+    PublishCommitted,
+    /// Remove the pending map entry and store `Aborted` (`Release`) so waiting
+    /// callers retry immediately without spin-livelock.
+    RemoveAndPublishAborted,
+}
+
+/// Pure Sans-I/O idempotency slot guard state machine (`StorageLsmIdemTransaction.tla`).
+pub struct IdemSlotFsm;
+
+impl IdemSlotFsm {
+    /// Zero-allocation `const fn` transition used directly on `LsmStore`'s
+    /// lock-free hot path.
+    #[must_use]
+    pub const fn transition(
+        state: IdemSlotState,
+        event: IdemSlotEvent,
+    ) -> (IdemSlotState, Option<IdemSlotEffect>) {
+        match (state, event) {
+            (IdemSlotState::Pending, IdemSlotEvent::Commit) => (
+                IdemSlotState::Committed,
+                Some(IdemSlotEffect::PublishCommitted),
+            ),
+            (IdemSlotState::Pending, IdemSlotEvent::DropGuard) => (
+                IdemSlotState::Aborted,
+                Some(IdemSlotEffect::RemoveAndPublishAborted),
+            ),
+            (settled, IdemSlotEvent::Commit | IdemSlotEvent::DropGuard) => (settled, None),
+        }
+    }
+}
+
+impl PureStateMachine for IdemSlotFsm {
+    type State = IdemSlotState;
+    type Event = IdemSlotEvent;
+    type Effect = IdemSlotEffect;
+    type Error = &'static str;
+
+    fn step(
+        state: &Self::State,
+        event: &Self::Event,
+    ) -> Result<StepOutcome<Self::State, Self::Effect>, Self::Error> {
+        let (next, effect) = Self::transition(*state, *event);
+        Ok(StepOutcome {
+            state: next,
+            effects: effect.into_iter().collect(),
+        })
+    }
+
+    fn check_invariants(_state: &Self::State) -> Result<(), &'static str> {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
     use super::{
-        FenceStamp, NodeEventTransitionEffects, SandboxClusterState, SandboxEvent, SandboxFsm,
-        SandboxFsmError, evaluate_node_event_transition, is_assignable_sandbox_state,
-        validate_emergency_checkpoint, validate_exec_completion,
-        validate_exec_running_for_completion, validate_node_event_fences,
+        FenceStamp, IdemSlotEffect, IdemSlotEvent, IdemSlotFsm, IdemSlotState,
+        NodeEventTransitionEffects, SandboxClusterState, SandboxEvent, SandboxFsm, SandboxFsmError,
+        evaluate_node_event_transition, is_assignable_sandbox_state, validate_emergency_checkpoint,
+        validate_exec_completion, validate_exec_running_for_completion, validate_node_event_fences,
         validate_node_event_transition, validate_volume_attach,
     };
     use crate::SandboxState;
@@ -1419,5 +1521,52 @@ mod tests {
             .unwrap()
             .attached_rw_volume = None;
         assert!(SandboxFsm::check_invariants(&bad_vol_unattached).is_err());
+    }
+
+    #[test]
+    fn exhaustive_bfs_idem_slot_fsm_prevents_livelock() {
+        use crate::fsm::PureStateMachine;
+
+        let report = bfs_verify::<IdemSlotFsm, _>(
+            IdemSlotState::Pending,
+            |_s| vec![IdemSlotEvent::Commit, IdemSlotEvent::DropGuard],
+            64,
+        )
+        .expect("IdemSlotFsm must satisfy all invariants");
+        assert!(!report.truncated);
+        assert_eq!(report.states_explored, 3);
+
+        // Wire encoding & fail-closed decoding.
+        assert_eq!(IdemSlotState::Pending.as_u8(), 0);
+        assert_eq!(IdemSlotState::Committed.as_u8(), 1);
+        assert_eq!(IdemSlotState::Aborted.as_u8(), 2);
+        assert_eq!(IdemSlotState::from_u8(0), IdemSlotState::Pending);
+        assert_eq!(IdemSlotState::from_u8(1), IdemSlotState::Committed);
+        assert_eq!(IdemSlotState::from_u8(2), IdemSlotState::Aborted);
+        assert_eq!(IdemSlotState::from_u8(99), IdemSlotState::Aborted);
+        assert!(!IdemSlotState::Pending.is_settled());
+        assert!(IdemSlotState::Committed.is_settled());
+        assert!(IdemSlotState::Aborted.is_settled());
+
+        // Commit path -> subsequent DropGuard is a no-op.
+        let committed = IdemSlotFsm::step(&IdemSlotState::Pending, &IdemSlotEvent::Commit).unwrap();
+        assert_eq!(committed.state, IdemSlotState::Committed);
+        assert_eq!(committed.effects, vec![IdemSlotEffect::PublishCommitted]);
+        let drop_after_commit =
+            IdemSlotFsm::step(&committed.state, &IdemSlotEvent::DropGuard).unwrap();
+        assert_eq!(drop_after_commit.state, IdemSlotState::Committed);
+        assert_eq!(drop_after_commit.effects, Vec::new());
+
+        // Early return / drop path -> publishes Aborted; repeated Commit/DropGuard stays Aborted.
+        let aborted =
+            IdemSlotFsm::step(&IdemSlotState::Pending, &IdemSlotEvent::DropGuard).unwrap();
+        assert_eq!(aborted.state, IdemSlotState::Aborted);
+        assert_eq!(
+            aborted.effects,
+            vec![IdemSlotEffect::RemoveAndPublishAborted]
+        );
+        let commit_after_abort = IdemSlotFsm::step(&aborted.state, &IdemSlotEvent::Commit).unwrap();
+        assert_eq!(commit_after_abort.state, IdemSlotState::Aborted);
+        assert_eq!(commit_after_abort.effects, Vec::new());
     }
 }

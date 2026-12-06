@@ -767,7 +767,7 @@ pub mod linux_impl {
         ctrl_ring: MiniUring,
         stop_flag: Arc<AtomicBool>,
         worker: Option<JoinHandle<()>>,
-        stopped: AtomicBool,
+        lifecycle: mabox_core::fsm::ublk_uffd::UblkDeviceLifecycle,
     }
 
     // SAFETY: `LinuxUblkBackend` is accessed exclusively through `&mut self` or
@@ -902,7 +902,7 @@ pub mod linux_impl {
                 ctrl_ring,
                 stop_flag,
                 worker: Some(worker),
-                stopped: AtomicBool::new(false),
+                lifecycle: mabox_core::fsm::ublk_uffd::UblkDeviceLifecycle::Running,
             })
         }
     }
@@ -1071,7 +1071,9 @@ pub mod linux_impl {
         }
 
         fn shutdown(&mut self) {
-            if self.stopped.swap(true, Ordering::AcqRel) {
+            let (next, should_stop) = self.lifecycle.request_shutdown();
+            self.lifecycle = next;
+            if !should_stop {
                 return;
             }
             let raw_dev_id = u32::try_from(self.dev_id).unwrap_or(0);
@@ -1100,7 +1102,7 @@ pub mod linux_impl {
         ctrl_ring: MiniUring,
         stop_flag: Arc<AtomicBool>,
         worker: Option<JoinHandle<()>>,
-        stopped: bool,
+        lifecycle: mabox_core::fsm::ublk_uffd::UblkDeviceLifecycle,
     }
 
     // SAFETY: `LinuxUblkCowBackend` is owned exclusively by one sandbox and
@@ -1247,7 +1249,7 @@ pub mod linux_impl {
                 ctrl_ring,
                 stop_flag,
                 worker: Some(worker),
-                stopped: false,
+                lifecycle: mabox_core::fsm::ublk_uffd::UblkDeviceLifecycle::Running,
             })
         }
 
@@ -1272,10 +1274,11 @@ pub mod linux_impl {
         /// Stops the ublk device, joins the queue worker so `/dev/ublkc<id>` is
         /// closed, and deletes `/dev/ublkb<id>` cleanly.
         pub fn shutdown(&mut self) {
-            if self.stopped {
+            let (next, should_stop) = self.lifecycle.request_shutdown();
+            self.lifecycle = next;
+            if !should_stop {
                 return;
             }
-            self.stopped = true;
             let raw_dev_id = u32::try_from(self.dev_id).unwrap_or(0);
             self.stop_flag.store(true, Ordering::Release);
             let _ = stop_ublk_device(&mut self.ctrl_ring, self.ctrl_fd.as_raw_fd(), raw_dev_id);

@@ -23,6 +23,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::Duration;
 
+use mabox_core::fsm::PureStateMachine;
+use mabox_core::fsm::guest_vfs::{
+    NodeSupervisorEffect, NodeSupervisorEvent, NodeSupervisorFsm, NodeSupervisorState,
+};
 use mabox_storage::{Digest, verify_file_sha256};
 use serde::{Deserialize, Serialize};
 
@@ -153,6 +157,21 @@ fn spawn_fallback_agent(target: &RunningBinary) -> Result<Child, ShimError> {
     Ok(cmd.spawn()?)
 }
 
+fn step_supervisor(
+    fsm: &mut NodeSupervisorState,
+    event: NodeSupervisorEvent,
+) -> Vec<NodeSupervisorEffect> {
+    let outcome = NodeSupervisorFsm::step(fsm, &event).unwrap_or_else(|err| {
+        panic!("node supervisor FSM rejected event {event:?} in state {fsm:?}: {err:?}")
+    });
+    mabox_core::invariant!(
+        NodeSupervisorFsm::check_invariants(&outcome.state).is_ok(),
+        "node supervisor FSM violated PID-1 safety invariant"
+    );
+    *fsm = outcome.state;
+    outcome.effects
+}
+
 /// Runs the PID-1 `mabox-node-supervisor` loop until `SIGTERM`/`SIGINT` arrives
 /// or all active and draining agents have exited without a pending handover.
 ///
@@ -174,9 +193,8 @@ pub async fn run_node_supervisor(config: NodeSupervisorConfig) -> Result<i32, Sh
         release_id: String::new(),
     };
     let mut rollback_binary: Option<RunningBinary> = None;
-    let mut fallback_attempted = false;
-    let mut pending_exit_code: Option<i32> = None;
     let mut last_release = String::new();
+    let mut fsm = NodeSupervisorState::initial_running();
 
     #[cfg(unix)]
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -196,79 +214,128 @@ pub async fn run_node_supervisor(config: NodeSupervisorConfig) -> Result<i32, Sh
         };
 
         if terminate {
-            forward_sigterm(active.as_ref());
-            for child in &draining {
-                forward_sigterm(Some(child));
-            }
-            if let Some(mut child) = active.take() {
-                let _ = child.wait();
-            }
-            for mut child in draining.drain(..) {
-                let _ = child.wait();
+            for effect in step_supervisor(&mut fsm, NodeSupervisorEvent::TerminateSignal) {
+                match effect {
+                    NodeSupervisorEffect::ForwardSigtermAndWaitAll => {
+                        forward_sigterm(active.as_ref());
+                        for child in &draining {
+                            forward_sigterm(Some(child));
+                        }
+                        if let Some(mut child) = active.take() {
+                            let _ = child.wait();
+                        }
+                        for mut child in draining.drain(..) {
+                            let _ = child.wait();
+                        }
+                    }
+                    NodeSupervisorEffect::ExitSupervisor(code) => return Ok(code),
+                    _ => {}
+                }
             }
             break 0;
         }
 
         reap_draining_children(&mut draining);
+        let _ = step_supervisor(
+            &mut fsm,
+            NodeSupervisorEvent::DrainingCountUpdated {
+                remaining_draining: draining.len(),
+            },
+        );
 
         if config.handover_file.is_file() {
             match load_and_verify_handover(&config.handover_file) {
-                Ok(spec) if spec.release_id != last_release => {
-                    eprintln!(
-                        "mabox-node-supervisor initiating verified Track-A handover release_id={} binary={}",
-                        spec.release_id,
-                        spec.binary_path.display()
-                    );
-                    let prev_binary = current_binary.clone();
-                    match execute_handover_step(
-                        &spec,
-                        &config.agent_args,
-                        &mut active,
-                        &mut draining,
+                Ok(spec) => {
+                    let is_same_release = spec.release_id == last_release;
+                    for effect in step_supervisor(
+                        &mut fsm,
+                        NodeSupervisorEvent::HandoverVerified { is_same_release },
                     ) {
-                        Ok(()) => {
-                            let next_args = if spec.args.is_empty() {
-                                config.agent_args.clone()
-                            } else {
-                                spec.args.clone()
-                            };
-                            rollback_binary = Some(prev_binary);
-                            current_binary = RunningBinary {
-                                path: spec.binary_path,
-                                args: next_args,
-                                release_id: spec.release_id.clone(),
-                            };
-                            last_release = spec.release_id;
-                            fallback_attempted = false;
-                            pending_exit_code = None;
-                            let _ = fs::remove_file(&config.handover_file);
-                        }
-                        Err(err) => {
-                            eprintln!("mabox-node-supervisor handover spawn failed: {err}");
-                            if active.is_none() && !fallback_attempted {
-                                fallback_attempted = true;
-                                match spawn_fallback_agent(&prev_binary) {
-                                    Ok(child) => {
-                                        eprintln!(
-                                            "mabox-node-supervisor rolled back to previous binary {}",
-                                            prev_binary.path.display()
-                                        );
-                                        active = Some(child);
-                                        pending_exit_code = None;
+                        match effect {
+                            NodeSupervisorEffect::RemoveHandoverFile => {
+                                let _ = fs::remove_file(&config.handover_file);
+                            }
+                            NodeSupervisorEffect::ExecuteHandover => {
+                                eprintln!(
+                                    "mabox-node-supervisor initiating verified Track-A handover release_id={} binary={}",
+                                    spec.release_id,
+                                    spec.binary_path.display()
+                                );
+                                let prev_binary = current_binary.clone();
+                                match execute_handover_step(
+                                    &spec,
+                                    &config.agent_args,
+                                    &mut active,
+                                    &mut draining,
+                                ) {
+                                    Ok(()) => {
+                                        let next_args = if spec.args.is_empty() {
+                                            config.agent_args.clone()
+                                        } else {
+                                            spec.args.clone()
+                                        };
+                                        rollback_binary = Some(prev_binary);
+                                        current_binary = RunningBinary {
+                                            path: spec.binary_path.clone(),
+                                            args: next_args,
+                                            release_id: spec.release_id.clone(),
+                                        };
+                                        last_release.clone_from(&spec.release_id);
+                                        for post in step_supervisor(
+                                            &mut fsm,
+                                            NodeSupervisorEvent::HandoverSucceeded {
+                                                draining_count: draining.len(),
+                                            },
+                                        ) {
+                                            if post == NodeSupervisorEffect::RemoveHandoverFile {
+                                                let _ = fs::remove_file(&config.handover_file);
+                                            }
+                                        }
                                     }
-                                    Err(fb_err) => {
+                                    Err(err) => {
                                         eprintln!(
-                                            "mabox-node-supervisor fallback respawn failed: {fb_err}"
+                                            "mabox-node-supervisor handover spawn failed: {err}"
                                         );
-                                        pending_exit_code.get_or_insert(1);
+                                        for post in step_supervisor(
+                                            &mut fsm,
+                                            NodeSupervisorEvent::HandoverSpawnFailed {
+                                                active_still_alive: active.is_some(),
+                                                draining_count: draining.len(),
+                                            },
+                                        ) {
+                                            if post == NodeSupervisorEffect::SpawnRollbackAgent {
+                                                let succeeded = match spawn_fallback_agent(
+                                                    &prev_binary,
+                                                ) {
+                                                    Ok(child) => {
+                                                        eprintln!(
+                                                            "mabox-node-supervisor rolled back to previous binary {}",
+                                                            prev_binary.path.display()
+                                                        );
+                                                        active = Some(child);
+                                                        true
+                                                    }
+                                                    Err(fb_err) => {
+                                                        eprintln!(
+                                                            "mabox-node-supervisor fallback respawn failed: {fb_err}"
+                                                        );
+                                                        false
+                                                    }
+                                                };
+                                                let _ = step_supervisor(
+                                                    &mut fsm,
+                                                    NodeSupervisorEvent::RollbackSpawnOutcome {
+                                                        succeeded,
+                                                    },
+                                                );
+                                            }
+                                        }
                                     }
                                 }
                             }
+                            _ => {}
                         }
                     }
-                }
-                Ok(_) => {
-                    let _ = fs::remove_file(&config.handover_file);
                 }
                 Err(ShimError::Json(err)) => {
                     // Partial/in-progress non-atomic write: keep handover.json and retry next poll.
@@ -294,32 +361,42 @@ pub async fn run_node_supervisor(config: NodeSupervisorConfig) -> Result<i32, Sh
         {
             let code = status.code().unwrap_or(1);
             active = None;
-            pending_exit_code = Some(code);
-            if let Some(prev) = rollback_binary.clone()
-                && !fallback_attempted
-            {
-                fallback_attempted = true;
-                eprintln!(
-                    "mabox-node-supervisor active agent exited with code {code}; rolling back to {}",
-                    prev.path.display()
-                );
-                match spawn_fallback_agent(&prev) {
-                    Ok(child) => {
-                        current_binary = prev;
-                        active = Some(child);
-                        pending_exit_code = None;
-                    }
-                    Err(err) => {
-                        eprintln!("mabox-node-supervisor rollback spawn failed: {err}");
-                    }
+            for effect in step_supervisor(
+                &mut fsm,
+                NodeSupervisorEvent::ActiveAgentExited { exit_code: code },
+            ) {
+                if effect == NodeSupervisorEffect::SpawnRollbackAgent
+                    && let Some(prev) = rollback_binary.clone()
+                {
+                    eprintln!(
+                        "mabox-node-supervisor active agent exited with code {code}; rolling back to {}",
+                        prev.path.display()
+                    );
+                    let succeeded = match spawn_fallback_agent(&prev) {
+                        Ok(child) => {
+                            current_binary = prev;
+                            active = Some(child);
+                            true
+                        }
+                        Err(err) => {
+                            eprintln!("mabox-node-supervisor rollback spawn failed: {err}");
+                            false
+                        }
+                    };
+                    let _ = step_supervisor(
+                        &mut fsm,
+                        NodeSupervisorEvent::RollbackSpawnOutcome { succeeded },
+                    );
                 }
             }
         }
 
         // Never exit PID 1 while draining children are still alive (that would
         // cause Kubernetes to SIGKILL the Pod cgroup and terminate all VMs).
-        if active.is_none() && draining.is_empty() {
-            break pending_exit_code.unwrap_or(1);
+        for effect in step_supervisor(&mut fsm, NodeSupervisorEvent::EvaluateExit) {
+            if let NodeSupervisorEffect::ExitSupervisor(code) = effect {
+                return Ok(code);
+            }
         }
     };
 

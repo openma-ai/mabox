@@ -22,9 +22,11 @@ Checks all 5 FVDD rings and 6 orthogonal verification slots (ADR-018):
 6. Ring 4 verification crate (`crates/mabox-verify/`):
    Verifies `publish = false` and all 6 verification slot test suites exist.
 7. Production delegation:
-   Verifies production shells across `mabox-core`, `mabox-control`, `mabox-proxy`,
-   `mabox-guest-agent`, and `mabox-vfs` actively delegate to the pure `fsm` kernel
-   so verified transitions remain the single source of truth.
+   Verifies production shells across all 10 stateful crates (`mabox-core`,
+   `mabox-control`, `mabox-storage`, `mabox-proxy`, `mabox-guest-agent`,
+   `mabox-vfs`, `mabox-vm-shim`, `mabox-ublk`, `mabox-uffd`, `mabox-workspace`)
+   actively delegate to the pure `fsm` kernel so verified transitions remain
+   the single source of truth.
 """
 
 from __future__ import annotations
@@ -267,6 +269,7 @@ def check_production_delegation(errors: list[str]) -> int:
         ("crates/mabox-control/src/lsm_store.rs", "can_commit_autoscaler_state"),
         ("crates/mabox-control/src/lsm_store.rs", "evaluate_checkpoint_delete_event"),
         ("crates/mabox-control/src/lsm_store.rs", "evaluate_checkpoint_delete_pins"),
+        ("crates/mabox-control/src/lsm_store.rs", "IdemSlotFsm::transition"),
         ("crates/mabox-control/src/normalized_postgres.rs", "compute_autoscaler_lease_expiry"),
         (
             "crates/mabox-control/src/normalized_postgres.rs",
@@ -278,13 +281,29 @@ def check_production_delegation(errors: list[str]) -> int:
         ("crates/mabox-control/src/releases.rs", "compute_remaining_wave_drain_budget"),
         ("crates/mabox-control/src/k8s_rollout.rs", "allows_k8s_sync_mutation"),
         ("crates/mabox-control/src/k8s_rollout.rs", "is_sandbox_blocking_node_delete"),
+        ("crates/mabox-control/src/autoscaler.rs", "evaluate_booting_vm_grace"),
+        ("crates/mabox-control/src/autoscaler.rs", "evaluate_node_scale_down"),
+        ("crates/mabox-control/src/services.rs", "clamp_observed_timestamp"),
+        ("crates/mabox-control/src/services.rs", "evaluate_service_demand_scaling"),
+        ("crates/mabox-control/src/services.rs", "should_destroy_replica"),
+        ("crates/mabox-control/src/http_server.rs", "evaluate_replica_health_sync"),
         ("crates/mabox-storage/src/lib.rs", "can_evict_local_blob"),
         ("crates/mabox-proxy/src/lib.rs", "mabox_core::fsm::policy::"),
         ("crates/mabox-proxy/src/ingress_tunnel.rs", "EdgeStreamOpenFsm::step"),
         ("crates/mabox-proxy/src/ingress_tunnel.rs", "evaluate_tunnel_stream_open"),
+        ("crates/mabox-proxy/src/service_router.rs", "select_weighted_revision_index"),
+        ("crates/mabox-proxy/src/service_router.rs", "compute_local_soft_cap"),
+        ("crates/mabox-proxy/src/edge_proxy.rs", "parse_service_auth_mode"),
+        ("crates/mabox-proxy/src/edge_proxy.rs", "service_claim_tenant_matches"),
         ("crates/mabox-guest-agent/src/vfs_bridge.rs", "GuestVfsBridgeFsm::step"),
+        ("crates/mabox-vm-shim/src/supervisor.rs", "NodeSupervisorFsm::step"),
         ("crates/mabox-vfs/src/engine.rs", "VfsFenceFsm"),
         ("crates/mabox-vfs/src/engine.rs", "should_clear_staged_entry_after_flush"),
+        ("crates/mabox-ublk/src/lease.rs", "UblkGraphLeaseFsm::step"),
+        ("crates/mabox-ublk/src/linux_ublk.rs", "UblkDeviceLifecycle"),
+        ("crates/mabox-uffd/src/lib.rs", "UffdFaultFsm::step"),
+        ("crates/mabox-uffd/src/lib.rs", "evaluate_partial_op_pages"),
+        ("crates/mabox-workspace/src/patch.rs", "PatchHunkFsm::transition"),
     )
     for rel_path, token in expected_refs:
         full = ROOT / rel_path

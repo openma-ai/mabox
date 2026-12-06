@@ -2145,6 +2145,7 @@ name = "mabox-uffd"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "mabox-core",
  "nix 0.31.4",
  "serde",
  "serde_json",
@@ -2191,6 +2192,7 @@ dependencies = [
 name = "mabox-vm-shim"
 version = "0.1.0"
 dependencies = [
+ "mabox-core",
  "mabox-firecracker",
  "mabox-storage",
  "nix 0.31.4",
@@ -2203,6 +2205,7 @@ dependencies = [
 name = "mabox-workspace"
 version = "0.1.0"
 dependencies = [
+ "mabox-core",
  "reflink-copy",
  "serde",
  "serde_json",

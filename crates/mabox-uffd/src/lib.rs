@@ -24,6 +24,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+#[cfg(any(target_os = "linux", test))]
+use mabox_core::fsm::PureStateMachine;
+use mabox_core::fsm::ublk_uffd::{PartialOpOutcome, evaluate_partial_op_pages};
+#[cfg(any(target_os = "linux", test))]
+use mabox_core::fsm::ublk_uffd::{UffdFaultEffect, UffdFaultEvent, UffdFaultFsm, UffdFaultState};
 use serde::{Deserialize, Serialize};
 
 /// Default guest memory page size in bytes (4 KiB).
@@ -1082,16 +1087,16 @@ fn apply_zero_batch<O: UffdOps>(
             })
         }
         Err(UffdOpError::Partial { bytes }) => {
-            let zeroed_pages = (bytes / fault.page_size).min(plan.page_count);
-            if zeroed_pages > 0 {
-                record_zero_success(bitmap, stats, fault, zeroed_pages);
-                Ok(FaultResolution::Zeroed {
-                    addr: fault.aligned_host_addr,
-                    pages: zeroed_pages,
-                    page_size: fault.page_size,
-                })
-            } else {
-                Err(UffdError::RetryPendingEvents)
+            match evaluate_partial_op_pages(bytes, fault.page_size, plan.page_count) {
+                PartialOpOutcome::MarkPages(zeroed_pages) => {
+                    record_zero_success(bitmap, stats, fault, zeroed_pages);
+                    Ok(FaultResolution::Zeroed {
+                        addr: fault.aligned_host_addr,
+                        pages: zeroed_pages,
+                        page_size: fault.page_size,
+                    })
+                }
+                PartialOpOutcome::RetryPendingEvents => Err(UffdError::RetryPendingEvents),
             }
         }
         Err(UffdOpError::RetryPendingEvents) => Err(UffdError::RetryPendingEvents),
@@ -1153,16 +1158,16 @@ fn apply_copy_batch<O: UffdOps>(
             })
         }
         Err(UffdOpError::Partial { bytes }) => {
-            let copied_pages = (bytes / fault.page_size).min(plan.page_count);
-            if copied_pages > 0 {
-                record_copy_success(bitmap, stats, fault, copied_pages);
-                Ok(FaultResolution::Copied {
-                    addr: fault.aligned_host_addr,
-                    pages: copied_pages,
-                    page_size: fault.page_size,
-                })
-            } else {
-                Err(UffdError::RetryPendingEvents)
+            match evaluate_partial_op_pages(bytes, fault.page_size, plan.page_count) {
+                PartialOpOutcome::MarkPages(copied_pages) => {
+                    record_copy_success(bitmap, stats, fault, copied_pages);
+                    Ok(FaultResolution::Copied {
+                        addr: fault.aligned_host_addr,
+                        pages: copied_pages,
+                        page_size: fault.page_size,
+                    })
+                }
+                PartialOpOutcome::RetryPendingEvents => Err(UffdError::RetryPendingEvents),
             }
         }
         Err(UffdOpError::RetryPendingEvents) => Err(UffdError::RetryPendingEvents),
@@ -1278,9 +1283,7 @@ enum UffdReadStatus {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PendingFault {
     addr: u64,
-    idle_retries: u16,
-    total_retries: u16,
-    io_retries: u16,
+    fsm: UffdFaultState,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1374,14 +1377,14 @@ impl UffdEventDispatcher {
     fn front_idle_retries(&self) -> u16 {
         self.pending_faults
             .front()
-            .map_or(0, |fault| fault.idle_retries)
+            .map_or(0, |fault| fault.fsm.idle_retries)
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn front_should_yield_fast(&self, fast_limit: u16) -> bool {
         self.pending_faults
             .front()
-            .is_some_and(|fault| fault.io_retries == 0 && fault.idle_retries <= fast_limit)
+            .is_some_and(|fault| fault.fsm.should_yield_fast(fast_limit))
     }
 
     fn drain_available<R>(
@@ -1400,9 +1403,11 @@ impl UffdEventDispatcher {
                     if msg.event == UFFD_EVENT_PAGEFAULT {
                         self.pending_faults.push_back(PendingFault {
                             addr: msg.arg[1],
-                            idle_retries: 0,
-                            total_retries: 0,
-                            io_retries: 0,
+                            fsm: UffdFaultState::new(
+                                MAX_EAGAIN_IDLE_RETRIES,
+                                MAX_EAGAIN_TOTAL_RETRIES,
+                                MAX_TRANSIENT_IO_RETRIES,
+                            ),
                         });
                     } else {
                         if matches!(msg.event, UFFD_EVENT_REMOVE | UFFD_EVENT_UNMAP) {
@@ -1451,56 +1456,51 @@ impl UffdEventDispatcher {
                 }
             };
 
-            match resolve_fault_in_context(ctx, ops, fault.addr) {
-                Ok(_) => {}
-                Err(UffdError::ProcessExited) => return DispatchStep::Exit,
+            let event = match resolve_fault_in_context(ctx, ops, fault.addr) {
+                Ok(_) => UffdFaultEvent::Resolved,
+                Err(UffdError::ProcessExited) => UffdFaultEvent::ProcessExited,
                 Err(UffdError::RetryPendingEvents) => {
-                    let control_events = match self.drain_available(&mut read_msg, ctx, shutdown) {
-                        DrainOutcome::Exit => return DispatchStep::Exit,
-                        DrainOutcome::Drained { control_events } => control_events,
-                    };
-
-                    fault.total_retries = fault.total_retries.saturating_add(1);
-                    if control_events > 0 {
-                        // A blocking UFFD_EVENT_REMOVE / UFFD_EVENT_UNMAP was
-                        // consumed and applied to bitmaps/removed_bitmaps; reset
-                        // idle retries and immediately re-resolve against the
-                        // updated state.
-                        fault.idle_retries = 0;
-                        if fault.total_retries <= MAX_EAGAIN_TOTAL_RETRIES {
-                            self.pending_faults.push_front(fault);
-                            continue;
-                        }
-                    } else {
-                        fault.idle_retries = fault.idle_retries.saturating_add(1);
-                        if fault.idle_retries <= MAX_EAGAIN_IDLE_RETRIES
-                            && fault.total_retries <= MAX_EAGAIN_TOTAL_RETRIES
-                        {
-                            self.pending_faults.push_front(fault);
-                            return DispatchStep::WaitForEvents;
-                        }
+                    let control_events_drained =
+                        match self.drain_available(&mut read_msg, ctx, shutdown) {
+                            DrainOutcome::Exit => return DispatchStep::Exit,
+                            DrainOutcome::Drained { control_events } => control_events,
+                        };
+                    UffdFaultEvent::RetryPendingEvents {
+                        control_events_drained,
                     }
+                }
+                Err(UffdError::Io(ref err)) => UffdFaultEvent::IoError {
+                    transient: is_transient_io_error(err),
+                },
+                Err(_) => UffdFaultEvent::UnrecoverableError,
+            };
 
-                    ctx.stats.faults_total.fetch_add(1, Ordering::Relaxed);
-                    ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
-                    // Fail fast and close the UFFD descriptor rather than silently
-                    // dropping the fault and wedging the guest vCPU forever.
-                    return DispatchStep::Exit;
-                }
-                Err(UffdError::Io(ref err))
-                    if is_transient_io_error(err)
-                        && fault.io_retries < MAX_TRANSIENT_IO_RETRIES =>
-                {
-                    fault.io_retries = fault.io_retries.saturating_add(1);
-                    self.pending_faults.push_front(fault);
-                    return DispatchStep::WaitForEvents;
-                }
-                Err(_) => {
-                    // Unrecoverable fault error (permanent I/O failure, exhausted
-                    // transient retries, unmapped address): terminate the UFFD
-                    // dispatcher so closing the fd wakes/fails the guest instead
-                    // of silently hanging vCPUs forever.
-                    return DispatchStep::Exit;
+            let Ok(outcome) = UffdFaultFsm::step(&fault.fsm, &event) else {
+                return DispatchStep::Exit;
+            };
+            mabox_core::invariant!(
+                UffdFaultFsm::check_invariants(&outcome.state).is_ok(),
+                "uffd fault FSM violated retry/abort invariants"
+            );
+            fault.fsm = outcome.state;
+            for effect in outcome.effects {
+                match effect {
+                    UffdFaultEffect::CompleteFault => {}
+                    UffdFaultEffect::RequeueFrontAndContinue => {
+                        self.pending_faults.push_front(fault);
+                    }
+                    UffdFaultEffect::RequeueFrontAndWait => {
+                        self.pending_faults.push_front(fault);
+                        return DispatchStep::WaitForEvents;
+                    }
+                    UffdFaultEffect::RecordExhaustedAndExit => {
+                        ctx.stats.faults_total.fetch_add(1, Ordering::Relaxed);
+                        ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
+                        // Fail fast and close the UFFD descriptor rather than silently
+                        // dropping the fault and wedging the guest vCPU forever.
+                        return DispatchStep::Exit;
+                    }
+                    UffdFaultEffect::ExitDispatcher => return DispatchStep::Exit,
                 }
             }
         }

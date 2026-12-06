@@ -66,9 +66,7 @@ use crate::{
     validate_api_key_record, validate_checkpoint_id, validate_template_id,
 };
 
-const IDEM_PENDING: u8 = 0;
-const IDEM_COMMITTED: u8 = 1;
-const IDEM_ABORTED: u8 = 2;
+use mabox_core::fsm::sandbox::{IdemSlotEffect, IdemSlotEvent, IdemSlotFsm, IdemSlotState};
 
 const SYNC_PENDING: u8 = 0;
 const SYNC_OK: u8 = 1;
@@ -152,7 +150,7 @@ impl IdemSlot {
         Self {
             order,
             op_id,
-            state: AtomicU8::new(IDEM_PENDING),
+            state: AtomicU8::new(IdemSlotState::Pending.as_u8()),
         }
     }
 
@@ -160,15 +158,19 @@ impl IdemSlot {
         Self {
             order,
             op_id,
-            state: AtomicU8::new(IDEM_COMMITTED),
+            state: AtomicU8::new(IdemSlotState::Committed.as_u8()),
         }
     }
 
-    fn wait_until_settled(&self) -> u8 {
+    fn load_state(&self) -> IdemSlotState {
+        IdemSlotState::from_u8(self.state.load(Ordering::Acquire))
+    }
+
+    fn wait_until_settled(&self) -> IdemSlotState {
         let mut spins = 0_u32;
         loop {
-            let state = self.state.load(Ordering::Acquire);
-            if state != IDEM_PENDING {
+            let state = self.load_state();
+            if state.is_settled() {
                 return state;
             }
             if spins < 64 {
@@ -185,7 +187,7 @@ struct IdemGuard<'a> {
     store: &'a LsmStore,
     key: &'a (String, String),
     slot: &'a Arc<IdemSlot>,
-    armed: bool,
+    fsm: IdemSlotState,
 }
 
 impl<'a> IdemGuard<'a> {
@@ -194,20 +196,25 @@ impl<'a> IdemGuard<'a> {
             store,
             key,
             slot,
-            armed: true,
+            fsm: IdemSlotState::Pending,
         }
     }
 
     fn commit(mut self) {
-        self.armed = false;
-        self.slot.state.store(IDEM_COMMITTED, Ordering::Release);
+        let (next, effect) = IdemSlotFsm::transition(self.fsm, IdemSlotEvent::Commit);
+        self.fsm = next;
+        if effect == Some(IdemSlotEffect::PublishCommitted) {
+            self.slot.state.store(next.as_u8(), Ordering::Release);
+        }
     }
 }
 
 impl Drop for IdemGuard<'_> {
     fn drop(&mut self) {
-        if self.armed {
-            self.store.abort_idem(self.key, self.slot);
+        let (next, effect) = IdemSlotFsm::transition(self.fsm, IdemSlotEvent::DropGuard);
+        self.fsm = next;
+        if effect == Some(IdemSlotEffect::RemoveAndPublishAborted) {
+            self.store.abort_idem(self.key, self.slot, next);
         }
     }
 }
@@ -1575,7 +1582,7 @@ impl LsmStore {
             .pin()
             .get(&(tenant.to_owned(), idempotency_key.to_owned()))?
             .clone();
-        if slot.wait_until_settled() != IDEM_COMMITTED {
+        if slot.wait_until_settled() != IdemSlotState::Committed {
             return None;
         }
         self.inner
@@ -1625,7 +1632,7 @@ impl LsmStore {
             .idempotency
             .pin()
             .iter()
-            .filter(|(_, slot)| slot.state.load(Ordering::Acquire) == IDEM_COMMITTED)
+            .filter(|(_, slot)| slot.load_state() == IdemSlotState::Committed)
             .map(|((tenant, key), slot)| {
                 (
                     slot.order,
@@ -2536,7 +2543,7 @@ impl LsmStore {
         );
         loop {
             if let Some(existing) = self.inner.idempotency.pin().get(&idem_key).cloned() {
-                if existing.wait_until_settled() == IDEM_ABORTED {
+                if existing.wait_until_settled() == IdemSlotState::Aborted {
                     continue;
                 }
                 let operation = self
@@ -2569,7 +2576,7 @@ impl LsmStore {
             if let Err(occupied) = idem_g.try_insert(idem_key.clone(), Arc::clone(&slot)) {
                 let existing = Arc::clone(occupied.current);
                 drop(idem_g);
-                if existing.wait_until_settled() == IDEM_ABORTED {
+                if existing.wait_until_settled() == IdemSlotState::Aborted {
                     continue;
                 }
                 continue;
@@ -2777,7 +2784,7 @@ impl LsmStore {
         let idem_key = (key.tenant.clone(), idempotency_key.0.clone());
         loop {
             if let Some(existing) = self.inner.idempotency.pin().get(&idem_key).cloned() {
-                if existing.wait_until_settled() == IDEM_ABORTED {
+                if existing.wait_until_settled() == IdemSlotState::Aborted {
                     continue;
                 }
                 let operation = self
@@ -3155,7 +3162,7 @@ impl LsmStore {
         let idem_key = (key.tenant.clone(), idempotency_key.0.clone());
         loop {
             if let Some(existing) = self.inner.idempotency.pin().get(&idem_key).cloned() {
-                if existing.wait_until_settled() == IDEM_ABORTED {
+                if existing.wait_until_settled() == IdemSlotState::Aborted {
                     continue;
                 }
                 let operation = self
@@ -3658,7 +3665,7 @@ impl LsmStore {
         let idem_key = (key.tenant.clone(), idempotency_key.0.clone());
         loop {
             if let Some(existing) = self.inner.idempotency.pin().get(&idem_key).cloned() {
-                if existing.wait_until_settled() == IDEM_ABORTED {
+                if existing.wait_until_settled() == IdemSlotState::Aborted {
                     continue;
                 }
                 let operation = self
@@ -4138,7 +4145,7 @@ impl LsmStore {
         let idem_key = (child.tenant.clone(), idempotency_key.0.clone());
         loop {
             if let Some(existing) = self.inner.idempotency.pin().get(&idem_key).cloned() {
-                if existing.wait_until_settled() == IDEM_ABORTED {
+                if existing.wait_until_settled() == IdemSlotState::Aborted {
                     continue;
                 }
                 let operation = self
@@ -5842,7 +5849,7 @@ impl LsmStore {
                 let aged_idem: Vec<(String, String)> = idem_g
                     .iter()
                     .filter(|(_, slot)| {
-                        slot.state.load(Ordering::Acquire) == IDEM_COMMITTED
+                        slot.load_state() == IdemSlotState::Committed
                             && op_set.contains(&slot.op_id)
                     })
                     .map(|(k, _)| k.clone())
@@ -5926,13 +5933,13 @@ impl LsmStore {
         Ok(updates)
     }
 
-    fn abort_idem(&self, key: &(String, String), slot: &Arc<IdemSlot>) {
+    fn abort_idem(&self, key: &(String, String), slot: &Arc<IdemSlot>, aborted: IdemSlotState) {
         let _ = self
             .inner
             .idempotency
             .pin()
             .remove_if(key, |_, current| Arc::ptr_eq(current, slot));
-        slot.state.store(IDEM_ABORTED, Ordering::Release);
+        slot.state.store(aborted.as_u8(), Ordering::Release);
     }
 
     fn revert_sandbox(

@@ -12,6 +12,11 @@
 use std::collections::BTreeSet;
 use std::path::{Component, Path};
 
+use mabox_core::fsm::PureStateMachine;
+use mabox_core::fsm::workspace::{
+    PatchHunkEffect, PatchHunkError, PatchHunkEvent, PatchHunkFsm, PatchHunkState,
+    classify_hunk_line,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::WorkspaceError;
@@ -76,9 +81,7 @@ pub fn validate_patch(
     let mut current_rename_to: Option<String> = None;
     let mut saw_plus = false;
     let mut saw_hunk = false;
-    let mut in_hunk = false;
-    let mut old_rem: usize = 0;
-    let mut new_rem: usize = 0;
+    let mut hunk_fsm = PatchHunkState::outside();
     let mut seen_files: BTreeSet<String> = BTreeSet::new();
 
     let flush_file = |summary: &mut PatchSummary,
@@ -115,49 +118,49 @@ pub fn validate_patch(
     for raw_line in text.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
 
-        if in_hunk {
-            if line.starts_with('\\') {
-                // `\ No newline at end of file` marker does not consume hunk counts.
-                continue;
-            }
-            if let Some(added) = line.strip_prefix('+') {
-                if new_rem == 0 {
-                    return Err(WorkspaceError::UnsafePatch(format!(
+        if hunk_fsm.in_hunk {
+            let ev = classify_hunk_line(line);
+            let (next_hunk, effect) = PatchHunkFsm::transition(hunk_fsm, ev).map_err(|err| {
+                match err {
+                    PatchHunkError::UnexpectedAddedLine => WorkspaceError::UnsafePatch(format!(
                         "unexpected `+` line past declared hunk bounds: `{line}`"
-                    )));
-                }
-                new_rem -= 1;
-                summary.insertions += 1;
-                if current_is_symlink {
-                    let link_path = current_new
-                        .as_deref()
-                        .or(current_old.as_deref())
-                        .unwrap_or("<unknown>");
-                    validate_symlink_target_with_hide_paths(link_path, added, hide_paths)?;
-                }
-            } else if line.starts_with('-') {
-                if old_rem == 0 {
-                    return Err(WorkspaceError::UnsafePatch(format!(
+                    )),
+                    PatchHunkError::UnexpectedDeletedLine => WorkspaceError::UnsafePatch(format!(
                         "unexpected `-` line past declared hunk bounds: `{line}`"
-                    )));
-                }
-                old_rem -= 1;
-                summary.deletions += 1;
-            } else if line.starts_with(' ') || line.is_empty() {
-                if old_rem == 0 || new_rem == 0 {
-                    return Err(WorkspaceError::UnsafePatch(
+                    )),
+                    PatchHunkError::UnexpectedContextLine => WorkspaceError::UnsafePatch(
                         "unexpected context line past declared hunk bounds".to_owned(),
-                    ));
+                    ),
+                    PatchHunkError::MalformedLineInHunk { old_rem, new_rem } => {
+                        WorkspaceError::UnsafePatch(format!(
+                            "malformed line inside unfinished hunk (old_rem={old_rem}, new_rem={new_rem}): `{line}`"
+                        ))
+                    }
+                    other => WorkspaceError::UnsafePatch(format!(
+                        "invalid patch hunk transition: {other:?}"
+                    )),
                 }
-                old_rem -= 1;
-                new_rem -= 1;
-            } else {
-                return Err(WorkspaceError::UnsafePatch(format!(
-                    "malformed line inside unfinished hunk (old_rem={old_rem}, new_rem={new_rem}): `{line}`"
-                )));
-            }
-            if old_rem == 0 && new_rem == 0 {
-                in_hunk = false;
+            })?;
+            mabox_core::invariant!(
+                PatchHunkFsm::check_invariants(&next_hunk).is_ok(),
+                "patch hunk FSM invariant violated"
+            );
+            hunk_fsm = next_hunk;
+            match effect {
+                Some(PatchHunkEffect::RecordInsertion) => {
+                    summary.insertions += 1;
+                    if current_is_symlink && let Some(added) = line.strip_prefix('+') {
+                        let link_path = current_new
+                            .as_deref()
+                            .or(current_old.as_deref())
+                            .unwrap_or("<unknown>");
+                        validate_symlink_target_with_hide_paths(link_path, added, hide_paths)?;
+                    }
+                }
+                Some(PatchHunkEffect::RecordDeletion) => {
+                    summary.deletions += 1;
+                }
+                None => {}
             }
             continue;
         }
@@ -263,9 +266,16 @@ pub fn validate_patch(
         }
         if line.starts_with("@@ ") {
             let (old_len, new_len) = parse_hunk_header_counts(line)?;
-            old_rem = old_len;
-            new_rem = new_len;
-            in_hunk = old_rem > 0 || new_rem > 0;
+            let (next_hunk, _) =
+                PatchHunkFsm::transition(hunk_fsm, PatchHunkEvent::EnterHunk { old_len, new_len })
+                    .map_err(|err| {
+                        WorkspaceError::UnsafePatch(format!("invalid hunk header: {err:?}"))
+                    })?;
+            mabox_core::invariant!(
+                PatchHunkFsm::check_invariants(&next_hunk).is_ok(),
+                "patch hunk FSM invariant violated on EnterHunk"
+            );
+            hunk_fsm = next_hunk;
             saw_hunk = true;
             continue;
         }
@@ -275,13 +285,17 @@ pub fn validate_patch(
                     "binary patch for symlink mode 120000 is not permitted".to_owned(),
                 ));
             }
-            in_hunk = false;
-            old_rem = 0;
-            new_rem = 0;
+            let (next_hunk, _) =
+                PatchHunkFsm::transition(hunk_fsm, PatchHunkEvent::ResetForBinaryPatch).map_err(
+                    |err| WorkspaceError::UnsafePatch(format!("invalid binary patch: {err:?}")),
+                )?;
+            hunk_fsm = next_hunk;
         }
     }
 
-    if in_hunk {
+    if let Err(PatchHunkError::TruncatedHunk { old_rem, new_rem }) =
+        PatchHunkFsm::transition(hunk_fsm, PatchHunkEvent::EndOfPatch)
+    {
         return Err(WorkspaceError::UnsafePatch(format!(
             "truncated hunk at end of patch (old_rem={old_rem}, new_rem={new_rem})"
         )));

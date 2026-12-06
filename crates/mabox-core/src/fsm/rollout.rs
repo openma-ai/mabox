@@ -552,17 +552,164 @@ impl PureStateMachine for RolloutFsm {
     }
 }
 
+/// Grace-window classification of an unregistered booting cloud VM
+/// (`RolloutAutoscalerNodeDrain.tla` `StuckBootingVmEventuallyReaped`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum BootingVmGrace {
+    /// Still within boot grace; counts as in-flight booting spare capacity.
+    Booting,
+    /// Exceeded boot grace without registering a heartbeat; excluded from
+    /// phantom spare capacity and eligible for reaping.
+    StuckPastGrace,
+}
+
+/// Evaluates whether an unregistered cloud worker VM is still within boot grace
+/// or stuck past `boot_grace_ms`. Uses `created_unix_ms` when non-zero, falling
+/// back to the autoscaler's persisted `first_seen_ms`.
+#[must_use]
+pub const fn evaluate_booting_vm_grace(
+    created_unix_ms: u64,
+    first_seen_ms: u64,
+    now_unix_ms: u64,
+    boot_grace_ms: u64,
+) -> BootingVmGrace {
+    let boot_started_ms = if created_unix_ms > 0 {
+        created_unix_ms
+    } else {
+        first_seen_ms
+    };
+    if now_unix_ms.saturating_sub(boot_started_ms) >= boot_grace_ms {
+        BootingVmGrace::StuckPastGrace
+    } else {
+        BootingVmGrace::Booting
+    }
+}
+
+/// Action to take on a worker instance's persisted `idle_since_ms` timestamp.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum IdleTimerAction {
+    /// Initialize `idle_since_ms` to `now` if absent, or keep the existing timestamp.
+    StartOrKeep,
+    /// Preserve an existing first-seen timestamp without starting a new idle timer.
+    KeepExistingOnly,
+    /// Clear the idle timer (registered node is busy or immediately drained).
+    Clear,
+}
+
+/// Scale-down classification for one worker instance during an autoscaler tick
+/// (`NoPrematureNodeDeletion`, `StuckBootingVmEventuallyReaped`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum AutoscalerNodeScaleDownDecision {
+    /// Node must not be terminated on this tick.
+    NotEligible,
+    /// Empty `Drained` node (ADR-012) eligible for immediate Track-B retirement.
+    ImmediatelyDrained,
+    /// Unregistered booting VM stuck past boot grace; eligible for reaping.
+    StuckBootingReap,
+    /// Empty node that satisfied boot grace and continuous idle cooldown.
+    IdleCooldownReady,
+}
+
+/// Pure inputs describing one worker VM instance for scale-down evaluation.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AutoscalerNodeScaleDownInput {
+    pub is_booting: bool,
+    pub is_stuck_booting: bool,
+    pub is_drained_and_empty: bool,
+    pub is_protected: bool,
+    pub active_sandboxes: u64,
+    pub pending_demand: bool,
+    pub scaling_up: bool,
+    pub trigger_rebalance: bool,
+    pub blocks_consolidation: bool,
+    pub is_preempting: bool,
+    pub idle_elapsed_ms: u64,
+    pub required_cooldown_ms: u64,
+    pub boot_grace_satisfied: bool,
+}
+
+/// Combined scale-down classification and idle-timer mutation for one node.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AutoscalerNodeScaleDownOutcome {
+    pub decision: AutoscalerNodeScaleDownDecision,
+    pub timer: IdleTimerAction,
+}
+
+/// Pure Sans-I/O evaluator deciding whether a worker instance may be terminated
+/// as `Drained`, reaped as stuck-booting, or scaled down after idle cooldown,
+/// and whether its `idle_since_ms` timer must be preserved or cleared.
+#[must_use]
+pub const fn evaluate_node_scale_down(
+    input: AutoscalerNodeScaleDownInput,
+) -> AutoscalerNodeScaleDownOutcome {
+    if input.is_drained_and_empty && !input.is_protected {
+        return AutoscalerNodeScaleDownOutcome {
+            decision: AutoscalerNodeScaleDownDecision::ImmediatelyDrained,
+            timer: IdleTimerAction::Clear,
+        };
+    }
+    if input.is_booting && input.is_stuck_booting {
+        let should_reap = !input.is_protected
+            && (input.pending_demand
+                || input.scaling_up
+                || input.idle_elapsed_ms >= input.required_cooldown_ms);
+        return AutoscalerNodeScaleDownOutcome {
+            decision: if should_reap {
+                AutoscalerNodeScaleDownDecision::StuckBootingReap
+            } else {
+                AutoscalerNodeScaleDownDecision::NotEligible
+            },
+            timer: IdleTimerAction::StartOrKeep,
+        };
+    }
+    if input.active_sandboxes == 0
+        && !input.is_protected
+        && !input.pending_demand
+        && !input.scaling_up
+        && !input.trigger_rebalance
+        && !input.blocks_consolidation
+        && !input.is_preempting
+    {
+        let ready =
+            input.boot_grace_satisfied && input.idle_elapsed_ms >= input.required_cooldown_ms;
+        return AutoscalerNodeScaleDownOutcome {
+            decision: if ready {
+                AutoscalerNodeScaleDownDecision::IdleCooldownReady
+            } else {
+                AutoscalerNodeScaleDownDecision::NotEligible
+            },
+            timer: IdleTimerAction::StartOrKeep,
+        };
+    }
+    // Keep unregistered booting VMs' first-seen timestamp intact across
+    // `pending_demand` / `scaling_up` ticks so a broken VM cannot reset its
+    // own boot-grace clock and deadlock the cluster.
+    let timer = if input.is_booting {
+        IdleTimerAction::KeepExistingOnly
+    } else {
+        IdleTimerAction::Clear
+    };
+    AutoscalerNodeScaleDownOutcome {
+        decision: AutoscalerNodeScaleDownDecision::NotEligible,
+        timer,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
     use super::{
         AutoscalerLeaseError, AutoscalerLeaseEvent, AutoscalerLeaseFsm, AutoscalerLeaseState,
-        PureNodeLifecycle, PureNodeState, PureRolloutNode, RollbackNodeAction, RolloutClusterState,
-        RolloutEffect, RolloutEvent, RolloutFsm, RolloutFsmError, RolloutLifecycleStatus,
+        AutoscalerNodeScaleDownDecision, AutoscalerNodeScaleDownInput,
+        AutoscalerNodeScaleDownOutcome, BootingVmGrace, IdleTimerAction, PureNodeLifecycle,
+        PureNodeState, PureRolloutNode, RollbackNodeAction, RolloutClusterState, RolloutEffect,
+        RolloutEvent, RolloutFsm, RolloutFsmError, RolloutLifecycleStatus,
         can_acquire_autoscaler_lease, can_commit_autoscaler_state, can_create_rollout_on_pool,
         compute_autoscaler_lease_expiry, compute_remaining_wave_drain_budget,
-        evaluate_node_rollback_action, is_sandbox_blocking_node_delete,
+        evaluate_booting_vm_grace, evaluate_node_rollback_action, evaluate_node_scale_down,
+        is_sandbox_blocking_node_delete,
     };
     use crate::SandboxState;
     use crate::fsm::{PureStateMachine, bfs_verify};
@@ -1083,5 +1230,202 @@ mod tests {
         let mut bad_wave_over = drained;
         bad_wave_over.wave_percent = 0;
         assert!(RolloutFsm::check_invariants(&bad_wave_over).is_err());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn autoscaler_booting_grace_and_node_scale_down_cover_all_boundaries() {
+        // created_unix_ms > 0 takes precedence over first_seen_ms.
+        assert_eq!(
+            evaluate_booting_vm_grace(1_000, 999_999, 60_999, 60_000),
+            BootingVmGrace::Booting
+        );
+        assert_eq!(
+            evaluate_booting_vm_grace(1_000, 999_999, 61_000, 60_000),
+            BootingVmGrace::StuckPastGrace
+        );
+        // created_unix_ms == 0 falls back to first_seen_ms.
+        assert_eq!(
+            evaluate_booting_vm_grace(0, 5_000, 64_999, 60_000),
+            BootingVmGrace::Booting
+        );
+        assert_eq!(
+            evaluate_booting_vm_grace(0, 5_000, 65_000, 60_000),
+            BootingVmGrace::StuckPastGrace
+        );
+
+        let base = AutoscalerNodeScaleDownInput {
+            is_booting: false,
+            is_stuck_booting: false,
+            is_drained_and_empty: false,
+            is_protected: false,
+            active_sandboxes: 0,
+            pending_demand: false,
+            scaling_up: false,
+            trigger_rebalance: false,
+            blocks_consolidation: false,
+            is_preempting: false,
+            idle_elapsed_ms: 300_000,
+            required_cooldown_ms: 300_000,
+            boot_grace_satisfied: true,
+        };
+
+        // 1. Drained & empty & unprotected -> ImmediatelyDrained + Clear.
+        let drained = evaluate_node_scale_down(AutoscalerNodeScaleDownInput {
+            is_drained_and_empty: true,
+            ..base
+        });
+        assert_eq!(
+            drained,
+            AutoscalerNodeScaleDownOutcome {
+                decision: AutoscalerNodeScaleDownDecision::ImmediatelyDrained,
+                timer: IdleTimerAction::Clear,
+            }
+        );
+        // Protected drained node is NOT immediately drained and clears idle timer.
+        let protected_drained = evaluate_node_scale_down(AutoscalerNodeScaleDownInput {
+            is_drained_and_empty: true,
+            is_protected: true,
+            ..base
+        });
+        assert_eq!(
+            protected_drained,
+            AutoscalerNodeScaleDownOutcome {
+                decision: AutoscalerNodeScaleDownDecision::NotEligible,
+                timer: IdleTimerAction::Clear,
+            }
+        );
+
+        // 2. Stuck booting VM: reaps when pending_demand, scaling_up, or cooldown met;
+        //    never reaps when protected; always preserves timer.
+        let stuck_base = AutoscalerNodeScaleDownInput {
+            is_booting: true,
+            is_stuck_booting: true,
+            idle_elapsed_ms: 0,
+            ..base
+        };
+        assert_eq!(
+            evaluate_node_scale_down(stuck_base),
+            AutoscalerNodeScaleDownOutcome {
+                decision: AutoscalerNodeScaleDownDecision::NotEligible,
+                timer: IdleTimerAction::StartOrKeep,
+            }
+        );
+        assert_eq!(
+            evaluate_node_scale_down(AutoscalerNodeScaleDownInput {
+                pending_demand: true,
+                ..stuck_base
+            })
+            .decision,
+            AutoscalerNodeScaleDownDecision::StuckBootingReap
+        );
+        assert_eq!(
+            evaluate_node_scale_down(AutoscalerNodeScaleDownInput {
+                scaling_up: true,
+                ..stuck_base
+            })
+            .decision,
+            AutoscalerNodeScaleDownDecision::StuckBootingReap
+        );
+        assert_eq!(
+            evaluate_node_scale_down(AutoscalerNodeScaleDownInput {
+                idle_elapsed_ms: 299_999,
+                ..stuck_base
+            })
+            .decision,
+            AutoscalerNodeScaleDownDecision::NotEligible
+        );
+        assert_eq!(
+            evaluate_node_scale_down(AutoscalerNodeScaleDownInput {
+                idle_elapsed_ms: 300_000,
+                ..stuck_base
+            })
+            .decision,
+            AutoscalerNodeScaleDownDecision::StuckBootingReap
+        );
+        assert_eq!(
+            evaluate_node_scale_down(AutoscalerNodeScaleDownInput {
+                pending_demand: true,
+                is_protected: true,
+                ..stuck_base
+            })
+            .decision,
+            AutoscalerNodeScaleDownDecision::NotEligible
+        );
+
+        // 3. Idle cooldown path & every single blocker.
+        assert_eq!(
+            evaluate_node_scale_down(base),
+            AutoscalerNodeScaleDownOutcome {
+                decision: AutoscalerNodeScaleDownDecision::IdleCooldownReady,
+                timer: IdleTimerAction::StartOrKeep,
+            }
+        );
+        assert_eq!(
+            evaluate_node_scale_down(AutoscalerNodeScaleDownInput {
+                idle_elapsed_ms: 299_999,
+                ..base
+            }),
+            AutoscalerNodeScaleDownOutcome {
+                decision: AutoscalerNodeScaleDownDecision::NotEligible,
+                timer: IdleTimerAction::StartOrKeep,
+            }
+        );
+        assert_eq!(
+            evaluate_node_scale_down(AutoscalerNodeScaleDownInput {
+                boot_grace_satisfied: false,
+                ..base
+            }),
+            AutoscalerNodeScaleDownOutcome {
+                decision: AutoscalerNodeScaleDownDecision::NotEligible,
+                timer: IdleTimerAction::StartOrKeep,
+            }
+        );
+        for blocked in [
+            AutoscalerNodeScaleDownInput {
+                active_sandboxes: 1,
+                ..base
+            },
+            AutoscalerNodeScaleDownInput {
+                pending_demand: true,
+                ..base
+            },
+            AutoscalerNodeScaleDownInput {
+                scaling_up: true,
+                ..base
+            },
+            AutoscalerNodeScaleDownInput {
+                trigger_rebalance: true,
+                ..base
+            },
+            AutoscalerNodeScaleDownInput {
+                blocks_consolidation: true,
+                ..base
+            },
+            AutoscalerNodeScaleDownInput {
+                is_preempting: true,
+                ..base
+            },
+        ] {
+            assert_eq!(
+                evaluate_node_scale_down(blocked),
+                AutoscalerNodeScaleDownOutcome {
+                    decision: AutoscalerNodeScaleDownDecision::NotEligible,
+                    timer: IdleTimerAction::Clear,
+                }
+            );
+        }
+        // Busy non-stuck booting VM preserves existing first-seen timer (KeepExistingOnly).
+        assert_eq!(
+            evaluate_node_scale_down(AutoscalerNodeScaleDownInput {
+                is_booting: true,
+                pending_demand: true,
+                ..base
+            }),
+            AutoscalerNodeScaleDownOutcome {
+                decision: AutoscalerNodeScaleDownDecision::NotEligible,
+                timer: IdleTimerAction::KeepExistingOnly,
+            }
+        );
     }
 }

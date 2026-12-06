@@ -232,6 +232,9 @@ mutants() {
         --file crates/mabox-core/src/fsm/vfs.rs \
         --file crates/mabox-core/src/fsm/rollout.rs \
         --file crates/mabox-core/src/fsm/sandbox.rs \
+        --file crates/mabox-core/src/fsm/service.rs \
+        --file crates/mabox-core/src/fsm/ublk_uffd.rs \
+        --file crates/mabox-core/src/fsm/workspace.rs \
         --output target/mutants-core \
         -- --locked
 }

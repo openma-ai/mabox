@@ -48,6 +48,7 @@ REQUIRED_ENV_FIELDS = (
 VALID_PROFILES = {"production", "exploratory"}
 VALID_VIRTUALIZATION = {"l0_bare_metal", "l1_nested_kvm"}
 VALID_OBJECT_STORES = {"s3", "gcs", "local", "mixed_none"}
+VALID_CLIENT_NETWORK_ORIGINS = {"public_internet", "vpc_internal"}
 
 
 def validate_result_dict(data: dict[str, Any], label: str) -> list[str]:
@@ -82,6 +83,11 @@ def validate_result_dict(data: dict[str, Any], label: str) -> list[str]:
         if env.get("object_store_provider") not in VALID_OBJECT_STORES:
             errors.append(
                 f"{label}: environment.object_store_provider must be one of {sorted(VALID_OBJECT_STORES)}"
+            )
+        client_origin = env.get("client_network_origin")
+        if client_origin is not None and client_origin not in VALID_CLIENT_NETWORK_ORIGINS:
+            errors.append(
+                f"{label}: environment.client_network_origin must be one of {sorted(VALID_CLIENT_NETWORK_ORIGINS)}"
             )
 
     checks = data.get("production_checks")

@@ -595,6 +595,7 @@ struct IsolateEntry {
     child: Child,
     proxy_handle: Option<ProxyServerHandle>,
     pinned_cpus: Option<PinnedEngineCpus>,
+    egress_fenced: bool,
     started_unix_ms: u64,
     request_count: Arc<AtomicU64>,
     active_cpu_ms: Arc<AtomicU64>,
@@ -1374,6 +1375,7 @@ impl RuntimeControl for IsolateRuntime {
                     child,
                     proxy_handle,
                     pinned_cpus,
+                    egress_fenced: false,
                     started_unix_ms,
                     request_count: Arc::new(AtomicU64::new(0)),
                     active_cpu_ms: Arc::new(AtomicU64::new(0)),
@@ -1427,6 +1429,9 @@ impl RuntimeControl for IsolateRuntime {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(id.as_str())
             .ok_or_else(|| IsolateRuntimeError::SandboxNotFound(id.as_str().to_owned()))?;
+        if let Some(handle) = entry.proxy_handle.as_ref() {
+            handle.fence();
+        }
         let _ = entry.child.kill();
         let _ = entry.child.wait();
         if let Some(mut handle) = entry.proxy_handle.take() {
@@ -1435,6 +1440,34 @@ impl RuntimeControl for IsolateRuntime {
         drop(entry.pinned_cpus.take());
         let _ = fs::remove_dir_all(&entry.work_dir);
         Ok(())
+    }
+
+    fn fence_egress(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
+        let mut guard = self
+            .sandboxes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = guard.get_mut(id.as_str()) {
+            if let Some(handle) = entry.proxy_handle.as_ref() {
+                handle.fence();
+            }
+            entry.egress_fenced = true;
+        }
+        Ok(())
+    }
+
+    fn is_egress_fenced(&self, id: &SandboxId) -> bool {
+        self.sandboxes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id.as_str())
+            .is_some_and(|entry| {
+                entry.egress_fenced
+                    || entry
+                        .proxy_handle
+                        .as_ref()
+                        .is_some_and(ProxyServerHandle::is_fenced)
+            })
     }
 }
 

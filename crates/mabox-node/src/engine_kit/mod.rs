@@ -42,7 +42,8 @@ use mabox_storage::{Digest, LayerStore};
 
 pub use async_cas::{AsyncCasStats, AsyncCasWriteback, PendingEngineUpload};
 pub use net_pool::{
-    VethPoolBackend, VethPoolConfig, VethSlotAttachment, VethSlotPool, VethSlotPoolStats,
+    EGRESS_FENCED_MARKER_FILENAME, VethPoolBackend, VethPoolConfig, VethSlotAttachment,
+    VethSlotPool, VethSlotPoolStats, parse_orphan_veth_slot_ids,
 };
 pub use oci_rootfs::{
     UpperdirSnapshotManifest, attach_lazy_oci_vfs_lowerdir, clone_tree_cow,
@@ -227,6 +228,40 @@ impl EnginePlatform {
         if let Some(pool) = &self.net_pool {
             pool.release(attachment);
         }
+    }
+
+    /// Immediately fences a sandbox's L2/L3 `veth` egress channel (brings
+    /// `<host_veth>` `DOWN`, flushes slot `conntrack`, writes `egress-fenced`
+    /// marker — PR #68).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if the underlying interface state transition fails.
+    pub fn fence_network(
+        &self,
+        attachment: &VethSlotAttachment,
+        bundle_dir: &Path,
+    ) -> Result<(), String> {
+        if let Some(pool) = &self.net_pool {
+            pool.fence_slot(attachment, bundle_dir)?;
+        }
+        Ok(())
+    }
+
+    /// Lifts a previous [`Self::fence_network`] on live same-node `resume`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if restoring the host interface fails.
+    pub fn unfence_network(
+        &self,
+        attachment: &VethSlotAttachment,
+        bundle_dir: &Path,
+    ) -> Result<(), String> {
+        if let Some(pool) = &self.net_pool {
+            pool.unfence_slot(attachment, bundle_dir)?;
+        }
+        Ok(())
     }
 
     /// Marks an existing slot index as in-use during Track A hot-upgrade

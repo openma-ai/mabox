@@ -37,6 +37,9 @@ use std::time::Duration;
 use mabox_control::{NetworkAction, NetworkDirection, NetworkPolicy, validate_network_rule};
 use serde::{Deserialize, Serialize};
 
+/// Marker file written in `<bundle_dir>` while a slot's L2/L3 egress is fenced (PR #68).
+pub const EGRESS_FENCED_MARKER_FILENAME: &str = "egress-fenced";
+
 /// Execution backend for [`VethSlotPool`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum VethPoolBackend {
@@ -323,11 +326,57 @@ impl VethSlotPool {
         guard.ready.len() >= target
     }
 
+    /// Returns all slot IDs currently owned by this pool (`in_use`, `ready`,
+    /// and `recycle`) so startup orphan reclaim never deletes live pre-warmed
+    /// or Track A reattached slots (migrating PR #69).
+    #[must_use]
+    pub fn active_slot_ids(&self) -> BTreeSet<u32> {
+        let guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut active = guard.in_use.clone();
+        active.extend(guard.ready.iter().map(|s| s.slot));
+        active.extend(guard.recycle.iter().map(|s| s.slot));
+        active
+    }
+
+    fn pop_healthy_ready_slot(&self) -> Option<PrewarmedSlot> {
+        loop {
+            let candidate = {
+                let mut guard = self
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let popped = guard.ready.pop_front()?;
+                guard.in_use.insert(popped.slot);
+                self.inner.cv.notify_all();
+                popped
+            };
+            if self.inner.config.backend == VethPoolBackend::LinuxSystem
+                && !slot_kernel_healthy(&candidate)
+            {
+                teardown_linux_veth_slot(&candidate);
+                let mut guard = self
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                guard.in_use.remove(&candidate.slot);
+                self.inner.cv.notify_all();
+                continue;
+            }
+            return Some(candidate);
+        }
+    }
+
     /// Acquires one isolated `/30` `(netns, veth)` slot with atomic per-slot
     /// `nftables` rules enforcing `policy` and unconditional cloud IMDS denial.
     ///
-    /// Pops a pre-warmed slot in **O(1)** when available (skipping all `ip`
-    /// syscalls on the hot path); otherwise allocates a fresh slot on demand.
+    /// Pops a pre-warmed healthy slot in **O(1)** when available (skipping all
+    /// `ip` syscalls on the hot path); otherwise allocates a fresh slot on demand.
     ///
     /// # Errors
     ///
@@ -339,26 +388,27 @@ impl VethSlotPool {
         proxy_port: Option<u16>,
         bundle_dir: &Path,
     ) -> Result<VethSlotAttachment, String> {
-        let (slot_entry, from_prewarm) = {
+        let (slot_entry, from_prewarm) = if let Some(ready) = self.pop_healthy_ready_slot() {
             let mut guard = self
                 .inner
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if let Some(ready) = guard.ready.pop_front() {
-                guard.in_use.insert(ready.slot);
-                guard.total_acquired = guard.total_acquired.saturating_add(1);
-                guard.pool_hits = guard.pool_hits.saturating_add(1);
-                self.inner.cv.notify_all();
-                (ready, true)
-            } else {
-                let slot = next_free_slot_locked(&self.inner.config, &guard)?;
-                guard.in_use.insert(slot);
-                guard.total_acquired = guard.total_acquired.saturating_add(1);
-                guard.cold_allocations = guard.cold_allocations.saturating_add(1);
-                let built = build_slot_descriptor(&self.inner.config, slot)?;
-                (built, false)
-            }
+            guard.total_acquired = guard.total_acquired.saturating_add(1);
+            guard.pool_hits = guard.pool_hits.saturating_add(1);
+            (ready, true)
+        } else {
+            let mut guard = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let slot = next_free_slot_locked(&self.inner.config, &guard)?;
+            guard.in_use.insert(slot);
+            guard.total_acquired = guard.total_acquired.saturating_add(1);
+            guard.cold_allocations = guard.cold_allocations.saturating_add(1);
+            let built = build_slot_descriptor(&self.inner.config, slot)?;
+            (built, false)
         };
 
         if !from_prewarm
@@ -445,6 +495,44 @@ impl VethSlotPool {
             guard.recycle.push_back(slot_entry);
             self.inner.cv.notify_all();
         }
+    }
+
+    /// Immediately fences a sandbox's L2/L3 `veth` egress channel prior to
+    /// `pause`, migration, preemption drain, or `destroy` (migrating PR #68):
+    /// brings `<host_veth>` `DOWN` (instant L2 carrier drop severing even
+    /// established TCP flows without mutating the shared `nftables` base table),
+    /// flushes slot `conntrack`, and writes `<bundle_dir>/egress-fenced`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if bringing the Linux host interface down fails.
+    pub fn fence_slot(&self, att: &VethSlotAttachment, bundle_dir: &Path) -> Result<(), String> {
+        if bundle_dir.exists() {
+            let _ = fs::write(
+                bundle_dir.join(EGRESS_FENCED_MARKER_FILENAME),
+                format!("iface={} state=down\n", att.host_veth),
+            );
+        }
+        if self.inner.config.backend == VethPoolBackend::LinuxSystem {
+            let link_res = set_linux_veth_state(&att.host_veth, false);
+            flush_linux_veth_conntrack(att.container_ip);
+            link_res?;
+        }
+        Ok(())
+    }
+
+    /// Lifts a previous [`Self::fence_slot`] on a live same-node `resume`:
+    /// brings `<host_veth>` back `UP` and removes `<bundle_dir>/egress-fenced`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if bringing the Linux host interface up fails.
+    pub fn unfence_slot(&self, att: &VethSlotAttachment, bundle_dir: &Path) -> Result<(), String> {
+        if self.inner.config.backend == VethPoolBackend::LinuxSystem {
+            set_linux_veth_state(&att.host_veth, true)?;
+        }
+        let _ = fs::remove_file(bundle_dir.join(EGRESS_FENCED_MARKER_FILENAME));
+        Ok(())
     }
 
     /// Releases a leased slot, immediately stripping its dynamic `nftables`
@@ -932,12 +1020,99 @@ fn provision_linux_veth_slot(slot: &PrewarmedSlot) -> Result<(), String> {
 }
 
 fn reset_linux_veth_slot(slot: &PrewarmedSlot) -> Result<(), String> {
-    // Re-verify the netns + veth pair is healthy; recreate cleanly if disrupted.
-    if slot.netns_path.exists() && run_ip(&["-n", &slot.netns_name, "link", "show", "eth0"]).is_ok()
+    // Re-verify the netns + veth pair is healthy and ensure host_veth is UP
+    // (restoring carrier if the previous sandbox was egress-fenced before destroy).
+    if slot_kernel_healthy(slot)
+        && run_ip(&["link", "set", &slot.host_veth, "up"]).is_ok()
+        && run_ip(&["-n", &slot.netns_name, "link", "show", "eth0"]).is_ok()
     {
         return Ok(());
     }
     provision_linux_veth_slot(slot)
+}
+
+fn slot_kernel_healthy(slot: &PrewarmedSlot) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let ns_ok = slot.netns_path.exists()
+            || Path::new(&format!("/run/netns/{}", slot.netns_name)).exists();
+        let veth_ok = Path::new(&format!("/sys/class/net/{}", slot.host_veth)).exists();
+        ns_ok && veth_ok
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = slot;
+        true
+    }
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn set_linux_veth_state(host_veth: &str, up: bool) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let state = if up { "up" } else { "down" };
+        run_ip(&["link", "set", host_veth, state])
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (host_veth, up);
+        Ok(())
+    }
+}
+
+fn flush_linux_veth_conntrack(container_ip: Ipv4Addr) {
+    #[cfg(target_os = "linux")]
+    {
+        let ip = container_ip.to_string();
+        for flag in ["-s", "-d"] {
+            let _ = Command::new("conntrack")
+                .args(["-D", flag, &ip])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = container_ip;
+    }
+}
+
+/// Parses orphaned slot IDs for a [`VethPoolConfig`] from observed host netns
+/// names (`mbx_<engine_tag>_<slot>`) and host veth names (`<iface_prefix><slot>h`),
+/// strictly sparing every slot listed in `preserve_slots` (live pre-warmed,
+/// in-use, and Track A reattached slots — migrating PR #69).
+#[must_use]
+pub fn parse_orphan_veth_slot_ids(
+    config: &VethPoolConfig,
+    netns_names: &[String],
+    netdev_names: &[String],
+    preserve_slots: &BTreeSet<u32>,
+) -> Vec<u32> {
+    let ns_prefix = format!("mbx_{}_", config.engine_tag);
+    let dev_prefix = &config.iface_prefix;
+    let mut found = BTreeSet::new();
+    for ns in netns_names {
+        if let Some(raw) = ns.strip_prefix(&ns_prefix)
+            && let Ok(slot) = raw.parse::<u32>()
+            && slot > 0
+            && !preserve_slots.contains(&slot)
+        {
+            found.insert(slot);
+        }
+    }
+    for dev in netdev_names {
+        if let Some(rest) = dev.strip_prefix(dev_prefix)
+            && let Some(raw) = rest.strip_suffix('h')
+            && let Ok(slot) = raw.parse::<u32>()
+            && slot > 0
+            && !preserve_slots.contains(&slot)
+        {
+            found.insert(slot);
+        }
+    }
+    found.into_iter().collect()
 }
 
 fn teardown_linux_veth_slot(slot: &PrewarmedSlot) {
@@ -990,6 +1165,25 @@ mod tests {
 
         assert_eq!(pool.stats().pool_hits, 1);
         assert_eq!(pool.stats().cold_allocations, 0);
+
+        // Egress fencing writes the audit marker and unfence clears it cleanly.
+        pool.fence_slot(&att1, &dir).expect("fence slot");
+        assert!(dir.join(EGRESS_FENCED_MARKER_FILENAME).is_file());
+        pool.unfence_slot(&att1, &dir).expect("unfence slot");
+        assert!(!dir.join(EGRESS_FENCED_MARKER_FILENAME).exists());
+
+        // Startup orphan reclaim preserves live active & pre-warmed slots (PR #69).
+        let active = pool.active_slot_ids();
+        assert!(active.contains(&att1.slot));
+        assert!(active.contains(&10));
+        let mut netns: Vec<String> = active.iter().map(|s| format!("mbx_crun_{s}")).collect();
+        netns.push("mbx_crun_99".to_owned());
+        let mut netdevs: Vec<String> = active.iter().map(|s| format!("mbxc{s}h")).collect();
+        netdevs.push("mbxc99h".to_owned());
+        assert_eq!(
+            parse_orphan_veth_slot_ids(&cfg, &netns, &netdevs, &active),
+            vec![99]
+        );
 
         // Releasing recycles the slot back into the ready pool asynchronously.
         pool.release(&att1);

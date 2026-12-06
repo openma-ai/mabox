@@ -1282,6 +1282,7 @@ impl Drop for CrunExecGuard {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug)]
 struct CrunSandboxEntry {
     bundle_dir: PathBuf,
@@ -1292,6 +1293,7 @@ struct CrunSandboxEntry {
     share_host_network: bool,
     proxy_handle: Option<ProxyServerHandle>,
     pinned_cpus: Option<PinnedEngineCpus>,
+    egress_fenced: bool,
     paused: bool,
     started_unix_ms: u64,
     active_execs: Arc<Mutex<HashMap<String, CrunActiveExec>>>,
@@ -2295,6 +2297,7 @@ impl CrunRuntime {
                     share_host_network: rec.share_host_network,
                     proxy_handle: None,
                     pinned_cpus: None,
+                    egress_fenced: paused,
                     paused,
                     started_unix_ms: rec.started_unix_ms,
                     active_execs: Arc::new(Mutex::new(HashMap::new())),
@@ -3256,6 +3259,7 @@ impl CrunRuntime {
                     share_host_network,
                     proxy_handle,
                     pinned_cpus,
+                    egress_fenced: false,
                     paused: false,
                     started_unix_ms,
                     active_execs: Arc::new(Mutex::new(HashMap::new())),
@@ -3292,6 +3296,8 @@ impl RuntimeControl for CrunRuntime {
 
     fn pause(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
         let id_str = id.as_str();
+        // Fail-closed egress fencing before freezing the container (PR #68).
+        self.fence_egress(id)?;
         self.run_crun("pause", &[id_str.to_owned()])?;
         let volumes = {
             let mut guard = self
@@ -3312,13 +3318,29 @@ impl RuntimeControl for CrunRuntime {
     fn resume(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
         let id_str = id.as_str();
         self.run_crun("resume", &[id_str.to_owned()])?;
-        if let Some(entry) = self
-            .sandboxes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get_mut(id_str)
-        {
-            entry.paused = false;
+        let net_to_unfence = {
+            let mut guard = self
+                .sandboxes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = guard.get_mut(id_str) {
+                entry.paused = false;
+                entry.egress_fenced = false;
+                if let Some(handle) = entry.proxy_handle.as_ref() {
+                    handle.unfence();
+                }
+                entry
+                    .network
+                    .clone()
+                    .map(|att| (att, entry.bundle_dir.clone()))
+            } else {
+                None
+            }
+        };
+        if let Some((att, bundle_dir)) = net_to_unfence {
+            self.platform
+                .unfence_network(&att, &bundle_dir)
+                .map_err(CrunRuntimeError::Config)?;
         }
         Ok(())
     }
@@ -3342,6 +3364,8 @@ impl RuntimeControl for CrunRuntime {
 
     fn destroy(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
         let id_str = id.as_str();
+        // Fail-closed egress fencing before killing the container (PR #68).
+        let _ = self.fence_egress(id);
         let mut entry = self
             .sandboxes
             .lock()
@@ -3367,6 +3391,47 @@ impl RuntimeControl for CrunRuntime {
         }
         let _ = fs::remove_dir_all(&entry.bundle_dir);
         Ok(())
+    }
+
+    fn fence_egress(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
+        let net_to_fence = {
+            let mut guard = self
+                .sandboxes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = guard.get_mut(id.as_str()) {
+                if let Some(handle) = entry.proxy_handle.as_ref() {
+                    handle.fence();
+                }
+                entry.egress_fenced = true;
+                entry
+                    .network
+                    .clone()
+                    .map(|att| (att, entry.bundle_dir.clone()))
+            } else {
+                None
+            }
+        };
+        if let Some((att, bundle_dir)) = net_to_fence {
+            self.platform
+                .fence_network(&att, &bundle_dir)
+                .map_err(CrunRuntimeError::Config)?;
+        }
+        Ok(())
+    }
+
+    fn is_egress_fenced(&self, id: &SandboxId) -> bool {
+        self.sandboxes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id.as_str())
+            .is_some_and(|entry| {
+                entry.egress_fenced
+                    || entry
+                        .proxy_handle
+                        .as_ref()
+                        .is_some_and(ProxyServerHandle::is_fenced)
+            })
     }
 }
 
@@ -4507,6 +4572,23 @@ esac
             cfg_json["linux"]["resources"]["unified"]["memory.high"].as_str(),
             Some("214748364"),
             "AgentDensity preset must set cgroup v2 memory.high to 80% of 256 MiB"
+        );
+
+        // 1b. Fail-closed egress fencing before pause & unfence on resume (PR #68).
+        assert!(!rt_a.is_egress_fenced(&sb1));
+        rt_a.pause(&sb1).expect("pause fences egress");
+        assert!(rt_a.is_egress_fenced(&sb1));
+        assert!(
+            dir.join("work-a/bundles/sb-crun-kit-1")
+                .join(crate::engine_kit::EGRESS_FENCED_MARKER_FILENAME)
+                .is_file()
+        );
+        rt_a.resume(&sb1).expect("resume unfences egress");
+        assert!(!rt_a.is_egress_fenced(&sb1));
+        assert!(
+            !dir.join("work-a/bundles/sb-crun-kit-1")
+                .join(crate::engine_kit::EGRESS_FENCED_MARKER_FILENAME)
+                .exists()
         );
 
         // 2. Portable upperdir Disk-Only Snapshot replicated asynchronously to remote CAS!

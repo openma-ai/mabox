@@ -4722,10 +4722,44 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
     #[test]
     fn macos_slot_coordinator_transfers_evicted_slot_atomically_under_waiter_contention() {
+        use std::io::{BufRead, BufReader, Write as _};
+        use std::os::unix::net::UnixListener;
+
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+            % 1_000_000;
+        let sock_dir =
+            PathBuf::from("/tmp").join(format!("mbx-vz-race-{}-{uniq}", std::process::id()));
+        fs::create_dir_all(&sock_dir).expect("mkdir sock_dir");
+        let ctl_sock = sock_dir.join("victim.ctl");
+        let listener = UnixListener::bind(&ctl_sock).expect("bind mock ctl UDS");
+
+        // Slow UDS `save` reply forces `evictor` to perform eviction I/O while `waiter`
+        // actively contends on the coordinator condvar (non-vacuous Bug #1 repro).
+        let ctl_thread = thread::spawn(move || {
+            for incoming in listener.incoming().take(3) {
+                let Ok(mut stream) = incoming else { break };
+                let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                if line.contains("\"save\"") {
+                    thread::sleep(Duration::from_millis(40));
+                }
+                let _ = stream.write_all(b"{\"ok\":true}\n");
+                let _ = stream.flush();
+                if line.contains("\"stop\"") {
+                    break;
+                }
+            }
+        });
+
         let coord = Arc::new(
-            MacosVmSlotCoordinator::new(1).with_slot_wait_timeout(Duration::from_millis(120)),
+            MacosVmSlotCoordinator::new(1).with_slot_wait_timeout(Duration::from_millis(250)),
         );
         let sb_victim = SandboxId::new("mac-race-victim").expect("victim");
         let sb_evictor = SandboxId::new("mac-race-evictor").expect("evictor");
@@ -4734,28 +4768,38 @@ mod tests {
         assert_eq!(coord.reserve_slot(&sb_victim).expect("slot victim"), None);
         coord.commit_slot(
             &sb_victim,
-            PathBuf::from("/nonexistent/mac-race-victim.ctl"),
-            PathBuf::from("/nonexistent/mac-race-victim.vz"),
+            ctl_sock,
+            sock_dir.join("victim.vz"),
             Arc::new(AtomicBool::new(false)),
             false,
         );
 
-        // Spawn a contending waiter while the evictor triggers eviction of `sb_victim`.
-        // The evictor MUST claim the slot it freed atomically (never returning timeout
-        // after destroying `sb_victim` and never losing `sb_victim` as evicted_victim).
         let c_evictor = Arc::clone(&coord);
         let ev_id = sb_evictor.clone();
         let evictor_handle = thread::spawn(move || c_evictor.reserve_slot(&ev_id));
+
+        // Launch contending waiter while `evictor` is mid-eviction over UDS.
+        thread::sleep(Duration::from_millis(10));
+        let c_waiter = Arc::clone(&coord);
+        let w_id = sb_waiter.clone();
+        let waiter_handle = thread::spawn(move || c_waiter.reserve_slot(&w_id));
+
         let evicted = evictor_handle
             .join()
             .expect("join evictor")
             .expect("evictor must atomically claim freed slot");
+        let waiter_res = waiter_handle.join().expect("join waiter");
+        let _ = ctl_thread.join();
+        let _ = fs::remove_dir_all(&sock_dir);
+
         assert_eq!(evicted, Some(sb_victim));
+        assert!(
+            waiter_res.is_err(),
+            "contending waiter must NOT steal evictor's freed slot"
+        );
         let stats = coord.stats();
         assert_eq!(stats.active_slots, 1);
         assert_eq!(stats.evictions_total, 1);
         assert_eq!(stats.active_sandboxes, vec![sb_evictor.as_str().to_owned()]);
-        // Waiter trying to reserve while evictor is Starting hits timeout cleanly without stealing.
-        assert!(coord.reserve_slot(&sb_waiter).is_err());
     }
 }

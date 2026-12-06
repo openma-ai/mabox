@@ -149,6 +149,7 @@ fn redteam_guest_git_patch_and_dormant_fs_escape_vectors_fail_closed() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[allow(clippy::too_many_lines)]
 fn redteam_linux_kernel_openat2_landlock_and_seccomp_boundaries() {
     use std::process::Command;
 

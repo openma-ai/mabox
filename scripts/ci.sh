@@ -217,6 +217,7 @@ mutants() {
         export PATH="$ROOT_DIR/target/tools/mutants-native/bin:$PATH"
     fi
     require_command cargo-mutants
+    mkdir -p target/mutants-core
     # Use a relative CARGO_TARGET_DIR so each cargo-mutants worker scratch tree
     # compiles into its own isolated target/ directory even if ~/.cargo/config.toml
     # sets a shared build.target-dir.
@@ -236,6 +237,7 @@ mutants_full() {
         export PATH="$ROOT_DIR/target/tools/mutants-native/bin:$PATH"
     fi
     require_command cargo-mutants
+    mkdir -p target/mutants-full
     CARGO_TARGET_DIR=target cargo mutants \
         -j 4 \
         --package mabox-core \

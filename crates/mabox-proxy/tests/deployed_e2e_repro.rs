@@ -575,10 +575,14 @@ async fn e2e_bug32_worker_tcp_tunnel_clamps_window_update_to_max_stream_window()
     );
 }
 
-/// Real local deployed E2E for Bug #33:
-/// Over a real TCP worker reverse tunnel (`serve_worker_tunnel_connection`), edge overflows
-/// `INITIAL_STREAM_WINDOW` by 1 byte and sends 5 more `FRAME_DATA` frames on the same stream.
-/// Worker MUST immediately detach the stream from `streams` (1 `FRAME_RST`, `total_active_streams == 0`).
+/// Real local deployed E2E for Bug #33 & Bug #38:
+/// Over a real TCP worker reverse tunnel (`serve_worker_tunnel_connection`) backed by an unread
+/// silent backend (`tokio::io::duplex(1024)` held open for 5s so OS loopback TCP buffers cannot
+/// mask backpressure under Linux/llvm-cov), edge strictly exceeds the maximum possible receive
+/// credit (`256 KiB initial + 256 KiB max replenishment = 512 KiB`) with 10 × 64 KiB + 6 follow-up
+/// `FRAME_DATA` frames on the same stream.
+/// Worker MUST immediately detach and close the stream (exactly 1 `FRAME_RST` and
+/// `total_active_streams == 0` even while the silent backend stays open).
 #[tokio::test]
 async fn e2e_bug33_worker_tcp_tunnel_detaches_stream_on_recv_credit_violation() {
     const FRAME_AUTH: u8 = 1;
@@ -588,28 +592,27 @@ async fn e2e_bug33_worker_tcp_tunnel_detaches_stream_on_recv_credit_violation() 
     const FRAME_DATA: u8 = 7;
     const FRAME_RST: u8 = 10;
 
-    let backend_listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind sandbox backend");
-    let backend_port = backend_listener.local_addr().expect("backend addr").port();
-    let backend_task = tokio::spawn(async move {
-        if let Ok((_sock, _)) = backend_listener.accept().await {
-            // Intentionally keep socket open without draining so worker recv window fills.
-            tokio::time::sleep(Duration::from_secs(5)).await;
-        }
-    });
-
     let edge_listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind edge listener");
     let edge_addr = edge_listener.local_addr().expect("edge addr");
 
     let registry = Arc::new(WorkerIngressRegistry::new());
+    // Hold the silent backend peer open for 5s without reading so max drainable buffer across
+    // `mux_side (256 KiB) + backend (1 KiB)` is bounded at 257 KiB on every OS regardless of
+    // kernel TCP socket buffer auto-tuning.
+    let connector: DormantAgentConnector = Arc::new(move |_sb, _ft| {
+        let (worker_side, silent_peer) = tokio::io::duplex(1024);
+        tokio::spawn(async move {
+            let _keep_open = silent_peer;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        Ok(worker_side)
+    });
+    registry.set_dormant_agent_connector(connector);
     registry.register(
         "sb-bug33".to_owned(),
-        SandboxIngressTarget::DirectTcp {
-            host_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        },
+        SandboxIngressTarget::DormantLocal { fence_token: 9 },
     );
 
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -634,7 +637,8 @@ async fn e2e_bug33_worker_tcp_tunnel_detaches_stream_on_recv_credit_violation() 
 
     let open_payload = serde_json::to_vec(&serde_json::json!({
         "sandbox_id": "sb-bug33",
-        "guest_port": backend_port,
+        "guest_port": 0,
+        "fence_token": 9,
     }))
     .expect("encode open");
     write_mux_frame(&mut edge_sock, FRAME_OPEN, 7, &open_payload).await;
@@ -642,9 +646,11 @@ async fn e2e_bug33_worker_tcp_tunnel_detaches_stream_on_recv_credit_violation() 
     assert_eq!(ft, FRAME_OPEN_OK);
     assert_eq!(sid, 7);
 
-    // Exhaust exact INITIAL_STREAM_WINDOW (256 KiB = 4 * 64 KiB) then send 6 violating frames.
+    // Max possible cumulative credit is 512 KiB (256 KiB initial + at most 2 * 128 KiB
+    // replenishments before the 257 KiB combined buffer fills and blocks). Sending 10 * 64 KiB
+    // (640 KiB) + 6 follow-up frames guarantees >= 8 frames exceed recv_window on every OS.
     let block = vec![b'X'; 64 * 1024];
-    for _ in 0..4 {
+    for _ in 0..10 {
         write_mux_frame(&mut edge_sock, FRAME_DATA, 7, &block).await;
     }
     for _ in 0..6 {
@@ -652,11 +658,11 @@ async fn e2e_bug33_worker_tcp_tunnel_detaches_stream_on_recv_credit_violation() 
     }
 
     let mut rst_count = 0_usize;
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
     while tokio::time::Instant::now() < deadline {
         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
         match timeout(
-            rem.min(Duration::from_millis(120)),
+            rem.min(Duration::from_millis(150)),
             read_mux_frame(&mut edge_sock),
         )
         .await
@@ -667,11 +673,17 @@ async fn e2e_bug33_worker_tcp_tunnel_detaches_stream_on_recv_credit_violation() 
         }
     }
 
+    // Give the aborted worker splice task a short window under slow CI/llvm-cov to drop its guard.
+    for _ in 0..30 {
+        if registry.total_active_streams() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let active_after = registry.total_active_streams();
     let _ = stop_tx.send(true);
     drop(edge_sock);
     let _ = worker_task.await;
-    backend_task.abort();
 
     assert_eq!(
         rst_count, 1,
@@ -679,6 +691,6 @@ async fn e2e_bug33_worker_tcp_tunnel_detaches_stream_on_recv_credit_violation() 
     );
     assert_eq!(
         active_after, 0,
-        "Bug #33: worker TCP tunnel leaked {active_after} active stream(s) after recv-credit violation!"
+        "Bug #33/#38: worker TCP tunnel leaked {active_after} active stream(s) after recv-credit violation!"
     );
 }

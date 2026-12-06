@@ -66,8 +66,8 @@ smoke() {
 }
 
 scripts() {
-    bash -n scripts/*.sh
-    python3 -m py_compile scripts/*.py
+    bash -n scripts/*.sh deploy/production/*.sh
+    python3 -m py_compile scripts/*.py benchmarks/harness/*.py
 }
 
 helm_chart() {

@@ -6,6 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use mabox_core::fsm::service::{
+    TOKEN_BUCKET_TIME_MASK, TokenBucketState, effective_token_bucket_burst,
+};
 use papaya::HashMap as LockFreeMap;
 use serde::{Deserialize, Serialize};
 
@@ -13,10 +16,6 @@ use crate::{ControlState, SandboxStateWire, TemplateStatus, tenant_allocated_dis
 
 /// Default rolling window for tenant egress bandwidth quotas (24 hours).
 pub const DEFAULT_EGRESS_QUOTA_WINDOW_MS: u64 = 86_400_000;
-
-const SCALE: u64 = 100; // 0.01-token fixed-point resolution
-const MAX_SCALED_TOKENS: u64 = (1_u64 << 24) - 1;
-const TIME_MASK: u64 = (1_u64 << 40) - 1;
 
 /// Configured per-tenant rate limit and resource quota ceilings.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -88,11 +87,7 @@ impl TenantRateLimiter {
     /// Creates a new lock-free rate limiter. `rps == 0` disables enforcement.
     #[must_use]
     pub fn new(rps: u32, burst: Option<u32>) -> Self {
-        let effective_burst = if rps == 0 {
-            0
-        } else {
-            burst.unwrap_or_else(|| rps.saturating_mul(2)).max(1)
-        };
+        let effective_burst = effective_token_bucket_burst(rps, burst);
         Self {
             rps,
             burst: effective_burst,
@@ -126,14 +121,14 @@ impl TenantRateLimiter {
         if !self.is_enabled() {
             return Ok(());
         }
-        let max_scaled = (u64::from(self.burst).saturating_mul(SCALE)).min(MAX_SCALED_TOKENS);
-        let now_clamped = now_ms & TIME_MASK;
+        let now_clamped = now_ms & TOKEN_BUCKET_TIME_MASK;
         let bucket = {
             let guard = self.buckets.pin();
             if let Some(existing) = guard.get(tenant) {
                 Arc::clone(existing)
             } else {
-                let initial = pack_bucket(max_scaled, now_clamped);
+                let initial =
+                    TokenBucketState::new(self.rps, Some(self.burst), now_clamped).to_packed();
                 let fresh = Arc::new(AtomicU64::new(initial));
                 match guard.try_insert(tenant.to_owned(), Arc::clone(&fresh)) {
                     Ok(_) => fresh,
@@ -144,33 +139,19 @@ impl TenantRateLimiter {
 
         loop {
             let prev = bucket.load(Ordering::Acquire);
-            let (prev_tokens, prev_ms) = unpack_bucket(prev);
-            let elapsed_ms = now_clamped.saturating_sub(prev_ms);
-            let refill = elapsed_ms
-                .saturating_mul(u64::from(self.rps))
-                .saturating_mul(SCALE)
-                / 1_000;
-            let available = prev_tokens.saturating_add(refill).min(max_scaled);
-            if available < SCALE {
-                let deficit = SCALE - available;
-                let denom = u64::from(self.rps).saturating_mul(SCALE).max(1);
-                let retry_after_ms = deficit.saturating_mul(1_000).div_ceil(denom).max(1);
-                return Err(RateLimitExceeded {
-                    tenant: tenant.to_owned(),
-                    limit_rps: self.rps,
-                    burst: self.burst,
-                    retry_after_ms,
-                });
-            }
-            let next_tokens = available - SCALE;
-            // Advance timestamp only if we actually refilled or stayed aligned,
-            // avoiding sub-millisecond fractional loss on steady high RPS.
-            let next_ms = if refill > 0 || prev_tokens >= max_scaled {
-                now_clamped
-            } else {
-                prev_ms
+            let current = TokenBucketState::from_packed(self.rps, self.burst, prev);
+            let next_state = match current.try_consume(now_clamped) {
+                Ok(next) => next,
+                Err(rejected) => {
+                    return Err(RateLimitExceeded {
+                        tenant: tenant.to_owned(),
+                        limit_rps: self.rps,
+                        burst: self.burst,
+                        retry_after_ms: rejected.retry_after_ms,
+                    });
+                }
             };
-            let next = pack_bucket(next_tokens, next_ms);
+            let next = next_state.to_packed();
             if bucket
                 .compare_exchange_weak(prev, next, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
@@ -179,14 +160,6 @@ impl TenantRateLimiter {
             }
         }
     }
-}
-
-const fn pack_bucket(tokens_scaled: u64, elapsed_ms: u64) -> u64 {
-    ((tokens_scaled & MAX_SCALED_TOKENS) << 40) | (elapsed_ms & TIME_MASK)
-}
-
-const fn unpack_bucket(packed: u64) -> (u64, u64) {
-    ((packed >> 40) & MAX_SCALED_TOKENS, packed & TIME_MASK)
 }
 
 /// Computes live multi-resource quota usage for `tenant` from `state`.
@@ -261,5 +234,16 @@ mod tests {
         // After 100ms at 10 rps, 1 token has refilled.
         assert!(limiter.check_and_consume_at("acme", 100).is_ok());
         assert!(limiter.check_and_consume_at("acme", 100).is_err());
+
+        // Bug #30 regression: an earlier concurrent timestamp arriving on a freshly
+        // initialized full bucket must not regress bucket time backwards to grant
+        // phantom refill credit.
+        let mono = TenantRateLimiter::new(10, Some(1));
+        assert!(mono.check_and_consume_at("gamma", 200).is_ok());
+        // Calling at t=199 after t=200 must stay rejected, and at t=299 (99ms after 200)
+        // must still be rejected (would pass if last_ms regressed to 199!).
+        assert!(mono.check_and_consume_at("gamma", 199).is_err());
+        assert!(mono.check_and_consume_at("gamma", 299).is_err());
+        assert!(mono.check_and_consume_at("gamma", 300).is_ok());
     }
 }

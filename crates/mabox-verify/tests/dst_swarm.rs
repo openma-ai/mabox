@@ -29,6 +29,10 @@ use mabox_core::fsm::node::{
     TapSlotSecurityEvent, TapSlotSecurityFsm, TapSlotSecurityPhase, VzSlotCoordinatorFsm,
     VzSlotEvent, VzSlotTableState,
 };
+use mabox_core::fsm::persistence::{
+    CommitWaiterEvent, CommitWaiterFsm, CommitWaiterPhase, SchemaLedgerEvent, SchemaLedgerFsm,
+    SchemaLedgerState,
+};
 use mabox_core::fsm::rollout::{
     AutoscalerLeaseEvent, AutoscalerLeaseFsm, AutoscalerLeaseState, PureNodeState, PureRolloutNode,
     PureTemplateStatus, RolloutClusterState, RolloutEvent, RolloutFsm, RolloutLifecycleStatus,
@@ -38,16 +42,18 @@ use mabox_core::fsm::sandbox::{
     IdemSlotEvent, IdemSlotFsm, IdemSlotState, SandboxClusterState, SandboxEvent, SandboxFsm,
 };
 use mabox_core::fsm::service::{
-    LiveExecStreamBudgetState, LiveExecStreamEvent, LiveExecStreamFsm, ObservedReplicaSandbox,
-    RelaySlotEvent, RelaySlotFsm, RelaySlotPhase, ServiceControlEvent, ServiceControlFsm,
-    ServiceControlState,
+    KeepAlivePoolKey, LiveExecStreamBudgetState, LiveExecStreamEvent, LiveExecStreamFsm,
+    ObservedReplicaSandbox, RelaySlotEvent, RelaySlotFsm, RelaySlotPhase, ServiceControlEvent,
+    ServiceControlFsm, ServiceControlState, TenantKeepAlivePoolEvent, TenantKeepAlivePoolFsm,
+    TenantKeepAlivePoolState, TokenBucketEvent, TokenBucketFsm, TokenBucketState,
 };
 use mabox_core::fsm::shim::{
     PureShimState, ShimLifecycleEvent, ShimLifecycleFsm, ShimLifecycleState,
 };
 use mabox_core::fsm::tunnel::{
-    EdgeOpenPhase, EdgeStreamOpenEvent, EdgeStreamOpenFsm, EdgeStreamOpenState, TunnelReplicaEvent,
-    TunnelReplicaFsm, TunnelReplicaState,
+    DrainBarrierEvent, DrainBarrierFsm, DrainBarrierState, EdgeOpenPhase, EdgeStreamOpenEvent,
+    EdgeStreamOpenFsm, EdgeStreamOpenState, MuxStreamFlowEvent, MuxStreamFlowFsm,
+    MuxStreamFlowState, TunnelReplicaEvent, TunnelReplicaFsm, TunnelReplicaState,
 };
 use mabox_core::fsm::ublk_uffd::{
     UblkGraphLeaseEvent, UblkGraphLeaseFsm, UblkGraphLeaseState, UffdFaultEvent, UffdFaultFsm,
@@ -255,12 +261,20 @@ fn run_swarm_seed(seed: u64, steps_per_seed: usize) {
     let mut guest_svc_state = GuestServiceProcessState::NotStarted;
     let mut rt_inst_state = RuntimeInstancePhase::RunningOpen;
     let mut preempt_state = PreemptionLatchState::new(10);
+    // 14. Wave 9 FSMs: CommitWaiter, SchemaLedger, TokenBucket, TenantKeepAlivePool,
+    //     MuxStreamFlow, DrainBarrier.
+    let mut commit_waiter_state = CommitWaiterPhase::Pending;
+    let mut schema_ledger_state = SchemaLedgerState::new(1, 4);
+    let mut rate_limit_state = TokenBucketState::new(10, Some(3), 0);
+    let mut ka_pool_state = TenantKeepAlivePoolState::<u8, u8>::new(2, 10);
+    let mut mux_flow_state = MuxStreamFlowState::new(8, 16);
+    let mut drain_barrier_state = DrainBarrierState::new();
 
     let mut next_stream_id = 1_u32;
 
     for step in 0..steps_per_seed {
-        // Choose which FSM domain to step on this tick (weighted across all 31 FSMs).
-        match rng.usize_range(28) {
+        // Choose which FSM domain to step on this tick (weighted across all 37 FSMs).
+        match rng.usize_range(34) {
             0 => {
                 // SandboxFsm
                 let tenant = u8::try_from(1 + rng.usize_range(2)).unwrap_or(1);
@@ -1222,7 +1236,7 @@ fn run_swarm_seed(seed: u64, steps_per_seed: usize) {
                     rt_inst_state = RuntimeInstancePhase::RunningOpen;
                 }
             }
-            _ => {
+            27 => {
                 // PreemptionLatchFsm
                 let prev = preempt_state;
                 let now_ms = u64::try_from(step * 3).unwrap_or(0);
@@ -1260,6 +1274,157 @@ fn run_swarm_seed(seed: u64, steps_per_seed: usize) {
                     );
                     if rng.one_in(4) {
                         preempt_state = PreemptionLatchState::new(10);
+                    }
+                }
+            }
+            28 => {
+                // CommitWaiterFsm
+                let ev = match rng.usize_range(3) {
+                    0 => CommitWaiterEvent::CompleteOk,
+                    1 => CommitWaiterEvent::CompleteErr,
+                    _ => CommitWaiterEvent::AbortOnShutdownOrDrop,
+                };
+                drive_step::<CommitWaiterFsm>(
+                    "CommitWaiterFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut commit_waiter_state,
+                    &ev,
+                );
+                if commit_waiter_state.is_settled() && rng.one_in(3) {
+                    commit_waiter_state = CommitWaiterPhase::Pending;
+                }
+            }
+            29 => {
+                // SchemaLedgerFsm
+                let version = u32::try_from(rng.usize_range(6)).unwrap_or(0);
+                let ev = if (rng.next_u64() & 1) == 0 {
+                    SchemaLedgerEvent::ObserveApplied {
+                        version,
+                        known_in_catalog: (rng.next_u64() & 2) == 0,
+                        checksum_matches: (rng.next_u64() & 4) == 0,
+                    }
+                } else {
+                    SchemaLedgerEvent::ApplyPending { version }
+                };
+                drive_step::<SchemaLedgerFsm>(
+                    "SchemaLedgerFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut schema_ledger_state,
+                    &ev,
+                );
+                if schema_ledger_state.max_applied == 4 && rng.one_in(4) {
+                    schema_ledger_state = SchemaLedgerState::new(1, 4);
+                }
+            }
+            30 => {
+                // TokenBucketFsm (verify monotonic last_ms across jittered timestamps; Bug #30)
+                let prev = rate_limit_state;
+                let now_ms = u64::try_from(step * 40).unwrap_or(0);
+                let jittered = if rng.one_in(4) {
+                    now_ms.saturating_sub(5)
+                } else {
+                    now_ms
+                };
+                let ev = TokenBucketEvent::Consume { now_ms: jittered };
+                drive_step::<TokenBucketFsm>(
+                    "TokenBucketFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut rate_limit_state,
+                    &ev,
+                );
+                assert!(
+                    rate_limit_state.last_ms >= prev.last_ms,
+                    "TokenBucketFsm last_ms regressed at seed={seed} step={step}"
+                );
+            }
+            31 => {
+                // TenantKeepAlivePoolFsm
+                let tenant = u8::try_from(1 + rng.usize_range(2)).unwrap_or(1);
+                let sb = u8::try_from(1 + rng.usize_range(2)).unwrap_or(1);
+                let key = KeepAlivePoolKey::new(tenant, 1_u8, sb);
+                let now_ms = u64::try_from(step * 3).unwrap_or(0);
+                let conn_id = u8::try_from((step % 250) + 1).unwrap_or(1);
+                let ev = match rng.usize_range(5) {
+                    0 => TenantKeepAlivePoolEvent::Checkin {
+                        key,
+                        conn_id,
+                        now_ms,
+                    },
+                    1 => TenantKeepAlivePoolEvent::Checkout { key, now_ms },
+                    2 => TenantKeepAlivePoolEvent::MarkDraining { sandbox_id: sb },
+                    3 => TenantKeepAlivePoolEvent::ClearDraining { sandbox_id: sb },
+                    _ => TenantKeepAlivePoolEvent::EvictSandbox { sandbox_id: sb },
+                };
+                drive_step::<TenantKeepAlivePoolFsm<u8, u8>>(
+                    "TenantKeepAlivePoolFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut ka_pool_state,
+                    &ev,
+                );
+            }
+            32 => {
+                // MuxStreamFlowFsm
+                let ev = match rng.usize_range(6) {
+                    0 => MuxStreamFlowEvent::InboundData {
+                        len: u32::try_from(1 + rng.usize_range(10)).unwrap_or(1),
+                    },
+                    1 => MuxStreamFlowEvent::InboundDelivered {
+                        len: u32::try_from(rng.usize_range(6)).unwrap_or(0),
+                        threshold: 4,
+                    },
+                    2 => MuxStreamFlowEvent::PeerWindowUpdate {
+                        delta: u32::try_from(rng.usize_range(20)).unwrap_or(0),
+                    },
+                    3 => MuxStreamFlowEvent::TakeSendCredit {
+                        wanted: u32::try_from(1 + rng.usize_range(8)).unwrap_or(1),
+                        max_payload: 4,
+                    },
+                    4 => MuxStreamFlowEvent::MarkClosed,
+                    _ => MuxStreamFlowEvent::CloseHalf,
+                };
+                drive_step::<MuxStreamFlowFsm>(
+                    "MuxStreamFlowFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut mux_flow_state,
+                    &ev,
+                );
+                if mux_flow_state.active_halves == 0 && rng.one_in(2) {
+                    mux_flow_state = MuxStreamFlowState::new(8, 16);
+                }
+            }
+            _ => {
+                // DrainBarrierFsm
+                let prev = drain_barrier_state;
+                let ev = match rng.usize_range(3) {
+                    0 => DrainBarrierEvent::Enter,
+                    1 => DrainBarrierEvent::Leave,
+                    _ => DrainBarrierEvent::BeginDrain,
+                };
+                drive_step::<DrainBarrierFsm>(
+                    "DrainBarrierFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut drain_barrier_state,
+                    &ev,
+                );
+                if prev.draining {
+                    assert!(
+                        drain_barrier_state.draining,
+                        "DrainBarrierFsm draining bit must be monotonic"
+                    );
+                    if drain_barrier_state.is_drained() && rng.one_in(3) {
+                        drain_barrier_state = DrainBarrierState::new();
                     }
                 }
             }

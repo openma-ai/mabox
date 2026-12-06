@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use super::{PureStateMachine, StepOutcome};
+use crate::fsm::{PureStateMachine, StepOutcome};
 
 /// Reserved `MaboxMux` port that targets `mabox-guest-agent` (never exposed to browser preview).
 pub const RESERVED_GUEST_AGENT_MUX_PORT: u16 = 0;

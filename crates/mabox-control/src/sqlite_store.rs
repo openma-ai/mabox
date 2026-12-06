@@ -27,6 +27,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::thread::{self, JoinHandle, Thread};
 
+use mabox_core::fsm::persistence::{
+    CommitWaiterEffect, CommitWaiterEvent, CommitWaiterFsm, CommitWaiterPhase,
+};
 use rusqlite::{Connection, OpenFlags, params};
 use serde_json::Value;
 use tokio::sync::mpsc::{self, UnboundedSender};
@@ -45,10 +48,6 @@ use crate::{
     SandboxListPage, SandboxPolicy, SandboxRecord, SandboxStateWire, SchedulerStrategy, StoreError,
     TemplateBuildEvent, TemplateRecord,
 };
-
-const COMMIT_PENDING: u8 = 0;
-const COMMIT_OK: u8 = 1;
-const COMMIT_ERR: u8 = 2;
 
 const MAX_GROUP_COMMIT_BATCH: usize = 256;
 
@@ -395,24 +394,43 @@ struct CommitWaiter {
 impl CommitWaiter {
     fn new() -> Self {
         Self {
-            state: AtomicU8::new(COMMIT_PENDING),
+            state: AtomicU8::new(CommitWaiterPhase::Pending.as_u8()),
             thread: thread::current(),
         }
     }
 
-    fn wait(&self) -> u8 {
+    fn wait(&self) -> CommitWaiterPhase {
         loop {
-            let state = self.state.load(Ordering::Acquire);
-            if state != COMMIT_PENDING {
-                return state;
+            let phase = CommitWaiterPhase::from_u8(self.state.load(Ordering::Acquire));
+            if phase.is_settled() {
+                return phase;
             }
             thread::park();
         }
     }
 
-    fn complete(&self, code: u8) {
-        self.state.store(code, Ordering::Release);
-        self.thread.unpark();
+    fn settle(&self, event: CommitWaiterEvent) {
+        let mut raw = self.state.load(Ordering::Acquire);
+        loop {
+            let current = CommitWaiterPhase::from_u8(raw);
+            let (next, effect) = CommitWaiterFsm::transition(current, event);
+            let Some(CommitWaiterEffect::PublishAndUnpark(target)) = effect else {
+                return;
+            };
+            debug_assert_eq!(next, target);
+            match self.state.compare_exchange_weak(
+                raw,
+                target.as_u8(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.thread.unpark();
+                    return;
+                }
+                Err(observed) => raw = observed,
+            }
+        }
     }
 }
 
@@ -504,7 +522,7 @@ impl SqliteDriver {
             waiter: Arc::clone(&waiter),
         })
         .map_err(|_| StoreError::Backend("sqlite writer channel closed".into()))?;
-        if waiter.wait() == COMMIT_OK {
+        if waiter.wait() == CommitWaiterPhase::Succeeded {
             Ok(())
         } else {
             Err(StoreError::Backend(
@@ -523,7 +541,7 @@ impl SqliteDriver {
             waiter: Arc::clone(&waiter),
         })
         .map_err(|_| StoreError::Backend("sqlite writer channel closed".into()))?;
-        if waiter.wait() == COMMIT_OK {
+        if waiter.wait() == CommitWaiterPhase::Succeeded {
             Ok(())
         } else {
             Err(StoreError::Backend(
@@ -1349,27 +1367,62 @@ fn flush_meta_and_checkpoint(
     Ok(())
 }
 
+fn abort_writer_command(cmd: WriterCommand) {
+    match cmd {
+        WriterCommand::Commit { waiter, .. } | WriterCommand::Flush { waiter, .. } => {
+            waiter.settle(CommitWaiterEvent::AbortOnShutdownOrDrop);
+        }
+        WriterCommand::Shutdown { .. } => {}
+    }
+}
+
+struct WriterLoopShutdownGuard<'a> {
+    rx: &'a mut mpsc::UnboundedReceiver<WriterCommand>,
+    pending_waiters: Vec<Arc<CommitWaiter>>,
+    deferred: Option<WriterCommand>,
+}
+
+impl Drop for WriterLoopShutdownGuard<'_> {
+    fn drop(&mut self) {
+        // Close the receiver first, then fail-fast settle every in-flight,
+        // deferred, or queued waiter so no caller thread can ever stay parked
+        // permanently on shutdown or writer unwind (Bug #29 fix).
+        self.rx.close();
+        for waiter in self.pending_waiters.drain(..) {
+            waiter.settle(CommitWaiterEvent::AbortOnShutdownOrDrop);
+        }
+        if let Some(cmd) = self.deferred.take() {
+            abort_writer_command(cmd);
+        }
+        while let Ok(cmd) = self.rx.try_recv() {
+            abort_writer_command(cmd);
+        }
+    }
+}
+
 fn run_writer_loop(conn: &Connection, rx: &mut mpsc::UnboundedReceiver<WriterCommand>) {
+    let mut guard = WriterLoopShutdownGuard {
+        rx,
+        pending_waiters: Vec::with_capacity(64),
+        deferred: None,
+    };
+
     let Ok(mut stmts) = PreparedStatements::prepare(conn) else {
-        while let Some(cmd) = rx.blocking_recv() {
-            match cmd {
-                WriterCommand::Commit { waiter, .. } | WriterCommand::Flush { waiter, .. } => {
-                    waiter.complete(COMMIT_ERR);
-                }
-                WriterCommand::Shutdown { .. } => break,
+        while let Some(cmd) = guard.rx.blocking_recv() {
+            if matches!(cmd, WriterCommand::Shutdown { .. }) {
+                break;
             }
+            abort_writer_command(cmd);
         }
         return;
     };
 
     let mut pending_batches: Vec<Vec<SqliteOp>> = Vec::with_capacity(64);
-    let mut pending_waiters: Vec<Arc<CommitWaiter>> = Vec::with_capacity(64);
-    let mut deferred: Option<WriterCommand> = None;
 
     loop {
-        let first = match deferred.take() {
+        let first = match guard.deferred.take() {
             Some(cmd) => cmd,
-            None => match rx.blocking_recv() {
+            None => match guard.rx.blocking_recv() {
                 Some(cmd) => cmd,
                 None => break,
             },
@@ -1378,40 +1431,40 @@ fn run_writer_loop(conn: &Connection, rx: &mut mpsc::UnboundedReceiver<WriterCom
         match first {
             WriterCommand::Commit { ops, waiter } => {
                 pending_batches.clear();
-                pending_waiters.clear();
+                guard.pending_waiters.clear();
                 pending_batches.push(ops);
-                pending_waiters.push(waiter);
+                guard.pending_waiters.push(waiter);
 
                 while pending_batches.len() < MAX_GROUP_COMMIT_BATCH {
-                    match rx.try_recv() {
+                    match guard.rx.try_recv() {
                         Ok(WriterCommand::Commit { ops, waiter }) => {
                             pending_batches.push(ops);
-                            pending_waiters.push(waiter);
+                            guard.pending_waiters.push(waiter);
                         }
                         Ok(other) => {
-                            deferred = Some(other);
+                            guard.deferred = Some(other);
                             break;
                         }
                         Err(_) => break,
                     }
                 }
 
-                let code = if execute_group_commit(conn, &mut stmts, &pending_batches).is_ok() {
-                    COMMIT_OK
+                let event = if execute_group_commit(conn, &mut stmts, &pending_batches).is_ok() {
+                    CommitWaiterEvent::CompleteOk
                 } else {
-                    COMMIT_ERR
+                    CommitWaiterEvent::CompleteErr
                 };
-                for waiter in pending_waiters.drain(..) {
-                    waiter.complete(code);
+                for waiter in guard.pending_waiters.drain(..) {
+                    waiter.settle(event);
                 }
             }
             WriterCommand::Flush { meta, waiter } => {
-                let code = if flush_meta_and_checkpoint(conn, &mut stmts, &meta).is_ok() {
-                    COMMIT_OK
+                let event = if flush_meta_and_checkpoint(conn, &mut stmts, &meta).is_ok() {
+                    CommitWaiterEvent::CompleteOk
                 } else {
-                    COMMIT_ERR
+                    CommitWaiterEvent::CompleteErr
                 };
-                waiter.complete(code);
+                waiter.settle(event);
             }
             WriterCommand::Shutdown { meta } => {
                 let _ = flush_meta_and_checkpoint(conn, &mut stmts, &meta);
@@ -2658,5 +2711,38 @@ impl ControlStore for SqliteStore {
     ) -> Result<Option<OperationRef>, ControlError> {
         self.inner
             .try_fork(source, child, idempotency_key, now_unix_ms)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writer_loop_shutdown_drains_queued_waiters_without_deadlock() {
+        let conn = Connection::open_in_memory().expect("in-memory sqlite");
+        conn.execute_batch(SQLITE_SCHEMA_DDL).expect("init schema");
+        let (tx, mut rx) = mpsc::unbounded_channel::<WriterCommand>();
+
+        let writer = thread::spawn(move || {
+            run_writer_loop(&conn, &mut rx);
+        });
+
+        let trailing_waiter = Arc::new(CommitWaiter::new());
+        tx.send(WriterCommand::Shutdown {
+            meta: LsmMeta::default(),
+        })
+        .expect("send shutdown");
+        // Enqueue a commit waiter behind Shutdown (raced before channel close).
+        let _ = tx.send(WriterCommand::Commit {
+            ops: Vec::new(),
+            waiter: Arc::clone(&trailing_waiter),
+        });
+        drop(tx);
+        writer.join().expect("writer exits cleanly");
+
+        // Bug #29 regression: queued waiter after Shutdown MUST settle Failed
+        // immediately rather than deadlocking in thread::park().
+        assert_eq!(trailing_waiter.wait(), CommitWaiterPhase::Failed);
     }
 }

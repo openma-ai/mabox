@@ -23,7 +23,14 @@ use mabox_core::fsm::node::{
     NetworkSlotPoolState, RuntimeInstancePhase, TapSlotSecurityPhase, VzReserveDecision,
     VzSlotTableState,
 };
-use mabox_core::fsm::tunnel::{TunnelReplicaEvent, TunnelReplicaFsm, TunnelReplicaState};
+use mabox_core::fsm::persistence::{
+    CommitWaiterEffect, CommitWaiterEvent, CommitWaiterFsm, CommitWaiterPhase,
+};
+use mabox_core::fsm::service::{KeepAlivePoolKey, TenantKeepAlivePoolState, TokenBucketState};
+use mabox_core::fsm::tunnel::{
+    DrainBarrierEffect, DrainBarrierEvent, DrainBarrierFsm, DrainBarrierState, MuxStreamFlowState,
+    TunnelReplicaEvent, TunnelReplicaFsm, TunnelReplicaState,
+};
 use mabox_core::fsm::vfs::{
     PureVfsDiffKind, TenantChunkLruState, VfsStagingState, WriteHandleFinalizeAction,
     WriteHandlePhase,
@@ -763,6 +770,256 @@ fn shuttle_concurrent_single_flight_chunk_load_never_orphans_or_amplifies_failur
                 *backend_calls.lock().unwrap() <= 4,
                 "single-flight must never amplify beyond thread count"
             );
+        },
+        200,
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn shuttle_concurrent_group_commit_waiter_shutdown_never_hangs_or_double_settles() {
+    use shuttle::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+    struct ShuttleWaiter {
+        state: AtomicU8,
+        settled_notifications: AtomicUsize,
+        ready: (Mutex<bool>, Condvar),
+    }
+
+    impl ShuttleWaiter {
+        fn new() -> Self {
+            Self {
+                state: AtomicU8::new(CommitWaiterPhase::Pending.as_u8()),
+                settled_notifications: AtomicUsize::new(0),
+                ready: (Mutex::new(false), Condvar::new()),
+            }
+        }
+
+        fn settle(&self, event: CommitWaiterEvent) {
+            let mut raw = self.state.load(Ordering::Acquire);
+            loop {
+                let cur = CommitWaiterPhase::from_u8(raw);
+                let (_, effect) = CommitWaiterFsm::transition(cur, event);
+                let Some(CommitWaiterEffect::PublishAndUnpark(target)) = effect else {
+                    return;
+                };
+                match self.state.compare_exchange_weak(
+                    raw,
+                    target.as_u8(),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        self.settled_notifications.fetch_add(1, Ordering::AcqRel);
+                        let mut done = self.ready.0.lock().unwrap();
+                        *done = true;
+                        self.ready.1.notify_all();
+                        return;
+                    }
+                    Err(actual) => raw = actual,
+                }
+            }
+        }
+
+        fn wait(&self) -> CommitWaiterPhase {
+            let mut done = self.ready.0.lock().unwrap();
+            while !*done {
+                done = self.ready.1.wait(done).unwrap();
+            }
+            CommitWaiterPhase::from_u8(self.state.load(Ordering::Acquire))
+        }
+    }
+
+    shuttle::check_random(
+        || {
+            // Mirrors SQLite/Fjall writer thread racing commit completion vs
+            // shutdown drain guard (Bug #29): every waiter MUST settle exactly once.
+            let queue: Arc<Mutex<(bool, Vec<Arc<ShuttleWaiter>>)>> =
+                Arc::new(Mutex::new((false, Vec::new())));
+            let mut caller_handles = Vec::new();
+            let mut all_waiters = Vec::new();
+
+            for _ in 0..3 {
+                let q = Arc::clone(&queue);
+                let w = Arc::new(ShuttleWaiter::new());
+                all_waiters.push(Arc::clone(&w));
+                caller_handles.push(thread::spawn(move || {
+                    let mut g = q.lock().unwrap();
+                    if g.0 {
+                        drop(g);
+                        w.settle(CommitWaiterEvent::AbortOnShutdownOrDrop);
+                    } else {
+                        g.1.push(Arc::clone(&w));
+                        drop(g);
+                    }
+                    let phase = w.wait();
+                    assert!(phase.is_settled());
+                }));
+            }
+
+            // Writer thread commits first batch, then shuts down and drains all remaining waiters.
+            let q_writer = Arc::clone(&queue);
+            let writer = thread::spawn(move || {
+                let first_batch = {
+                    let mut g = q_writer.lock().unwrap();
+                    std::mem::take(&mut g.1)
+                };
+                for w in first_batch {
+                    w.settle(CommitWaiterEvent::CompleteOk);
+                }
+                // Shutdown closes intake and drains any racing waiters via AbortOnShutdownOrDrop.
+                let trailing = {
+                    let mut g = q_writer.lock().unwrap();
+                    g.0 = true;
+                    std::mem::take(&mut g.1)
+                };
+                for w in trailing {
+                    w.settle(CommitWaiterEvent::AbortOnShutdownOrDrop);
+                }
+            });
+
+            for h in caller_handles {
+                h.join().unwrap();
+            }
+            writer.join().unwrap();
+
+            for w in all_waiters {
+                assert_eq!(
+                    w.settled_notifications.load(Ordering::Acquire),
+                    1,
+                    "every group-commit waiter must settle and wake exactly once"
+                );
+            }
+        },
+        200,
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn shuttle_concurrent_mux_flow_drain_barrier_pool_and_token_bucket_preserve_invariants() {
+    use shuttle::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    shuttle::check_random(
+        || {
+            // 1) Packed `DrainBarrierFsm` CAS under concurrent Enter/Leave/BeginDrain.
+            let barrier = Arc::new(AtomicU64::new(DrainBarrierState::new().to_packed()));
+            let zero_notifies = Arc::new(AtomicUsize::new(0));
+            // 2) `MuxStreamFlowState` under concurrent inbound/outbound credit + half-close.
+            let flow = Arc::new(Mutex::new(MuxStreamFlowState::new(8, 16)));
+            let registry_removes = Arc::new(AtomicUsize::new(0));
+            // 3) Packed `TokenBucketState` CAS under concurrent jittered timestamps (Bug #30).
+            let bucket = Arc::new(AtomicU64::new(
+                TokenBucketState::new(10, Some(2), 100).to_packed(),
+            ));
+            // 4) `TenantKeepAlivePoolState` under concurrent checkin/checkout/drain.
+            let pool = Arc::new(Mutex::new(TenantKeepAlivePoolState::<u8, u8>::new(2, 10)));
+
+            let step_barrier = |b: &AtomicU64, n: &AtomicUsize, ev: DrainBarrierEvent| {
+                let mut raw = b.load(Ordering::Acquire);
+                loop {
+                    let cur = DrainBarrierState::from_packed(raw);
+                    let (next, eff) = DrainBarrierFsm::transition(cur, ev);
+                    match b.compare_exchange_weak(
+                        raw,
+                        next.to_packed(),
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            if eff == Some(DrainBarrierEffect::NotifyActiveZero) {
+                                n.fetch_add(1, Ordering::AcqRel);
+                            }
+                            return next;
+                        }
+                        Err(actual) => raw = actual,
+                    }
+                }
+            };
+
+            let mut handles = Vec::new();
+            for tid in 0..2_u8 {
+                let b = Arc::clone(&barrier);
+                let n = Arc::clone(&zero_notifies);
+                let f = Arc::clone(&flow);
+                let rm = Arc::clone(&registry_removes);
+                let bk = Arc::clone(&bucket);
+                let pl = Arc::clone(&pool);
+                handles.push(thread::spawn(move || {
+                    let _ = step_barrier(&b, &n, DrainBarrierEvent::Enter);
+                    {
+                        let mut fg = f.lock().unwrap();
+                        let _ = fg.consume_recv_credit(4);
+                        let _ = fg.record_inbound_delivered(4, 4);
+                        let _ = fg.apply_window_update(if tid == 0 { 0 } else { 100 });
+                        let _ = fg.take_send_credit(6, 4);
+                        fg.check_invariants().unwrap();
+                        if fg.close_half() {
+                            rm.fetch_add(1, Ordering::AcqRel);
+                        }
+                    }
+                    // Concurrent token-bucket consume with intentionally jittered timestamp.
+                    let ts = if tid == 0 { 95 } else { 105 };
+                    loop {
+                        let prev = bk.load(Ordering::Acquire);
+                        let cur = TokenBucketState::from_packed(10, 2, prev);
+                        match cur.try_consume(ts) {
+                            Ok(next) => {
+                                assert!(next.last_ms >= cur.last_ms);
+                                if bk
+                                    .compare_exchange_weak(
+                                        prev,
+                                        next.to_packed(),
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    )
+                                    .is_ok()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(rej) => {
+                                assert!(rej.retry_after_ms >= 1);
+                                break;
+                            }
+                        }
+                    }
+                    {
+                        let mut pg = pl.lock().unwrap();
+                        let key = KeepAlivePoolKey::new(tid + 1, 1, 1);
+                        let _ = pg.checkin(key.clone(), tid + 1, 5);
+                        let _ = pg.checkout(&key, 8);
+                        if tid == 1 {
+                            let _ = pg.mark_draining(1);
+                        }
+                        pg.check_invariants().unwrap();
+                    }
+                    let _ = step_barrier(&b, &n, DrainBarrierEvent::Leave);
+                }));
+            }
+
+            let b_drain = Arc::clone(&barrier);
+            let n_drain = Arc::clone(&zero_notifies);
+            handles.push(thread::spawn(move || {
+                let _ = step_barrier(&b_drain, &n_drain, DrainBarrierEvent::BeginDrain);
+            }));
+
+            for h in handles {
+                h.join().unwrap();
+            }
+
+            let final_barrier = DrainBarrierState::from_packed(barrier.load(Ordering::Acquire));
+            assert!(final_barrier.is_drained());
+            assert!(zero_notifies.load(Ordering::Acquire) >= 1);
+            assert_eq!(
+                registry_removes.load(Ordering::Acquire),
+                1,
+                "two-half stream close MUST remove stream from registry exactly once"
+            );
+            let final_bucket = TokenBucketState::from_packed(10, 2, bucket.load(Ordering::Acquire));
+            assert!(final_bucket.last_ms >= 100);
+            final_bucket.check_invariants().unwrap();
+            pool.lock().unwrap().check_invariants().unwrap();
         },
         200,
     );

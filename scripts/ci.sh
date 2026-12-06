@@ -246,14 +246,20 @@ mutants() {
         --file crates/mabox-core/src/fsm/node/resource_pool.rs \
         --file crates/mabox-core/src/fsm/node/vz_slots.rs \
         --file crates/mabox-core/src/fsm/node/worker.rs \
+        --file crates/mabox-core/src/fsm/persistence/group_commit.rs \
+        --file crates/mabox-core/src/fsm/persistence/schema_migration.rs \
         --file crates/mabox-core/src/fsm/policy.rs \
         --file crates/mabox-core/src/fsm/rollout.rs \
         --file crates/mabox-core/src/fsm/sandbox.rs \
         --file crates/mabox-core/src/fsm/service/control.rs \
+        --file crates/mabox-core/src/fsm/service/keepalive_pool.rs \
+        --file crates/mabox-core/src/fsm/service/rate_limit.rs \
         --file crates/mabox-core/src/fsm/service/relay.rs \
         --file crates/mabox-core/src/fsm/shim/lifecycle.rs \
         --file crates/mabox-core/src/fsm/shim/supervisor.rs \
-        --file crates/mabox-core/src/fsm/tunnel.rs \
+        --file crates/mabox-core/src/fsm/tunnel/drain.rs \
+        --file crates/mabox-core/src/fsm/tunnel/session.rs \
+        --file crates/mabox-core/src/fsm/tunnel/stream_flow.rs \
         --file crates/mabox-core/src/fsm/ublk_uffd.rs \
         --file crates/mabox-core/src/fsm/vfs/cache.rs \
         --file crates/mabox-core/src/fsm/vfs/fence.rs \

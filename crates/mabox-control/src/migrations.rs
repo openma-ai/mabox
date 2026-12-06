@@ -18,6 +18,12 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 
+use mabox_core::fsm::PureStateMachine;
+pub use mabox_core::fsm::persistence::MigrationPhase;
+use mabox_core::fsm::persistence::{
+    SchemaLedgerError, SchemaLedgerEvent, SchemaLedgerFsm, SchemaLedgerState,
+    validate_expand_migration_sql,
+};
 use openssl::sha::sha256;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -37,29 +43,6 @@ pub const MAX_SUPPORTED_SCHEMA_VERSION: u32 = 4;
 
 /// Deterministic 64-bit PostgreSQL session advisory lock key (`"mabox_mi"`).
 pub const PG_MIGRATION_ADVISORY_LOCK_KEY: i64 = 0x6D61_626F_785F_6D69;
-
-/// Expand-and-Contract lifecycle phase of a schema migration.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MigrationPhase {
-    /// Additive, backward-compatible DDL (`N` and `N+1` coexist safely).
-    Expand,
-    /// Online non-locking data backfill.
-    Backfill,
-    /// Destructive cleanup allowed only after `N` is retired (`N+2`).
-    Contract,
-}
-
-impl MigrationPhase {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Expand => "expand",
-            Self::Backfill => "backfill",
-            Self::Contract => "contract",
-        }
-    }
-}
 
 /// One static, immutable schema migration step.
 #[derive(Clone, Copy, Debug)]
@@ -344,14 +327,11 @@ pub fn validate_migration_catalog(catalog: &[SchemaMigration]) -> Result<(), Sto
                 m.version, m.name
             )));
         }
-        if m.phase == MigrationPhase::Expand {
-            let pg_upper = m.pg_sql.to_ascii_uppercase();
-            if pg_upper.contains("DROP TABLE") || pg_upper.contains("DROP COLUMN") {
-                return Err(StoreError::Backend(format!(
-                    "Expand migration v{} ({}) must not execute destructive DROP DDL",
-                    m.version, m.name
-                )));
-            }
+        if !validate_expand_migration_sql(m.phase, m.pg_sql, m.sqlite_sql) {
+            return Err(StoreError::Backend(format!(
+                "Expand migration v{} ({}) must not execute destructive DROP DDL",
+                m.version, m.name
+            )));
         }
         prev = m.version;
     }
@@ -371,35 +351,66 @@ fn verify_applied_ledger(
 ) -> Result<(u32, Vec<u32>), StoreError> {
     let by_version: BTreeMap<u32, &SchemaMigration> =
         catalog.iter().map(|m| (m.version, m)).collect();
-    let mut max_applied = 0_u32;
-    let mut applied_set = HashSet::new();
+    let mut ledger =
+        SchemaLedgerState::new(MIN_SUPPORTED_SCHEMA_VERSION, MAX_SUPPORTED_SCHEMA_VERSION);
 
     for row in applied {
-        max_applied = max_applied.max(row.version);
-        applied_set.insert(row.version);
-        if row.version > MAX_SUPPORTED_SCHEMA_VERSION {
-            return Err(StoreError::Backend(format!(
-                "database schema version {} exceeds binary max_supported_schema_version {} (refusing to start fail-closed)",
-                row.version, MAX_SUPPORTED_SCHEMA_VERSION
-            )));
-        }
-        if let Some(expected) = by_version.get(&row.version) {
-            let expected_sum = expected.checksum();
-            if row.checksum != expected_sum {
-                return Err(StoreError::Backend(format!(
-                    "migration checksum mismatch for v{} ({}): db={} binary={}",
-                    row.version, expected.name, row.checksum, expected_sum
-                )));
+        let (known_in_catalog, checksum_matches, expected_info) = match by_version.get(&row.version)
+        {
+            Some(expected) => {
+                let expected_sum = expected.checksum();
+                let matches = row.checksum == expected_sum;
+                (true, matches, Some((expected.name, expected_sum)))
             }
-        }
+            None => (false, false, None),
+        };
+        let outcome = SchemaLedgerFsm::step(
+            &ledger,
+            &SchemaLedgerEvent::ObserveApplied {
+                version: row.version,
+                known_in_catalog,
+                checksum_matches,
+            },
+        )
+        .map_err(|err| match err {
+            SchemaLedgerError::UnsupportedFutureVersion {
+                version,
+                max_supported,
+            } => StoreError::Backend(format!(
+                "database schema version {version} exceeds binary max_supported_schema_version {max_supported} (refusing to start fail-closed)"
+            )),
+            SchemaLedgerError::BelowMinSupportedVersion {
+                version,
+                min_supported,
+            } => StoreError::Backend(format!(
+                "database schema version {version} is below binary min_supported_schema_version {min_supported}"
+            )),
+            SchemaLedgerError::UnknownAppliedVersion { version } => StoreError::Backend(format!(
+                "database schema ledger contains unknown migration version {version}"
+            )),
+            SchemaLedgerError::DuplicateAppliedVersion { version } => StoreError::Backend(format!(
+                "database schema ledger contains duplicate migration version {version}"
+            )),
+            SchemaLedgerError::ChecksumMismatch { version } => {
+                let (name, expected_sum) = expected_info.unwrap_or(("unknown", String::new()));
+                StoreError::Backend(format!(
+                    "migration checksum mismatch for v{version} ({name}): db={} binary={expected_sum}",
+                    row.checksum
+                ))
+            }
+            SchemaLedgerError::NonMonotonicApply {
+                version,
+                max_applied,
+            } => StoreError::Backend(format!(
+                "non-monotonic migration version {version} <= {max_applied}"
+            )),
+        })?;
+        ledger = outcome.state;
     }
 
-    let pending: Vec<u32> = catalog
-        .iter()
-        .filter(|m| !applied_set.contains(&m.version))
-        .map(|m| m.version)
-        .collect();
-    Ok((max_applied, pending))
+    let catalog_versions: Vec<u32> = catalog.iter().map(|m| m.version).collect();
+    let pending = ledger.pending_versions(&catalog_versions);
+    Ok((ledger.max_applied, pending))
 }
 
 /// Inspects the SQLite migration ledger without applying pending migrations.
@@ -776,5 +787,30 @@ mod tests {
         let tamper_err = check_sqlite_migrations(&conn, TEST_PG_V1, TEST_SQLITE_V1)
             .expect_err("tampered checksum must fail closed");
         assert!(tamper_err.to_string().contains("checksum mismatch"));
+    }
+
+    #[test]
+    fn expand_validation_rejects_sqlite_destructive_drop_ddl_and_zero_ledger_row() {
+        // Bug #31 regression: destructive DROP in sqlite_sql must be caught for Expand phase.
+        let mut bad_catalog = migration_catalog(TEST_PG_V1, TEST_SQLITE_V1);
+        bad_catalog[1].sqlite_sql = "ALTER TABLE mabox_nodes DROP\n  COLUMN legacy;";
+        let err = validate_migration_catalog(&bad_catalog)
+            .expect_err("Expand migration with SQLite DROP COLUMN must fail");
+        assert!(err.to_string().contains("destructive DROP DDL"));
+
+        // Invalid version 0 row in applied ledger must fail closed.
+        let conn = Connection::open_in_memory().expect("in-memory sqlite");
+        let _ = apply_sqlite_migrations(&conn, TEST_PG_V1, TEST_SQLITE_V1, "0.1.0-test")
+            .expect("apply");
+        conn.execute(
+            "INSERT INTO mabox_schema_migrations \
+             (version, name, checksum, phase, applied_unix_ms, release_id) \
+             VALUES (0, 'bogus', 'abc', 'expand', 1, '0.0.0')",
+            [],
+        )
+        .expect("insert bogus v0 row");
+        let v0_err = check_sqlite_migrations(&conn, TEST_PG_V1, TEST_SQLITE_V1)
+            .expect_err("version 0 ledger row must fail closed");
+        assert!(v0_err.to_string().contains("below binary min_supported"));
     }
 }

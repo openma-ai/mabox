@@ -22,7 +22,7 @@
 //!    strictly by `(tenant, revision_id, sandbox_id)` so connections can never
 //!    leak across tenant or revision boundaries.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -201,22 +201,33 @@ impl TenantPoolKey {
     }
 }
 
-struct IdlePoolEntry<S> {
-    stream: S,
-    parked_at: Instant,
+struct PoolInner<S> {
+    /// Authoritative pure Sans-I/O tenant-scoped idle pool & drain registry
+    /// (`mabox_core::fsm::service::TenantKeepAlivePoolFsm`).
+    fsm: mabox_core::fsm::service::TenantKeepAlivePoolState<String, u64>,
+    streams: HashMap<u64, S>,
+    next_conn_id: u64,
+    epoch: Instant,
 }
 
-struct PoolInner<S> {
-    buckets: HashMap<TenantPoolKey, VecDeque<IdlePoolEntry<S>>>,
-    draining: HashSet<String>,
+impl<S> PoolInner<S> {
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+}
+
+fn to_fsm_pool_key(key: &TenantPoolKey) -> mabox_core::fsm::service::KeepAlivePoolKey<String> {
+    mabox_core::fsm::service::KeepAlivePoolKey::new(
+        key.tenant.clone(),
+        key.revision_id.clone(),
+        key.sandbox_id.clone(),
+    )
 }
 
 /// Generic upstream Keep-Alive connection pool keyed strictly by
 /// [`TenantPoolKey`] (`(tenant, revision_id, sandbox_id)`), with instant
 /// per-sandbox eviction on `FRAME_REPLICA_DRAINING`.
 pub struct TenantKeepAlivePool<S> {
-    max_idle_per_key: usize,
-    idle_timeout: Duration,
     inner: Mutex<PoolInner<S>>,
 }
 
@@ -230,12 +241,16 @@ impl<S> TenantKeepAlivePool<S> {
     /// Creates a tenant-scoped Keep-Alive pool with per-replica idle limit and TTL.
     #[must_use]
     pub fn new(max_idle_per_key: usize, idle_timeout: Duration) -> Self {
+        let idle_timeout_ms = u64::try_from(idle_timeout.as_millis()).unwrap_or(u64::MAX);
         Self {
-            max_idle_per_key: max_idle_per_key.max(1),
-            idle_timeout,
             inner: Mutex::new(PoolInner {
-                buckets: HashMap::new(),
-                draining: HashSet::new(),
+                fsm: mabox_core::fsm::service::TenantKeepAlivePoolState::new(
+                    max_idle_per_key,
+                    idle_timeout_ms,
+                ),
+                streams: HashMap::new(),
+                next_conn_id: 1,
+                epoch: Instant::now(),
             }),
         }
     }
@@ -244,21 +259,13 @@ impl<S> TenantKeepAlivePool<S> {
     #[must_use]
     pub fn checkout(&self, key: &TenantPoolKey) -> Option<S> {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.draining.contains(&key.sandbox_id) {
-            return None;
+        let now_ms = guard.now_ms();
+        let fsm_key = to_fsm_pool_key(key);
+        let (selected, expired) = guard.fsm.checkout(&fsm_key, now_ms);
+        for id in expired {
+            guard.streams.remove(&id);
         }
-        let queue = guard.buckets.get_mut(key)?;
-        let now = Instant::now();
-        while let Some(entry) = queue.pop_back() {
-            if now.duration_since(entry.parked_at) <= self.idle_timeout {
-                if queue.is_empty() {
-                    guard.buckets.remove(key);
-                }
-                return Some(entry.stream);
-            }
-        }
-        guard.buckets.remove(key);
-        None
+        selected.and_then(|id| guard.streams.remove(&id))
     }
 
     /// Returns a healthy Keep-Alive connection to its tenant-scoped bucket.
@@ -266,63 +273,56 @@ impl<S> TenantKeepAlivePool<S> {
     /// oldest idle connection when the per-replica cap is exceeded.
     pub fn checkin(&self, key: TenantPoolKey, stream: S) {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.draining.contains(&key.sandbox_id) {
-            return;
+        let now_ms = guard.now_ms();
+        let conn_id = guard.next_conn_id;
+        guard.next_conn_id = guard.next_conn_id.wrapping_add(1);
+        let fsm_key = mabox_core::fsm::service::KeepAlivePoolKey::new(
+            key.tenant,
+            key.revision_id,
+            key.sandbox_id,
+        );
+        let (accepted, dropped) = guard.fsm.checkin(fsm_key, conn_id, now_ms);
+        for id in dropped {
+            guard.streams.remove(&id);
         }
-        let queue = guard.buckets.entry(key).or_default();
-        while queue.len() >= self.max_idle_per_key {
-            queue.pop_front();
+        if accepted {
+            guard.streams.insert(conn_id, stream);
         }
-        queue.push_back(IdlePoolEntry {
-            stream,
-            parked_at: Instant::now(),
-        });
     }
 
     /// Marks `sandbox_id` draining (rejecting any subsequent checkins/checkouts)
     /// and immediately evicts all currently parked idle connections for it.
     pub fn mark_draining(&self, sandbox_id: &str) -> usize {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.draining.insert(sandbox_id.to_owned());
-        let mut evicted = 0_usize;
-        guard.buckets.retain(|key, queue| {
-            if key.sandbox_id == sandbox_id {
-                evicted = evicted.saturating_add(queue.len());
-                false
-            } else {
-                true
-            }
-        });
-        evicted
+        let evicted = guard.fsm.mark_draining(sandbox_id.to_owned());
+        for id in &evicted {
+            guard.streams.remove(id);
+        }
+        evicted.len()
     }
 
     /// Clears a draining mark on `sandbox_id`.
     pub fn clear_draining(&self, sandbox_id: &str) {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.draining.remove(sandbox_id);
+        guard.fsm.clear_draining(&sandbox_id.to_owned());
     }
 
     /// Immediately evicts and drops all idle connections belonging to `sandbox_id`
     /// (called upon receiving `FRAME_REPLICA_DRAINING` from a worker).
     pub fn evict_sandbox(&self, sandbox_id: &str) -> usize {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut evicted = 0_usize;
-        guard.buckets.retain(|key, queue| {
-            if key.sandbox_id == sandbox_id {
-                evicted = evicted.saturating_add(queue.len());
-                false
-            } else {
-                true
-            }
-        });
-        evicted
+        let evicted = guard.fsm.evict_sandbox(&sandbox_id.to_owned());
+        for id in &evicted {
+            guard.streams.remove(id);
+        }
+        evicted.len()
     }
 
     /// Total number of currently parked idle connections across all tenants.
     #[must_use]
     pub fn idle_count(&self) -> usize {
         let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.buckets.values().map(VecDeque::len).sum()
+        guard.fsm.idle_count()
     }
 }
 

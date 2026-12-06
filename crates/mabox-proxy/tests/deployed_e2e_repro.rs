@@ -470,7 +470,11 @@ async fn e2e_bug32_worker_tcp_tunnel_clamps_window_update_to_max_stream_window()
     const FRAME_OPEN_OK: u8 = 5;
     const FRAME_DATA: u8 = 7;
     const FRAME_WINDOW_UPDATE: u8 = 8;
-    const MAX_STREAM_WINDOW: usize = (INITIAL_STREAM_WINDOW as usize) * 4;
+    const INITIAL_WIN: usize = INITIAL_STREAM_WINDOW as usize;
+    const MAX_STREAM_WINDOW: usize = INITIAL_WIN * 4;
+    // Upper bound across one WINDOW_UPDATE(u32::MAX) regardless of whether the initial
+    // 256 KiB window drained before the WINDOW_UPDATE frame arrived (1.25 MiB).
+    const MAX_TOTAL_BOUND: usize = INITIAL_WIN + MAX_STREAM_WINDOW;
 
     let backend_listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -479,8 +483,8 @@ async fn e2e_bug32_worker_tcp_tunnel_clamps_window_update_to_max_stream_window()
     let backend_task = tokio::spawn(async move {
         if let Ok((mut sock, _)) = backend_listener.accept().await {
             let chunk = vec![b'A'; 64 * 1024];
-            for _ in 0..24 {
-                // 24 * 64 KiB = 1.5 MiB (> 1 MiB MAX_STREAM_WINDOW)
+            for _ in 0..32 {
+                // 32 * 64 KiB = 2.0 MiB (> INITIAL_STREAM_WINDOW + MAX_STREAM_WINDOW = 1.25 MiB)
                 if sock.write_all(&chunk).await.is_err() {
                     break;
                 }
@@ -566,8 +570,8 @@ async fn e2e_bug32_worker_tcp_tunnel_clamps_window_update_to_max_stream_window()
     backend_task.abort();
 
     assert!(
-        total_data <= MAX_STREAM_WINDOW,
-        "Bug #32: worker TCP tunnel ignored MAX_STREAM_WINDOW ({MAX_STREAM_WINDOW}) after WINDOW_UPDATE(u32::MAX) and blasted {total_data} bytes!"
+        total_data <= MAX_TOTAL_BOUND,
+        "Bug #32: worker TCP tunnel ignored MAX_STREAM_WINDOW ({MAX_STREAM_WINDOW}, max total {MAX_TOTAL_BOUND}) after WINDOW_UPDATE(u32::MAX) and blasted {total_data} bytes!"
     );
 }
 

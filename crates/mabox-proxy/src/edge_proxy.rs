@@ -809,6 +809,7 @@ pub struct EdgeProxyStats {
     pub agent_exec_total: AtomicU64,
     pub agent_fs_total: AtomicU64,
     pub agent_pty_total: AtomicU64,
+    pub agent_stdio_total: AtomicU64,
 }
 
 /// Snapshot of [`EdgeProxyStats`].
@@ -824,6 +825,7 @@ pub struct EdgeProxyStatsSnapshot {
     pub agent_exec_total: u64,
     pub agent_fs_total: u64,
     pub agent_pty_total: u64,
+    pub agent_stdio_total: u64,
 }
 
 impl EdgeProxyStats {
@@ -840,6 +842,7 @@ impl EdgeProxyStats {
             agent_exec_total: self.agent_exec_total.load(Ordering::Relaxed),
             agent_fs_total: self.agent_fs_total.load(Ordering::Relaxed),
             agent_pty_total: self.agent_pty_total.load(Ordering::Relaxed),
+            agent_stdio_total: self.agent_stdio_total.load(Ordering::Relaxed),
         }
     }
 
@@ -952,6 +955,16 @@ impl EdgeProxyStats {
             out,
             "mabox_edge_agent_pty_total{{pool=\"{escaped_pool}\"}} {}",
             snap.agent_pty_total
+        );
+        let _ = writeln!(
+            out,
+            "# HELP mabox_edge_agent_stdio_total Total direct edge data-plane 3-pipe stdio sessions."
+        );
+        let _ = writeln!(out, "# TYPE mabox_edge_agent_stdio_total counter");
+        let _ = writeln!(
+            out,
+            "mabox_edge_agent_stdio_total{{pool=\"{escaped_pool}\"}} {}",
+            snap.agent_stdio_total
         );
         let _ = writeln!(
             out,

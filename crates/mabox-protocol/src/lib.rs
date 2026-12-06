@@ -1,5 +1,7 @@
 //! Versioned, length-delimited messages exchanged with the guest agent.
 
+pub mod acp;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Read, Write};

@@ -90,8 +90,20 @@ export type DisruptionPolicy =
   | "immediate_checkpoint"
   | "destroy_on_shutdown";
 
+export interface ResolvedHarnessSpecWire {
+  harness_ref: string;
+  artifact_ref: string;
+  mount_path?: string;
+  bin_rel_path?: string;
+  override_paths?: string[];
+  env_defaults?: Record<string, string>;
+  acp_command?: string[];
+}
+
 export interface SandboxPolicyWire {
   profile?: string;
+  harness?: string;
+  resolved_harness?: ResolvedHarnessSpecWire;
   pool?: string;
   disk_size_mib?: number;
   template?: string;
@@ -307,6 +319,7 @@ export const Secret = {
 
 export function buildPolicyWire(input: {
   profile?: string;
+  harness?: string;
   pool?: string;
   diskSizeMib?: number;
   ephemeral?: boolean;
@@ -328,6 +341,9 @@ export function buildPolicyWire(input: {
   const policy: SandboxPolicyWire = {};
   if (input.profile) {
     policy.profile = input.profile;
+  }
+  if (input.harness) {
+    policy.harness = input.harness;
   }
   if (input.pool) {
     policy.pool = input.pool;

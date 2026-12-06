@@ -269,6 +269,7 @@ class Secret:
 def build_policy_wire(
     *,
     profile: Optional[str] = None,
+    harness: Optional[str] = None,
     pool: Optional[str] = None,
     disk_size_mib: Optional[int] = None,
     ephemeral: Optional[bool] = None,
@@ -291,6 +292,8 @@ def build_policy_wire(
     policy: Dict[str, Any] = {}
     if profile:
         policy["profile"] = profile
+    if harness:
+        policy["harness"] = harness
     if pool:
         policy["pool"] = pool
     if disk_size_mib is not None:

@@ -66,6 +66,44 @@ def _build_query(params: List[Tuple[str, str]]) -> str:
     return urlencode(params)
 
 
+STDIO_CH_STDIN = 0x00
+STDIO_CH_STDOUT = 0x01
+STDIO_CH_STDERR = 0x02
+STDIO_CH_STDIN_EOF = 0x03
+STDIO_CH_EXIT = 0x04
+STDIO_CH_ERROR = 0x05
+
+
+def _build_stdio_url(
+    edge_endpoint: Optional[str],
+    sandbox_id: str,
+    *,
+    program: str,
+    args: Optional[List[str]] = None,
+    cwd: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> str:
+    if not edge_endpoint:
+        raise MaboxError("get_stdio_url requires edge_endpoint to be configured")
+    if not program or not program.strip():
+        raise MaboxError("get_stdio_url requires a non-empty program")
+    ws_base = edge_endpoint
+    if ws_base.startswith("https://"):
+        ws_base = "wss://" + ws_base[len("https://") :]
+    elif ws_base.startswith("http://"):
+        ws_base = "ws://" + ws_base[len("http://") :]
+    params: List[Tuple[str, str]] = [("program", program)]
+    for arg in args or []:
+        params.append(("arg", arg))
+    if cwd:
+        params.append(("cwd", cwd))
+    if env:
+        for k, v in env.items():
+            params.append(("env", f"{k}={v}"))
+    qs = _build_query(params)
+    return f"{ws_base}/_mabox/agent/{quote(sandbox_id, safe='')}/stdio?{qs}"
+
+
 def _build_pty_url(
     edge_endpoint: Optional[str],
     sandbox_id: str,
@@ -244,6 +282,18 @@ class MaboxClient(_BaseClientConfig):
 
     def list_profiles(self) -> List[Dict[str, Any]]:
         return list(self.request("GET", "/v1/profiles").get("profiles", []))
+
+    def list_harnesses(self) -> List[Dict[str, Any]]:
+        return list(self.request("GET", "/v1/harnesses").get("harnesses", []))
+
+    def get_harness(self, id_or_ref: str) -> Dict[str, Any]:
+        return dict(self.request("GET", f"/v1/harnesses/{quote(id_or_ref, safe='')}")["harness"])
+
+    def register_harness(self, manifest: Mapping[str, Any]) -> Dict[str, Any]:
+        return dict(self.request("POST", "/v1/harnesses", dict(manifest))["harness"])
+
+    def delete_harness(self, id_or_ref: str) -> Dict[str, Any]:
+        return dict(self.request("DELETE", f"/v1/harnesses/{quote(id_or_ref, safe='')}"))
 
     def list_sandboxes(
         self,
@@ -1028,6 +1078,7 @@ class Sandbox:
         template: Optional[str] = None,
         image_ref: str = "/rootfs.ext4",
         profile: Optional[str] = None,
+        harness: Optional[str] = None,
         vcpu_count: int = 1,
         memory_mib: int = 256,
         disk_size_mib: Optional[int] = None,
@@ -1068,6 +1119,7 @@ class Sandbox:
         )
         policy = build_policy_wire(
             profile=profile,
+            harness=harness,
             pool=pool,
             disk_size_mib=disk_size_mib,
             ephemeral=ephemeral,
@@ -1227,12 +1279,14 @@ class Sandbox:
         vcpu_count: Optional[int] = None,
         memory_mib: Optional[int] = None,
         disk_size_mib: Optional[int] = None,
+        policy_override: Optional[Mapping[str, Any]] = None,
         timeout_ms: int = 30_000,
     ) -> Dict[str, Any]:
         resizing = (
             vcpu_count is not None
             or memory_mib is not None
             or disk_size_mib is not None
+            or policy_override is not None
         )
         target_node = (
             node_id
@@ -1260,6 +1314,8 @@ class Sandbox:
             payload["memory_mib"] = int(memory_mib)
         if disk_size_mib is not None:
             payload["disk_size_mib"] = int(disk_size_mib)
+        if policy_override is not None:
+            payload["policy_override"] = dict(policy_override)
         res = self.client.command(payload)
         op_res = self.client.wait_for_operation(res["operation_id"], timeout_ms)
         if op_res.get("phase") == "Failed":
@@ -1448,6 +1504,23 @@ class Sandbox:
             mode=mode,
         )
 
+    def get_stdio_url(
+        self,
+        *,
+        program: str,
+        args: Optional[List[str]] = None,
+        cwd: Optional[str] = None,
+        env: Optional[Mapping[str, str]] = None,
+    ) -> str:
+        return _build_stdio_url(
+            self.client.edge_endpoint,
+            self.id,
+            program=program,
+            args=args,
+            cwd=cwd,
+            env=env,
+        )
+
     def as_tools(self) -> List[AgentTool]:
         return build_sync_tools(self)
 
@@ -1571,6 +1644,21 @@ class AsyncMaboxClient(_BaseClientConfig):
     async def list_profiles(self) -> List[Dict[str, Any]]:
         res = await self.request("GET", "/v1/profiles")
         return list(res.get("profiles", []))
+
+    async def list_harnesses(self) -> List[Dict[str, Any]]:
+        res = await self.request("GET", "/v1/harnesses")
+        return list(res.get("harnesses", []))
+
+    async def get_harness(self, id_or_ref: str) -> Dict[str, Any]:
+        res = await self.request("GET", f"/v1/harnesses/{quote(id_or_ref, safe='')}")
+        return dict(res["harness"])
+
+    async def register_harness(self, manifest: Mapping[str, Any]) -> Dict[str, Any]:
+        res = await self.request("POST", "/v1/harnesses", dict(manifest))
+        return dict(res["harness"])
+
+    async def delete_harness(self, id_or_ref: str) -> Dict[str, Any]:
+        return dict(await self.request("DELETE", f"/v1/harnesses/{quote(id_or_ref, safe='')}"))
 
     async def list_sandboxes(
         self,
@@ -2360,6 +2448,7 @@ class AsyncSandbox:
         template: Optional[str] = None,
         image_ref: str = "/rootfs.ext4",
         profile: Optional[str] = None,
+        harness: Optional[str] = None,
         vcpu_count: int = 1,
         memory_mib: int = 256,
         disk_size_mib: Optional[int] = None,
@@ -2400,6 +2489,7 @@ class AsyncSandbox:
         )
         policy = build_policy_wire(
             profile=profile,
+            harness=harness,
             pool=pool,
             disk_size_mib=disk_size_mib,
             ephemeral=ephemeral,
@@ -2565,12 +2655,14 @@ class AsyncSandbox:
         vcpu_count: Optional[int] = None,
         memory_mib: Optional[int] = None,
         disk_size_mib: Optional[int] = None,
+        policy_override: Optional[Mapping[str, Any]] = None,
         timeout_ms: int = 30_000,
     ) -> Dict[str, Any]:
         resizing = (
             vcpu_count is not None
             or memory_mib is not None
             or disk_size_mib is not None
+            or policy_override is not None
         )
         target_node = (
             node_id
@@ -2598,6 +2690,8 @@ class AsyncSandbox:
             payload["memory_mib"] = int(memory_mib)
         if disk_size_mib is not None:
             payload["disk_size_mib"] = int(disk_size_mib)
+        if policy_override is not None:
+            payload["policy_override"] = dict(policy_override)
         res = await self.client.command(payload)
         op_res = await self.client.wait_for_operation(res["operation_id"], timeout_ms)
         if op_res.get("phase") == "Failed":
@@ -2790,6 +2884,23 @@ class AsyncSandbox:
             args=args,
             cwd=cwd,
             mode=mode,
+        )
+
+    def get_stdio_url(
+        self,
+        *,
+        program: str,
+        args: Optional[List[str]] = None,
+        cwd: Optional[str] = None,
+        env: Optional[Mapping[str, str]] = None,
+    ) -> str:
+        return _build_stdio_url(
+            self.client.edge_endpoint,
+            self.id,
+            program=program,
+            args=args,
+            cwd=cwd,
+            env=env,
         )
 
     def as_tools(self) -> List[AgentTool]:

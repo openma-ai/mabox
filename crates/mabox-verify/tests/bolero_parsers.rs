@@ -270,6 +270,32 @@ fn bolero_workspace_patch_validator_blocks_escape_and_never_panics() {
             let _ = validate_symlink_target("dir/link", raw);
         }
     });
+
+    // Explicit regression corpus for Bug #11 (diff --git space bypass & octal symlink modes).
+    assert!(
+        validate_patch(
+            b"diff --git a/x b/y b/.env b/x b/y b/.env\nnew file mode 100644\nindex 0000000..e69de29\n",
+            &hide,
+            64 * 1024,
+        )
+        .is_err()
+    );
+    assert!(
+        validate_patch(
+            b"diff --git a/l b/l\nnew file mode 0120000\n--- /dev/null\n+++ b/l\n@@ -0,0 +1 @@\n+/etc/passwd\n",
+            &hide,
+            64 * 1024,
+        )
+        .is_err()
+    );
+    assert!(
+        validate_patch(
+            b"diff --git a/l b/l\nnew file mode 120777\n--- /dev/null\n+++ b/l\n@@ -0,0 +1 @@\n+/etc/passwd\n",
+            &hide,
+            64 * 1024,
+        )
+        .is_err()
+    );
 }
 
 #[test]

@@ -545,6 +545,21 @@ impl DormantRootfsStore {
             {
                 return Err(DormantFsError::ArchiveEscape(rel.display().to_string()));
             }
+            // Validate OCI whiteout filenames: `.wh...` (`target_name == ".."`) or
+            // `.wh.` / `.wh..` would otherwise resolve outside or onto `target_dir`
+            // during `apply_upper_to_dir`.
+            if let Some(name) = rel.file_name().and_then(|n| n.to_str())
+                && name != OCI_OPAQUE_MARKER
+                && let Some(target_name) = name.strip_prefix(OCI_WHITEOUT_PREFIX)
+                && (target_name.is_empty()
+                    || target_name == "."
+                    || target_name == ".."
+                    || target_name.contains('/')
+                    || target_name.contains('\\')
+                    || target_name.contains('\0'))
+            {
+                return Err(DormantFsError::ArchiveEscape(rel.display().to_string()));
+            }
             let target = self.upper_dir.join(&rel);
             if entry.header().entry_type().is_dir() {
                 fs::create_dir_all(&target)?;
@@ -1035,6 +1050,15 @@ fn apply_upper_recursive(
             continue;
         }
         if let Some(target_name) = name.strip_prefix(OCI_WHITEOUT_PREFIX) {
+            if target_name.is_empty()
+                || target_name == "."
+                || target_name == ".."
+                || target_name.contains('/')
+                || target_name.contains('\\')
+                || target_name.contains('\0')
+            {
+                return Err(DormantFsError::ArchiveEscape(name.to_owned()));
+            }
             let dst = target_dir.join(target_name);
             if remove_without_following_symlink(&dst)? {
                 stats.entries_deleted = stats.entries_deleted.saturating_add(1);
@@ -1366,6 +1390,57 @@ mod tests {
         assert_eq!(
             fs::read(target_rootfs.join("linked_dir/inside.txt")).expect("read contained"),
             b"contained"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn import_upper_tar_and_apply_upper_block_whiteout_parent_traversal() {
+        let root =
+            std::env::temp_dir().join(format!("mabox-dormant-wh-traversal-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let bundle = root.join("bundle");
+        let target_rootfs = bundle.join("rootfs");
+        let sibling_host_file = bundle.join("sibling_host_secret.txt");
+        let clean_lower = root.join("lower");
+        fs::create_dir_all(&target_rootfs).unwrap();
+        fs::create_dir_all(&clean_lower).unwrap();
+        fs::write(&sibling_host_file, b"DO-NOT-DELETE").unwrap();
+        fs::write(target_rootfs.join("keep.txt"), b"keep").unwrap();
+
+        // Build a tar containing `.wh...` (strip_prefix(".wh.") == "..")!
+        let mut tar_bytes = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar_bytes);
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(0);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            b.append_data(&mut hdr, ".wh...", io::empty()).unwrap();
+            b.finish().unwrap();
+        }
+
+        let store = DormantRootfsStore::open(
+            DormantRootfsBacking::Directory(clean_lower),
+            root.join("upper"),
+        )
+        .unwrap();
+        let import_res = store.import_upper_tar(&tar_bytes);
+        if import_res.is_ok() {
+            let _ = store.apply_upper_to_dir(&target_rootfs);
+        }
+        assert!(
+            matches!(import_res, Err(DormantFsError::ArchiveEscape(_))),
+            "Bug #13: import_upper_tar must reject `.wh...` traversal whiteout, got {import_res:?}"
+        );
+        assert!(
+            sibling_host_file.exists(),
+            "CRITICAL BUG #13: apply_upper_to_dir wiped parent bundle directory outside target_rootfs!"
+        );
+        assert!(
+            target_rootfs.join("keep.txt").exists(),
+            "target_rootfs contents must not be wiped by malformed whiteout!"
         );
 
         let _ = fs::remove_dir_all(&root);

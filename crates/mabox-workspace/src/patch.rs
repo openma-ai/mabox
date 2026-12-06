@@ -49,11 +49,37 @@ impl PatchSummary {
 ///
 /// Returns [`WorkspaceError::UnsafePatch`] if any size, path, hidden-file, or
 /// symlink invariant is violated.
-#[allow(clippy::too_many_lines)]
 pub fn validate_patch(
     patch_bytes: &[u8],
     hide_paths: &[String],
     max_patch_bytes: usize,
+) -> Result<PatchSummary, WorkspaceError> {
+    validate_patch_with_existing_symlinks(
+        patch_bytes,
+        hide_paths,
+        max_patch_bytes,
+        &BTreeSet::new(),
+    )
+}
+
+/// Validates a raw Git patch exported from a guest sandbox while also treating
+/// every path in `existing_symlinks` as a symlink (`mode 120000`) unless the
+/// patch explicitly converts it to a regular file via `new mode 100644/100755`.
+///
+/// This prevents a guest patch from omitting the optional `index ... 120000`
+/// header to silently retarget an already-tracked host symlink to `/etc/passwd`,
+/// `.git/hooks/...`, or a hidden path.
+///
+/// # Errors
+///
+/// Returns [`WorkspaceError::UnsafePatch`] if any size, path, hidden-file, or
+/// symlink invariant is violated.
+#[allow(clippy::too_many_lines)]
+pub fn validate_patch_with_existing_symlinks(
+    patch_bytes: &[u8],
+    hide_paths: &[String],
+    max_patch_bytes: usize,
+    existing_symlinks: &BTreeSet<String>,
 ) -> Result<PatchSummary, WorkspaceError> {
     if patch_bytes.len() > max_patch_bytes {
         return Err(WorkspaceError::UnsafePatch(format!(
@@ -183,28 +209,41 @@ pub fn validate_patch(
             let (a_path, b_path) = parse_diff_git_paths(rest)?;
             validate_repo_relative_path(&a_path, hide_paths)?;
             validate_repo_relative_path(&b_path, hide_paths)?;
+            if existing_symlinks.contains(&a_path) || existing_symlinks.contains(&b_path) {
+                current_is_symlink = true;
+            }
             current_old = Some(a_path);
             current_new = Some(b_path);
             continue;
         }
 
-        if let Some(mode) = line
-            .strip_prefix("new file mode ")
-            .or_else(|| line.strip_prefix("new mode "))
-        {
-            if line.starts_with("new file mode ") {
-                current_is_new = true;
-            }
-            if mode.trim() == "120000" {
+        if let Some(mode) = line.strip_prefix("new file mode ") {
+            current_is_new = true;
+            current_is_symlink = parse_git_mode_is_symlink(mode)?;
+            continue;
+        }
+        if let Some(mode) = line.strip_prefix("new mode ") {
+            current_is_symlink = parse_git_mode_is_symlink(mode)?;
+            continue;
+        }
+        if let Some(mode) = line.strip_prefix("old mode ") {
+            if parse_git_mode_is_symlink(mode)? {
                 current_is_symlink = true;
             }
             continue;
         }
-        if line.starts_with("index ") && line.trim_end().ends_with(" 120000") {
-            current_is_symlink = true;
+        if let Some(rest) = line.strip_prefix("index ") {
+            let mut parts = rest.split_whitespace();
+            let _hashes = parts.next();
+            if let Some(mode_tok) = parts.next()
+                && parse_git_mode_is_symlink(mode_tok)?
+            {
+                current_is_symlink = true;
+            }
             continue;
         }
-        if line.starts_with("deleted file mode ") {
+        if let Some(mode) = line.strip_prefix("deleted file mode ") {
+            let _ = parse_git_mode_is_symlink(mode)?;
             current_is_deleted = true;
             continue;
         }
@@ -214,6 +253,9 @@ pub fn validate_patch(
         {
             let path = unquote_git_path(from_raw.trim())?;
             validate_repo_relative_path(&path, hide_paths)?;
+            if existing_symlinks.contains(&path) {
+                current_is_symlink = true;
+            }
             current_rename_from = Some(path);
             continue;
         }
@@ -223,6 +265,9 @@ pub fn validate_patch(
         {
             let path = unquote_git_path(to_raw.trim())?;
             validate_repo_relative_path(&path, hide_paths)?;
+            if existing_symlinks.contains(&path) {
+                current_is_symlink = true;
+            }
             current_rename_to = Some(path);
             continue;
         }
@@ -248,6 +293,9 @@ pub fn validate_patch(
             } else {
                 let path = strip_git_prefix(&unquote_git_path(cleaned)?, 'a');
                 validate_repo_relative_path(&path, hide_paths)?;
+                if existing_symlinks.contains(&path) {
+                    current_is_symlink = true;
+                }
                 current_old = Some(path);
             }
             continue;
@@ -259,6 +307,9 @@ pub fn validate_patch(
             } else {
                 let path = strip_git_prefix(&unquote_git_path(cleaned)?, 'b');
                 validate_repo_relative_path(&path, hide_paths)?;
+                if existing_symlinks.contains(&path) {
+                    current_is_symlink = true;
+                }
                 current_new = Some(path);
             }
             saw_plus = true;
@@ -402,7 +453,7 @@ pub fn validate_symlink_target(link_rel_path: &str, target: &str) -> Result<(), 
     validate_symlink_target_with_hide_paths(link_rel_path, target, &[])
 }
 
-fn validate_symlink_target_with_hide_paths(
+pub(crate) fn validate_symlink_target_with_hide_paths(
     link_rel_path: &str,
     target: &str,
     hide_paths: &[String],
@@ -609,8 +660,46 @@ fn glob_match_slice(pattern: &[char], text: &[char]) -> bool {
     p_idx == pattern.len()
 }
 
+/// Parses a Git octal mode token (e.g. `100644`, `0120000`, `120777`) and
+/// returns `true` when the file type bits (`mode & 0o170000`) denote a symlink
+/// (`0o120000`). Rejects malformed octal or unsupported special file types.
+fn parse_git_mode_is_symlink(raw_mode: &str) -> Result<bool, WorkspaceError> {
+    let trimmed = raw_mode.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+        return Err(WorkspaceError::UnsafePatch(format!(
+            "invalid octal Git mode `{trimmed}`"
+        )));
+    }
+    let parsed = u32::from_str_radix(trimmed, 8).map_err(|_| {
+        WorkspaceError::UnsafePatch(format!("out-of-range octal Git mode `{trimmed}`"))
+    })?;
+    let file_type = parsed & 0o170_000;
+    match file_type {
+        0o100_000 | 0o160_000 => Ok(false),
+        0o120_000 => Ok(true),
+        _ => Err(WorkspaceError::UnsafePatch(format!(
+            "unsupported Git mode `{trimmed}` (file type {file_type:#o})"
+        ))),
+    }
+}
+
 fn strip_header_timestamp(raw: &str) -> &str {
-    raw.split('\t').next().unwrap_or(raw).trim()
+    let trimmed = raw.trim_start();
+    if trimmed.starts_with('"') {
+        let mut escaped = false;
+        for (idx, ch) in trimmed.char_indices().skip(1) {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                return &trimmed[..=idx];
+            }
+        }
+    }
+    trimmed.split('\t').next().unwrap_or(trimmed).trim()
 }
 
 fn strip_git_prefix(path: &str, prefix: char) -> String {
@@ -620,46 +709,104 @@ fn strip_git_prefix(path: &str, prefix: char) -> String {
 
 fn parse_diff_git_paths(rest: &str) -> Result<(String, String), WorkspaceError> {
     let trimmed = rest.trim();
-    let (first_token, remainder) = take_git_path_token(trimmed)?;
-    let (second_token, _) = take_git_path_token(remainder.trim_start())?;
-    let a = strip_git_prefix(&unquote_git_path(first_token)?, 'a');
-    let b = strip_git_prefix(&unquote_git_path(second_token)?, 'b');
-    Ok((a, b))
-}
-
-fn take_git_path_token(input: &str) -> Result<(&str, &str), WorkspaceError> {
-    if input.is_empty() {
+    if trimmed.is_empty() {
         return Err(WorkspaceError::UnsafePatch(
             "malformed `diff --git` header: missing path".to_owned(),
         ));
     }
-    if input.starts_with('"') {
-        let mut escaped = false;
-        for (idx, ch) in input.char_indices().skip(1) {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                return Ok((&input[..=idx], &input[idx + 1..]));
-            }
+    // Quoted first or second token: parse strictly and reject any trailing junk.
+    if trimmed.starts_with('"') {
+        let (first_token, remainder) = take_quoted_git_token(trimmed)?;
+        let rem = remainder.trim_start();
+        let (second_token, trailing) = if rem.starts_with('"') {
+            take_quoted_git_token(rem)?
+        } else {
+            (rem, "")
+        };
+        if second_token.is_empty() || !trailing.trim().is_empty() {
+            return Err(WorkspaceError::UnsafePatch(format!(
+                "malformed `diff --git` header: `{trimmed}`"
+            )));
         }
-        return Err(WorkspaceError::UnsafePatch(format!(
-            "unterminated quoted path in `diff --git` header: `{input}`"
-        )));
+        let a = strip_git_prefix(&unquote_git_path(first_token)?, 'a');
+        let b = strip_git_prefix(&unquote_git_path(second_token)?, 'b');
+        return Ok((a, b));
     }
 
-    // Handle standard unquoted `a/<path> b/<path>` (including paths with spaces
-    // by finding the ` b/` delimiter when unambiguous).
-    if let Some(split_pos) = input.find(" b/") {
-        return Ok((&input[..split_pos], &input[split_pos + 1..]));
+    // Symmetric unquoted `a/<X> b/<X>` (handles arbitrary spaces and literal ` b/` inside `<X>`!).
+    if trimmed.len() >= 5 && (trimmed.len() - 1).is_multiple_of(2) {
+        let mid = (trimmed.len() - 1) / 2;
+        if trimmed.is_char_boundary(mid)
+            && trimmed.as_bytes()[mid] == b' '
+            && trimmed.starts_with("a/")
+            && trimmed[mid + 1..].starts_with("b/")
+            && trimmed[2..mid] == trimmed[mid + 3..]
+        {
+            let path = trimmed[2..mid].to_owned();
+            return Ok((path.clone(), path));
+        }
     }
-    if let Some(space_pos) = input.find(' ') {
-        return Ok((&input[..space_pos], &input[space_pos + 1..]));
+
+    // Unquoted first token followed by quoted second token (`a/<old> "b/<new>"`).
+    if let Some(q_pos) = trimmed.find(" \"") {
+        let first_token = &trimmed[..q_pos];
+        let (second_token, trailing) = take_quoted_git_token(&trimmed[q_pos + 1..])?;
+        if !trailing.trim().is_empty() {
+            return Err(WorkspaceError::UnsafePatch(format!(
+                "unexpected trailing content in `diff --git` header: `{trimmed}`"
+            )));
+        }
+        let a = strip_git_prefix(&unquote_git_path(first_token)?, 'a');
+        let b = strip_git_prefix(&unquote_git_path(second_token)?, 'b');
+        return Ok((a, b));
     }
-    Ok((input, ""))
+
+    // Asymmetric unquoted `a/<old> b/<new>`: require a unique, unambiguous ` b/` delimiter
+    // (or a single space if non-standard prefixes are used).
+    let b_splits: Vec<usize> = trimmed.match_indices(" b/").map(|(idx, _)| idx).collect();
+    if b_splits.len() == 1 {
+        let split_pos = b_splits[0];
+        let a = strip_git_prefix(&unquote_git_path(&trimmed[..split_pos])?, 'a');
+        let b = strip_git_prefix(&unquote_git_path(&trimmed[split_pos + 1..])?, 'b');
+        return Ok((a, b));
+    }
+    if b_splits.len() > 1 {
+        return Err(WorkspaceError::UnsafePatch(format!(
+            "ambiguous unquoted `diff --git` header with multiple ` b/` delimiters: `{trimmed}`"
+        )));
+    }
+    let parts: Vec<&str> = trimmed.split(' ').collect();
+    if parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty() {
+        let a = strip_git_prefix(&unquote_git_path(parts[0])?, 'a');
+        let b = strip_git_prefix(&unquote_git_path(parts[1])?, 'b');
+        return Ok((a, b));
+    }
+    Err(WorkspaceError::UnsafePatch(format!(
+        "malformed `diff --git` header: `{trimmed}`"
+    )))
+}
+
+fn take_quoted_git_token(input: &str) -> Result<(&str, &str), WorkspaceError> {
+    if !input.starts_with('"') {
+        return Err(WorkspaceError::UnsafePatch(format!(
+            "expected quoted path token in `diff --git` header: `{input}`"
+        )));
+    }
+    let mut escaped = false;
+    for (idx, ch) in input.char_indices().skip(1) {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return Ok((&input[..=idx], &input[idx + 1..]));
+        }
+    }
+    Err(WorkspaceError::UnsafePatch(format!(
+        "unterminated quoted path in `diff --git` header: `{input}`"
+    )))
 }
 
 fn unquote_git_path(token: &str) -> Result<String, WorkspaceError> {

@@ -218,6 +218,7 @@ impl OciRegistryClient {
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(20))
             .timeout(Duration::from_secs(300))
+            .redirect(reqwest::redirect::Policy::custom(validate_oci_redirect))
             .user_agent("mabox-oci/0.1")
             .build()
             .map_err(|err| OciError::Registry {
@@ -616,7 +617,7 @@ impl OciRegistryClient {
         }
         let resp = req.send().await.map_err(|err| OciError::Registry {
             status: None,
-            message: format!("{method} {url} failed: {err}"),
+            message: format!("{method} {url} failed: {}", format_reqwest_error(&err)),
         })?;
 
         if resp.status() == StatusCode::UNAUTHORIZED {
@@ -638,7 +639,10 @@ impl OciRegistryClient {
                     .await
                     .map_err(|err| OciError::Registry {
                         status: None,
-                        message: format!("{method} {url} retry failed: {err}"),
+                        message: format!(
+                            "{method} {url} retry failed: {}",
+                            format_reqwest_error(&err)
+                        ),
                     })?;
                 return check_response_status(url, retry).await;
             }
@@ -674,7 +678,10 @@ impl OciRegistryClient {
         }
         let resp = req.send().await.map_err(|err| OciError::Registry {
             status: None,
-            message: format!("Bearer token request to {token_url} failed: {err}"),
+            message: format!(
+                "Bearer token request to {token_url} failed: {}",
+                format_reqwest_error(&err)
+            ),
         })?;
         let resp = check_response_status(token_url.as_str(), resp).await?;
         let raw_body = resp.bytes().await.map_err(|err| OciError::Registry {
@@ -684,6 +691,75 @@ impl OciRegistryClient {
         let body: TokenResponse = serde_json::from_slice(&raw_body)?;
         Ok(body.token.or(body.access_token))
     }
+}
+
+const MAX_OCI_REDIRECT_HOPS: usize = 5;
+
+fn format_reqwest_error(err: &reqwest::Error) -> String {
+    use std::error::Error as _;
+    let mut out = err.to_string();
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        out.push_str(": ");
+        out.push_str(&src.to_string());
+        cur = src.source();
+    }
+    out
+}
+
+fn validate_oci_redirect(attempt: reqwest::redirect::Attempt) -> reqwest::redirect::Action {
+    if attempt.previous().len() >= MAX_OCI_REDIRECT_HOPS {
+        return attempt.error(format!(
+            "refusing OCI redirect chain exceeding {MAX_OCI_REDIRECT_HOPS} hops"
+        ));
+    }
+    let Some(origin) = attempt.previous().first() else {
+        return attempt.error("refusing OCI redirect with missing origin URL");
+    };
+    match validate_redirect_url(origin, attempt.url()) {
+        Ok(()) => attempt.follow(),
+        Err(reason) => attempt.error(reason),
+    }
+}
+
+fn validate_redirect_url(origin: &reqwest::Url, target: &reqwest::Url) -> Result<(), String> {
+    match target.scheme() {
+        "https" => {}
+        "http" => {
+            if origin.scheme() == "https" {
+                return Err(format!(
+                    "refusing HTTPS-to-HTTP redirect downgrade to {:?}",
+                    target.as_str()
+                ));
+            }
+        }
+        scheme => {
+            return Err(format!(
+                "refusing unsupported redirect scheme {scheme:?} in {:?}",
+                target.as_str()
+            ));
+        }
+    }
+    let Some(origin_host) = origin.host_str() else {
+        return Err("refusing redirect from origin without host".to_owned());
+    };
+    let Some(target_host) = target.host_str() else {
+        return Err(format!(
+            "refusing redirect URL missing host: {:?}",
+            target.as_str()
+        ));
+    };
+    if is_link_local_or_metadata_host(target_host) {
+        return Err(format!(
+            "refusing link-local/metadata redirect host {target_host:?}"
+        ));
+    }
+    if !is_local_or_private_host(origin_host) && is_local_or_private_host(target_host) {
+        return Err(format!(
+            "refusing loopback/private redirect host {target_host:?} from remote registry {origin_host:?}"
+        ));
+    }
+    Ok(())
 }
 
 fn validate_bearer_realm(request_url: &str, realm: &str) -> Result<(reqwest::Url, bool), OciError> {
@@ -1450,6 +1526,90 @@ mod tests {
             .await
             .expect_err("tampered pinned manifest must fail digest verification");
         assert!(matches!(err, OciError::DigestMismatch { .. }));
+
+        server_task.abort();
+        let _ = fs::remove_dir_all(&cache);
+    }
+
+    #[tokio::test]
+    async fn rejects_ssrf_http_redirect_to_metadata_before_connecting() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req_buf = vec![0_u8; 2048];
+                let _ = stream.read(&mut req_buf).await;
+                let resp = "HTTP/1.1 302 Found\r\nLocation: http://metadata.google.internal/computeMetadata/v1/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cache = std::env::temp_dir().join(format!(
+            "mabox-oci-ssrf-redirect-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&cache);
+        let client = OciRegistryClient::new(&cache).expect("client");
+        let source = OciSource::parse(&format!("{addr}/demo/app:latest")).expect("parse");
+        let platform = OciPlatform::linux_for_arch("amd64").expect("arch");
+
+        let err = client
+            .pull_image(&source, &platform, &RegistryAuth::Anonymous)
+            .await
+            .expect_err("302 redirect to metadata.google.internal must be blocked");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("refusing") && msg.contains("redirect"),
+            "Bug #12: OciRegistryClient followed SSRF 302 redirect instead of refusing it! err={msg}"
+        );
+
+        // Verify full redirect policy matrix directly.
+        let remote =
+            reqwest::Url::parse("https://evil-registry.example.com/v2/app/manifests/v1").unwrap();
+        assert!(
+            validate_redirect_url(
+                &remote,
+                &reqwest::Url::parse("http://169.254.169.254/latest/meta-data/").unwrap()
+            )
+            .is_err()
+        );
+        assert!(
+            validate_redirect_url(
+                &remote,
+                &reqwest::Url::parse("https://169.254.169.254/latest/meta-data/").unwrap()
+            )
+            .is_err()
+        );
+        assert!(
+            validate_redirect_url(
+                &remote,
+                &reqwest::Url::parse("https://127.0.0.1:8080/v1/keys").unwrap()
+            )
+            .is_err()
+        );
+        assert!(
+            validate_redirect_url(
+                &remote,
+                &reqwest::Url::parse("https://10.0.0.5/internal").unwrap()
+            )
+            .is_err()
+        );
+        assert!(
+            validate_redirect_url(
+                &remote,
+                &reqwest::Url::parse("http://cdn.example.com/blob").unwrap()
+            )
+            .is_err(),
+            "HTTPS->HTTP redirect downgrade must be refused"
+        );
+        assert!(
+            validate_redirect_url(
+                &remote,
+                &reqwest::Url::parse("https://cdn.example.com/blob").unwrap()
+            )
+            .is_ok(),
+            "HTTPS->HTTPS public CDN redirect must remain allowed"
+        );
 
         server_task.abort();
         let _ = fs::remove_dir_all(&cache);

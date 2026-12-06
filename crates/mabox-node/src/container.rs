@@ -1015,7 +1015,7 @@ impl ContainerRuntime {
     /// snapshot commit, or cleanup fails.
     pub fn build_template(
         &mut self,
-        _tenant: &str,
+        tenant: &str,
         template_id: &str,
         version: u64,
         spec: &TemplateSpec,
@@ -1025,7 +1025,9 @@ impl ContainerRuntime {
             spec.base_image,
             spec.steps.len()
         )];
-        let bake_sandbox_name = format!("tmpl-{}-v{version}", template_id.replace('.', "-"));
+        let safe_tenant = template_builder::sanitize_template_path_segment(tenant);
+        let safe_template = template_builder::sanitize_template_path_segment(template_id);
+        let bake_sandbox_name = format!("tmpl-{safe_tenant}-{safe_template}-v{version}");
         let bake_id = SandboxId::new(bake_sandbox_name.clone())
             .map_err(|e| ContainerRuntimeError::Policy(e.to_string()))?;
         let checkpoint_id = format!("golden-v{version}");

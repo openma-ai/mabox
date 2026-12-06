@@ -27,9 +27,13 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as AsyncBufReader};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 #[cfg(unix)]
+use std::io::Read as _;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream as StdUnixStream;
+#[cfg(unix)]
+use tokio::io::AsyncReadExt as _;
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 
@@ -41,6 +45,12 @@ pub const SHIM_STATE_FILE: &str = "shim-state.json";
 pub const SHIM_SOCKET_FILE: &str = "shim.sock";
 /// Maximum line length for local UDS JSON RPC frames (1 MiB).
 const MAX_SHIM_RPC_LINE_BYTES: usize = 1024 * 1024;
+#[cfg(unix)]
+fn max_shim_rpc_read_limit() -> u64 {
+    u64::try_from(MAX_SHIM_RPC_LINE_BYTES)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1)
+}
 /// Default UDS RPC timeout for agent-to-shim handshake/control calls.
 pub const DEFAULT_SHIM_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -305,9 +315,9 @@ impl ShimClient {
             stream.write_all(line.as_bytes())?;
             stream.flush()?;
 
-            let mut reader = BufReader::new(stream);
-            let mut response_line = String::new();
-            let read_bytes = reader.read_line(&mut response_line)?;
+            let mut reader = BufReader::new(stream).take(max_shim_rpc_read_limit());
+            let mut response_buf = Vec::new();
+            let read_bytes = reader.read_until(b'\n', &mut response_buf)?;
             if read_bytes == 0 {
                 return Err(ShimError::Protocol(
                     "shim closed connection before responding".to_owned(),
@@ -318,6 +328,8 @@ impl ShimClient {
                     "shim response exceeded {MAX_SHIM_RPC_LINE_BYTES} bytes"
                 )));
             }
+            let response_line = std::str::from_utf8(&response_buf)
+                .map_err(|err| ShimError::Protocol(format!("non-UTF-8 shim response: {err}")))?;
             let response: ShimResponse = serde_json::from_str(response_line.trim())?;
             Ok(response)
         }
@@ -353,10 +365,10 @@ impl ShimClient {
             .await
             .map_err(|_| ShimError::Protocol("timed out writing to shim.sock".to_owned()))??;
 
-            let mut reader = AsyncBufReader::new(stream);
-            let mut response_line = String::new();
+            let mut reader = AsyncBufReader::new(stream).take(max_shim_rpc_read_limit());
+            let mut response_buf = Vec::new();
             let read_bytes =
-                tokio::time::timeout(self.timeout, reader.read_line(&mut response_line))
+                tokio::time::timeout(self.timeout, reader.read_until(b'\n', &mut response_buf))
                     .await
                     .map_err(|_| {
                         ShimError::Protocol("timed out reading response from shim.sock".to_owned())
@@ -371,6 +383,8 @@ impl ShimClient {
                     "shim response exceeded {MAX_SHIM_RPC_LINE_BYTES} bytes"
                 )));
             }
+            let response_line = std::str::from_utf8(&response_buf)
+                .map_err(|err| ShimError::Protocol(format!("non-UTF-8 shim response: {err}")))?;
             let response: ShimResponse = serde_json::from_str(response_line.trim())?;
             Ok(response)
         }
@@ -491,9 +505,19 @@ impl ShimRuntimeState {
                 return true;
             }
             self.child = None;
+            // Clear to 0 (non-None sentinel) so Destroy never signals a recycled
+            // host PID while discover_verified_shims still knows a Firecracker
+            // child existed and has exited.
+            self.descriptor.firecracker_pid = Some(0);
             return false;
         }
-        self.descriptor.firecracker_pid.is_some_and(is_pid_alive)
+        if let Some(pid) = self.descriptor.firecracker_pid {
+            if is_pid_alive(pid) {
+                return true;
+            }
+            self.descriptor.firecracker_pid = Some(0);
+        }
+        false
     }
 }
 
@@ -513,6 +537,19 @@ impl ShimServerHandle {
         &self.socket_path
     }
 
+    /// Waits for the shim server task to exit on its own (for example after a
+    /// [`ShimRequest::Destroy`] RPC).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShimError`] if the server task reported an error or panicked.
+    pub async fn wait_for_exit(&mut self) -> Result<(), ShimError> {
+        match (&mut self.join).await {
+            Ok(res) => res,
+            Err(err) => Err(ShimError::Protocol(format!("shim task join error: {err}"))),
+        }
+    }
+
     /// Requests the shim server loop to shut down cleanly and waits for exit.
     ///
     /// # Errors
@@ -528,6 +565,19 @@ impl ShimServerHandle {
     }
 }
 
+#[cfg(unix)]
+struct SpawnedChildGuard(Option<Child>);
+
+#[cfg(unix)]
+impl Drop for SpawnedChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut spawned) = self.0.take() {
+            let _ = spawned.kill();
+            let _ = spawned.wait();
+        }
+    }
+}
+
 /// Starts a shim UDS server listening on `config.descriptor.shim_sock_path`,
 /// optionally spawning `config.managed_process`, and persisting
 /// `config.state_path` atomically.
@@ -537,7 +587,7 @@ impl ShimServerHandle {
 /// Returns [`ShimError`] if process spawn, descriptor persistence, or UDS bind fails.
 #[cfg(unix)]
 pub fn start_shim_server(mut config: ShimServerConfig) -> Result<ShimServerHandle, ShimError> {
-    let mut child: Option<Child> = None;
+    let mut child_guard = SpawnedChildGuard(None);
     if let Some(proc_spec) = &config.managed_process {
         let spawned = Command::new(&proc_spec.program)
             .args(&proc_spec.args)
@@ -547,7 +597,7 @@ pub fn start_shim_server(mut config: ShimServerConfig) -> Result<ShimServerHandl
             .stderr(Stdio::null())
             .spawn()?;
         config.descriptor.firecracker_pid = Some(spawned.id());
-        child = Some(spawned);
+        child_guard.0 = Some(spawned);
     }
 
     config.descriptor.shim_protocol_version = SHIM_PROTOCOL_VERSION;
@@ -562,7 +612,11 @@ pub fn start_shim_server(mut config: ShimServerConfig) -> Result<ShimServerHandl
     let listener = UnixListener::bind(&sock_path)?;
     let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
 
-    write_shim_state_atomic(&config.state_path, &config.descriptor)?;
+    if let Err(err) = write_shim_state_atomic(&config.state_path, &config.descriptor) {
+        let _ = fs::remove_file(&sock_path);
+        return Err(err);
+    }
+    let child = child_guard.0.take();
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_notify = Arc::new(Notify::new());
@@ -640,9 +694,9 @@ async fn handle_shim_connection(
     shutdown_notify: Arc<Notify>,
 ) -> Result<(), ShimError> {
     let (read_half, mut write_half) = stream.into_split();
-    let mut reader = AsyncBufReader::new(read_half);
-    let mut line = String::new();
-    let n = reader.read_line(&mut line).await?;
+    let mut reader = AsyncBufReader::new(read_half).take(max_shim_rpc_read_limit());
+    let mut line_buf = Vec::new();
+    let n = reader.read_until(b'\n', &mut line_buf).await?;
     if n == 0 {
         return Ok(());
     }
@@ -658,20 +712,33 @@ async fn handle_shim_connection(
         return Ok(());
     }
 
-    let response = match serde_json::from_str::<ShimRequest>(line.trim()) {
-        Ok(req) => {
-            process_shim_request(req, &state, &state_path, &shutdown, &shutdown_notify).await
-        }
-        Err(err) => ShimResponse::Error {
-            code: "invalid_request".to_owned(),
-            message: err.to_string(),
-        },
+    let (response, trigger_shutdown) = match std::str::from_utf8(&line_buf)
+        .map_err(|err| err.to_string())
+        .and_then(|line| {
+            serde_json::from_str::<ShimRequest>(line.trim()).map_err(|e| e.to_string())
+        }) {
+        Ok(req) => process_shim_request(req, &state, &state_path).await,
+        Err(message) => (
+            ShimResponse::Error {
+                code: "invalid_request".to_owned(),
+                message,
+            },
+            false,
+        ),
     };
 
     let mut encoded = serde_json::to_string(&response)?;
     encoded.push('\n');
-    write_half.write_all(encoded.as_bytes()).await?;
-    write_half.flush().await?;
+    let write_res = async {
+        write_half.write_all(encoded.as_bytes()).await?;
+        write_half.flush().await
+    }
+    .await;
+    if trigger_shutdown {
+        shutdown.store(true, Ordering::Release);
+        shutdown_notify.notify_waiters();
+    }
+    write_res?;
     Ok(())
 }
 
@@ -681,9 +748,7 @@ async fn process_shim_request(
     request: ShimRequest,
     state: &Arc<AsyncMutex<ShimRuntimeState>>,
     state_path: &Path,
-    shutdown: &Arc<AtomicBool>,
-    shutdown_notify: &Arc<Notify>,
-) -> ShimResponse {
+) -> (ShimResponse, bool) {
     let mut guard = state.lock().await;
     match request {
         ShimRequest::Handshake {
@@ -692,43 +757,55 @@ async fn process_shim_request(
             expected_fence_token,
         } => {
             if guard.descriptor.sandbox_id != expected_sandbox_id {
-                return ShimResponse::Error {
-                    code: "sandbox_mismatch".to_owned(),
-                    message: format!(
-                        "shim owns sandbox {}, not {expected_sandbox_id}",
-                        guard.descriptor.sandbox_id
-                    ),
-                };
+                return (
+                    ShimResponse::Error {
+                        code: "sandbox_mismatch".to_owned(),
+                        message: format!(
+                            "shim owns sandbox {}, not {expected_sandbox_id}",
+                            guard.descriptor.sandbox_id
+                        ),
+                    },
+                    false,
+                );
             }
             if guard.descriptor.generation != expected_generation
                 || guard.descriptor.fence_token != expected_fence_token
             {
-                return ShimResponse::Error {
-                    code: "stale_fence".to_owned(),
-                    message: format!(
-                        "shim fence is ({}, {}), expected ({expected_generation}, {expected_fence_token})",
-                        guard.descriptor.generation, guard.descriptor.fence_token
-                    ),
-                };
+                return (
+                    ShimResponse::Error {
+                        code: "stale_fence".to_owned(),
+                        message: format!(
+                            "shim fence is ({}, {}), expected ({expected_generation}, {expected_fence_token})",
+                            guard.descriptor.generation, guard.descriptor.fence_token
+                        ),
+                    },
+                    false,
+                );
             }
             let alive = guard.check_firecracker_alive();
-            ShimResponse::Ok {
-                descriptor: guard.descriptor.clone(),
-                firecracker_alive: alive,
-                uffd_healthy: guard.uffd_healthy,
-                egress_proxy_healthy: guard.egress_proxy_healthy,
-            }
+            (
+                ShimResponse::Ok {
+                    descriptor: guard.descriptor.clone(),
+                    firecracker_alive: alive,
+                    uffd_healthy: guard.uffd_healthy,
+                    egress_proxy_healthy: guard.egress_proxy_healthy,
+                },
+                false,
+            )
         }
         ShimRequest::Status | ShimRequest::Detach => {
             // Detach intentionally leaves Firecracker, UFFD, and egress proxy
             // completely untouched so the sandbox runs with 0 ms pause.
             let alive = guard.check_firecracker_alive();
-            ShimResponse::Ok {
-                descriptor: guard.descriptor.clone(),
-                firecracker_alive: alive,
-                uffd_healthy: guard.uffd_healthy,
-                egress_proxy_healthy: guard.egress_proxy_healthy,
-            }
+            (
+                ShimResponse::Ok {
+                    descriptor: guard.descriptor.clone(),
+                    firecracker_alive: alive,
+                    uffd_healthy: guard.uffd_healthy,
+                    egress_proxy_healthy: guard.egress_proxy_healthy,
+                },
+                false,
+            )
         }
         ShimRequest::UpdateFence {
             generation,
@@ -736,70 +813,104 @@ async fn process_shim_request(
             state: next_state,
             last_checkpoint,
         } => {
-            guard.descriptor.generation = generation;
-            guard.descriptor.fence_token = fence_token;
-            guard.descriptor.state = next_state;
+            if generation < guard.descriptor.generation
+                || fence_token < guard.descriptor.fence_token
+            {
+                return (
+                    ShimResponse::Error {
+                        code: "stale_fence".to_owned(),
+                        message: format!(
+                            "rejected regressive fence ({generation}, {fence_token}) < current ({}, {})",
+                            guard.descriptor.generation, guard.descriptor.fence_token
+                        ),
+                    },
+                    false,
+                );
+            }
+            let mut next_descriptor = guard.descriptor.clone();
+            next_descriptor.generation = generation;
+            next_descriptor.fence_token = fence_token;
+            next_descriptor.state = next_state;
             if last_checkpoint.is_some() {
-                guard.descriptor.last_checkpoint = last_checkpoint;
+                next_descriptor.last_checkpoint = last_checkpoint;
             }
-            guard.descriptor.updated_unix_ms = unix_now_ms();
-            if let Err(err) = write_shim_state_atomic(state_path, &guard.descriptor) {
-                return ShimResponse::Error {
-                    code: "persist_failed".to_owned(),
-                    message: err.to_string(),
-                };
+            next_descriptor.updated_unix_ms = unix_now_ms();
+            if let Err(err) = write_shim_state_atomic(state_path, &next_descriptor) {
+                return (
+                    ShimResponse::Error {
+                        code: "persist_failed".to_owned(),
+                        message: err.to_string(),
+                    },
+                    false,
+                );
             }
+            guard.descriptor = next_descriptor;
             let alive = guard.check_firecracker_alive();
-            ShimResponse::Ok {
-                descriptor: guard.descriptor.clone(),
-                firecracker_alive: alive,
-                uffd_healthy: guard.uffd_healthy,
-                egress_proxy_healthy: guard.egress_proxy_healthy,
-            }
+            (
+                ShimResponse::Ok {
+                    descriptor: guard.descriptor.clone(),
+                    firecracker_alive: alive,
+                    uffd_healthy: guard.uffd_healthy,
+                    egress_proxy_healthy: guard.egress_proxy_healthy,
+                },
+                false,
+            )
         }
         ShimRequest::Pause => {
             let fc_sock = guard.descriptor.firecracker_sock_path.clone();
             if fc_sock.exists() {
                 let client = FirecrackerClient::new(&fc_sock);
                 if let Err(err) = client.pause() {
-                    return ShimResponse::Error {
-                        code: "firecracker_pause_failed".to_owned(),
-                        message: err.to_string(),
-                    };
+                    return (
+                        ShimResponse::Error {
+                            code: "firecracker_pause_failed".to_owned(),
+                            message: err.to_string(),
+                        },
+                        false,
+                    );
                 }
             }
             guard.descriptor.state = ShimSandboxState::Paused;
             guard.descriptor.updated_unix_ms = unix_now_ms();
             let _ = write_shim_state_atomic(state_path, &guard.descriptor);
             let alive = guard.check_firecracker_alive();
-            ShimResponse::Ok {
-                descriptor: guard.descriptor.clone(),
-                firecracker_alive: alive,
-                uffd_healthy: guard.uffd_healthy,
-                egress_proxy_healthy: guard.egress_proxy_healthy,
-            }
+            (
+                ShimResponse::Ok {
+                    descriptor: guard.descriptor.clone(),
+                    firecracker_alive: alive,
+                    uffd_healthy: guard.uffd_healthy,
+                    egress_proxy_healthy: guard.egress_proxy_healthy,
+                },
+                false,
+            )
         }
         ShimRequest::Resume => {
             let fc_sock = guard.descriptor.firecracker_sock_path.clone();
             if fc_sock.exists() {
                 let client = FirecrackerClient::new(&fc_sock);
                 if let Err(err) = client.resume() {
-                    return ShimResponse::Error {
-                        code: "firecracker_resume_failed".to_owned(),
-                        message: err.to_string(),
-                    };
+                    return (
+                        ShimResponse::Error {
+                            code: "firecracker_resume_failed".to_owned(),
+                            message: err.to_string(),
+                        },
+                        false,
+                    );
                 }
             }
             guard.descriptor.state = ShimSandboxState::Running;
             guard.descriptor.updated_unix_ms = unix_now_ms();
             let _ = write_shim_state_atomic(state_path, &guard.descriptor);
             let alive = guard.check_firecracker_alive();
-            ShimResponse::Ok {
-                descriptor: guard.descriptor.clone(),
-                firecracker_alive: alive,
-                uffd_healthy: guard.uffd_healthy,
-                egress_proxy_healthy: guard.egress_proxy_healthy,
-            }
+            (
+                ShimResponse::Ok {
+                    descriptor: guard.descriptor.clone(),
+                    firecracker_alive: alive,
+                    uffd_healthy: guard.uffd_healthy,
+                    egress_proxy_healthy: guard.egress_proxy_healthy,
+                },
+                false,
+            )
         }
         ShimRequest::Balloon { amount_mib } => {
             let fc_sock = guard.descriptor.firecracker_sock_path.clone();
@@ -809,44 +920,54 @@ async fn process_shim_request(
                 if let Err(err) = client.patch_balloon(&BalloonUpdate {
                     amount_mib: amount_u32,
                 }) {
-                    return ShimResponse::Error {
-                        code: "firecracker_balloon_failed".to_owned(),
-                        message: err.to_string(),
-                    };
+                    return (
+                        ShimResponse::Error {
+                            code: "firecracker_balloon_failed".to_owned(),
+                            message: err.to_string(),
+                        },
+                        false,
+                    );
                 }
             }
             let alive = guard.check_firecracker_alive();
-            ShimResponse::Ok {
-                descriptor: guard.descriptor.clone(),
-                firecracker_alive: alive,
-                uffd_healthy: guard.uffd_healthy,
-                egress_proxy_healthy: guard.egress_proxy_healthy,
-            }
+            (
+                ShimResponse::Ok {
+                    descriptor: guard.descriptor.clone(),
+                    firecracker_alive: alive,
+                    uffd_healthy: guard.uffd_healthy,
+                    egress_proxy_healthy: guard.egress_proxy_healthy,
+                },
+                false,
+            )
         }
         ShimRequest::Destroy => {
             if let Some(mut c) = guard.child.take() {
                 let _ = c.kill();
                 let _ = c.wait();
+                guard.descriptor.firecracker_pid = Some(0);
             } else if let Some(pid) = guard.descriptor.firecracker_pid
+                && pid > 0
                 && let Ok(raw) = i32::try_from(pid)
             {
                 let _ = nix::sys::signal::kill(
                     nix::unistd::Pid::from_raw(raw),
                     nix::sys::signal::Signal::SIGTERM,
                 );
+                guard.descriptor.firecracker_pid = Some(0);
             }
             guard.descriptor.state = ShimSandboxState::Stopped;
             guard.descriptor.updated_unix_ms = unix_now_ms();
             let _ = fs::remove_file(state_path);
             let desc = guard.descriptor.clone();
-            shutdown.store(true, Ordering::Release);
-            shutdown_notify.notify_waiters();
-            ShimResponse::Ok {
-                descriptor: desc,
-                firecracker_alive: false,
-                uffd_healthy: false,
-                egress_proxy_healthy: false,
-            }
+            (
+                ShimResponse::Ok {
+                    descriptor: desc,
+                    firecracker_alive: false,
+                    uffd_healthy: false,
+                    egress_proxy_healthy: false,
+                },
+                true,
+            )
         }
     }
 }
@@ -977,6 +1098,199 @@ mod tests {
         ));
         handle.shutdown().await.expect("shim shutdown");
         assert!(!sb_dir.join(SHIM_STATE_FILE).exists());
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn update_fence_enforces_monotonicity_and_wait_for_exit_completes_on_destroy() {
+        let state_dir = short_tmp_dir("fence-mono");
+        let sb_dir = state_dir.join("sandboxes").join("sb-fence-1");
+        std::fs::create_dir_all(&sb_dir).expect("create sb dir");
+
+        let descriptor = ShimStateDescriptor {
+            shim_protocol_version: SHIM_PROTOCOL_VERSION,
+            shim_pid: 0,
+            firecracker_pid: None,
+            shim_sock_path: sb_dir.join(SHIM_SOCKET_FILE),
+            firecracker_sock_path: sb_dir.join("firecracker.sock"),
+            vsock_uds_path: sb_dir.join("guest.vsock"),
+            tenant: "acme".to_owned(),
+            sandbox_id: "sb-fence-1".to_owned(),
+            generation: 5,
+            fence_token: 10,
+            state: ShimSandboxState::Running,
+            runtime_compat: None,
+            base_layer: None,
+            writable_rootfs: None,
+            last_checkpoint: None,
+            spec: None,
+            policy_redacted: serde_json::json!({}),
+            updated_unix_ms: 0,
+        };
+
+        let mut handle = start_shim_server(ShimServerConfig {
+            state_path: sb_dir.join(SHIM_STATE_FILE),
+            descriptor,
+            managed_process: None,
+            uffd_healthy: true,
+            egress_proxy_healthy: true,
+        })
+        .expect("start shim server");
+
+        let client = ShimClient::new(handle.socket_path());
+
+        // Regressive generation must be rejected.
+        let regressive_gen = client
+            .send_async(&ShimRequest::UpdateFence {
+                generation: 4,
+                fence_token: 11,
+                state: ShimSandboxState::Running,
+                last_checkpoint: None,
+            })
+            .await
+            .expect("regressive gen rpc");
+        assert!(matches!(
+            regressive_gen,
+            ShimResponse::Error { ref code, .. } if code == "stale_fence"
+        ));
+
+        // Regressive fence_token must be rejected.
+        let regressive_fence = client
+            .send_async(&ShimRequest::UpdateFence {
+                generation: 5,
+                fence_token: 9,
+                state: ShimSandboxState::Running,
+                last_checkpoint: None,
+            })
+            .await
+            .expect("regressive fence rpc");
+        assert!(matches!(
+            regressive_fence,
+            ShimResponse::Error { ref code, .. } if code == "stale_fence"
+        ));
+
+        // Monotonic advance succeeds and persists.
+        let advanced = client
+            .send_async(&ShimRequest::UpdateFence {
+                generation: 6,
+                fence_token: 11,
+                state: ShimSandboxState::Paused,
+                last_checkpoint: Some("cp-1".to_owned()),
+            })
+            .await
+            .expect("monotonic advance rpc");
+        assert!(matches!(
+            advanced,
+            ShimResponse::Ok { ref descriptor, .. }
+                if descriptor.generation == 6
+                    && descriptor.fence_token == 11
+                    && descriptor.state == ShimSandboxState::Paused
+        ));
+
+        // Destroy must allow wait_for_exit() to complete cleanly without calling shutdown().
+        let destroy = client
+            .send_async(&ShimRequest::Destroy)
+            .await
+            .expect("destroy rpc");
+        assert!(matches!(destroy, ShimResponse::Ok { .. }));
+        tokio::time::timeout(std::time::Duration::from_secs(2), handle.wait_for_exit())
+            .await
+            .expect("wait_for_exit should resolve after Destroy")
+            .expect("shim task should exit cleanly");
+
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[tokio::test]
+    async fn exited_managed_child_clears_firecracker_pid_and_start_cleans_up_on_bind_error() {
+        let state_dir = short_tmp_dir("exited-child");
+        let sb_dir = state_dir.join("sandboxes").join("sb-exit-1");
+        std::fs::create_dir_all(&sb_dir).expect("create sb dir");
+
+        let descriptor = ShimStateDescriptor {
+            shim_protocol_version: SHIM_PROTOCOL_VERSION,
+            shim_pid: 0,
+            firecracker_pid: None,
+            shim_sock_path: sb_dir.join(SHIM_SOCKET_FILE),
+            firecracker_sock_path: sb_dir.join("firecracker.sock"),
+            vsock_uds_path: sb_dir.join("guest.vsock"),
+            tenant: "acme".to_owned(),
+            sandbox_id: "sb-exit-1".to_owned(),
+            generation: 1,
+            fence_token: 1,
+            state: ShimSandboxState::Running,
+            runtime_compat: None,
+            base_layer: None,
+            writable_rootfs: None,
+            last_checkpoint: None,
+            spec: None,
+            policy_redacted: serde_json::json!({}),
+            updated_unix_ms: 0,
+        };
+
+        let mut handle = start_shim_server(ShimServerConfig {
+            state_path: sb_dir.join(SHIM_STATE_FILE),
+            descriptor: descriptor.clone(),
+            managed_process: Some(ShimManagedProcess {
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".to_owned(), "exit 0".to_owned()],
+                workdir: sb_dir.clone(),
+            }),
+            uffd_healthy: true,
+            egress_proxy_healthy: true,
+        })
+        .expect("start shim server");
+
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let client = ShimClient::new(handle.socket_path());
+        let status = client
+            .send_async(&ShimRequest::Status)
+            .await
+            .expect("status rpc");
+        match status {
+            ShimResponse::Ok {
+                descriptor,
+                firecracker_alive,
+                ..
+            } => {
+                assert!(!firecracker_alive);
+                assert_eq!(descriptor.firecracker_pid, Some(0));
+            }
+            ShimResponse::Error { code, message } => panic!("unexpected error {code}: {message}"),
+        }
+
+        // discover_verified_shims must NOT return a shim whose Firecracker child exited.
+        let sd = state_dir.clone();
+        let discovered = tokio::task::spawn_blocking(move || discover_verified_shims(&sd))
+            .await
+            .expect("discover");
+        assert_eq!(discovered.len(), 0);
+
+        let _ = client.send_async(&ShimRequest::Destroy).await;
+        let _ = handle.wait_for_exit().await;
+
+        // Also test start_shim_server cleans up spawned child when state_path is a directory (persist fails).
+        let bad_state_dir = sb_dir.join("state-as-dir");
+        std::fs::create_dir_all(&bad_state_dir).expect("create bad state dir");
+        let mut fail_desc = descriptor;
+        fail_desc.shim_sock_path = sb_dir.join("fail.sock");
+        let err = start_shim_server(ShimServerConfig {
+            state_path: bad_state_dir,
+            descriptor: fail_desc,
+            managed_process: Some(ShimManagedProcess {
+                program: PathBuf::from("/bin/sleep"),
+                args: vec!["30".to_owned()],
+                workdir: sb_dir.clone(),
+            }),
+            uffd_healthy: true,
+            egress_proxy_healthy: true,
+        })
+        .err()
+        .expect("state persist into directory must fail");
+        let _ = err;
+        assert!(!sb_dir.join("fail.sock").exists());
+
         let _ = std::fs::remove_dir_all(&state_dir);
     }
 }

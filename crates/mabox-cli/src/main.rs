@@ -1498,6 +1498,50 @@ fn sanitize_archive_relative_path(raw: &Path) -> Result<PathBuf, String> {
     Ok(clean)
 }
 
+fn ensure_safe_dir_inside(
+    canon_dest: &Path,
+    rel_dir: &Path,
+    raw_path: &Path,
+) -> Result<(), String> {
+    let mut current = canon_dest.to_path_buf();
+    for component in rel_dir.components() {
+        if let Component::Normal(part) = component {
+            current.push(part);
+            match fs::symlink_metadata(&current) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "refusing to traverse symlink ancestor during archive extraction: {}",
+                            raw_path.display()
+                        ));
+                    }
+                    if !meta.is_dir() {
+                        return Err(format!(
+                            "archive path component is not a directory: {}",
+                            raw_path.display()
+                        ));
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    fs::create_dir(&current)
+                        .map_err(|e| format!("failed to create dir {}: {e}", current.display()))?;
+                }
+                Err(err) => {
+                    return Err(format!("failed to inspect {}: {err}", current.display()));
+                }
+            }
+        }
+    }
+    let canon_cur = fs::canonicalize(&current).map_err(|e| e.to_string())?;
+    if !canon_cur.starts_with(canon_dest) {
+        return Err(format!(
+            "archive path escapes destination: {}",
+            raw_path.display()
+        ));
+    }
+    Ok(())
+}
+
 fn extract_tar_safely(tar_bytes: &[u8], dest_dir: &Path) -> Result<u64, String> {
     fs::create_dir_all(dest_dir)
         .map_err(|e| format!("failed to create destination {}: {e}", dest_dir.display()))?;
@@ -1522,26 +1566,13 @@ fn extract_tar_safely(tar_bytes: &[u8], dest_dir: &Path) -> Result<u64, String> 
         let target = canon_dest.join(&rel);
         let entry_type = entry.header().entry_type();
         if entry_type.is_dir() {
-            fs::create_dir_all(&target)
-                .map_err(|e| format!("failed to create dir {}: {e}", target.display()))?;
-            let canon_target = fs::canonicalize(&target).map_err(|e| e.to_string())?;
-            if !canon_target.starts_with(&canon_dest) {
-                return Err(format!(
-                    "archive directory escapes destination: {}",
-                    raw_path.display()
-                ));
-            }
+            ensure_safe_dir_inside(&canon_dest, &rel, &raw_path)?;
             count = count.saturating_add(1);
         } else if entry_type.is_file() {
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                let canon_parent = fs::canonicalize(parent).map_err(|e| e.to_string())?;
-                if !canon_parent.starts_with(&canon_dest) {
-                    return Err(format!(
-                        "archive file parent escapes destination: {}",
-                        raw_path.display()
-                    ));
-                }
+            if let Some(rel_parent) = rel.parent()
+                && !rel_parent.as_os_str().is_empty()
+            {
+                ensure_safe_dir_inside(&canon_dest, rel_parent, &raw_path)?;
             }
             if target
                 .symlink_metadata()
@@ -6877,5 +6908,43 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_tar_safely_rejects_symlink_ancestor_before_creating_dirs() {
+        use std::os::unix::fs::symlink;
+
+        let base = env::temp_dir().join(format!(
+            "mabox-cli-tar-ancestor-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let outside = base.join("outside");
+        let dest = base.join("dest");
+        fs::create_dir_all(&outside).expect("create outside");
+        fs::create_dir_all(&dest).expect("create dest");
+        symlink(&outside, dest.join("escape")).expect("create escaping symlink");
+
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(4);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            builder
+                .append_data(&mut hdr, "escape/nested/pwn.txt", &b"evil"[..])
+                .expect("append");
+            builder.finish().expect("finish");
+        }
+
+        let err = extract_tar_safely(&tar_bytes, &dest).expect_err("must reject symlink ancestor");
+        assert!(err.contains("symlink"), "unexpected error: {err}");
+        assert!(
+            !outside.join("nested").exists(),
+            "must not create any directories outside dest before rejecting symlink"
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }

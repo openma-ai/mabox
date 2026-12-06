@@ -5,11 +5,40 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use crate::WorkspaceError;
 use crate::config::repo_id;
+
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unique_sibling_tmp_path(path: &Path) -> PathBuf {
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path.file_name().map_or_else(
+        || "state.json".to_owned(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let tmp_name = format!("{file_name}.tmp.{}.{seq}", std::process::id());
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    }
+}
+
+fn atomic_write_bytes(path: &Path, encoded: &[u8]) -> Result<(), WorkspaceError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = unique_sibling_tmp_path(path);
+    fs::write(&tmp, encoded)?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(())
+}
 
 /// Current JSON schema version for `state.json`.
 pub const REGISTRY_SCHEMA_VERSION: u32 = 1;
@@ -92,15 +121,9 @@ impl BaseDiskMeta {
     ///
     /// Returns an error if writing fails.
     pub fn save(&self, path: &Path) -> Result<(), WorkspaceError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let encoded = serde_json::to_vec_pretty(self)
             .map_err(|e| WorkspaceError::Registry(format!("encode base disk metadata: {e}")))?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, encoded)?;
-        fs::rename(&tmp, path)?;
-        Ok(())
+        atomic_write_bytes(path, &encoded)
     }
 
     /// Returns true if `commit` is already known to be inside `base.ext4`.
@@ -260,14 +283,9 @@ impl WorktreeRegistry {
     /// Returns an error if directories cannot be created or writing fails.
     pub fn save(&self, worktrees_root: &Path) -> Result<PathBuf, WorkspaceError> {
         let path = Self::state_path(worktrees_root, &self.repo_root);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let encoded = serde_json::to_vec_pretty(self)
             .map_err(|error| WorkspaceError::Registry(format!("encode registry: {error}")))?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, encoded)?;
-        fs::rename(&tmp, &path)?;
+        atomic_write_bytes(&path, &encoded)?;
         Ok(path)
     }
 
@@ -329,4 +347,49 @@ pub fn validate_worktree_name(name: &str) -> Result<(), WorkspaceError> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unique_sibling_tmp_paths_never_collide_and_concurrent_saves_stay_valid() {
+        let base = std::env::temp_dir().join(format!(
+            "mabox-ws-registry-concurrent-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("mkdir");
+        let meta_path = base.join("base-meta.json");
+
+        assert_ne!(
+            unique_sibling_tmp_path(&meta_path),
+            unique_sibling_tmp_path(&meta_path)
+        );
+
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let p = meta_path.clone();
+                std::thread::spawn(move || {
+                    for j in 0..10 {
+                        let meta = BaseDiskMeta {
+                            checked_out_commit: format!("commit-{i}-{j}"),
+                            ..BaseDiskMeta::default()
+                        };
+                        meta.save(&p).expect("concurrent save");
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("join thread");
+        }
+
+        let loaded = BaseDiskMeta::load(&meta_path)
+            .expect("load valid json")
+            .expect("meta exists");
+        assert!(loaded.checked_out_commit.starts_with("commit-"));
+        let _ = fs::remove_dir_all(&base);
+    }
 }

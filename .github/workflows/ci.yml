@@ -132,6 +132,68 @@ jobs:
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
       - run: scripts/ci.sh helm
 
+  tla-formal-verification:
+    name: TLA+ formal verification (TLC)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Fetch and verify pinned tla2tools.jar
+        run: |
+          mkdir -p target/tla
+          curl -fsSL -o target/tla/tla2tools.jar \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  target/tla/tla2tools.jar" \
+            | sha256sum -c -
+      - run: scripts/ci.sh tla
+
+  lean4-formal-verification:
+    name: Lean 4 unbounded proofs & DRT
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Install zstd and fetch pinned Lean 4 v4.16.0
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zstd
+          mkdir -p target/tools/lean4
+          curl -fsSL -o target/tools/lean4.tar.zst \
+            https://github.com/leanprover/lean4/releases/download/v4.16.0/lean-4.16.0-linux.tar.zst
+          echo "cdd31f1064783fff163be53e285722102f16767e65e6fb7f7cb1c232514e0c3a  target/tools/lean4.tar.zst" \
+            | sha256sum -c -
+          tar --zstd -xf target/tools/lean4.tar.zst -C target/tools/lean4 --strip-components=1
+          rm -f target/tools/lean4.tar.zst
+          echo "$PWD/target/tools/lean4/bin" >> "$GITHUB_PATH"
+      - run: scripts/ci.sh lean
+
+  miri-ub-check:
+    name: Miri UB & Stacked Borrows
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+      - uses: Swatinem/rust-cache@v2
+      - run: scripts/ci.sh miri
+
+  fvdd-mutants-core:
+    name: FVDD mutation gate (core policy & FSMs)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants@27.1.0
+      - run: scripts/ci.sh mutants
+
   macos-arm64:
     name: macOS ARM64 parity & Swift VZ helper
     runs-on: macos-latest

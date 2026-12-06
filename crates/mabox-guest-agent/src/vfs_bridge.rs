@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -27,7 +27,23 @@ use mabox_protocol::{
 };
 
 const QUIESCE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
-const QUIESCE_POLL_INTERVAL: Duration = Duration::from_millis(5);
+const FUSE_POSIX_EIO: i32 = 5;
+
+/// Encodes a Linux FUSE `fuse_out_header` (`len=16, error=-EIO, unique`) from
+/// a raw `fuse_in_header` so a failed vsock send wakes the waiting guest
+/// kernel thread immediately instead of wedging it in D-state.
+fn encode_fuse_eio_reply(raw_fuse: &[u8]) -> Option<[u8; 16]> {
+    let unique_bytes: [u8; 8] = raw_fuse.get(8..16)?.try_into().ok()?;
+    let unique = u64::from_ne_bytes(unique_bytes);
+    if unique == 0 {
+        return None;
+    }
+    let mut out = [0_u8; 16];
+    out[0..4].copy_from_slice(&16_u32.to_ne_bytes());
+    out[4..8].copy_from_slice(&(-FUSE_POSIX_EIO).to_ne_bytes());
+    out[8..16].copy_from_slice(&unique.to_ne_bytes());
+    Some(out)
+}
 
 /// Abstraction over a single mounted guest `/dev/fuse` file descriptor.
 pub trait GuestFuseDevice: Send + Sync {
@@ -184,11 +200,20 @@ struct ActiveGuestMount {
     stop: Arc<AtomicBool>,
 }
 
+#[derive(Clone, Copy)]
+struct PendingQuiesce {
+    initial_in_flight: u32,
+    deadline: Instant,
+}
+
 struct BridgeState {
     quiesced: bool,
     connected: bool,
     in_flight: u32,
     disconnect_epoch: u64,
+    generation: u64,
+    fence_token: u64,
+    pending_quiesce: Option<PendingQuiesce>,
 }
 
 /// Stateless guest-side `FUSE-over-vsock` bridge surviving host reconnects and
@@ -198,8 +223,6 @@ pub struct GuestVfsBridge {
     mounts: Arc<Mutex<HashMap<u32, ActiveGuestMount>>>,
     writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
     state: Arc<(Mutex<BridgeState>, Condvar)>,
-    generation: AtomicU64,
-    fence_token: AtomicU64,
     max_in_flight: u32,
     disconnect_abort_timeout: Duration,
     aborted_count: Arc<AtomicU32>,
@@ -235,11 +258,12 @@ impl GuestVfsBridge {
                     connected: false,
                     in_flight: 0,
                     disconnect_epoch: 0,
+                    generation: 0,
+                    fence_token: 0,
+                    pending_quiesce: None,
                 }),
                 Condvar::new(),
             )),
-            generation: AtomicU64::new(0),
-            fence_token: AtomicU64::new(0),
             max_in_flight: max_in_flight.max(1),
             disconnect_abort_timeout,
             aborted_count: Arc::new(AtomicU32::new(0)),
@@ -319,6 +343,7 @@ impl GuestVfsBridge {
             let (lock, cvar) = &*self.state;
             let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
             st.connected = false;
+            st.pending_quiesce = None;
             st.disconnect_epoch = st.disconnect_epoch.wrapping_add(1);
             cvar.notify_all();
             (!st.quiesced, st.disconnect_epoch)
@@ -339,6 +364,29 @@ impl GuestVfsBridge {
             ));
         };
         write_vfs_vsock_frame(writer, frame)
+    }
+
+    fn maybe_flush_pending_quiesce_ack(&self) -> io::Result<()> {
+        let to_send = {
+            let (lock, _) = &*self.state;
+            let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(pending) = st.pending_quiesce
+                && (st.in_flight == 0 || Instant::now() >= pending.deadline)
+            {
+                st.pending_quiesce = None;
+                Some(pending.initial_in_flight)
+            } else {
+                None
+            }
+        };
+        if let Some(drained_in_flight) = to_send {
+            let active_mounts = self.active_mount_ids();
+            return self.send_frame(&VfsVsockFrame::QuiesceAck {
+                drained_in_flight,
+                active_mounts,
+            });
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_lines)]
@@ -388,51 +436,52 @@ impl GuestVfsBridge {
                 if let Some(dev) = device {
                     let _ = dev.write_response(&raw_fuse);
                 }
-                let (lock, cvar) = &*self.state;
-                let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                st.in_flight = st.in_flight.saturating_sub(1);
-                cvar.notify_all();
-                Ok(())
-            }
-            VfsVsockFrame::QuiesceReq { fence_token } => {
-                self.fence_token.store(fence_token, Ordering::Release);
-                let initial_in_flight = {
+                {
                     let (lock, cvar) = &*self.state;
                     let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    st.quiesced = true;
+                    st.in_flight = st.in_flight.saturating_sub(1);
                     cvar.notify_all();
-                    st.in_flight
-                };
-
-                // Wait briefly for any already-forwarded requests to drain while keeping
-                // all `/dev/fuse` descriptors open.
-                let deadline = Instant::now() + QUIESCE_DRAIN_TIMEOUT;
-                loop {
-                    let remaining = {
-                        let (lock, _) = &*self.state;
-                        lock.lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .in_flight
-                    };
-                    if remaining == 0 || Instant::now() >= deadline {
-                        break;
-                    }
-                    thread::sleep(QUIESCE_POLL_INTERVAL);
                 }
-
-                let active_mounts = self.active_mount_ids();
-                self.send_frame(&VfsVsockFrame::QuiesceAck {
-                    drained_in_flight: initial_in_flight,
-                    active_mounts,
-                })
+                self.maybe_flush_pending_quiesce_ack()
+            }
+            VfsVsockFrame::QuiesceReq { fence_token } => {
+                {
+                    let (lock, cvar) = &*self.state;
+                    let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    if mabox_core::fsm::guest_vfs::evaluate_guest_vfs_fence(
+                        st.generation,
+                        st.fence_token,
+                        st.generation,
+                        fence_token,
+                    ) == mabox_core::fsm::guest_vfs::GuestVfsFenceDecision::RejectStaleFence
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!(
+                                "stale QuiesceReq fence_token {fence_token} < current {}",
+                                st.fence_token
+                            ),
+                        ));
+                    }
+                    st.fence_token = fence_token;
+                    st.quiesced = true;
+                    let initial_in_flight = st.in_flight;
+                    st.pending_quiesce = Some(PendingQuiesce {
+                        initial_in_flight,
+                        deadline: Instant::now() + QUIESCE_DRAIN_TIMEOUT,
+                    });
+                    cvar.notify_all();
+                }
+                // Non-blocking: sends QuiesceAck immediately if in_flight == 0,
+                // otherwise keeps the serve_connection reader loop running so
+                // pending FuseResponse frames drain and trigger QuiesceAck.
+                self.maybe_flush_pending_quiesce_ack()
             }
             VfsVsockFrame::PostRestoreHandshake {
                 generation,
                 fence_token,
                 expected_mounts,
             } => {
-                self.generation.store(generation, Ordering::Release);
-                self.fence_token.store(fence_token, Ordering::Release);
                 let active = self.active_mount_ids();
                 let mut restored_mounts = Vec::new();
                 let mut missing_mounts = Vec::new();
@@ -446,7 +495,25 @@ impl GuestVfsBridge {
                 {
                     let (lock, cvar) = &*self.state;
                     let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    if mabox_core::fsm::guest_vfs::evaluate_guest_vfs_fence(
+                        st.generation,
+                        st.fence_token,
+                        generation,
+                        fence_token,
+                    ) == mabox_core::fsm::guest_vfs::GuestVfsFenceDecision::RejectStaleFence
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!(
+                                "stale PostRestoreHandshake ({generation}, {fence_token}) < current ({}, {})",
+                                st.generation, st.fence_token
+                            ),
+                        ));
+                    }
+                    st.generation = generation;
+                    st.fence_token = fence_token;
                     st.quiesced = false;
+                    st.pending_quiesce = None;
                     // Reset any orphaned in-flight count from pre-restore snapshot.
                     st.in_flight = 0;
                     cvar.notify_all();
@@ -465,6 +532,7 @@ impl GuestVfsBridge {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn attach_mount(&self, mount_id: u32, mount_path: &str, read_only: bool) -> io::Result<()> {
         {
             let guard = self.mounts.lock().unwrap_or_else(PoisonError::into_inner);
@@ -489,12 +557,14 @@ impl GuestVfsBridge {
         // Spawn reader pump forwarding `/dev/fuse` requests to the active host vsock writer.
         let writer = Arc::clone(&self.writer);
         let state = Arc::clone(&self.state);
+        let mounts = Arc::clone(&self.mounts);
         let max_in_flight = self.max_in_flight;
         thread::spawn(move || {
             while !stop.load(Ordering::Acquire) {
                 let Ok(Some(raw_fuse)) = device.read_request() else {
                     break;
                 };
+                let eio_reply = encode_fuse_eio_reply(&raw_fuse);
                 // Wait until connected, not quiesced, and below max_in_flight ceiling.
                 let proceed = {
                     let (lock, cvar) = &*state;
@@ -515,6 +585,9 @@ impl GuestVfsBridge {
                     }
                 };
                 if !proceed {
+                    if let Some(eio) = eio_reply {
+                        let _ = device.write_response(&eio);
+                    }
                     break;
                 }
                 let frame = VfsVsockFrame::FuseRequest { mount_id, raw_fuse };
@@ -525,10 +598,40 @@ impl GuestVfsBridge {
                         .is_some_and(|w| write_vfs_vsock_frame(w, &frame).is_ok())
                 };
                 if !send_ok {
-                    let (lock, cvar) = &*state;
-                    let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    st.in_flight = st.in_flight.saturating_sub(1);
-                    cvar.notify_all();
+                    if let Some(eio) = eio_reply {
+                        let _ = device.write_response(&eio);
+                    }
+                    let flush_quiesce = {
+                        let (lock, cvar) = &*state;
+                        let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                        st.in_flight = st.in_flight.saturating_sub(1);
+                        cvar.notify_all();
+                        if let Some(pending) = st.pending_quiesce
+                            && (st.in_flight == 0 || Instant::now() >= pending.deadline)
+                        {
+                            st.pending_quiesce = None;
+                            Some(pending.initial_in_flight)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(drained_in_flight) = flush_quiesce {
+                        let mut active_mounts: Vec<u32> = mounts
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .keys()
+                            .copied()
+                            .collect();
+                        active_mounts.sort_unstable();
+                        let ack = VfsVsockFrame::QuiesceAck {
+                            drained_in_flight,
+                            active_mounts,
+                        };
+                        let mut w_guard = writer.lock().unwrap_or_else(PoisonError::into_inner);
+                        if let Some(w) = w_guard.as_mut() {
+                            let _ = write_vfs_vsock_frame(w, &ack);
+                        }
+                    }
                 }
             }
         });
@@ -840,5 +943,251 @@ mod tests {
             mounter.detached.lock().unwrap().as_slice(),
             &["/mnt/crash".to_owned()]
         );
+    }
+
+    struct ChannelReader {
+        rx: std::sync::mpsc::Receiver<Vec<u8>>,
+        buf: Vec<u8>,
+        pos: usize,
+    }
+
+    impl ChannelReader {
+        fn new(rx: std::sync::mpsc::Receiver<Vec<u8>>) -> Self {
+            Self {
+                rx,
+                buf: Vec::new(),
+                pos: 0,
+            }
+        }
+    }
+
+    impl Read for ChannelReader {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            while self.pos >= self.buf.len() {
+                match self.rx.recv() {
+                    Ok(chunk) => {
+                        self.buf = chunk;
+                        self.pos = 0;
+                    }
+                    Err(_) => return Ok(0),
+                }
+            }
+            let avail = &self.buf[self.pos..];
+            let n = avail.len().min(out.len());
+            out[..n].copy_from_slice(&avail[..n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    struct FailAfterFirstFlush {
+        flushes: usize,
+    }
+
+    impl Write for FailAfterFirstFlush {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.flushes >= 1 {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "vsock dropped"));
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+
+    fn make_raw_fuse_in(unique: u64) -> Vec<u8> {
+        let mut buf = vec![0_u8; 40];
+        buf[0..4].copy_from_slice(&40_u32.to_ne_bytes());
+        buf[4..8].copy_from_slice(&1_u32.to_ne_bytes()); // FUSE_LOOKUP
+        buf[8..16].copy_from_slice(&unique.to_ne_bytes());
+        buf
+    }
+
+    #[test]
+    fn quiesce_with_in_flight_request_drains_without_deadlocking_reader_loop() {
+        let mounter = Arc::new(MockFuseMounter::new());
+        let bridge = Arc::new(GuestVfsBridge::with_timeouts(
+            mounter.clone(),
+            64,
+            Duration::from_secs(5),
+        ));
+
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let send_frame = |frame: &VfsVsockFrame| {
+            let mut bytes = Vec::new();
+            write_vfs_vsock_frame(&mut bytes, frame).unwrap();
+            tx.send(bytes).unwrap();
+        };
+
+        let out_buf = SharedBuf::default();
+        let bridge_thread = Arc::clone(&bridge);
+        let out_clone = out_buf.clone();
+        let srv = thread::spawn(move || {
+            bridge_thread.serve_connection(ChannelReader::new(rx), out_clone)
+        });
+
+        // 1. Attach mount 1.
+        send_frame(&VfsVsockFrame::MountAttach {
+            mount_id: 1,
+            mount_path: "/mnt/live".to_owned(),
+            read_only: false,
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !mounter.devices.lock().unwrap().contains_key(&1) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // 2. Push one kernel FUSE request so in_flight becomes 1 and FuseRequest is written.
+        mounter.devices.lock().unwrap()[&1].push_kernel_request(make_raw_fuse_in(99));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let frames = decode_all_frames(&out_buf.0.lock().unwrap());
+            if frames
+                .iter()
+                .any(|f| matches!(f, VfsVsockFrame::FuseRequest { mount_id: 1, .. }))
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for FuseRequest"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // 3. Send QuiesceReq while in_flight == 1, then FuseResponse immediately after.
+        let started = Instant::now();
+        send_frame(&VfsVsockFrame::QuiesceReq { fence_token: 5 });
+        send_frame(&VfsVsockFrame::FuseResponse {
+            mount_id: 1,
+            raw_fuse: b"ok-reply".to_vec(),
+        });
+        drop(tx);
+        srv.join().unwrap().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "QuiesceReq must NOT self-deadlock for 5s while waiting on FuseResponse"
+        );
+
+        let frames = decode_all_frames(&out_buf.0.lock().unwrap());
+        assert!(frames.contains(&VfsVsockFrame::QuiesceAck {
+            drained_in_flight: 1,
+            active_mounts: vec![1],
+        }));
+        assert_eq!(
+            mounter.devices.lock().unwrap()[&1]
+                .outbound
+                .lock()
+                .unwrap()
+                .as_slice(),
+            &[b"ok-reply".to_vec()]
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn vsock_send_failure_writes_fuse_eio_reply_and_rejects_stale_fences() {
+        let mounter = Arc::new(MockFuseMounter::new());
+        let bridge = Arc::new(GuestVfsBridge::with_timeouts(
+            mounter.clone(),
+            64,
+            Duration::from_secs(5),
+        ));
+
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let bridge_clone = Arc::clone(&bridge);
+        let srv = thread::spawn(move || {
+            bridge_clone
+                .serve_connection(ChannelReader::new(rx), FailAfterFirstFlush { flushes: 0 })
+        });
+
+        let mut attach_bytes = Vec::new();
+        write_vfs_vsock_frame(
+            &mut attach_bytes,
+            &VfsVsockFrame::MountAttach {
+                mount_id: 2,
+                mount_path: "/mnt/eio".to_owned(),
+                read_only: false,
+            },
+        )
+        .unwrap();
+        tx.send(attach_bytes).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !mounter.devices.lock().unwrap().contains_key(&2) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Push FUSE request with unique=0x42; writer fails -> must synthesize -EIO reply!
+        mounter.devices.lock().unwrap()[&2].push_kernel_request(make_raw_fuse_in(0x42));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let eio_reply = loop {
+            if let Some(reply) = mounter.devices.lock().unwrap()[&2]
+                .outbound
+                .lock()
+                .unwrap()
+                .first()
+                .cloned()
+            {
+                break reply;
+            }
+            assert!(Instant::now() < deadline, "expected synthesized -EIO reply");
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(eio_reply.len(), 16);
+        assert_eq!(u32::from_ne_bytes(eio_reply[0..4].try_into().unwrap()), 16);
+        assert_eq!(i32::from_ne_bytes(eio_reply[4..8].try_into().unwrap()), -5);
+        assert_eq!(
+            u64::from_ne_bytes(eio_reply[8..16].try_into().unwrap()),
+            0x42
+        );
+
+        drop(tx);
+        let _ = srv.join().unwrap();
+
+        // Advance fence to (gen=3, fence=20), then verify regressive QuiesceReq and
+        // PostRestoreHandshake are both rejected with PermissionDenied.
+        let mut advance = Vec::new();
+        write_vfs_vsock_frame(
+            &mut advance,
+            &VfsVsockFrame::PostRestoreHandshake {
+                generation: 3,
+                fence_token: 20,
+                expected_mounts: vec![],
+            },
+        )
+        .unwrap();
+        bridge
+            .serve_connection(Cursor::new(advance), SharedBuf::default())
+            .unwrap();
+
+        let mut stale_quiesce = Vec::new();
+        write_vfs_vsock_frame(
+            &mut stale_quiesce,
+            &VfsVsockFrame::QuiesceReq { fence_token: 19 },
+        )
+        .unwrap();
+        let err = bridge
+            .serve_connection(Cursor::new(stale_quiesce), SharedBuf::default())
+            .expect_err("stale QuiesceReq must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        let mut stale_restore = Vec::new();
+        write_vfs_vsock_frame(
+            &mut stale_restore,
+            &VfsVsockFrame::PostRestoreHandshake {
+                generation: 2,
+                fence_token: 25,
+                expected_mounts: vec![],
+            },
+        )
+        .unwrap();
+        let err = bridge
+            .serve_connection(Cursor::new(stale_restore), SharedBuf::default())
+            .expect_err("stale PostRestoreHandshake generation must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 }

@@ -17,7 +17,14 @@ Core commands
   test            Run all workspace tests and doctests
   smoke           Compile and exercise native executable help paths
   scripts         Syntax-check shell and Python helper scripts
+  fvdd            Enforce FVDD Sans-I/O purity, invariants ledger, Lean 4 & TLA+ pairing
+  verify          Run Ring-4 mabox-verify suites (Bolero, Shuttle, CrashFs, Elle, ESR, red-team)
   helm            Lint, render, and preflight Helm profiles
+  tla             Run SANY + TLC formal verification over all TLA+ models
+  lean            Run Lean 4 unbounded proofs, anti-vacuity check, and Rust<->Lean DRT
+  miri            Run Miri UB and Stacked Borrows checks on core, protocol, and Kani mirrors
+  mutants         Run cargo-mutants mutation gate on core policy, tunnel, and guest-VFS FSMs
+  mutants-full    Run cargo-mutants across all files configured in .cargo/mutants.toml
   bench           Compile benchmark targets without running them
   all             Run every core command
 
@@ -46,6 +53,7 @@ check() {
 }
 
 lint() {
+    python3 scripts/check_fvdd.py
     cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 }
 
@@ -68,6 +76,15 @@ smoke() {
 scripts() {
     bash -n scripts/*.sh deploy/production/*.sh
     python3 -m py_compile scripts/*.py benchmarks/harness/*.py
+    python3 scripts/check_fvdd.py
+}
+
+fvdd() {
+    python3 scripts/check_fvdd.py
+}
+
+verify() {
+    cargo test --locked -p mabox-verify
 }
 
 helm_chart() {
@@ -179,6 +196,55 @@ helm_chart() {
     fi
 }
 
+tla() {
+    scripts/verify-tla.sh
+    scripts/verify-tla.sh --reproduce-bugs
+}
+
+lean() {
+    scripts/verify-lean.sh
+}
+
+miri() {
+    cargo +nightly miri test --locked -p mabox-core --lib -- \
+        --skip exhaustive_bfs --skip queue_membership_and_evictions_match_the_resident_set
+    cargo +nightly miri test --locked -p mabox-protocol --lib
+    cargo +nightly miri test --locked -p mabox-verify --test kani_proofs
+}
+
+mutants() {
+    if ! command -v cargo-mutants >/dev/null 2>&1 && [[ -x "$ROOT_DIR/target/tools/mutants-native/bin/cargo-mutants" ]]; then
+        export PATH="$ROOT_DIR/target/tools/mutants-native/bin:$PATH"
+    fi
+    require_command cargo-mutants
+    mkdir -p target/mutants-core
+    # Use a relative CARGO_TARGET_DIR so each cargo-mutants worker scratch tree
+    # compiles into its own isolated target/ directory even if ~/.cargo/config.toml
+    # sets a shared build.target-dir.
+    CARGO_TARGET_DIR=target cargo mutants \
+        --no-config \
+        -j 4 \
+        --package mabox-core \
+        --file crates/mabox-core/src/fsm/policy.rs \
+        --file crates/mabox-core/src/fsm/tunnel.rs \
+        --file crates/mabox-core/src/fsm/guest_vfs.rs \
+        --output target/mutants-core \
+        -- --locked
+}
+
+mutants_full() {
+    if ! command -v cargo-mutants >/dev/null 2>&1 && [[ -x "$ROOT_DIR/target/tools/mutants-native/bin/cargo-mutants" ]]; then
+        export PATH="$ROOT_DIR/target/tools/mutants-native/bin:$PATH"
+    fi
+    require_command cargo-mutants
+    mkdir -p target/mutants-full
+    CARGO_TARGET_DIR=target cargo mutants \
+        -j 4 \
+        --package mabox-core \
+        --output target/mutants-full \
+        -- --locked
+}
+
 bench() {
     cargo bench --workspace --all-features --locked --no-run
 }
@@ -248,7 +314,14 @@ case "$command_name" in
     test) test ;;
     smoke) smoke ;;
     scripts) scripts ;;
+    fvdd) fvdd ;;
+    verify) verify ;;
     helm) helm_chart ;;
+    tla) tla ;;
+    lean) lean ;;
+    miri) miri ;;
+    mutants) mutants ;;
+    mutants-full) mutants_full ;;
     bench) bench ;;
     audit) audit ;;
     coverage) coverage ;;

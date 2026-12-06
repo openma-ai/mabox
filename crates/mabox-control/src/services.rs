@@ -635,16 +635,20 @@ impl ServiceDemandAggregator {
         scaling: &ServiceScalingPolicy,
         current_ready_replicas: u32,
         current_active_replicas: u32,
-        report: EdgeScaleDemand,
+        mut report: EdgeScaleDemand,
         now_unix_ms: u64,
     ) -> ScaleReconcileDecision {
+        let revision_id = report.revision_id.clone();
         let key = (
             tenant.to_owned(),
             service_id.to_owned(),
-            report.revision_id.clone(),
+            revision_id.clone(),
         );
         let window = self.windows.entry(key).or_default();
-        let entry_ts = report.observed_unix_ms.max(now_unix_ms);
+        // Never allow client-supplied future timestamps to poison demand TTL or
+        // stabilization history beyond authoritative server `now_unix_ms`.
+        report.observed_unix_ms = report.observed_unix_ms.min(now_unix_ms);
+        let entry_ts = now_unix_ms;
         window.by_edge.insert(report.edge_id.clone(), report);
 
         // Prune expired Edge reports.
@@ -690,11 +694,7 @@ impl ServiceDemandAggregator {
         let drain_delta = current_active_replicas.saturating_sub(stabilized_desired);
 
         ScaleReconcileDecision {
-            revision_id: window
-                .by_edge
-                .values()
-                .next()
-                .map_or_default(|r| r.revision_id.clone()),
+            revision_id,
             active_edges,
             total_inflight,
             total_queued,
@@ -862,8 +862,8 @@ struct ServiceRegistryInner {
     services: BTreeMap<(String, String), ServiceRecord>,
     /// `(tenant, service_id, revision_id) -> ServiceRevision`
     revisions: BTreeMap<(String, String, String), ServiceRevision>,
-    /// `sandbox_id -> ServiceReplica`
-    replicas: BTreeMap<String, ServiceReplica>,
+    /// `(tenant, sandbox_id) -> ServiceReplica`
+    replicas: BTreeMap<(String, String), ServiceReplica>,
     /// `normalized_domain -> (tenant, service_id)` (globally unique across tenants)
     domains: HashMap<String, (String, String)>,
 }
@@ -918,9 +918,22 @@ impl ServiceRegistryHub {
                 rev.clone(),
             );
         }
+        let mut max_seq = 0_u64;
         for rep in &snapshot.replicas {
-            inner.replicas.insert(rep.sandbox_id.clone(), rep.clone());
+            if let Some(seq) = rep
+                .sandbox_id
+                .rsplit_once('-')
+                .and_then(|(_, suffix)| suffix.parse::<u64>().ok())
+            {
+                max_seq = max_seq.max(seq);
+            }
+            inner
+                .replicas
+                .insert((rep.tenant.clone(), rep.sandbox_id.clone()), rep.clone());
         }
+        let restored_seq = max_seq.max(u64::try_from(snapshot.replicas.len()).unwrap_or(0));
+        self.next_replica_seq
+            .fetch_max(restored_seq, Ordering::Relaxed);
     }
 
     /// Exports the full state for persistence.
@@ -1026,21 +1039,26 @@ impl ServiceRegistryHub {
             known_revs.push(rev.revision_id.clone());
         }
 
-        if service.traffic.is_empty()
-            && let Some(rev) = &initial_revision
-        {
-            service.traffic.push(TrafficTarget {
-                revision_id: rev.revision_id.clone(),
-                weight: 100,
-            });
+        let existing_service = inner.services.get(&svc_key).cloned();
+        if service.traffic.is_empty() {
+            if let Some(rev) = &initial_revision {
+                service.traffic.push(TrafficTarget {
+                    revision_id: rev.revision_id.clone(),
+                    weight: 100,
+                });
+            } else if let Some(prev) = existing_service.as_ref()
+                && !prev.traffic.is_empty()
+            {
+                service.traffic.clone_from(&prev.traffic);
+            }
         }
-        if !service.traffic.is_empty() {
+        if !service.traffic.is_empty() || (existing_service.is_some() && !known_revs.is_empty()) {
             let rev_set: HashSet<&str> = known_revs.iter().map(String::as_str).collect();
             validate_traffic_targets(&service.traffic, &rev_set)?;
         }
 
         // Remove stale domain bindings for this service if updating.
-        if let Some(prev) = inner.services.get(&svc_key).cloned() {
+        if let Some(prev) = existing_service {
             for old_domain in &prev.domains {
                 if !service.domains.contains(old_domain) {
                     inner.domains.remove(old_domain);
@@ -1187,9 +1205,16 @@ impl ServiceRegistryHub {
                 replica.revision_id, replica.service_id
             )));
         }
-        inner
-            .replicas
-            .insert(replica.sandbox_id.clone(), replica.clone());
+        let replica_key = (replica.tenant.clone(), replica.sandbox_id.clone());
+        if let Some(existing) = inner.replicas.get(&replica_key)
+            && existing.service_id != replica.service_id
+        {
+            return Err(ControlError::InvalidSpec(format!(
+                "replica sandbox {:?} is already owned by service {:?}",
+                replica.sandbox_id, existing.service_id
+            )));
+        }
+        inner.replicas.insert(replica_key, replica.clone());
         if let Some(svc) = inner.services.get_mut(&svc_key) {
             svc.updated_unix_ms = now_unix_ms;
             svc.route_version = svc.route_version.saturating_add(1);
@@ -1417,6 +1442,7 @@ impl ServiceRegistryHub {
     /// `isolation_class`), bumping its parent service's `route_version`.
     pub fn update_replica_health(
         &self,
+        tenant: &str,
         sandbox_id: &str,
         health_state: ReplicaHealthState,
         node_id: Option<String>,
@@ -1424,7 +1450,8 @@ impl ServiceRegistryHub {
         now_unix_ms: u64,
     ) -> Option<ServiceReplica> {
         let mut inner = self.inner.write().unwrap_or_else(PoisonError::into_inner);
-        let mut updated = inner.replicas.get(sandbox_id)?.clone();
+        let rep_key = (tenant.to_owned(), sandbox_id.to_owned());
+        let mut updated = inner.replicas.get(&rep_key)?.clone();
         let changed = updated.health_state != health_state
             || (node_id.is_some() && updated.node_id != node_id)
             || isolation_class.is_some_and(|iso| updated.isolation_class != iso);
@@ -1443,17 +1470,22 @@ impl ServiceRegistryHub {
                 svc.route_version = svc.route_version.saturating_add(1);
             }
         }
-        inner
-            .replicas
-            .insert(sandbox_id.to_owned(), updated.clone());
+        inner.replicas.insert(rep_key, updated.clone());
         Some(updated)
     }
 
     /// Removes one replica from the registry and increments its parent
     /// service's `route_version`.
-    pub fn remove_replica(&self, sandbox_id: &str, now_unix_ms: u64) -> Option<ServiceReplica> {
+    pub fn remove_replica(
+        &self,
+        tenant: &str,
+        sandbox_id: &str,
+        now_unix_ms: u64,
+    ) -> Option<ServiceReplica> {
         let mut inner = self.inner.write().unwrap_or_else(PoisonError::into_inner);
-        let removed = inner.replicas.remove(sandbox_id)?;
+        let removed = inner
+            .replicas
+            .remove(&(tenant.to_owned(), sandbox_id.to_owned()))?;
         let svc_key = (removed.tenant.clone(), removed.service_id.clone());
         if let Some(svc) = inner.services.get_mut(&svc_key) {
             svc.updated_unix_ms = now_unix_ms;
@@ -1872,5 +1904,116 @@ mod tests {
             .expect("d4");
         assert_eq!(d4.raw_desired_replicas, 0);
         assert_eq!(d4.stabilized_desired_replicas, 0);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn isolates_replicas_by_tenant_preserves_traffic_and_restores_replica_seq() {
+        let hub = ServiceRegistryHub::new();
+        let rev_a = sample_revision("alpha", "api", "rev-1", ServiceScalingPolicy::default());
+        let rev_b = sample_revision("beta", "api", "rev-1", ServiceScalingPolicy::default());
+        hub.upsert_service(
+            sample_service("alpha", "api", "api.alpha.example.com"),
+            Some(rev_a),
+            1_000,
+        )
+        .expect("create alpha");
+        hub.upsert_service(
+            sample_service("beta", "api", "api.beta.example.com"),
+            Some(rev_b),
+            1_000,
+        )
+        .expect("create beta");
+
+        // Both tenants register the exact same sandbox_id without overwriting each other!
+        for tenant in ["alpha", "beta"] {
+            hub.upsert_replica(
+                ServiceReplica {
+                    tenant: tenant.to_owned(),
+                    service_id: "api".to_owned(),
+                    revision_id: "rev-1".to_owned(),
+                    sandbox_id: "svc-api-rev-1-42".to_owned(),
+                    node_id: Some(format!("node-{tenant}")),
+                    isolation_class: IsolationClass::MicroVm,
+                    health_state: ReplicaHealthState::Ready,
+                    created_unix_ms: 1_100,
+                    last_active_unix_ms: 1_100,
+                },
+                1_100,
+            )
+            .expect("upsert replica");
+        }
+        assert_eq!(hub.list_replicas("alpha", "api").len(), 1);
+        assert_eq!(hub.list_replicas("beta", "api").len(), 1);
+        assert_eq!(
+            hub.list_replicas("alpha", "api")[0].node_id.as_deref(),
+            Some("node-alpha")
+        );
+        assert_eq!(
+            hub.list_replicas("beta", "api")[0].node_id.as_deref(),
+            Some("node-beta")
+        );
+
+        // Updating service metadata with empty traffic preserves existing valid traffic split.
+        let (updated_alpha, _) = hub
+            .upsert_service(
+                sample_service("alpha", "api", "api2.alpha.example.com"),
+                None,
+                1_200,
+            )
+            .expect("update alpha preserving traffic");
+        assert_eq!(updated_alpha.traffic.len(), 1);
+        assert_eq!(updated_alpha.traffic[0].revision_id, "rev-1");
+        assert_eq!(updated_alpha.traffic[0].weight, 100);
+
+        // Stale demand report preserves revision_id in ScaleReconcileDecision even when pruned,
+        // and future observed_unix_ms is clamped to now_unix_ms.
+        let stale_dec = hub
+            .report_scale_demand(
+                "alpha",
+                "api",
+                EdgeScaleDemand {
+                    edge_id: "edge-1".to_owned(),
+                    revision_id: "rev-1".to_owned(),
+                    inflight: 10,
+                    queued: 0,
+                    observed_unix_ms: 1_000,
+                },
+                100_000,
+            )
+            .expect("stale report");
+        assert_eq!(stale_dec.revision_id, "rev-1");
+        assert_eq!(stale_dec.active_edges, 0);
+
+        // Export & reload into a fresh hub restores next_replica_seq past existing seq 42.
+        let snapshot = hub.export_state();
+        let restored = ServiceRegistryHub::new();
+        restored.load_state(&snapshot);
+        assert_eq!(restored.list_replicas("alpha", "api").len(), 1);
+        assert_eq!(restored.list_replicas("beta", "api").len(), 1);
+        let scaling_min = ServiceScalingPolicy {
+            min_replicas: 2,
+            ..ServiceScalingPolicy::default()
+        };
+        let rev_c = sample_revision("alpha", "api", "rev-2", scaling_min);
+        restored.publish_revision(rev_c, 2_000).expect("rev-2");
+        restored
+            .set_traffic(
+                "alpha",
+                "api",
+                vec![TrafficTarget {
+                    revision_id: "rev-2".to_owned(),
+                    weight: 100,
+                }],
+                2_000,
+            )
+            .expect("traffic rev-2");
+        let plan = restored.compute_reconcile_plan(2_100, 15_000, 30_000);
+        assert!(plan.provision.iter().any(|p| {
+            p.sandbox_id
+                .rsplit_once('-')
+                .and_then(|(_, s)| s.parse::<u64>().ok())
+                .is_some_and(|seq| seq > 42)
+        }));
     }
 }

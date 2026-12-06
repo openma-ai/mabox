@@ -169,17 +169,29 @@ pub fn write_pty_frame<W: Write>(writer: &mut W, frame: &PtyFrame) -> io::Result
     writer.flush()
 }
 
+fn read_first_byte_opt<R: Read>(reader: &mut R) -> io::Result<Option<u8>> {
+    let mut first = [0_u8; 1];
+    loop {
+        match reader.read(&mut first) {
+            Ok(0) => return Ok(None),
+            Ok(1) => return Ok(Some(first[0])),
+            Ok(_) => unreachable!("single-byte buffer cannot return more than 1 byte"),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// Reads the next [`PtyFrame`], returning `Ok(None)` on clean EOF at a frame boundary.
 ///
 /// # Errors
 ///
 /// Returns an I/O error when the stream is truncated, malformed, or oversized.
 pub fn read_pty_frame_opt<R: Read>(reader: &mut R) -> io::Result<Option<PtyFrame>> {
-    let mut header = [0_u8; 5];
-    let first = reader.read(&mut header[..1])?;
-    if first == 0 {
+    let Some(first) = read_first_byte_opt(reader)? else {
         return Ok(None);
-    }
+    };
+    let mut header = [first, 0, 0, 0, 0];
     reader.read_exact(&mut header[1..])?;
     let tag = header[0];
     let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
@@ -446,11 +458,10 @@ pub fn write_vfs_vsock_frame<W: Write>(writer: &mut W, frame: &VfsVsockFrame) ->
 /// Returns [`io::Error`] if the stream is truncated, malformed, or exceeds [`MAX_VFS_VSOCK_FRAME_BYTES`].
 #[allow(clippy::too_many_lines)]
 pub fn read_vfs_vsock_frame_opt<R: Read>(reader: &mut R) -> io::Result<Option<VfsVsockFrame>> {
-    let mut header = [0_u8; 9];
-    let first = reader.read(&mut header[..1])?;
-    if first == 0 {
+    let Some(first) = read_first_byte_opt(reader)? else {
         return Ok(None);
-    }
+    };
+    let mut header = [first, 0, 0, 0, 0, 0, 0, 0, 0];
     reader.read_exact(&mut header[1..])?;
     let tag = header[0];
     let mount_id = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
@@ -1010,17 +1021,10 @@ pub fn write_frame<W: Write>(writer: &mut W, frame: &Frame) -> io::Result<()> {
 /// Returns an I/O error when the input is truncated mid-frame, malformed, too
 /// large, or uses an unsupported wire version.
 pub fn read_frame_opt<R: Read>(reader: &mut R) -> io::Result<Option<Frame>> {
-    let mut first = [0_u8; 1];
-    loop {
-        match reader.read(&mut first) {
-            Ok(0) => return Ok(None),
-            Ok(1) => break,
-            Ok(_) => unreachable!("single-byte buffer cannot return more than 1 byte"),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
-    }
-    let mut length_bytes = [first[0], 0, 0, 0];
+    let Some(first) = read_first_byte_opt(reader)? else {
+        return Ok(None);
+    };
+    let mut length_bytes = [first, 0, 0, 0];
     reader.read_exact(&mut length_bytes[1..])?;
     let length = u32::from_be_bytes(length_bytes);
     if length > MAX_FRAME_BYTES {
@@ -1566,6 +1570,50 @@ mod tests {
         assert_eq!(
             read_vfs_vsock_frame_opt(&mut cursor).expect("clean eof"),
             None
+        );
+    }
+
+    #[test]
+    fn pty_and_vfs_readers_retry_eintr_on_first_header_byte() {
+        use super::{PtyFrame, read_pty_frame_opt, write_pty_frame};
+
+        struct EintrOnceReader<'a> {
+            inner: &'a [u8],
+            interrupted: bool,
+        }
+
+        impl std::io::Read for EintrOnceReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+                }
+                self.inner.read(buf)
+            }
+        }
+
+        let mut pty_wire = Vec::new();
+        let pty_frame = PtyFrame::Data(b"hi".to_vec());
+        write_pty_frame(&mut pty_wire, &pty_frame).expect("encode pty");
+        let mut pty_reader = EintrOnceReader {
+            inner: &pty_wire,
+            interrupted: false,
+        };
+        assert_eq!(
+            read_pty_frame_opt(&mut pty_reader).expect("retry eintr pty"),
+            Some(pty_frame)
+        );
+
+        let mut vfs_wire = Vec::new();
+        let vfs_frame = VfsVsockFrame::QuiesceReq { fence_token: 9 };
+        write_vfs_vsock_frame(&mut vfs_wire, &vfs_frame).expect("encode vfs");
+        let mut vfs_reader = EintrOnceReader {
+            inner: &vfs_wire,
+            interrupted: false,
+        };
+        assert_eq!(
+            read_vfs_vsock_frame_opt(&mut vfs_reader).expect("retry eintr vfs"),
+            Some(vfs_frame)
         );
     }
 }

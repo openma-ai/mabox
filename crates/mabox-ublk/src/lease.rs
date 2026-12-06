@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mabox_control::observability::{LatencyHistogram, escape_prom_label};
@@ -344,6 +344,10 @@ pub struct LeaseManager {
     stats: Arc<UblkProviderStats>,
     graph_cache_bytes: usize,
     table: Mutex<LeaseTable>,
+    /// Per-`graph_digest` single-flight locks serializing slow initialization,
+    /// CAS pin/unpin transitions, and final-lease teardown without blocking
+    /// unrelated graphs. Always acquired BEFORE `self.table`.
+    graph_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
 }
 
 impl LeaseManager {
@@ -360,7 +364,26 @@ impl LeaseManager {
                 leases: HashMap::new(),
                 next_seq: 1,
             }),
+            graph_locks: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn graph_lock(&self, graph_digest: &str) -> Arc<Mutex<()>> {
+        let mut locks = self
+            .graph_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(weak) = locks.get(graph_digest)
+            && let Some(lock) = weak.upgrade()
+        {
+            return lock;
+        }
+        if locks.len() > 256 {
+            locks.retain(|_, weak| weak.strong_count() > 0);
+        }
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(graph_digest.to_owned(), Arc::downgrade(&lock));
+        lock
     }
 
     /// Overrides the per-graph shared chunk cache budget in bytes.
@@ -406,6 +429,15 @@ impl LeaseManager {
 
         let graph_digest = compute_graph_digest(manifest).as_str().to_owned();
         let now_ms = unix_now_ms();
+
+        // Serialize initialization and teardown per `graph_digest` so concurrent
+        // acquires never double-create/unlink shared backends, failed acquires
+        // never strip a live graph's CAS pins, and final-lease release never
+        // races with re-acquire.
+        let digest_lock = self.graph_lock(&graph_digest);
+        let _digest_guard = digest_lock
+            .lock()
+            .map_err(|_| UblkError::Backend("graph lease lock poisoned".to_owned()))?;
 
         // Fast path: reuse an already-active shared backend for `graph_digest`!
         {
@@ -478,7 +510,11 @@ impl LeaseManager {
             }
         }
         for digest in &pin_digests {
-            let _ = self.storage.pin(&pin_owner, digest);
+            if let Err(err) = self.storage.pin(&pin_owner, digest) {
+                let _ = self.storage.unpin_owner(&pin_owner);
+                self.stats.inc_acquire_error();
+                return Err(UblkError::Storage(err));
+            }
         }
 
         let cache = Arc::new(SharedPageCache::new(
@@ -574,6 +610,24 @@ impl LeaseManager {
     ///
     /// Returns [`UblkError::UnknownLease`] if `lease_id` is not active.
     pub fn release(&self, lease_id: &str) -> Result<ReleaseResponse, UblkError> {
+        // Peek `graph_digest` first, then release `self.table` so we always
+        // acquire the per-digest lock BEFORE `self.table` (deadlock-free order).
+        let graph_digest = {
+            let guard = self
+                .table
+                .lock()
+                .map_err(|_| UblkError::Backend("lease table lock poisoned".to_owned()))?;
+            let Some(lease) = guard.leases.get(lease_id) else {
+                return Err(UblkError::UnknownLease(lease_id.to_owned()));
+            };
+            lease.graph_digest.clone()
+        };
+
+        let digest_lock = self.graph_lock(&graph_digest);
+        let _digest_guard = digest_lock
+            .lock()
+            .map_err(|_| UblkError::Backend("graph lease lock poisoned".to_owned()))?;
+
         let mut evicted_backend: Option<(String, Box<dyn SharedMemoryBackend>)> = None;
         let remaining_refcount = {
             let mut guard = self
@@ -726,6 +780,10 @@ impl LeaseManager {
                 .collect()
         };
         for (digest, mut backend) in drained {
+            let digest_lock = self.graph_lock(&digest);
+            let _digest_guard = digest_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             backend.shutdown();
             let _ = self.storage.unpin_owner(&format!("ublk:{digest}"));
         }
@@ -742,4 +800,193 @@ fn unix_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use mabox_storage::{CheckpointManifest, LayerStore};
+
+    use super::LeaseManager;
+    use crate::UblkError;
+    use crate::backend::{BackendMode, MemoryBackendFactory, SharedMemoryBackend, SharedPageCache};
+
+    struct TestBackend {
+        path: PathBuf,
+        logical_bytes: u64,
+        shutdown_delay: Duration,
+        shutdown_count: Arc<AtomicUsize>,
+    }
+
+    impl SharedMemoryBackend for TestBackend {
+        fn backend_kind(&self) -> &'static str {
+            "test-mock"
+        }
+
+        fn backend_path(&self) -> &Path {
+            &self.path
+        }
+
+        fn device_id(&self) -> i32 {
+            -1
+        }
+
+        fn logical_bytes(&self) -> u64 {
+            self.logical_bytes
+        }
+
+        fn shutdown(&mut self) {
+            if !self.shutdown_delay.is_zero() {
+                thread::sleep(self.shutdown_delay);
+            }
+            self.shutdown_count.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct SlowFactory {
+        create_delay: Duration,
+        shutdown_delay: Duration,
+        create_count: Arc<AtomicUsize>,
+        shutdown_count: Arc<AtomicUsize>,
+    }
+
+    impl MemoryBackendFactory for SlowFactory {
+        fn mode(&self) -> BackendMode {
+            BackendMode::SharedFile
+        }
+
+        fn create(
+            &self,
+            graph_digest: &str,
+            cache: Arc<SharedPageCache>,
+        ) -> Result<Box<dyn SharedMemoryBackend>, UblkError> {
+            self.create_count.fetch_add(1, Ordering::SeqCst);
+            if !self.create_delay.is_zero() {
+                thread::sleep(self.create_delay);
+            }
+            Ok(Box::new(TestBackend {
+                path: PathBuf::from(format!("/tmp/mock-{graph_digest}.mem")),
+                logical_bytes: cache.logical_bytes(),
+                shutdown_delay: self.shutdown_delay,
+                shutdown_count: Arc::clone(&self.shutdown_count),
+            }))
+        }
+    }
+
+    fn setup_manifest(label: &str) -> (PathBuf, LayerStore, CheckpointManifest) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!(
+            "mabox-ublk-lease-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).expect("mkdir");
+        let storage = LayerStore::new(root.join("storage"));
+        let mem_file = root.join("guest.mem");
+        let rootfs_file = root.join("rootfs.ext4");
+        let vmstate_file = root.join("vm.state");
+        fs::write(&mem_file, vec![0x42_u8; 16 * 1024]).expect("mem");
+        fs::write(&rootfs_file, b"rootfs").expect("rootfs");
+        fs::write(&vmstate_file, b"vmstate").expect("vmstate");
+        let base_blob = storage.put_file(&rootfs_file).expect("put rootfs");
+        let manifest = storage
+            .commit_checkpoint_with_options(
+                "sb-lease",
+                "cp-1",
+                &base_blob.digest,
+                &rootfs_file,
+                &vmstate_file,
+                &mem_file,
+                None,
+                true,
+            )
+            .expect("commit checkpoint");
+        (root, storage, manifest)
+    }
+
+    #[test]
+    fn concurrent_acquire_is_single_flight_per_graph_digest() {
+        let (root, storage, manifest) = setup_manifest("single-flight");
+        let create_count = Arc::new(AtomicUsize::new(0));
+        let shutdown_count = Arc::new(AtomicUsize::new(0));
+        let factory = Arc::new(SlowFactory {
+            create_delay: Duration::from_millis(40),
+            shutdown_delay: Duration::ZERO,
+            create_count: Arc::clone(&create_count),
+            shutdown_count: Arc::clone(&shutdown_count),
+        });
+        let manager = Arc::new(LeaseManager::new(storage, factory));
+        let barrier = Arc::new(Barrier::new(4));
+
+        let mut threads = Vec::new();
+        for idx in 0..4 {
+            let mgr = Arc::clone(&manager);
+            let bar = Arc::clone(&barrier);
+            let mf = manifest.clone();
+            threads.push(thread::spawn(move || {
+                bar.wait();
+                mgr.acquire(&format!("sb-{idx}"), "cp-1", &mf)
+                    .expect("acquire")
+            }));
+        }
+
+        let responses: Vec<_> = threads
+            .into_iter()
+            .map(|h| h.join().expect("join"))
+            .collect();
+        assert_eq!(
+            create_count.load(Ordering::SeqCst),
+            1,
+            "concurrent acquires for the same graph digest must invoke factory.create once"
+        );
+        assert_eq!(shutdown_count.load(Ordering::SeqCst), 0);
+        assert_eq!(manager.status().active_graphs, 1);
+        assert_eq!(manager.status().active_leases, 4);
+
+        for resp in responses {
+            manager.release(&resp.lease_id).expect("release");
+        }
+        assert_eq!(shutdown_count.load(Ordering::SeqCst), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn final_release_serializes_against_concurrent_reacquire() {
+        let (root, storage, manifest) = setup_manifest("release-reacquire");
+        let create_count = Arc::new(AtomicUsize::new(0));
+        let shutdown_count = Arc::new(AtomicUsize::new(0));
+        let factory = Arc::new(SlowFactory {
+            create_delay: Duration::ZERO,
+            shutdown_delay: Duration::from_millis(50),
+            create_count: Arc::clone(&create_count),
+            shutdown_count: Arc::clone(&shutdown_count),
+        });
+        let manager = Arc::new(LeaseManager::new(storage, factory));
+        let first = manager.acquire("sb-1", "cp-1", &manifest).expect("first");
+        assert_eq!(create_count.load(Ordering::SeqCst), 1);
+
+        let mgr_rel = Arc::clone(&manager);
+        let first_id = first.lease_id.clone();
+        let rel_thread = thread::spawn(move || mgr_rel.release(&first_id).expect("release"));
+        thread::sleep(Duration::from_millis(10));
+        let second = manager.acquire("sb-2", "cp-1", &manifest).expect("second");
+        rel_thread.join().expect("rel join");
+
+        // Teardown completed before the second graph was created, and the new
+        // lease remains live with refcount 1.
+        assert_eq!(shutdown_count.load(Ordering::SeqCst), 1);
+        assert_eq!(create_count.load(Ordering::SeqCst), 2);
+        assert_eq!(manager.status().active_graphs, 1);
+        assert_eq!(manager.status().active_leases, 1);
+        manager.release(&second.lease_id).expect("release second");
+        assert_eq!(shutdown_count.load(Ordering::SeqCst), 2);
+        let _ = fs::remove_dir_all(&root);
+    }
 }

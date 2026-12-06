@@ -17,6 +17,8 @@
 //!    teardown (Track B).
 
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::Duration;
@@ -90,6 +92,21 @@ pub fn execute_handover_step(
     active: &mut Option<Child>,
     draining: &mut Vec<Child>,
 ) -> Result<(), ShimError> {
+    let meta = fs::metadata(&spec.binary_path)?;
+    if !meta.is_file() {
+        return Err(ShimError::Protocol(format!(
+            "handover binary {} is not a regular file",
+            spec.binary_path.display()
+        )));
+    }
+    #[cfg(unix)]
+    if meta.permissions().mode() & 0o111 == 0 {
+        return Err(ShimError::Protocol(format!(
+            "handover binary {} is not executable",
+            spec.binary_path.display()
+        )));
+    }
+
     if let Some(old_child) = active.take() {
         #[cfg(unix)]
         if let Ok(raw_pid) = i32::try_from(old_child.id()) {
@@ -120,12 +137,29 @@ pub fn reap_draining_children(draining: &mut Vec<Child>) {
     draining.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
 }
 
+#[derive(Clone, Debug)]
+struct RunningBinary {
+    path: PathBuf,
+    args: Vec<String>,
+    release_id: String,
+}
+
+fn spawn_fallback_agent(target: &RunningBinary) -> Result<Child, ShimError> {
+    let mut cmd = Command::new(&target.path);
+    cmd.args(&target.args).env("MABOX_REATTACH_ENABLED", "true");
+    if !target.release_id.is_empty() {
+        cmd.env("MABOX_RELEASE_ID", &target.release_id);
+    }
+    Ok(cmd.spawn()?)
+}
+
 /// Runs the PID-1 `mabox-node-supervisor` loop until `SIGTERM`/`SIGINT` arrives
-/// or the active agent exits unexpectedly without a pending handover.
+/// or all active and draining agents have exited without a pending handover.
 ///
 /// # Errors
 ///
 /// Returns [`ShimError`] if spawning the initial agent fails.
+#[allow(clippy::too_many_lines)]
 pub async fn run_node_supervisor(config: NodeSupervisorConfig) -> Result<i32, ShimError> {
     let mut active = Some(
         Command::new(&config.initial_binary)
@@ -134,6 +168,14 @@ pub async fn run_node_supervisor(config: NodeSupervisorConfig) -> Result<i32, Sh
             .spawn()?,
     );
     let mut draining: Vec<Child> = Vec::new();
+    let mut current_binary = RunningBinary {
+        path: config.initial_binary.clone(),
+        args: config.agent_args.clone(),
+        release_id: String::new(),
+    };
+    let mut rollback_binary: Option<RunningBinary> = None;
+    let mut fallback_attempted = false;
+    let mut pending_exit_code: Option<i32> = None;
     let mut last_release = String::new();
 
     #[cfg(unix)]
@@ -177,6 +219,7 @@ pub async fn run_node_supervisor(config: NodeSupervisorConfig) -> Result<i32, Sh
                         spec.release_id,
                         spec.binary_path.display()
                     );
+                    let prev_binary = current_binary.clone();
                     match execute_handover_step(
                         &spec,
                         &config.agent_args,
@@ -184,16 +227,60 @@ pub async fn run_node_supervisor(config: NodeSupervisorConfig) -> Result<i32, Sh
                         &mut draining,
                     ) {
                         Ok(()) => {
+                            let next_args = if spec.args.is_empty() {
+                                config.agent_args.clone()
+                            } else {
+                                spec.args.clone()
+                            };
+                            rollback_binary = Some(prev_binary);
+                            current_binary = RunningBinary {
+                                path: spec.binary_path,
+                                args: next_args,
+                                release_id: spec.release_id.clone(),
+                            };
                             last_release = spec.release_id;
+                            fallback_attempted = false;
+                            pending_exit_code = None;
                             let _ = fs::remove_file(&config.handover_file);
                         }
                         Err(err) => {
                             eprintln!("mabox-node-supervisor handover spawn failed: {err}");
+                            if active.is_none() && !fallback_attempted {
+                                fallback_attempted = true;
+                                match spawn_fallback_agent(&prev_binary) {
+                                    Ok(child) => {
+                                        eprintln!(
+                                            "mabox-node-supervisor rolled back to previous binary {}",
+                                            prev_binary.path.display()
+                                        );
+                                        active = Some(child);
+                                        pending_exit_code = None;
+                                    }
+                                    Err(fb_err) => {
+                                        eprintln!(
+                                            "mabox-node-supervisor fallback respawn failed: {fb_err}"
+                                        );
+                                        pending_exit_code.get_or_insert(1);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
                 Ok(_) => {
                     let _ = fs::remove_file(&config.handover_file);
+                }
+                Err(ShimError::Json(err)) => {
+                    // Partial/in-progress non-atomic write: keep handover.json and retry next poll.
+                    eprintln!(
+                        "mabox-node-supervisor waiting on incomplete handover JSON (will retry): {err}"
+                    );
+                }
+                Err(ShimError::Io(err)) => {
+                    // Transient read error while file is being written: retry next poll.
+                    eprintln!(
+                        "mabox-node-supervisor transient handover read error (will retry): {err}"
+                    );
                 }
                 Err(err) => {
                     eprintln!("mabox-node-supervisor rejected invalid handover spec: {err}");
@@ -205,7 +292,34 @@ pub async fn run_node_supervisor(config: NodeSupervisorConfig) -> Result<i32, Sh
         if let Some(child) = active.as_mut()
             && let Ok(Some(status)) = child.try_wait()
         {
-            break status.code().unwrap_or(1);
+            let code = status.code().unwrap_or(1);
+            active = None;
+            pending_exit_code = Some(code);
+            if let Some(prev) = rollback_binary.clone()
+                && !fallback_attempted
+            {
+                fallback_attempted = true;
+                eprintln!(
+                    "mabox-node-supervisor active agent exited with code {code}; rolling back to {}",
+                    prev.path.display()
+                );
+                match spawn_fallback_agent(&prev) {
+                    Ok(child) => {
+                        current_binary = prev;
+                        active = Some(child);
+                        pending_exit_code = None;
+                    }
+                    Err(err) => {
+                        eprintln!("mabox-node-supervisor rollback spawn failed: {err}");
+                    }
+                }
+            }
+        }
+
+        // Never exit PID 1 while draining children are still alive (that would
+        // cause Kubernetes to SIGKILL the Pod cgroup and terminate all VMs).
+        if active.is_none() && draining.is_empty() {
+            break pending_exit_code.unwrap_or(1);
         }
     };
 
@@ -294,5 +408,128 @@ mod tests {
         reap_draining_children(&mut draining);
         let _ = fs::remove_dir_all(&dir);
         let _ = PathBuf::new();
+    }
+
+    #[test]
+    fn execute_handover_step_rejects_non_executable_without_signaling_active() {
+        let dir = std::env::temp_dir().join(format!(
+            "mbx-sup-noexec-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let bin_v2 = dir.join("not-exec.sh");
+        fs::write(&bin_v2, "#!/bin/sh\nexit 0\n").expect("write");
+        fs::set_permissions(&bin_v2, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+        let digest = compute_file_sha256(&bin_v2).expect("sha256");
+
+        let spec = HandoverSpec {
+            release_id: "rel-noexec".to_owned(),
+            binary_path: bin_v2,
+            sha256: digest.as_str().to_owned(),
+            args: Vec::new(),
+        };
+
+        let old_child = std::process::Command::new("/bin/sleep")
+            .arg("5")
+            .spawn()
+            .expect("spawn old");
+        let mut active = Some(old_child);
+        let mut draining = Vec::new();
+        assert!(execute_handover_step(&spec, &[], &mut active, &mut draining).is_err());
+        assert!(active.is_some(), "active agent must remain untouched");
+        assert!(draining.is_empty(), "draining must remain empty");
+
+        if let Some(mut c) = active.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn supervisor_preserves_partial_handover_and_waits_for_draining_when_new_crashes() {
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mbx-sup-drain-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let marker = dir.join("v1-drained");
+        let ready = dir.join("v1-ready");
+        let v1_bin = dir.join("v1.sh");
+        // Initial v1 registers SIGUSR2 trap first, then writes `ready` and waits so
+        // the test never races signal delivery against shell startup. On SIGUSR2 it
+        // sleeps briefly (simulating stream drain), writes `marker`, then exits 0.
+        // Fallback v1 (when `ready` already exists) exits quickly so the supervisor
+        // hits `active.is_none() && !draining.is_empty()` and must stay alive until
+        // draining v1 finishes.
+        let v1_script = format!(
+            "#!/bin/sh\ntrap 'sleep 0.25; touch \"{}\"; exit 0' USR2\nif [ ! -f \"{}\" ]; then\n  touch \"{}\"\n  sleep 5 &\n  wait $!\nelse\n  sleep 0.05\nfi\nexit 0\n",
+            marker.display(),
+            ready.display(),
+            ready.display(),
+        );
+        fs::write(&v1_bin, v1_script).expect("write v1");
+        fs::set_permissions(&v1_bin, fs::Permissions::from_mode(0o755)).expect("chmod v1");
+
+        let v2_bin = dir.join("v2-crash.sh");
+        fs::write(&v2_bin, "#!/bin/sh\nexit 42\n").expect("write v2");
+        fs::set_permissions(&v2_bin, fs::Permissions::from_mode(0o755)).expect("chmod v2");
+        let v2_digest = compute_file_sha256(&v2_bin).expect("sha256 v2");
+
+        let handover_path = dir.join("handover.json");
+        // Write truncated JSON first to simulate a partial non-atomic write.
+        fs::write(&handover_path, b"{\"release_id\":").expect("write partial");
+
+        let sup_handover = handover_path.clone();
+        let sup_v1 = v1_bin.clone();
+        let handle = tokio::spawn(async move {
+            super::run_node_supervisor(super::NodeSupervisorConfig {
+                initial_binary: sup_v1,
+                agent_args: Vec::new(),
+                handover_file: sup_handover,
+                poll_interval: Duration::from_millis(50),
+            })
+            .await
+        });
+
+        // Wait until v1 has definitely armed its SIGUSR2 trap, plus a couple of poll
+        // cycles so we also prove partial handover.json is NOT deleted on parse error.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !ready.is_file() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("initial v1 should arm SIGUSR2 trap and create ready marker");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            handover_path.is_file(),
+            "partial handover.json must not be deleted on transient JSON parse error"
+        );
+
+        // Now complete writing handover.json with valid v2 (which exits 42 immediately).
+        let spec = HandoverSpec {
+            release_id: "rel-v2-crash".to_owned(),
+            binary_path: v2_bin,
+            sha256: v2_digest.as_str().to_owned(),
+            args: Vec::new(),
+        };
+        fs::write(&handover_path, serde_json::to_vec(&spec).unwrap()).expect("write full spec");
+
+        let code = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("supervisor should finish after drain + fallback exit")
+            .expect("join")
+            .expect("supervisor result");
+        assert!(
+            marker.is_file(),
+            "supervisor must stay alive until draining v1 finishes"
+        );
+        assert_eq!(code, 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

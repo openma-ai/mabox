@@ -1,0 +1,110 @@
+name: FVDD Deep Verification
+
+on:
+  schedule:
+    # Nightly deep formal verification & fuzzing lane at 04:00 UTC.
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: "Per-harness libFuzzer time budget in seconds"
+        required: false
+        default: "60"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fvdd-deep-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bolero-libfuzzer:
+    name: Bolero coverage-guided libFuzzer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-bolero
+        run: cargo +nightly install --locked cargo-bolero
+      - name: Run coverage-guided libFuzzer across all parser harnesses
+        env:
+          FUZZ_SECONDS: ${{ inputs.fuzz_seconds || '60' }}
+        run: |
+          for target in \
+            bolero_protocol_wire_frames_never_panic \
+            bolero_proxy_egress_and_host_parser_never_panic \
+            bolero_oci_image_ref_and_patch_parsers_never_panic \
+            bolero_vfs_s3_xml_and_dormant_path_parsers_never_panic \
+            bolero_fsm_policy_evaluators_preserve_invariants; do
+            echo "=== Fuzzing $target for ${FUZZ_SECONDS}s ==="
+            cargo +nightly bolero test \
+              --engine libfuzzer \
+              --time "${FUZZ_SECONDS}s" \
+              -p mabox-verify \
+              --test bolero_parsers \
+              "$target"
+          done
+
+  kani-symbolic:
+    name: Kani bounded symbolic model checker
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Kani verifier
+        run: |
+          cargo install --locked kani-verifier
+          cargo kani setup
+      - name: Run Kani symbolic proofs over Ring-1 pure policy & fencing core
+        run: cargo kani -p mabox-verify --tests --harness kani_
+
+  full-mutants-fsm:
+    name: Full FSM & isolation mutation testing
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants@27.1.0
+      - name: Run full mutation suite (.cargo/mutants.toml)
+        run: scripts/ci.sh mutants-full
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mabox-mutants-full
+          path: target/mutants-full/mutants.out
+          if-no-files-found: ignore
+
+  postgres16-elle-tck:
+    name: PostgreSQL 16 live normalized TCK & isolation checks
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: mabox
+          POSTGRES_PASSWORD: mabox-ci-password
+          POSTGRES_DB: mabox_fvdd
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U mabox -d mabox_fvdd"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Run live PostgreSQL 16 normalized store and repository TCK
+        env:
+          MABOX_TEST_POSTGRES_URL: postgresql://mabox:mabox-ci-password@127.0.0.1:5432/mabox_fvdd
+        run: |
+          cargo test --locked -p mabox-control --lib normalized_postgres:: -- --ignored --nocapture
+          cargo test --locked -p mabox-control --test repository_tck tck_normalized_postgres_store_when_configured -- --nocapture

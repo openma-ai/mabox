@@ -122,6 +122,20 @@ impl CheckpointRemoteState {
             Self::Durable | Self::Failed { .. } => None,
         }
     }
+    /// Projects this durability state onto the pure Sans-I/O FVDD kernel type.
+    #[must_use]
+    pub const fn as_fsm_kind(&self) -> mabox_core::fsm::checkpoint::CheckpointDurabilityKind {
+        match self {
+            Self::LocalOnly { .. } => {
+                mabox_core::fsm::checkpoint::CheckpointDurabilityKind::LocalOnly
+            }
+            Self::Uploading { .. } => {
+                mabox_core::fsm::checkpoint::CheckpointDurabilityKind::Uploading
+            }
+            Self::Durable => mabox_core::fsm::checkpoint::CheckpointDurabilityKind::Durable,
+            Self::Failed { .. } => mabox_core::fsm::checkpoint::CheckpointDurabilityKind::Failed,
+        }
+    }
 }
 
 /// Lifecycle state of a tracked sandbox checkpoint.
@@ -136,6 +150,15 @@ pub enum CheckpointStatus {
 }
 
 impl CheckpointStatus {
+    /// Projects this lifecycle status onto the pure Sans-I/O FVDD kernel type.
+    #[must_use]
+    pub const fn as_fsm_status(self) -> mabox_core::fsm::checkpoint::CheckpointLifecycleStatus {
+        match self {
+            Self::Active => mabox_core::fsm::checkpoint::CheckpointLifecycleStatus::Active,
+            Self::Deleting => mabox_core::fsm::checkpoint::CheckpointLifecycleStatus::Deleting,
+        }
+    }
+
     /// Returns the wire/SQL string representation of this status.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -277,7 +300,9 @@ pub fn resolve_checkpoint_remote_state(
     }?;
 
     let rec = state.checkpoints.iter().find(|cp| {
-        cp.sandbox == target.source_sandbox && cp.checkpoint_id == target.checkpoint_id
+        cp.tenant == sandbox.tenant
+            && cp.sandbox == target.source_sandbox
+            && cp.checkpoint_id == target.checkpoint_id
     })?;
     Some((target, rec.remote_state.clone()))
 }
@@ -320,12 +345,42 @@ pub fn check_checkpoint_delete_safety(
     source_sandbox: &str,
     checkpoint_id: &str,
 ) -> Result<(), ControlError> {
+    check_checkpoint_delete_safety_scoped(state, None, source_sandbox, checkpoint_id)
+}
+
+/// Tenant-scoped variant of [`check_checkpoint_delete_safety`], checking all
+/// templates (both legacy `golden_snapshot` and `golden_snapshots_by_compat`),
+/// active sandboxes, and in-flight `Restore` operations belonging to `tenant`.
+///
+/// # Errors
+///
+/// Returns [`ControlError::InvalidNodeState`] describing the active pin.
+pub fn check_checkpoint_delete_safety_for_tenant(
+    state: &ControlState,
+    tenant: &str,
+    source_sandbox: &str,
+    checkpoint_id: &str,
+) -> Result<(), ControlError> {
+    check_checkpoint_delete_safety_scoped(state, Some(tenant), source_sandbox, checkpoint_id)
+}
+
+fn check_checkpoint_delete_safety_scoped(
+    state: &ControlState,
+    tenant: Option<&str>,
+    source_sandbox: &str,
+    checkpoint_id: &str,
+) -> Result<(), ControlError> {
     for tmpl in &state.templates {
-        if tmpl.status != TemplateStatus::Deleting
-            && let Some(golden) = &tmpl.golden_snapshot
-            && golden.source_sandbox == source_sandbox
-            && golden.checkpoint_id == checkpoint_id
-        {
+        if tenant.is_some_and(|t| tmpl.tenant != t) || tmpl.status == TemplateStatus::Deleting {
+            continue;
+        }
+        let pinned_primary = tmpl.golden_snapshot.as_ref().is_some_and(|golden| {
+            golden.source_sandbox == source_sandbox && golden.checkpoint_id == checkpoint_id
+        });
+        let pinned_compat = tmpl.golden_snapshots_by_compat.values().any(|golden| {
+            golden.source_sandbox == source_sandbox && golden.checkpoint_id == checkpoint_id
+        });
+        if pinned_primary || pinned_compat {
             return Err(ControlError::InvalidNodeState(format!(
                 "checkpoint {source_sandbox}/{checkpoint_id} is pinned by template {}",
                 tmpl.template_id
@@ -334,7 +389,7 @@ pub fn check_checkpoint_delete_safety(
     }
 
     for sb in &state.sandboxes {
-        if sb.observed == SandboxStateWire::Stopped {
+        if tenant.is_some_and(|t| sb.tenant != t) || sb.observed == SandboxStateWire::Stopped {
             continue;
         }
         if let Some(cp) = &sb.checkpoint
@@ -358,6 +413,9 @@ pub fn check_checkpoint_delete_safety(
     }
 
     for op in &state.operations {
+        if tenant.is_some_and(|t| op.tenant != t) {
+            continue;
+        }
         if matches!(op.phase, OperationPhase::Pending | OperationPhase::Running)
             && let Some(NodeCommandKind::Restore { checkpoint }) = &op.command
             && checkpoint.source_sandbox == source_sandbox
@@ -410,7 +468,8 @@ pub fn resolve_sandbox_checkpoint_in_state(
             && cur.checkpoint_id == req_id
         {
             if state.checkpoints.iter().any(|cp| {
-                cp.sandbox == cur.source_sandbox
+                cp.tenant == tenant
+                    && cp.sandbox == cur.source_sandbox
                     && cp.checkpoint_id == cur.checkpoint_id
                     && cp.status == CheckpointStatus::Deleting
             }) {
@@ -438,7 +497,8 @@ pub fn resolve_sandbox_checkpoint_in_state(
         return Err(ControlError::MissingCheckpoint(key));
     };
     if state.checkpoints.iter().any(|cp| {
-        cp.sandbox == cur.source_sandbox
+        cp.tenant == tenant
+            && cp.sandbox == cur.source_sandbox
             && cp.checkpoint_id == cur.checkpoint_id
             && cp.status == CheckpointStatus::Deleting
     }) {

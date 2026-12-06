@@ -372,12 +372,18 @@ pub(crate) enum SqliteOp {
         created_unix_ms: u64,
         payload_json: String,
     },
+    DeleteRelease {
+        release_id: String,
+    },
     PutRollout {
         rollout_id: String,
         pool: String,
         status: String,
         updated_unix_ms: u64,
         payload_json: String,
+    },
+    DeleteRollout {
+        rollout_id: String,
     },
 }
 
@@ -882,7 +888,9 @@ struct PreparedStatements<'conn> {
     put_api_key: rusqlite::Statement<'conn>,
     del_api_key: rusqlite::Statement<'conn>,
     put_release: rusqlite::Statement<'conn>,
+    del_release: rusqlite::Statement<'conn>,
     put_rollout: rusqlite::Statement<'conn>,
+    del_rollout: rusqlite::Statement<'conn>,
 }
 
 impl<'conn> PreparedStatements<'conn> {
@@ -1031,6 +1039,7 @@ impl<'conn> PreparedStatements<'conn> {
                  VALUES (?1, ?2, ?3)
                  ON CONFLICT(release_id) DO UPDATE SET payload_json = excluded.payload_json",
             )?,
+            del_release: conn.prepare("DELETE FROM mabox_releases WHERE release_id = ?1")?,
             put_rollout: conn.prepare(
                 "INSERT INTO mabox_rollouts (rollout_id, pool, status, updated_unix_ms, payload_json)
                  VALUES (?1, ?2, ?3, ?4, ?5)
@@ -1040,6 +1049,7 @@ impl<'conn> PreparedStatements<'conn> {
                    updated_unix_ms = excluded.updated_unix_ms,
                    payload_json = excluded.payload_json",
             )?,
+            del_rollout: conn.prepare("DELETE FROM mabox_rollouts WHERE rollout_id = ?1")?,
         })
     }
 
@@ -1274,6 +1284,9 @@ impl<'conn> PreparedStatements<'conn> {
                     payload_json
                 ])?;
             }
+            SqliteOp::DeleteRelease { release_id } => {
+                self.del_release.execute(params![release_id])?;
+            }
             SqliteOp::PutRollout {
                 rollout_id,
                 pool,
@@ -1288,6 +1301,9 @@ impl<'conn> PreparedStatements<'conn> {
                     u64_to_sql(*updated_unix_ms),
                     payload_json
                 ])?;
+            }
+            SqliteOp::DeleteRollout { rollout_id } => {
+                self.del_rollout.execute(params![rollout_id])?;
             }
         }
         Ok(())
@@ -2508,6 +2524,16 @@ impl ControlStore for SqliteStore {
     ) -> Result<Option<()>, ControlError> {
         self.inner
             .try_heartbeat(node, capacity_cpu, capacity_memory_mib, now_unix_ms)
+    }
+
+    fn try_heartbeat_with_metrics(
+        &mut self,
+        node: &NodeId,
+        metrics: NodeHeartbeatMetrics,
+        now_unix_ms: u64,
+    ) -> Result<Option<()>, ControlError> {
+        self.inner
+            .try_heartbeat_with_metrics(node, metrics, now_unix_ms)
     }
 
     fn try_exec(

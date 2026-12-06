@@ -184,7 +184,7 @@ CREATE INDEX IF NOT EXISTS idx_mabox_rollouts_pool_status \
 const PG_V3_EXPAND_SQL: &str = "\
 ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS peer_advertise_addr TEXT NOT NULL DEFAULT '';\
 ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS isolation_classes JSONB NOT NULL DEFAULT '[\"micro_vm\"]'::jsonb;\
-ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS capabilities JSONB NOT NULL DEFAULT '[\"invoke_http\",\"posix_exec\",\"filesystem_rpc\",\"pty\",\"memory_checkpoint\",\"cross_sandbox_fork\",\"tap_networking\"]'::jsonb;\
+ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS capabilities JSONB NOT NULL DEFAULT '[\"invoke_http\",\"posix_exec\",\"filesystem_rpc\",\"pty\",\"memory_checkpoint\",\"cross_sandbox_fork\",\"tap_networking\",\"guest_fuse\"]'::jsonb;\
 ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS capacity_cpu_millicores BIGINT NOT NULL DEFAULT 0;\
 ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS capacity_gpus INTEGER NOT NULL DEFAULT 0;\
 ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS gpu_model TEXT;\
@@ -446,20 +446,23 @@ pub fn apply_sqlite_migrations(
 ) -> Result<MigrationStatusReport, StoreError> {
     let catalog = migration_catalog(pg_baseline_sql, sqlite_baseline_sql);
     validate_migration_catalog(&catalog)?;
-    conn.execute_batch(SQLITE_LEDGER_DDL)
-        .map_err(|e| StoreError::Backend(format!("sqlite migration ledger init failed: {e}")))?;
 
-    let applied_before = load_sqlite_applied(conn)?;
-    let (_, pending_versions) = verify_applied_ledger(&applied_before, &catalog)?;
-    let pending_set: HashSet<u32> = pending_versions.into_iter().collect();
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| StoreError::Backend(format!("sqlite begin migration failed: {e}")))?;
 
-    for migration in &catalog {
-        if !pending_set.contains(&migration.version) {
-            continue;
-        }
-        conn.execute_batch("BEGIN IMMEDIATE;")
-            .map_err(|e| StoreError::Backend(format!("sqlite begin migration failed: {e}")))?;
-        let apply_res = (|| -> Result<(), StoreError> {
+    let apply_res = (|| -> Result<MigrationStatusReport, StoreError> {
+        conn.execute_batch(SQLITE_LEDGER_DDL).map_err(|e| {
+            StoreError::Backend(format!("sqlite migration ledger init failed: {e}"))
+        })?;
+
+        let applied_before = load_sqlite_applied(conn)?;
+        let (_, pending_versions) = verify_applied_ledger(&applied_before, &catalog)?;
+        let pending_set: HashSet<u32> = pending_versions.into_iter().collect();
+
+        for migration in &catalog {
+            if !pending_set.contains(&migration.version) {
+                continue;
+            }
             conn.execute_batch(migration.sqlite_sql).map_err(|e| {
                 StoreError::Backend(format!(
                     "sqlite migration v{} ({}) failed: {e}",
@@ -486,33 +489,33 @@ pub fn apply_sqlite_migrations(
                     migration.version
                 ))
             })?;
-            Ok(())
-        })();
-        match apply_res {
-            Ok(()) => {
-                conn.execute_batch("COMMIT;").map_err(|e| {
-                    StoreError::Backend(format!("sqlite commit migration failed: {e}"))
-                })?;
-            }
-            Err(err) => {
-                let _ = conn.execute_batch("ROLLBACK;");
-                return Err(err);
-            }
+        }
+
+        let applied_after = load_sqlite_applied(conn)?;
+        let (current_version, pending_after) = verify_applied_ledger(&applied_after, &catalog)?;
+        Ok(MigrationStatusReport {
+            backend: "sqlite".to_owned(),
+            current_version,
+            target_version: CURRENT_SCHEMA_VERSION,
+            min_supported_version: MIN_SUPPORTED_SCHEMA_VERSION,
+            max_supported_version: MAX_SUPPORTED_SCHEMA_VERSION,
+            compatible: current_version <= MAX_SUPPORTED_SCHEMA_VERSION,
+            applied: applied_after,
+            pending_versions: pending_after,
+        })
+    })();
+
+    match apply_res {
+        Ok(report) => {
+            conn.execute_batch("COMMIT;")
+                .map_err(|e| StoreError::Backend(format!("sqlite commit migration failed: {e}")))?;
+            Ok(report)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(err)
         }
     }
-
-    let applied_after = load_sqlite_applied(conn)?;
-    let (current_version, pending_after) = verify_applied_ledger(&applied_after, &catalog)?;
-    Ok(MigrationStatusReport {
-        backend: "sqlite".to_owned(),
-        current_version,
-        target_version: CURRENT_SCHEMA_VERSION,
-        min_supported_version: MIN_SUPPORTED_SCHEMA_VERSION,
-        max_supported_version: MAX_SUPPORTED_SCHEMA_VERSION,
-        compatible: current_version <= MAX_SUPPORTED_SCHEMA_VERSION,
-        applied: applied_after,
-        pending_versions: pending_after,
-    })
 }
 
 fn load_sqlite_applied(conn: &Connection) -> Result<Vec<AppliedMigration>, StoreError> {
@@ -650,7 +653,6 @@ pub async fn apply_postgres_migrations(
                 })?;
         }
 
-        let _ = client.batch_execute("RESET lock_timeout;").await;
         let applied_after = load_postgres_applied(client).await?;
         let (current_version, pending_after) = verify_applied_ledger(&applied_after, &catalog)?;
         Ok(MigrationStatusReport {
@@ -666,6 +668,7 @@ pub async fn apply_postgres_migrations(
     }
     .await;
 
+    let _ = client.batch_execute("RESET lock_timeout;").await;
     let _ = client
         .execute(
             "SELECT pg_advisory_unlock($1)",

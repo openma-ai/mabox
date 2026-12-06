@@ -31,8 +31,9 @@ use crate::{
     NodeCommand, NodeCommandKind, NodeEvent, NodeExecRequest, NodeExecResult, NodeHeartbeatMetrics,
     NodeId, NodeRestartReconcileReport, Operation, OperationKind, OperationPhase, OperationRef,
     PersistedOperation, PersistedSandbox, PersistedSpec, PruneStats, SandboxKey, SandboxPolicy,
-    SandboxRecord, SandboxStateWire, StoreError, command_is_valid_for_state, is_default_pool_id,
-    requested_audit_action, unix_now_ms, validate_checkpoint_id,
+    SandboxRecord, SandboxStateWire, StoreError, command_is_valid_for_state,
+    is_assignable_sandbox_state, is_default_pool_id, requested_audit_action, unix_now_ms,
+    validate_checkpoint_id, validate_node_event_transition,
 };
 
 fn is_unique_violation(error: &tokio_postgres::Error, constraint: &str) -> bool {
@@ -136,7 +137,7 @@ fn allowed_observed_states(command: &NodeCommandKind) -> &'static [&'static str]
     match command {
         NodeCommandKind::Pause | NodeCommandKind::Snapshot { .. } => &["Running"],
         NodeCommandKind::Resume => &["Paused", "Dormant"],
-        NodeCommandKind::Destroy => &["Running", "Paused", "Dormant"],
+        NodeCommandKind::Destroy => &["Running", "Paused", "Dormant", "Failed"],
         NodeCommandKind::Start | NodeCommandKind::Restore { .. } => &["Creating", "Dormant"],
     }
 }
@@ -330,6 +331,7 @@ pub(crate) async fn op_heartbeat(
                          ELSE GREATEST(last_activity_unix_ms, $2::bigint) + autopause_idle_ttl_ms \
                      END \
                  WHERE sandbox_id = ANY($1) \
+                   AND assigned_node = $3 \
                    AND observed = 'Running' \
                    AND last_activity_unix_ms < $2::bigint",
             )
@@ -338,7 +340,7 @@ pub(crate) async fn op_heartbeat(
         client
             .execute(
                 &touch_stmt,
-                &[&metrics.recent_activity_sandboxes, &heartbeat],
+                &[&metrics.recent_activity_sandboxes, &heartbeat, &node_id],
             )
             .await
             .map_err(backend_err)?;
@@ -382,6 +384,7 @@ pub(crate) async fn op_renew_lease(
                  WHERE tenant_id = $1 \
                    AND sandbox_id = $2 \
                    AND revision = $3 \
+                   AND observed NOT IN ('Stopped', 'Failed') \
                    AND (lease_hard_deadline_unix_ms IS NULL OR $5::bigint < lease_hard_deadline_unix_ms) \
                    AND (\
                        lease_hard_deadline_unix_ms IS NOT NULL \
@@ -415,6 +418,15 @@ pub(crate) async fn op_renew_lease(
             expected: expected_revision,
             actual: sandbox.revision,
         });
+    }
+    if matches!(
+        sandbox.observed,
+        SandboxStateWire::Stopped | SandboxStateWire::Failed
+    ) {
+        return Err(ControlError::InvalidNodeState(format!(
+            "cannot renew lease for terminal sandbox in state {:?}",
+            sandbox.observed
+        )));
     }
     sandbox.lease.renew(extension_ms, now_unix_ms)?;
     sandbox.last_activity_unix_ms = now_unix_ms;
@@ -776,10 +788,12 @@ pub(crate) async fn op_assign_node_with_checkpoint_and_overrides(
                  WHERE tenant_id = $1 \
                    AND sandbox_id = $2 \
                    AND revision = $4 \
+                   AND observed NOT IN ('Running', 'Stopping', 'Stopped') \
                    AND (NOT $7 OR COALESCE($8, checkpoint) IS NOT NULL) \
                    AND EXISTS (\
                        SELECT 1 FROM mabox_nodes \
                        WHERE node_id = $3 \
+                         AND lifecycle_state NOT IN ('drained', 'retired') \
                          AND (\
                              pool = COALESCE(NULLIF(BTRIM(policy->>'pool'), ''), 'default') \
                              OR (\
@@ -936,7 +950,7 @@ pub(crate) async fn op_assign_node_with_checkpoint_and_overrides(
         }
 
         let node_stmt = client
-            .prepare_cached("SELECT pool FROM mabox_nodes WHERE node_id = $1")
+            .prepare_cached("SELECT pool, lifecycle_state FROM mabox_nodes WHERE node_id = $1")
             .await
             .map_err(backend_err)?;
         let Some(node_row) = client
@@ -947,10 +961,23 @@ pub(crate) async fn op_assign_node_with_checkpoint_and_overrides(
             return Err(ControlError::NodeNotFound(node.clone()));
         };
         let node_pool: String = node_row.try_get(0).map_err(backend_err)?;
+        let node_lifecycle: String = node_row.try_get(1).map_err(backend_err)?;
+        if node_lifecycle == "drained" || node_lifecycle == "retired" {
+            return Err(ControlError::InvalidNodeState(format!(
+                "node {} is {node_lifecycle} and cannot accept sandbox assignments",
+                node.0
+            )));
+        }
 
         let sandbox = fetch_sandbox(client, key)
             .await?
             .ok_or_else(|| ControlError::NotFound(key.clone()))?;
+        if !is_assignable_sandbox_state(sandbox.observed) {
+            return Err(ControlError::InvalidNodeState(format!(
+                "cannot assign sandbox {} in state {:?}",
+                key.sandbox, sandbox.observed
+            )));
+        }
         if !sandbox.allows_pool(&node_pool) {
             return Err(ControlError::InvalidNodeState(format!(
                 "cross-pool assignment rejected: sandbox {} requires pool {}, node {} belongs to pool {}",
@@ -1008,6 +1035,15 @@ pub(crate) async fn op_request_node_command(
                AND revision = $4 \
                AND assigned_node IS NOT NULL \
                AND observed = ANY($5) \
+               AND NOT EXISTS (\
+                   SELECT 1 FROM mabox_operations o \
+                   WHERE o.tenant_id = $1 \
+                     AND o.sandbox_id = $2 \
+                     AND o.generation = mabox_sandboxes.runtime_generation \
+                     AND o.fence_token = mabox_sandboxes.fence_token \
+                     AND o.phase IN ('Pending', 'Running') \
+                     AND o.kind IN ('Pause', 'Snapshot', 'Resume', 'Destroy')\
+               ) \
                AND NOT EXISTS (\
                    SELECT 1 FROM mabox_idempotency_keys \
                    WHERE tenant_id = $1 AND idempotency_key = $6\
@@ -1147,6 +1183,31 @@ pub(crate) async fn op_request_node_command(
                 "sandbox has not been assigned to a node".into(),
             ));
         }
+        let sb_gen = u64_to_i64(sandbox.runtime_generation, "sandbox.runtime_generation")?;
+        let sb_fence = u64_to_i64(sandbox.fence_token, "sandbox.fence_token")?;
+        let conflict_stmt = client
+            .prepare_cached(
+                "SELECT 1 FROM mabox_operations \
+                 WHERE tenant_id = $1 \
+                   AND sandbox_id = $2 \
+                   AND generation = $3 \
+                   AND fence_token = $4 \
+                   AND phase IN ('Pending', 'Running') \
+                   AND kind IN ('Pause', 'Snapshot', 'Resume', 'Destroy') \
+                 LIMIT 1",
+            )
+            .await
+            .map_err(backend_err)?;
+        if client
+            .query_opt(&conflict_stmt, &[&tenant, &sandbox_id, &sb_gen, &sb_fence])
+            .await
+            .map_err(backend_err)?
+            .is_some()
+        {
+            return Err(ControlError::InvalidNodeState(
+                "conflicting lifecycle operation is already in flight for sandbox".into(),
+            ));
+        }
     }
 
     Err(ControlError::Store(StoreError::Conflict))
@@ -1193,7 +1254,10 @@ pub(crate) async fn op_apply_node_event_at(
                  WHERE tenant_id = $2 \
                    AND sandbox_id = $3 \
                    AND runtime_generation = $4 \
-                   AND fence_token = $5\
+                   AND fence_token = $5 \
+                   AND NOT (observed = 'Paused' AND $6 = 'Dormant') \
+                   AND NOT (observed = 'Stopped' AND $6 <> 'Stopped') \
+                   AND NOT (observed = 'Failed' AND $6 NOT IN ('Stopping', 'Stopped', 'Failed'))\
              ), updated_op AS (\
                  UPDATE mabox_operations o \
                  SET phase = $7, error = $8 \
@@ -1201,6 +1265,8 @@ pub(crate) async fn op_apply_node_event_at(
                  WHERE o.operation_id = $1 \
                    AND o.tenant_id = $2 \
                    AND o.sandbox_id = $3 \
+                   AND o.generation = $4 \
+                   AND o.fence_token = $5 \
                    AND o.phase NOT IN ('Succeeded', 'Failed') \
                  RETURNING o.kind, p.prev_observed\
              ), updated_sb AS (\
@@ -1214,7 +1280,7 @@ pub(crate) async fn op_apply_node_event_at(
                      END, \
                      checkpoint = COALESCE($9, s.checkpoint), \
                      assigned_node = CASE \
-                         WHEN $6 = 'Stopped' AND o.kind = 'Destroy' THEN NULL \
+                         WHEN $6 = 'Stopped' THEN NULL \
                          ELSE s.assigned_node \
                      END, \
                      last_activity_unix_ms = CASE \
@@ -1414,7 +1480,11 @@ pub(crate) async fn op_apply_node_event_at(
     let sandbox = fetch_sandbox(client, key)
         .await?
         .ok_or_else(|| ControlError::NotFound(key.clone()))?;
-    if sandbox.runtime_generation != event.generation || sandbox.fence_token != event.fence_token {
+    if sandbox.runtime_generation != event.generation
+        || sandbox.fence_token != event.fence_token
+        || operation.generation != event.generation
+        || operation.fence_token != event.fence_token
+    {
         return Err(ControlError::StaleFence {
             expected_generation: sandbox.runtime_generation,
             expected_fence: sandbox.fence_token,
@@ -1425,6 +1495,7 @@ pub(crate) async fn op_apply_node_event_at(
         bump_revision(client).await?;
         return Ok(public);
     }
+    validate_node_event_transition(sandbox.observed, event.observed)?;
 
     Err(ControlError::Store(StoreError::Conflict))
 }
@@ -1690,6 +1761,7 @@ pub(crate) async fn op_apply_node_exec_result(
                    AND o.sandbox_id = $3 \
                    AND o.generation = $4 \
                    AND o.fence_token = $5 \
+                   AND o.phase = 'Running' \
                    AND NOT EXISTS (\
                        SELECT 1 FROM mabox_exec_results r WHERE r.operation_id = $1\
                    )\
@@ -1820,6 +1892,12 @@ pub(crate) async fn op_apply_node_exec_result(
             error: persisted.error,
         });
     }
+    if operation.phase != OperationPhase::Running {
+        return Err(ControlError::InvalidNodeState(format!(
+            "exec operation {} is no longer running ({:?})",
+            operation.id, operation.phase
+        )));
+    }
 
     Err(ControlError::Store(StoreError::Conflict))
 }
@@ -1850,203 +1928,6 @@ pub(crate) async fn op_fork_from_checkpoint_with_options(
         None => None,
     };
 
-    // Resolve and validate requested checkpoint (rejects missing or Deleting)
-    // and pre-validate RestoreOptions before mutating the database.
-    let resolved_cp = if fetch_idempotency(client, &child.tenant, &idempotency_key.0)
-        .await?
-        .is_some()
-    {
-        None
-    } else {
-        let src_sb = fetch_sandbox(client, source)
-            .await?
-            .ok_or_else(|| ControlError::NotFound(source.clone()))?;
-        if !options.is_empty() {
-            let mut probe_spec = src_sb.spec.clone();
-            let mut probe_policy = normalized_override
-                .clone()
-                .unwrap_or_else(|| src_sb.policy.clone());
-            options.validate_and_apply(&mut probe_spec, &mut probe_policy)?;
-        }
-        let cp = resolve_pg_checkpoint(client, source, src_sb.checkpoint.as_ref(), checkpoint_id)
-            .await?;
-        Some(cp)
-    };
-
-    let mut op_ref = op_fork(
-        client,
-        source,
-        child,
-        idempotency_key,
-        now_unix_ms,
-        external_audit,
-    )
-    .await?;
-    if !op_ref.replayed {
-        if let Some(cp) = resolved_cp.filter(|_| checkpoint_id.is_some()) {
-            let stmt = client
-                .prepare_cached(
-                    "UPDATE mabox_sandboxes SET checkpoint = $3 \
-                     WHERE tenant_id = $1 AND sandbox_id = $2",
-                )
-                .await
-                .map_err(backend_err)?;
-            client
-                .execute(&stmt, &[&child.tenant, &child.sandbox.as_str(), &Json(&cp)])
-                .await
-                .map_err(backend_err)?;
-            op_ref.sandbox.checkpoint = Some(cp);
-        }
-        if normalized_override.is_some() || !options.is_empty() {
-            let mut normalized =
-                normalized_override.unwrap_or_else(|| op_ref.sandbox.policy.clone());
-            if normalized.pool.trim().is_empty() || is_default_pool_id(&normalized.pool) {
-                normalized.pool.clone_from(&op_ref.sandbox.policy.pool);
-            }
-            let mut next_spec = PersistedSpec::from_spec(&op_ref.sandbox.spec);
-            if !options.is_empty() {
-                options.validate_and_apply(&mut next_spec, &mut normalized)?;
-            }
-            let ap_enabled = normalized.autopause.enabled;
-            let ap_idle = u64_to_i64(normalized.autopause.idle_ttl_ms, "autopause_idle_ttl_ms")?;
-            let ap_grace = u64_to_i64(
-                normalized.autopause.grace_period_ms,
-                "autopause_grace_period_ms",
-            )?;
-            let ap_due = if normalized.autopause.enabled {
-                now_unix_ms
-                    .checked_add(normalized.autopause.idle_ttl_ms)
-                    .and_then(|v| i64::try_from(v).ok())
-            } else {
-                None
-            };
-            let stmt = client
-                .prepare_cached(
-                    "UPDATE mabox_sandboxes \
-                     SET spec = $3, \
-                         policy = $4, \
-                         autopause_enabled = $5, \
-                         autopause_idle_ttl_ms = $6, \
-                         autopause_grace_period_ms = $7, \
-                         autopause_due_at_unix_ms = $8 \
-                     WHERE tenant_id = $1 AND sandbox_id = $2",
-                )
-                .await
-                .map_err(backend_err)?;
-            client
-                .execute(
-                    &stmt,
-                    &[
-                        &child.tenant,
-                        &child.sandbox.as_str(),
-                        &Json(&next_spec),
-                        &Json(&normalized),
-                        &ap_enabled,
-                        &ap_idle,
-                        &ap_grace,
-                        &ap_due,
-                    ],
-                )
-                .await
-                .map_err(backend_err)?;
-            op_ref.sandbox.spec = next_spec.to_spec()?;
-            op_ref.sandbox.policy = normalized;
-        }
-    }
-    Ok(op_ref)
-}
-
-pub(crate) async fn resolve_pg_checkpoint(
-    client: &Client,
-    key: &SandboxKey,
-    current_checkpoint: Option<&CheckpointRef>,
-    requested_checkpoint_id: Option<&str>,
-) -> Result<CheckpointRef, ControlError> {
-    if let Some(req_id) = requested_checkpoint_id {
-        validate_checkpoint_id(req_id)?;
-        let stmt = client
-            .prepare_cached(
-                "SELECT status, sandbox_id, checkpoint_id FROM mabox_checkpoints \
-                 WHERE tenant_id = $1 AND sandbox_id = $2 AND checkpoint_id = $3",
-            )
-            .await
-            .map_err(backend_err)?;
-        if let Some(row) = client
-            .query_opt(&stmt, &[&key.tenant, &key.sandbox.as_str(), &req_id])
-            .await
-            .map_err(backend_err)?
-        {
-            let status: String = row.try_get(0).map_err(backend_err)?;
-            if status == "deleting" {
-                return Err(ControlError::InvalidNodeState(format!(
-                    "checkpoint {}/{req_id} is being deleted",
-                    key.sandbox
-                )));
-            }
-            return Ok(CheckpointRef {
-                source_sandbox: row.try_get(1).map_err(backend_err)?,
-                checkpoint_id: row.try_get(2).map_err(backend_err)?,
-            });
-        }
-        if let Some(cur) = current_checkpoint
-            && cur.checkpoint_id == req_id
-        {
-            let del_stmt = client
-                .prepare_cached(
-                    "SELECT 1 FROM mabox_checkpoints \
-                     WHERE sandbox_id = $1 AND checkpoint_id = $2 AND status = 'deleting' LIMIT 1",
-                )
-                .await
-                .map_err(backend_err)?;
-            if client
-                .query_opt(&del_stmt, &[&cur.source_sandbox, &cur.checkpoint_id])
-                .await
-                .map_err(backend_err)?
-                .is_some()
-            {
-                return Err(ControlError::InvalidNodeState(format!(
-                    "checkpoint {}/{} is being deleted",
-                    cur.source_sandbox, cur.checkpoint_id
-                )));
-            }
-            return Ok(cur.clone());
-        }
-        return Err(ControlError::MissingCheckpoint(key.clone()));
-    }
-
-    let Some(cur) = current_checkpoint else {
-        return Err(ControlError::MissingCheckpoint(key.clone()));
-    };
-    let del_stmt = client
-        .prepare_cached(
-            "SELECT 1 FROM mabox_checkpoints \
-             WHERE sandbox_id = $1 AND checkpoint_id = $2 AND status = 'deleting' LIMIT 1",
-        )
-        .await
-        .map_err(backend_err)?;
-    if client
-        .query_opt(&del_stmt, &[&cur.source_sandbox, &cur.checkpoint_id])
-        .await
-        .map_err(backend_err)?
-        .is_some()
-    {
-        return Err(ControlError::InvalidNodeState(format!(
-            "checkpoint {}/{} is being deleted",
-            cur.source_sandbox, cur.checkpoint_id
-        )));
-    }
-    Ok(cur.clone())
-}
-
-#[allow(clippy::too_many_lines)]
-pub(crate) async fn op_fork(
-    client: &Client,
-    source: &SandboxKey,
-    child: &SandboxKey,
-    idempotency_key: &IdempotencyKey,
-    now_unix_ms: u64,
-    external_audit: Option<&dyn crate::AuditStore>,
-) -> Result<OperationRef, ControlError> {
     let src_tenant = source.tenant.as_str();
     let src_sandbox = source.sandbox.as_str();
     let child_tenant = child.tenant.as_str();
@@ -2063,17 +1944,10 @@ pub(crate) async fn op_fork(
 
     let sql = format!(
         "WITH src AS MATERIALIZED (\
-             SELECT spec, runtime_generation, checkpoint, lease_renewal_window_ms, \
-                    autopause_enabled, autopause_idle_ttl_ms, autopause_grace_period_ms, \
-                    policy, \
-                    CASE WHEN spec->>'hard_ttl_ms' IS NULL THEN NULL \
-                         ELSE ($6::bigint::numeric + (spec->>'hard_ttl_ms')::numeric) END AS hard_num, \
-                    CASE WHEN COALESCE(spec->>'lease_ttl_ms', spec->>'hard_ttl_ms') IS NULL THEN NULL \
-                         ELSE ($6::bigint::numeric + COALESCE(spec->>'lease_ttl_ms', spec->>'hard_ttl_ms')::numeric) END AS exp_num \
+             SELECT runtime_generation \
              FROM mabox_sandboxes \
              WHERE tenant_id = $1 \
                AND sandbox_id = $2 \
-               AND checkpoint IS NOT NULL \
                AND NOT EXISTS (\
                    SELECT 1 FROM mabox_idempotency_keys \
                    WHERE tenant_id = $3 AND idempotency_key = $5\
@@ -2087,24 +1961,8 @@ pub(crate) async fn op_fork(
                     nextval('mabox_control_seq') AS audit_seq, \
                     nextval('mabox_order_seq') AS ord, \
                     nextval('mabox_revision_seq') AS rev, \
-                    s.spec, \
-                    s.runtime_generation + 1 AS child_gen, \
-                    s.checkpoint, \
-                    s.exp_num::bigint AS lease_expires, \
-                    s.hard_num::bigint AS lease_hard, \
-                    s.lease_renewal_window_ms, \
-                    s.autopause_enabled, \
-                    s.autopause_idle_ttl_ms, \
-                    s.autopause_grace_period_ms, \
-                    CASE \
-                        WHEN NOT s.autopause_enabled THEN NULL \
-                        WHEN ($6::bigint::numeric + s.autopause_idle_ttl_ms::numeric) > 9223372036854775807 THEN NULL \
-                        ELSE $6::bigint + s.autopause_idle_ttl_ms \
-                    END AS autopause_due, \
-                    s.policy \
-             FROM src s \
-             WHERE (s.hard_num IS NULL OR s.hard_num <= 9223372036854775807) \
-               AND (s.exp_num IS NULL OR s.exp_num <= 9223372036854775807)\
+                    s.runtime_generation + 1 AS child_gen \
+             FROM src s\
          ), ins_idem AS (\
              INSERT INTO mabox_idempotency_keys (\
                  tenant_id, idempotency_key, operation_id, insert_order\
@@ -2117,13 +1975,13 @@ pub(crate) async fn op_fork(
                  fence_token, assigned_node, checkpoint, lease_expires_at_unix_ms, \
                  lease_hard_deadline_unix_ms, lease_renewal_window_ms, revision, \
                  autopause_enabled, autopause_idle_ttl_ms, autopause_grace_period_ms, \
-                 autopause_due_at_unix_ms, policy, last_activity_unix_ms, insert_order\
+                 autopause_due_at_unix_ms, policy, last_activity_unix_ms, pending_assignment, insert_order\
              ) \
-             SELECT $3, $4, s.spec, 'Running', 'Creating', s.child_gen, \
-                    0, NULL, s.checkpoint, s.lease_expires, \
-                    s.lease_hard, s.lease_renewal_window_ms, 1, \
-                    s.autopause_enabled, s.autopause_idle_ttl_ms, s.autopause_grace_period_ms, \
-                    s.autopause_due, s.policy, $6, s.ord \
+             SELECT $3, $4, $8, 'Running', 'Creating', s.child_gen, \
+                    0, NULL, $9, $10, \
+                    $11, $12, 1, \
+                    $13, $14, $15, \
+                    $16, $17, $6, FALSE, s.ord \
              FROM seqs s \
              RETURNING {SELECT_SANDBOX_COLS}\
          ), ins_op AS (\
@@ -2153,8 +2011,81 @@ pub(crate) async fn op_fork(
          INNER JOIN ins_sb b ON TRUE"
     );
     let cte_stmt = client.prepare_cached(&sql).await.map_err(backend_err)?;
+    let exists_stmt = client
+        .prepare_cached("SELECT 1 FROM mabox_sandboxes WHERE sandbox_id = $1")
+        .await
+        .map_err(backend_err)?;
 
     for _attempt in 0..2 {
+        if let Some(op_id) = fetch_idempotency(client, child_tenant, idem_key).await? {
+            let operation = fetch_operation(client, &op_id).await?.ok_or_else(|| {
+                ControlError::InvalidNodeState("fork idempotency record has no operation".into())
+            })?;
+            let sandbox = fetch_sandbox(client, child).await?.ok_or_else(|| {
+                ControlError::InvalidNodeState("fork idempotency record has no sandbox".into())
+            })?;
+            let op_ref = build_replay_op_ref(&operation, &sandbox)?;
+            bump_revision(client).await?;
+            return Ok(op_ref);
+        }
+
+        if client
+            .query_opt(&exists_stmt, &[&child_name])
+            .await
+            .map_err(backend_err)?
+            .is_some()
+        {
+            return Err(ControlError::AlreadyExists(child.clone()));
+        }
+        if source.tenant != child.tenant {
+            return Err(ControlError::InvalidNodeState(format!(
+                "cross-tenant fork is forbidden: source tenant {:?} != child tenant {:?}",
+                source.tenant, child.tenant
+            )));
+        }
+
+        let src_sb = fetch_sandbox(client, source)
+            .await?
+            .ok_or_else(|| ControlError::NotFound(source.clone()))?;
+        let resolved_cp =
+            resolve_pg_checkpoint(client, source, src_sb.checkpoint.as_ref(), checkpoint_id)
+                .await?;
+        let mut child_spec = src_sb.spec.clone();
+        let mut child_policy = if let Some(mut ov) = normalized_override.clone() {
+            if ov.pool.trim().is_empty() || is_default_pool_id(&ov.pool) {
+                ov.pool.clone_from(&src_sb.policy.pool);
+            }
+            ov
+        } else {
+            src_sb.policy.clone()
+        };
+        if !options.is_empty() {
+            options.validate_and_apply(&mut child_spec, &mut child_policy)?;
+        }
+        let lease = LeaseRecord::from_spec(&child_spec.to_spec()?, now_unix_ms);
+        let lease_expires = lease
+            .expires_at_unix_ms
+            .map(|value| u64_to_i64(value, "lease.expires_at_unix_ms"))
+            .transpose()?;
+        let lease_hard = lease
+            .hard_deadline_unix_ms
+            .map(|value| u64_to_i64(value, "lease.hard_deadline_unix_ms"))
+            .transpose()?;
+        let lease_renewal = u64_to_i64(lease.renewal_window_ms, "lease.renewal_window_ms")?;
+        let ap_enabled = child_policy.autopause.enabled;
+        let ap_idle = u64_to_i64(child_policy.autopause.idle_ttl_ms, "autopause_idle_ttl_ms")?;
+        let ap_grace = u64_to_i64(
+            child_policy.autopause.grace_period_ms,
+            "autopause_grace_period_ms",
+        )?;
+        let ap_due = if ap_enabled {
+            now_unix_ms
+                .checked_add(child_policy.autopause.idle_ttl_ms)
+                .and_then(|v| i64::try_from(v).ok())
+        } else {
+            None
+        };
+
         match client
             .query_opt(
                 &cte_stmt,
@@ -2166,6 +2097,16 @@ pub(crate) async fn op_fork(
                     &idem_key,
                     &now_i64,
                     &audit_at,
+                    &Json(&child_spec),
+                    &Json(&resolved_cp),
+                    &lease_expires,
+                    &lease_hard,
+                    &lease_renewal,
+                    &ap_enabled,
+                    &ap_idle,
+                    &ap_grace,
+                    &ap_due,
+                    &Json(&child_policy),
                 ],
             )
             .await
@@ -2210,51 +2151,128 @@ pub(crate) async fn op_fork(
                     || is_unique_violation(&error, "mabox_idempotency_keys_pkey") => {}
             Err(error) => return Err(ControlError::Store(backend_err(error))),
         }
-
-        if let Some(op_id) = fetch_idempotency(client, child_tenant, idem_key).await? {
-            let operation = fetch_operation(client, &op_id).await?.ok_or_else(|| {
-                ControlError::InvalidNodeState("fork idempotency record has no operation".into())
-            })?;
-            let sandbox = fetch_sandbox(client, child).await?.ok_or_else(|| {
-                ControlError::InvalidNodeState("fork idempotency record has no sandbox".into())
-            })?;
-            let op_ref = build_replay_op_ref(&operation, &sandbox)?;
-            bump_revision(client).await?;
-            return Ok(op_ref);
-        }
-
-        let exists_stmt = client
-            .prepare_cached("SELECT 1 FROM mabox_sandboxes WHERE sandbox_id = $1")
-            .await
-            .map_err(backend_err)?;
-        if client
-            .query_opt(&exists_stmt, &[&child_name])
-            .await
-            .map_err(backend_err)?
-            .is_some()
-        {
-            return Err(ControlError::AlreadyExists(child.clone()));
-        }
-
-        let source_record = fetch_sandbox(client, source)
-            .await?
-            .ok_or_else(|| ControlError::NotFound(source.clone()))?;
-        if source_record.checkpoint.is_none() {
-            return Err(ControlError::MissingCheckpoint(source.clone()));
-        }
-
-        // Only reachable when source TTL + now overflows PostgreSQL BIGINT;
-        // surface the exact BIGINT validation error.
-        let lease = LeaseRecord::from_spec(&source_record.spec.to_spec()?, now_unix_ms);
-        if let Some(exp) = lease.expires_at_unix_ms {
-            u64_to_i64(exp, "lease.expires_at_unix_ms")?;
-        }
-        if let Some(hard) = lease.hard_deadline_unix_ms {
-            u64_to_i64(hard, "lease.hard_deadline_unix_ms")?;
-        }
     }
 
     Err(ControlError::Store(StoreError::Conflict))
+}
+
+pub(crate) async fn resolve_pg_checkpoint(
+    client: &Client,
+    key: &SandboxKey,
+    current_checkpoint: Option<&CheckpointRef>,
+    requested_checkpoint_id: Option<&str>,
+) -> Result<CheckpointRef, ControlError> {
+    if let Some(req_id) = requested_checkpoint_id {
+        validate_checkpoint_id(req_id)?;
+        let stmt = client
+            .prepare_cached(
+                "SELECT status, sandbox_id, checkpoint_id FROM mabox_checkpoints \
+                 WHERE tenant_id = $1 AND sandbox_id = $2 AND checkpoint_id = $3",
+            )
+            .await
+            .map_err(backend_err)?;
+        if let Some(row) = client
+            .query_opt(&stmt, &[&key.tenant, &key.sandbox.as_str(), &req_id])
+            .await
+            .map_err(backend_err)?
+        {
+            let status: String = row.try_get(0).map_err(backend_err)?;
+            if status == "deleting" {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "checkpoint {}/{req_id} is being deleted",
+                    key.sandbox
+                )));
+            }
+            return Ok(CheckpointRef {
+                source_sandbox: row.try_get(1).map_err(backend_err)?,
+                checkpoint_id: row.try_get(2).map_err(backend_err)?,
+            });
+        }
+        if let Some(cur) = current_checkpoint
+            && cur.checkpoint_id == req_id
+        {
+            let del_stmt = client
+                .prepare_cached(
+                    "SELECT 1 FROM mabox_checkpoints \
+                     WHERE tenant_id = $1 AND sandbox_id = $2 AND checkpoint_id = $3 AND status = 'deleting' LIMIT 1",
+                )
+                .await
+                .map_err(backend_err)?;
+            if client
+                .query_opt(
+                    &del_stmt,
+                    &[&key.tenant, &cur.source_sandbox, &cur.checkpoint_id],
+                )
+                .await
+                .map_err(backend_err)?
+                .is_some()
+            {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "checkpoint {}/{} is being deleted",
+                    cur.source_sandbox, cur.checkpoint_id
+                )));
+            }
+            return Ok(cur.clone());
+        }
+        return Err(ControlError::MissingCheckpoint(key.clone()));
+    }
+
+    let Some(cur) = current_checkpoint else {
+        return Err(ControlError::MissingCheckpoint(key.clone()));
+    };
+    let del_stmt = client
+        .prepare_cached(
+            "SELECT 1 FROM mabox_checkpoints \
+             WHERE tenant_id = $1 AND sandbox_id = $2 AND checkpoint_id = $3 AND status = 'deleting' LIMIT 1",
+        )
+        .await
+        .map_err(backend_err)?;
+    if client
+        .query_opt(
+            &del_stmt,
+            &[&key.tenant, &cur.source_sandbox, &cur.checkpoint_id],
+        )
+        .await
+        .map_err(backend_err)?
+        .is_some()
+    {
+        return Err(ControlError::InvalidNodeState(format!(
+            "checkpoint {}/{} is being deleted",
+            cur.source_sandbox, cur.checkpoint_id
+        )));
+    }
+    Ok(cur.clone())
+}
+
+async fn fail_pg_building_templates_for_node(
+    client: &Client,
+    node_id: &str,
+    reason: &str,
+    at_unix_ms: u64,
+) -> Result<(), ControlError> {
+    let upd_i64 = u64_to_i64(at_unix_ms, "template.updated_unix_ms")?;
+    let stmt = client
+        .prepare_cached(
+            "UPDATE mabox_templates \
+             SET status = 'failed', \
+                 updated_unix_ms = $2, \
+                 payload = jsonb_set(\
+                     jsonb_set(\
+                         jsonb_set(payload, '{status}', '\"failed\"'::jsonb), \
+                         '{error}', to_jsonb($3::text)\
+                     ), \
+                     '{updated_unix_ms}', to_jsonb($2::bigint)\
+                 ) \
+             WHERE status = 'building' \
+               AND payload->>'assigned_builder_node' = $1",
+        )
+        .await
+        .map_err(backend_err)?;
+    client
+        .execute(&stmt, &[&node_id, &upd_i64, &reason])
+        .await
+        .map_err(backend_err)?;
+    Ok(())
 }
 
 pub(crate) async fn op_reconcile_node_restart_at(
@@ -2377,6 +2395,7 @@ pub(crate) async fn op_reconcile_node_restart_preserving_at(
          ) \
          SELECT (SELECT count(*)::bigint FROM updated_sb), \
                 COALESCE((SELECT array_agg(sandbox_id) FROM preserved_sb), ARRAY[]::text[]), \
+                COALESCE((SELECT jsonb_agg(jsonb_build_array(tenant_id, sandbox_id)) FROM updated_sb), '[]'::jsonb), \
                 nextval('mabox_revision_seq')"
     );
     let stmt = client.prepare_cached(&sql).await.map_err(backend_err)?;
@@ -2395,6 +2414,13 @@ pub(crate) async fn op_reconcile_node_restart_preserving_at(
         .map_err(backend_err)?;
     let affected = row.try_get::<_, i64>(0).map_err(backend_err)?;
     let preserved: Vec<String> = row.try_get(1).map_err(backend_err)?;
+    fail_pg_building_templates_for_node(
+        client,
+        node_id,
+        "builder node restarted before template build completed",
+        at_unix_ms,
+    )
+    .await?;
     let failed_sandboxes = u64::try_from(affected)
         .map_err(|_| ControlError::Store(StoreError::Backend("negative reconcile count".into())))?;
     if (failed_sandboxes > 0 || !preserved.is_empty())
@@ -2555,7 +2581,10 @@ pub(crate) async fn op_reconcile_node_reattach_at(
                  CROSS JOIN (SELECT count(*) FROM ins_metering_audits) AS _after_m \
                  WHERE (c.p_cnt > 0 OR c.f_cnt > 0){audit_and_guard}\
              ) \
-             SELECT c.p_cnt, c.f_cnt, nextval('mabox_revision_seq') FROM counts c"
+             SELECT c.p_cnt, c.f_cnt, \
+                    COALESCE((SELECT jsonb_agg(jsonb_build_array(tenant_id, sandbox_id)) FROM updated_sb), '[]'::jsonb), \
+                    nextval('mabox_revision_seq') \
+             FROM counts c"
     );
     let stmt = client.prepare_cached(&sql).await.map_err(backend_err)?;
     let row = client
@@ -2577,6 +2606,13 @@ pub(crate) async fn op_reconcile_node_reattach_at(
         u64::try_from(row.try_get::<_, i64>(1).map_err(backend_err)?).map_err(|_| {
             ControlError::Store(StoreError::Backend("negative failed_closed count".into()))
         })?;
+    fail_pg_building_templates_for_node(
+        client,
+        node_id,
+        "builder node restarted before template build completed",
+        at_unix_ms,
+    )
+    .await?;
     if (preserved > 0 || failed_closed > 0)
         && let Some(sink) = external_audit
     {

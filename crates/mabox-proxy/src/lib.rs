@@ -66,6 +66,8 @@ const FENCED_REJECT_READ_TIMEOUT: Duration = Duration::from_millis(500);
 const CERT_BACKDATE_SECS: i64 = 3600;
 const CA_VALIDITY_SECS: i64 = 365 * 24 * 3600;
 const LEAF_VALIDITY_SECS: i64 = 7 * 24 * 3600;
+const LEAF_CACHE_MAX_AGE: Duration = Duration::from_hours(144);
+const LEAF_CACHE_MAX_ENTRIES: usize = 4096;
 
 /// Errors produced by proxy configuration, certificate generation, runtime startup, or I/O.
 #[derive(Debug)]
@@ -187,22 +189,36 @@ impl Default for EgressProxyPolicy {
 
 impl EgressProxyPolicy {
     /// Returns `true` when `host` is permitted by `blocked_hosts`, `default_allow`, and
-    /// `allowed_hosts`. Entries in `blocked_hosts` always take precedence.
+    /// `allowed_hosts`, delegating precedence to the formally verified
+    /// `mabox_core::fsm::policy::evaluate_egress_decision` kernel.
     #[must_use]
     pub fn is_host_allowed(&self, host: &str) -> bool {
-        if self
+        use mabox_core::fsm::policy::{
+            EgressHostKind, EgressPolicyInput, evaluate_egress_decision,
+        };
+
+        let matched_blocklist = self
             .blocked_hosts
             .iter()
-            .any(|pattern| is_host_matched(host, pattern))
-        {
-            return false;
-        }
-        if self.default_allow {
-            return true;
-        }
-        self.allowed_hosts
+            .any(|pattern| is_host_matched(host, pattern));
+        let matched_allowlist = self
+            .allowed_hosts
             .iter()
-            .any(|pattern| is_host_matched(host, pattern))
+            .any(|pattern| is_host_matched(host, pattern));
+        let host_kind = if host.trim().is_empty() {
+            EgressHostKind::Invalid
+        } else {
+            EgressHostKind::Public
+        };
+        evaluate_egress_decision(EgressPolicyInput {
+            egress_fenced: false,
+            host_kind,
+            allow_private_ips: self.allow_private_ips,
+            default_allow: self.default_allow,
+            matched_blocklist,
+            matched_allowlist,
+        })
+        .is_allowed()
     }
 
     /// Returns `true` when an allowed HTTPS `CONNECT` to `host` requires TLS MITM inspection.
@@ -442,12 +458,21 @@ fn is_blocked_ipv6(v6: Ipv6Addr) -> bool {
         return is_blocked_ipv4(Ipv4Addr::new(hi[0], hi[1], lo[0], lo[1]));
     }
 
+    let is_nat64_local = segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001;
+    let is_6to4 = segments[0] == 0x2002;
+    let is_teredo = segments[0] == 0x2001 && segments[1] == 0;
     let is_ula = (segments[0] & 0xfe00) == 0xfc00;
     let is_link_local = (segments[0] & 0xffc0) == 0xfe80;
     let is_site_local = (segments[0] & 0xffc0) == 0xfec0;
     let is_documentation = segments[0] == 0x2001 && segments[1] == 0x0db8;
 
-    is_ula || is_link_local || is_site_local || is_documentation
+    is_nat64_local
+        || is_6to4
+        || is_teredo
+        || is_ula
+        || is_link_local
+        || is_site_local
+        || is_documentation
 }
 
 fn normalize_host(raw: &str) -> Option<String> {
@@ -511,7 +536,7 @@ pub struct EphemeralCa {
     ca_key: PKey<Private>,
     ca_cert_pem: String,
     ca_cert_der: CertificateDer<'static>,
-    leaf_configs: ConcurrentHashMap<String, Arc<ServerConfig>>,
+    leaf_configs: ConcurrentHashMap<String, (Instant, Arc<ServerConfig>)>,
     serial_counter: AtomicU64,
     crypto_provider: Arc<CryptoProvider>,
 }
@@ -611,16 +636,30 @@ impl EphemeralCa {
     pub fn server_config_for_host(&self, host: &str) -> Result<Arc<ServerConfig>, ProxyError> {
         let cache_key =
             normalize_host(host).ok_or_else(|| ProxyError::InvalidHost(host.to_owned()))?;
+        let now = Instant::now();
         let guard = self.leaf_configs.pin();
-        if let Some(existing) = guard.get(&cache_key) {
+        if let Some((minted_at, existing)) = guard.get(&cache_key)
+            && now.saturating_duration_since(*minted_at) < LEAF_CACHE_MAX_AGE
+        {
             return Ok(Arc::clone(existing));
         }
 
         let config = Arc::new(self.mint_leaf_server_config(&cache_key)?);
-        match guard.try_insert(cache_key, Arc::clone(&config)) {
-            Ok(_) => Ok(config),
-            Err(existing) => Ok(Arc::clone(existing.current)),
+        if guard.len() >= LEAF_CACHE_MAX_ENTRIES {
+            let expired: Vec<String> = guard
+                .iter()
+                .filter(|(_, (ts, _))| now.saturating_duration_since(*ts) >= LEAF_CACHE_MAX_AGE)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in expired {
+                guard.remove(&key);
+            }
+            if guard.len() >= LEAF_CACHE_MAX_ENTRIES {
+                guard.clear();
+            }
         }
+        guard.insert(cache_key, (now, Arc::clone(&config)));
+        Ok(config)
     }
 
     fn mint_leaf_server_config(&self, host: &str) -> Result<ServerConfig, ProxyError> {
@@ -1408,7 +1447,7 @@ async fn handle_connect_request<S>(
     };
 
     if state.policy.requires_mitm(&host) {
-        handle_mitm_connect(client, &host, port, &addrs, state, shutdown_rx).await;
+        handle_mitm_connect(client, buf, &host, port, &addrs, state, shutdown_rx).await;
     } else {
         handle_passthrough_connect(client, buf, &host, port, &addrs, state, shutdown_rx).await;
     }
@@ -1565,8 +1604,56 @@ async fn handle_passthrough_connect<S>(
     }
 }
 
+struct PrefixedStream<S> {
+    prefix: BytesMut,
+    inner: S,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if !this.prefix.is_empty() {
+            let to_copy = this.prefix.len().min(buf.remaining());
+            let chunk = this.prefix.split_to(to_copy);
+            buf.put_slice(&chunk);
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 async fn handle_mitm_connect<S>(
     mut client: S,
+    leftover: BytesMut,
     host: &str,
     port: u16,
     addrs: &[SocketAddr],
@@ -1608,7 +1695,11 @@ async fn handle_mitm_connect<S>(
     }
 
     let acceptor = TlsAcceptor::from(server_config);
-    let Ok(Ok(mut tls_client)) = timeout(state.policy.io_timeout, acceptor.accept(client)).await
+    let prefixed = PrefixedStream {
+        prefix: leftover,
+        inner: client,
+    };
+    let Ok(Ok(mut tls_client)) = timeout(state.policy.io_timeout, acceptor.accept(prefixed)).await
     else {
         return;
     };
@@ -4116,5 +4207,63 @@ mod tests {
 
         proxy.shutdown();
         upstream_task.abort();
+    }
+
+    #[test]
+    fn ipv6_ssrf_blocks_nat64_local_6to4_and_teredo() {
+        assert!(is_blocked_ipv6(
+            "64:ff9b:1::1".parse().expect("nat64 local")
+        ));
+        assert!(is_blocked_ipv6("2002:7f00:1::1".parse().expect("6to4")));
+        assert!(is_blocked_ipv6(
+            "2001::4136:e378:8000:63bf:3fff:fdd2"
+                .parse()
+                .expect("teredo")
+        ));
+        // Public global unicast IPv6 remains allowed.
+        assert!(!is_blocked_ipv6(
+            "2606:4700:4700::1111".parse().expect("public v6")
+        ));
+    }
+
+    #[test]
+    fn ephemeral_ca_remints_expired_leaf_certs() {
+        let ca = EphemeralCa::generate().expect("generate ca");
+        let cfg1 = ca
+            .server_config_for_host("refresh.example.com")
+            .expect("mint initial");
+        // Backdate the cached entry past LEAF_CACHE_MAX_AGE and verify it remints.
+        if let Some(expired_ts) =
+            Instant::now().checked_sub(LEAF_CACHE_MAX_AGE + Duration::from_secs(60))
+        {
+            let guard = ca.leaf_configs.pin();
+            guard.insert(
+                "refresh.example.com".to_owned(),
+                (expired_ts, Arc::clone(&cfg1)),
+            );
+            drop(guard);
+            let cfg2 = ca
+                .server_config_for_host("refresh.example.com")
+                .expect("remint expired");
+            assert!(
+                !Arc::ptr_eq(&cfg1, &cfg2),
+                "expired cached leaf cert must be reminted"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn prefixed_stream_replays_pipelined_bytes_before_inner_reads() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        writer.write_all(b"inner-tail").await.expect("write inner");
+        drop(writer);
+
+        let mut prefixed = PrefixedStream {
+            prefix: BytesMut::from(&b"pipelined-head:"[..]),
+            inner: reader,
+        };
+        let mut out = Vec::new();
+        prefixed.read_to_end(&mut out).await.expect("read all");
+        assert_eq!(out, b"pipelined-head:inner-tail");
     }
 }

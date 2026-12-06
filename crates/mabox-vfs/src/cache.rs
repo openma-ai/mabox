@@ -9,12 +9,15 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ring::digest::{Context as Sha256Context, SHA256};
 
 use crate::VfsError;
+
+static CHUNK_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Default read cache chunk size (`256 KiB`, aligned with `mabox-storage`).
 pub const DEFAULT_CACHE_CHUNK_BYTES: usize = 256 * 1024;
@@ -123,8 +126,10 @@ struct ChunkIndexEntry {
 
 #[derive(Debug, Default)]
 struct CacheState {
-    /// `(tenant_id, endpoint_hash, bucket)` -> verified timestamp.
-    authorized_scopes: HashMap<(String, String, String), Instant>,
+    /// `(tenant_id, endpoint_hash, bucket, normalized_prefix)` -> verified timestamp.
+    /// An empty `normalized_prefix` (`""`) represents bucket-wide authorization;
+    /// a non-empty prefix ends with `/` and authorizes only keys within that prefix.
+    authorized_scopes: HashMap<(String, String, String, String), Instant>,
     /// `(tenant_id, endpoint_hash, bucket, object_key)` -> timed metadata / negative dentry.
     metadata: HashMap<(String, String, String, String), TimedMetadata>,
     /// `digest_hex` -> chunk disk record.
@@ -132,6 +137,36 @@ struct CacheState {
     /// FIFO/LRU eviction queue of `digest_hex`.
     lru: VecDeque<String>,
     total_disk_bytes: u64,
+}
+
+fn normalize_scope_prefix(prefix: &str) -> String {
+    let trimmed = prefix.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("{trimmed}/")
+    }
+}
+
+fn is_key_authorized_locked(
+    guard: &CacheState,
+    tenant_id: &str,
+    endpoint_hash: &str,
+    bucket: &str,
+    object_key: &str,
+) -> bool {
+    let norm_key = object_key.trim().trim_start_matches('/');
+    guard
+        .authorized_scopes
+        .keys()
+        .any(|(t, ep, b, scope_prefix)| {
+            t == tenant_id
+                && ep == endpoint_hash
+                && b == bucket
+                && (scope_prefix.is_empty()
+                    || norm_key.starts_with(scope_prefix.as_str())
+                    || (!norm_key.is_empty() && norm_key == scope_prefix.trim_end_matches('/')))
+        })
 }
 
 /// Shared host-side `NVMe` chunk + metadata + negative-dentry cache with strict
@@ -163,28 +198,68 @@ impl TenantReadCache {
     }
 
     /// Records that `tenant_id` has passed backend credential authorization for
-    /// `(endpoint_hash, bucket)` so subsequent private cache hits are permitted.
+    /// `(endpoint_hash, bucket)` at the bucket root so subsequent private cache
+    /// hits are permitted.
     pub fn mark_scope_authorized(&self, tenant_id: &str, endpoint_hash: &str, bucket: &str) {
+        self.mark_prefix_scope_authorized(tenant_id, endpoint_hash, bucket, "");
+    }
+
+    /// Records that `tenant_id` has passed backend credential authorization for
+    /// `(endpoint_hash, bucket, prefix)` so cached reads are permitted ONLY for
+    /// object keys under `prefix` (never sibling prefixes in the same bucket).
+    pub fn mark_prefix_scope_authorized(
+        &self,
+        tenant_id: &str,
+        endpoint_hash: &str,
+        bucket: &str,
+        prefix: &str,
+    ) {
+        let norm_prefix = normalize_scope_prefix(prefix);
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         guard.authorized_scopes.insert(
             (
                 tenant_id.to_owned(),
                 endpoint_hash.to_owned(),
                 bucket.to_owned(),
+                norm_prefix,
             ),
             Instant::now(),
         );
     }
 
-    /// Returns `true` if `tenant_id` has verified authorization for `(endpoint_hash, bucket)`.
+    /// Returns `true` if `tenant_id` has verified bucket-root authorization for
+    /// `(endpoint_hash, bucket)`.
     #[must_use]
     pub fn is_scope_authorized(&self, tenant_id: &str, endpoint_hash: &str, bucket: &str) -> bool {
+        self.is_prefix_scope_authorized(tenant_id, endpoint_hash, bucket, "")
+    }
+
+    /// Returns `true` if `tenant_id` has verified authorization covering
+    /// `object_key_or_prefix` inside `(endpoint_hash, bucket)`.
+    #[must_use]
+    pub fn is_prefix_scope_authorized(
+        &self,
+        tenant_id: &str,
+        endpoint_hash: &str,
+        bucket: &str,
+        object_key_or_prefix: &str,
+    ) -> bool {
         let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.authorized_scopes.contains_key(&(
-            tenant_id.to_owned(),
-            endpoint_hash.to_owned(),
-            bucket.to_owned(),
-        ))
+        if object_key_or_prefix.trim().trim_matches('/').is_empty() {
+            return guard.authorized_scopes.contains_key(&(
+                tenant_id.to_owned(),
+                endpoint_hash.to_owned(),
+                bucket.to_owned(),
+                String::new(),
+            ));
+        }
+        is_key_authorized_locked(
+            &guard,
+            tenant_id,
+            endpoint_hash,
+            bucket,
+            object_key_or_prefix,
+        )
     }
 
     /// Reads a cached metadata or negative-dentry entry if unexpired under the
@@ -281,11 +356,13 @@ impl TenantReadCache {
         let digest = key.digest_hex();
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if require_auth
-            && !guard.authorized_scopes.contains_key(&(
-                key.tenant_id.clone(),
-                key.endpoint_hash.clone(),
-                key.bucket.clone(),
-            ))
+            && !is_key_authorized_locked(
+                &guard,
+                &key.tenant_id,
+                &key.endpoint_hash,
+                &key.bucket,
+                &key.object_key,
+            )
         {
             return None;
         }
@@ -315,9 +392,16 @@ impl TenantReadCache {
         let shard_dir = self.config.cache_dir.join(shard);
         fs::create_dir_all(&shard_dir)?;
         let disk_path = shard_dir.join(format!("{digest}.chunk"));
-        let tmp_path = shard_dir.join(format!("{digest}.tmp"));
-        fs::write(&tmp_path, data)?;
-        fs::rename(&tmp_path, &disk_path)?;
+        let seq = CHUNK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = shard_dir.join(format!("{digest}.{}.{seq}.tmp", std::process::id()));
+        if let Err(err) = fs::write(&tmp_path, data) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(VfsError::Io(err));
+        }
+        if let Err(err) = fs::rename(&tmp_path, &disk_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(VfsError::Io(err));
+        }
 
         let size_bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -527,6 +611,47 @@ mod tests {
                 .get_metadata("t1", &ep_hash, "b1", "other/c.txt")
                 .is_some()
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefix_scoped_authorization_blocks_sibling_prefixes() {
+        let dir = temp_cache_dir("prefix-scope");
+        let cache = TenantReadCache::new(VfsCacheConfig::new(&dir)).unwrap();
+        let ep_hash = hash_endpoint("https://s3.example.com");
+
+        let public_key = TenantChunkKey {
+            tenant_id: "t1".into(),
+            endpoint_hash: ep_hash.clone(),
+            bucket: "shared-bucket".into(),
+            object_key: "public/readme.txt".into(),
+            etag: "e-pub".into(),
+            chunk_idx: 0,
+        };
+        let secret_key = TenantChunkKey {
+            object_key: "secret/keys.txt".into(),
+            etag: "e-sec".into(),
+            ..public_key.clone()
+        };
+        let sneaky_prefix_key = TenantChunkKey {
+            object_key: "public2/leak.txt".into(),
+            etag: "e-leak".into(),
+            ..public_key.clone()
+        };
+
+        cache.put_chunk(&public_key, b"public-data").unwrap();
+        cache.put_chunk(&secret_key, b"secret-data").unwrap();
+        cache.put_chunk(&sneaky_prefix_key, b"leak-data").unwrap();
+
+        cache.mark_prefix_scope_authorized("t1", &ep_hash, "shared-bucket", "public");
+
+        assert_eq!(cache.get_chunk(&public_key, true).unwrap(), b"public-data");
+        assert!(cache.get_chunk(&secret_key, true).is_none());
+        assert!(cache.get_chunk(&sneaky_prefix_key, true).is_none());
+        assert!(cache.is_prefix_scope_authorized("t1", &ep_hash, "shared-bucket", "public/a"));
+        assert!(!cache.is_prefix_scope_authorized("t1", &ep_hash, "shared-bucket", "secret/a"));
+        assert!(!cache.is_scope_authorized("t1", &ep_hash, "shared-bucket"));
 
         let _ = fs::remove_dir_all(&dir);
     }

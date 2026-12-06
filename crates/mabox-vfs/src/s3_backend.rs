@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::env;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use mabox_control::{ObjectStoreAddressingStyle, ObjectStoreMountConfig};
 use tokio::runtime::Runtime;
@@ -150,6 +150,9 @@ pub struct S3ObjectStore {
     bucket: Arc<s3::Bucket>,
     runtime: Arc<Runtime>,
     private_bucket: bool,
+    /// Tracks `upload_id -> (part_number -> byte_len)` so `complete_multipart`
+    /// can compute the exact object size even if a follow-up `HEAD` is unavailable.
+    multipart_part_sizes: Mutex<HashMap<String, HashMap<u32, u64>>>,
 }
 
 impl S3ObjectStore {
@@ -218,6 +221,7 @@ impl S3ObjectStore {
             bucket: Arc::new(*bucket),
             runtime,
             private_bucket: credentials.has_credentials(),
+            multipart_part_sizes: Mutex::new(HashMap::new()),
         })
     }
 
@@ -497,7 +501,8 @@ impl VfsObjectStore for S3ObjectStore {
         let bucket = Arc::clone(&self.bucket);
         let key = handle.key.clone();
         let upload_id = handle.upload_id.clone();
-        self.runtime.block_on(async move {
+        let data_len = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        let uploaded = self.runtime.block_on(async move {
             let part = bucket
                 .put_multipart_chunk(
                     data,
@@ -508,11 +513,18 @@ impl VfsObjectStore for S3ObjectStore {
                 )
                 .await
                 .map_err(|err| Self::map_s3_error("upload_part", &err))?;
-            Ok(UploadedPart {
+            Ok::<UploadedPart, VfsError>(UploadedPart {
                 part_number: part.part_number,
                 etag: part.etag,
             })
-        })
+        })?;
+        self.multipart_part_sizes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(handle.upload_id.clone())
+            .or_default()
+            .insert(uploaded.part_number, data_len);
+        Ok(uploaded)
     }
 
     fn complete_multipart(
@@ -525,8 +537,20 @@ impl VfsObjectStore for S3ObjectStore {
         if let Some(etag) = if_match {
             bucket.add_header("if-match", etag);
         }
+        let head_bucket = Arc::clone(&self.bucket);
         let key = handle.key.clone();
         let upload_id = handle.upload_id.clone();
+        let tracked_sizes = self
+            .multipart_part_sizes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&handle.upload_id);
+        let summed_size = tracked_sizes.as_ref().map_or(0_u64, |sizes| {
+            parts
+                .iter()
+                .filter_map(|p| sizes.get(&p.part_number).copied())
+                .fold(0_u64, u64::saturating_add)
+        });
         let s3_parts: Vec<s3::serde_types::Part> = parts
             .iter()
             .map(|p| s3::serde_types::Part {
@@ -550,17 +574,36 @@ impl VfsObjectStore for S3ObjectStore {
                     "S3 complete_multipart returned HTTP {status}"
                 )));
             }
-            let etag = resp.headers().get("etag").cloned().unwrap_or_default();
+            let header_etag = resp.headers().get("etag").cloned().unwrap_or_default();
+            if let Ok((head, head_status)) = head_bucket.head_object(&key).await
+                && (200..300).contains(&head_status)
+            {
+                let size_bytes = head
+                    .content_length
+                    .and_then(|v| u64::try_from(v).ok())
+                    .unwrap_or(summed_size);
+                let etag = head.e_tag.filter(|e| !e.is_empty()).unwrap_or(header_etag);
+                return Ok(ObjectMeta {
+                    key,
+                    size_bytes,
+                    etag,
+                    last_modified_unix_secs: 0,
+                });
+            }
             Ok(ObjectMeta {
                 key,
-                size_bytes: 0,
-                etag,
+                size_bytes: summed_size,
+                etag: header_etag,
                 last_modified_unix_secs: 0,
             })
         })
     }
 
     fn abort_multipart(&self, handle: &MultipartUploadHandle) -> Result<(), VfsError> {
+        self.multipart_part_sizes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&handle.upload_id);
         let bucket = Arc::clone(&self.bucket);
         let key = handle.key.clone();
         let upload_id = handle.upload_id.clone();
@@ -582,6 +625,7 @@ impl VfsObjectStore for S3ObjectStore {
         if let Some(etag) = if_match_dst {
             bucket.add_header("if-match", etag);
         }
+        let head_bucket = Arc::clone(&self.bucket);
         let src_owned = src_key.to_owned();
         let dst_owned = dst_key.to_owned();
         self.runtime.block_on(async move {
@@ -599,9 +643,25 @@ impl VfsObjectStore for S3ObjectStore {
                     "S3 copy_object returned HTTP {status}"
                 )));
             }
+            if let Ok((head, head_status)) = head_bucket.head_object(&dst_owned).await
+                && (200..300).contains(&head_status)
+            {
+                return Ok(ObjectMeta {
+                    key: dst_owned,
+                    size_bytes: u64::try_from(head.content_length.unwrap_or(0)).unwrap_or(0),
+                    etag: head.e_tag.unwrap_or_default(),
+                    last_modified_unix_secs: 0,
+                });
+            }
+            let fallback_size = match head_bucket.head_object(&src_owned).await {
+                Ok((head, head_status)) if (200..300).contains(&head_status) => {
+                    u64::try_from(head.content_length.unwrap_or(0)).unwrap_or(0)
+                }
+                _ => 0,
+            };
             Ok(ObjectMeta {
                 key: dst_owned,
-                size_bytes: 0,
+                size_bytes: fallback_size,
                 etag: String::new(),
                 last_modified_unix_secs: 0,
             })

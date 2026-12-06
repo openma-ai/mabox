@@ -19,7 +19,7 @@ use bytes::Bytes;
 use http_body::{Body, Frame};
 use http_body_util::combinators::BoxBody;
 use mabox_protocol::{DirEntry, ExecSignal, OutputStream};
-use papaya::HashMap as LockFreeMap;
+use papaya::{Compute, HashMap as LockFreeMap, Operation};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, mpsc, oneshot};
 
@@ -173,6 +173,9 @@ impl LiveExecStreamHub {
         let state = self.get_or_create(operation_id);
         let notify = {
             let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.completed {
+                return;
+            }
             if guard.chunks.is_empty() {
                 if !fallback_stdout.is_empty() {
                     guard.chunks.push(ExecStreamChunk {
@@ -223,6 +226,7 @@ pub struct ExecSignalEvent {
 #[derive(Default)]
 pub struct ExecSignalHub {
     pending_by_node: LockFreeMap<String, Arc<StdMutex<Vec<NodeExecSignalDispatch>>>>,
+    signal_node: LockFreeMap<String, String>,
     waiters: LockFreeMap<String, Arc<StdMutex<Option<oneshot::Sender<ExecSignalEvent>>>>>,
 }
 
@@ -243,6 +247,9 @@ impl ExecSignalHub {
         self.waiters
             .pin()
             .insert(signal_id.clone(), Arc::new(StdMutex::new(Some(tx))));
+        self.signal_node
+            .pin()
+            .insert(signal_id.clone(), node_id.to_owned());
         let dispatch = NodeExecSignalDispatch {
             signal_id: signal_id.clone(),
             tenant,
@@ -275,12 +282,22 @@ impl ExecSignalHub {
         let Some(queue) = guard.get(node_id) else {
             return Vec::new();
         };
-        let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
-        std::mem::take(&mut *q)
+        let drained = {
+            let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *q)
+        };
+        if !drained.is_empty() {
+            let sn_guard = self.signal_node.pin();
+            for dispatch in &drained {
+                sn_guard.remove(&dispatch.signal_id);
+            }
+        }
+        drained
     }
 
     /// Completes a signal dispatch and wakes its waiting HTTP caller if still listening.
     pub fn complete(&self, event: ExecSignalEvent) -> bool {
+        self.signal_node.pin().remove(&event.signal_id);
         let Some(slot) = self.waiters.pin().remove(&event.signal_id).cloned() else {
             return false;
         };
@@ -293,9 +310,16 @@ impl ExecSignalHub {
         }
     }
 
-    /// Cleans up an expired waiter if the caller timed out before the worker replied.
+    /// Cleans up an expired waiter and purges any undelivered dispatch from the
+    /// node's pending queue so a timed-out signal cannot fire later on reconnect.
     pub fn drop_waiter(&self, signal_id: &str) {
         self.waiters.pin().remove(signal_id);
+        if let Some(node_id) = self.signal_node.pin().remove(signal_id).cloned()
+            && let Some(queue) = self.pending_by_node.pin().get(&node_id)
+        {
+            let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
+            q.retain(|dispatch| dispatch.signal_id != signal_id);
+        }
     }
 }
 
@@ -450,6 +474,7 @@ pub struct PendingDataRpc {
 #[derive(Default)]
 pub struct DataRpcHub {
     pending_by_node: LockFreeMap<String, Arc<StdMutex<Vec<NodeDataRpcDispatch>>>>,
+    rpc_node: LockFreeMap<String, String>,
     upload_bodies: LockFreeMap<String, Arc<StdMutex<Option<Bytes>>>>,
     download_senders: LockFreeMap<String, Arc<StdMutex<Option<mpsc::Sender<Bytes>>>>>,
     result_waiters:
@@ -457,6 +482,14 @@ pub struct DataRpcHub {
 }
 
 impl DataRpcHub {
+    /// Generates a fresh unique data-RPC identifier before enqueueing so callers
+    /// can publish secondary correlation mappings (e.g. `rpc_id -> op_id`) before
+    /// any worker can observe and complete the RPC.
+    #[must_use]
+    pub fn next_rpc_id() -> String {
+        next_relay_id("rpc")
+    }
+
     /// Enqueues a single-response or streaming-download data RPC for `node_id`.
     #[must_use]
     pub fn enqueue(
@@ -467,7 +500,28 @@ impl DataRpcHub {
         kind: SandboxDataRpcKind,
         upload_body: Option<Bytes>,
     ) -> PendingDataRpc {
-        let rpc_id = next_relay_id("rpc");
+        self.enqueue_with_rpc_id(
+            Self::next_rpc_id(),
+            node_id,
+            tenant,
+            sandbox,
+            kind,
+            upload_body,
+        )
+    }
+
+    /// Enqueues a data RPC using a caller-preallocated `rpc_id` from [`Self::next_rpc_id`].
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_with_rpc_id(
+        &self,
+        rpc_id: String,
+        node_id: &str,
+        tenant: String,
+        sandbox: String,
+        kind: SandboxDataRpcKind,
+        upload_body: Option<Bytes>,
+    ) -> PendingDataRpc {
         let is_streaming_download = matches!(kind, SandboxDataRpcKind::ArchiveDownload { .. });
 
         if let Some(body) = upload_body {
@@ -490,6 +544,9 @@ impl DataRpcHub {
         self.result_waiters
             .pin()
             .insert(rpc_id.clone(), Arc::new(StdMutex::new(Some(result_tx))));
+        self.rpc_node
+            .pin()
+            .insert(rpc_id.clone(), node_id.to_owned());
 
         let dispatch = NodeDataRpcDispatch {
             rpc_id: rpc_id.clone(),
@@ -526,8 +583,17 @@ impl DataRpcHub {
         let Some(queue) = guard.get(node_id) else {
             return Vec::new();
         };
-        let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
-        std::mem::take(&mut *q)
+        let drained = {
+            let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *q)
+        };
+        if !drained.is_empty() {
+            let rn_guard = self.rpc_node.pin();
+            for dispatch in &drained {
+                rn_guard.remove(&dispatch.rpc_id);
+            }
+        }
+        drained
     }
 
     /// Takes the raw binary upload payload (`FsWrite` or `ArchiveUpload`) for `rpc_id`.
@@ -558,6 +624,7 @@ impl DataRpcHub {
     /// Completes a data RPC, immediately closing any streaming download sender
     /// (avoiding epoch-deferred drop in `papaya::HashMap`) and waking the caller.
     pub fn complete(&self, rpc_id: &str, payload: DataRpcResultPayload) -> bool {
+        self.rpc_node.pin().remove(rpc_id);
         if let Some(body_slot) = self.upload_bodies.pin().remove(rpc_id).cloned() {
             let _ = body_slot
                 .lock()
@@ -583,8 +650,15 @@ impl DataRpcHub {
     }
 
     /// Cleans up state for an abandoned or timed-out RPC, dropping any channel
-    /// senders synchronously.
+    /// senders synchronously and purging any undelivered dispatch from the
+    /// node's pending queue so timed-out mutating RPCs do not execute later.
     pub fn cleanup(&self, rpc_id: &str) {
+        if let Some(node_id) = self.rpc_node.pin().remove(rpc_id).cloned()
+            && let Some(queue) = self.pending_by_node.pin().get(&node_id)
+        {
+            let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
+            q.retain(|dispatch| dispatch.rpc_id != rpc_id);
+        }
         if let Some(body_slot) = self.upload_bodies.pin().remove(rpc_id).cloned() {
             let _ = body_slot
                 .lock()
@@ -791,10 +865,14 @@ impl DirectExecHub {
         self.entries.pin().get(&op_id).map(|_| op_id)
     }
 
-    /// Registers a new in-flight zero-DB direct exec and returns its generated `operation_id`.
+    /// Atomically looks up an active in-memory direct exec by `(tenant, idempotency_key)`
+    /// or registers a new in-flight entry if none exists.
+    ///
+    /// Returns `(operation_id, replayed)` where `replayed == true` indicates an
+    /// existing active entry was claimed without creating a duplicate.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
-    pub fn register(
+    pub fn lookup_or_register(
         &self,
         tenant: String,
         sandbox: String,
@@ -803,7 +881,7 @@ impl DirectExecHub {
         generation: u64,
         fence_token: u64,
         idempotency_key: Option<String>,
-    ) -> String {
+    ) -> (String, bool) {
         let op_id = next_relay_id("dexec");
         let guard = self.entries.pin();
         let idem_guard = self.idempotency.pin();
@@ -828,14 +906,15 @@ impl DirectExecHub {
             for (key, idem) in stale {
                 guard.remove(&key);
                 if let Some(idem_key) = idem {
-                    idem_guard.remove(&idem_key);
+                    let _ = idem_guard.compute(idem_key, |current| match current {
+                        Some((_, mapped)) if mapped.as_str() == key.as_str() => Operation::Remove,
+                        _ => Operation::Abort(()),
+                    });
                 }
             }
         }
         let stored_idem = idempotency_key.filter(|k| !k.is_empty());
-        if let Some(ik) = &stored_idem {
-            idem_guard.insert((tenant.clone(), ik.clone()), op_id.clone());
-        }
+        let idem_lookup_key = stored_idem.as_ref().map(|ik| (tenant.clone(), ik.clone()));
         guard.insert(
             op_id.clone(),
             Arc::new(StdMutex::new(DirectExecState {
@@ -853,22 +932,66 @@ impl DirectExecHub {
                 notify: Arc::new(Notify::new()),
             })),
         );
-        op_id
+        if let Some(idem_key) = idem_lookup_key {
+            let outcome = idem_guard.compute(idem_key, |entry| match entry {
+                Some((_, existing_op_id)) if guard.get(existing_op_id).is_some() => {
+                    Operation::Abort(existing_op_id.clone())
+                }
+                _ => Operation::Insert(op_id.clone()),
+            });
+            if let Compute::Aborted(existing_op_id) = outcome {
+                guard.remove(&op_id);
+                return (existing_op_id, true);
+            }
+        }
+        (op_id, false)
     }
 
-    /// Removes a tracked direct exec entry (used when falling back to durable DB execution).
+    /// Registers a new in-flight zero-DB direct exec and returns its generated `operation_id`.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn register(
+        &self,
+        tenant: String,
+        sandbox: String,
+        node_id: String,
+        request_id: u64,
+        generation: u64,
+        fence_token: u64,
+        idempotency_key: Option<String>,
+    ) -> String {
+        self.lookup_or_register(
+            tenant,
+            sandbox,
+            node_id,
+            request_id,
+            generation,
+            fence_token,
+            idempotency_key,
+        )
+        .0
+    }
+
+    /// Removes a tracked direct exec entry (used when falling back to durable DB execution),
+    /// removing its idempotency mapping only if it still points to `operation_id`.
     pub fn remove(&self, operation_id: &str) {
         if let Some(entry) = self.entries.pin().remove(operation_id).cloned()
             && let Ok(guard) = entry.lock()
             && let Some(ik) = &guard.idempotency_key
         {
-            self.idempotency
+            let idem_key = (guard.tenant.clone(), ik.clone());
+            let _ = self
+                .idempotency
                 .pin()
-                .remove(&(guard.tenant.clone(), ik.clone()));
+                .compute(idem_key, |current| match current {
+                    Some((_, mapped)) if mapped.as_str() == operation_id => Operation::Remove,
+                    _ => Operation::Abort(()),
+                });
         }
     }
 
-    /// Marks `operation_id` completed with guest `stdout`/`stderr`/`exit_code` or error.
+    /// Marks `operation_id` completed with guest `stdout`/`stderr`/`exit_code` or error
+    /// if it has not already reached a terminal phase.
     pub fn complete(
         &self,
         operation_id: &str,
@@ -880,6 +1003,12 @@ impl DirectExecHub {
         let entry = self.entries.pin().get(operation_id).cloned()?;
         let (snap, notify) = {
             let mut guard = entry.lock().unwrap_or_else(PoisonError::into_inner);
+            if matches!(
+                guard.phase,
+                OperationPhase::Succeeded | OperationPhase::Failed
+            ) {
+                return Some(guard.snapshot());
+            }
             guard.phase = if error.is_some() {
                 OperationPhase::Failed
             } else {
@@ -900,11 +1029,18 @@ impl DirectExecHub {
         Some(snap)
     }
 
-    /// Marks `operation_id` failed with a transport/runtime error message.
+    /// Marks `operation_id` failed with a transport/runtime error message if it has
+    /// not already reached a terminal phase.
     pub fn fail(&self, operation_id: &str, error: String) -> Option<DirectExecSnapshot> {
         let entry = self.entries.pin().get(operation_id).cloned()?;
         let (snap, notify) = {
             let mut guard = entry.lock().unwrap_or_else(PoisonError::into_inner);
+            if matches!(
+                guard.phase,
+                OperationPhase::Succeeded | OperationPhase::Failed
+            ) {
+                return Some(guard.snapshot());
+            }
             guard.phase = OperationPhase::Failed;
             guard.error = Some(error);
             (guard.snapshot(), Arc::clone(&guard.notify))
@@ -1161,5 +1297,85 @@ mod tests {
         assert_eq!(res.stdout, b"fast-ok\n");
         assert_eq!(res.exit_code, Some(0));
         assert_eq!(done.fence_token, 7);
+    }
+
+    #[test]
+    fn direct_exec_hub_atomic_lookup_terminal_guards_and_safe_cleanup() {
+        let hub = DirectExecHub::default();
+        let (op1, replayed1) = hub.lookup_or_register(
+            "t1".to_owned(),
+            "sb-1".to_owned(),
+            "node-1".to_owned(),
+            1,
+            1,
+            1,
+            Some("idem-atomic".to_owned()),
+        );
+        assert!(!replayed1);
+
+        // Concurrent duplicate registration returns the existing op_id without creating a second entry.
+        let (op2, replayed2) = hub.lookup_or_register(
+            "t1".to_owned(),
+            "sb-1".to_owned(),
+            "node-1".to_owned(),
+            2,
+            1,
+            1,
+            Some("idem-atomic".to_owned()),
+        );
+        assert!(replayed2);
+        assert_eq!(op2, op1);
+
+        // Complete once, then verify subsequent complete/fail cannot overwrite terminal state.
+        let done = hub
+            .complete(&op1, b"first".to_vec(), Vec::new(), Some(0), None)
+            .expect("complete");
+        assert_eq!(done.phase, OperationPhase::Succeeded);
+        let after_fail = hub
+            .fail(&op1, "late transport error".to_owned())
+            .expect("still present");
+        assert_eq!(after_fail.phase, OperationPhase::Succeeded);
+        assert!(after_fail.error.is_none());
+        assert_eq!(after_fail.result.expect("res").stdout, b"first");
+
+        // LiveExecStreamHub::mark_finished also refuses to overwrite completed streams.
+        let stream_hub = LiveExecStreamHub::default();
+        stream_hub.mark_finished("s-1", b"ok", b"", Some(0), None);
+        stream_hub.mark_finished("s-1", b"bad", b"err", Some(1), Some("late".to_owned()));
+        let st = stream_hub.get_or_create("s-1");
+        let guard = st.lock().expect("lock");
+        assert!(guard.completed);
+        assert_eq!(guard.exit_code, Some(0));
+        assert!(guard.error.is_none());
+        assert_eq!(guard.chunks.len(), 1);
+        assert_eq!(guard.chunks[0].data, b"ok");
+
+        // DataRpcHub::cleanup and ExecSignalHub::drop_waiter purge undelivered node queue entries.
+        let rpc_hub = DataRpcHub::default();
+        let p = rpc_hub.enqueue(
+            "node-offline",
+            "t1".to_owned(),
+            "sb-1".to_owned(),
+            SandboxDataRpcKind::FsWrite {
+                path: "/tmp/x".to_owned(),
+                mode: None,
+                create_parents: false,
+            },
+            Some(Bytes::from_static(b"data")),
+        );
+        rpc_hub.cleanup(&p.rpc_id);
+        assert_eq!(rpc_hub.drain_for_node("node-offline").len(), 0);
+
+        let sig_hub = ExecSignalHub::default();
+        let (sig_id, _rx) = sig_hub.enqueue(
+            "node-offline",
+            "t1".to_owned(),
+            "sb-1".to_owned(),
+            "op-1".to_owned(),
+            1,
+            ExecSignal::Kill,
+        );
+        sig_hub.drop_waiter(&sig_id);
+        assert_eq!(sig_hub.drain_for_node("node-offline").len(), 0);
     }
 }

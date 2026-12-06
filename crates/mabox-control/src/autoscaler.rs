@@ -580,6 +580,24 @@ pub struct AutoscalerState {
     idle_since_ms: BTreeMap<String, u64>,
 }
 
+const BOOT_GRACE_MS: u64 = 60_000;
+
+fn instance_name_matches_pool(name: &str, pool: &str) -> bool {
+    if pool.is_empty() {
+        return false;
+    }
+    let lower_name = name.to_ascii_lowercase();
+    let lower_pool = pool.to_ascii_lowercase();
+    lower_name == lower_pool
+        || lower_name
+            .strip_prefix(&lower_pool)
+            .is_some_and(|rest| rest.starts_with('-'))
+        || lower_name
+            .strip_suffix(&lower_pool)
+            .is_some_and(|rest| rest.ends_with('-'))
+        || lower_name.contains(&format!("-{lower_pool}-"))
+}
+
 impl AutoscalerState {
     /// Creates an empty autoscaler state with no tracked idle timestamps.
     #[must_use]
@@ -626,15 +644,45 @@ impl AutoscalerState {
             .iter()
             .map(|node| (node.id.as_str(), node.pool_id()))
             .collect();
+        let other_known_pools: HashSet<&str> = target_pool.map_or_default(|target| {
+            let mut pools = HashSet::new();
+            for node in &control_state.nodes {
+                let p = node.pool_id();
+                if p != target && p != "default" {
+                    pools.insert(p);
+                }
+            }
+            for sb in &control_state.sandboxes {
+                let p = sb.pool_id();
+                if p != target && p != "default" {
+                    pools.insert(p);
+                }
+            }
+            for ro in &control_state.rollouts {
+                let p = crate::normalize_pool_id(&ro.pool);
+                if p != target && p != "default" {
+                    pools.insert(p);
+                }
+            }
+            pools
+        });
         // Exclude cloud instances that belong to a DIFFERENT pool in `control_state`
+        // (including unregistered booting VMs whose name/zone identifies another pool)
         // so one pool's autoscaler never deletes or counts another pool's VMs.
         let pool_instances: Vec<&CloudWorkerInstance> = instances
             .iter()
             .filter(|inst| {
                 target_pool.is_none_or(|p| {
-                    all_node_pools
-                        .get(inst.name.as_str())
-                        .is_none_or(|node_pool| *node_pool == p)
+                    if let Some(node_pool) = all_node_pools.get(inst.name.as_str()) {
+                        return *node_pool == p;
+                    }
+                    if instance_name_matches_pool(&inst.name, p) {
+                        return true;
+                    }
+                    !other_known_pools.iter().any(|other| {
+                        instance_name_matches_pool(&inst.name, other)
+                            || crate::normalize_pool_id(&inst.zone) == *other
+                    })
                 })
             })
             .collect();
@@ -657,8 +705,8 @@ impl AutoscalerState {
             .iter()
             .map(|node| (node.id.as_str(), node))
             .collect();
-        // Nodes owning in-flight `Creating`/`Running`/`Stopping` sandboxes or non-checkpointed
-        // `Paused` sandboxes must never be scaled down.
+        // Nodes owning in-flight `Creating`/`Running`/`Stopping`/`Dormant` sandboxes or
+        // non-checkpointed `Paused` sandboxes must never be scaled down.
         let protected_nodes: HashSet<&str> = control_state
             .sandboxes
             .iter()
@@ -669,6 +717,7 @@ impl AutoscalerState {
                     SandboxStateWire::Creating
                         | SandboxStateWire::Running
                         | SandboxStateWire::Stopping
+                        | SandboxStateWire::Dormant
                 ) || (sb.observed == SandboxStateWire::Paused
                     && sb.checkpoint.is_none());
                 live_or_unbacked.then_some(assigned)
@@ -731,10 +780,6 @@ impl AutoscalerState {
 
         for node in &capacities {
             total_active_sandboxes = total_active_sandboxes.saturating_add(node.active_sandboxes);
-            total_allocated_cpu = total_allocated_cpu.saturating_add(u64::from(node.allocated_cpu));
-            total_allocated_mem = total_allocated_mem.saturating_add(node.allocated_memory_mib);
-            total_allocated_gpus =
-                total_allocated_gpus.saturating_add(u64::from(node.allocated_gpus));
 
             if node.preempting {
                 preempting_count += 1;
@@ -763,6 +808,14 @@ impl AutoscalerState {
                 empty_cool_nodes += 1;
             }
             if node.schedulable {
+                // Only count schedulable nodes in the watermark numerator so Cordoned,
+                // Draining, Drained, or preempting nodes (excluded from denominator) never
+                // inflate fleet utilization past the watermark and cause runaway scale-up.
+                total_allocated_cpu =
+                    total_allocated_cpu.saturating_add(u64::from(node.allocated_cpu));
+                total_allocated_mem = total_allocated_mem.saturating_add(node.allocated_memory_mib);
+                total_allocated_gpus =
+                    total_allocated_gpus.saturating_add(u64::from(node.allocated_gpus));
                 spare_cpu = spare_cpu.saturating_add(u64::from(node.available_cpu));
                 spare_mem = spare_mem.saturating_add(node.available_memory_mib);
                 spare_gpus = spare_gpus.saturating_add(u64::from(node.available_gpus));
@@ -787,22 +840,45 @@ impl AutoscalerState {
                 ));
             }
         }
+        // Prune idle/first-seen tracker entries for instances that no longer exist.
+        self.idle_since_ms
+            .retain(|name, _| instance_names.contains(name.as_str()));
+
+        let mut stuck_booting_nodes: HashSet<&str> = HashSet::new();
         for inst in &pool_instances {
             if !node_map.contains_key(inst.name.as_str()) {
-                booting_count += 1;
-                spare_cpu = spare_cpu.saturating_add(u64::from(policy.node_vcpu));
-                spare_mem = spare_mem.saturating_add(policy.node_memory_mib);
-                spare_gpus = spare_gpus.saturating_add(u64::from(policy.node_gpus));
-                total_physical_cpu = total_physical_cpu.saturating_add(u64::from(policy.node_vcpu));
-                total_physical_mem = total_physical_mem.saturating_add(policy.node_memory_mib);
-                total_effective_cpu =
-                    total_effective_cpu.saturating_add(u64::from(policy.node_vcpu));
-                total_effective_mem = total_effective_mem.saturating_add(policy.node_memory_mib);
-                total_capacity_gpus =
-                    total_capacity_gpus.saturating_add(u64::from(policy.node_gpus));
-                comfort_spare_cpu = comfort_spare_cpu.saturating_add(u64::from(policy.node_vcpu));
-                comfort_spare_mem = comfort_spare_mem.saturating_add(policy.node_memory_mib);
-                sim_slots.push((policy.node_vcpu, policy.node_memory_mib, policy.node_gpus));
+                let boot_started_ms = if inst.created_unix_ms > 0 {
+                    inst.created_unix_ms
+                } else {
+                    *self
+                        .idle_since_ms
+                        .entry(inst.name.clone())
+                        .or_insert(now_unix_ms)
+                };
+                if now_unix_ms.saturating_sub(boot_started_ms) >= BOOT_GRACE_MS {
+                    // Broken booting VM exceeded boot grace without ever registering a
+                    // heartbeat: stop counting it as phantom spare capacity so autoscaling
+                    // can replace and terminate it instead of deadlocking.
+                    stuck_booting_nodes.insert(inst.name.as_str());
+                } else {
+                    booting_count += 1;
+                    spare_cpu = spare_cpu.saturating_add(u64::from(policy.node_vcpu));
+                    spare_mem = spare_mem.saturating_add(policy.node_memory_mib);
+                    spare_gpus = spare_gpus.saturating_add(u64::from(policy.node_gpus));
+                    total_physical_cpu =
+                        total_physical_cpu.saturating_add(u64::from(policy.node_vcpu));
+                    total_physical_mem = total_physical_mem.saturating_add(policy.node_memory_mib);
+                    total_effective_cpu =
+                        total_effective_cpu.saturating_add(u64::from(policy.node_vcpu));
+                    total_effective_mem =
+                        total_effective_mem.saturating_add(policy.node_memory_mib);
+                    total_capacity_gpus =
+                        total_capacity_gpus.saturating_add(u64::from(policy.node_gpus));
+                    comfort_spare_cpu =
+                        comfort_spare_cpu.saturating_add(u64::from(policy.node_vcpu));
+                    comfort_spare_mem = comfort_spare_mem.saturating_add(policy.node_memory_mib);
+                    sim_slots.push((policy.node_vcpu, policy.node_memory_mib, policy.node_gpus));
+                }
             }
         }
 
@@ -836,7 +912,9 @@ impl AutoscalerState {
         }
 
         let current_count = pool_instances.len();
-        let healthy_instance_count = current_count.saturating_sub(preempting_count);
+        let healthy_instance_count = current_count
+            .saturating_sub(preempting_count)
+            .saturating_sub(stuck_booting_nodes.len());
 
         // Release-aware Surge-and-Drain (ADR-012): when a SurgeAndDrain rollout
         // is actively running on this pool (CanaryWorker / WorkerWaves), ensure
@@ -1040,24 +1118,38 @@ impl AutoscalerState {
 
         let blocks_consolidation = (!high_density && overcommitted_count > 0) || pressure_count > 0;
 
-        // Prune idle tracker entries for instances that no longer exist.
-        self.idle_since_ms
-            .retain(|name, _| instance_names.contains(name.as_str()));
-
         // Update idle cooldown timers for every cloud worker instance.
         // Also collect immediately-terminable `Drained` nodes (ADR-012) which
-        // bypass idle cooldown once empty so Track B rotation retires v_old fast.
+        // bypass idle cooldown once empty so Track B rotation retires v_old fast,
+        // and stuck unregistered booting VMs past `BOOT_GRACE_MS`.
         let mut eligible_idle: Vec<(bool, u64, String, u32, u64, u32)> = Vec::new();
         let mut immediately_drained: Vec<String> = Vec::new();
+        let mut stuck_booting_to_terminate: Vec<String> = Vec::new();
         for inst in &pool_instances {
             let node_view = node_map.get(inst.name.as_str()).copied();
             let is_booting = node_view.is_none();
             if let Some(node) = node_view
                 && node.lifecycle_state == crate::NodeLifecycleState::Drained
                 && node.active_sandboxes == 0
+                && !protected_nodes.contains(inst.name.as_str())
             {
                 immediately_drained.push(inst.name.clone());
                 self.idle_since_ms.remove(&inst.name);
+                continue;
+            }
+            if is_booting && stuck_booting_nodes.contains(inst.name.as_str()) {
+                let since = *self
+                    .idle_since_ms
+                    .entry(inst.name.clone())
+                    .or_insert(now_unix_ms);
+                let required_cooldown = policy.cooldown_ms_for_instance(&inst.name);
+                if !protected_nodes.contains(inst.name.as_str())
+                    && (pending_count > 0
+                        || scale_up_count > 0
+                        || now_unix_ms.saturating_sub(since) >= required_cooldown)
+                {
+                    stuck_booting_to_terminate.push(inst.name.clone());
+                }
                 continue;
             }
             let (active_sandboxes, avail_cpu, avail_mem, avail_gpus, is_preempting) = node_view
@@ -1094,7 +1186,6 @@ impl AutoscalerState {
                     },
                 );
 
-            let boot_grace_ms = 60_000_u64;
             if active_sandboxes == 0
                 && !protected_nodes.contains(inst.name.as_str())
                 && pending_count == 0
@@ -1111,9 +1202,9 @@ impl AutoscalerState {
                 let boot_grace_satisfied = if !is_booting {
                     true
                 } else if inst.created_unix_ms > 0 {
-                    now_unix_ms.saturating_sub(inst.created_unix_ms) >= boot_grace_ms
+                    now_unix_ms.saturating_sub(inst.created_unix_ms) >= BOOT_GRACE_MS
                 } else {
-                    now_unix_ms.saturating_sub(since) >= boot_grace_ms
+                    now_unix_ms.saturating_sub(since) >= BOOT_GRACE_MS
                 };
                 if boot_grace_satisfied && now_unix_ms.saturating_sub(since) >= required_cooldown {
                     // Prefer terminating burst/larger nodes before seed nodes when consolidating.
@@ -1127,7 +1218,10 @@ impl AutoscalerState {
                         avail_gpus,
                     ));
                 }
-            } else {
+            } else if !is_booting {
+                // Keep unregistered booting VMs' first-seen timestamp intact across
+                // `pending_count > 0` / `scale_up_count > 0` ticks so a broken VM cannot
+                // reset its own boot-grace clock and deadlock the cluster.
                 self.idle_since_ms.remove(&inst.name);
             }
         }
@@ -1156,14 +1250,38 @@ impl AutoscalerState {
             false
         };
 
-        // Select idle and `Drained` nodes eligible for scale-down while honoring
-        // `min_nodes` and preserving configured headroom.
+        // Select idle, `Drained`, and stuck-booting nodes eligible for scale-down while
+        // honoring `min_nodes` and preserving configured headroom.
         let mut scale_down_nodes = Vec::new();
         if !immediately_drained.is_empty() && current_count > policy.min_nodes {
             immediately_drained.sort();
             let max_drained_removable = current_count.saturating_sub(policy.min_nodes);
             for name in immediately_drained.into_iter().take(max_drained_removable) {
                 scale_down_nodes.push(name);
+            }
+        }
+        if !stuck_booting_to_terminate.is_empty() {
+            stuck_booting_to_terminate.sort();
+            if pending_count > 0 {
+                // Always reclaim dead booting VMs blocking pending sandboxes so the
+                // autoscaler cannot deadlock even at `max_nodes == current_count`.
+                for name in stuck_booting_to_terminate {
+                    if !scale_down_nodes.contains(&name) {
+                        scale_down_nodes.push(name);
+                    }
+                }
+            } else if current_count.saturating_sub(scale_down_nodes.len()) > policy.min_nodes {
+                let max_stuck_removable = current_count
+                    .saturating_sub(policy.min_nodes)
+                    .saturating_sub(scale_down_nodes.len());
+                for name in stuck_booting_to_terminate
+                    .into_iter()
+                    .take(max_stuck_removable)
+                {
+                    if !scale_down_nodes.contains(&name) {
+                        scale_down_nodes.push(name);
+                    }
+                }
             }
         }
         if scale_up_count == 0
@@ -3119,16 +3237,53 @@ impl GceWorkerDriver {
         Ok(self.decode_instance_items(&items, false))
     }
 
+    #[allow(clippy::too_many_lines)]
     fn decode_instance_items(
         &self,
         items: &[Value],
         filter_prefix_and_status: bool,
     ) -> Vec<CloudWorkerInstance> {
+        let expected_pool = self
+            .config
+            .labels
+            .get("mabox-pool")
+            .or_else(|| self.config.labels.get("pool"))
+            .or_else(|| self.config.metadata.get("mabox-pool"))
+            .map(String::as_str)
+            .map(crate::normalize_pool_id);
         let mut instances = Vec::with_capacity(items.len());
         for item in items {
             let Some(name) = item.get("name").and_then(Value::as_str) else {
                 continue;
             };
+            if let Some(expected) = expected_pool {
+                let item_pool = item
+                    .get("labels")
+                    .and_then(Value::as_object)
+                    .and_then(|labels| {
+                        labels
+                            .get("mabox-pool")
+                            .or_else(|| labels.get("pool"))
+                            .and_then(Value::as_str)
+                    })
+                    .or_else(|| {
+                        item.pointer("/metadata/items")
+                            .and_then(Value::as_array)
+                            .and_then(|entries| {
+                                entries.iter().find_map(|entry| {
+                                    let key = entry.get("key").and_then(Value::as_str)?;
+                                    (key == "mabox-pool" || key == "pool")
+                                        .then(|| entry.get("value").and_then(Value::as_str))
+                                        .flatten()
+                                })
+                            })
+                    });
+                if let Some(inst_pool) = item_pool
+                    && crate::normalize_pool_id(inst_pool) != expected
+                {
+                    continue;
+                }
+            }
             if filter_prefix_and_status {
                 if !name.starts_with(&self.config.instance_prefix) {
                     continue;
@@ -3784,13 +3939,14 @@ impl CloudWorkerDriver for GceWorkerDriver {
 
     fn delete_instance(&self, name: &str) -> Result<(), String> {
         // Resolve the actual zone when fallback zones are configured.
+        // Do not swallow `list_instances()` errors into a primary-zone 404 false-Ok.
         let target_zone = if self.config.fallback_zones.is_empty() {
             self.config.zone.clone()
         } else {
-            self.list_instances()
-                .ok()
-                .and_then(|list| list.into_iter().find(|i| i.name == name).map(|i| i.zone))
-                .unwrap_or_else(|| self.config.zone.clone())
+            self.list_instances()?
+                .into_iter()
+                .find(|i| i.name == name)
+                .map_or_else(|| self.config.zone.clone(), |i| i.zone)
         };
         if let Some(token) = self.maybe_rest_token()? {
             return self.delete_instance_rest(name, &target_zone, &token);
@@ -6229,6 +6385,289 @@ mod tests {
             "rl-pool must NOT trigger rebalance after per-pool disable"
         );
         assert!(!decisions["rl-pool"].trigger_defrag);
+    }
+
+    #[test]
+    fn broken_booting_vm_past_grace_breaks_deadlock_without_phantom_capacity() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        plane
+            .create(CreateRequest {
+                key: test_key("t1", "sb-pending"),
+                spec: test_spec(2, 2048),
+                idempotency_key: IdempotencyKey::new("stuck-c1").expect("idem"),
+                now_unix_ms: 1_000,
+            })
+            .expect("create");
+        let state = plane.state().expect("state");
+        // GCE instances report `created_unix_ms == 0` so first-seen time in `idle_since_ms`
+        // must survive across `pending_count > 0` ticks.
+        let instances = vec![make_instance("mabox-broken-1", 0)];
+        let policy = AutoscalerPolicy {
+            min_nodes: 0,
+            max_nodes: 2,
+            node_vcpu: 8,
+            node_memory_mib: 16_384,
+            ..AutoscalerPolicy::default()
+        };
+        let mut autoscaler = AutoscalerState::new();
+
+        // Within boot grace (t = 1_000 and t = 30_000): counts as in-flight booting capacity.
+        let d1 = autoscaler.reconcile(&policy, &state, &instances, 1_000);
+        assert_eq!(d1.scale_up_count, 0);
+        assert_eq!(d1.scale_down_nodes.len(), 0);
+        let d2 = autoscaler.reconcile(&policy, &state, &instances, 30_000);
+        assert_eq!(d2.scale_up_count, 0);
+        assert_eq!(d2.scale_down_nodes.len(), 0);
+
+        // Past BOOT_GRACE_MS (t = 65_000): stops counting as phantom capacity, scales up a
+        // replacement, and marks the stuck booting VM for termination.
+        let d3 = autoscaler.reconcile(&policy, &state, &instances, 65_000);
+        assert_eq!(d3.scale_up_count, 1);
+        assert_eq!(d3.scale_down_nodes, vec!["mabox-broken-1".to_owned()]);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn drained_node_with_protected_sandbox_is_not_deleted_and_draining_nodes_do_not_inflate_watermark()
+     {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        let n_drained = NodeId::new("mabox-drained-1").expect("n1");
+        let n_active = NodeId::new("mabox-active-1").expect("n2");
+        let n_draining = NodeId::new("mabox-draining-1").expect("n3");
+        for nid in [&n_drained, &n_active, &n_draining] {
+            plane
+                .heartbeat_with_metrics(
+                    nid.clone(),
+                    NodeHeartbeatMetrics {
+                        capacity_cpu: 8,
+                        capacity_memory_mib: 16_384,
+                        pool: "default".to_owned(),
+                        ..NodeHeartbeatMetrics::default()
+                    },
+                    1_000,
+                )
+                .expect("hb");
+        }
+        // Place a heavy sandbox on `n_draining` (6/8 vCPU = 75%) and a light sandbox on
+        // `n_active` (1/8 vCPU = 12.5%). Previously, counting `n_draining` in numerator while
+        // excluding it from denominator gave 7/8 = 87.5% >= 75% watermark and caused runaway scale-up.
+        for (sb_id, vcpu, mem, node) in [
+            ("sb-drain-heavy", 6, 8192, &n_draining),
+            ("sb-active-light", 1, 1024, &n_active),
+        ] {
+            let key = test_key("t1", sb_id);
+            let created = plane
+                .create(CreateRequest {
+                    key: key.clone(),
+                    spec: test_spec(vcpu, mem),
+                    idempotency_key: IdempotencyKey::new(format!("c-{sb_id}")).expect("idem"),
+                    now_unix_ms: 1_100,
+                })
+                .expect("create");
+            let cmd = plane
+                .assign_node(
+                    &key,
+                    node,
+                    created.sandbox.revision,
+                    IdempotencyKey::new(format!("a-{sb_id}")).expect("idem"),
+                )
+                .expect("assign");
+            plane
+                .apply_node_event_at(
+                    &key,
+                    NodeEvent {
+                        operation_id: cmd.operation_id,
+                        sandbox: sb_id.to_owned(),
+                        generation: cmd.generation,
+                        fence_token: cmd.fence_token,
+                        observed: SandboxStateWire::Running,
+                        checkpoint: None,
+                        error: None,
+                    },
+                    1_200,
+                )
+                .expect("running");
+        }
+        plane
+            .set_node_lifecycle_state(
+                &n_drained,
+                crate::NodeLifecycleState::Draining,
+                Some("rollout".to_owned()),
+                Some(60_000),
+                1_300,
+            )
+            .expect("drain empty -> Drained");
+        plane
+            .set_node_lifecycle_state(
+                &n_draining,
+                crate::NodeLifecycleState::Draining,
+                Some("rollout".to_owned()),
+                Some(60_000),
+                1_300,
+            )
+            .expect("drain busy -> Draining");
+
+        // Attach a Dormant sandbox onto the otherwise-empty Drained node `n_drained`.
+        let mut state = plane.state().expect("state");
+        state.sandboxes.push(crate::PersistedSandbox {
+            tenant: "t1".to_owned(),
+            sandbox: "sb-dormant-on-drained".to_owned(),
+            spec: crate::PersistedSpec {
+                image_ref: "/rootfs.ext4".to_owned(),
+                vcpu_count: 1,
+                memory_mib: 512,
+                hard_ttl_ms: None,
+                lease_ttl_ms: None,
+                renewal_window_ms: 30_000,
+            },
+            desired: crate::DesiredState::Running,
+            observed: SandboxStateWire::Dormant,
+            runtime_generation: 1,
+            fence_token: 1,
+            assigned_node: Some("mabox-drained-1".to_owned()),
+            checkpoint: None,
+            lease: crate::LeaseRecord {
+                expires_at_unix_ms: None,
+                hard_deadline_unix_ms: None,
+                renewal_window_ms: 30_000,
+            },
+            revision: 2,
+            policy: crate::SandboxPolicy::default(),
+            last_activity_unix_ms: 1_300,
+            pending_assignment: false,
+            restore_outcome: None,
+        });
+
+        let instances = vec![
+            make_instance("mabox-drained-1", 1_000),
+            make_instance("mabox-active-1", 1_000),
+            make_instance("mabox-draining-1", 1_000),
+        ];
+        let policy = AutoscalerPolicy {
+            min_nodes: 0,
+            max_nodes: 10,
+            headroom_vcpu: 0,
+            headroom_memory_mib: 0,
+            scale_up_utilization_pct: 75,
+            enable_rebalance: false,
+            enable_defrag: false,
+            ..AutoscalerPolicy::default()
+        };
+        let mut autoscaler = AutoscalerState::new();
+        let decision = autoscaler.reconcile(&policy, &state, &instances, 2_000);
+        assert_eq!(
+            decision.scale_up_count, 0,
+            "Draining node allocations must not inflate schedulable watermark numerator"
+        );
+        assert!(
+            !decision
+                .scale_down_nodes
+                .iter()
+                .any(|n| n == "mabox-drained-1"),
+            "Drained node hosting Dormant sandbox must not be deleted"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn pool_a_does_not_steal_pool_b_booting_vm_and_gce_delete_propagates_list_error() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        plane
+            .heartbeat_with_metrics(
+                NodeId::new("pool-b-ready-1").expect("n"),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 16_384,
+                    pool: "pool-b".to_owned(),
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .expect("hb");
+        plane
+            .create_with_policy(
+                CreateRequest {
+                    key: test_key("t1", "sb-pool-a"),
+                    spec: test_spec(2, 2048),
+                    idempotency_key: IdempotencyKey::new("pa-c1").expect("idem"),
+                    now_unix_ms: 1_100,
+                },
+                crate::SandboxPolicy {
+                    pool: "pool-a".to_owned(),
+                    ..crate::SandboxPolicy::default()
+                },
+            )
+            .expect("create");
+        let state = plane.state().expect("state");
+        // Pool B has a booting unregistered VM; Pool A must NOT count it as Pool A capacity.
+        let instances = vec![
+            make_instance("pool-b-ready-1", 1_000),
+            make_instance("mabox-pool-b-2", 1_000),
+        ];
+        let policy_a = AutoscalerPolicy {
+            min_nodes: 0,
+            max_nodes: 4,
+            pool: Some("pool-a".to_owned()),
+            ..AutoscalerPolicy::default()
+        };
+        let mut scaler_a = AutoscalerState::new();
+        let decision_a = scaler_a.reconcile(&policy_a, &state, &instances, 2_000);
+        assert_eq!(
+            decision_a.scale_up_count, 1,
+            "Pool A must scale up instead of counting Pool B's booting VM"
+        );
+
+        // GCE delete_instance with fallback_zones must propagate list_instances errors instead of
+        // swallowing them into a primary-zone 404 false-Ok.
+        let gce_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let gce_addr = gce_listener.local_addr().expect("addr");
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = gce_listener.accept().expect("accept");
+            let mut req_buf = [0_u8; 4096];
+            let _ = std::io::Read::read(&mut stream, &mut req_buf);
+            let body = r#"{"error":{"code":500,"message":"backend error"}}"#;
+            let resp = format!(
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            );
+            let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+        });
+        let driver = GceWorkerDriver::new(GceWorkerConfig {
+            project: "proj".to_owned(),
+            zone: "us-central1-a".to_owned(),
+            fallback_zones: vec!["us-central1-b".to_owned()],
+            machine_type: "n4-highcpu-8".to_owned(),
+            transport: GceTransportMode::Rest,
+            compute_api_base: Some(format!("http://{gce_addr}/compute/v1")),
+            access_token: Some("tok".to_owned()),
+            labels: BTreeMap::from([("mabox-pool".to_owned(), "pool-a".to_owned())]),
+            ..GceWorkerConfig::default()
+        })
+        .expect("gce driver");
+        // GCE decode_instance_items filters out another pool's labeled VMs.
+        let decoded = driver.decode_instance_items(
+            &[
+                serde_json::json!({
+                    "name": "mabox-worker-1",
+                    "status": "PROVISIONING",
+                    "labels": {"mabox-pool": "pool-a"}
+                }),
+                serde_json::json!({
+                    "name": "mabox-worker-2",
+                    "status": "PROVISIONING",
+                    "labels": {"mabox-pool": "pool-b"}
+                }),
+            ],
+            false,
+        );
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].name, "mabox-worker-1");
+
+        let err = driver
+            .delete_instance("mabox-fallback-vm")
+            .expect_err("list_instances error must not be swallowed");
+        assert!(err.contains("500"));
+        srv.join().expect("join");
     }
 
     #[test]

@@ -785,14 +785,19 @@ fn run_otlp_exporter_loop(
                 }
             }
             Ok(OtlpMsg::Flush(ack)) => {
-                // Drain any already-buffered spans before acknowledging flush.
+                // Drain any already-buffered spans and coalesce concurrent flush
+                // requests so every caller's ack channel is signaled after flush.
+                let mut acks = vec![ack];
                 while let Ok(msg) = rx.try_recv() {
-                    if let OtlpMsg::Span(span) = msg {
-                        batch.push(span);
+                    match msg {
+                        OtlpMsg::Span(span) => batch.push(span),
+                        OtlpMsg::Flush(extra_ack) => acks.push(extra_ack),
                     }
                 }
                 flush_otlp_batch(url, service_name, headers, &mut batch);
-                let _ = ack.send(());
+                for tx in acks {
+                    let _ = tx.send(());
+                }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 flush_otlp_batch(url, service_name, headers, &mut batch);
@@ -1821,5 +1826,30 @@ mod tests {
         assert!(text.contains("mabox_control_sandboxes{state=\"running\"} 7"));
         assert!(text.contains("mabox_control_nodes{status=\"ready\"} 2"));
         assert!(text.contains("mabox_control_operations{phase=\"succeeded\"} 11"));
+    }
+
+    #[test]
+    fn otlp_exporter_coalesces_concurrent_flush_acks_without_dropping() {
+        use super::{OtlpMsg, ParsedHttpUrl, run_otlp_exporter_loop};
+        use std::sync::mpsc;
+
+        let parsed = ParsedHttpUrl::parse("http://127.0.0.1:9/v1/traces").expect("url");
+        let (tx, rx) = mpsc::sync_channel::<OtlpMsg>(16);
+        let (ack1_tx, ack1_rx) = mpsc::channel();
+        let (ack2_tx, ack2_rx) = mpsc::channel();
+        let (ack3_tx, ack3_rx) = mpsc::channel();
+
+        // Pre-queue three concurrent Flush requests before starting the loop so
+        // the second and third are drained by `rx.try_recv()` inside the first Flush arm.
+        tx.send(OtlpMsg::Flush(ack1_tx)).expect("send flush 1");
+        tx.send(OtlpMsg::Flush(ack2_tx)).expect("send flush 2");
+        tx.send(OtlpMsg::Flush(ack3_tx)).expect("send flush 3");
+        drop(tx);
+
+        run_otlp_exporter_loop(&parsed, "mabox-test", &[], &rx);
+
+        assert!(ack1_rx.recv_timeout(Duration::from_secs(1)).is_ok());
+        assert!(ack2_rx.recv_timeout(Duration::from_secs(1)).is_ok());
+        assert!(ack3_rx.recv_timeout(Duration::from_secs(1)).is_ok());
     }
 }

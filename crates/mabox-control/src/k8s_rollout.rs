@@ -13,13 +13,13 @@
 //!   SHA-256 verified zero-pause `v_old -> v_new` handover inside the same Pod
 //!   cgroup.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ControlState, NodeLifecycleState, RolloutRecord, RolloutStrategy, normalize_pool_id,
-    select_wave_drain_nodes,
+    ControlState, NodeLifecycleState, RolloutPhase, RolloutRecord, RolloutStatus, RolloutStrategy,
+    normalize_pool_id, select_wave_drain_nodes,
 };
 
 /// Inventory item describing one Kubernetes `mabox-node` `DaemonSet` Pod.
@@ -76,6 +76,7 @@ pub struct K8sRolloutSyncPlan {
 /// Computes a safe, fail-closed Kubernetes `DaemonSet` rollout sync plan for
 /// `rollout` given current `ControlState` and live `pods`.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn plan_k8s_rollout_sync(
     state: &ControlState,
     rollout: &RolloutRecord,
@@ -95,6 +96,12 @@ pub fn plan_k8s_rollout_sync(
         effective_strategy: rollout.effective_strategy,
         ..K8sRolloutSyncPlan::default()
     };
+
+    // Fail closed whenever the rollout is paused, rolling back, or terminal:
+    // never emit pod deletions, node drains, or handovers on non-running rollouts.
+    if rollout.status != RolloutStatus::Running {
+        return plan;
+    }
 
     let wave_pct = rollout
         .waves
@@ -116,8 +123,42 @@ pub fn plan_k8s_rollout_sync(
         return plan;
     }
 
+    // Track B (SurgeAndDrain + OnDelete): count upgraded pods in all running phases,
+    // but only plan wave drains and pod deletions once the rollout reaches WorkerWaves/Finalize.
+    if !matches!(
+        rollout.phase,
+        RolloutPhase::WorkerWaves | RolloutPhase::Finalize
+    ) {
+        plan.upgraded_pods_count = pods
+            .iter()
+            .filter(|p| {
+                node_caps.get(&p.node_id).is_some_and(|cap| {
+                    (p.release_id == rollout.target_release_id
+                        || cap.release_id == rollout.target_release_id)
+                        && p.ready
+                })
+            })
+            .count();
+        return plan;
+    }
+
+    // Protect any node hosting Creating, Running, Stopping, Dormant, or unbacked Paused
+    // sandboxes so OnDelete pod deletion can never SIGKILL uncheckpointed workloads.
+    let protected_nodes: HashSet<&str> = state
+        .sandboxes
+        .iter()
+        .filter_map(|sb| {
+            let assigned = sb.assigned_node.as_deref()?;
+            let protected = mabox_core::fsm::rollout::is_sandbox_blocking_node_delete(
+                sb.observed.into(),
+                sb.checkpoint.is_some(),
+            );
+            protected.then_some(assigned)
+        })
+        .collect();
+
     // Track B (SurgeAndDrain + OnDelete): NEVER delete a Pod unless its node is
-    // strictly `Drained` with `active_sandboxes == 0`!
+    // strictly `Drained` with `active_sandboxes == 0` and no protected sandboxes!
     for pod in pods {
         let Some(cap) = node_caps.get(&pod.node_id) else {
             continue;
@@ -131,7 +172,9 @@ pub fn plan_k8s_rollout_sync(
             continue;
         }
         match cap.lifecycle_state {
-            NodeLifecycleState::Drained if cap.active_sandboxes == 0 => {
+            NodeLifecycleState::Drained
+                if cap.active_sandboxes == 0 && !protected_nodes.contains(pod.node_id.as_str()) =>
+            {
                 plan.pods_to_delete_drained.push(K8sPodDeleteAction {
                     namespace: pod.namespace.clone(),
                     pod_name: pod.pod_name.clone(),
@@ -141,11 +184,14 @@ pub fn plan_k8s_rollout_sync(
                 });
             }
             NodeLifecycleState::Draining | NodeLifecycleState::Drained => {
+                let blocking_count = cap
+                    .active_sandboxes
+                    .max(u64::from(protected_nodes.contains(pod.node_id.as_str())));
                 plan.pods_blocking_drain.push(K8sDrainingPodStatus {
                     namespace: pod.namespace.clone(),
                     pod_name: pod.pod_name.clone(),
                     node_id: pod.node_id.clone(),
-                    active_sandboxes: cap.active_sandboxes,
+                    active_sandboxes: blocking_count,
                     drain_deadline_unix_ms: cap.drain_deadline_unix_ms,
                 });
             }
@@ -325,5 +371,60 @@ mod tests {
         assert_eq!(plan.pods_blocking_drain.len(), 1);
         assert_eq!(plan.pods_blocking_drain[0].pod_name, "mabox-node-bbb");
         assert_eq!(plan.pods_blocking_drain[0].active_sandboxes, 1);
+
+        // Non-running rollouts (Paused, RollingBack, RolledBack, Failed, Succeeded) must be no-ops.
+        for status in [
+            RolloutStatus::Paused,
+            RolloutStatus::RollingBack,
+            RolloutStatus::RolledBack,
+            RolloutStatus::Failed,
+            RolloutStatus::Succeeded,
+        ] {
+            let mut stopped = rollout.clone();
+            stopped.status = status;
+            let noop = plan_k8s_rollout_sync(&state, &stopped, &pods);
+            assert_eq!(noop.pods_to_delete_drained.len(), 0);
+            assert_eq!(noop.nodes_to_drain.len(), 0);
+            assert_eq!(noop.track_a_handover_nodes.len(), 0);
+        }
+
+        // Drained node hosting an unbacked Paused/Stopping/Dormant sandbox MUST NOT be deleted!
+        let mut state_with_unbacked = state.clone();
+        state_with_unbacked.sandboxes.push(crate::PersistedSandbox {
+            tenant: "acme".to_owned(),
+            sandbox: "sb-unbacked-paused".to_owned(),
+            spec: crate::PersistedSpec {
+                image_ref: "alpine:latest".to_owned(),
+                vcpu_count: 1,
+                memory_mib: 256,
+                hard_ttl_ms: None,
+                lease_ttl_ms: None,
+                renewal_window_ms: 30_000,
+            },
+            desired: crate::DesiredState::Paused,
+            observed: SandboxStateWire::Paused,
+            runtime_generation: 1,
+            fence_token: 1,
+            assigned_node: Some("k8s-worker-1".to_owned()),
+            checkpoint: None,
+            lease: crate::LeaseRecord {
+                expires_at_unix_ms: None,
+                hard_deadline_unix_ms: None,
+                renewal_window_ms: 30_000,
+            },
+            revision: 2,
+            policy: SandboxPolicy::default(),
+            last_activity_unix_ms: 1_200,
+            pending_assignment: false,
+            restore_outcome: None,
+        });
+        let protected_plan = plan_k8s_rollout_sync(&state_with_unbacked, &rollout, &pods);
+        assert_eq!(protected_plan.pods_to_delete_drained.len(), 0);
+        assert!(
+            protected_plan
+                .pods_blocking_drain
+                .iter()
+                .any(|p| p.pod_name == "mabox-node-aaa")
+        );
     }
 }

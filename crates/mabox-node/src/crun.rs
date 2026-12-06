@@ -1909,6 +1909,16 @@ impl CrunRuntime {
         ))
     }
 
+    /// Returns the host-side `rootfs/` directory for a tracked sandbox, if any.
+    #[must_use]
+    pub fn sandbox_rootfs_dir(&self, id: &SandboxId) -> Option<PathBuf> {
+        let guard = self
+            .sandboxes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.get(id.as_str()).map(|entry| entry.rootfs_dir.clone())
+    }
+
     /// Returns the live [`SandboxIngressTarget`] (`DirectTcp`) for `id` so
     /// `mabox-edge-proxy` / `MaboxMux` can route HTTP/WebSocket Serverless
     /// traffic directly to the container's IP.
@@ -3104,22 +3114,22 @@ impl CrunRuntime {
             &overrides,
         );
         let config_path = bundle_dir.join("config.json");
-        fs::write(
-            &config_path,
-            serde_json::to_vec_pretty(&oci_spec)
-                .map_err(|err| CrunRuntimeError::Config(err.to_string()))?,
-        )?;
-
-        if let Err(err) = self.run_crun_detached(
-            "run",
-            &[
-                "-d".to_owned(),
-                "--bundle".to_owned(),
-                bundle_dir.display().to_string(),
-                id_str.clone(),
-            ],
-            &bundle_dir.join("runtime.log"),
-        ) {
+        let launch_res: Result<(), CrunRuntimeError> = (|| {
+            let encoded = serde_json::to_vec_pretty(&oci_spec)
+                .map_err(|err| CrunRuntimeError::Config(err.to_string()))?;
+            fs::write(&config_path, encoded)?;
+            self.run_crun_detached(
+                "run",
+                &[
+                    "-d".to_owned(),
+                    "--bundle".to_owned(),
+                    bundle_dir.display().to_string(),
+                    id_str.clone(),
+                ],
+                &bundle_dir.join("runtime.log"),
+            )
+        })();
+        if let Err(err) = launch_res {
             if let Some(mut h) = proxy_handle {
                 h.shutdown();
             }

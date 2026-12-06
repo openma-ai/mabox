@@ -439,17 +439,20 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                 }
                 let (child_lower, child_disk, child_host_delta) =
                     if parent.mode == WorktreeMode::LocalBlock {
-                        let child_disk = self
-                            .project_dir()
-                            .join("disks")
-                            .join(format!("{}.ext4", opts.name));
-                        if let Some(parent_disk) = &parent.disk_image {
-                            clone_disk_image_cow(parent_disk, &child_disk)?;
-                        }
+                        let child_disk = if let Some(parent_disk) = &parent.disk_image {
+                            let dst = self
+                                .project_dir()
+                                .join("disks")
+                                .join(format!("{}.ext4", opts.name));
+                            clone_disk_image_cow(parent_disk, &dst)?;
+                            Some(dst)
+                        } else {
+                            None
+                        };
                         let child_delta = if let Some(parent_delta) = &parent.host_delta_patch
                             && parent_delta.is_file()
                         {
-                            let dst = child_stage.join("host-delta.patch");
+                            let dst = self.host_delta_patch_path(&opts.name);
                             if let Some(p) = dst.parent() {
                                 fs::create_dir_all(p)?;
                             }
@@ -458,7 +461,7 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                         } else {
                             None
                         };
-                        (None, Some(child_disk), child_delta)
+                        (None, child_disk, child_delta)
                     } else {
                         let child_lower = self.project_dir().join("bases").join(&opts.name);
                         if let Some(parent_lower) = &parent.frozen_lowerdir {
@@ -700,8 +703,10 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                     if delta.is_empty() {
                         None
                     } else {
-                        fs::create_dir_all(&stage_dir)?;
-                        let patch_path = stage_dir.join("host-delta.patch");
+                        let patch_path = self.host_delta_patch_path(&opts.name);
+                        if let Some(parent) = patch_path.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
                         fs::write(&patch_path, delta)?;
                         Some(patch_path)
                     }
@@ -1560,6 +1565,8 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             WorkspaceError::InvalidState(format!("target worktree `{target}` has no sandbox"))
         })?;
 
+        let (pre_head, pre_tree) = self.capture_merge_snapshot(target).await?;
+
         self.client
             .write_guest_file(
                 &self.settings.tenant,
@@ -1572,7 +1579,7 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
         let merge_msg = format!("merge worktree `{source}`");
         let mut apply_env = BTreeMap::new();
         let apply_script = if verify {
-            "trap 'rm -f /tmp/mabox-merge.patch' EXIT; git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 -c core.fsync=none add -A && git -c safe.directory='*' -c core.hooksPath=/dev/null apply --3way --whitespace=nowarn /tmp/mabox-merge.patch"
+            "trap 'rm -f /tmp/mabox-merge.patch' EXIT; git -c safe.directory='*' -c core.hooksPath=/dev/null apply --3way --whitespace=nowarn /tmp/mabox-merge.patch"
         } else {
             apply_env.insert("MABOX_MERGE_MSG".to_owned(), merge_msg.clone());
             apply_env.insert("MABOX_WT_REF".to_owned(), format!("refs/mabox/wt/{target}"));
@@ -1580,7 +1587,6 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             // `git add -A` pass and extra HTTP roundtrip on large repos.
             concat!(
                 "trap 'rm -f /tmp/mabox-merge.patch' EXIT; ",
-                "git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 -c core.fsync=none add -A && ",
                 "git -c safe.directory='*' -c core.hooksPath=/dev/null apply --3way --whitespace=nowarn /tmp/mabox-merge.patch || exit $?; ",
                 "git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 -c core.fsync=none add -A && ",
                 "tree=$(git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 -c core.fsync=none write-tree) && ",
@@ -1627,6 +1633,9 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             if conflicts.is_empty() {
                 conflicts.push(combined_apply_output.trim().to_owned());
             }
+            let _ = self
+                .restore_merge_snapshot(target, pre_head.as_deref(), pre_tree.as_deref())
+                .await;
             return Ok(MergeResult {
                 status: MergeStatus::Conflict,
                 target: target.to_owned(),
@@ -1653,6 +1662,9 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                 if test_out.exit_code != 0 {
                     let combined =
                         format!("{}{}", test_out.stdout_lossy(), test_out.stderr_lossy());
+                    let _ = self
+                        .restore_merge_snapshot(target, pre_head.as_deref(), pre_tree.as_deref())
+                        .await;
                     return Ok(MergeResult {
                         status: MergeStatus::VerifyFailed,
                         target: target.to_owned(),
@@ -1822,6 +1834,12 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             &target_commit,
         )?;
         if delta.is_empty() {
+            let mut registry = self.load_registry()?;
+            if let Some(entry) = registry.worktrees.get_mut(name) {
+                entry.base_commit = target_commit;
+                entry.last_activity_unix_ms = unix_now_ms();
+                self.save_registry(&registry)?;
+            }
             return Ok(MergeResult {
                 status: MergeStatus::Clean,
                 target: name.to_owned(),
@@ -1846,16 +1864,41 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             )
             .await?;
 
+        let mut sync_env = BTreeMap::new();
+        sync_env.insert(
+            "MABOX_OLD_BASE".to_owned(),
+            record
+                .guest_base_commit
+                .clone()
+                .unwrap_or_else(|| "refs/mabox/base".to_owned()),
+        );
+        let sync_script = concat!(
+            "set -e; ",
+            "trap 'rm -f /tmp/mabox-sync.patch /tmp/mabox-sync-base.idx' EXIT; ",
+            "git -c safe.directory='*' -c core.hooksPath=/dev/null add -A; ",
+            "git -c safe.directory='*' -c core.hooksPath=/dev/null apply --3way --whitespace=nowarn /tmp/mabox-sync.patch; ",
+            "old_base=$(git -c safe.directory='*' rev-parse --verify \"$MABOX_OLD_BASE\" 2>/dev/null || git -c safe.directory='*' rev-parse --verify refs/mabox/base 2>/dev/null || true); ",
+            "if [ -n \"$old_base\" ]; then ",
+            "  rm -f /tmp/mabox-sync-base.idx; ",
+            "  if GIT_INDEX_FILE=/tmp/mabox-sync-base.idx git -c safe.directory='*' -c core.hooksPath=/dev/null read-tree \"$old_base\" ",
+            "     && GIT_INDEX_FILE=/tmp/mabox-sync-base.idx git -c safe.directory='*' -c core.hooksPath=/dev/null apply --cached --whitespace=nowarn /tmp/mabox-sync.patch; then ",
+            "    new_tree=$(GIT_INDEX_FILE=/tmp/mabox-sync-base.idx git -c safe.directory='*' -c core.hooksPath=/dev/null write-tree); ",
+            "    new_base=$(git -c safe.directory='*' -c core.hooksPath=/dev/null -c user.name=mabox -c user.email=mabox@local commit-tree \"$new_tree\" -p \"$old_base\" -m 'mabox sync base'); ",
+            "    git -c safe.directory='*' -c core.hooksPath=/dev/null update-ref refs/mabox/base \"$new_base\"; ",
+            "    printf 'MABOX_NEW_BASE=%s\\n' \"$new_base\"; ",
+            "  fi; ",
+            "fi"
+        );
         let out = self
             .exec(
                 name,
                 &[
                     "/bin/sh".to_owned(),
                     "-lc".to_owned(),
-                    "git -c safe.directory='*' -c core.hooksPath=/dev/null add -A && git -c safe.directory='*' -c core.hooksPath=/dev/null apply --3way --whitespace=nowarn /tmp/mabox-sync.patch; rc=$?; rm -f /tmp/mabox-sync.patch; exit $rc".to_owned(),
+                    sync_script.to_owned(),
                 ],
                 None,
-                BTreeMap::new(),
+                sync_env,
                 Some(60_000),
             )
             .await?;
@@ -1888,12 +1931,23 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             });
         }
 
+        let new_guest_base = out
+            .stdout_lossy()
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("MABOX_NEW_BASE="))
+            .map(str::trim)
+            .filter(|sha| !sha.is_empty())
+            .map(ToOwned::to_owned);
+
         let step = self
             .step(name, &format!("sync from `{from_ref}`"), false)
             .await?;
         let mut registry = self.load_registry()?;
         if let Some(entry) = registry.worktrees.get_mut(name) {
             entry.base_commit = target_commit;
+            if let Some(ref new_base) = new_guest_base {
+                entry.guest_base_commit = Some(new_base.clone());
+            }
             entry.last_activity_unix_ms = unix_now_ms();
             self.save_registry(&registry)?;
         }
@@ -1926,24 +1980,40 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             .ok_or_else(|| WorkspaceError::NotFound(name.to_owned()))?;
 
         if !force && record.state != WorktreeState::Orphaned {
-            let dirty = match record.state {
-                WorktreeState::Staged => record
-                    .stage_dir
-                    .as_ref()
-                    .is_some_and(|dir| StageStore::new(dir.clone()).is_dirty().unwrap_or(false)),
-                WorktreeState::Running | WorktreeState::Paused => {
-                    if let Ok(diff_res) = self.diff(name, DiffOptions::default()).await {
-                        !diff_res.summary.is_empty()
-                    } else {
-                        false
+            match record.state {
+                WorktreeState::Staged => {
+                    if let Some(dir) = &record.stage_dir {
+                        match StageStore::new(dir.clone()).is_dirty() {
+                            Ok(true) => {
+                                return Err(WorkspaceError::UnpublishedChanges(format!(
+                                    "worktree `{name}` has unpublished source changes; publish first or pass --force"
+                                )));
+                            }
+                            Ok(false) => {}
+                            Err(err) => {
+                                return Err(WorkspaceError::UnpublishedChanges(format!(
+                                    "unable to verify whether staged worktree `{name}` is clean ({err}); pass --force to remove anyway"
+                                )));
+                            }
+                        }
                     }
                 }
-                WorktreeState::Orphaned => false,
-            };
-            if dirty {
-                return Err(WorkspaceError::UnpublishedChanges(format!(
-                    "worktree `{name}` has unpublished source changes; publish first or pass --force"
-                )));
+                WorktreeState::Running | WorktreeState::Paused => {
+                    match self.diff(name, DiffOptions::default()).await {
+                        Ok(diff_res) if !diff_res.summary.is_empty() => {
+                            return Err(WorkspaceError::UnpublishedChanges(format!(
+                                "worktree `{name}` has unpublished source changes; publish first or pass --force"
+                            )));
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            return Err(WorkspaceError::UnpublishedChanges(format!(
+                                "unable to verify whether worktree `{name}` has unpublished changes ({err}); pass --force to remove anyway"
+                            )));
+                        }
+                    }
+                }
+                WorktreeState::Orphaned => {}
             }
         }
 
@@ -2818,10 +2888,6 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                         }
                     }
                 }
-                store.clear()?;
-            }
-            if let Some(patch_path) = &record.host_delta_patch {
-                let _ = fs::remove_file(patch_path);
             }
             Ok(guest_base_commit)
         }
@@ -2837,17 +2903,117 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             }
         };
 
+        let old_stage_dir = record.stage_dir.take();
+        let old_host_delta = record.host_delta_patch.take();
+
         record.sandbox_id = Some(sandbox_id);
         record.state = WorktreeState::Running;
         record.guest_base_commit = Some(guest_base_commit);
-        record.stage_dir = None;
-        record.host_delta_patch = None;
         record.pending_checkout_commit = None;
         record.last_activity_unix_ms = unix_now_ms();
         registry.worktrees.insert(name.to_owned(), record.clone());
         self.save_registry(&registry)?;
 
+        // Clean up staging artifacts ONLY AFTER the Running registry entry is durable.
+        if let Some(stage_dir) = old_stage_dir {
+            let _ = StageStore::new(stage_dir).clear();
+        }
+        if let Some(patch_path) = old_host_delta {
+            let _ = fs::remove_file(patch_path);
+        }
+
         Ok(record)
+    }
+
+    fn host_delta_patch_path(&self, name: &str) -> PathBuf {
+        self.project_dir()
+            .join("deltas")
+            .join(format!("{name}.patch"))
+    }
+
+    async fn capture_merge_snapshot(
+        &self,
+        worktree: &str,
+    ) -> Result<(Option<String>, Option<String>), WorkspaceError> {
+        let out = self
+            .exec(
+                worktree,
+                &[
+                    "/bin/sh".to_owned(),
+                    "-lc".to_owned(),
+                    concat!(
+                        "set -e; ",
+                        "git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 -c core.fsync=none add -A; ",
+                        "head_sha=$(git -c safe.directory='*' rev-parse --verify HEAD 2>/dev/null || true); ",
+                        "tree_sha=$(git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.looseCompression=0 -c core.fsync=none write-tree); ",
+                        "printf 'HEAD=%s\\nTREE=%s\\n' \"$head_sha\" \"$tree_sha\""
+                    )
+                    .to_owned(),
+                ],
+                None,
+                BTreeMap::new(),
+                Some(30_000),
+            )
+            .await?;
+        if out.exit_code != 0 {
+            return Err(WorkspaceError::Git(format!(
+                "failed to snapshot `{worktree}` before merge: {}",
+                out.stderr_lossy()
+            )));
+        }
+        let stdout = out.stdout_lossy();
+        let mut head = None;
+        let mut tree = None;
+        for line in stdout.lines() {
+            if let Some(v) = line.trim().strip_prefix("HEAD=")
+                && !v.is_empty()
+            {
+                head = Some(v.to_owned());
+            } else if let Some(v) = line.trim().strip_prefix("TREE=")
+                && !v.is_empty()
+            {
+                tree = Some(v.to_owned());
+            }
+        }
+        Ok((head, tree))
+    }
+
+    async fn restore_merge_snapshot(
+        &self,
+        worktree: &str,
+        pre_head: Option<&str>,
+        pre_tree: Option<&str>,
+    ) -> Result<(), WorkspaceError> {
+        let mut env = BTreeMap::new();
+        if let Some(h) = pre_head {
+            env.insert("MABOX_PRE_HEAD".to_owned(), h.to_owned());
+        }
+        if let Some(t) = pre_tree {
+            env.insert("MABOX_PRE_TREE".to_owned(), t.to_owned());
+        }
+        let _ = self
+            .exec(
+                worktree,
+                &[
+                    "/bin/sh".to_owned(),
+                    "-lc".to_owned(),
+                    concat!(
+                        "if [ -n \"${MABOX_PRE_HEAD:-}\" ]; then ",
+                        "  git -c safe.directory='*' -c core.hooksPath=/dev/null reset --hard \"$MABOX_PRE_HEAD\" >/dev/null 2>&1 || true; ",
+                        "fi; ",
+                        "if [ -n \"${MABOX_PRE_TREE:-}\" ]; then ",
+                        "  git -c safe.directory='*' -c core.hooksPath=/dev/null read-tree --reset -u \"$MABOX_PRE_TREE\" >/dev/null 2>&1 || true; ",
+                        "fi; ",
+                        "git -c safe.directory='*' -c core.hooksPath=/dev/null clean -fd >/dev/null 2>&1 || true"
+                    )
+                    .to_owned(),
+                ],
+                None,
+                env,
+                Some(30_000),
+            )
+            .await?;
+        Ok(())
     }
 
     async fn finalize_block_guest_base(
@@ -3244,4 +3410,302 @@ fn unix_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::BoxFuture;
+    use serde_json::Value;
+
+    struct FailingClient;
+
+    impl WorkspaceControlClient for FailingClient {
+        fn healthz(&self) -> BoxFuture<'_, bool> {
+            Box::pin(async { Ok(true) })
+        }
+
+        fn list_sandboxes<'a>(&'a self, _tenant: &'a str) -> BoxFuture<'a, Vec<SandboxInfo>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn get_sandbox<'a>(
+            &'a self,
+            _tenant: &'a str,
+            sandbox_id: &'a str,
+        ) -> BoxFuture<'a, Option<SandboxInfo>> {
+            let id = sandbox_id.to_owned();
+            Box::pin(async move {
+                Ok(Some(SandboxInfo {
+                    tenant: "default".to_owned(),
+                    sandbox: id,
+                    observed: "Running".to_owned(),
+                    revision: 1,
+                    assigned_node: Some("local".to_owned()),
+                    checkpoint_id: None,
+                }))
+            })
+        }
+
+        fn create_and_start_sandbox(
+            &self,
+            _request: CreateSandboxRequest,
+        ) -> BoxFuture<'_, SandboxInfo> {
+            Box::pin(async { Err(WorkspaceError::ControlPlane("not expected".to_owned())) })
+        }
+
+        fn exec(&self, _request: ExecRequest) -> BoxFuture<'_, ExecOutput> {
+            Box::pin(async {
+                Err(WorkspaceError::ControlPlane(
+                    "simulated exec failure".to_owned(),
+                ))
+            })
+        }
+
+        fn pause_sandbox<'a>(
+            &'a self,
+            _tenant: &'a str,
+            _sandbox_id: &'a str,
+            _checkpoint_id: &'a str,
+        ) -> BoxFuture<'a, SandboxInfo> {
+            Box::pin(async { Err(WorkspaceError::ControlPlane("not expected".to_owned())) })
+        }
+
+        fn resume_sandbox<'a>(
+            &'a self,
+            _tenant: &'a str,
+            _sandbox_id: &'a str,
+        ) -> BoxFuture<'a, SandboxInfo> {
+            Box::pin(async { Err(WorkspaceError::ControlPlane("not expected".to_owned())) })
+        }
+
+        fn fork_sandbox(&self, _request: ForkSandboxRequest) -> BoxFuture<'_, SandboxInfo> {
+            Box::pin(async { Err(WorkspaceError::ControlPlane("not expected".to_owned())) })
+        }
+
+        fn restore_sandbox<'a>(
+            &'a self,
+            _tenant: &'a str,
+            _sandbox_id: &'a str,
+            _checkpoint_id: &'a str,
+        ) -> BoxFuture<'a, SandboxInfo> {
+            Box::pin(async { Err(WorkspaceError::ControlPlane("not expected".to_owned())) })
+        }
+
+        fn destroy_sandbox<'a>(
+            &'a self,
+            _tenant: &'a str,
+            _sandbox_id: &'a str,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn write_guest_file<'a>(
+            &'a self,
+            _tenant: &'a str,
+            _sandbox_id: &'a str,
+            _guest_path: &'a str,
+            _bytes: &'a [u8],
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn read_guest_file<'a>(
+            &'a self,
+            _tenant: &'a str,
+            _sandbox_id: &'a str,
+            _guest_path: &'a str,
+        ) -> BoxFuture<'a, Vec<u8>> {
+            Box::pin(async { Err(WorkspaceError::ControlPlane("not expected".to_owned())) })
+        }
+
+        fn get_template<'a>(
+            &'a self,
+            _tenant: &'a str,
+            _template_id: &'a str,
+        ) -> BoxFuture<'a, Option<TemplateInfo>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn rebuild_template<'a>(
+            &'a self,
+            _tenant: &'a str,
+            _template_id: &'a str,
+            _spec: Value,
+        ) -> BoxFuture<'a, TemplateInfo> {
+            Box::pin(async { Err(WorkspaceError::ControlPlane("not expected".to_owned())) })
+        }
+    }
+
+    #[tokio::test]
+    async fn fork_from_staged_local_block_preserves_none_disk_and_host_delta_survives_rollback() {
+        let base = std::env::temp_dir().join(format!(
+            "mabox-ws-engine-staged-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let worktrees_root = base.join("worktrees");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        fs::create_dir_all(&worktrees_root).expect("mkdir wt");
+
+        let engine = WorkspaceEngine::new(
+            FailingClient,
+            EngineSettings {
+                repo_root: repo.clone(),
+                endpoint: "http://127.0.0.1:1".to_owned(),
+                tenant: "default".to_owned(),
+                worktrees_root: worktrees_root.clone(),
+                mabox_bin: None,
+                auto_dev: false,
+            },
+        );
+
+        let stage_dir = engine.project_dir().join("stages").join("parent-blk");
+        let delta_path = engine.host_delta_patch_path("parent-blk");
+        fs::create_dir_all(delta_path.parent().expect("deltas dir")).expect("mkdir deltas");
+        fs::write(&delta_path, b"diff --git a/a.txt b/a.txt\n").expect("write delta");
+        StageStore::new(stage_dir.clone())
+            .write_file("staged.txt", b"hello", &[])
+            .expect("stage file");
+
+        let mut reg = engine.load_registry().expect("load reg");
+        reg.worktrees.insert(
+            "parent-blk".to_owned(),
+            WorktreeRecord {
+                name: "parent-blk".to_owned(),
+                sandbox_id: None,
+                state: WorktreeState::Staged,
+                parent_worktree: None,
+                base_spec: "working-tree".to_owned(),
+                base_commit: "0000000000000000000000000000000000000001".to_owned(),
+                guest_base_commit: None,
+                mount_path: "/repo".to_owned(),
+                mode: WorktreeMode::LocalBlock,
+                template: None,
+                vcpu_count: None,
+                memory_mib: None,
+                frozen_lowerdir: None,
+                disk_image: None,
+                host_delta_patch: Some(delta_path.clone()),
+                pending_checkout_commit: None,
+                stage_dir: Some(stage_dir.clone()),
+                hide_paths: Vec::new(),
+                allow_hosts: Vec::new(),
+                allow_private_ips: false,
+                steps: Vec::new(),
+                last_checkpoint_id: None,
+                last_activity_unix_ms: 1,
+                created_at_unix_ms: 1,
+            },
+        );
+        engine.save_registry(&reg).expect("save reg");
+
+        // Rollback on staged worktree clears stage_dir but MUST preserve host_delta_patch.
+        engine
+            .rollback("parent-blk", None, None)
+            .await
+            .expect("rollback staged");
+        assert!(
+            delta_path.is_file(),
+            "host-delta.patch stored outside stage_dir must survive rollback"
+        );
+
+        // Fork from staged LocalBlock with `disk_image == None` must keep `child.disk_image == None`.
+        let mut opts = ForkOptions::new("child-blk");
+        opts.from_worktree = Some("parent-blk".to_owned());
+        let forked = engine.fork(opts).await.expect("fork from staged block");
+        assert_eq!(forked.worktree.disk_image, None);
+        let child_delta = forked
+            .worktree
+            .host_delta_patch
+            .expect("child should copy host_delta_patch");
+        assert!(child_delta.is_file());
+        assert!(
+            !child_delta.starts_with(forked.worktree.stage_dir.as_ref().expect("child stage")),
+            "child host_delta_patch must live outside stage_dir"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn remove_without_force_fails_closed_when_diff_errors() {
+        let base = std::env::temp_dir().join(format!(
+            "mabox-ws-engine-rm-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let worktrees_root = base.join("worktrees");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        fs::create_dir_all(&worktrees_root).expect("mkdir wt");
+
+        let engine = WorkspaceEngine::new(
+            FailingClient,
+            EngineSettings {
+                repo_root: repo,
+                endpoint: "http://127.0.0.1:1".to_owned(),
+                tenant: "default".to_owned(),
+                worktrees_root,
+                mabox_bin: None,
+                auto_dev: false,
+            },
+        );
+        let mut reg = engine.load_registry().expect("load reg");
+        reg.worktrees.insert(
+            "running-err".to_owned(),
+            WorktreeRecord {
+                name: "running-err".to_owned(),
+                sandbox_id: Some("sb-err".to_owned()),
+                state: WorktreeState::Running,
+                parent_worktree: None,
+                base_spec: "HEAD".to_owned(),
+                base_commit: "0000000000000000000000000000000000000001".to_owned(),
+                guest_base_commit: Some("0000000000000000000000000000000000000001".to_owned()),
+                mount_path: "/repo".to_owned(),
+                mode: WorktreeMode::LocalShadow,
+                template: None,
+                vcpu_count: None,
+                memory_mib: None,
+                frozen_lowerdir: None,
+                disk_image: None,
+                host_delta_patch: None,
+                pending_checkout_commit: None,
+                stage_dir: None,
+                hide_paths: Vec::new(),
+                allow_hosts: Vec::new(),
+                allow_private_ips: false,
+                steps: Vec::new(),
+                last_checkpoint_id: None,
+                last_activity_unix_ms: 1,
+                created_at_unix_ms: 1,
+            },
+        );
+        engine.save_registry(&reg).expect("save reg");
+
+        // `diff()` fails via FailingClient -> remove(force=false) MUST fail closed!
+        let err = engine
+            .remove("running-err", false)
+            .await
+            .expect_err("remove(force=false) must fail closed on diff error");
+        assert!(matches!(err, WorkspaceError::UnpublishedChanges(_)));
+
+        // Registry entry must still exist until --force is passed.
+        assert!(
+            engine
+                .load_registry()
+                .expect("reload")
+                .worktrees
+                .contains_key("running-err")
+        );
+        engine
+            .remove("running-err", true)
+            .await
+            .expect("remove(force=true) succeeds");
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

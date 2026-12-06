@@ -40,8 +40,8 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::edge_proxy::{
-    EdgeProxyState, open_agent_stream_with_reroute, send_json_response, send_simple_response,
-    unix_now_s,
+    EdgeProxyState, is_valid_sandbox_id, open_agent_stream_with_reroute, send_json_response,
+    send_simple_response, unix_now_s,
 };
 use crate::preview_token::{PreviewTokenError, verify_agent_token};
 
@@ -50,6 +50,7 @@ const GUEST_PROTOCOL_VERSION: u16 = 1;
 const GUEST_PROTOCOL_MAX_VERSION: u16 = 2;
 const MAX_GUEST_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_AGENT_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_AGENT_EXEC_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_WS_FRAME_BYTES: usize = 1024 * 1024;
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const RPC_IO_TIMEOUT: Duration = Duration::from_secs(300);
@@ -90,7 +91,7 @@ fn parse_agent_route(method: &str, raw_path: &str) -> Option<ParsedAgentRoute> {
         None => (rest, ""),
     };
     let (sandbox, tail) = path_only.split_once('/')?;
-    if sandbox.is_empty() {
+    if !is_valid_sandbox_id(sandbox) {
         return None;
     }
     let action = match (method, tail) {
@@ -355,13 +356,15 @@ pub(crate) async fn handle_agent_request(
         .or(headers.agent_token_header.as_deref())
         .or_else(|| ws_subprotocol_token.as_ref().map(|(_, tok)| tok.as_str()));
 
-    if let Err((status, reason, msg)) =
-        verify_agent_request_auth(&state, &route.sandbox_id, candidate_token)
-    {
-        state.stats.auth_rejections.fetch_add(1, Ordering::Relaxed);
-        let _ = send_simple_response(&mut client, status, reason, msg).await;
-        return;
-    }
+    let expected_tenant =
+        match verify_agent_request_auth(&state, &route.sandbox_id, candidate_token) {
+            Ok(tenant) => tenant,
+            Err((status, reason, msg)) => {
+                state.stats.auth_rejections.fetch_add(1, Ordering::Relaxed);
+                let _ = send_simple_response(&mut client, status, reason, msg).await;
+                return;
+            }
+        };
 
     match route.action {
         AgentAction::Pty { query } => {
@@ -385,11 +388,13 @@ pub(crate) async fn handle_agent_request(
                 .await;
                 return;
             };
-            let selected_subprotocol = ws_subprotocol_token.map(|(proto, _)| proto);
+            // Never reflect `mabox-agent-token.<secret>` back in `Sec-WebSocket-Protocol`.
+            let selected_subprotocol = select_safe_ws_subprotocol(headers.ws_protocols.as_deref());
             handle_pty_websocket(
                 client,
                 &state,
                 &route.sandbox_id,
+                expected_tenant.as_deref(),
                 &query,
                 ws_key,
                 selected_subprotocol.as_deref(),
@@ -414,38 +419,102 @@ pub(crate) async fn handle_agent_request(
             };
             match action {
                 AgentAction::Exec => {
-                    handle_agent_exec(&mut client, &state, &route.sandbox_id, &body, false).await;
+                    handle_agent_exec(
+                        &mut client,
+                        &state,
+                        &route.sandbox_id,
+                        expected_tenant.as_deref(),
+                        &body,
+                        false,
+                    )
+                    .await;
                 }
                 AgentAction::ExecStream => {
-                    handle_agent_exec(&mut client, &state, &route.sandbox_id, &body, true).await;
+                    handle_agent_exec(
+                        &mut client,
+                        &state,
+                        &route.sandbox_id,
+                        expected_tenant.as_deref(),
+                        &body,
+                        true,
+                    )
+                    .await;
                 }
                 AgentAction::ExecSignal => {
-                    handle_agent_exec_signal(&mut client, &state, &route.sandbox_id, &body).await;
+                    handle_agent_exec_signal(
+                        &mut client,
+                        &state,
+                        &route.sandbox_id,
+                        expected_tenant.as_deref(),
+                        &body,
+                    )
+                    .await;
                 }
                 AgentAction::ExecProcesses => {
-                    handle_agent_exec_processes(&mut client, &state, &route.sandbox_id).await;
+                    handle_agent_exec_processes(
+                        &mut client,
+                        &state,
+                        &route.sandbox_id,
+                        expected_tenant.as_deref(),
+                    )
+                    .await;
                 }
                 AgentAction::FsRead => {
-                    handle_agent_fs_read(&mut client, &state, &route.sandbox_id, &body).await;
+                    handle_agent_fs_read(
+                        &mut client,
+                        &state,
+                        &route.sandbox_id,
+                        expected_tenant.as_deref(),
+                        &body,
+                    )
+                    .await;
                 }
                 AgentAction::FsWrite => {
-                    handle_agent_fs_write(&mut client, &state, &route.sandbox_id, &body).await;
+                    handle_agent_fs_write(
+                        &mut client,
+                        &state,
+                        &route.sandbox_id,
+                        expected_tenant.as_deref(),
+                        &body,
+                    )
+                    .await;
                 }
                 AgentAction::FsStat => {
-                    handle_agent_fs_stat(&mut client, &state, &route.sandbox_id, &body).await;
+                    handle_agent_fs_stat(
+                        &mut client,
+                        &state,
+                        &route.sandbox_id,
+                        expected_tenant.as_deref(),
+                        &body,
+                    )
+                    .await;
                 }
                 AgentAction::FsList => {
-                    handle_agent_fs_list(&mut client, &state, &route.sandbox_id, &body).await;
+                    handle_agent_fs_list(
+                        &mut client,
+                        &state,
+                        &route.sandbox_id,
+                        expected_tenant.as_deref(),
+                        &body,
+                    )
+                    .await;
                 }
                 AgentAction::ArchiveDownload { query } => {
-                    handle_agent_archive_download(&mut client, &state, &route.sandbox_id, &query)
-                        .await;
+                    handle_agent_archive_download(
+                        &mut client,
+                        &state,
+                        &route.sandbox_id,
+                        expected_tenant.as_deref(),
+                        &query,
+                    )
+                    .await;
                 }
                 AgentAction::ArchiveUpload { query } => {
                     handle_agent_archive_upload(
                         &mut client,
                         &state,
                         &route.sandbox_id,
+                        expected_tenant.as_deref(),
                         &query,
                         &body,
                     )
@@ -461,7 +530,7 @@ fn verify_agent_request_auth(
     state: &EdgeProxyState,
     sandbox_id: &str,
     candidate: Option<&str>,
-) -> Result<(), (u16, &'static str, &'static str)> {
+) -> Result<Option<String>, (u16, &'static str, &'static str)> {
     let has_api_token = state
         .config
         .control_api_token
@@ -497,7 +566,7 @@ fn verify_agent_request_auth(
         .filter(|v| !v.is_empty())
         && constant_time_str_eq(token, expected_api)
     {
-        return Ok(());
+        return Ok(None);
     }
 
     if let Some(secret) = state
@@ -513,7 +582,7 @@ fn verify_agent_request_auth(
             Some(state.config.pool.as_str()),
             unix_now_s(),
         ) {
-            Ok(_) => return Ok(()),
+            Ok(claims) => return Ok(Some(claims.tenant)),
             Err(PreviewTokenError::Expired) => {
                 return Err((403, "Forbidden", "agent token expired"));
             }
@@ -537,6 +606,9 @@ fn extract_ws_agent_subprotocol(header: Option<&str>) -> Option<(String, String)
         let trimmed = item.trim();
         if let Some(tok) = trimmed.strip_prefix(WS_AGENT_SUBPROTOCOL_PREFIX)
             && !tok.is_empty()
+            && !tok
+                .bytes()
+                .any(|b| b == b'\r' || b == b'\n' || b.is_ascii_control())
         {
             return Some((trimmed.to_owned(), tok.to_owned()));
         }
@@ -544,11 +616,43 @@ fn extract_ws_agent_subprotocol(header: Option<&str>) -> Option<(String, String)
     None
 }
 
+fn select_safe_ws_subprotocol(header: Option<&str>) -> Option<String> {
+    let raw = header?;
+    for item in raw.split(',') {
+        let trimmed = item.trim();
+        if trimmed.is_empty() || trimmed.starts_with(WS_AGENT_SUBPROTOCOL_PREFIX) {
+            continue;
+        }
+        if trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
+}
+
+fn append_capped(dst: &mut Vec<u8>, chunk: &[u8], cap: usize) -> bool {
+    let remaining = cap.saturating_sub(dst.len());
+    if remaining == 0 {
+        return !chunk.is_empty();
+    }
+    if chunk.len() <= remaining {
+        dst.extend_from_slice(chunk);
+        false
+    } else {
+        dst.extend_from_slice(&chunk[..remaining]);
+        true
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 async fn handle_agent_exec(
     client: &mut TcpStream,
     state: &EdgeProxyState,
     sandbox_id: &str,
+    expected_tenant: Option<&str>,
     body: &[u8],
     stream_ndjson: bool,
 ) {
@@ -570,7 +674,7 @@ async fn handle_agent_exec(
         return;
     }
 
-    let mut mux = match open_agent_stream_with_reroute(state, sandbox_id).await {
+    let mut mux = match open_agent_stream_with_reroute(state, sandbox_id, expected_tenant).await {
         Ok(s) => s,
         Err((status, reason, msg)) => {
             let _ = send_simple_response(client, status, reason, &msg).await;
@@ -681,6 +785,8 @@ async fn handle_agent_exec(
 
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
+    let mut stdout_truncated = false;
+    let mut stderr_truncated = false;
     let mut error_msg: Option<String> = None;
 
     let exit_code = loop {
@@ -699,8 +805,16 @@ async fn handle_agent_exec(
         };
         match incoming.payload {
             GuestPayload::ExecOutput { stream, data } => match stream {
-                GuestOutputStream::Stdout => stdout.extend_from_slice(&data),
-                GuestOutputStream::Stderr => stderr.extend_from_slice(&data),
+                GuestOutputStream::Stdout => {
+                    if append_capped(&mut stdout, &data, MAX_AGENT_EXEC_OUTPUT_BYTES) {
+                        stdout_truncated = true;
+                    }
+                }
+                GuestOutputStream::Stderr => {
+                    if append_capped(&mut stderr, &data, MAX_AGENT_EXEC_OUTPUT_BYTES) {
+                        stderr_truncated = true;
+                    }
+                }
             },
             GuestPayload::ExecFinished { exit_code: code } => break code,
             GuestPayload::Error { code, message } => {
@@ -719,6 +833,9 @@ async fn handle_agent_exec(
         "stderr": stderr,
         "stdout_text": String::from_utf8_lossy(&stdout),
         "stderr_text": String::from_utf8_lossy(&stderr),
+        "truncated": stdout_truncated || stderr_truncated,
+        "stdout_truncated": stdout_truncated,
+        "stderr_truncated": stderr_truncated,
         "exit_code": exit_code,
         "error": error_msg,
     })
@@ -730,6 +847,7 @@ async fn handle_agent_fs_read(
     client: &mut TcpStream,
     state: &EdgeProxyState,
     sandbox_id: &str,
+    expected_tenant: Option<&str>,
     body: &[u8],
 ) {
     let req: FsReadHttpRequest = match serde_json::from_slice(body) {
@@ -748,6 +866,7 @@ async fn handle_agent_fs_read(
     let reply = match execute_single_guest_rpc(
         state,
         sandbox_id,
+        expected_tenant,
         GuestPayload::ReadFile {
             path: req.path,
             max_bytes: req.max_bytes,
@@ -793,6 +912,7 @@ async fn handle_agent_fs_write(
     client: &mut TcpStream,
     state: &EdgeProxyState,
     sandbox_id: &str,
+    expected_tenant: Option<&str>,
     body: &[u8],
 ) {
     let req: FsWriteHttpRequest = match serde_json::from_slice(body) {
@@ -827,6 +947,7 @@ async fn handle_agent_fs_write(
     let reply = match execute_single_guest_rpc(
         state,
         sandbox_id,
+        expected_tenant,
         GuestPayload::WriteFile {
             path: req.path,
             data,
@@ -868,6 +989,7 @@ async fn handle_agent_fs_stat(
     client: &mut TcpStream,
     state: &EdgeProxyState,
     sandbox_id: &str,
+    expected_tenant: Option<&str>,
     body: &[u8],
 ) {
     let req: FsPathHttpRequest = match serde_json::from_slice(body) {
@@ -886,6 +1008,7 @@ async fn handle_agent_fs_stat(
     let reply = match execute_single_guest_rpc(
         state,
         sandbox_id,
+        expected_tenant,
         GuestPayload::StatPath { path: req.path },
     )
     .await
@@ -935,6 +1058,7 @@ async fn handle_agent_fs_list(
     client: &mut TcpStream,
     state: &EdgeProxyState,
     sandbox_id: &str,
+    expected_tenant: Option<&str>,
     body: &[u8],
 ) {
     let req: FsPathHttpRequest = match serde_json::from_slice(body) {
@@ -950,16 +1074,20 @@ async fn handle_agent_fs_list(
             return;
         }
     };
-    let reply =
-        match execute_single_guest_rpc(state, sandbox_id, GuestPayload::ListDir { path: req.path })
-            .await
-        {
-            Ok(p) => p,
-            Err((status, reason, msg)) => {
-                let _ = send_simple_response(client, status, reason, &msg).await;
-                return;
-            }
-        };
+    let reply = match execute_single_guest_rpc(
+        state,
+        sandbox_id,
+        expected_tenant,
+        GuestPayload::ListDir { path: req.path },
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err((status, reason, msg)) => {
+            let _ = send_simple_response(client, status, reason, &msg).await;
+            return;
+        }
+    };
     state.stats.agent_fs_total.fetch_add(1, Ordering::Relaxed);
     match reply {
         GuestPayload::DirEntries { entries } => {
@@ -985,9 +1113,10 @@ async fn handle_agent_fs_list(
 async fn execute_single_guest_rpc(
     state: &EdgeProxyState,
     sandbox_id: &str,
+    expected_tenant: Option<&str>,
     payload: GuestPayload,
 ) -> Result<GuestPayload, (u16, &'static str, String)> {
-    let mut mux = open_agent_stream_with_reroute(state, sandbox_id).await?;
+    let mut mux = open_agent_stream_with_reroute(state, sandbox_id, expected_tenant).await?;
     let frame = GuestFrame {
         version: GUEST_PROTOCOL_VERSION,
         request_id: next_request_id(),
@@ -1021,6 +1150,7 @@ async fn handle_agent_exec_signal(
     client: &mut TcpStream,
     state: &EdgeProxyState,
     sandbox_id: &str,
+    expected_tenant: Option<&str>,
     body: &[u8],
 ) {
     let req: ExecSignalHttpRequest = if body.iter().all(u8::is_ascii_whitespace) {
@@ -1054,6 +1184,7 @@ async fn handle_agent_exec_signal(
     let reply = match execute_single_guest_rpc(
         state,
         sandbox_id,
+        expected_tenant,
         GuestPayload::SignalExec {
             target_request_id: req.request_id,
             exec_id: req.exec_id,
@@ -1098,8 +1229,15 @@ async fn handle_agent_exec_processes(
     client: &mut TcpStream,
     state: &EdgeProxyState,
     sandbox_id: &str,
+    expected_tenant: Option<&str>,
 ) {
-    let reply = match execute_single_guest_rpc(state, sandbox_id, GuestPayload::ListProcesses).await
+    let reply = match execute_single_guest_rpc(
+        state,
+        sandbox_id,
+        expected_tenant,
+        GuestPayload::ListProcesses,
+    )
+    .await
     {
         Ok(p) => p,
         Err((status, reason, msg)) => {
@@ -1139,6 +1277,7 @@ async fn handle_agent_archive_download(
     client: &mut TcpStream,
     state: &EdgeProxyState,
     sandbox_id: &str,
+    expected_tenant: Option<&str>,
     query: &str,
 ) {
     let Some(path) = query_param_decoded(query, "path").filter(|p| p.starts_with('/')) else {
@@ -1152,7 +1291,7 @@ async fn handle_agent_archive_download(
         return;
     };
     let max_bytes = query_param_decoded(query, "max_bytes").and_then(|v| v.parse::<u64>().ok());
-    let mut mux = match open_agent_stream_with_reroute(state, sandbox_id).await {
+    let mut mux = match open_agent_stream_with_reroute(state, sandbox_id, expected_tenant).await {
         Ok(s) => s,
         Err((status, reason, msg)) => {
             let _ = send_simple_response(client, status, reason, &msg).await;
@@ -1243,6 +1382,7 @@ async fn handle_agent_archive_upload(
     client: &mut TcpStream,
     state: &EdgeProxyState,
     sandbox_id: &str,
+    expected_tenant: Option<&str>,
     query: &str,
     body: &[u8],
 ) {
@@ -1260,7 +1400,7 @@ async fn handle_agent_archive_upload(
         .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
     let max_bytes = query_param_decoded(query, "max_bytes").and_then(|v| v.parse::<u64>().ok());
 
-    let mut mux = match open_agent_stream_with_reroute(state, sandbox_id).await {
+    let mut mux = match open_agent_stream_with_reroute(state, sandbox_id, expected_tenant).await {
         Ok(s) => s,
         Err((status, reason, msg)) => {
             let _ = send_simple_response(client, status, reason, &msg).await;
@@ -1404,18 +1544,19 @@ enum WsOutbound {
     Close { code: u16, reason: String },
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn handle_pty_websocket(
     mut client: TcpStream,
     state: &EdgeProxyState,
     sandbox_id: &str,
+    expected_tenant: Option<&str>,
     query: &str,
     ws_key: &str,
     selected_subprotocol: Option<&str>,
     leftover: Vec<u8>,
 ) {
     let params = parse_pty_query(query);
-    let mut mux = match open_agent_stream_with_reroute(state, sandbox_id).await {
+    let mut mux = match open_agent_stream_with_reroute(state, sandbox_id, expected_tenant).await {
         Ok(s) => s,
         Err((status, reason, msg)) => {
             let _ = send_simple_response(&mut client, status, reason, &msg).await;
@@ -1489,7 +1630,12 @@ async fn handle_pty_websocket(
     let mut upgrade_resp = format!(
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nX-Mabox-Data-Plane: edge-direct\r\n"
     );
-    if let Some(proto) = selected_subprotocol {
+    if let Some(proto) = selected_subprotocol
+        && !proto.starts_with(WS_AGENT_SUBPROTOCOL_PREFIX)
+        && !proto
+            .bytes()
+            .any(|b| b == b'\r' || b == b'\n' || b.is_ascii_control())
+    {
         let _ = write!(upgrade_resp, "Sec-WebSocket-Protocol: {proto}\r\n");
     }
     upgrade_resp.push_str("\r\n");
@@ -2135,6 +2281,31 @@ mod tests {
         );
         assert_eq!(parse_agent_route("GET", "/_mabox/agent/sb-1/exec"), None);
         assert_eq!(parse_agent_route("POST", "/_mabox/proxy/sb-1/8080"), None);
+        // Reject path traversal / control-plane query injection in sandbox IDs.
+        assert_eq!(
+            parse_agent_route("POST", "/_mabox/agent/../admin/exec"),
+            None
+        );
+        assert_eq!(parse_agent_route("POST", "/_mabox/agent/sb%2F1/exec"), None);
+        assert_eq!(parse_agent_route("POST", "/_mabox/agent/sb 1/exec"), None);
+    }
+
+    #[test]
+    fn ws_subprotocol_never_reflects_secret_token_and_exec_buffer_caps_output() {
+        assert_eq!(
+            select_safe_ws_subprotocol(Some("mabox-agent-token.v1.secret.sig")),
+            None
+        );
+        assert_eq!(
+            select_safe_ws_subprotocol(Some("mabox-pty, mabox-agent-token.v1.secret.sig")),
+            Some("mabox-pty".to_owned())
+        );
+        assert_eq!(select_safe_ws_subprotocol(Some("bad\r\nInjected: 1")), None);
+
+        let mut buf = Vec::new();
+        assert!(!append_capped(&mut buf, b"hello", 8));
+        assert!(append_capped(&mut buf, b"world!", 8));
+        assert_eq!(buf, b"hellowor");
     }
 
     #[test]

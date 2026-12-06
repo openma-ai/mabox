@@ -18,7 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub use mabox_core::{
     IsolationClass, IsolationRequirement, IsolationUpgradePolicy, MAX_CPU_MILLICORES,
     MIN_CPU_MILLICORES, RuntimeCapability, default_micro_vm_capabilities, driver_version_satisfies,
-    effective_cpu_millicores, normalize_isolation_classes, normalize_runtime_capabilities,
+    effective_cpu_millicores, fsm, normalize_isolation_classes, normalize_runtime_capabilities,
     parse_allowed_cloud_isolation_classes,
 };
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
@@ -62,8 +62,8 @@ pub use auth::{
 pub use checkpoints::{
     CheckpointDeleteEvent, CheckpointDurability, CheckpointDurabilityEvent, CheckpointRecord,
     CheckpointRemoteState, CheckpointStatus, NodeCheckpointDeleteDispatch,
-    check_checkpoint_delete_safety, resolve_checkpoint_remote_state,
-    resolve_sandbox_checkpoint_in_state, validate_checkpoint_id,
+    check_checkpoint_delete_safety, check_checkpoint_delete_safety_for_tenant,
+    resolve_checkpoint_remote_state, resolve_sandbox_checkpoint_in_state, validate_checkpoint_id,
 };
 pub use live_relay::{
     CachedSandboxRoute, DataRpcResultPayload, DirectExecHub, DirectExecSnapshot, ExecSignalEvent,
@@ -3702,6 +3702,18 @@ pub trait ControlStore {
             && metrics.recent_activity_sandboxes.is_empty()
             && metrics.cached_artifacts.is_empty()
             && metrics.peer_advertise_addr.is_none()
+            && metrics.release_id.is_empty()
+            && metrics.agent_version.is_empty()
+            && metrics.supported_compat_classes.is_empty()
+            && !metrics.reattach_capable
+            && metrics.isolation_classes.is_empty()
+            && metrics.capabilities.is_empty()
+            && metrics.capacity_cpu_millicores == 0
+            && metrics.capacity_gpus == 0
+            && metrics.gpu_model.is_none()
+            && metrics.gpu_vram_mib == 0
+            && metrics.cuda_driver_version.is_none()
+            && metrics.trusted_tenant_scope.is_none()
         {
             return self.try_heartbeat(
                 node,
@@ -4595,6 +4607,7 @@ impl ControlStore for MemoryStore {
                 .collect();
             for sb in &mut self.state.sandboxes {
                 if sb.observed == SandboxStateWire::Running
+                    && sb.assigned_node.as_deref() == Some(node.0.as_str())
                     && touched.contains(sb.sandbox.as_str())
                     && sb.last_activity_unix_ms < now_unix_ms
                 {
@@ -4626,6 +4639,15 @@ impl ControlStore for MemoryStore {
                 expected: expected_revision,
                 actual: sandbox.revision,
             });
+        }
+        if matches!(
+            sandbox.observed,
+            SandboxStateWire::Stopped | SandboxStateWire::Failed
+        ) {
+            return Err(ControlError::InvalidNodeState(format!(
+                "cannot renew lease for terminal sandbox in state {:?}",
+                sandbox.observed
+            )));
         }
         sandbox.lease.renew(extension_ms, now_unix_ms)?;
         sandbox.last_activity_unix_ms = now_unix_ms;
@@ -5615,17 +5637,22 @@ impl ControlState {
     #[must_use]
     #[allow(clippy::too_many_lines)]
     pub fn node_capacities(&self) -> Vec<NodeCapacityView> {
-        // (allocated_cpu, allocated_cpu_millicores, allocated_memory_mib, allocated_gpus, active_sandboxes)
-        let mut usage: HashMap<&str, (u32, u64, u64, u32, u64)> = HashMap::new();
+        // (allocated_cpu, allocated_cpu_millicores, allocated_memory_mib, allocated_gpus, active_sandboxes, drain_blocking_sandboxes)
+        let mut usage: HashMap<&str, (u32, u64, u64, u32, u64, u64)> = HashMap::new();
         for sandbox in &self.sandboxes {
-            if !matches!(
+            let Some(node_id) = sandbox.assigned_node.as_deref() else {
+                continue;
+            };
+            let active_resources = matches!(
                 sandbox.observed,
-                SandboxStateWire::Creating | SandboxStateWire::Running
-            ) {
+                SandboxStateWire::Creating | SandboxStateWire::Running | SandboxStateWire::Stopping
+            );
+            let blocks_drain = sandbox_blocks_node_drain(sandbox);
+            if !active_resources && !blocks_drain {
                 continue;
             }
-            if let Some(node_id) = sandbox.assigned_node.as_deref() {
-                let entry = usage.entry(node_id).or_insert((0, 0, 0, 0, 0));
+            let entry = usage.entry(node_id).or_insert((0, 0, 0, 0, 0, 0));
+            if active_resources {
                 entry.0 = entry.0.saturating_add(u32::from(sandbox.spec.vcpu_count));
                 entry.1 = entry
                     .1
@@ -5633,6 +5660,9 @@ impl ControlState {
                 entry.2 = entry.2.saturating_add(u64::from(sandbox.spec.memory_mib));
                 entry.3 = entry.3.saturating_add(u32::from(sandbox.policy.gpu_count));
                 entry.4 = entry.4.saturating_add(1);
+            }
+            if blocks_drain {
+                entry.5 = entry.5.saturating_add(1);
             }
         }
         self.nodes
@@ -5644,10 +5674,11 @@ impl ControlState {
                     allocated_memory_mib,
                     allocated_gpus,
                     active_sandboxes,
+                    drain_blocking_sandboxes,
                 ) = usage
                     .get(node.id.as_str())
                     .copied()
-                    .unwrap_or((0, 0, 0, 0, 0));
+                    .unwrap_or((0, 0, 0, 0, 0, 0));
                 let physical_cpu = if node.physical_cpu > 0 {
                     node.physical_cpu
                 } else {
@@ -5699,7 +5730,7 @@ impl ControlState {
                     agent_version: node.agent_version.clone(),
                     supported_compat_classes: node.supported_compat_classes.clone(),
                     lifecycle_state: if node.lifecycle_state == NodeLifecycleState::Draining
-                        && active_sandboxes == 0
+                        && drain_blocking_sandboxes == 0
                     {
                         NodeLifecycleState::Drained
                     } else {
@@ -5734,15 +5765,9 @@ impl ControlState {
     /// quiescing `Running -> Dormant` (falling back to `Paused` otherwise).
     #[must_use]
     pub fn dormant_candidates(&self, now_unix_ms: u64) -> Vec<&PersistedSandbox> {
-        let mut active_ingress_by_node: HashMap<&str, HashSet<&str>> = HashMap::new();
-        for node in &self.nodes {
-            if !node.active_ingress_sandboxes.is_empty() {
-                let set = active_ingress_by_node.entry(node.id.as_str()).or_default();
-                for sb in &node.active_ingress_sandboxes {
-                    set.insert(sb.as_str());
-                }
-            }
-        }
+        // Exclude sandboxes with in-flight Exec ops or fresh active ingress
+        // (ignoring stale node heartbeats older than 60s).
+        let busy = self.busy_sandbox_keys_at(now_unix_ms, 60_000);
         self.sandboxes
             .iter()
             .filter(|sandbox| {
@@ -5758,11 +5783,7 @@ impl ControlState {
                 if now_unix_ms < sandbox.last_activity_unix_ms.saturating_add(idle_ms) {
                     return false;
                 }
-                if let Some(node_id) = sandbox.assigned_node.as_deref()
-                    && active_ingress_by_node
-                        .get(node_id)
-                        .is_some_and(|set| set.contains(sandbox.sandbox.as_str()))
-                {
+                if busy.contains(&(sandbox.tenant.as_str(), sandbox.sandbox.as_str())) {
                     return false;
                 }
                 true
@@ -6514,7 +6535,7 @@ impl ControlState {
             .map_or_else(|| sandbox.pool_id(), PersistedNode::pool_id);
         let need_cpu = u32::from(sandbox.spec.vcpu_count);
         let need_mem = u64::from(sandbox.spec.memory_mib);
-        let req_compat = sandbox.policy.required_compat_class.as_deref();
+        let sb_req = SchedulingRequirements::from_sandbox(sandbox, None);
 
         self.node_capacities()
             .into_iter()
@@ -6523,7 +6544,7 @@ impl ControlState {
                     && candidate.pool == source_pool
                     && candidate.schedulable
                     && !candidate.preempting
-                    && candidate.supports_compat(req_compat)
+                    && candidate.match_isolation_and_resources(&sb_req).is_some()
                     && (max_heartbeat_age_ms == 0
                         || now_unix_ms.saturating_sub(candidate.last_heartbeat_unix_ms)
                             <= max_heartbeat_age_ms)
@@ -7432,22 +7453,36 @@ impl ControlState {
                         .unwrap_or(MigrationTransport::Remote);
                     if let Some(src) = sim_nodes.get_mut(&source_id) {
                         src.allocated_cpu = src.allocated_cpu.saturating_sub(need_cpu);
+                        src.allocated_cpu_millicores =
+                            src.allocated_cpu_millicores.saturating_sub(need_millicores);
                         src.allocated_memory_mib =
                             src.allocated_memory_mib.saturating_sub(need_mem);
+                        src.allocated_gpus = src.allocated_gpus.saturating_sub(need_gpus);
                         src.available_cpu = src.capacity_cpu.saturating_sub(src.allocated_cpu);
+                        src.available_cpu_millicores = src
+                            .capacity_cpu_millicores
+                            .saturating_sub(src.allocated_cpu_millicores);
                         src.available_memory_mib = src
                             .capacity_memory_mib
                             .saturating_sub(src.allocated_memory_mib);
+                        src.available_gpus = src.capacity_gpus.saturating_sub(src.allocated_gpus);
                         src.active_sandboxes = src.active_sandboxes.saturating_sub(1);
                     }
                     if let Some(dst) = sim_nodes.get_mut(&target_id) {
                         dst.allocated_cpu = dst.allocated_cpu.saturating_add(need_cpu);
+                        dst.allocated_cpu_millicores =
+                            dst.allocated_cpu_millicores.saturating_add(need_millicores);
                         dst.allocated_memory_mib =
                             dst.allocated_memory_mib.saturating_add(need_mem);
+                        dst.allocated_gpus = dst.allocated_gpus.saturating_add(need_gpus);
                         dst.available_cpu = dst.capacity_cpu.saturating_sub(dst.allocated_cpu);
+                        dst.available_cpu_millicores = dst
+                            .capacity_cpu_millicores
+                            .saturating_sub(dst.allocated_cpu_millicores);
                         dst.available_memory_mib = dst
                             .capacity_memory_mib
                             .saturating_sub(dst.allocated_memory_mib);
+                        dst.available_gpus = dst.capacity_gpus.saturating_sub(dst.allocated_gpus);
                         dst.active_sandboxes = dst.active_sandboxes.saturating_add(1);
                     }
                     shed_on_source += 1;
@@ -7476,12 +7511,19 @@ impl ControlState {
                     // remote object storage so live state is never lost.
                     if let Some(src) = sim_nodes.get_mut(&source_id) {
                         src.allocated_cpu = src.allocated_cpu.saturating_sub(need_cpu);
+                        src.allocated_cpu_millicores =
+                            src.allocated_cpu_millicores.saturating_sub(need_millicores);
                         src.allocated_memory_mib =
                             src.allocated_memory_mib.saturating_sub(need_mem);
+                        src.allocated_gpus = src.allocated_gpus.saturating_sub(need_gpus);
                         src.available_cpu = src.capacity_cpu.saturating_sub(src.allocated_cpu);
+                        src.available_cpu_millicores = src
+                            .capacity_cpu_millicores
+                            .saturating_sub(src.allocated_cpu_millicores);
                         src.available_memory_mib = src
                             .capacity_memory_mib
                             .saturating_sub(src.allocated_memory_mib);
+                        src.available_gpus = src.capacity_gpus.saturating_sub(src.allocated_gpus);
                         src.active_sandboxes = src.active_sandboxes.saturating_sub(1);
                     }
                     shed_on_source += 1;
@@ -7594,12 +7636,14 @@ impl ControlState {
                 continue;
             };
             let need_cpu = u32::from(sandbox.spec.vcpu_count);
+            let need_millicores = u64::from(sandbox.effective_cpu_millicores());
             let need_mem = u64::from(sandbox.spec.memory_mib);
-            let req_compat = sandbox.policy.required_compat_class.as_deref();
+            let need_gpus = u32::from(sandbox.policy.gpu_count);
+            let sb_req = SchedulingRequirements::from_sandbox(sandbox, None);
             let best_target = sim_targets
                 .values()
                 .filter(|candidate| {
-                    candidate.supports_compat(req_compat)
+                    candidate.match_isolation_and_resources(&sb_req).is_some()
                         && candidate.available_cpu >= need_cpu
                         && candidate.available_memory_mib >= need_mem
                         && (!config.evacuate_overcommitted
@@ -7621,11 +7665,18 @@ impl ControlState {
             if let Some(target_id) = best_target {
                 if let Some(dst) = sim_targets.get_mut(&target_id) {
                     dst.allocated_cpu = dst.allocated_cpu.saturating_add(need_cpu);
+                    dst.allocated_cpu_millicores =
+                        dst.allocated_cpu_millicores.saturating_add(need_millicores);
                     dst.allocated_memory_mib = dst.allocated_memory_mib.saturating_add(need_mem);
+                    dst.allocated_gpus = dst.allocated_gpus.saturating_add(need_gpus);
                     dst.available_cpu = dst.capacity_cpu.saturating_sub(dst.allocated_cpu);
+                    dst.available_cpu_millicores = dst
+                        .capacity_cpu_millicores
+                        .saturating_sub(dst.allocated_cpu_millicores);
                     dst.available_memory_mib = dst
                         .capacity_memory_mib
                         .saturating_sub(dst.allocated_memory_mib);
+                    dst.available_gpus = dst.capacity_gpus.saturating_sub(dst.allocated_gpus);
                     dst.active_sandboxes = dst.active_sandboxes.saturating_add(1);
                 }
                 plans.push(RebalanceMigrationPlan {
@@ -7699,9 +7750,10 @@ impl ControlState {
             .nodes
             .iter()
             .filter(|node| {
-                node.capacity_cpu > 0
+                (node.capacity_cpu > 0 || node.capacity_cpu_millicores > 0)
                     && node.capacity_memory_mib > 0
                     && !node.preempting
+                    && node.lifecycle_state.is_schedulable()
                     && normalized_pool.is_none_or(|p| node.pool_id() == p)
                     && (max_heartbeat_age_ms == 0
                         || now_unix_ms.saturating_sub(node.last_heartbeat_unix_ms)
@@ -8913,6 +8965,9 @@ impl<S: ControlStore> ControlPlane<S> {
             operation_id.as_deref(),
             &details,
         )? {
+            if let Some(sink) = &self.audit_sink {
+                sink.emit_background(event.clone());
+            }
             return Ok(event);
         }
         self.mutate(|state| {
@@ -9194,6 +9249,7 @@ impl<S: ControlStore> ControlPlane<S> {
                     .collect();
                 for sb in &mut state.sandboxes {
                     if sb.observed == SandboxStateWire::Running
+                        && sb.assigned_node.as_deref() == Some(node.0.as_str())
                         && touched.contains(sb.sandbox.as_str())
                         && sb.last_activity_unix_ms < now_unix_ms
                     {
@@ -9419,6 +9475,7 @@ impl<S: ControlStore> ControlPlane<S> {
     ///
     /// Returns an error when the operation or fence is unknown, the event does
     /// not belong to the sandbox, or storage fails.
+    #[allow(clippy::too_many_lines)]
     pub fn apply_node_exec_result(
         &mut self,
         key: &SandboxKey,
@@ -9472,6 +9529,12 @@ impl<S: ControlStore> ControlPlane<S> {
                     exit_code: existing.exit_code,
                     error: existing.error.clone(),
                 });
+            }
+            if operation.phase != OperationPhase::Running {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "exec operation {} is no longer running ({:?})",
+                    operation.id, operation.phase
+                )));
             }
             let record = PersistedExecResult {
                 operation_id: result.operation_id.clone(),
@@ -9691,6 +9754,12 @@ impl<S: ControlStore> ControlPlane<S> {
                     );
                 }
             }
+            fail_building_templates_for_node(
+                &mut state.templates,
+                node.0.as_str(),
+                "builder node restarted before template build completed",
+                at_unix_ms,
+            );
             Ok(NodeRestartReconcileReport {
                 failed_sandboxes,
                 preserved_sandboxes: preserved,
@@ -9924,6 +9993,12 @@ impl<S: ControlStore> ControlPlane<S> {
                     );
                 }
             }
+            fail_building_templates_for_node(
+                &mut state.templates,
+                node.0.as_str(),
+                "builder node restarted before template build completed",
+                at_unix_ms,
+            );
 
             if preserved_count > 0 || failed_closed_count > 0 {
                 state.next_sequence = state.next_sequence.saturating_add(1);
@@ -10000,12 +10075,22 @@ impl<S: ControlStore> ControlPlane<S> {
                     kind: command_kind,
                 });
             }
-            let target_pool = state
+            let (target_pool, target_lifecycle) = state
                 .nodes
                 .iter()
                 .find(|entry| entry.id == node.0)
-                .map(|entry| entry.pool_id().to_owned())
+                .map(|entry| (entry.pool_id().to_owned(), entry.lifecycle_state))
                 .ok_or_else(|| ControlError::NodeNotFound(node.clone()))?;
+            if matches!(
+                target_lifecycle,
+                NodeLifecycleState::Drained | NodeLifecycleState::Retired
+            ) {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "node {} is {} and cannot accept sandbox assignments",
+                    node.0,
+                    target_lifecycle.as_str()
+                )));
+            }
             let sandbox_index = state
                 .sandboxes
                 .iter()
@@ -10013,6 +10098,12 @@ impl<S: ControlStore> ControlPlane<S> {
                     sandbox.tenant == key.tenant && sandbox.sandbox == key.sandbox.as_str()
                 })
                 .ok_or_else(|| ControlError::NotFound(key.clone()))?;
+            if !is_assignable_sandbox_state(state.sandboxes[sandbox_index].observed) {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "cannot assign sandbox {} in state {:?}",
+                    key.sandbox, state.sandboxes[sandbox_index].observed
+                )));
+            }
             let sandbox_pool = state.sandboxes[sandbox_index].pool_id();
             if !state.sandboxes[sandbox_index].allows_pool(&target_pool) {
                 return Err(ControlError::InvalidNodeState(format!(
@@ -10201,12 +10292,22 @@ impl<S: ControlStore> ControlPlane<S> {
                     kind: command_kind,
                 });
             }
-            let target_pool = state
+            let (target_pool, target_lifecycle) = state
                 .nodes
                 .iter()
                 .find(|entry| entry.id == node.0)
-                .map(|entry| entry.pool_id().to_owned())
+                .map(|entry| (entry.pool_id().to_owned(), entry.lifecycle_state))
                 .ok_or_else(|| ControlError::NodeNotFound(node.clone()))?;
+            if matches!(
+                target_lifecycle,
+                NodeLifecycleState::Drained | NodeLifecycleState::Retired
+            ) {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "node {} is {} and cannot accept sandbox restores",
+                    node.0,
+                    target_lifecycle.as_str()
+                )));
+            }
             let sandbox_index = state
                 .sandboxes
                 .iter()
@@ -10214,6 +10315,12 @@ impl<S: ControlStore> ControlPlane<S> {
                     sandbox.tenant == key.tenant && sandbox.sandbox == key.sandbox.as_str()
                 })
                 .ok_or_else(|| ControlError::NotFound(key.clone()))?;
+            if !is_assignable_sandbox_state(state.sandboxes[sandbox_index].observed) {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "cannot restore sandbox {} in state {:?}",
+                    key.sandbox, state.sandboxes[sandbox_index].observed
+                )));
+            }
             let sandbox_pool = state.sandboxes[sandbox_index].pool_id();
             if !state.sandboxes[sandbox_index].allows_pool(&target_pool) {
                 return Err(ControlError::InvalidNodeState(format!(
@@ -10437,18 +10544,19 @@ impl<S: ControlStore> ControlPlane<S> {
                     expected_fence: sandbox.fence_token,
                 });
             }
+            if operation.generation != generation || operation.fence_token != fence_token {
+                return Err(ControlError::StaleFence {
+                    expected_generation: sandbox.runtime_generation,
+                    expected_fence: sandbox.fence_token,
+                });
+            }
             if operation.phase == OperationPhase::Succeeded
                 || operation.phase == OperationPhase::Failed
             {
                 return sandbox.to_public();
             }
             let prev_observed = sandbox.observed;
-            if prev_observed == SandboxStateWire::Paused && observed == SandboxStateWire::Dormant {
-                return Err(ControlError::InvalidNodeState(
-                    "cannot transition directly from Paused to Dormant; resume or discard memory checkpoint first"
-                        .into(),
-                ));
-            }
+            validate_node_event_transition(prev_observed, observed)?;
             let mut updated_sandbox = sandbox.clone();
             updated_sandbox.observed = observed;
             // On failed lifecycle transitions where the VM remains in a steady state
@@ -10512,7 +10620,7 @@ impl<S: ControlStore> ControlPlane<S> {
                     });
                 }
             }
-            if observed == SandboxStateWire::Stopped && operation.kind == OperationKind::Destroy {
+            if observed == SandboxStateWire::Stopped {
                 updated_sandbox.assigned_node = None;
             }
             updated_sandbox.revision = updated_sandbox.revision.saturating_add(1);
@@ -10623,6 +10731,20 @@ impl<S: ControlStore> ControlPlane<S> {
                     "sandbox has not been assigned to a node".into(),
                 ));
             }
+            let sb_gen = state.sandboxes[sandbox_index].runtime_generation;
+            let sb_fence = state.sandboxes[sandbox_index].fence_token;
+            if state.operations.iter().any(|op| {
+                op.tenant == key.tenant
+                    && op.sandbox == key.sandbox.as_str()
+                    && op.generation == sb_gen
+                    && op.fence_token == sb_fence
+                    && matches!(op.phase, OperationPhase::Pending | OperationPhase::Running)
+                    && is_lifecycle_command_op(op.kind)
+            }) {
+                return Err(ControlError::InvalidNodeState(
+                    "conflicting lifecycle operation is already in flight for sandbox".into(),
+                ));
+            }
             let mut updated_sandbox = state.sandboxes[sandbox_index].clone();
             updated_sandbox.desired = desired;
             updated_sandbox.revision = updated_sandbox.revision.saturating_add(1);
@@ -10699,6 +10821,15 @@ impl<S: ControlStore> ControlPlane<S> {
                     expected: expected_revision,
                     actual: sandbox.revision,
                 });
+            }
+            if matches!(
+                sandbox.observed,
+                SandboxStateWire::Stopped | SandboxStateWire::Failed
+            ) {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "cannot renew lease for terminal sandbox in state {:?}",
+                    sandbox.observed
+                )));
             }
             sandbox.lease.renew(extension_ms, now_unix_ms)?;
             sandbox.last_activity_unix_ms = now_unix_ms;
@@ -10874,6 +11005,12 @@ impl<S: ControlStore> ControlPlane<S> {
             {
                 return Err(ControlError::AlreadyExists(child.clone()));
             }
+            if source.tenant != child.tenant {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "cross-tenant fork is forbidden: source tenant {:?} != child tenant {:?}",
+                    source.tenant, child.tenant
+                )));
+            }
             let source_record = find_sandbox(state, source)?.clone();
             let checkpoint = resolve_sandbox_checkpoint_in_state(
                 state,
@@ -10890,6 +11027,8 @@ impl<S: ControlStore> ControlPlane<S> {
             child_record.runtime_generation = child_record.runtime_generation.saturating_add(1);
             child_record.fence_token = 0;
             child_record.assigned_node = None;
+            child_record.pending_assignment = false;
+            child_record.restore_outcome = None;
             child_record.revision = 1;
             child_record.checkpoint = Some(checkpoint);
             if let Some(mut override_policy) = normalized_override.clone() {
@@ -11175,7 +11314,7 @@ impl<S: ControlStore> ControlPlane<S> {
     ) -> Result<CheckpointRecord, ControlError> {
         validate_checkpoint_id(checkpoint_id)?;
         self.mutate(|state| {
-            check_checkpoint_delete_safety(state, sandbox, checkpoint_id)?;
+            check_checkpoint_delete_safety_for_tenant(state, tenant, sandbox, checkpoint_id)?;
             let cp = state
                 .checkpoints
                 .iter_mut()
@@ -11225,13 +11364,21 @@ impl<S: ControlStore> ControlPlane<S> {
                     && normalize_pool_id(&cp.pool) == target_pool
             })
             .take(max_items)
-            .map(|cp| NodeCheckpointDeleteDispatch {
-                tenant: cp.tenant,
-                source_sandbox: cp.sandbox,
-                checkpoint_id: cp.checkpoint_id,
-                pool: cp.pool,
-                target_node_id: None,
-                local_only: false,
+            .map(|cp| {
+                let (target_node_id, local_only) = match cp.remote_state {
+                    CheckpointRemoteState::LocalOnly { owner_node_id } => {
+                        (Some(owner_node_id), true)
+                    }
+                    _ => (None, false),
+                };
+                NodeCheckpointDeleteDispatch {
+                    tenant: cp.tenant,
+                    source_sandbox: cp.sandbox,
+                    checkpoint_id: cp.checkpoint_id,
+                    pool: cp.pool,
+                    target_node_id,
+                    local_only,
+                }
             })
             .collect())
     }
@@ -11256,6 +11403,15 @@ impl<S: ControlStore> ControlPlane<S> {
                 return Ok(None);
             };
             if event.deleted {
+                if state.checkpoints[pos].status != CheckpointStatus::Deleting {
+                    return Err(ControlError::InvalidNodeState(format!(
+                        "cannot finalize delete for checkpoint {}/{}/{} in status {:?}",
+                        event.tenant,
+                        event.source_sandbox,
+                        event.checkpoint_id,
+                        state.checkpoints[pos].status
+                    )));
+                }
                 let mut removed = state.checkpoints.remove(pos);
                 removed.deleted_unix_ms = Some(event.at_unix_ms);
                 removed.error = None;
@@ -11289,6 +11445,7 @@ impl<S: ControlStore> ControlPlane<S> {
     /// # Errors
     ///
     /// Returns [`ControlError::Store`] on persistence failure.
+    #[allow(clippy::too_many_lines)]
     pub fn apply_checkpoint_durability_event(
         &mut self,
         event: &CheckpointDurabilityEvent,
@@ -11301,14 +11458,27 @@ impl<S: ControlStore> ControlPlane<S> {
             });
             let updated = if let Some(idx) = pos {
                 let cp = &mut state.checkpoints[idx];
-                if cp.durable_unix_ms.is_some()
-                    && matches!(
-                        event.remote_state,
-                        CheckpointRemoteState::Uploading { .. }
-                            | CheckpointRemoteState::LocalOnly { .. }
-                    )
-                {
-                    return Ok(Some(cp.clone()));
+                match mabox_core::fsm::checkpoint::evaluate_checkpoint_durability_transition(
+                    cp.status.as_fsm_status(),
+                    cp.durable_unix_ms.is_some(),
+                    event.remote_state.as_fsm_kind(),
+                ) {
+                    Err(mabox_core::fsm::checkpoint::CheckpointFsmError::DeletingBlocksDurabilityUpdate) => {
+                        return Err(ControlError::InvalidNodeState(format!(
+                            "cannot update durability for deleting checkpoint {}/{}/{}",
+                            cp.tenant, cp.sandbox, cp.checkpoint_id
+                        )));
+                    }
+                    Err(_) => {
+                        return Err(ControlError::InvalidNodeState(format!(
+                            "invalid durability transition for checkpoint {}/{}/{}",
+                            cp.tenant, cp.sandbox, cp.checkpoint_id
+                        )));
+                    }
+                    Ok(mabox_core::fsm::checkpoint::DurabilityTransition::IgnoreMonotonicRegression) => {
+                        return Ok(Some(cp.clone()));
+                    }
+                    Ok(mabox_core::fsm::checkpoint::DurabilityTransition::Apply) => {}
                 }
                 cp.remote_state = event.remote_state.clone();
                 match &event.remote_state {
@@ -11332,8 +11502,28 @@ impl<S: ControlStore> ControlPlane<S> {
                 // existing checkpoint records; never fabricate a blank-tenant entry.
                 return Ok(None);
             } else {
-                // Handle rare race where fast background upload completes and reports
-                // durability before the node's Paused event creates the record.
+                // Never resurrect an already-deleted or unknown checkpoint; only allow
+                // creating a record during the narrow race where a fast background upload
+                // completes before an in-flight Pause/Snapshot event arrives.
+                let has_inflight_snapshot = state.operations.iter().any(|op| {
+                    op.tenant == event.tenant
+                        && op.sandbox == event.source_sandbox
+                        && matches!(op.phase, OperationPhase::Pending | OperationPhase::Running)
+                        && matches!(op.kind, OperationKind::Pause | OperationKind::Snapshot)
+                });
+                let already_deleted = state.audit_events.iter().any(|audit| {
+                    audit.tenant == event.tenant
+                        && audit.sandbox == event.source_sandbox
+                        && audit.action == "checkpoint.deleted"
+                        && audit
+                            .details
+                            .get("checkpoint_id")
+                            .and_then(serde_json::Value::as_str)
+                            == Some(event.checkpoint_id.as_str())
+                });
+                if !has_inflight_snapshot || already_deleted {
+                    return Ok(None);
+                }
                 let pool = state
                     .sandboxes
                     .iter()
@@ -11622,7 +11812,7 @@ impl<S: ControlStore> ControlPlane<S> {
             if sandbox.assigned_node.is_some()
                 && matches!(
                     sandbox.observed,
-                    SandboxState::Running | SandboxState::Paused
+                    SandboxState::Running | SandboxState::Paused | SandboxState::Dormant
                 )
             {
                 match self.destroy(&sandbox.key, sandbox.revision, idempotency_key) {
@@ -11954,10 +12144,7 @@ impl<S: ControlStore> ControlPlane<S> {
                 .iter()
                 .filter(|sb| {
                     sb.assigned_node.as_deref() == Some(node.as_str())
-                        && matches!(
-                            sb.observed,
-                            SandboxStateWire::Creating | SandboxStateWire::Running
-                        )
+                        && sandbox_blocks_node_drain(sb)
                 })
                 .count();
             let effective_state =
@@ -12017,6 +12204,7 @@ impl<S: ControlStore> ControlPlane<S> {
     ///
     /// Returns [`ControlError::NotFound`] if the sandbox does not exist or
     /// [`ControlError::StaleFence`] if `(generation, fence_token)` does not match.
+    #[allow(clippy::too_many_lines)]
     pub fn apply_emergency_checkpoint(
         &mut self,
         report: &EmergencyCheckpointReport,
@@ -12035,17 +12223,41 @@ impl<S: ControlStore> ControlPlane<S> {
             else {
                 return Err(ControlError::NotFound(key.clone()));
             };
-            if sb.runtime_generation != report.generation || sb.fence_token != report.fence_token {
-                return Err(ControlError::StaleFence {
-                    expected_generation: sb.runtime_generation,
-                    expected_fence: sb.fence_token,
-                });
-            }
+            let next_fence = match mabox_core::fsm::sandbox::validate_emergency_checkpoint(
+                sb.observed.into(),
+                sb.assigned_node.as_deref(),
+                &report.node_id,
+                mabox_core::fsm::FenceStamp::new(sb.runtime_generation, sb.fence_token),
+                mabox_core::fsm::FenceStamp::new(report.generation, report.fence_token),
+            ) {
+                Ok(bumped) => bumped,
+                Err(mabox_core::fsm::sandbox::SandboxFsmError::StaleFence { expected, .. }) => {
+                    return Err(ControlError::StaleFence {
+                        expected_generation: expected.generation,
+                        expected_fence: expected.fence_token,
+                    });
+                }
+                Err(mabox_core::fsm::sandbox::SandboxFsmError::WrongOwnerNode) => {
+                    return Err(ControlError::InvalidNodeState(format!(
+                        "emergency checkpoint node {:?} does not own sandbox {}",
+                        report.node_id, key.sandbox
+                    )));
+                }
+                Err(_) => {
+                    return Err(ControlError::InvalidNodeState(format!(
+                        "cannot emergency-checkpoint terminal sandbox in state {:?}",
+                        sb.observed
+                    )));
+                }
+            };
             sb.desired = DesiredState::Paused;
             sb.observed = SandboxStateWire::Paused;
             sb.checkpoint = Some(report.checkpoint.clone());
             sb.assigned_node = None;
             sb.pending_assignment = false;
+            // Bump fence_token when releasing node ownership so delayed events from
+            // the preempted node cannot mutate the sandbox after handoff.
+            sb.fence_token = next_fence.fence_token;
             if let Some(compat) = report.compat_class_id.as_deref().filter(|s| !s.is_empty()) {
                 sb.policy.required_compat_class = Some(compat.to_owned());
             }
@@ -12057,6 +12269,16 @@ impl<S: ControlStore> ControlPlane<S> {
                 .clone()
                 .or_else(|| sb.policy.required_compat_class.clone());
             let public = sb.to_public()?;
+            for op in &mut state.operations {
+                if op.tenant == key.tenant
+                    && op.sandbox == key.sandbox.as_str()
+                    && matches!(op.phase, OperationPhase::Pending | OperationPhase::Running)
+                {
+                    op.phase = OperationPhase::Failed;
+                    op.error = Some("sandbox preempted via emergency checkpoint".into());
+                }
+            }
+            let durable_unix_ms = (!report.local_only_peer_handoff).then_some(report.at_unix_ms);
             let remote_state = if report.local_only_peer_handoff {
                 CheckpointRemoteState::LocalOnly {
                     owner_node_id: report.node_id.clone(),
@@ -12074,6 +12296,7 @@ impl<S: ControlStore> ControlPlane<S> {
                 existing.deleted_unix_ms = None;
                 existing.error = None;
                 existing.remote_state = remote_state;
+                existing.durable_unix_ms = durable_unix_ms;
                 existing.node_id = Some(report.node_id.clone());
             } else {
                 state.checkpoints.push(CheckpointRecord {
@@ -12089,7 +12312,7 @@ impl<S: ControlStore> ControlPlane<S> {
                     deleted_unix_ms: None,
                     error: None,
                     remote_state,
-                    durable_unix_ms: None,
+                    durable_unix_ms,
                 });
             }
             state.next_sequence = state.next_sequence.saturating_add(1);
@@ -12308,6 +12531,14 @@ impl<S: ControlStore> ControlPlane<S> {
                     rollout.rollout_id
                 )));
             };
+            if existing.status.is_terminal() && rollout.status != existing.status {
+                return Err(ControlError::InvalidSpec(format!(
+                    "cannot transition terminal rollout {:?} from {} to {}",
+                    rollout.rollout_id,
+                    existing.status.as_str(),
+                    rollout.status.as_str()
+                )));
+            }
             *existing = rollout.clone();
             let action = if rollout.status == RolloutStatus::RolledBack {
                 "rollout.rolled_back"
@@ -12491,9 +12722,12 @@ impl<S: ControlStore> ControlPlane<S> {
         release_lease: bool,
     ) -> Result<(), ControlError> {
         self.mutate(|state| {
-            if state.autoscaler.lease_holder == holder {
+            if state.autoscaler.lease_holder == holder
+                && (release_lease || state.autoscaler.lease_expires_at_unix_ms > 0)
+            {
                 state.autoscaler.idle_since_ms = idle_since_ms.clone();
                 if release_lease {
+                    state.autoscaler.lease_holder.clear();
                     state.autoscaler.lease_expires_at_unix_ms = 0;
                 }
             }
@@ -12523,6 +12757,7 @@ impl<S: ControlStore> ControlPlane<S> {
         Ok(count)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn expire_unassigned_sandbox(
         &mut self,
         key: &SandboxKey,
@@ -12880,6 +13115,80 @@ fn find_sandbox_mut<'a>(
         .ok_or_else(|| ControlError::NotFound(key.clone()))
 }
 
+pub(crate) const fn is_assignable_sandbox_state(observed: SandboxStateWire) -> bool {
+    !matches!(
+        observed,
+        SandboxStateWire::Running | SandboxStateWire::Stopping | SandboxStateWire::Stopped
+    )
+}
+
+pub(crate) fn validate_node_event_transition(
+    prev: SandboxStateWire,
+    next: SandboxStateWire,
+) -> Result<(), ControlError> {
+    match (prev, next) {
+        (SandboxStateWire::Paused, SandboxStateWire::Dormant) => {
+            Err(ControlError::InvalidNodeState(
+                "cannot transition directly from Paused to Dormant; resume or discard memory checkpoint first"
+                    .into(),
+            ))
+        }
+        (SandboxStateWire::Stopped, other) if other != SandboxStateWire::Stopped => {
+            Err(ControlError::InvalidNodeState(format!(
+                "cannot transition terminal Stopped sandbox to {other:?}"
+            )))
+        }
+        (SandboxStateWire::Failed, other)
+            if !matches!(
+                other,
+                SandboxStateWire::Stopping | SandboxStateWire::Stopped | SandboxStateWire::Failed
+            ) =>
+        {
+            Err(ControlError::InvalidNodeState(format!(
+                "cannot transition Failed sandbox directly to {other:?}; assign/restore or destroy first"
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
+pub(crate) const fn sandbox_blocks_node_drain(sandbox: &PersistedSandbox) -> bool {
+    matches!(
+        sandbox.observed,
+        SandboxStateWire::Creating
+            | SandboxStateWire::Running
+            | SandboxStateWire::Stopping
+            | SandboxStateWire::Dormant
+    ) || (matches!(sandbox.observed, SandboxStateWire::Paused) && sandbox.checkpoint.is_none())
+}
+
+pub(crate) const fn is_lifecycle_command_op(kind: OperationKind) -> bool {
+    matches!(
+        kind,
+        OperationKind::Pause
+            | OperationKind::Snapshot
+            | OperationKind::Resume
+            | OperationKind::Destroy
+    )
+}
+
+fn fail_building_templates_for_node(
+    templates: &mut [TemplateRecord],
+    node_id: &str,
+    reason: &str,
+    at_unix_ms: u64,
+) {
+    for template in templates {
+        if template.status == TemplateStatus::Building
+            && template.assigned_builder_node.as_deref() == Some(node_id)
+        {
+            template.status = TemplateStatus::Failed;
+            template.error = Some(reason.to_owned());
+            template.updated_unix_ms = at_unix_ms;
+        }
+    }
+}
+
 fn command_is_valid_for_state(command: &NodeCommandKind, observed: SandboxStateWire) -> bool {
     match command {
         NodeCommandKind::Pause | NodeCommandKind::Snapshot { .. } => {
@@ -12894,7 +13203,10 @@ fn command_is_valid_for_state(command: &NodeCommandKind, observed: SandboxStateW
         NodeCommandKind::Destroy => {
             matches!(
                 observed,
-                SandboxStateWire::Running | SandboxStateWire::Paused | SandboxStateWire::Dormant
+                SandboxStateWire::Running
+                    | SandboxStateWire::Paused
+                    | SandboxStateWire::Dormant
+                    | SandboxStateWire::Failed
             )
         }
         NodeCommandKind::Start | NodeCommandKind::Restore { .. } => {
@@ -17809,5 +18121,454 @@ mod tests {
         });
         assert_eq!(defrag_plans.len(), 1);
         assert_eq!(defrag_plans[0].sandbox, "sb-durable");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn lifecycle_fencing_rejects_terminal_assign_renew_stale_exec_and_conflicting_commands() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        let node_a = NodeId::new("node-a").expect("node-a");
+        let node_b = NodeId::new("node-b").expect("node-b");
+        plane
+            .heartbeat(node_a.clone(), 8, 16_384, 1_000)
+            .expect("hb a");
+        plane
+            .heartbeat(node_b.clone(), 8, 16_384, 1_000)
+            .expect("hb b");
+        plane
+            .set_node_lifecycle_state(
+                &node_b,
+                NodeLifecycleState::Draining,
+                Some("maintenance".into()),
+                None,
+                1_050,
+            )
+            .expect("drain empty node-b -> drained");
+
+        let sb_key = key("t1", "sb-fence-1");
+        let created = plane
+            .create(CreateRequest {
+                key: sb_key.clone(),
+                spec: spec(),
+                idempotency_key: IdempotencyKey::new("c-fence-1").expect("k"),
+                now_unix_ms: 1_100,
+            })
+            .expect("create");
+
+        // Drained node must reject sandbox assignment.
+        assert!(matches!(
+            plane.assign_node(
+                &sb_key,
+                &node_b,
+                created.sandbox.revision,
+                IdempotencyKey::new("a-drained").expect("k"),
+            ),
+            Err(ControlError::InvalidNodeState(_))
+        ));
+
+        let assign = plane
+            .assign_node(
+                &sb_key,
+                &node_a,
+                created.sandbox.revision,
+                IdempotencyKey::new("a-ok").expect("k"),
+            )
+            .expect("assign a");
+        let running = plane
+            .apply_node_event_at(
+                &sb_key,
+                NodeEvent {
+                    operation_id: assign.operation_id,
+                    sandbox: "sb-fence-1".into(),
+                    generation: assign.generation,
+                    fence_token: assign.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                },
+                1_200,
+            )
+            .expect("running");
+
+        // Assigning an already-Running sandbox must fail closed.
+        assert!(matches!(
+            plane.assign_node(
+                &sb_key,
+                &node_a,
+                running.revision,
+                IdempotencyKey::new("a-split").expect("k"),
+            ),
+            Err(ControlError::InvalidNodeState(_))
+        ));
+
+        // Heartbeat recent_activity from non-owner node-b must NOT bump last_activity.
+        plane
+            .heartbeat_with_metrics(
+                node_b.clone(),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 16_384,
+                    recent_activity_sandboxes: vec!["sb-fence-1".to_owned()],
+                    ..NodeHeartbeatMetrics::default()
+                },
+                5_000,
+            )
+            .expect("hb non-owner");
+        assert_eq!(plane.get(&sb_key).expect("sb").last_activity_unix_ms, 1_100);
+
+        // Concurrent conflicting lifecycle command while Pause is Running must fail.
+        let pause_op = plane
+            .pause(
+                &sb_key,
+                running.revision,
+                IdempotencyKey::new("p-1").expect("k"),
+                "cp-1",
+            )
+            .expect("pause");
+        assert!(matches!(
+            plane.destroy(
+                &sb_key,
+                pause_op.sandbox.revision,
+                IdempotencyKey::new("d-conflict").expect("k"),
+            ),
+            Err(ControlError::InvalidNodeState(_))
+        ));
+        let paused = plane
+            .apply_node_event_at(
+                &sb_key,
+                NodeEvent {
+                    operation_id: pause_op.operation_id,
+                    sandbox: "sb-fence-1".into(),
+                    generation: pause_op.operation.generation,
+                    fence_token: pause_op.operation.fence_token,
+                    observed: SandboxStateWire::Paused,
+                    checkpoint: Some(CheckpointRef {
+                        source_sandbox: "sb-fence-1".into(),
+                        checkpoint_id: "cp-1".into(),
+                    }),
+                    error: None,
+                },
+                1_300,
+            )
+            .expect("paused");
+        let resume_op = plane
+            .resume(
+                &sb_key,
+                paused.revision,
+                IdempotencyKey::new("r-1").expect("k"),
+            )
+            .expect("resume");
+        let resumed = plane
+            .apply_node_event_at(
+                &sb_key,
+                NodeEvent {
+                    operation_id: resume_op.operation_id,
+                    sandbox: "sb-fence-1".into(),
+                    generation: resume_op.operation.generation,
+                    fence_token: resume_op.operation.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                },
+                1_400,
+            )
+            .expect("resumed");
+
+        // Start an Exec, crash node-a, verify delayed exec result CANNOT resurrect Failed op.
+        let exec_op = plane
+            .exec(
+                &sb_key,
+                resumed.revision,
+                IdempotencyKey::new("exec-1").expect("k"),
+                ExecRequest {
+                    request_id: 1,
+                    program: "echo".into(),
+                    args: vec!["hi".into()],
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(5_000),
+                },
+            )
+            .expect("exec");
+        plane
+            .reconcile_node_restart_at(&node_a, 1_500)
+            .expect("restart");
+        assert!(matches!(
+            plane.apply_node_exec_result(
+                &sb_key,
+                NodeExecResult {
+                    operation_id: exec_op.operation_id,
+                    sandbox: "sb-fence-1".into(),
+                    generation: exec_op.operation.generation,
+                    fence_token: exec_op.operation.fence_token,
+                    request_id: 1,
+                    stdout: b"hi".to_vec(),
+                    stderr: Vec::new(),
+                    exit_code: 0,
+                    error: None,
+                },
+            ),
+            Err(ControlError::InvalidNodeState(_))
+        ));
+
+        // Terminal Failed sandbox must reject lease renewal.
+        let failed_sb = plane.get(&sb_key).expect("failed sb");
+        assert_eq!(failed_sb.observed, SandboxState::Failed);
+        assert!(matches!(
+            plane.renew_lease(&sb_key, failed_sb.revision, 10_000, 1_600),
+            Err(ControlError::InvalidNodeState(_))
+        ));
+    }
+
+    #[test]
+    fn fork_rejects_cross_tenant_and_succeeds_within_same_tenant() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        let node = NodeId::new("node-fork").expect("node");
+        plane.heartbeat(node.clone(), 8, 16_384, 1_000).expect("hb");
+        let parent_key = key("t1", "sb-parent-fork");
+        let created = plane
+            .create_with_policy(
+                CreateRequest {
+                    key: parent_key.clone(),
+                    spec: spec(),
+                    idempotency_key: IdempotencyKey::new("c-parent").expect("k"),
+                    now_unix_ms: 1_000,
+                },
+                SandboxPolicy::default(),
+            )
+            .expect("create");
+        let assign = plane
+            .assign_node(
+                &parent_key,
+                &node,
+                created.sandbox.revision,
+                IdempotencyKey::new("a-parent").expect("k"),
+            )
+            .expect("assign");
+        let paused = plane
+            .apply_node_event_at(
+                &parent_key,
+                NodeEvent {
+                    operation_id: assign.operation_id,
+                    sandbox: "sb-parent-fork".into(),
+                    generation: assign.generation,
+                    fence_token: assign.fence_token,
+                    observed: SandboxStateWire::Paused,
+                    checkpoint: Some(CheckpointRef {
+                        source_sandbox: "sb-parent-fork".into(),
+                        checkpoint_id: "cp-v1".into(),
+                    }),
+                    error: None,
+                },
+                1_100,
+            )
+            .expect("paused");
+        assert_eq!(paused.observed, SandboxState::Paused);
+
+        // Cross-tenant fork into an unused sandbox name must fail closed.
+        let cross_err = plane.fork(
+            &parent_key,
+            key("t2", "sb-child-other-tenant"),
+            IdempotencyKey::new("f-cross").expect("k"),
+            1_200,
+        );
+        assert!(matches!(cross_err, Err(ControlError::InvalidNodeState(_))));
+
+        // Same-tenant fork succeeds cleanly.
+        let forked = plane
+            .fork(
+                &parent_key,
+                key("t1", "sb-child-same-tenant"),
+                IdempotencyKey::new("f-same").expect("k"),
+                1_250,
+            )
+            .expect("same-tenant fork");
+        assert_eq!(forked.sandbox.key.sandbox.as_str(), "sb-child-same-tenant");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn checkpoint_volume_emergency_autoscaler_and_rollout_guards_hold() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        let node_a = NodeId::new("node-a").expect("node-a");
+        let node_b = NodeId::new("node-b").expect("node-b");
+        plane
+            .heartbeat(node_a.clone(), 8, 16_384, 1_000)
+            .expect("hb a");
+        plane
+            .heartbeat(node_b.clone(), 8, 16_384, 1_000)
+            .expect("hb b");
+
+        // 1. Autoscaler lease release clears holder and rejects stale-holder ABA commits.
+        assert!(
+            plane
+                .try_acquire_autoscaler_lease("holder-1", 1_000, 30_000)
+                .expect("acquire")
+                .is_some()
+        );
+        let mut idle_a = BTreeMap::new();
+        idle_a.insert("node-a".to_owned(), 1_000);
+        plane
+            .commit_autoscaler_state("holder-1", &idle_a, true)
+            .expect("release");
+        let state_after_release = plane.state().expect("state");
+        assert_eq!(state_after_release.autoscaler.lease_holder, "");
+        assert_eq!(state_after_release.autoscaler.lease_expires_at_unix_ms, 0);
+        let mut stale_idle = BTreeMap::new();
+        stale_idle.insert("node-stale".to_owned(), 9_999);
+        plane
+            .commit_autoscaler_state("holder-1", &stale_idle, false)
+            .expect("stale commit ignored");
+        assert_eq!(
+            plane.state().expect("state").autoscaler.idle_since_ms,
+            idle_a
+        );
+
+        // 2. Rollout terminal status immutability.
+        let manifest = ReleaseManifest {
+            release_id: "v2".to_owned(),
+            created_unix_ms: 1_000,
+            git_sha: "abc".to_owned(),
+            schema_version: CURRENT_SCHEMA_VERSION,
+            min_protocol_version: 1,
+            max_protocol_version: 2,
+            artifacts: ReleaseArtifacts::default(),
+            images: ReleaseImages::default(),
+            runtime_compat: ReleaseCompatSpec::default(),
+            notes: None,
+        };
+        plane.register_release(&manifest).expect("register release");
+        let mut rollout = RolloutRecord {
+            rollout_id: "ro-1".to_owned(),
+            pool: "default".to_owned(),
+            from_release_id: "v1".to_owned(),
+            target_release_id: "v2".to_owned(),
+            requested_strategy: RolloutStrategy::SurgeAndDrain,
+            effective_strategy: RolloutStrategy::SurgeAndDrain,
+            phase: RolloutPhase::WorkerWaves,
+            status: RolloutStatus::Running,
+            waves: RolloutRecord::default_waves(0),
+            current_wave_index: 0,
+            slo_guardrails: SloGuardrails::default(),
+            auto_promote: true,
+            auto_rollback: true,
+            max_surge: 1,
+            drain_deadline_ms: 60_000,
+            last_slo_report: None,
+            rollback_reason: None,
+            created_unix_ms: 1_000,
+            updated_unix_ms: 1_000,
+            completed_unix_ms: None,
+        };
+        plane.create_rollout(&rollout).expect("create rollout");
+        rollout.status = RolloutStatus::Succeeded;
+        rollout.updated_unix_ms = 2_000;
+        plane.update_rollout(&rollout).expect("complete rollout");
+        rollout.status = RolloutStatus::Running;
+        rollout.updated_unix_ms = 3_000;
+        assert!(matches!(
+            plane.update_rollout(&rollout),
+            Err(ControlError::InvalidSpec(_))
+        ));
+
+        // 4. Emergency checkpoint ownership + fence bump + checkpoint durability guards.
+        let sb_key = key("t1", "sb-emg");
+        let created = plane
+            .create(CreateRequest {
+                key: sb_key.clone(),
+                spec: spec(),
+                idempotency_key: IdempotencyKey::new("c-emg").expect("k"),
+                now_unix_ms: 1_000,
+            })
+            .expect("create");
+        let assign = plane
+            .assign_node(
+                &sb_key,
+                &node_a,
+                created.sandbox.revision,
+                IdempotencyKey::new("a-emg").expect("k"),
+            )
+            .expect("assign");
+        plane
+            .apply_node_event_at(
+                &sb_key,
+                NodeEvent {
+                    operation_id: assign.operation_id,
+                    sandbox: "sb-emg".into(),
+                    generation: assign.generation,
+                    fence_token: assign.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                },
+                1_100,
+            )
+            .expect("running");
+        // Non-owner node-b cannot emergency-checkpoint node-a's sandbox.
+        assert!(matches!(
+            plane.apply_emergency_checkpoint(&EmergencyCheckpointReport {
+                tenant: "t1".into(),
+                sandbox: "sb-emg".into(),
+                node_id: "node-b".into(),
+                generation: assign.generation,
+                fence_token: assign.fence_token,
+                checkpoint: CheckpointRef {
+                    source_sandbox: "sb-emg".into(),
+                    checkpoint_id: "cp-emg-1".into(),
+                },
+                compat_class_id: None,
+                local_only_peer_handoff: false,
+                at_unix_ms: 1_200,
+            }),
+            Err(ControlError::InvalidNodeState(_))
+        ));
+        let emg = plane
+            .apply_emergency_checkpoint(&EmergencyCheckpointReport {
+                tenant: "t1".into(),
+                sandbox: "sb-emg".into(),
+                node_id: "node-a".into(),
+                generation: assign.generation,
+                fence_token: assign.fence_token,
+                checkpoint: CheckpointRef {
+                    source_sandbox: "sb-emg".into(),
+                    checkpoint_id: "cp-emg-1".into(),
+                },
+                compat_class_id: None,
+                local_only_peer_handoff: false,
+                at_unix_ms: 1_200,
+            })
+            .expect("emergency checkpoint");
+        assert_eq!(emg.fence_token, assign.fence_token + 1);
+        assert!(emg.assigned_node.is_none());
+
+        // Confirmed Durable checkpoint cannot be regressed by Failed durability event,
+        // and Active checkpoint cannot be finalized as deleted.
+        let no_regress = plane
+            .apply_checkpoint_durability_event(&CheckpointDurabilityEvent {
+                tenant: "t1".into(),
+                source_sandbox: "sb-emg".into(),
+                checkpoint_id: "cp-emg-1".into(),
+                node_id: "node-a".into(),
+                remote_state: CheckpointRemoteState::Failed {
+                    reason: "late error".into(),
+                },
+                at_unix_ms: 1_300,
+            })
+            .expect("durable stays durable")
+            .expect("cp");
+        assert_eq!(no_regress.remote_state, CheckpointRemoteState::Durable);
+        assert!(matches!(
+            plane.apply_checkpoint_delete_event(&CheckpointDeleteEvent {
+                tenant: "t1".into(),
+                source_sandbox: "sb-emg".into(),
+                checkpoint_id: "cp-emg-1".into(),
+                node_id: "node-a".into(),
+                deleted: true,
+                gc_deleted_blobs: Some(0),
+                error: None,
+                at_unix_ms: 1_400,
+            }),
+            Err(ControlError::InvalidNodeState(_))
+        ));
     }
 }

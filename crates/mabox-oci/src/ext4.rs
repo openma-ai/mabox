@@ -4,8 +4,11 @@ use std::env;
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::OciError;
+
+static EXT4_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const MIB: u64 = 1024 * 1024;
 const DEFAULT_MIN_SIZE_MIB: u32 = 256;
@@ -140,6 +143,7 @@ pub fn compute_ext4_size_mib(content_bytes: u64, options: &Ext4PackOptions) -> u
 ///
 /// Returns [`OciError::Ext4Pack`] when `mke2fs` is unavailable or exits with a
 /// non-zero status.
+#[allow(clippy::too_many_lines)]
 pub fn pack_ext4_rootfs(
     rootfs_dir: &Path,
     output_ext4: &Path,
@@ -158,7 +162,7 @@ pub fn pack_ext4_rootfs(
     if let Some(parent) = output_ext4.parent() {
         fs::create_dir_all(parent)?;
     }
-    let temp_path = output_ext4.with_extension("ext4.tmp");
+    let temp_path = unique_ext4_temp_path(output_ext4);
     let _ = fs::remove_file(&temp_path);
 
     if let Some(custom) = env::var_os("MABOX_EXT4_PACKER").filter(|v| !v.is_empty()) {
@@ -168,6 +172,7 @@ pub fn pack_ext4_rootfs(
             .arg(size_mib.to_string())
             .output()
             .map_err(|err| {
+                let _ = fs::remove_file(&temp_path);
                 OciError::Ext4Pack(format!(
                     "failed to invoke MABOX_EXT4_PACKER {}: {err}",
                     Path::new(&custom).display()
@@ -247,6 +252,18 @@ pub fn pack_ext4_rootfs(
     })
 }
 
+fn unique_ext4_temp_path(output_ext4: &Path) -> PathBuf {
+    let seq = EXT4_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = output_ext4.file_name().map_or_else(
+        || "rootfs".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    output_ext4.with_file_name(format!(
+        ".{file_name}.{}.{seq}.ext4.tmp",
+        std::process::id()
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,5 +279,15 @@ mod tests {
             ..Ext4PackOptions::default()
         };
         assert_eq!(compute_ext4_size_mib(10 * MIB, &explicit), 2048);
+    }
+
+    #[test]
+    fn unique_ext4_temp_paths_do_not_collide() {
+        let target = Path::new("/tmp/mabox-rootfs/rootfs.ext4");
+        let a = unique_ext4_temp_path(target);
+        let b = unique_ext4_temp_path(target);
+        assert_ne!(a, b);
+        assert_eq!(a.parent(), target.parent());
+        assert_eq!(b.parent(), target.parent());
     }
 }

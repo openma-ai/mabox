@@ -23,7 +23,7 @@ use papaya::HashMap as ConcurrentHashMap;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::{Notify, broadcast, mpsc, watch};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio::time::timeout;
 
 #[cfg(unix)]
@@ -36,7 +36,7 @@ use crate::{MULTIPLEXED_INGRESS_VSOCK_PORT, ProxyError};
 /// `mabox-guest-agent` RPC listener (`virtio-vsock` port 1024) rather than a
 /// guest TCP service port (`vsock:1026`). Preview ingress parsers strictly reject
 /// port `0`, ensuring browser preview traffic can never reach the guest agent.
-pub const GUEST_AGENT_MUX_PORT: u16 = 0;
+pub const GUEST_AGENT_MUX_PORT: u16 = mabox_core::fsm::tunnel::RESERVED_GUEST_AGENT_MUX_PORT;
 
 /// Maximum payload per `MaboxMux` frame (64 KiB) to prevent `HoL` blocking across
 /// interleaved VNC/WebSocket/HTTP streams.
@@ -227,11 +227,19 @@ impl StreamSlot {
     }
 
     fn replenish_recv_credit(&self, delta: u32) {
-        self.recv_window.fetch_add(delta, Ordering::AcqRel);
+        let _ = self
+            .recv_window
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_add(delta))
+            });
     }
 
     fn add_credit(&self, delta: u32) {
-        self.send_window.fetch_add(delta, Ordering::AcqRel);
+        let _ = self
+            .send_window
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_add(delta))
+            });
         self.window_notify.notify_waiters();
     }
 
@@ -363,6 +371,36 @@ fn spawn_stream_pumps(
     ));
 }
 
+async fn wait_slot_closed(slot: &StreamSlot) {
+    loop {
+        if slot.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let notified = slot.window_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if slot.closed.load(Ordering::Acquire) {
+            return;
+        }
+        notified.await;
+    }
+}
+
+async fn wait_flag_false(flag: &AtomicBool, notify: &Notify) {
+    loop {
+        if !flag.load(Ordering::Acquire) {
+            return;
+        }
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !flag.load(Ordering::Acquire) {
+            return;
+        }
+        notified.await;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_inbound_stream_pump(
     stream_id: u32,
@@ -375,7 +413,18 @@ async fn run_inbound_stream_pump(
     inbound_tracker: Option<Arc<SandboxStreamTracker>>,
 ) {
     let mut unacked: u32 = 0;
-    while let Some(event) = inbound_rx.recv().await {
+    loop {
+        if inbound_slot.closed.load(Ordering::Acquire) {
+            break;
+        }
+        let maybe_event = tokio::select! {
+            biased;
+            () = wait_slot_closed(&inbound_slot) => None,
+            ev = inbound_rx.recv() => ev,
+        };
+        let Some(event) = maybe_event else {
+            break;
+        };
         match event {
             InboundEvent::Data(data) => {
                 if !data.is_empty()
@@ -384,28 +433,42 @@ async fn run_inbound_stream_pump(
                     tracker.touch(unix_now_ms());
                 }
                 let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
-                if mux_write.write_all(&data).await.is_err() {
-                    let _ = inbound_out_tx
-                        .send(MuxFrame {
+                let write_outcome = tokio::select! {
+                    biased;
+                    () = wait_slot_closed(&inbound_slot) => Err(true),
+                    res = mux_write.write_all(&data) => res.map_err(|_| false),
+                };
+                match write_outcome {
+                    Ok(()) => {}
+                    Err(true) => break,
+                    Err(false) => {
+                        inbound_slot.closed.store(true, Ordering::Release);
+                        inbound_slot.window_notify.notify_waiters();
+                        let _ = inbound_out_tx.try_send(MuxFrame {
                             frame_type: FRAME_RST,
                             stream_id,
                             payload: Bytes::new(),
-                        })
-                        .await;
-                    break;
+                        });
+                        break;
+                    }
                 }
                 unacked = unacked.saturating_add(len);
                 if unacked >= WINDOW_UPDATE_THRESHOLD {
                     let credit = unacked;
                     unacked = 0;
                     inbound_slot.replenish_recv_credit(credit);
-                    let _ = inbound_out_tx
-                        .send(MuxFrame {
+                    let send_res = tokio::select! {
+                        biased;
+                        () = wait_slot_closed(&inbound_slot) => false,
+                        res = inbound_out_tx.send(MuxFrame {
                             frame_type: FRAME_WINDOW_UPDATE,
                             stream_id,
                             payload: Bytes::copy_from_slice(&credit.to_be_bytes()),
-                        })
-                        .await;
+                        }) => res.is_ok(),
+                    };
+                    if !send_res {
+                        break;
+                    }
                 }
             }
             InboundEvent::Fin => {
@@ -427,6 +490,7 @@ async fn run_inbound_stream_pump(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn run_outbound_stream_pump(
     stream_id: u32,
     slot: Arc<StreamSlot>,
@@ -476,13 +540,13 @@ async fn run_outbound_stream_pump(
                 n
             }
             Err(_) => {
-                let _ = outbound_tx
-                    .send(MuxFrame {
-                        frame_type: FRAME_RST,
-                        stream_id,
-                        payload: Bytes::new(),
-                    })
-                    .await;
+                slot.closed.store(true, Ordering::Release);
+                slot.window_notify.notify_waiters();
+                let _ = outbound_tx.try_send(MuxFrame {
+                    frame_type: FRAME_RST,
+                    stream_id,
+                    payload: Bytes::new(),
+                });
                 break;
             }
         };
@@ -517,6 +581,7 @@ async fn run_outbound_stream_pump(
                 .is_err()
             {
                 slot.closed.store(true, Ordering::Release);
+                slot.window_notify.notify_waiters();
                 break;
             }
         }
@@ -529,6 +594,35 @@ async fn run_outbound_stream_pump(
     }
 }
 
+struct PendingOpenGuard {
+    stream_id: u32,
+    streams: Arc<ConcurrentHashMap<u32, Arc<StreamSlot>>>,
+    pending_opens: Arc<ConcurrentHashMap<u32, watch::Sender<OpenReply>>>,
+    outbound_tx: mpsc::Sender<MuxFrame>,
+    send_rst_on_drop: bool,
+    armed: bool,
+}
+
+impl Drop for PendingOpenGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.pending_opens.pin().remove(&self.stream_id);
+        if let Some(slot) = self.streams.pin().remove(&self.stream_id) {
+            slot.closed.store(true, Ordering::Release);
+            slot.window_notify.notify_waiters();
+        }
+        if self.send_rst_on_drop {
+            let _ = self.outbound_tx.try_send(MuxFrame {
+                frame_type: FRAME_RST,
+                stream_id: self.stream_id,
+                payload: Bytes::new(),
+            });
+        }
+    }
+}
+
 /// Active edge-side multiplexed session to one authenticated worker node.
 pub struct EdgeNodeSession {
     node_id: String,
@@ -538,10 +632,15 @@ pub struct EdgeNodeSession {
     streams: Arc<ConcurrentHashMap<u32, Arc<StreamSlot>>>,
     pending_opens: Arc<ConcurrentHashMap<u32, watch::Sender<OpenReply>>>,
     alive: Arc<AtomicBool>,
+    close_notify: Arc<Notify>,
     streams_opened_total: AtomicU64,
 }
 
 impl EdgeNodeSession {
+    fn close(&self) {
+        self.alive.store(false, Ordering::Release);
+        self.close_notify.notify_waiters();
+    }
     /// Returns the authenticated worker node ID.
     #[must_use]
     pub fn node_id(&self) -> &str {
@@ -639,6 +738,7 @@ impl EdgeNodeSession {
             .await
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn open_raw_stream(
         &self,
         sandbox_id: &str,
@@ -652,13 +752,41 @@ impl EdgeNodeSession {
                 self.node_id
             )));
         }
-        let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
         let slot = Arc::new(StreamSlot::new(inbound_tx));
-        self.streams.pin().insert(stream_id, Arc::clone(&slot));
+        let stream_id = {
+            let streams_guard = self.streams.pin();
+            let pending_guard = self.pending_opens.pin();
+            let mut allocated = None;
+            for _ in 0..65_536 {
+                let candidate = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+                if candidate == 0 || pending_guard.contains_key(&candidate) {
+                    continue;
+                }
+                if streams_guard
+                    .try_insert(candidate, Arc::clone(&slot))
+                    .is_ok()
+                {
+                    allocated = Some(candidate);
+                    break;
+                }
+            }
+            allocated.ok_or_else(|| {
+                ProxyError::Runtime("exhausted available mux stream IDs".to_owned())
+            })?
+        };
 
         let (reply_tx, mut reply_rx) = watch::channel(OpenReply::Pending);
         self.pending_opens.pin().insert(stream_id, reply_tx);
+
+        let mut guard = PendingOpenGuard {
+            stream_id,
+            streams: Arc::clone(&self.streams),
+            pending_opens: Arc::clone(&self.pending_opens),
+            outbound_tx: self.outbound_tx.clone(),
+            send_rst_on_drop: false,
+            armed: true,
+        };
 
         let payload = serde_json::to_vec(&OpenPayload {
             sandbox_id: sandbox_id.to_owned(),
@@ -678,10 +806,11 @@ impl EdgeNodeSession {
             .await
             .is_err()
         {
-            self.pending_opens.pin().remove(&stream_id);
-            self.streams.pin().remove(&stream_id);
             return Err(ProxyError::Runtime("tunnel writer closed".to_owned()));
         }
+        // FRAME_OPEN has been queued; if this future is cancelled or times out before
+        // OpenOk/OpenErr, Drop must send FRAME_RST so the worker aborts its dial/stream.
+        guard.send_rst_on_drop = true;
 
         let Ok(reply) = timeout(STREAM_OPEN_TIMEOUT, async {
             loop {
@@ -698,28 +827,22 @@ impl EdgeNodeSession {
         })
         .await
         else {
-            self.pending_opens.pin().remove(&stream_id);
-            self.streams.pin().remove(&stream_id);
-            let _ = self.outbound_tx.try_send(MuxFrame {
-                frame_type: FRAME_RST,
-                stream_id,
-                payload: Bytes::new(),
-            });
             return Err(ProxyError::Handshake(
                 "timed out awaiting worker stream OpenOk".to_owned(),
             ));
         };
 
-        self.pending_opens.pin().remove(&stream_id);
         let reply = match reply {
             Ok(val) => val,
             Err(err) => {
-                self.streams.pin().remove(&stream_id);
+                guard.send_rst_on_drop = false;
                 return Err(err);
             }
         };
         match reply {
             OpenReply::Ok => {
+                guard.armed = false;
+                self.pending_opens.pin().remove(&stream_id);
                 self.streams_opened_total.fetch_add(1, Ordering::Relaxed);
                 let (client_side, mux_side) = tokio::io::duplex(INITIAL_STREAM_WINDOW as usize);
                 spawn_stream_pumps(
@@ -734,16 +857,13 @@ impl EdgeNodeSession {
                 Ok(MuxStream::new(client_side))
             }
             OpenReply::Err(message) => {
-                self.streams.pin().remove(&stream_id);
+                guard.send_rst_on_drop = false;
                 Err(ProxyError::Handshake(format!(
                     "worker {} rejected ingress to {sandbox_id}:{guest_port}: {message}",
                     self.node_id
                 )))
             }
-            OpenReply::Pending => {
-                self.streams.pin().remove(&stream_id);
-                Err(ProxyError::Handshake("unexpected pending state".to_owned()))
-            }
+            OpenReply::Pending => Err(ProxyError::Handshake("unexpected pending state".to_owned())),
         }
     }
 }
@@ -982,6 +1102,7 @@ impl EdgeTunnelRegistry {
         let streams = Arc::new(ConcurrentHashMap::new());
         let pending_opens = Arc::new(ConcurrentHashMap::new());
         let alive = Arc::new(AtomicBool::new(true));
+        let close_notify = Arc::new(Notify::new());
 
         let session = Arc::new(EdgeNodeSession {
             node_id: auth.node_id.clone(),
@@ -991,20 +1112,28 @@ impl EdgeTunnelRegistry {
             streams: Arc::clone(&streams),
             pending_opens: Arc::clone(&pending_opens),
             alive: Arc::clone(&alive),
+            close_notify: Arc::clone(&close_notify),
             streams_opened_total: AtomicU64::new(0),
         });
-        self.sessions
+        if let Some(previous) = self
+            .sessions
             .pin()
-            .insert(auth.node_id.clone(), Arc::clone(&session));
+            .insert(auth.node_id.clone(), Arc::clone(&session))
+        {
+            previous.close();
+        }
 
         let (mut reader, mut writer) = tokio::io::split(stream);
         let writer_alive = Arc::clone(&alive);
+        let writer_close = Arc::clone(&close_notify);
         let writer_task = tokio::spawn(async move {
             let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
             keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut ping_seq: u64 = 1;
             loop {
                 tokio::select! {
+                    biased;
+                    () = wait_flag_false(&writer_alive, &writer_close) => break,
                     maybe_frame = outbound_rx.recv() => {
                         let Some(frame) = maybe_frame else {
                             break;
@@ -1027,10 +1156,19 @@ impl EdgeTunnelRegistry {
                 }
             }
             writer_alive.store(false, Ordering::Release);
+            writer_close.notify_waiters();
         });
 
         let read_idle_timeout = KEEPALIVE_INTERVAL.saturating_mul(3);
-        while let Ok(Ok(Some(frame))) = timeout(read_idle_timeout, read_frame(&mut reader)).await {
+        loop {
+            let frame = tokio::select! {
+                biased;
+                () = wait_flag_false(&alive, &close_notify) => break,
+                res = timeout(read_idle_timeout, read_frame(&mut reader)) => match res {
+                    Ok(Ok(Some(frame))) => frame,
+                    _ => break,
+                },
+            };
             match frame.frame_type {
                 FRAME_OPEN_OK => {
                     if let Some(tx) = pending_opens.pin().get(&frame.stream_id) {
@@ -1109,7 +1247,7 @@ impl EdgeTunnelRegistry {
             }
         }
 
-        alive.store(false, Ordering::Release);
+        session.close();
         writer_task.abort();
         // Wake any pending opens and tear down open streams cleanly.
         {
@@ -1301,8 +1439,8 @@ impl WorkerIngressRegistry {
     /// fresh traffic routes to `v_new`, while keeping all already-open
     /// WebSocket/PTY/noVNC/HTTP streams piping bytes uninterrupted until close.
     pub fn begin_stream_drain(&self) {
-        self.draining.store(true, Ordering::Release);
-        if self.total_active_streams.load(Ordering::Acquire) == 0 {
+        self.draining.store(true, Ordering::SeqCst);
+        if self.total_active_streams.load(Ordering::SeqCst) == 0 {
             self.drain_notify.notify_waiters();
         }
     }
@@ -1467,9 +1605,23 @@ impl WorkerIngressRegistry {
         sandbox_id: &str,
         max_concurrency: Option<u32>,
     ) -> Result<ActiveStreamGuard, &'static str> {
+        if self.draining.load(Ordering::SeqCst) {
+            return Err("DRAINING: worker agent draining streams for hot handover");
+        }
         if self.is_sandbox_draining(sandbox_id) {
             return Err("DRAINING: replica is draining");
         }
+        // Increment total_active_streams with SeqCst BEFORE re-checking `draining`
+        // (Dekker ordering paired with `begin_stream_drain`) so drain can never
+        // observe total == 0 while a new stream is being admitted.
+        self.total_active_streams.fetch_add(1, Ordering::SeqCst);
+        if self.draining.load(Ordering::SeqCst) {
+            if self.total_active_streams.fetch_sub(1, Ordering::SeqCst) == 1 {
+                self.drain_notify.notify_waiters();
+            }
+            return Err("DRAINING: worker agent draining streams for hot handover");
+        }
+
         let now_ms = unix_now_ms();
         let tracker = self
             .active_streams
@@ -1493,13 +1645,26 @@ impl WorkerIngressRegistry {
                 })
                 .is_ok();
             if !admitted {
+                if self.total_active_streams.fetch_sub(1, Ordering::SeqCst) == 1 {
+                    self.drain_notify.notify_waiters();
+                }
                 return Err("BUSY: replica concurrency limit reached");
             }
         } else {
             tracker.open_streams.fetch_add(1, Ordering::AcqRel);
         }
+
+        // Re-check per-sandbox drain after incrementing open_streams to close
+        // the check-then-increment race with `mark_sandbox_draining`.
+        if self.is_sandbox_draining(sandbox_id) {
+            tracker.open_streams.fetch_sub(1, Ordering::AcqRel);
+            if self.total_active_streams.fetch_sub(1, Ordering::SeqCst) == 1 {
+                self.drain_notify.notify_waiters();
+            }
+            return Err("DRAINING: replica is draining");
+        }
+
         tracker.touch(now_ms);
-        self.total_active_streams.fetch_add(1, Ordering::AcqRel);
         Ok(ActiveStreamGuard {
             tracker,
             total: Arc::clone(&self.total_active_streams),
@@ -1523,7 +1688,7 @@ struct ActiveStreamGuard {
 impl Drop for ActiveStreamGuard {
     fn drop(&mut self) {
         self.tracker.open_streams.fetch_sub(1, Ordering::AcqRel);
-        if self.total.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if self.total.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.drain_notify.notify_waiters();
         }
     }
@@ -1811,12 +1976,14 @@ where
     let streams = Arc::new(ConcurrentHashMap::<u32, Arc<StreamSlot>>::new());
     let (mut reader, mut writer) = tokio::io::split(stream);
 
+    let (writer_done_tx, mut writer_done_rx) = oneshot::channel::<()>();
     let writer_task = tokio::spawn(async move {
         while let Some(frame) = outbound_rx.recv().await {
             if write_frame(&mut writer, &frame).await.is_err() {
                 break;
             }
         }
+        let _ = writer_done_tx.send(());
     });
 
     let mut replica_drain_rx = registry.subscribe_replica_drains();
@@ -1824,6 +1991,7 @@ where
     loop {
         let frame = tokio::select! {
             _ = shutdown_rx.changed() => break,
+            _ = &mut writer_done_rx => break,
             drained = replica_drain_rx.recv() => {
                 if let Ok(sandbox_id) = drained {
                     let _ = outbound_tx
@@ -1897,6 +2065,22 @@ where
                 };
 
                 let stream_id = frame.stream_id;
+                let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+                let slot = Arc::new(StreamSlot::new(inbound_tx));
+                if streams
+                    .pin()
+                    .try_insert(stream_id, Arc::clone(&slot))
+                    .is_err()
+                {
+                    let _ = outbound_tx
+                        .send(MuxFrame {
+                            frame_type: FRAME_OPEN_ERR,
+                            stream_id,
+                            payload: Bytes::from_static(b"duplicate active stream_id"),
+                        })
+                        .await;
+                    continue;
+                }
                 let tx_clone = outbound_tx.clone();
                 let streams_clone = Arc::clone(&streams);
                 let dormant_connector = registry.dormant_agent_connector();
@@ -1908,6 +2092,8 @@ where
                         open.fence_token,
                         target,
                         dormant_connector,
+                        slot,
+                        inbound_rx,
                         tx_clone,
                         streams_clone,
                         active_guard,
@@ -1977,26 +2163,22 @@ where
     Ok(())
 }
 
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-async fn spawn_worker_backend_splice(
-    stream_id: u32,
+enum BackendStream {
+    Tcp(TcpStream),
+    Duplex(DuplexStream),
+    #[cfg(unix)]
+    Vsock(UnixStream),
+}
+
+#[allow(clippy::too_many_lines)]
+async fn dial_worker_backend(
     sandbox_id: String,
     guest_port: u16,
     req_fence_token: Option<u64>,
     target: SandboxIngressTarget,
     dormant_connector: Option<DormantAgentConnector>,
-    outbound_tx: mpsc::Sender<MuxFrame>,
-    streams: Arc<ConcurrentHashMap<u32, Arc<StreamSlot>>>,
-    active_guard: ActiveStreamGuard,
-) {
-    enum BackendStream {
-        Tcp(TcpStream),
-        Duplex(DuplexStream),
-        #[cfg(unix)]
-        Vsock(UnixStream),
-    }
-
-    let backend_result: Result<BackendStream, String> = match target {
+) -> Result<BackendStream, String> {
+    match target {
         SandboxIngressTarget::DirectTcp { host_ip } => {
             if guest_port == GUEST_AGENT_MUX_PORT {
                 Err("guest agent channel is not configured for DirectTcp target".to_owned())
@@ -2085,11 +2267,11 @@ async fn spawn_worker_backend_splice(
                 Err(format!(
                     "{MUX_OPEN_ERR_WAKE_REQUIRED_PREFIX} sandbox {sandbox_id} is dormant; compute wake required for guest port {guest_port}"
                 ))
-            } else if let Some(req_ft) = req_fence_token
-                && req_ft != fence_token
+            } else if (fence_token > 0 && req_fence_token != Some(fence_token))
+                || matches!(req_fence_token, Some(req_ft) if req_ft != fence_token)
             {
                 Err(format!(
-                    "{MUX_OPEN_ERR_STALE_FENCE_PREFIX} expected fence_token={fence_token}, got {req_ft}"
+                    "{MUX_OPEN_ERR_STALE_FENCE_PREFIX} expected fence_token={fence_token}, got {req_fence_token:?}"
                 ))
             } else if let Some(connector) = dormant_connector {
                 connector(sandbox_id, req_fence_token.unwrap_or(fence_token))
@@ -2098,11 +2280,44 @@ async fn spawn_worker_backend_splice(
                 Err("dormant agent connector is not configured on this worker".to_owned())
             }
         }
+    }
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+async fn spawn_worker_backend_splice(
+    stream_id: u32,
+    sandbox_id: String,
+    guest_port: u16,
+    req_fence_token: Option<u64>,
+    target: SandboxIngressTarget,
+    dormant_connector: Option<DormantAgentConnector>,
+    slot: Arc<StreamSlot>,
+    inbound_rx: mpsc::UnboundedReceiver<InboundEvent>,
+    outbound_tx: mpsc::Sender<MuxFrame>,
+    streams: Arc<ConcurrentHashMap<u32, Arc<StreamSlot>>>,
+    active_guard: ActiveStreamGuard,
+) {
+    // Race the async backend dial against mid-dial `FRAME_RST` / tunnel teardown
+    // so cancelled dials abort promptly and release `ActiveStreamGuard`.
+    let backend_result = tokio::select! {
+        biased;
+        () = wait_slot_closed(&slot) => {
+            streams.pin().remove(&stream_id);
+            return;
+        }
+        res = dial_worker_backend(
+            sandbox_id,
+            guest_port,
+            req_fence_token,
+            target,
+            dormant_connector,
+        ) => res,
     };
 
     let backend = match backend_result {
         Ok(b) => b,
         Err(message) => {
+            streams.pin().remove(&stream_id);
             let _ = outbound_tx
                 .send(MuxFrame {
                     frame_type: FRAME_OPEN_ERR,
@@ -2114,9 +2329,10 @@ async fn spawn_worker_backend_splice(
         }
     };
 
-    let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
-    let slot = Arc::new(StreamSlot::new(inbound_tx));
-    streams.pin().insert(stream_id, Arc::clone(&slot));
+    if slot.closed.load(Ordering::Acquire) {
+        streams.pin().remove(&stream_id);
+        return;
+    }
 
     if outbound_tx
         .send(MuxFrame {
@@ -2620,5 +2836,328 @@ mod tests {
             "all active streams must drain cleanly"
         );
         pool.shutdown();
+    }
+
+    #[test]
+    fn credit_window_saturates_and_worker_drain_blocks_new_stream_guards() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let slot = StreamSlot::new(tx);
+        slot.add_credit(u32::MAX);
+        assert_eq!(
+            slot.send_window.load(Ordering::Acquire),
+            u32::MAX,
+            "add_credit must saturate instead of wrapping to 0"
+        );
+        slot.replenish_recv_credit(u32::MAX);
+        assert_eq!(slot.recv_window.load(Ordering::Acquire), u32::MAX);
+
+        let reg = WorkerIngressRegistry::new();
+        reg.begin_stream_drain();
+        assert!(reg.try_acquire_stream_guard("sb-1", None).is_err());
+        assert_eq!(reg.total_active_streams(), 0);
+    }
+
+    #[tokio::test]
+    async fn open_raw_stream_cancellation_cleans_up_maps_and_sends_rst_and_skips_zero_id() {
+        let (outbound_tx, mut outbound_rx) = mpsc::channel::<MuxFrame>(16);
+        let session = EdgeNodeSession {
+            node_id: "w-cancel".to_owned(),
+            pool: "default".to_owned(),
+            next_stream_id: AtomicU32::new(u32::MAX),
+            outbound_tx,
+            streams: Arc::new(ConcurrentHashMap::new()),
+            pending_opens: Arc::new(ConcurrentHashMap::new()),
+            alive: Arc::new(AtomicBool::new(true)),
+            close_notify: Arc::new(Notify::new()),
+            streams_opened_total: AtomicU64::new(0),
+        };
+
+        // Pre-occupy u32::MAX so next allocation wraps past 0 and picks 1.
+        let (tx0, _rx0) = mpsc::unbounded_channel();
+        session
+            .streams
+            .pin()
+            .insert(u32::MAX, Arc::new(StreamSlot::new(tx0)));
+
+        // Cancel open_raw_stream before any reply arrives.
+        let open_res = timeout(
+            Duration::from_millis(25),
+            session.open_stream("sb-cancel", 8080),
+        )
+        .await;
+        assert!(open_res.is_err(), "future should time out and be dropped");
+
+        let f1 = outbound_rx.recv().await.expect("FRAME_OPEN");
+        assert_eq!(f1.frame_type, FRAME_OPEN);
+        assert_eq!(
+            f1.stream_id, 1,
+            "stream_id allocation must skip active u32::MAX and reserved 0"
+        );
+        let f2 = outbound_rx.recv().await.expect("FRAME_RST on drop");
+        assert_eq!(f2.frame_type, FRAME_RST);
+        assert_eq!(f2.stream_id, 1);
+
+        assert!(session.pending_opens.pin().is_empty());
+        assert!(session.streams.pin().get(&1).is_none());
+    }
+
+    #[tokio::test]
+    async fn stalled_inbound_stream_pump_exits_immediately_on_rst() {
+        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+        let slot = Arc::new(StreamSlot::new(inbound_tx.clone()));
+        let (outbound_tx, _outbound_rx) = mpsc::channel::<MuxFrame>(16);
+        let streams = Arc::new(ConcurrentHashMap::new());
+        streams.pin().insert(7, Arc::clone(&slot));
+        let halves = Arc::new(std::sync::atomic::AtomicU8::new(1));
+
+        // Tiny duplex buffer (64 bytes) with nobody reading -> write_all(1024 bytes) blocks!
+        let (_client_side, mux_side) = tokio::io::duplex(64);
+        let (_mux_read, mux_write) = tokio::io::split(mux_side);
+
+        let pump = tokio::spawn(run_inbound_stream_pump(
+            7,
+            Arc::clone(&slot),
+            inbound_rx,
+            outbound_tx,
+            Arc::clone(&streams),
+            halves,
+            mux_write,
+            None,
+        ));
+
+        inbound_tx
+            .send(InboundEvent::Data(Bytes::from(vec![b'x'; 1024])))
+            .expect("send stalled chunk");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!pump.is_finished(), "pump should be blocked on full duplex");
+
+        // Trigger external RST -> pump must wake and exit promptly!
+        slot.closed.store(true, Ordering::Release);
+        slot.window_notify.notify_waiters();
+        timeout(Duration::from_secs(1), pump)
+            .await
+            .expect("stalled pump must terminate immediately on RST")
+            .expect("pump join");
+        assert!(streams.pin().get(&7).is_none());
+    }
+
+    #[tokio::test]
+    async fn duplicate_node_id_takeover_closes_previous_session_immediately() {
+        let edge_reg = Arc::new(EdgeTunnelRegistry::new());
+        let worker_reg = Arc::new(WorkerIngressRegistry::new());
+        let (edge_1, worker_1) = tokio::io::duplex(64 * 1024);
+        let (edge_2, worker_2) = tokio::io::duplex(64 * 1024);
+        let (_first_stop_sender, first_stop_receiver) = watch::channel(false);
+        let (second_stop_sender, second_stop_receiver) = watch::channel(false);
+
+        let r1 = Arc::clone(&edge_reg);
+        let old_edge_task = tokio::spawn(async move {
+            let _ = r1
+                .accept_worker_stream(edge_1, Some("tok"), Some("default"))
+                .await;
+        });
+        let wr1 = Arc::clone(&worker_reg);
+        let _old_worker_task = tokio::spawn(async move {
+            let _ = serve_worker_tunnel_connection(
+                worker_1,
+                "dup-node",
+                "default",
+                "tok",
+                wr1,
+                first_stop_receiver,
+            )
+            .await;
+        });
+
+        for _ in 0..50 {
+            if edge_reg.get("dup-node").is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let first_session = edge_reg.get("dup-node").expect("first session");
+
+        // Second connection with same node_id replaces and immediately closes the first!
+        let r2 = Arc::clone(&edge_reg);
+        let new_edge_task = tokio::spawn(async move {
+            let _ = r2
+                .accept_worker_stream(edge_2, Some("tok"), Some("default"))
+                .await;
+        });
+        let wr2 = Arc::clone(&worker_reg);
+        let new_worker_task = tokio::spawn(async move {
+            let _ = serve_worker_tunnel_connection(
+                worker_2,
+                "dup-node",
+                "default",
+                "tok",
+                wr2,
+                second_stop_receiver,
+            )
+            .await;
+        });
+
+        timeout(Duration::from_secs(2), old_edge_task)
+            .await
+            .expect("old session accept task must exit immediately upon takeover")
+            .expect("old task join");
+        assert!(!first_session.is_alive());
+        let second_session = edge_reg.get("dup-node").expect("new session");
+        assert!(second_session.is_alive());
+        assert!(!Arc::ptr_eq(&first_session, &second_session));
+
+        let _ = second_stop_sender.send(true);
+        let _ = timeout(Duration::from_secs(2), new_edge_task).await;
+        let _ = timeout(Duration::from_secs(2), new_worker_task).await;
+    }
+
+    #[tokio::test]
+    async fn dormant_local_requires_matching_fence_when_nonzero() {
+        let connector: DormantAgentConnector = Arc::new(|_sb, _ft| {
+            let (a, _b) = tokio::io::duplex(1024);
+            Ok(a)
+        });
+
+        // fence_token = 5 with req_fence_token = None -> MUST fail closed with E_STALE_FENCE.
+        let missing = dial_worker_backend(
+            "sb-dorm".to_owned(),
+            GUEST_AGENT_MUX_PORT,
+            None,
+            SandboxIngressTarget::DormantLocal { fence_token: 5 },
+            Some(Arc::clone(&connector)),
+        )
+        .await;
+        let Err(missing_err) = missing else {
+            panic!("missing fence must be rejected when fence_token > 0");
+        };
+        assert!(
+            missing_err.starts_with(MUX_OPEN_ERR_STALE_FENCE_PREFIX),
+            "expected E_STALE_FENCE, got: {missing_err}"
+        );
+
+        // Matching fence_token = Some(5) succeeds.
+        assert!(
+            dial_worker_backend(
+                "sb-dorm".to_owned(),
+                GUEST_AGENT_MUX_PORT,
+                Some(5),
+                SandboxIngressTarget::DormantLocal { fence_token: 5 },
+                Some(Arc::clone(&connector)),
+            )
+            .await
+            .is_ok()
+        );
+
+        // Legacy fence_token = 0 still accepts None.
+        assert!(
+            dial_worker_backend(
+                "sb-dorm".to_owned(),
+                GUEST_AGENT_MUX_PORT,
+                None,
+                SandboxIngressTarget::DormantLocal { fence_token: 0 },
+                Some(connector),
+            )
+            .await
+            .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_safety_open_stream_dropped_at_every_poll_leaves_zero_leaked_state() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        /// Wrapper future that polls an inner future at most `max_polls` times
+        /// before returning `Ready(None)` and dropping the inner future mid-flight,
+        /// systematically exercising every `.await` cancellation point.
+        struct CancelAfterPolls<F> {
+            inner: Option<F>,
+            polls_remaining: usize,
+        }
+
+        impl<F: Future + Unpin> Future for CancelAfterPolls<F> {
+            type Output = Option<F::Output>;
+
+            fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                if self.polls_remaining == 0 {
+                    // Explicitly drop the suspended inner future at this poll boundary.
+                    self.inner = None;
+                    return Poll::Ready(None);
+                }
+                self.polls_remaining -= 1;
+                let Some(fut) = self.inner.as_mut() else {
+                    return Poll::Ready(None);
+                };
+                match Pin::new(fut).poll(cx) {
+                    Poll::Ready(out) => {
+                        self.inner = None;
+                        Poll::Ready(Some(out))
+                    }
+                    Poll::Pending => {
+                        if self.polls_remaining == 0 {
+                            self.inner = None;
+                            Poll::Ready(None)
+                        } else {
+                            cx.waker().wake_by_ref();
+                            Poll::Pending
+                        }
+                    }
+                }
+            }
+        }
+
+        // Case A: Drop at every poll `k = 0..=4` when channel has room (suspends at `open_rx.await`).
+        // Case B: Drop at every poll `k = 0..=4` when outbound channel is FULL (suspends at `outbound_tx.send().await`).
+        for fill_channel in [false, true] {
+            for max_polls in 0..=4 {
+                let (outbound_tx, mut outbound_rx) = mpsc::channel::<MuxFrame>(1);
+                if fill_channel {
+                    outbound_tx
+                        .try_send(MuxFrame {
+                            frame_type: FRAME_PING,
+                            stream_id: 0,
+                            payload: Bytes::new(),
+                        })
+                        .expect("fill channel");
+                }
+                let session = EdgeNodeSession {
+                    node_id: "w-cancel-poll".to_owned(),
+                    pool: "default".to_owned(),
+                    next_stream_id: AtomicU32::new(1),
+                    outbound_tx,
+                    streams: Arc::new(ConcurrentHashMap::new()),
+                    pending_opens: Arc::new(ConcurrentHashMap::new()),
+                    alive: Arc::new(AtomicBool::new(true)),
+                    close_notify: Arc::new(Notify::new()),
+                    streams_opened_total: AtomicU64::new(0),
+                };
+
+                let fut = Box::pin(session.open_stream("sb-cancel-poll", 8080));
+                let res = CancelAfterPolls {
+                    inner: Some(fut),
+                    polls_remaining: max_polls,
+                }
+                .await;
+                assert!(
+                    res.is_none(),
+                    "future must be cancelled at poll {max_polls}"
+                );
+
+                // Drain outbound channel so Drop-guard RST does not mask assertions.
+                while outbound_rx.try_recv().is_ok() {}
+
+                assert_eq!(
+                    session.pending_opens.pin().len(),
+                    0,
+                    "leaked pending_opens after cancel (fill={fill_channel}, polls={max_polls})"
+                );
+                assert_eq!(
+                    session.streams.pin().len(),
+                    0,
+                    "leaked active streams after cancel (fill={fill_channel}, polls={max_polls})"
+                );
+            }
+        }
     }
 }

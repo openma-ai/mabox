@@ -348,26 +348,14 @@ impl IsolationRequirement {
         node_classes: &[IsolationClass],
         node_capabilities: &[RuntimeCapability],
     ) -> Option<IsolationClass> {
-        if self.validate().is_err() {
-            return None;
-        }
-        for required in &self.required_capabilities {
-            if !node_capabilities.contains(required) {
-                return None;
-            }
-        }
-        let mut eligible: Vec<IsolationClass> = node_classes
-            .iter()
-            .copied()
-            .filter(|&candidate| match self.upgrade_policy {
-                IsolationUpgradePolicy::PinExact => candidate == self.min_class,
-                IsolationUpgradePolicy::AutoUpgrade => {
-                    candidate >= self.min_class && self.max_class.is_none_or(|max| candidate <= max)
-                }
-            })
-            .collect();
-        eligible.sort();
-        eligible.into_iter().next()
+        crate::fsm::policy::evaluate_isolation_match(
+            self.min_class,
+            self.max_class,
+            self.upgrade_policy,
+            &self.required_capabilities,
+            node_classes,
+            node_capabilities,
+        )
     }
 }
 
@@ -433,6 +421,26 @@ mod tests {
             IsolationClass::MicroVm
         );
         assert!(IsolationClass::parse("bogus").is_err());
+        assert!(!IsolationClass::Isolate.is_oci_linux_track());
+        assert!(IsolationClass::Container.is_oci_linux_track());
+        assert!(IsolationClass::UserKernel.is_oci_linux_track());
+        assert!(IsolationClass::MicroVm.is_oci_linux_track());
+        assert!(IsolationClass::DedicatedVm.is_oci_linux_track());
+        assert_eq!(
+            normalize_isolation_classes(Vec::new()),
+            vec![IsolationClass::MicroVm]
+        );
+        assert_eq!(
+            normalize_isolation_classes(vec![IsolationClass::MicroVm, IsolationClass::Container]),
+            vec![IsolationClass::Container, IsolationClass::MicroVm]
+        );
+        assert_eq!(IsolationUpgradePolicy::AutoUpgrade.as_str(), "auto_upgrade");
+        assert_eq!(IsolationUpgradePolicy::PinExact.as_str(), "pin_exact");
+        assert_eq!(
+            IsolationUpgradePolicy::parse("pin_exact").unwrap(),
+            IsolationUpgradePolicy::PinExact
+        );
+        assert!(IsolationUpgradePolicy::parse("bogus").is_err());
     }
 
     #[test]
@@ -605,6 +613,51 @@ mod tests {
         };
         assert_eq!(
             pinned.resolve_matching_class(&[IsolationClass::UserKernel], &l2_caps),
+            None
+        );
+    }
+
+    #[test]
+    fn isolate_never_auto_upgrades_to_container() {
+        let caps = vec![RuntimeCapability::InvokeHttp];
+        let req = IsolationRequirement {
+            min_class: IsolationClass::Isolate,
+            max_class: Some(IsolationClass::MicroVm),
+            upgrade_policy: IsolationUpgradePolicy::AutoUpgrade,
+            required_capabilities: vec![RuntimeCapability::InvokeHttp],
+        };
+
+        // Container is strictly skipped when min_class == Isolate (ADR-014 §1.4).
+        assert_eq!(
+            req.resolve_matching_class(&[IsolationClass::Container], &caps),
+            None
+        );
+        // Exact Isolate matches directly.
+        assert_eq!(
+            req.resolve_matching_class(
+                &[IsolationClass::Container, IsolationClass::Isolate],
+                &caps
+            ),
+            Some(IsolationClass::Isolate)
+        );
+        // Auto-upgrade skips Container and selects UserKernel/MicroVm when within max_class.
+        assert_eq!(
+            req.resolve_matching_class(
+                &[IsolationClass::Container, IsolationClass::UserKernel],
+                &caps
+            ),
+            Some(IsolationClass::UserKernel)
+        );
+        assert_eq!(
+            req.resolve_matching_class(
+                &[IsolationClass::Container, IsolationClass::MicroVm],
+                &caps
+            ),
+            Some(IsolationClass::MicroVm)
+        );
+        // DedicatedVm exceeds max_class == MicroVm.
+        assert_eq!(
+            req.resolve_matching_class(&[IsolationClass::DedicatedVm], &caps),
             None
         );
     }

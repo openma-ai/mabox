@@ -265,6 +265,12 @@ impl LinuxNamespaceRuntime {
         &self.config.storage
     }
 
+    /// Returns the host-side `rootfs/` directory for a tracked sandbox, if any.
+    #[must_use]
+    pub fn sandbox_rootfs_dir(&self, id: &SandboxId) -> Option<PathBuf> {
+        self.sandboxes.get(id).map(|sb| sb.rootfs_dir.clone())
+    }
+
     /// Takes and clears the most recent lifecycle metering telemetry for `id`.
     pub fn take_last_telemetry(&mut self, id: &SandboxId) -> Option<SandboxTelemetrySnapshot> {
         self.last_telemetry.remove(id)
@@ -314,17 +320,20 @@ impl LinuxNamespaceRuntime {
     /// Returns [`LinuxNamespaceError`] if OCI pull, step execution, or snapshot fails.
     pub fn build_template(
         &mut self,
-        _tenant: &str,
+        tenant: &str,
         template_id: &str,
         version: u64,
         spec: &TemplateSpec,
     ) -> Result<TemplateBuildOutcome, LinuxNamespaceError> {
         let mut logs = Vec::new();
+        let safe_tenant = template_builder::sanitize_template_path_segment(tenant);
+        let safe_template = template_builder::sanitize_template_path_segment(template_id);
         let tmpl_dir = self
             .config
             .work_dir
             .join("templates")
-            .join(format!("{template_id}-v{version}"));
+            .join(&safe_tenant)
+            .join(format!("{safe_template}-v{version}"));
         let _ = fs::remove_dir_all(&tmpl_dir);
         fs::create_dir_all(&tmpl_dir).map_err(LinuxNamespaceError::Io)?;
 
@@ -352,7 +361,7 @@ impl LinuxNamespaceRuntime {
             self.config.default_rootfs_dir.clone()
         };
 
-        let bake_sandbox_name = format!("tmpl-{}-v{version}", template_id.replace('.', "-"));
+        let bake_sandbox_name = format!("tmpl-{safe_tenant}-{safe_template}-v{version}");
         let bake_id = SandboxId::new(bake_sandbox_name.clone())
             .map_err(|e| LinuxNamespaceError::CommandFailed(e.to_string()))?;
         let checkpoint_id = format!("golden-v{version}");
@@ -560,8 +569,7 @@ impl LinuxNamespaceRuntime {
                             mount.name, mount.source
                         )));
                     }
-                    let rel = mount.mount_path.trim_start_matches('/');
-                    let dst = rootfs_dir.join(rel);
+                    let dst = resolve_safe_rootfs_mount_path(rootfs_dir, &mount.mount_path)?;
                     if dst.exists() {
                         fs::remove_dir_all(&dst)?;
                     }
@@ -571,8 +579,8 @@ impl LinuxNamespaceRuntime {
                     }
                 }
                 MountKind::Memory => {
-                    let rel = mount.mount_path.trim_start_matches('/');
-                    fs::create_dir_all(rootfs_dir.join(rel))?;
+                    let dst = resolve_safe_rootfs_mount_path(rootfs_dir, &mount.mount_path)?;
+                    fs::create_dir_all(dst)?;
                 }
                 MountKind::HostPath => {}
                 MountKind::Block => {
@@ -850,6 +858,17 @@ impl RuntimeControl for LinuxNamespaceRuntime {
             .stderr(Stdio::piped());
 
         let mut child = cmd.spawn()?;
+        // Drain stdout and stderr concurrently BEFORE waiting so child output
+        // exceeding the 64 KiB OS pipe buffer never deadlocks `try_wait()`.
+        let stdout_handle = child
+            .stdout
+            .take()
+            .map(|out| spawn_bounded_pipe_reader(out, MAX_EXEC_OUTPUT_BYTES));
+        let stderr_handle = child
+            .stderr
+            .take()
+            .map(|err| spawn_bounded_pipe_reader(err, MAX_EXEC_OUTPUT_BYTES));
+
         let timeout = request
             .timeout_ms
             .map_or_else(|| Duration::from_secs(60), Duration::from_millis);
@@ -868,16 +887,12 @@ impl RuntimeControl for LinuxNamespaceRuntime {
             }
         };
 
-        let mut stdout = Vec::new();
-        if let Some(mut out) = child.stdout.take() {
-            let mut limited = io::Read::take(&mut out, MAX_EXEC_OUTPUT_BYTES as u64);
-            let _ = io::Read::read_to_end(&mut limited, &mut stdout);
-        }
-        let mut stderr = Vec::new();
-        if let Some(mut err) = child.stderr.take() {
-            let mut limited = io::Read::take(&mut err, MAX_EXEC_OUTPUT_BYTES as u64);
-            let _ = io::Read::read_to_end(&mut limited, &mut stderr);
-        }
+        let stdout = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
 
         if let Some(handle) = &sandbox.proxy_handle {
             let proxy_stats = handle.stats();
@@ -1153,6 +1168,79 @@ fn copy_tree_recursive(
     Ok(total_bytes)
 }
 
+fn resolve_safe_rootfs_mount_path(
+    rootfs_dir: &Path,
+    mount_path: &str,
+) -> Result<PathBuf, LinuxNamespaceError> {
+    if mount_path.is_empty() || mount_path.as_bytes().contains(&0) {
+        return Err(LinuxNamespaceError::Policy(format!(
+            "invalid mount path {mount_path:?}"
+        )));
+    }
+    let mut clean_rel = PathBuf::new();
+    for component in Path::new(mount_path).components() {
+        match component {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(part) => clean_rel.push(part),
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(LinuxNamespaceError::Policy(format!(
+                    "mount path {mount_path:?} must not contain '..' or path prefixes"
+                )));
+            }
+        }
+    }
+    if clean_rel.as_os_str().is_empty() {
+        return Err(LinuxNamespaceError::Policy(format!(
+            "mount path {mount_path:?} must not target root '/'"
+        )));
+    }
+    let dst = rootfs_dir.join(&clean_rel);
+    if let Ok(canonical_root) = fs::canonicalize(rootfs_dir) {
+        let mut probe = canonical_root.clone();
+        for comp in clean_rel.components() {
+            if let Component::Normal(seg) = comp {
+                probe.push(seg);
+                if probe.exists() || fs::symlink_metadata(&probe).is_ok() {
+                    if let Ok(resolved) = fs::canonicalize(&probe)
+                        && !resolved.starts_with(&canonical_root)
+                    {
+                        return Err(LinuxNamespaceError::Policy(format!(
+                            "mount path {mount_path:?} escapes rootfs via symlink"
+                        )));
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(dst)
+}
+
+fn spawn_bounded_pipe_reader<R: io::Read + Send + 'static>(
+    mut pipe: R,
+    max_bytes: usize,
+) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut out = Vec::new();
+        let mut buf = [0_u8; 8192];
+        loop {
+            match pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let remaining = max_bytes.saturating_sub(out.len());
+                    if remaining > 0 {
+                        out.extend_from_slice(&buf[..n.min(remaining)]);
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        out
+    })
+}
+
 fn set_tree_readonly(dir: &Path) -> Result<(), LinuxNamespaceError> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -1165,4 +1253,37 @@ fn set_tree_readonly(dir: &Path) -> Result<(), LinuxNamespaceError> {
         fs::set_permissions(&path, perms)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_safe_rootfs_mount_path_rejects_traversal_and_root() {
+        let base = std::env::temp_dir().join(format!("mbx-lns-path-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let rootfs = base.join("rootfs");
+        fs::create_dir_all(&rootfs).expect("mkdir rootfs");
+
+        assert!(resolve_safe_rootfs_mount_path(&rootfs, "/../../etc").is_err());
+        assert!(resolve_safe_rootfs_mount_path(&rootfs, "/workspace/../../../victim").is_err());
+        assert!(resolve_safe_rootfs_mount_path(&rootfs, "/").is_err());
+        assert!(resolve_safe_rootfs_mount_path(&rootfs, "").is_err());
+
+        let ok = resolve_safe_rootfs_mount_path(&rootfs, "/workspace/app").expect("valid path");
+        assert_eq!(ok, rootfs.join("workspace/app"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bounded_pipe_reader_drains_large_payload_without_blocking() {
+        let data = vec![b'a'; 128 * 1024];
+        let cursor = io::Cursor::new(data);
+        let out = spawn_bounded_pipe_reader(cursor, 1024)
+            .join()
+            .expect("reader thread");
+        assert_eq!(out.len(), 1024);
+    }
 }

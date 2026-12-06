@@ -292,6 +292,11 @@ pub fn parse_shim_request(raw: &[u8], env_raw: Option<&[u8]>) -> Result<ShimRequ
         return Err("malformed Apple shim request: expected tool and cwd".to_owned());
     }
     let tool = posix_basename(&fields[0]).to_owned();
+    if !APPLE_TOOLS.contains(&tool.as_str()) {
+        return Err(format!(
+            "disallowed Apple shim tool {tool:?}; only allowlisted Apple tools may offload to macOS"
+        ));
+    }
     let cwd = fields[1].clone();
     let args = fields[2..].to_vec();
 
@@ -964,15 +969,14 @@ pub async fn execute_auto_apple(
                 {
                     continue;
                 }
-                handled.insert(name);
-                did_work = true;
-
                 let Ok(req_bytes) =
                     fs_read_bytes(&poller_client, &poller_tenant, &poller_linux_sb, &req_path)
                         .await
                 else {
                     continue;
                 };
+                handled.insert(name);
+                did_work = true;
                 let env_path = format!("{call_dir}/env");
                 let env_bytes =
                     fs_read_bytes(&poller_client, &poller_tenant, &poller_linux_sb, &env_path)
@@ -1205,6 +1209,18 @@ mod tests {
             Some("/Applications/Xcode.app")
         );
         assert!(!parsed.env.contains_key("PATH"));
+
+        // Non-allowlisted tools (e.g. arbitrary shells or binaries) must be rejected fail-closed.
+        for disallowed in [
+            &b"sh\0/workspace\0-c\0id\0"[..],
+            &b"/bin/bash\0/workspace\0-lc\0whoami\0"[..],
+            &b"curl\0/workspace\0https://example.com\0"[..],
+        ] {
+            assert!(
+                parse_shim_request(disallowed, None).is_err(),
+                "disallowed shim tool must be rejected"
+            );
+        }
     }
 
     #[test]

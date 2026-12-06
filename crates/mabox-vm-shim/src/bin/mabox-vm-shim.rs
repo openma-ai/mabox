@@ -83,23 +83,24 @@ async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     #[cfg(unix)]
     {
-        let handle = mabox_vm_shim::start_shim_server(ShimServerConfig {
+        let mut handle = mabox_vm_shim::start_shim_server(ShimServerConfig {
             state_path,
             descriptor,
             managed_process,
             uffd_healthy: true,
             egress_proxy_healthy: true,
         })?;
-        // Run until Destroy RPC stops the shim server cleanly.
+        // Run until Destroy RPC stops the shim server cleanly or a termination signal arrives.
         let mut sigterm =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        tokio::select! {
-            _ = sigterm.recv() => {
-                handle.shutdown().await?;
-            }
-            _ = tokio::signal::ctrl_c() => {
-                handle.shutdown().await?;
-            }
+        let exited = tokio::select! {
+            result = handle.wait_for_exit() => Some(result),
+            _ = sigterm.recv() => None,
+            _ = tokio::signal::ctrl_c() => None,
+        };
+        match exited {
+            Some(result) => result?,
+            None => handle.shutdown().await?,
         }
         Ok(())
     }

@@ -480,6 +480,9 @@ pub struct GVisorRuntimeConfig {
     pub profiles: ProfileCatalog,
     /// Optional host-managed VFS manager for zero-credential `ObjectStore` mounts.
     pub vfs_manager: Option<Arc<SandboxVfsManager>>,
+    /// Optional shared node-wide physical GPU allocation set so sharded
+    /// [`GVisorRuntime`] instances never double-allocate the same physical GPU.
+    pub shared_allocated_gpus: Option<Arc<Mutex<BTreeSet<String>>>>,
     /// Optional secret values keyed by `secret_ref` (used by built-in `mabox-proxy`).
     pub secret_overrides: BTreeMap<String, String>,
     /// Optional extra upstream CA PEM trusted by `mabox-proxy`.
@@ -539,6 +542,7 @@ impl GVisorRuntimeConfig {
             startup_timeout: Duration::from_secs(10),
             profiles: ProfileCatalog::builtin(),
             vfs_manager: None,
+            shared_allocated_gpus: None,
             secret_overrides: BTreeMap::new(),
             proxy_extra_upstream_ca_pem: None,
             proxy_dns_overrides: BTreeMap::new(),
@@ -555,6 +559,16 @@ impl GVisorRuntimeConfig {
     #[must_use]
     pub fn with_vfs_manager(mut self, manager: Arc<SandboxVfsManager>) -> Self {
         self.vfs_manager = Some(manager);
+        self
+    }
+
+    /// Attaches a node-wide shared physical GPU allocator across worker shards.
+    #[must_use]
+    pub fn with_shared_gpu_allocator(
+        mut self,
+        allocated_gpus: Arc<Mutex<BTreeSet<String>>>,
+    ) -> Self {
+        self.shared_allocated_gpus = Some(allocated_gpus);
         self
     }
 
@@ -1971,7 +1985,7 @@ pub struct GVisorRuntime {
     sandboxes: HashMap<SandboxId, GVisorRecord>,
     used_cpu_millicores: u64,
     used_memory_mib: u64,
-    allocated_gpu_devices: BTreeSet<String>,
+    allocated_gpu_devices: Arc<Mutex<BTreeSet<String>>>,
     last_telemetry: HashMap<SandboxId, SandboxTelemetrySnapshot>,
     last_checkpoint_upload_pending: HashMap<SandboxId, bool>,
 }
@@ -2012,6 +2026,10 @@ impl GVisorRuntime {
         platform_cfg.net_pool = Some(VethPoolConfig::for_gvisor(pool_backend, prewarm_target));
         let platform = EnginePlatform::new(platform_cfg);
 
+        let allocated_gpu_devices = config
+            .shared_allocated_gpus
+            .clone()
+            .unwrap_or_else(|| Arc::new(Mutex::new(BTreeSet::new())));
         Self {
             config,
             storage,
@@ -2019,7 +2037,7 @@ impl GVisorRuntime {
             sandboxes: HashMap::new(),
             used_cpu_millicores: 0,
             used_memory_mib: 0,
-            allocated_gpu_devices: BTreeSet::new(),
+            allocated_gpu_devices,
             last_telemetry: HashMap::new(),
             last_checkpoint_upload_pending: HashMap::new(),
         }
@@ -2271,13 +2289,25 @@ impl GVisorRuntime {
     #[must_use]
     pub fn available_gpus(&self) -> u32 {
         let total = u32::try_from(self.config.effective_gpu_devices().len()).unwrap_or(u32::MAX);
-        let used = u32::try_from(self.allocated_gpu_devices.len()).unwrap_or(u32::MAX);
+        let used = u32::try_from(
+            self.allocated_gpu_devices
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len(),
+        )
+        .unwrap_or(u32::MAX);
         total.saturating_sub(used)
     }
 
     /// Takes and clears the most recent lifecycle metering telemetry for `id`.
     pub fn take_last_telemetry(&mut self, id: &SandboxId) -> Option<SandboxTelemetrySnapshot> {
         self.last_telemetry.remove(id)
+    }
+
+    /// Returns the host-side `rootfs/` directory for a running sandbox, if tracked.
+    #[must_use]
+    pub fn sandbox_rootfs_dir(&self, id: &SandboxId) -> Option<PathBuf> {
+        self.sandboxes.get(id).map(|rec| rec.rootfs_dir.clone())
     }
 
     /// Returns a lock-free [`GVisorExecHandle`] for concurrent `exec` and
@@ -2364,6 +2394,7 @@ impl GVisorRuntime {
     /// # Errors
     ///
     /// Returns [`GVisorRuntimeError::Io`] if scanning the reattach ledger fails.
+    #[allow(clippy::too_many_lines)]
     pub fn reattach_sandboxes_matching<F>(
         &mut self,
         predicate: F,
@@ -2442,8 +2473,14 @@ impl GVisorRuntime {
             let cpu_mc = u64::from(rec.cpu_millicores);
             self.used_cpu_millicores = self.used_cpu_millicores.saturating_add(cpu_mc);
             self.used_memory_mib = self.used_memory_mib.saturating_add(rec.memory_mib);
-            for dev in &rec.allocated_gpus {
-                self.allocated_gpu_devices.insert(dev.clone());
+            if !rec.allocated_gpus.is_empty() {
+                let mut gpus = self
+                    .allocated_gpu_devices
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                for dev in &rec.allocated_gpus {
+                    gpus.insert(dev.clone());
+                }
             }
 
             self.sandboxes.insert(
@@ -3213,6 +3250,12 @@ impl GVisorRuntime {
                 if let Some(att) = &network {
                     self.platform.release_network(att);
                 }
+                if let Some(vfs_mgr) = &self.config.vfs_manager {
+                    vfs_mgr.teardown_sandbox(id.as_str(), None);
+                }
+                if let Some(vfs_mgr) = &self.config.vfs_manager {
+                    vfs_mgr.teardown_sandbox(id.as_str(), None);
+                }
                 if overlay_mounted {
                     unmount_overlay_if_mounted(&rootfs_dir);
                 }
@@ -3228,6 +3271,9 @@ impl GVisorRuntime {
             }
             if let Some(att) = &network {
                 self.platform.release_network(att);
+            }
+            if let Some(vfs_mgr) = &self.config.vfs_manager {
+                vfs_mgr.teardown_sandbox(id.as_str(), None);
             }
             if overlay_mounted {
                 unmount_overlay_if_mounted(&rootfs_dir);
@@ -3298,9 +3344,13 @@ impl GVisorRuntime {
                 });
             }
             let pool = self.config.effective_gpu_devices();
+            let mut gpu_guard = self
+                .allocated_gpu_devices
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let free: Vec<String> = pool
                 .into_iter()
-                .filter(|dev| !self.allocated_gpu_devices.contains(dev))
+                .filter(|dev| !gpu_guard.contains(dev))
                 .collect();
             let available_gpus = u32::try_from(free.len()).unwrap_or(u32::MAX);
             if available_gpus < requested_gpus {
@@ -3313,7 +3363,7 @@ impl GVisorRuntime {
             let take_count = usize::try_from(requested_gpus).unwrap_or(0);
             allocated_gpus.extend(free.into_iter().take(take_count));
             for dev in &allocated_gpus {
-                self.allocated_gpu_devices.insert(dev.clone());
+                gpu_guard.insert(dev.clone());
             }
         }
 
@@ -3325,8 +3375,14 @@ impl GVisorRuntime {
     fn release_resources(&mut self, cpu_millicores: u64, memory_mib: u64, gpus: &[String]) {
         self.used_cpu_millicores = self.used_cpu_millicores.saturating_sub(cpu_millicores);
         self.used_memory_mib = self.used_memory_mib.saturating_sub(memory_mib);
-        for dev in gpus {
-            self.allocated_gpu_devices.remove(dev);
+        if !gpus.is_empty() {
+            let mut gpu_guard = self
+                .allocated_gpu_devices
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for dev in gpus {
+                gpu_guard.remove(dev);
+            }
         }
     }
 
@@ -3424,6 +3480,9 @@ impl RuntimeControl for GVisorRuntime {
             .arg(id.as_str());
         let log_path = prepared.bundle_dir.join("runtime.log");
         if let Err(error) = Self::run_detached_command("launch", command, &log_path) {
+            if let Some(vfs_mgr) = &self.config.vfs_manager {
+                vfs_mgr.teardown_sandbox(id.as_str(), None);
+            }
             self.release_resources(cpu_millicores, memory_mib, &allocated_gpus);
             if let Some(mut handle) = prepared.proxy_handle.take() {
                 handle.shutdown();
@@ -3695,12 +3754,26 @@ impl RuntimeControl for GVisorRuntime {
                         "invalid checkpoint rootfs digest {raw_digest:?}: {err}"
                     ))
                 })?;
-                let (_ref, blob_path) = self.storage.ensure_blob_local(&parsed)?;
+                let (_ref, blob_path) = match self.storage.ensure_blob_local(&parsed) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        self.release_resources(cpu_millicores, reserved_mem, &allocated_gpus);
+                        let _ = fs::remove_dir_all(&bundle_dir);
+                        return Err(GVisorRuntimeError::Storage(err));
+                    }
+                };
                 blob_path
             } else {
                 local_tar
             };
-            let tar_file = fs::File::open(&tar_path)?;
+            let tar_file = match fs::File::open(&tar_path) {
+                Ok(f) => f,
+                Err(err) => {
+                    self.release_resources(cpu_millicores, reserved_mem, &allocated_gpus);
+                    let _ = fs::remove_dir_all(&bundle_dir);
+                    return Err(GVisorRuntimeError::Io(err));
+                }
+            };
             let mut archive = tar::Archive::new(tar_file);
             if let Err(err) = archive.unpack(&rootfs_dir) {
                 self.release_resources(cpu_millicores, reserved_mem, &allocated_gpus);
@@ -3807,7 +3880,17 @@ impl RuntimeControl for GVisorRuntime {
                 )));
             }
         };
-        fs::write(bundle_dir.join("config.json"), rendered)?;
+        if let Err(err) = fs::write(bundle_dir.join("config.json"), rendered) {
+            if let Some(mut h) = proxy_handle.take() {
+                h.shutdown();
+            }
+            if let Some(att) = &network {
+                self.platform.release_network(att);
+            }
+            self.release_resources(cpu_millicores, reserved_mem, &allocated_gpus);
+            let _ = fs::remove_dir_all(&bundle_dir);
+            return Err(GVisorRuntimeError::Io(err));
+        }
 
         let nvproxy_enabled = self.config.nvproxy || !allocated_gpus.is_empty();
         let mut command = self.command_for(effective_network_mode, nvproxy_enabled);
@@ -3929,7 +4012,6 @@ impl RuntimeControl for GVisorRuntime {
         }
         Ok(())
     }
-
     fn destroy(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
         let (nvproxy_enabled, effective_network_mode) = {
             let record = self
@@ -3945,7 +4027,7 @@ impl RuntimeControl for GVisorRuntime {
         let _ = kill.output();
         let mut delete = self.command_for(effective_network_mode, nvproxy_enabled);
         delete.arg("delete").arg("--force").arg(id.as_str());
-        Self::run_command("delete", delete)?;
+        let delete_res = Self::run_command("delete", delete);
         if let Some(vfs_mgr) = &self.config.vfs_manager {
             vfs_mgr.teardown_sandbox(id.as_str(), None);
         }
@@ -3970,7 +4052,7 @@ impl RuntimeControl for GVisorRuntime {
                 let _ = fs::remove_dir_all(&record.bundle_dir);
             }
         }
-        Ok(())
+        delete_res.map(|_| ())
     }
 
     fn fence_egress(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
@@ -4323,6 +4405,94 @@ mod tests {
         }));
         let devs = oci["linux"]["devices"].as_array().unwrap();
         assert!(devs.iter().any(|d| d["path"] == "/dev/fuse"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_gpu_allocator_prevents_cross_shard_double_allocation_and_releases_on_errors() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = temp_dir("mabox-gvisor-shared-gpu");
+        let mock_bin = root.join("mock-runsc.sh");
+        // Fail on `delete` to verify destroy still releases GPUs & removes sandbox record.
+        let script = "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"delete\" ]; then echo \"already gone\" >&2; exit 1; fi\ndone\nexit 0\n";
+        fs::write(&mock_bin, script).expect("write mock runsc");
+        fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let base_rootfs = root.join("base-rootfs");
+        fs::create_dir_all(&base_rootfs).expect("mkdir rootfs");
+
+        let shared_gpus = Arc::new(Mutex::new(BTreeSet::new()));
+        let mut cfg = GVisorRuntimeConfig::new(&mock_bin, &root, root.join("state"))
+            .with_capacity(4, 4096)
+            .with_gpus(1, vec!["0".to_owned()])
+            .with_shared_gpu_allocator(Arc::clone(&shared_gpus));
+        cfg.default_rootfs_dir = Some(base_rootfs);
+
+        let mut shard0 = GVisorRuntime::new(cfg.clone());
+        let mut shard1 = GVisorRuntime::new(cfg);
+
+        let spec = SandboxSpec {
+            image_ref: "python:3.12".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 512,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        let gpu_policy = SandboxPolicy {
+            gpu_count: 1,
+            ..SandboxPolicy::default()
+        };
+        let sb0 = SandboxId::new("sb-shard-0").expect("id");
+        let sb1 = SandboxId::new("sb-shard-1").expect("id");
+
+        shard0
+            .launch_with_policy(&sb0, &spec, &gpu_policy)
+            .expect("shard0 gets GPU 0");
+        assert_eq!(shard1.available_gpus(), 0);
+        let err = shard1
+            .launch_with_policy(&sb1, &spec, &gpu_policy)
+            .expect_err("shard1 must not double-allocate GPU 0");
+        assert!(matches!(err, GVisorRuntimeError::GpuUnavailable { .. }));
+
+        // destroy fails on `runsc delete`, yet must still remove sb0 and free GPU 0!
+        assert!(shard0.destroy(&sb0).is_err());
+        assert!(!shard0.sandboxes.contains_key(&sb0));
+        assert_eq!(shard0.available_gpus(), 1);
+        assert_eq!(shard1.available_gpus(), 1);
+
+        // restore_with_policy early error (missing rootfs.tar) must also release GPU 0!
+        let cp_dir = shard1.checkpoint_dir("sb-shard-0", "cp-corrupt");
+        fs::create_dir_all(&cp_dir).expect("mkdir cp");
+        let meta = GVisorCheckpointMeta {
+            source_sandbox: "sb-shard-0".to_owned(),
+            checkpoint_id: "cp-corrupt".to_owned(),
+            cpu_millicores: 1000,
+            memory_mib: 512,
+            gpu_count: 1,
+            has_runsc_image: false,
+            has_rootfs_archive: true,
+            rootfs_archive_digest: None,
+            runsc_image_digest: None,
+        };
+        fs::write(
+            cp_dir.join("metadata.json"),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .expect("write meta");
+        let cp = CheckpointRef {
+            id: "cp-corrupt".to_owned(),
+            source_sandbox: Some("sb-shard-0".to_owned()),
+            local_only: false,
+            eager_handoff: false,
+        };
+        assert!(shard1.restore_with_policy(&sb1, &cp, &gpu_policy).is_err());
+        assert_eq!(shard1.available_gpus(), 1);
+        assert_eq!(shard1.used_cpu_millicores, 0);
+        assert_eq!(shard1.used_memory_mib, 0);
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]

@@ -16,6 +16,7 @@
 
 pub mod checkpoint;
 pub mod guest_vfs;
+pub mod node;
 pub mod policy;
 pub mod rollout;
 pub mod sandbox;

@@ -455,14 +455,216 @@ impl PureStateMachine for CheckpointFsm {
     }
 }
 
+/// Pure backpressure admission outcome for `CheckpointUploadManager::admit_or_wait`
+/// (`CheckpointVolumeGC.tla` `UploadBarrierIntegrity`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum UploadAdmissionDecision {
+    /// Manager is shut down; fail closed immediately.
+    RejectShutdown,
+    /// Manager has no live background workers; fail closed immediately.
+    RejectNoWorkers,
+    /// Backpressure disabled (`budget == 0`) or zero-byte upload; bypass reservation.
+    BypassBudget,
+    /// Queue empty (prevents large-VM deadlock) or within budget; reserve bytes.
+    AdmitAndReserve,
+    /// Budget exceeded while other uploads/reservations are active; wait on condvar.
+    WaitForSpace,
+}
+
+/// Evaluates checkpoint upload disk-admission backpressure purely.
+#[must_use]
+pub const fn evaluate_upload_admission(
+    shutdown: bool,
+    has_workers: bool,
+    budget: u64,
+    estimated_bytes: u64,
+    active_count: usize,
+    pending_bytes: u64,
+    reserved_bytes: u64,
+) -> UploadAdmissionDecision {
+    if shutdown {
+        return UploadAdmissionDecision::RejectShutdown;
+    }
+    if !has_workers {
+        return UploadAdmissionDecision::RejectNoWorkers;
+    }
+    if budget == 0 || estimated_bytes == 0 {
+        return UploadAdmissionDecision::BypassBudget;
+    }
+    let has_in_flight = active_count > 0 || reserved_bytes > 0;
+    let projected = pending_bytes
+        .saturating_add(reserved_bytes)
+        .saturating_add(estimated_bytes);
+    if !has_in_flight || projected <= budget {
+        UploadAdmissionDecision::AdmitAndReserve
+    } else {
+        UploadAdmissionDecision::WaitForSpace
+    }
+}
+
+/// Pure result of one `publish_checkpoint_remote` worker attempt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum UploadAttemptOutcome {
+    Published,
+    ManifestRemoved,
+    TransientError,
+}
+
+/// Pure next-step decision for `upload_worker_loop` (`NoDoubleUnpinOfActiveUpload`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum UploadRetryDecision {
+    /// Upload published remotely; mark `Durable`.
+    Succeeded,
+    /// Local manifest was removed before publish finished; remove WAL atomically
+    /// and unpin CAS blobs ONLY if this worker owned the WAL removal, then mark failed.
+    RemovedCheckUnpin,
+    /// Sleep current backoff and retry with the computed next capped backoff (ms).
+    RetryWithNextBackoffMs(u64),
+    /// Retry budget exhausted; retain WAL/pins and report terminal failure.
+    TerminalFailure,
+}
+
+/// Evaluates one background remote upload attempt and computes exponential backoff.
+#[must_use]
+pub fn evaluate_upload_attempt(
+    outcome: UploadAttemptOutcome,
+    attempt: u32,
+    max_attempts: u32,
+    current_backoff_ms: u64,
+    max_backoff_ms: u64,
+) -> UploadRetryDecision {
+    match outcome {
+        UploadAttemptOutcome::Published => UploadRetryDecision::Succeeded,
+        UploadAttemptOutcome::ManifestRemoved => UploadRetryDecision::RemovedCheckUnpin,
+        UploadAttemptOutcome::TransientError => {
+            if attempt < max_attempts {
+                let next_backoff = current_backoff_ms.saturating_mul(2).min(max_backoff_ms);
+                UploadRetryDecision::RetryWithNextBackoffMs(next_backoff)
+            } else {
+                UploadRetryDecision::TerminalFailure
+            }
+        }
+    }
+}
+
+/// Pure wait-barrier classification for `CheckpointUploadManager::wait_for_checkpoint`
+/// (`UploadBarrierIntegrity`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum UploadBarrierStatus {
+    WaitActive,
+    Failed,
+    Durable,
+    CheckRemoteStore,
+}
+
+/// Evaluates the durability wait barrier for a checkpoint key.
+#[must_use]
+pub const fn evaluate_upload_wait_barrier(
+    is_active: bool,
+    has_failed: bool,
+    is_completed_durable: bool,
+) -> UploadBarrierStatus {
+    if is_active {
+        UploadBarrierStatus::WaitActive
+    } else if has_failed {
+        UploadBarrierStatus::Failed
+    } else if is_completed_durable {
+        UploadBarrierStatus::Durable
+    } else {
+        UploadBarrierStatus::CheckRemoteStore
+    }
+}
+
+/// Pure lifecycle state of a single-flight peer blob fetch leader guard
+/// (`mabox-storage/src/peer.rs` `InFlightLeaderGuard`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum InFlightFetchPhase {
+    #[default]
+    Pending,
+    ReadyPendingDrop,
+    SettledReady,
+    SettledFailed,
+}
+
+/// Input event driving [`InFlightFetchFsm`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum InFlightFetchEvent {
+    /// Leader verified and saved the fetched blob before dropping the guard.
+    SetReady,
+    /// RAII leader guard dropped (normal return, early `?`, or panic unwind).
+    DropLeader,
+}
+
+/// Side-effect emitted by [`InFlightFetchFsm`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InFlightFetchEffect {
+    /// Remove the digest from the in-flight map, publish `Ready`, and wake all followers.
+    RemoveAndPublishReady,
+    /// Remove the digest from the in-flight map, publish `Failed`, and wake all followers.
+    RemoveAndPublishFailed,
+}
+
+/// Pure Sans-I/O single-flight peer fetch guard FSM guaranteeing followers never
+/// deadlock on leader error or panic unwind.
+pub struct InFlightFetchFsm;
+
+impl InFlightFetchFsm {
+    /// Zero-allocation `const fn` transition used directly by `InFlightLeaderGuard`.
+    #[must_use]
+    pub const fn transition(
+        state: InFlightFetchPhase,
+        event: InFlightFetchEvent,
+    ) -> (InFlightFetchPhase, Option<InFlightFetchEffect>) {
+        match (state, event) {
+            (InFlightFetchPhase::Pending, InFlightFetchEvent::SetReady) => {
+                (InFlightFetchPhase::ReadyPendingDrop, None)
+            }
+            (InFlightFetchPhase::Pending, InFlightFetchEvent::DropLeader) => (
+                InFlightFetchPhase::SettledFailed,
+                Some(InFlightFetchEffect::RemoveAndPublishFailed),
+            ),
+            (InFlightFetchPhase::ReadyPendingDrop, InFlightFetchEvent::DropLeader) => (
+                InFlightFetchPhase::SettledReady,
+                Some(InFlightFetchEffect::RemoveAndPublishReady),
+            ),
+            (other, InFlightFetchEvent::SetReady | InFlightFetchEvent::DropLeader) => (other, None),
+        }
+    }
+}
+
+impl PureStateMachine for InFlightFetchFsm {
+    type State = InFlightFetchPhase;
+    type Event = InFlightFetchEvent;
+    type Effect = InFlightFetchEffect;
+    type Error = &'static str;
+
+    fn step(
+        state: &Self::State,
+        event: &Self::Event,
+    ) -> Result<StepOutcome<Self::State, Self::Effect>, Self::Error> {
+        let (next, effect) = Self::transition(*state, *event);
+        Ok(StepOutcome {
+            state: next,
+            effects: effect.into_iter().collect(),
+        })
+    }
+
+    fn check_invariants(_state: &Self::State) -> Result<(), &'static str> {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         CheckpointDeleteOutcome, CheckpointDurabilityKind, CheckpointEffect, CheckpointEvent,
         CheckpointFsm, CheckpointFsmError, CheckpointGcState, CheckpointLifecycleStatus,
-        CheckpointPinKind, DurabilityTransition, PureCheckpointEntry, can_evict_local_blob,
+        CheckpointPinKind, DurabilityTransition, InFlightFetchEffect, InFlightFetchEvent,
+        InFlightFetchFsm, InFlightFetchPhase, PureCheckpointEntry, UploadAdmissionDecision,
+        UploadAttemptOutcome, UploadBarrierStatus, UploadRetryDecision, can_evict_local_blob,
         evaluate_checkpoint_delete_event, evaluate_checkpoint_delete_pins,
         evaluate_checkpoint_durability_transition, evaluate_checkpoint_resolvable,
+        evaluate_upload_admission, evaluate_upload_attempt, evaluate_upload_wait_barrier,
     };
     use crate::fsm::{PureStateMachine, bfs_verify};
 
@@ -994,5 +1196,129 @@ mod tests {
         assert!(report.states_explored >= 40);
         assert!(report.transitions_checked >= 500);
         assert!(!report.truncated);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn upload_queue_guards_and_in_flight_fetch_fsm_cover_all_boundaries() {
+        // Upload admission backpressure boundaries.
+        assert_eq!(
+            evaluate_upload_admission(true, true, 100, 10, 0, 0, 0),
+            UploadAdmissionDecision::RejectShutdown
+        );
+        assert_eq!(
+            evaluate_upload_admission(false, false, 100, 10, 0, 0, 0),
+            UploadAdmissionDecision::RejectNoWorkers
+        );
+        assert_eq!(
+            evaluate_upload_admission(false, true, 0, 500, 1, 500, 0),
+            UploadAdmissionDecision::BypassBudget
+        );
+        assert_eq!(
+            evaluate_upload_admission(false, true, 100, 0, 1, 500, 0),
+            UploadAdmissionDecision::BypassBudget
+        );
+        // Oversized single snapshot admitted when queue & reservations are empty.
+        assert_eq!(
+            evaluate_upload_admission(false, true, 100, 500, 0, 0, 0),
+            UploadAdmissionDecision::AdmitAndReserve
+        );
+        // Exact budget boundary admitted when active > 0; +1 byte waits.
+        assert_eq!(
+            evaluate_upload_admission(false, true, 100, 40, 1, 50, 10),
+            UploadAdmissionDecision::AdmitAndReserve
+        );
+        assert_eq!(
+            evaluate_upload_admission(false, true, 100, 41, 1, 50, 10),
+            UploadAdmissionDecision::WaitForSpace
+        );
+        // Active upload alone (reserved_bytes == 0) blocks over-budget admit.
+        assert_eq!(
+            evaluate_upload_admission(false, true, 100, 60, 1, 50, 0),
+            UploadAdmissionDecision::WaitForSpace
+        );
+        // Active reservation alone (active_count == 0) blocks over-budget admit.
+        assert_eq!(
+            evaluate_upload_admission(false, true, 100, 60, 0, 0, 50),
+            UploadAdmissionDecision::WaitForSpace
+        );
+
+        // Upload attempt retry/backoff & manifest-removed unpin guard.
+        assert_eq!(
+            evaluate_upload_attempt(UploadAttemptOutcome::Published, 1, 3, 250, 1000),
+            UploadRetryDecision::Succeeded
+        );
+        assert_eq!(
+            evaluate_upload_attempt(UploadAttemptOutcome::ManifestRemoved, 1, 3, 250, 1000),
+            UploadRetryDecision::RemovedCheckUnpin
+        );
+        assert_eq!(
+            evaluate_upload_attempt(UploadAttemptOutcome::TransientError, 1, 3, 250, 1000),
+            UploadRetryDecision::RetryWithNextBackoffMs(500)
+        );
+        assert_eq!(
+            evaluate_upload_attempt(UploadAttemptOutcome::TransientError, 2, 3, 600, 1000),
+            UploadRetryDecision::RetryWithNextBackoffMs(1000)
+        );
+        assert_eq!(
+            evaluate_upload_attempt(UploadAttemptOutcome::TransientError, 3, 3, 1000, 1000),
+            UploadRetryDecision::TerminalFailure
+        );
+
+        // Wait barrier precedence: active > failed > durable > check remote store.
+        assert_eq!(
+            evaluate_upload_wait_barrier(true, true, true),
+            UploadBarrierStatus::WaitActive
+        );
+        assert_eq!(
+            evaluate_upload_wait_barrier(false, true, true),
+            UploadBarrierStatus::Failed
+        );
+        assert_eq!(
+            evaluate_upload_wait_barrier(false, false, true),
+            UploadBarrierStatus::Durable
+        );
+        assert_eq!(
+            evaluate_upload_wait_barrier(false, false, false),
+            UploadBarrierStatus::CheckRemoteStore
+        );
+
+        // Exhaustive BFS over InFlightFetchFsm.
+        let report = bfs_verify::<InFlightFetchFsm, _>(
+            InFlightFetchPhase::Pending,
+            |_s| vec![InFlightFetchEvent::SetReady, InFlightFetchEvent::DropLeader],
+            32,
+        )
+        .expect("InFlightFetchFsm must settle cleanly without deadlock");
+        assert!(!report.truncated);
+        assert_eq!(report.states_explored, 4);
+
+        let ready_pending =
+            InFlightFetchFsm::step(&InFlightFetchPhase::Pending, &InFlightFetchEvent::SetReady)
+                .unwrap();
+        assert_eq!(ready_pending.state, InFlightFetchPhase::ReadyPendingDrop);
+        assert_eq!(ready_pending.effects, Vec::new());
+        let settled_ready =
+            InFlightFetchFsm::step(&ready_pending.state, &InFlightFetchEvent::DropLeader).unwrap();
+        assert_eq!(settled_ready.state, InFlightFetchPhase::SettledReady);
+        assert_eq!(
+            settled_ready.effects,
+            vec![InFlightFetchEffect::RemoveAndPublishReady]
+        );
+        let settled_noop =
+            InFlightFetchFsm::step(&settled_ready.state, &InFlightFetchEvent::DropLeader).unwrap();
+        assert_eq!(settled_noop.state, InFlightFetchPhase::SettledReady);
+        assert_eq!(settled_noop.effects, Vec::new());
+
+        let settled_failed = InFlightFetchFsm::step(
+            &InFlightFetchPhase::Pending,
+            &InFlightFetchEvent::DropLeader,
+        )
+        .unwrap();
+        assert_eq!(settled_failed.state, InFlightFetchPhase::SettledFailed);
+        assert_eq!(
+            settled_failed.effects,
+            vec![InFlightFetchEffect::RemoveAndPublishFailed]
+        );
     }
 }

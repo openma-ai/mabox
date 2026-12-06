@@ -22,11 +22,11 @@ Checks all 5 FVDD rings and 6 orthogonal verification slots (ADR-018):
 6. Ring 4 verification crate (`crates/mabox-verify/`):
    Verifies `publish = false` and all 6 verification slot test suites exist.
 7. Production delegation:
-   Verifies production shells across all 10 stateful crates (`mabox-core`,
+   Verifies production shells across all 11 stateful crates (`mabox-core`,
    `mabox-control`, `mabox-storage`, `mabox-proxy`, `mabox-guest-agent`,
-   `mabox-vfs`, `mabox-vm-shim`, `mabox-ublk`, `mabox-uffd`, `mabox-workspace`)
-   actively delegate to the pure `fsm` kernel so verified transitions remain
-   the single source of truth.
+   `mabox-vfs`, `mabox-vm-shim`, `mabox-ublk`, `mabox-uffd`, `mabox-workspace`,
+   `mabox-node`) actively delegate to the pure `fsm` kernel so verified
+   transitions remain the single source of truth.
 """
 
 from __future__ import annotations
@@ -287,7 +287,12 @@ def check_production_delegation(errors: list[str]) -> int:
         ("crates/mabox-control/src/services.rs", "evaluate_service_demand_scaling"),
         ("crates/mabox-control/src/services.rs", "should_destroy_replica"),
         ("crates/mabox-control/src/http_server.rs", "evaluate_replica_health_sync"),
+        ("crates/mabox-control/src/templates.rs", "validate_template_build_event"),
         ("crates/mabox-storage/src/lib.rs", "can_evict_local_blob"),
+        ("crates/mabox-storage/src/upload_queue.rs", "evaluate_upload_admission"),
+        ("crates/mabox-storage/src/upload_queue.rs", "evaluate_upload_attempt"),
+        ("crates/mabox-storage/src/upload_queue.rs", "evaluate_upload_wait_barrier"),
+        ("crates/mabox-storage/src/peer.rs", "InFlightFetchFsm::transition"),
         ("crates/mabox-proxy/src/lib.rs", "mabox_core::fsm::policy::"),
         ("crates/mabox-proxy/src/ingress_tunnel.rs", "EdgeStreamOpenFsm::step"),
         ("crates/mabox-proxy/src/ingress_tunnel.rs", "evaluate_tunnel_stream_open"),
@@ -304,6 +309,10 @@ def check_production_delegation(errors: list[str]) -> int:
         ("crates/mabox-uffd/src/lib.rs", "UffdFaultFsm::step"),
         ("crates/mabox-uffd/src/lib.rs", "evaluate_partial_op_pages"),
         ("crates/mabox-workspace/src/patch.rs", "PatchHunkFsm::transition"),
+        ("crates/mabox-node/src/lib.rs", "validate_node_command_fence"),
+        ("crates/mabox-node/src/lib.rs", "advance_recorded_fence"),
+        ("crates/mabox-node/src/lib.rs", "evaluate_lease_phase"),
+        ("crates/mabox-node/src/vz.rs", "VzSlotTableState"),
     )
     for rel_path, token in expected_refs:
         full = ROOT / rel_path

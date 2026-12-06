@@ -334,40 +334,39 @@ impl CheckpointUploadManager {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.shutdown {
-            return Err(StorageError::Backend(
-                "checkpoint upload manager is shut down".into(),
-            ));
-        }
-        if !guard.has_workers {
-            return Err(StorageError::Backend(
-                "checkpoint upload manager has no live worker threads".into(),
-            ));
-        }
-        if budget == 0 || estimated_bytes == 0 {
-            return Ok(());
-        }
         loop {
             let now = Instant::now();
             prune_expired_reservations(&mut guard, now);
-            if guard.shutdown {
-                return Err(StorageError::Backend(
-                    "checkpoint upload manager is shut down".into(),
-                ));
-            }
-            if !guard.has_workers {
-                return Err(StorageError::Backend(
-                    "checkpoint upload manager has no live worker threads".into(),
-                ));
-            }
-            let in_use = guard.pending_bytes.saturating_add(guard.reserved_bytes);
-            let has_in_flight = !guard.active.is_empty() || guard.reserved_bytes > 0;
-            if !has_in_flight || in_use.saturating_add(estimated_bytes) <= budget {
-                guard
-                    .reservations
-                    .push_back((now + ADMISSION_RESERVATION_TTL, estimated_bytes));
-                guard.reserved_bytes = guard.reserved_bytes.saturating_add(estimated_bytes);
-                return Ok(());
+            match mabox_core::fsm::checkpoint::evaluate_upload_admission(
+                guard.shutdown,
+                guard.has_workers,
+                budget,
+                estimated_bytes,
+                guard.active.len(),
+                guard.pending_bytes,
+                guard.reserved_bytes,
+            ) {
+                mabox_core::fsm::checkpoint::UploadAdmissionDecision::RejectShutdown => {
+                    return Err(StorageError::Backend(
+                        "checkpoint upload manager is shut down".into(),
+                    ));
+                }
+                mabox_core::fsm::checkpoint::UploadAdmissionDecision::RejectNoWorkers => {
+                    return Err(StorageError::Backend(
+                        "checkpoint upload manager has no live worker threads".into(),
+                    ));
+                }
+                mabox_core::fsm::checkpoint::UploadAdmissionDecision::BypassBudget => {
+                    return Ok(());
+                }
+                mabox_core::fsm::checkpoint::UploadAdmissionDecision::AdmitAndReserve => {
+                    guard
+                        .reservations
+                        .push_back((now + ADMISSION_RESERVATION_TTL, estimated_bytes));
+                    guard.reserved_bytes = guard.reserved_bytes.saturating_add(estimated_bytes);
+                    return Ok(());
+                }
+                mabox_core::fsm::checkpoint::UploadAdmissionDecision::WaitForSpace => {}
             }
             if now >= deadline {
                 return Err(StorageError::Backend(format!(
@@ -491,29 +490,40 @@ impl CheckpointUploadManager {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while guard.active.contains_key(&key) {
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(StorageError::Backend(format!(
-                    "timed out waiting for checkpoint {sandbox_id}/{checkpoint_id} remote durability after {} ms",
-                    timeout.as_millis()
-                )));
+        loop {
+            match mabox_core::fsm::checkpoint::evaluate_upload_wait_barrier(
+                guard.active.contains_key(&key),
+                guard.failed_outcomes.contains_key(&key),
+                guard.completed_durable.contains(&key),
+            ) {
+                mabox_core::fsm::checkpoint::UploadBarrierStatus::WaitActive => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(StorageError::Backend(format!(
+                            "timed out waiting for checkpoint {sandbox_id}/{checkpoint_id} remote durability after {} ms",
+                            timeout.as_millis()
+                        )));
+                    }
+                    let wait = deadline.saturating_duration_since(now);
+                    let (next_guard, _) = self
+                        .inner
+                        .done_cv
+                        .wait_timeout(guard, wait)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard = next_guard;
+                }
+                mabox_core::fsm::checkpoint::UploadBarrierStatus::Failed => {
+                    let reason = guard
+                        .failed_outcomes
+                        .get(&key)
+                        .map_or("unknown error", String::as_str);
+                    return Err(StorageError::Backend(format!(
+                        "remote upload failed for checkpoint {sandbox_id}/{checkpoint_id}: {reason}"
+                    )));
+                }
+                mabox_core::fsm::checkpoint::UploadBarrierStatus::Durable => return Ok(()),
+                mabox_core::fsm::checkpoint::UploadBarrierStatus::CheckRemoteStore => break,
             }
-            let wait = deadline.saturating_duration_since(now);
-            let (next_guard, _) = self
-                .inner
-                .done_cv
-                .wait_timeout(guard, wait)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard = next_guard;
-        }
-        if let Some(reason) = guard.failed_outcomes.get(&key) {
-            return Err(StorageError::Backend(format!(
-                "remote upload failed for checkpoint {sandbox_id}/{checkpoint_id}: {reason}"
-            )));
-        }
-        if guard.completed_durable.contains(&key) {
-            return Ok(());
         }
         drop(guard);
         if self
@@ -612,16 +622,39 @@ fn upload_worker_loop(inner: &UploadQueueInner) {
 
         let mut last_error = None;
         let mut backoff = inner.config.retry_base_delay;
+        let max_backoff_ms =
+            u64::try_from(inner.config.retry_max_delay.as_millis()).unwrap_or(u64::MAX);
         for attempt in 1..=inner.config.max_attempts {
-            match inner
+            let (attempt_outcome, err_msg) = match inner
                 .store
                 .publish_checkpoint_remote(&job.sandbox_id, &job.checkpoint_id)
             {
-                Ok(_) => {
+                Ok(_) => (
+                    mabox_core::fsm::checkpoint::UploadAttemptOutcome::Published,
+                    None,
+                ),
+                Err(StorageError::ManifestNotFound { .. }) => (
+                    mabox_core::fsm::checkpoint::UploadAttemptOutcome::ManifestRemoved,
+                    Some("checkpoint manifest removed before upload".to_owned()),
+                ),
+                Err(err) => (
+                    mabox_core::fsm::checkpoint::UploadAttemptOutcome::TransientError,
+                    Some(err.to_string()),
+                ),
+            };
+            let current_backoff_ms = u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX);
+            match mabox_core::fsm::checkpoint::evaluate_upload_attempt(
+                attempt_outcome,
+                attempt,
+                inner.config.max_attempts,
+                current_backoff_ms,
+                max_backoff_ms,
+            ) {
+                mabox_core::fsm::checkpoint::UploadRetryDecision::Succeeded => {
                     last_error = None;
                     break;
                 }
-                Err(StorageError::ManifestNotFound { .. }) => {
+                mabox_core::fsm::checkpoint::UploadRetryDecision::RemovedCheckUnpin => {
                     // Checkpoint was removed before upload finished; clean up WAL/pins
                     // only if we actually removed the WAL record (preventing double-unpin
                     // of shared base_layer blobs), and report failure instead of Durable.
@@ -632,15 +665,19 @@ fn upload_worker_loop(inner: &UploadQueueInner) {
                     {
                         inner.store.unpin_upload_digests(&job.blobs);
                     }
-                    last_error = Some("checkpoint manifest removed before upload".to_owned());
+                    last_error = err_msg;
                     break;
                 }
-                Err(err) => {
-                    last_error = Some(err.to_string());
-                    if attempt < inner.config.max_attempts {
-                        thread::sleep(backoff);
-                        backoff = backoff.saturating_mul(2).min(inner.config.retry_max_delay);
-                    }
+                mabox_core::fsm::checkpoint::UploadRetryDecision::RetryWithNextBackoffMs(
+                    next_ms,
+                ) => {
+                    last_error = err_msg;
+                    thread::sleep(backoff);
+                    backoff = Duration::from_millis(next_ms);
+                }
+                mabox_core::fsm::checkpoint::UploadRetryDecision::TerminalFailure => {
+                    last_error = err_msg;
+                    break;
                 }
             }
         }

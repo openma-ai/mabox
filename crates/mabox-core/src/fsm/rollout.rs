@@ -696,6 +696,151 @@ pub const fn evaluate_node_scale_down(
     }
 }
 
+/// Pure template build lifecycle status mirroring `mabox_control::TemplateStatus`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum PureTemplateStatus {
+    #[default]
+    Pending,
+    Building,
+    Ready,
+    Failed,
+    Deleting,
+}
+
+/// Pure guard deciding whether an incoming `TemplateBuildEvent` is valid for an
+/// existing template record: rejects version mismatches, terminal regressions,
+/// deleting transitions, `Building -> Pending` rollbacks, and non-owner builder
+/// reports while a build is still in progress.
+#[must_use]
+pub fn validate_template_build_event(
+    record_version: u64,
+    event_version: u64,
+    current_status: PureTemplateStatus,
+    incoming_status: PureTemplateStatus,
+    assigned_builder: Option<&str>,
+    event_node_id: &str,
+) -> bool {
+    if event_version != record_version {
+        return false;
+    }
+    if matches!(current_status, PureTemplateStatus::Deleting)
+        || matches!(incoming_status, PureTemplateStatus::Deleting)
+    {
+        return false;
+    }
+    if matches!(current_status, PureTemplateStatus::Failed) {
+        return false;
+    }
+    if matches!(current_status, PureTemplateStatus::Ready)
+        && !matches!(incoming_status, PureTemplateStatus::Ready)
+    {
+        return false;
+    }
+    if matches!(current_status, PureTemplateStatus::Building)
+        && matches!(incoming_status, PureTemplateStatus::Pending)
+    {
+        return false;
+    }
+    // Enforce single-builder ownership while a build is in progress; Ready -> Ready
+    // stays open to peer nodes for ADR-012 multi-compat Golden Snapshot re-bakes.
+    if !matches!(current_status, PureTemplateStatus::Ready)
+        && let Some(assigned) = assigned_builder.filter(|s| !s.is_empty())
+        && !event_node_id.is_empty()
+        && assigned != event_node_id
+    {
+        return false;
+    }
+    true
+}
+
+/// Canonical pure state for [`TemplateBuildFsm`] exhaustive BFS verification.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct TemplateBuildState {
+    pub version: u64,
+    pub status: PureTemplateStatus,
+    pub assigned_builder: Option<u8>,
+}
+
+/// Input event for [`TemplateBuildFsm`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum TemplateBuildFsmEvent {
+    ApplyBuildReport {
+        version: u64,
+        status: PureTemplateStatus,
+        node_id: u8,
+    },
+    RequestDelete,
+}
+
+/// Rejection reason for [`TemplateBuildFsm::step`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TemplateBuildFsmError {
+    RejectedByGuard,
+}
+
+/// Pure Sans-I/O template build lifecycle state machine.
+pub struct TemplateBuildFsm;
+
+impl PureStateMachine for TemplateBuildFsm {
+    type State = TemplateBuildState;
+    type Event = TemplateBuildFsmEvent;
+    type Effect = ();
+    type Error = TemplateBuildFsmError;
+
+    fn step(
+        state: &Self::State,
+        event: &Self::Event,
+    ) -> Result<StepOutcome<Self::State, Self::Effect>, Self::Error> {
+        let mut next = state.clone();
+        match *event {
+            TemplateBuildFsmEvent::ApplyBuildReport {
+                version,
+                status,
+                node_id,
+            } => {
+                let assigned_str = state
+                    .assigned_builder
+                    .map(|b| if b == 1 { "n1" } else { "n2" });
+                let node_str = if node_id == 0 {
+                    ""
+                } else if node_id == 1 {
+                    "n1"
+                } else {
+                    "n2"
+                };
+                if !validate_template_build_event(
+                    state.version,
+                    version,
+                    state.status,
+                    status,
+                    assigned_str,
+                    node_str,
+                ) {
+                    return Err(TemplateBuildFsmError::RejectedByGuard);
+                }
+                next.status = status;
+                if node_id != 0 {
+                    next.assigned_builder = Some(node_id);
+                }
+            }
+            TemplateBuildFsmEvent::RequestDelete => {
+                if state.status == PureTemplateStatus::Deleting {
+                    return Err(TemplateBuildFsmError::RejectedByGuard);
+                }
+                next.status = PureTemplateStatus::Deleting;
+            }
+        }
+        Ok(StepOutcome {
+            state: next,
+            effects: Vec::new(),
+        })
+    }
+
+    fn check_invariants(_state: &Self::State) -> Result<(), &'static str> {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -704,12 +849,14 @@ mod tests {
         AutoscalerLeaseError, AutoscalerLeaseEvent, AutoscalerLeaseFsm, AutoscalerLeaseState,
         AutoscalerNodeScaleDownDecision, AutoscalerNodeScaleDownInput,
         AutoscalerNodeScaleDownOutcome, BootingVmGrace, IdleTimerAction, PureNodeLifecycle,
-        PureNodeState, PureRolloutNode, RollbackNodeAction, RolloutClusterState, RolloutEffect,
-        RolloutEvent, RolloutFsm, RolloutFsmError, RolloutLifecycleStatus,
-        can_acquire_autoscaler_lease, can_commit_autoscaler_state, can_create_rollout_on_pool,
-        compute_autoscaler_lease_expiry, compute_remaining_wave_drain_budget,
-        evaluate_booting_vm_grace, evaluate_node_rollback_action, evaluate_node_scale_down,
-        is_sandbox_blocking_node_delete,
+        PureNodeState, PureRolloutNode, PureTemplateStatus, RollbackNodeAction,
+        RolloutClusterState, RolloutEffect, RolloutEvent, RolloutFsm, RolloutFsmError,
+        RolloutLifecycleStatus, TemplateBuildFsm, TemplateBuildFsmError, TemplateBuildFsmEvent,
+        TemplateBuildState, can_acquire_autoscaler_lease, can_commit_autoscaler_state,
+        can_create_rollout_on_pool, compute_autoscaler_lease_expiry,
+        compute_remaining_wave_drain_budget, evaluate_booting_vm_grace,
+        evaluate_node_rollback_action, evaluate_node_scale_down, is_sandbox_blocking_node_delete,
+        validate_template_build_event,
     };
     use crate::SandboxState;
     use crate::fsm::{PureStateMachine, bfs_verify};
@@ -1426,6 +1573,168 @@ mod tests {
                 decision: AutoscalerNodeScaleDownDecision::NotEligible,
                 timer: IdleTimerAction::KeepExistingOnly,
             }
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn exhaustive_bfs_template_build_fsm_and_guard_boundaries() {
+        let init = TemplateBuildState {
+            version: 1,
+            status: PureTemplateStatus::Pending,
+            assigned_builder: None,
+        };
+        let report = bfs_verify::<TemplateBuildFsm, _>(
+            init.clone(),
+            |_s| {
+                let mut evs = vec![TemplateBuildFsmEvent::RequestDelete];
+                for version in [1, 2] {
+                    for status in [
+                        PureTemplateStatus::Pending,
+                        PureTemplateStatus::Building,
+                        PureTemplateStatus::Ready,
+                        PureTemplateStatus::Failed,
+                        PureTemplateStatus::Deleting,
+                    ] {
+                        for node_id in [0, 1, 2] {
+                            evs.push(TemplateBuildFsmEvent::ApplyBuildReport {
+                                version,
+                                status,
+                                node_id,
+                            });
+                        }
+                    }
+                }
+                evs
+            },
+            200,
+        )
+        .expect("TemplateBuildFsm must preserve all build monotonicity invariants");
+        assert!(!report.truncated);
+        assert!(report.states_explored >= 10);
+
+        // Direct guard boundary checks.
+        assert!(!validate_template_build_event(
+            1,
+            2,
+            PureTemplateStatus::Pending,
+            PureTemplateStatus::Building,
+            None,
+            "n1"
+        ));
+        assert!(!validate_template_build_event(
+            1,
+            1,
+            PureTemplateStatus::Deleting,
+            PureTemplateStatus::Ready,
+            None,
+            "n1"
+        ));
+        assert!(!validate_template_build_event(
+            1,
+            1,
+            PureTemplateStatus::Pending,
+            PureTemplateStatus::Deleting,
+            None,
+            "n1"
+        ));
+        assert!(!validate_template_build_event(
+            1,
+            1,
+            PureTemplateStatus::Failed,
+            PureTemplateStatus::Ready,
+            None,
+            "n1"
+        ));
+        assert!(!validate_template_build_event(
+            1,
+            1,
+            PureTemplateStatus::Ready,
+            PureTemplateStatus::Building,
+            Some("n1"),
+            "n1"
+        ));
+        // Ready -> Ready allows a different peer node (ADR-012 multi-compat re-bake).
+        assert!(validate_template_build_event(
+            1,
+            1,
+            PureTemplateStatus::Ready,
+            PureTemplateStatus::Ready,
+            Some("n1"),
+            "n2"
+        ));
+        assert!(!validate_template_build_event(
+            1,
+            1,
+            PureTemplateStatus::Building,
+            PureTemplateStatus::Pending,
+            Some("n1"),
+            "n1"
+        ));
+        // Single-builder ownership while Building: reject n2, allow n1, empty assigned, or empty node_id.
+        assert!(!validate_template_build_event(
+            1,
+            1,
+            PureTemplateStatus::Building,
+            PureTemplateStatus::Ready,
+            Some("n1"),
+            "n2"
+        ));
+        assert!(validate_template_build_event(
+            1,
+            1,
+            PureTemplateStatus::Building,
+            PureTemplateStatus::Ready,
+            Some("n1"),
+            "n1"
+        ));
+        assert!(validate_template_build_event(
+            1,
+            1,
+            PureTemplateStatus::Building,
+            PureTemplateStatus::Ready,
+            Some(""),
+            "n2"
+        ));
+        assert!(validate_template_build_event(
+            1,
+            1,
+            PureTemplateStatus::Building,
+            PureTemplateStatus::Ready,
+            Some("n1"),
+            ""
+        ));
+
+        // Direct FSM transitions.
+        let b1 = TemplateBuildFsm::step(
+            &init,
+            &TemplateBuildFsmEvent::ApplyBuildReport {
+                version: 1,
+                status: PureTemplateStatus::Building,
+                node_id: 1,
+            },
+        )
+        .unwrap()
+        .state;
+        assert_eq!(b1.assigned_builder, Some(1));
+        assert_eq!(
+            TemplateBuildFsm::step(
+                &b1,
+                &TemplateBuildFsmEvent::ApplyBuildReport {
+                    version: 1,
+                    status: PureTemplateStatus::Ready,
+                    node_id: 2,
+                }
+            ),
+            Err(TemplateBuildFsmError::RejectedByGuard)
+        );
+        let del = TemplateBuildFsm::step(&b1, &TemplateBuildFsmEvent::RequestDelete)
+            .unwrap()
+            .state;
+        assert_eq!(del.status, PureTemplateStatus::Deleting);
+        assert_eq!(
+            TemplateBuildFsm::step(&del, &TemplateBuildFsmEvent::RequestDelete),
+            Err(TemplateBuildFsmError::RejectedByGuard)
         );
     }
 }

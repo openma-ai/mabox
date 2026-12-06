@@ -907,23 +907,16 @@ impl LeaseRecord {
     }
 
     fn status_at(&self, now_unix_ms: u64) -> LeaseStatus {
-        let phase = if self
-            .hard_deadline
-            .is_some_and(|deadline| now_unix_ms >= deadline)
-        {
-            LeasePhase::HardExpired
-        } else if self
-            .expires_at
-            .is_some_and(|deadline| now_unix_ms >= deadline)
-        {
-            LeasePhase::Expired
-        } else if self
-            .expires_at
-            .is_some_and(|deadline| deadline.saturating_sub(now_unix_ms) <= self.renewal_window)
-        {
-            LeasePhase::RenewalWindow
-        } else {
-            LeasePhase::Active
+        let phase = match mabox_core::fsm::node::evaluate_lease_phase(
+            now_unix_ms,
+            self.expires_at,
+            self.hard_deadline,
+            self.renewal_window,
+        ) {
+            mabox_core::fsm::node::PureLeasePhase::Active => LeasePhase::Active,
+            mabox_core::fsm::node::PureLeasePhase::RenewalWindow => LeasePhase::RenewalWindow,
+            mabox_core::fsm::node::PureLeasePhase::Expired => LeasePhase::Expired,
+            mabox_core::fsm::node::PureLeasePhase::HardExpired => LeasePhase::HardExpired,
         };
         LeaseStatus {
             expires_at_unix_ms: self.expires_at,
@@ -8907,10 +8900,35 @@ where
         self.completed.remove(operation_id);
     }
 
+    fn validate_fence_for(
+        &self,
+        id: &SandboxId,
+        generation: u64,
+        fence_token: u64,
+    ) -> Result<(), LoopbackError<R::Error>> {
+        let recorded = self
+            .fences
+            .get(id)
+            .copied()
+            .map(|(gen_num, fence)| mabox_core::fsm::FenceStamp::new(gen_num, fence));
+        mabox_core::fsm::node::validate_node_command_fence(
+            recorded,
+            mabox_core::fsm::FenceStamp::new(generation, fence_token),
+        )
+        .map_err(|expected| LoopbackError::StaleFence {
+            expected_generation: expected.generation,
+            expected_fence: expected.fence_token,
+        })
+    }
+
     fn record_fence(&mut self, id: SandboxId, generation: u64, fence_token: u64) {
+        let incoming = mabox_core::fsm::FenceStamp::new(generation, fence_token);
         if let Some(existing) = self.fences.get_mut(&id) {
-            existing.0 = existing.0.max(generation);
-            existing.1 = existing.1.max(fence_token);
+            let advanced = mabox_core::fsm::node::advance_recorded_fence(
+                Some(mabox_core::fsm::FenceStamp::new(existing.0, existing.1)),
+                incoming,
+            );
+            *existing = (advanced.generation, advanced.fence_token);
             return;
         }
         let mut checked = 0_usize;
@@ -8925,8 +8943,10 @@ where
                 self.fences.remove(&oldest);
             }
         }
+        let advanced = mabox_core::fsm::node::advance_recorded_fence(None, incoming);
         self.fence_order.push_back(id.clone());
-        self.fences.insert(id, (generation, fence_token));
+        self.fences
+            .insert(id, (advanced.generation, advanced.fence_token));
     }
 
     /// Applies one fenced command and returns a durable-looking node event.
@@ -8999,14 +9019,7 @@ where
         }
         let id = SandboxId::new(command.sandbox.clone())
             .map_err(|error| LoopbackError::InvalidSandboxId(error.to_string()))?;
-        if let Some((generation, fence)) = self.fences.get(&id).copied()
-            && (command.generation < generation || command.fence_token < fence)
-        {
-            return Err(LoopbackError::StaleFence {
-                expected_generation: generation,
-                expected_fence: fence,
-            });
-        }
+        self.validate_fence_for(&id, command.generation, command.fence_token)?;
 
         let status = match &command.kind {
             NodeCommandKind::Start => {
@@ -9090,14 +9103,7 @@ where
         }
         let id = SandboxId::new(request.sandbox.clone())
             .map_err(|error| LoopbackError::InvalidSandboxId(error.to_string()))?;
-        if let Some((generation, fence)) = self.fences.get(&id).copied()
-            && (request.generation < generation || request.fence_token < fence)
-        {
-            return Err(LoopbackError::StaleFence {
-                expected_generation: generation,
-                expected_fence: fence,
-            });
-        }
+        self.validate_fence_for(&id, request.generation, request.fence_token)?;
         self.agent
             .validate_exec_ready(&id)
             .map_err(LoopbackError::Runtime)?;
@@ -9145,14 +9151,7 @@ where
         }
         let id = SandboxId::new(request.sandbox.clone())
             .map_err(|error| LoopbackError::InvalidSandboxId(error.to_string()))?;
-        if let Some((generation, fence)) = self.fences.get(&id).copied()
-            && (request.generation < generation || request.fence_token < fence)
-        {
-            return Err(LoopbackError::StaleFence {
-                expected_generation: generation,
-                expected_fence: fence,
-            });
-        }
+        self.validate_fence_for(&id, request.generation, request.fence_token)?;
         let guest_request = ExecRequest {
             request_id: request.request.request_id,
             program: request.request.program.clone(),

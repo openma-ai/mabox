@@ -212,13 +212,8 @@ pub struct MacosSlotStats {
     pub active_sandboxes: Vec<String>,
 }
 
-#[derive(Debug)]
-struct ActiveMacosSlot {
-    sandbox_id: SandboxId,
-    last_used_seq: u64,
-    in_flight_execs: usize,
-    starting: bool,
-    evicting: bool,
+#[derive(Debug, Default)]
+struct MacosSlotIoMeta {
     ctl_socket: Option<PathBuf>,
     eviction_vmstate_path: Option<PathBuf>,
     evicted_flag: Option<Arc<AtomicBool>>,
@@ -226,10 +221,8 @@ struct ActiveMacosSlot {
 
 #[derive(Debug)]
 struct MacosSlotCoordinatorState {
-    active: HashMap<SandboxId, ActiveMacosSlot>,
-    next_seq: u64,
-    evictions_total: u64,
-    swap_ins_total: u64,
+    fsm: mabox_core::fsm::node::VzSlotTableState<SandboxId>,
+    io_meta: HashMap<SandboxId, MacosSlotIoMeta>,
 }
 
 /// Cross-shard coordinator enforcing Apple's physical 2-VM concurrent macOS
@@ -251,14 +244,13 @@ impl MacosVmSlotCoordinator {
     /// Creates a new coordinator clamped strictly to `1..=2` active macOS VM slots.
     #[must_use]
     pub fn new(max_active_slots: usize) -> Self {
+        let clamped = max_active_slots.clamp(1, APPLE_MAX_CONCURRENT_MACOS_VMS);
         Self {
-            max_active_slots: max_active_slots.clamp(1, APPLE_MAX_CONCURRENT_MACOS_VMS),
+            max_active_slots: clamped,
             slot_wait_timeout: DEFAULT_MACOS_SLOT_WAIT_TIMEOUT,
             state: Mutex::new(MacosSlotCoordinatorState {
-                active: HashMap::new(),
-                next_seq: 1,
-                evictions_total: 0,
-                swap_ins_total: 0,
+                fsm: mabox_core::fsm::node::VzSlotTableState::new(clamped),
+                io_meta: HashMap::new(),
             }),
             changed: Condvar::new(),
         }
@@ -287,17 +279,17 @@ impl MacosVmSlotCoordinator {
                 ..MacosSlotStats::default()
             };
         };
-        let mut active_sandboxes: Vec<String> = guard
+        let active_sandboxes: Vec<String> = guard
+            .fsm
             .active
             .keys()
             .map(|id| id.as_str().to_owned())
             .collect();
-        active_sandboxes.sort();
         MacosSlotStats {
             max_active_slots: self.max_active_slots,
-            active_slots: guard.active.len(),
-            evictions_total: guard.evictions_total,
-            swap_ins_total: guard.swap_ins_total,
+            active_slots: guard.fsm.active.len(),
+            evictions_total: guard.fsm.evictions_total,
+            swap_ins_total: guard.fsm.swap_ins_total,
             active_sandboxes,
         }
     }
@@ -331,65 +323,40 @@ impl MacosVmSlotCoordinator {
                     AppleVzRuntimeError::Control("macOS VM slot coordinator mutex poisoned".into())
                 })?;
 
-                // If sandbox already owns a slot, mark starting and reuse it.
-                if guard.active.contains_key(sandbox_id) {
-                    guard.next_seq = guard.next_seq.saturating_add(1);
-                    let seq = guard.next_seq;
-                    if let Some(existing) = guard.active.get_mut(sandbox_id) {
-                        existing.last_used_seq = seq;
-                        existing.starting = true;
+                let decision = guard.fsm.reserve_step(sandbox_id.clone());
+                mabox_core::invariant!(
+                    guard.fsm.check_invariants().is_ok(),
+                    "macOS VZ slot coordinator violated physical slot invariants"
+                );
+                match decision {
+                    mabox_core::fsm::node::VzReserveDecision::ReusedExisting => {
+                        return Ok(evicted_victim);
                     }
-                    return Ok(evicted_victim);
-                }
-
-                if guard.active.len() < self.max_active_slots {
-                    guard.next_seq = guard.next_seq.saturating_add(1);
-                    let seq = guard.next_seq;
-                    guard.active.insert(
-                        sandbox_id.clone(),
-                        ActiveMacosSlot {
-                            sandbox_id: sandbox_id.clone(),
-                            last_used_seq: seq,
-                            in_flight_execs: 0,
-                            starting: true,
-                            evicting: false,
-                            ctl_socket: None,
-                            eviction_vmstate_path: None,
-                            evicted_flag: None,
-                        },
-                    );
-                    return Ok(evicted_victim);
-                }
-
-                // Pick the least-recently-used idle macOS VM slot.
-                let victim_id = guard
-                    .active
-                    .values()
-                    .filter(|slot| !slot.starting && !slot.evicting && slot.in_flight_execs == 0)
-                    .min_by_key(|slot| slot.last_used_seq)
-                    .map(|slot| slot.sandbox_id.clone());
-
-                if let Some(vid) = victim_id
-                    && let Some(slot) = guard.active.get_mut(&vid)
-                {
-                    slot.evicting = true;
-                    Some((
-                        vid,
-                        slot.ctl_socket.clone(),
-                        slot.eviction_vmstate_path.clone(),
-                        slot.evicted_flag.clone(),
-                    ))
-                } else {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        return Err(AppleVzRuntimeError::Control(format!(
-                            "all {} physical macOS VM slot(s) are actively busy; retry once an exec finishes or scale out to another Mac node",
-                            self.max_active_slots
-                        )));
+                    mabox_core::fsm::node::VzReserveDecision::AllocatedFreeSlot => {
+                        guard.io_meta.entry(sandbox_id.clone()).or_default();
+                        return Ok(evicted_victim);
                     }
-                    let wait_for = (deadline - now).min(Duration::from_millis(250));
-                    let _ = self.changed.wait_timeout(guard, wait_for);
-                    None
+                    mabox_core::fsm::node::VzReserveDecision::EvictVictim(vid) => {
+                        let meta = guard.io_meta.get(&vid);
+                        Some((
+                            vid,
+                            meta.and_then(|m| m.ctl_socket.clone()),
+                            meta.and_then(|m| m.eviction_vmstate_path.clone()),
+                            meta.and_then(|m| m.evicted_flag.clone()),
+                        ))
+                    }
+                    mabox_core::fsm::node::VzReserveDecision::AllSlotsBusy => {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            return Err(AppleVzRuntimeError::Control(format!(
+                                "all {} physical macOS VM slot(s) are actively busy; retry once an exec finishes or scale out to another Mac node",
+                                self.max_active_slots
+                            )));
+                        }
+                        let wait_for = (deadline - now).min(Duration::from_millis(250));
+                        let _ = self.changed.wait_timeout(guard, wait_for);
+                        None
+                    }
                 }
             };
 
@@ -432,15 +399,21 @@ impl MacosVmSlotCoordinator {
             })?;
             match evict_res {
                 Ok(()) => {
-                    guard.active.remove(&victim_id);
-                    guard.evictions_total = guard.evictions_total.saturating_add(1);
+                    guard.fsm.finish_eviction(&victim_id, true);
+                    guard.io_meta.remove(&victim_id);
+                    mabox_core::invariant!(
+                        guard.fsm.check_invariants().is_ok(),
+                        "macOS VZ slot coordinator violated invariants after eviction"
+                    );
                     evicted_victim = Some(victim_id);
                     self.changed.notify_all();
                 }
                 Err(error) => {
-                    if let Some(slot) = guard.active.get_mut(&victim_id) {
-                        slot.evicting = false;
-                    }
+                    guard.fsm.finish_eviction(&victim_id, false);
+                    mabox_core::invariant!(
+                        guard.fsm.check_invariants().is_ok(),
+                        "macOS VZ slot coordinator violated invariants after eviction rollback"
+                    );
                     self.changed.notify_all();
                     return Err(error);
                 }
@@ -459,33 +432,19 @@ impl MacosVmSlotCoordinator {
         is_swap_in: bool,
     ) {
         if let Ok(mut guard) = self.state.lock() {
-            guard.next_seq = guard.next_seq.saturating_add(1);
-            let seq = guard.next_seq;
-            if is_swap_in {
-                guard.swap_ins_total = guard.swap_ins_total.saturating_add(1);
-            }
-            if let Some(slot) = guard.active.get_mut(sandbox_id) {
-                slot.last_used_seq = seq;
-                slot.starting = false;
-                slot.evicting = false;
-                slot.ctl_socket = Some(ctl_socket);
-                slot.eviction_vmstate_path = Some(eviction_vmstate_path);
-                slot.evicted_flag = Some(evicted_flag);
-            } else {
-                guard.active.insert(
-                    sandbox_id.clone(),
-                    ActiveMacosSlot {
-                        sandbox_id: sandbox_id.clone(),
-                        last_used_seq: seq,
-                        in_flight_execs: 0,
-                        starting: false,
-                        evicting: false,
-                        ctl_socket: Some(ctl_socket),
-                        eviction_vmstate_path: Some(eviction_vmstate_path),
-                        evicted_flag: Some(evicted_flag),
-                    },
-                );
-            }
+            guard.fsm.commit_slot(sandbox_id.clone(), is_swap_in);
+            guard.io_meta.insert(
+                sandbox_id.clone(),
+                MacosSlotIoMeta {
+                    ctl_socket: Some(ctl_socket),
+                    eviction_vmstate_path: Some(eviction_vmstate_path),
+                    evicted_flag: Some(evicted_flag),
+                },
+            );
+            mabox_core::invariant!(
+                guard.fsm.check_invariants().is_ok(),
+                "macOS VZ slot coordinator violated invariants on commit_slot"
+            );
             self.changed.notify_all();
         }
     }
@@ -493,10 +452,12 @@ impl MacosVmSlotCoordinator {
     /// Releases a physical macOS VM slot (called on `destroy`, explicit
     /// pause-eviction, or boot failure rollback).
     pub fn release_slot(&self, sandbox_id: &SandboxId) {
-        if let Ok(mut guard) = self.state.lock()
-            && guard.active.remove(sandbox_id).is_some()
-        {
-            self.changed.notify_all();
+        if let Ok(mut guard) = self.state.lock() {
+            let removed = guard.fsm.release_slot(sandbox_id);
+            guard.io_meta.remove(sandbox_id);
+            if removed {
+                self.changed.notify_all();
+            }
         }
     }
 
@@ -514,20 +475,22 @@ impl MacosVmSlotCoordinator {
         let mut guard = self.state.lock().map_err(|_| {
             AppleVzRuntimeError::Control("macOS VM slot coordinator mutex poisoned".into())
         })?;
-        guard.next_seq = guard.next_seq.saturating_add(1);
-        let seq = guard.next_seq;
-        let slot = guard.active.get_mut(sandbox_id).ok_or_else(|| {
-            AppleVzRuntimeError::Control(format!(
-                "macOS sandbox {sandbox_id} is currently slot-evicted and must swap in before exec"
-            ))
+        guard.fsm.acquire_exec(sandbox_id).map_err(|err| match err {
+            mabox_core::fsm::node::VzExecLeaseError::SlotEvicted => {
+                AppleVzRuntimeError::Control(format!(
+                    "macOS sandbox {sandbox_id} is currently slot-evicted and must swap in before exec"
+                ))
+            }
+            mabox_core::fsm::node::VzExecLeaseError::SlotEvicting => {
+                AppleVzRuntimeError::Control(format!(
+                    "macOS sandbox {sandbox_id} is being evicted from its physical slot; retry exec"
+                ))
+            }
         })?;
-        if slot.evicting {
-            return Err(AppleVzRuntimeError::Control(format!(
-                "macOS sandbox {sandbox_id} is being evicted from its physical slot; retry exec"
-            )));
-        }
-        slot.in_flight_execs = slot.in_flight_execs.saturating_add(1);
-        slot.last_used_seq = seq;
+        mabox_core::invariant!(
+            guard.fsm.check_invariants().is_ok(),
+            "macOS VZ slot coordinator violated invariants on acquire_exec"
+        );
         Ok(MacosExecLease {
             coordinator: Arc::clone(self),
             sandbox_id: sandbox_id.clone(),
@@ -545,10 +508,8 @@ pub struct MacosExecLease {
 
 impl Clone for MacosExecLease {
     fn clone(&self) -> Self {
-        if let Ok(mut guard) = self.coordinator.state.lock()
-            && let Some(slot) = guard.active.get_mut(&self.sandbox_id)
-        {
-            slot.in_flight_execs = slot.in_flight_execs.saturating_add(1);
+        if let Ok(mut guard) = self.coordinator.state.lock() {
+            guard.fsm.clone_exec(&self.sandbox_id);
         }
         Self {
             coordinator: Arc::clone(&self.coordinator),
@@ -560,12 +521,9 @@ impl Clone for MacosExecLease {
 impl Drop for MacosExecLease {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.coordinator.state.lock()
-            && let Some(slot) = guard.active.get_mut(&self.sandbox_id)
+            && guard.fsm.release_exec(&self.sandbox_id)
         {
-            slot.in_flight_execs = slot.in_flight_execs.saturating_sub(1);
-            if slot.in_flight_execs == 0 {
-                self.coordinator.changed.notify_all();
-            }
+            self.coordinator.changed.notify_all();
         }
     }
 }

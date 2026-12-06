@@ -30,6 +30,19 @@ pub enum TemplateStatus {
 }
 
 impl TemplateStatus {
+    /// Projects this template status onto the pure Sans-I/O FVDD
+    /// [`mabox_core::fsm::rollout::PureTemplateStatus`].
+    #[must_use]
+    pub const fn as_fsm_status(self) -> mabox_core::fsm::rollout::PureTemplateStatus {
+        match self {
+            Self::Pending => mabox_core::fsm::rollout::PureTemplateStatus::Pending,
+            Self::Building => mabox_core::fsm::rollout::PureTemplateStatus::Building,
+            Self::Ready => mabox_core::fsm::rollout::PureTemplateStatus::Ready,
+            Self::Failed => mabox_core::fsm::rollout::PureTemplateStatus::Failed,
+            Self::Deleting => mabox_core::fsm::rollout::PureTemplateStatus::Deleting,
+        }
+    }
+
     /// Returns the wire/SQL string representation of this status.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -583,32 +596,14 @@ pub fn validate_template_id(name: &str) -> Result<(), ControlError> {
 /// rejecting mismatched versions, terminal regressions, deleting templates,
 /// and non-owner builder reports fail-closed.
 pub fn apply_template_build_event(record: &mut TemplateRecord, event: &TemplateBuildEvent) -> bool {
-    if event.version != record.version {
-        return false;
-    }
-    if record.status == TemplateStatus::Deleting || event.status == TemplateStatus::Deleting {
-        return false;
-    }
-    if record.status == TemplateStatus::Failed {
-        return false;
-    }
-    if record.status == TemplateStatus::Ready && event.status != TemplateStatus::Ready {
-        return false;
-    }
-    if record.status == TemplateStatus::Building && event.status == TemplateStatus::Pending {
-        return false;
-    }
-    // Enforce single-builder ownership while a build is in progress.
-    // Ready -> Ready events remain open to other nodes for ADR-012 multi-compat
-    // Golden Snapshot re-bakes.
-    if record.status != TemplateStatus::Ready
-        && let Some(assigned) = record
-            .assigned_builder_node
-            .as_deref()
-            .filter(|s| !s.is_empty())
-        && !event.node_id.is_empty()
-        && assigned != event.node_id
-    {
+    if !mabox_core::fsm::rollout::validate_template_build_event(
+        record.version,
+        event.version,
+        record.status.as_fsm_status(),
+        event.status.as_fsm_status(),
+        record.assigned_builder_node.as_deref(),
+        &event.node_id,
+    ) {
         return false;
     }
     record.status = event.status;

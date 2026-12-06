@@ -335,6 +335,7 @@ async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
         }
         "shell" => cmd_shell(&mut globals, args).await,
         "acp" => acp_proxy::cmd_acp(&globals, args).await,
+        "stdio" => acp_proxy::cmd_stdio(&globals, args).await,
         "port-forward" | "pf" => {
             cmd_port_forward(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
@@ -5480,6 +5481,7 @@ SANDBOX LIFECYCLE (IDENTICAL ON LOCAL & CLOUD)
   cp                Copy files between host and <sandbox>:/path
   shell             Attach interactive PTY shell (apple-vz, firecracker, linux-ns, wsl, container)
   acp               Run local stdio ACP proxy bridged cleanly over 3-pipe WS/VSOCK into a sandbox
+  stdio             Run protocol-agnostic 3-pipe stdio passthrough into a sandbox (stream-json, app-server, rpc, MCP, LSP)
   port-forward | pf Forward local TCP ports into an air-gapped microVM over Virtio-VSOCK"
     );
 }

@@ -97,26 +97,31 @@ Users deliver pure business or evaluation OCI images without installing or pinni
                                                   • Turn-aware auto-pause/resume     InteractiveStart 3-pipe
 ```
 
-### 4.1 Clean 3-Pipe Stdio WebSocket Endpoint (`GET /_mabox/agent/{sandbox}/stdio`)
+### 4.1 Clean 3-Pipe Stdio WebSocket Endpoint (`GET /_mabox/agent/{sandbox}/stdio`) & Guest Runtime Defaults
 
 - Bridges RFC 6455 binary WebSocket frames over existing `MaboxMux` (`GUEST_AGENT_MUX_PORT = 0`) to `mabox-guest-agent`'s already-separated 3-pipe `InteractiveStart` / `InteractiveInput` / `InteractiveEof` / `ExecOutput { stream: Stdout | Stderr }` / `ExecFinished` frames (zero control-plane DB writes, strict `scope == "agent"` auth).
 - Minimal 1-byte binary frame tag preserves 8-bit cleanliness and strict `stdout`/`stderr` isolation:
   - Client -> Edge: `0x00 || payload` (`stdin`), `0x03` (`stdin` EOF)
   - Edge -> Client: `0x01 || payload` (`stdout`), `0x02 || payload` (`stderr`), `0x04 || exit_code_i32_be` (`exit`), `0x05 || utf8_msg` (`error`)
+- MicroVM runtimes (`Firecracker` and `Apple VZ`) push per-sandbox `template_env` (including resolved harness `PATH` and `env_defaults`), egress `proxy_env` (including secret placeholders), and `template_workdir` into `mabox-guest-agent` memory via `Payload::ConfigureDefaults` on boot, restore, reattach, and resume, so direct data-plane streams (`/exec`, `/pty`, `/stdio`, and raw `--vsock`) inherit the exact same environment and bare-binary `PATH` resolution as control-plane exec calls.
 
-### 4.2 Pure Sans-I/O ACP Proxy Core (`crates/mabox-core/src/acp.rs`)
+### 4.2 Pure Sans-I/O ACP Proxy Core (`crates/mabox-protocol/src/acp.rs`)
 
 - **NDJSON JSON-RPC 2.0 framer & classifier**: tracks `initialize` params, active `sessionId`, and in-flight `session/prompt` request IDs without altering any tool definitions or schemas.
+- **Fail-closed capability isolation**: by default, `AcpSessionFsm` rewrites `initialize.params.clientCapabilities.fs.{readTextFile,writeTextFile}` and `clientCapabilities.terminal` to `false` (including across reconnect replays) so sandboxed agents run file and shell tools strictly inside the sandbox while still passing `session/request_permission` through to the local client; callers can opt out explicitly via `--delegate-local-fs`.
 - **Bidirectional path translation**: rewrites `cwd` and `file://` URI prefixes between `local_cwd` and `guest_workdir` (e.g. `/workspace`) so local IDE jump-to-file, diffs, and permission prompts map transparently into the sandbox.
 - **Turn-aware serverless lifecycle FSM (`AcpSessionFsm`)**:
   - Keeps the local client's stdio ACP connection open across remote idle `pause` (`0 vCPU / 0 RAM`) once `in_flight_prompts == 0` for `idle_pause_ms`.
   - On the next `session/prompt` from the client, transparently wakes/resumes the sandbox, reconnects the 3-pipe stream, replays cached `initialize` + `session/load(sessionId)` if the guest ACP process restarted across disk restore / preemption / OOM recovery, and forwards the prompt without dropping the user's session.
 
-### 4.3 `mabox acp` CLI Entrypoint (`crates/mabox-cli`)
+### 4.3 `mabox acp` & `mabox stdio` CLI Entrypoints (`crates/mabox-cli`)
 
 - Standard drop-in stdio ACP server for any ACP client:
-  - `mabox acp --sandbox <id> [--harness <id@ver>] [--local-cwd <dir>] [--guest-cwd /workspace] [--idle-pause-ms <ms>] [-- <cmd> [args...]]`
+  - `mabox acp --sandbox <id> [--harness <id@ver>] [--local-cwd <dir>] [--guest-cwd /workspace] [--idle-pause-ms <ms>] [--delegate-local-fs] [--raw] [-- <cmd> [args...]]`
   - Auto-selects cloud Edge WSS (`/_mabox/agent/{sandbox}/stdio`) or local `vsock:1024` 3-pipe transport.
+- Protocol-agnostic raw 3-pipe stdio passthrough for non-ACP agent protocols (Claude Agent SDK `stream-json`, OpenAI `codex app-server`, Pi `--mode rpc`, MCP, LSP):
+  - `mabox stdio --sandbox <id> [--guest-cwd /workspace] [--local-cwd <dir>] -- <cmd> [args...]` (alias for `mabox acp --raw`).
+  - Forwards raw 8-bit `stdin`/`stdout`/`stderr` bytes and remote exit codes untouched by default, with optional bidirectional NDJSON path translation when `--local-cwd` is explicitly passed.
 
 ---
 
@@ -131,6 +136,6 @@ Users deliver pure business or evaluation OCI images without installing or pinni
 
 ## 6. Phased Rollout Plan
 
-1. **Stage A (PR #76)**: `ADR-020`, `HarnessCatalog` (`/v1/harnesses`, `MABOX_HARNESSES_JSON`, `SandboxPolicy.harness`, `TemplateSpec.harness`), `RestoreOptions.policy_override` on `op: "restore"`, Firecracker/PID 1 read-only harness mount & two-step `MS_BIND | MS_REMOUNT | MS_RDONLY` `override_paths`, and `cgroup v2 freezer` (`engine_kit/resources.rs` + `crun.rs`).
-2. **Stage B (PR #77)**: `mabox-edge-proxy` 3-pipe `/_mabox/agent/{sandbox}/stdio` WebSocket endpoint, pure Sans-I/O `mabox-core::acp` (`AcpSessionFsm`, NDJSON classifier, bidirectional path rewriter), `mabox acp` CLI stdio ACP proxy (cloud WSS + local `vsock:1024` 3-pipe + turn-aware auto-pause/auto-resume), and thin TS/Python SDK helpers.
+1. **Stage A (PR #77)**: `ADR-020`, `HarnessCatalog` (`/v1/harnesses`, `MABOX_HARNESSES_JSON`, `SandboxPolicy.harness`, `TemplateSpec.harness`), `RestoreOptions.policy_override` on `op: "restore"`, Firecracker/PID 1 read-only harness mount & two-step `MS_BIND | MS_REMOUNT | MS_RDONLY` `override_paths`, and `cgroup v2 freezer` (`engine_kit/resources.rs` + `crun.rs`).
+2. **Stage B (PR #78 & follow-up)**: `mabox-edge-proxy` 3-pipe `/_mabox/agent/{sandbox}/stdio` WebSocket endpoint, pure Sans-I/O `mabox-protocol::acp` (`AcpSessionFsm` with fail-closed `clientCapabilities` isolation, NDJSON classifier, bidirectional path rewriter), `mabox acp` & `mabox stdio` CLI (cloud WSS + local `vsock:1024` 3-pipe + turn-aware auto-pause/auto-resume + raw 3-pipe passthrough), `Payload::ConfigureDefaults` runtime environment injection into `mabox-guest-agent`, and thin TS/Python SDK helpers.
 3. **Stage C (Follow-up)**: Intent-aware `Dormant` Edge routing + minimal pushdown (`ReadFile` range, `Walk`/`Glob`, bounded `Grep`, `WriteFile(expected_sha256)`, `ExecFinished.oom_killed`, `Dormant` O(1) fork) + native `codex-exec-server` WS endpoint.

@@ -977,6 +977,17 @@ pub enum Payload {
         dirs_created: u64,
         entries_deleted: u64,
     },
+    /// Configures per-sandbox default execution environment (`template_env`,
+    /// harness `PATH`, egress `proxy_env`, secret placeholders) and default
+    /// working directory inside the guest agent so direct data-plane streams
+    /// (`/exec`, `/pty`, `/stdio`, and raw `vsock` clients) inherit the same
+    /// sandbox defaults as control-plane execution calls.
+    ConfigureDefaults {
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+    },
 }
 
 /// Identifies the stream for an execution output message.
@@ -1617,5 +1628,43 @@ mod tests {
             read_vfs_vsock_frame_opt(&mut vfs_reader).expect("retry eintr vfs"),
             Some(vfs_frame)
         );
+    }
+
+    #[test]
+    fn configure_defaults_payload_round_trips() {
+        let mut env = BTreeMap::new();
+        env.insert(
+            "PATH".to_owned(),
+            "/.mabox/harness/bin:/usr/local/bin:/usr/bin:/bin".to_owned(),
+        );
+        env.insert("HTTP_PROXY".to_owned(), "http://127.0.0.1:18080".to_owned());
+        env.insert(
+            "OPENAI_API_KEY".to_owned(),
+            "mabox_secret_placeholder".to_owned(),
+        );
+        let frame = Frame::new(
+            77,
+            Payload::ConfigureDefaults {
+                env,
+                cwd: Some("/workspace".to_owned()),
+            },
+        );
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &frame).expect("encode configure_defaults");
+        let decoded = read_frame(&mut wire.as_slice()).expect("decode configure_defaults");
+        assert_eq!(decoded, frame);
+
+        let empty = Frame::new(
+            78,
+            Payload::ConfigureDefaults {
+                env: BTreeMap::new(),
+                cwd: None,
+            },
+        );
+        let mut empty_wire = Vec::new();
+        write_frame(&mut empty_wire, &empty).expect("encode empty configure_defaults");
+        let decoded_empty =
+            read_frame(&mut empty_wire.as_slice()).expect("decode empty configure_defaults");
+        assert_eq!(decoded_empty, empty);
     }
 }

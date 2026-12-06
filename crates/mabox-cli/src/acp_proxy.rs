@@ -1,24 +1,33 @@
-//! Local stdio ACP (Agent Client Protocol) proxy server (`mabox acp`, ADR-020).
+//! Local stdio proxy server (`mabox acp` and `mabox stdio`, ADR-020).
 //!
-//! Exposes a standard NDJSON JSON-RPC 2.0 ACP server on local `stdin`/`stdout`
-//! for desktop editors and agent orchestrators (Zed, T3 Code, Antigravity, etc.),
-//! bridging cleanly over an 8-bit clean 3-pipe stream into a remote or local
-//! `mabox` sandbox:
+//! Bridges local `stdin`/`stdout`/`stderr` cleanly over an 8-bit clean 3-pipe
+//! stream into a remote or local `mabox` sandbox:
 //!
+//! - **`mabox acp`**: standard NDJSON JSON-RPC 2.0 ACP proxy for desktop editors
+//!   and agent orchestrators (Zed, T3 Code, Antigravity, etc.), with
+//!   bidirectional `local_cwd <-> guest_cwd` path rewriting, fail-closed
+//!   isolation of `clientCapabilities.fs` / `clientCapabilities.terminal`
+//!   (opt-out via `--delegate-local-fs`), and turn-aware idle autopause +
+//!   transparent `initialize` / `session/load` replay.
+//! - **`mabox stdio` / `mabox acp --raw`**: protocol-agnostic 3-pipe raw
+//!   passthrough for any stdio agent protocol (Claude Agent SDK `stream-json`,
+//!   `OpenAI` `codex app-server`, Pi `--mode rpc`, MCP, LSP, or arbitrary CLI
+//!   processes) with zero handshake interception and optional bidirectional
+//!   NDJSON path translation when `--local-cwd` is explicitly passed.
+//!
+//! Transports:
 //! - **Cloud / Edge mode**: RFC 6455 Binary WebSocket to
 //!   `GET /_mabox/agent/{sandbox}/stdio` (`mabox_core::stdio` 1-byte channel tags),
-//!   plus automatic Control Plane wake/resume (`op: "resume"` / `"restore"`) and
-//!   optional idle autopause (`op: "pause"`) between turns while keeping local
-//!   stdio open.
+//!   plus automatic Control Plane wake/resume (`op: "resume"` / `"restore"`).
 //! - **Local microVM mode (`#[cfg(unix)]`)**: direct Virtio-VSOCK stream to
 //!   `mabox-guest-agent` port `1024` (`InteractiveStart` / `InteractiveInput` /
 //!   `InteractiveEof` / `ExecOutput { Stdout | Stderr }` / `ExecFinished`).
 //!
 //! # Stdout Discipline
 //!
-//! During an active ACP session, **nothing** except valid NDJSON JSON-RPC 2.0
-//! frames is ever written to `stdout`. All proxy diagnostics and guest `stderr`
-//! bytes are forwarded strictly to `stderr`.
+//! During an active session, **nothing** except guest `stdout` frames is ever
+//! written to local `stdout`. All proxy diagnostics and guest `stderr` bytes
+//! are forwarded strictly to local `stderr`.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -65,6 +74,8 @@ pub(crate) struct AcpArgs {
     pub(crate) local_cwd: Option<String>,
     pub(crate) guest_cwd: Option<String>,
     pub(crate) idle_pause_ms: Option<u64>,
+    pub(crate) raw_mode: bool,
+    pub(crate) delegate_local_fs: bool,
     pub(crate) env: BTreeMap<String, String>,
     pub(crate) command: Vec<String>,
     pub(crate) show_help: bool,
@@ -101,29 +112,38 @@ impl ActiveTransport {
     }
 }
 
+/// Entrypoint for `mabox stdio` (protocol-agnostic 3-pipe passthrough).
+pub(crate) async fn cmd_stdio(
+    globals: &GlobalOpts,
+    raw_args: &[String],
+) -> Result<ExitCode, String> {
+    let args = parse_stdio_args(raw_args)?;
+    if args.show_help {
+        print_stdio_help();
+        return Ok(ExitCode::SUCCESS);
+    }
+    run_stdio_or_acp(globals, args).await
+}
+
 /// Entrypoint for `mabox acp`.
-#[allow(clippy::too_many_lines)]
 pub(crate) async fn cmd_acp(globals: &GlobalOpts, raw_args: &[String]) -> Result<ExitCode, String> {
     let args = parse_acp_args(raw_args)?;
     if args.show_help {
         print_acp_help();
         return Ok(ExitCode::SUCCESS);
     }
+    run_stdio_or_acp(globals, args).await
+}
 
-    let local_cwd = args.local_cwd.clone().unwrap_or_else(|| {
-        env::current_dir().map_or_else(
-            |_| "/workspace".to_owned(),
-            |p| p.to_string_lossy().into_owned(),
-        )
-    });
-
+#[allow(clippy::too_many_lines)]
+async fn run_stdio_or_acp(globals: &GlobalOpts, args: AcpArgs) -> Result<ExitCode, String> {
     let client = if args.vsock_path.is_some() {
         None
     } else {
         Some(globals.client()?)
     };
 
-    // Inspect sandbox metadata to resolve default guest_cwd and harness acp_command.
+    // Inspect sandbox metadata to resolve default guest_cwd (and harness acp_command in ACP mode).
     let mut guest_cwd = args.guest_cwd.clone();
     let mut command = args.command.clone();
     if let Some(api) = client.as_ref()
@@ -135,7 +155,8 @@ pub(crate) async fn cmd_acp(globals: &GlobalOpts, raw_args: &[String]) -> Result
                 .and_then(Value::as_str)
                 .map(str::to_owned);
         }
-        if command.is_empty()
+        if !args.raw_mode
+            && command.is_empty()
             && let Some(arr) = sb_record
                 .pointer("/policy/resolved_harness/acp_command")
                 .and_then(Value::as_array)
@@ -148,7 +169,8 @@ pub(crate) async fn cmd_acp(globals: &GlobalOpts, raw_args: &[String]) -> Result
         }
     }
 
-    if command.is_empty()
+    if !args.raw_mode
+        && command.is_empty()
         && let (Some(api), Some(harness_ref)) = (client.as_ref(), args.harness.as_deref())
     {
         let encoded_ref = percent_encode_component(harness_ref);
@@ -167,18 +189,24 @@ pub(crate) async fn cmd_acp(globals: &GlobalOpts, raw_args: &[String]) -> Result
     }
 
     if command.is_empty() {
-        return Err(
+        return Err(if args.raw_mode {
+            "no command specified; pass `-- <program> [args...]` (e.g. `mabox stdio --sandbox sb-dev -- codex app-server`)"
+                .to_owned()
+        } else {
             "no ACP command specified; pass `-- <acp-binary> [args...]` or configure `acp_command` on the sandbox's harness"
-                .to_owned(),
-        );
+                .to_owned()
+        });
     }
 
     let guest_cwd = guest_cwd.unwrap_or_else(|| "/workspace".to_owned());
     let transport_spec = resolve_transport(globals, &args)?;
-    let mapper = AcpPathMapper::new(local_cwd, guest_cwd.clone());
-    let mut fsm = AcpSessionFsm::new(mapper, args.idle_pause_ms);
 
     // Spawn dedicated OS reader for local stdin so blocking reads never starve Tokio.
+    let diag_tag = if args.raw_mode {
+        "mabox stdio"
+    } else {
+        "mabox acp"
+    };
     let (stdin_tx, mut stdin_rx) = mpsc::channel::<Option<Vec<u8>>>(64);
     std::thread::spawn(move || {
         let mut stdin = io::stdin();
@@ -195,13 +223,47 @@ pub(crate) async fn cmd_acp(globals: &GlobalOpts, raw_args: &[String]) -> Result
                     }
                 }
                 Err(err) => {
-                    eprintln!("[mabox acp] local stdin read error: {err}");
+                    eprintln!("[{diag_tag}] local stdin read error: {err}");
                     let _ = stdin_tx.blocking_send(None);
                     break;
                 }
             }
         }
     });
+
+    if args.raw_mode {
+        if let Some(api) = client.as_ref() {
+            ensure_sandbox_running(api, &globals.tenant, &args.sandbox).await?;
+        }
+        let transport = open_transport(
+            &transport_spec,
+            &args.sandbox,
+            &command,
+            Some(&guest_cwd),
+            &args.env,
+        )
+        .await?;
+        let mapper = args
+            .local_cwd
+            .as_deref()
+            .map(|local| AcpPathMapper::new(local, guest_cwd.clone()))
+            .filter(|m| m.local_root() != m.guest_root());
+        let mut stdout = io::stdout();
+        let mut stderr = io::stderr();
+        let code =
+            bridge_raw_stdio(transport, &mut stdin_rx, &mut stdout, &mut stderr, mapper).await?;
+        return Ok(exit_code_from_i32(code));
+    }
+
+    let local_cwd = args.local_cwd.clone().unwrap_or_else(|| {
+        env::current_dir().map_or_else(
+            |_| "/workspace".to_owned(),
+            |p| p.to_string_lossy().into_owned(),
+        )
+    });
+    let mapper = AcpPathMapper::new(local_cwd, guest_cwd.clone());
+    let mut fsm = AcpSessionFsm::new(mapper, args.idle_pause_ms)
+        .with_delegate_local_fs(args.delegate_local_fs);
 
     let mut client_framer = AcpLineFramer::default();
     let mut sandbox_framer = AcpLineFramer::default();
@@ -435,6 +497,140 @@ async fn recv_transport_event(active: &mut Option<ActiveTransport>) -> Option<Tr
     }
 }
 
+fn exit_code_from_i32(code: i32) -> ExitCode {
+    u8::try_from(code).map_or_else(|_| ExitCode::from(u8::from(code != 0)), ExitCode::from)
+}
+
+fn rewrite_ndjson_line(line: &str, mapper: &AcpPathMapper, to_guest: bool) -> String {
+    let Ok(mut val) = serde_json::from_str::<Value>(line) else {
+        return line.to_owned();
+    };
+    if to_guest {
+        mapper.rewrite_json_to_guest(&mut val);
+    } else {
+        mapper.rewrite_json_to_local(&mut val);
+    }
+    serde_json::to_string(&val).unwrap_or_else(|_| line.to_owned())
+}
+
+#[allow(clippy::too_many_lines)]
+async fn bridge_raw_stdio<Out, Err>(
+    mut transport: ActiveTransport,
+    stdin_rx: &mut mpsc::Receiver<Option<Vec<u8>>>,
+    stdout: &mut Out,
+    stderr: &mut Err,
+    mapper: Option<AcpPathMapper>,
+) -> Result<i32, String>
+where
+    Out: io::Write,
+    Err: io::Write,
+{
+    let mut client_framer = mapper.as_ref().map(|_| AcpLineFramer::default());
+    let mut sandbox_framer = mapper.as_ref().map(|_| AcpLineFramer::default());
+    let mut stdin_closed = false;
+
+    loop {
+        tokio::select! {
+            maybe_chunk = stdin_rx.recv(), if !stdin_closed => {
+                if let Some(Some(bytes)) = maybe_chunk {
+                    if let (Some(map), Some(framer)) = (mapper.as_ref(), client_framer.as_mut()) {
+                        match framer.push(&bytes) {
+                            Ok(lines) => {
+                                for line in lines {
+                                    let mut payload = rewrite_ndjson_line(&line, map, true).into_bytes();
+                                    payload.push(b'\n');
+                                    if transport.tx_in.send(StdioFrame::Stdin(payload)).await.is_err() {
+                                        stdin_closed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                let _ = writeln!(stderr, "[mabox stdio] client NDJSON framing error: {err}");
+                                let _ = stderr.flush();
+                                if transport.tx_in.send(StdioFrame::Stdin(bytes)).await.is_err() {
+                                    stdin_closed = true;
+                                }
+                            }
+                        }
+                    } else if transport.tx_in.send(StdioFrame::Stdin(bytes)).await.is_err() {
+                        stdin_closed = true;
+                    }
+                } else {
+                    stdin_closed = true;
+                    if let (Some(map), Some(framer)) = (mapper.as_ref(), client_framer.as_mut())
+                        && let Ok(Some(line)) = framer.finish()
+                    {
+                        let mut payload = rewrite_ndjson_line(&line, map, true).into_bytes();
+                        payload.push(b'\n');
+                        let _ = transport.tx_in.send(StdioFrame::Stdin(payload)).await;
+                    }
+                    let _ = transport.tx_in.send(StdioFrame::StdinEof).await;
+                }
+            }
+            maybe_ev = transport.rx_out.recv() => {
+                match maybe_ev {
+                    Some(TransportEvent::Stdout(bytes)) => {
+                        if let (Some(map), Some(framer)) = (mapper.as_ref(), sandbox_framer.as_mut()) {
+                            match framer.push(&bytes) {
+                                Ok(lines) => {
+                                    for line in lines {
+                                        let rewritten = rewrite_ndjson_line(&line, map, false);
+                                        let _ = stdout.write_all(rewritten.as_bytes());
+                                        let _ = stdout.write_all(b"\n");
+                                    }
+                                    let _ = stdout.flush();
+                                }
+                                Err(err) => {
+                                    let _ = writeln!(stderr, "[mabox stdio] sandbox NDJSON framing error: {err}");
+                                    let _ = stderr.flush();
+                                    let _ = stdout.write_all(&bytes);
+                                    let _ = stdout.flush();
+                                }
+                            }
+                        } else {
+                            let _ = stdout.write_all(&bytes);
+                            let _ = stdout.flush();
+                        }
+                    }
+                    Some(TransportEvent::Stderr(bytes)) => {
+                        let _ = stderr.write_all(&bytes);
+                        let _ = stderr.flush();
+                    }
+                    Some(TransportEvent::Exit(code)) => {
+                        if let (Some(map), Some(framer)) = (mapper.as_ref(), sandbox_framer.as_mut())
+                            && let Ok(Some(line)) = framer.finish()
+                        {
+                            let rewritten = rewrite_ndjson_line(&line, map, false);
+                            let _ = stdout.write_all(rewritten.as_bytes());
+                            let _ = stdout.write_all(b"\n");
+                            let _ = stdout.flush();
+                        }
+                        transport.shutdown();
+                        return Ok(code);
+                    }
+                    Some(TransportEvent::Closed(reason)) => {
+                        if let (Some(map), Some(framer)) = (mapper.as_ref(), sandbox_framer.as_mut())
+                            && let Ok(Some(line)) = framer.finish()
+                        {
+                            let rewritten = rewrite_ndjson_line(&line, map, false);
+                            let _ = stdout.write_all(rewritten.as_bytes());
+                            let _ = stdout.write_all(b"\n");
+                            let _ = stdout.flush();
+                        }
+                        transport.shutdown();
+                        return Err(format!("remote stdio stream closed before process exit: {reason}"));
+                    }
+                    None => {
+                        transport.shutdown();
+                        return Err("remote stdio stream ended before process exit".to_owned());
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_actions(
     initial: Vec<AcpAction>,
@@ -517,6 +713,20 @@ async fn execute_actions(
 }
 
 pub(crate) fn parse_acp_args(raw: &[String]) -> Result<AcpArgs, String> {
+    parse_proxy_args(raw, false)
+}
+
+pub(crate) fn parse_stdio_args(raw: &[String]) -> Result<AcpArgs, String> {
+    parse_proxy_args(raw, true)
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_proxy_args(raw: &[String], default_raw_mode: bool) -> Result<AcpArgs, String> {
+    let cmd_name = if default_raw_mode {
+        "mabox stdio"
+    } else {
+        "mabox acp"
+    };
     let mut sandbox: Option<String> = None;
     let mut harness: Option<String> = None;
     let mut edge_url: Option<String> = env::var("MABOX_EDGE_URL")
@@ -527,6 +737,8 @@ pub(crate) fn parse_acp_args(raw: &[String]) -> Result<AcpArgs, String> {
     let mut local_cwd: Option<String> = None;
     let mut guest_cwd: Option<String> = None;
     let mut idle_pause_ms: Option<u64> = None;
+    let mut raw_mode = default_raw_mode;
+    let mut delegate_local_fs = false;
     let mut extra_env = BTreeMap::new();
     let mut command = Vec::new();
     let mut show_help = false;
@@ -549,6 +761,8 @@ pub(crate) fn parse_acp_args(raw: &[String]) -> Result<AcpArgs, String> {
                     local_cwd: None,
                     guest_cwd: None,
                     idle_pause_ms: None,
+                    raw_mode,
+                    delegate_local_fs: false,
                     env: BTreeMap::new(),
                     command: Vec::new(),
                     show_help,
@@ -571,6 +785,14 @@ pub(crate) fn parse_acp_args(raw: &[String]) -> Result<AcpArgs, String> {
             }
             "--guest-cwd" => {
                 guest_cwd = Some(take_val(raw, &mut i, "--guest-cwd")?);
+            }
+            "--raw" => {
+                raw_mode = true;
+                i += 1;
+            }
+            "--delegate-local-fs" => {
+                delegate_local_fs = true;
+                i += 1;
             }
             "--idle-pause-ms" => {
                 let v = take_val(raw, &mut i, "--idle-pause-ms")?;
@@ -598,14 +820,27 @@ pub(crate) fn parse_acp_args(raw: &[String]) -> Result<AcpArgs, String> {
             }
             other => {
                 return Err(format!(
-                    "unknown `mabox acp` option {other:?}; run `mabox acp --help`"
+                    "unknown `{cmd_name}` option {other:?}; run `{cmd_name} --help`"
                 ));
             }
         }
     }
 
+    if raw_mode && idle_pause_ms.is_some() {
+        return Err(
+            "--idle-pause-ms requires ACP turn framing and cannot be used with --raw or `mabox stdio`"
+                .to_owned(),
+        );
+    }
+    if raw_mode && delegate_local_fs {
+        return Err(
+            "--delegate-local-fs applies only to ACP sessions and cannot be used with --raw or `mabox stdio`"
+                .to_owned(),
+        );
+    }
+
     let sandbox = sandbox.ok_or_else(|| {
-        "missing sandbox id; pass `--sandbox <id>` (or run `mabox acp --help`)".to_owned()
+        format!("missing sandbox id; pass `--sandbox <id>` (or run `{cmd_name} --help`)")
     })?;
     Ok(AcpArgs {
         sandbox,
@@ -615,6 +850,8 @@ pub(crate) fn parse_acp_args(raw: &[String]) -> Result<AcpArgs, String> {
         local_cwd,
         guest_cwd,
         idle_pause_ms,
+        raw_mode,
+        delegate_local_fs,
         env: extra_env,
         command,
         show_help,
@@ -645,12 +882,36 @@ OPTIONS
   --local-cwd PATH       Host workspace path mapped to --guest-cwd (default: current directory)
   --guest-cwd PATH       Sandbox workspace path (default: template_workdir or /workspace)
   --idle-pause-ms MS     Auto-pause sandbox after MS idle between ACP turns (keeps stdio open)
+  --delegate-local-fs    Allow sandboxed ACP agent to invoke local client fs/terminal capabilities
+  --raw                  Bypass ACP framing and forward 3-pipe stdio verbatim (same as `mabox stdio`)
   -e, --env KEY=VALUE    Pass extra environment variable to guest ACP process (repeatable)
 
 EXAMPLES
   mabox acp --sandbox sb-dev -- codex-acp
   mabox acp --sandbox sb-dev --idle-pause-ms 300000 -- opencode acp
   mabox acp --sandbox sb-dev --vsock ~/.mabox/state/sandboxes/sb-dev/vsock.sock -- codex-acp"
+    );
+}
+
+fn print_stdio_help() {
+    eprintln!(
+        "mabox stdio — protocol-agnostic 3-pipe stdio passthrough into a mabox sandbox
+
+USAGE
+  mabox stdio --sandbox <ID> [OPTIONS] -- <PROGRAM> [ARGS...]
+
+OPTIONS
+  --sandbox ID           Target sandbox ID (required; also accepted as first positional arg)
+  --edge-url URL         Edge data-plane base URL (env: MABOX_EDGE_URL; defaults to --endpoint)
+  --vsock PATH           Direct local Virtio-VSOCK Unix socket path (bypasses Edge WebSocket)
+  --guest-cwd PATH       Sandbox working directory (default: template_workdir or /workspace)
+  --local-cwd PATH       Optional host root for bidirectional NDJSON path translation (off by default)
+  -e, --env KEY=VALUE    Pass extra environment variable to guest process (repeatable)
+
+EXAMPLES
+  mabox stdio --sandbox sb-dev -- claude -p --input-format stream-json --output-format stream-json
+  mabox stdio --sandbox sb-dev -- codex app-server
+  mabox stdio --sandbox sb-dev -- pi --mode rpc"
     );
 }
 
@@ -1644,5 +1905,195 @@ mod tests {
         }
         transport.shutdown();
         server_task.await.expect("server join");
+    }
+
+    #[test]
+    fn parses_stdio_and_acp_raw_and_delegate_flags() {
+        let stdio_raw: Vec<String> = vec![
+            "--sandbox",
+            "sb-raw-1",
+            "--guest-cwd",
+            "/workspace",
+            "--",
+            "claude",
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let parsed = parse_stdio_args(&stdio_raw).expect("parse stdio args");
+        assert!(parsed.raw_mode);
+        assert!(!parsed.delegate_local_fs);
+        assert_eq!(parsed.local_cwd, None);
+        assert_eq!(parsed.guest_cwd.as_deref(), Some("/workspace"));
+        assert_eq!(
+            parsed.command,
+            vec![
+                "claude",
+                "-p",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json"
+            ]
+        );
+
+        // `mabox acp --raw` rejects `--idle-pause-ms` and `--delegate-local-fs`.
+        let bad_idle: Vec<String> = vec![
+            "--sandbox",
+            "sb-raw-1",
+            "--raw",
+            "--idle-pause-ms",
+            "30000",
+            "--",
+            "codex",
+            "app-server",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert!(
+            parse_acp_args(&bad_idle)
+                .expect_err("raw + idle-pause-ms must fail")
+                .contains("--idle-pause-ms")
+        );
+
+        let bad_delegate: Vec<String> = vec![
+            "--sandbox",
+            "sb-raw-1",
+            "--delegate-local-fs",
+            "--",
+            "pi",
+            "--mode",
+            "rpc",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert!(
+            parse_stdio_args(&bad_delegate)
+                .expect_err("stdio + delegate-local-fs must fail")
+                .contains("--delegate-local-fs")
+        );
+
+        // `mabox acp --delegate-local-fs` succeeds in ACP mode.
+        let ok_delegate = parse_acp_args(&bad_delegate).expect("acp delegate-local-fs");
+        assert!(!ok_delegate.raw_mode);
+        assert!(ok_delegate.delegate_local_fs);
+    }
+
+    #[tokio::test]
+    async fn bridge_raw_stdio_forwards_8bit_bytes_and_preserves_exit_code() {
+        let (tx_in, mut rx_in) = mpsc::channel::<StdioFrame>(16);
+        let (tx_out, rx_out) = mpsc::channel::<TransportEvent>(16);
+        let task = tokio::spawn(async move {
+            let mut received = Vec::new();
+            while let Some(frame) = rx_in.recv().await {
+                match frame {
+                    StdioFrame::Stdin(data) => received.extend_from_slice(&data),
+                    StdioFrame::StdinEof => break,
+                    _ => {}
+                }
+            }
+            // Verify arbitrary 8-bit bytes (including non-UTF-8 and Content-Length framing)
+            // arrive untouched without line buffering.
+            assert_eq!(received, b"Content-Length: 4\r\n\r\n\x00\xff\xfe!");
+            let _ = tx_out
+                .send(TransportEvent::Stderr(b"stderr diagnostic\n".to_vec()))
+                .await;
+            let _ = tx_out
+                .send(TransportEvent::Stdout(b"\x89PNG\r\n\x1a\nraw".to_vec()))
+                .await;
+            let _ = tx_out.send(TransportEvent::Exit(42)).await;
+        });
+
+        let (stdin_tx, mut stdin_rx) = mpsc::channel::<Option<Vec<u8>>>(8);
+        stdin_tx
+            .send(Some(b"Content-Length: 4\r\n\r\n".to_vec()))
+            .await
+            .expect("send part 1");
+        stdin_tx
+            .send(Some(b"\x00\xff\xfe!".to_vec()))
+            .await
+            .expect("send part 2");
+        stdin_tx.send(None).await.expect("send eof");
+
+        let transport = ActiveTransport {
+            tx_in,
+            rx_out,
+            task,
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = bridge_raw_stdio(transport, &mut stdin_rx, &mut stdout, &mut stderr, None)
+            .await
+            .expect("raw bridge succeeds");
+        assert_eq!(code, 42);
+        assert_eq!(stdout, b"\x89PNG\r\n\x1a\nraw");
+        assert_eq!(stderr, b"stderr diagnostic\n");
+    }
+
+    #[tokio::test]
+    async fn bridge_raw_stdio_optional_ndjson_path_mapping_does_not_intercept_protocol() {
+        let (tx_in, mut rx_in) = mpsc::channel::<StdioFrame>(16);
+        let (tx_out, rx_out) = mpsc::channel::<TransportEvent>(16);
+        let task = tokio::spawn(async move {
+            let Some(StdioFrame::Stdin(line)) = rx_in.recv().await else {
+                panic!("expected stdin line");
+            };
+            let parsed: Value = serde_json::from_slice(&line).expect("json");
+            // Path translated, while protocol envelope & capabilities remain completely untouched!
+            assert_eq!(parsed["method"], "initialize");
+            assert_eq!(parsed["params"]["rootPath"], "/workspace/app");
+            assert_eq!(parsed["params"]["clientCapabilities"]["terminal"], true);
+
+            let reply = json!({
+                "type": "result",
+                "file": "/workspace/app/src/main.rs"
+            })
+            .to_string();
+            let _ = tx_out
+                .send(TransportEvent::Stdout(format!("{reply}\n").into_bytes()))
+                .await;
+            let _ = tx_out.send(TransportEvent::Exit(0)).await;
+        });
+
+        let (stdin_tx, mut stdin_rx) = mpsc::channel::<Option<Vec<u8>>>(8);
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "rootPath": "/Users/alice/repo/app",
+                "clientCapabilities": { "terminal": true }
+            }
+        })
+        .to_string();
+        stdin_tx
+            .send(Some(format!("{req}\n").into_bytes()))
+            .await
+            .expect("send req");
+        stdin_tx.send(None).await.expect("send eof");
+
+        let transport = ActiveTransport {
+            tx_in,
+            rx_out,
+            task,
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mapper = Some(AcpPathMapper::new("/Users/alice/repo", "/workspace"));
+        let code = bridge_raw_stdio(transport, &mut stdin_rx, &mut stdout, &mut stderr, mapper)
+            .await
+            .expect("raw ndjson bridge succeeds");
+        assert_eq!(code, 0);
+        let out_val: Value = serde_json::from_slice(&stdout).expect("stdout json");
+        assert_eq!(out_val["type"], "result");
+        assert_eq!(out_val["file"], "/Users/alice/repo/app/src/main.rs");
+        assert_eq!(stderr, Vec::<u8>::new());
     }
 }

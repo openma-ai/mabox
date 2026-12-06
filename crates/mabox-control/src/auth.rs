@@ -703,7 +703,9 @@ pub fn authorize_route(
         || route_path == "/v1/leases/reconcile"
         || route_path == "/v1/maintenance/prune"
         || route_path == "/v1/keys"
-        || route_path.starts_with("/v1/keys/");
+        || route_path.starts_with("/v1/keys/")
+        || (method == "POST" && route_path == "/v1/harnesses")
+        || (method == "DELETE" && route_path.starts_with("/v1/harnesses/"));
     if is_admin_only {
         return Err(AuthError::Forbidden(format!(
             "role {} is not authorized for admin route {method} {route_path}",
@@ -727,7 +729,10 @@ pub fn authorize_route(
         }
         Role::Builder => {
             let allowed = (method == "GET"
-                && (route_path == "/v1/profiles" || route_path == "/v1/quotas"))
+                && (route_path == "/v1/profiles"
+                    || route_path == "/v1/quotas"
+                    || route_path == "/v1/harnesses"
+                    || route_path.starts_with("/v1/harnesses/")))
                 || route_path == "/v1/templates"
                 || route_path.starts_with("/v1/templates/");
             if allowed {
@@ -935,6 +940,19 @@ mod tests {
         assert!(authorize_route(&tenant, "POST", "/v1/node/handoff-status", None).is_err());
         assert!(authorize_route(&builder, "POST", "/v1/audit", None).is_err());
         assert!(authorize_route(&readonly, "POST", "/v1/audit", None).is_err());
+
+        // Harness catalog mutations (POST/DELETE) are admin-only; reads are allowed for all roles.
+        assert!(authorize_route(&admin, "POST", "/v1/harnesses", None).is_ok());
+        assert!(authorize_route(&admin, "DELETE", "/v1/harnesses/codex@0.48.0", None).is_ok());
+        assert!(authorize_route(&tenant, "POST", "/v1/harnesses", None).is_err());
+        assert!(authorize_route(&tenant, "DELETE", "/v1/harnesses/codex@0.48.0", None).is_err());
+        assert!(authorize_route(&builder, "POST", "/v1/harnesses", None).is_err());
+        assert!(authorize_route(&readonly, "POST", "/v1/harnesses", None).is_err());
+        assert!(authorize_route(&tenant, "GET", "/v1/harnesses", None).is_ok());
+        assert!(authorize_route(&tenant, "GET", "/v1/harnesses/codex", None).is_ok());
+        assert!(authorize_route(&builder, "GET", "/v1/harnesses", None).is_ok());
+        assert!(authorize_route(&builder, "GET", "/v1/harnesses/codex@0.48.0", None).is_ok());
+        assert!(authorize_route(&readonly, "GET", "/v1/harnesses", None).is_ok());
         // Tenants and read_only may still read their own scoped audit log via GET /v1/audit.
         assert!(authorize_route(&tenant, "GET", "/v1/audit", None).is_ok());
         assert!(authorize_route(&readonly, "GET", "/v1/audit", None).is_ok());

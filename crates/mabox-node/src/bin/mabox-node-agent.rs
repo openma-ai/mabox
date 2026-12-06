@@ -4151,6 +4151,7 @@ fn build_template_cli() -> Result<(), Box<dyn std::error::Error>> {
         registry_auth_ref,
         bake_snapshot,
         profile: None,
+        harness: None,
         auto_prewarm: false,
         prewarm_replicas: None,
     };

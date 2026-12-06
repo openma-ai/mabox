@@ -5068,6 +5068,7 @@ mod tests {
                     registry_auth_ref: None,
                     bake_snapshot: true,
                     profile: None,
+                    harness: None,
                     auto_prewarm: false,
                     prewarm_replicas: None,
                 },

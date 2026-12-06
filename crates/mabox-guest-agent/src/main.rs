@@ -108,6 +108,10 @@ enum GuestBootMount {
         source_path: String,
         target_path: String,
     },
+    BindReadOnly {
+        source_path: String,
+        target_path: String,
+    },
     Vfs {
         mount_id: u32,
         mount_path: String,
@@ -227,6 +231,19 @@ fn parse_guest_boot_directives(cmdline: &str) -> GuestBootDirectives {
             && dst.starts_with('/')
         {
             out.mounts.push(GuestBootMount::VaultBind {
+                source_path: src.to_owned(),
+                target_path: dst.to_owned(),
+            });
+            continue;
+        }
+        if let Some(spec) = token.strip_prefix("mabox.bind=")
+            && let Some((src, dst)) = spec.split_once(':')
+            && src.starts_with('/')
+            && dst.starts_with('/')
+            && !src.contains("..")
+            && !dst.contains("..")
+        {
+            out.mounts.push(GuestBootMount::BindReadOnly {
                 source_path: src.to_owned(),
                 target_path: dst.to_owned(),
             });
@@ -412,6 +429,57 @@ fn configure_guest_virtio_net(net: &GuestNetDirective) {
 }
 
 #[cfg(target_os = "linux")]
+fn bind_mount_file_readonly(
+    source_path: &str,
+    target_path: &str,
+    label: &str,
+    skip_if_source_missing: bool,
+) {
+    use nix::mount::MsFlags;
+
+    if skip_if_source_missing && !Path::new(source_path).exists() {
+        return;
+    }
+    if let Some(parent) = Path::new(target_path).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if !Path::new(target_path).exists() {
+        let _ = std::fs::write(target_path, b"");
+    }
+    // Linux ignores MS_RDONLY on an initial MS_BIND call; enforcing true kernel-level
+    // read-only bind mounts requires MS_BIND followed by MS_BIND | MS_REMOUNT | MS_RDONLY.
+    match nix::mount::mount(
+        Some(source_path),
+        target_path,
+        Option::<&str>::None,
+        MsFlags::MS_BIND,
+        Option::<&str>::None,
+    ) {
+        Ok(()) => {
+            if let Err(remount_err) = nix::mount::mount(
+                Option::<&str>::None,
+                target_path,
+                Option::<&str>::None,
+                MsFlags::MS_BIND | MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY,
+                Option::<&str>::None,
+            ) {
+                eprintln!(
+                    "mabox guest-agent PID 1 {label} ro-remount {source_path} -> {target_path} warning: {remount_err}"
+                );
+            }
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(target_path);
+            if let Err(sym_err) = std::os::unix::fs::symlink(source_path, target_path) {
+                eprintln!(
+                    "mabox guest-agent PID 1 {label} {source_path} -> {target_path} warning: mount={err}, symlink={sym_err}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn apply_guest_boot_directives() {
     use nix::mount::MsFlags;
 
@@ -445,28 +513,11 @@ fn apply_guest_boot_directives() {
             GuestBootMount::VaultBind {
                 source_path,
                 target_path,
-            } => {
-                if let Some(parent) = Path::new(target_path).parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                if !Path::new(target_path).exists() {
-                    let _ = std::fs::write(target_path, b"");
-                }
-                if let Err(err) = nix::mount::mount(
-                    Some(source_path.as_str()),
-                    target_path.as_str(),
-                    Option::<&str>::None,
-                    MsFlags::MS_BIND | MsFlags::MS_RDONLY,
-                    Option::<&str>::None,
-                ) {
-                    let _ = std::fs::remove_file(target_path);
-                    if let Err(sym_err) = std::os::unix::fs::symlink(source_path, target_path) {
-                        eprintln!(
-                            "mabox guest-agent PID 1 vault bind {source_path} -> {target_path} warning: mount={err}, symlink={sym_err}"
-                        );
-                    }
-                }
-            }
+            } => bind_mount_file_readonly(source_path, target_path, "vault bind", false),
+            GuestBootMount::BindReadOnly {
+                source_path,
+                target_path,
+            } => bind_mount_file_readonly(source_path, target_path, "ro bind", true),
             GuestBootMount::Vfs { mount_path, .. } => {
                 // Pre-create the mountpoint directory so `MountAttach` over vsock
                 // port 1028 can mount `fuse.mabox-vfs` immediately upon connect.
@@ -1038,6 +1089,8 @@ mod tests {
             mabox.mount=vfs:1:/mnt/oss:ro \
             mabox.mount=vfs:2:/mnt/skills:rw \
             mabox.vault=/run/mabox-vaults/s0:/run/secrets/api-key \
+            mabox.bind=/.mabox/harness/bin/codex:/usr/local/bin/codex \
+            mabox.bind=/.mabox/harness/../escape:/usr/bin/bad \
             mabox.net=172.16.0.6/30:172.16.0.5:1.1.1.1,8.8.8.8:1500 \
             mabox.mount=invalid:relative:rw";
         let parsed = parse_guest_boot_directives(cmdline);
@@ -1095,6 +1148,10 @@ mod tests {
                 GuestBootMount::VaultBind {
                     source_path: "/run/mabox-vaults/s0".into(),
                     target_path: "/run/secrets/api-key".into(),
+                },
+                GuestBootMount::BindReadOnly {
+                    source_path: "/.mabox/harness/bin/codex".into(),
+                    target_path: "/usr/local/bin/codex".into(),
                 },
             ]
         );

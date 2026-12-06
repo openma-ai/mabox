@@ -1907,6 +1907,7 @@ mod tests {
             registry_auth_ref: None,
             bake_snapshot: false,
             profile: None,
+            harness: None,
             auto_prewarm: false,
             prewarm_replicas: None,
         };

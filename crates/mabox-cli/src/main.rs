@@ -3764,6 +3764,7 @@ fn parse_template_build_args(
         registry_auth_ref,
         bake_snapshot,
         profile,
+        harness: None,
         auto_prewarm,
         prewarm_replicas,
     };

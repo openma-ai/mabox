@@ -46,22 +46,23 @@ use crate::{
     ControlError, ControlRepoAuditAdapter, ControlRepoTenantAdapter, ControlRepository,
     ControlStoreRepository, CreateRequest, CreatedApiKey, DEFAULT_EGRESS_QUOTA_WINDOW_MS,
     DefragConfig, DefragExecutionReport, DesiredState, DirEntry, DisabledAuditStore,
-    DisabledTenantStore, ExecRequest, ExecSignal, FileStore, GoldenSnapshotRef, IdempotencyKey,
-    JwtConfig, LsmStore, METERING_TELEMETRY_ACTION, NetworkPolicy, NodeCheckpointDeleteDispatch,
-    NodeCommandKind, NodeEvent, NodeExecResult, NodeHeartbeatMetrics, NodeId, NodeSpec,
-    NodeTemplateBuildDispatch, NormalizedPostgresStore, OperationKind, OperationListFilter,
-    OperationLookup, OperationPhase, OutputStream, PeerTlsIdentity, PersistedEdge,
-    PostgresAuditStore, PostgresStore, PostgresTenantStore, ProfileCatalog, RebalanceConfig,
-    RebalanceExecutionReport, Role, RuntimeProfile, SandboxKey, SandboxListFilter, SandboxPolicy,
-    SandboxStateWire, SchedulerStrategy, SqliteAuditStore, SqliteStore, SqliteTenantStore,
-    TemplateBuildEvent, TemplateOciMetadata, TemplateRecord, TemplateSpec, TemplateStatus,
-    TenantQuotaLimits, TenantQuotaView, TenantRateLimiter, TenantStore, TenantStoreMode,
-    TlsServerOptions, authorize_route, build_rustls_server_config, compute_tenant_quota_usage,
-    constant_time_eq, extract_peer_identity, generate_api_key, generate_sandbox_id,
-    is_default_pool_id, normalize_pool_id, parse_bootstrap_api_keys, parse_operation_kind,
-    parse_operation_phase, parse_sandbox_state_wire, resolve_checkpoint_remote_state,
-    tenant_allocated_disk_mib, validate_checkpoint_id, validate_disk_size_mib,
-    validate_template_id, verify_api_key_against_records, verify_jwt_hs256,
+    DisabledTenantStore, ExecRequest, ExecSignal, FileStore, GoldenSnapshotRef, HarnessCatalog,
+    HarnessManifest, IdempotencyKey, JwtConfig, LsmStore, METERING_TELEMETRY_ACTION, NetworkPolicy,
+    NodeCheckpointDeleteDispatch, NodeCommandKind, NodeEvent, NodeExecResult, NodeHeartbeatMetrics,
+    NodeId, NodeSpec, NodeTemplateBuildDispatch, NormalizedPostgresStore, OperationKind,
+    OperationListFilter, OperationLookup, OperationPhase, OutputStream, PeerTlsIdentity,
+    PersistedEdge, PostgresAuditStore, PostgresStore, PostgresTenantStore, ProfileCatalog,
+    RebalanceConfig, RebalanceExecutionReport, Role, RuntimeProfile, SandboxKey, SandboxListFilter,
+    SandboxPolicy, SandboxStateWire, SchedulerStrategy, SqliteAuditStore, SqliteStore,
+    SqliteTenantStore, TemplateBuildEvent, TemplateOciMetadata, TemplateRecord, TemplateSpec,
+    TemplateStatus, TenantQuotaLimits, TenantQuotaView, TenantRateLimiter, TenantStore,
+    TenantStoreMode, TlsServerOptions, authorize_route, build_rustls_server_config,
+    compute_tenant_quota_usage, constant_time_eq, default_harness_arch, extract_peer_identity,
+    generate_api_key, generate_sandbox_id, is_default_pool_id, normalize_pool_id,
+    parse_bootstrap_api_keys, parse_operation_kind, parse_operation_phase,
+    parse_sandbox_state_wire, resolve_checkpoint_remote_state, tenant_allocated_disk_mib,
+    validate_checkpoint_id, validate_disk_size_mib, validate_template_id,
+    verify_api_key_against_records, verify_jwt_hs256,
 };
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
@@ -573,6 +574,8 @@ enum CommandRequest {
         #[serde(default)]
         profile: Option<String>,
         #[serde(default)]
+        harness: Option<String>,
+        #[serde(default)]
         template: Option<String>,
         #[serde(default)]
         pool: Option<String>,
@@ -650,6 +653,8 @@ enum CommandRequest {
         memory_mib: Option<u32>,
         #[serde(default)]
         disk_size_mib: Option<u32>,
+        #[serde(default)]
+        policy_override: Option<Box<SandboxPolicy>>,
     },
     Resume {
         #[serde(default)]
@@ -1946,6 +1951,7 @@ struct ServerConfig {
     scheduler_strategy: SchedulerStrategy,
     migration_transport: crate::MigrationTransport,
     profiles: ProfileCatalog,
+    harnesses: LockFreeHarnessRegistry,
     autoscaler: Option<EmbeddedAutoscalerConfig>,
     preview_domain: String,
     preview_signing_secret: Option<String>,
@@ -1964,6 +1970,113 @@ struct ServerConfig {
 #[derive(Serialize)]
 struct ProfilesView<'a> {
     profiles: Vec<&'a RuntimeProfile>,
+}
+
+#[derive(Clone, Default)]
+struct LockFreeHarnessRegistry {
+    manifests: Arc<LockFreeMap<String, HarnessManifest>>,
+}
+
+impl LockFreeHarnessRegistry {
+    fn from_catalog(catalog: &HarnessCatalog) -> Self {
+        let registry = Self::default();
+        {
+            let guard = registry.manifests.pin();
+            for manifest in catalog.list() {
+                guard.insert(manifest.canonical_ref(), manifest);
+            }
+        }
+        registry
+    }
+
+    fn snapshot(&self) -> HarnessCatalog {
+        let mut catalog = HarnessCatalog::new();
+        let guard = self.manifests.pin();
+        for (_, manifest) in &guard {
+            let _ = catalog.upsert(manifest.clone());
+        }
+        catalog
+    }
+
+    fn upsert(&self, manifest: HarnessManifest) -> Result<HarnessManifest, ControlError> {
+        manifest.validate()?;
+        let guard = self.manifests.pin();
+        guard.insert(manifest.canonical_ref(), manifest.clone());
+        Ok(manifest)
+    }
+
+    fn remove(&self, id_or_ref: &str) -> usize {
+        let trimmed = id_or_ref.trim();
+        let guard = self.manifests.pin();
+        if trimmed.contains('@') {
+            return usize::from(guard.remove(trimmed).is_some());
+        }
+        let matching: Vec<String> = guard
+            .iter()
+            .filter(|(_, manifest)| manifest.id == trimmed)
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut removed = 0;
+        for key in matching {
+            if guard.remove(&key).is_some() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    fn get(&self, id_or_ref: &str) -> Option<HarnessManifest> {
+        self.snapshot().get(id_or_ref).cloned()
+    }
+
+    fn list(&self) -> Vec<HarnessManifest> {
+        self.snapshot().list()
+    }
+
+    fn resolve(
+        &self,
+        harness_ref: &str,
+        target_arch: &str,
+    ) -> Result<crate::ResolvedHarnessSpec, ControlError> {
+        self.snapshot().resolve(harness_ref, target_arch)
+    }
+}
+
+#[derive(Serialize)]
+struct HarnessesView {
+    harnesses: Vec<HarnessManifest>,
+}
+
+#[derive(Serialize)]
+struct HarnessView {
+    harness: HarnessManifest,
+}
+
+#[derive(Serialize)]
+struct HarnessDeleteView {
+    removed: usize,
+}
+
+fn merge_create_harness(
+    top_level: Option<&str>,
+    policy: &mut SandboxPolicy,
+) -> Result<(), ControlError> {
+    let top_norm = top_level.map(str::trim).filter(|s| !s.is_empty());
+    let policy_norm = policy
+        .harness
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (top_norm, policy_norm) {
+        (Some(top), Some(in_policy)) if top != in_policy => Err(ControlError::InvalidSpec(
+            format!("conflicting harness reference: {top:?} vs policy.harness {in_policy:?}"),
+        )),
+        (Some(top), None) => {
+            policy.harness = Some(top.to_owned());
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 fn merge_create_pool(
@@ -2044,6 +2157,7 @@ impl ServerConfig {
             scheduler_strategy: SchedulerStrategy::LeastLoaded,
             migration_transport: crate::MigrationTransport::from_env(),
             profiles: ProfileCatalog::builtin(),
+            harnesses: LockFreeHarnessRegistry::default(),
             autoscaler: None,
             preview_domain: env::var("MABOX_PREVIEW_DOMAIN")
                 .ok()
@@ -2171,6 +2285,7 @@ impl ServerConfig {
             SchedulerStrategy::parse(strategy_raw.as_deref()).map_err(ControlError::InvalidSpec)?;
         self.migration_transport = crate::MigrationTransport::from_env();
         self.profiles = ProfileCatalog::from_env()?;
+        self.harnesses = LockFreeHarnessRegistry::from_catalog(&HarnessCatalog::from_env()?);
         let autoscaler_enabled = env::var("MABOX_AUTOSCALER_ENABLED").is_ok_and(|v| {
             matches!(
                 v.trim().to_ascii_lowercase().as_str(),
@@ -2398,7 +2513,35 @@ impl ServerConfig {
         }
         spec.disk_size_mib = effective_disk_mib;
         policy.disk_size_mib = effective_disk_mib;
+        self.resolve_policy_harness(policy)?;
         policy.ensure_secret_placeholders();
+        Ok(())
+    }
+
+    fn resolve_policy_harness(&self, policy: &mut SandboxPolicy) -> Result<(), ControlError> {
+        let Some(raw_ref) = policy
+            .harness
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            if let Some(resolved) = &policy.resolved_harness {
+                resolved.validate()?;
+                resolved.apply_env_defaults(&mut policy.template_env);
+            }
+            return Ok(());
+        };
+        let resolved = match policy.resolved_harness.as_ref() {
+            Some(existing) if existing.harness_ref == raw_ref => {
+                existing.validate()?;
+                existing.clone()
+            }
+            _ => self.harnesses.resolve(&raw_ref, default_harness_arch())?,
+        };
+        policy.harness = Some(resolved.harness_ref.clone());
+        resolved.apply_env_defaults(&mut policy.template_env);
+        policy.resolved_harness = Some(resolved);
         Ok(())
     }
 
@@ -5731,6 +5874,46 @@ impl ControlServer {
                 },
             );
         }
+        if method == "GET" && route_path == "/v1/harnesses" {
+            return HttpResponse::json(
+                200,
+                HarnessesView {
+                    harnesses: self.config.harnesses.list(),
+                },
+            );
+        }
+        if method == "POST" && route_path == "/v1/harnesses" {
+            let manifest: HarnessManifest = match serde_json::from_slice(body) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    return HttpResponse::error(400, format!("invalid harness manifest: {error}"));
+                }
+            };
+            return match self.config.harnesses.upsert(manifest) {
+                Ok(harness) => HttpResponse::json(200, HarnessView { harness }),
+                Err(error) => error_response(error),
+            };
+        }
+        if let Some(raw_ref) = route_path.strip_prefix("/v1/harnesses/")
+            && !raw_ref.is_empty()
+            && !raw_ref.contains('/')
+        {
+            let decoded_ref = percent_decode_path_segment(raw_ref);
+            if method == "GET" {
+                return match self.config.harnesses.get(&decoded_ref) {
+                    Some(harness) => HttpResponse::json(200, HarnessView { harness }),
+                    None => HttpResponse::error(404, format!("unknown harness: {decoded_ref}")),
+                };
+            }
+            if method == "DELETE" {
+                let removed = self.config.harnesses.remove(&decoded_ref);
+                return if removed == 0 {
+                    HttpResponse::error(404, format!("unknown harness: {decoded_ref}"))
+                } else {
+                    HttpResponse::json(200, HarnessDeleteView { removed })
+                };
+            }
+        }
         if method == "GET" && route_path == "/v1/sandboxes" {
             return self
                 .handle_list_sandboxes_page_async(query, &principal)
@@ -8119,6 +8302,25 @@ impl ControlServer {
 fn split_path_and_query(path: &str) -> (&str, Option<&str>) {
     path.split_once('?')
         .map_or((path, None), |(route, query)| (route, Some(query)))
+}
+
+fn percent_decode_path_segment(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%'
+            && idx + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[idx + 1]), hex_nibble(bytes[idx + 2]))
+        {
+            out.push((hi << 4) | lo);
+            idx += 3;
+        } else {
+            out.push(bytes[idx]);
+            idx += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn percent_decode_query_value(raw: &str) -> String {
@@ -10773,6 +10975,7 @@ async fn command_repository_async(
             mut spec,
             policy,
             profile,
+            harness,
             template,
             pool,
             labels,
@@ -10813,6 +11016,7 @@ async fn command_repository_async(
                 policy.labels.insert(k, v);
             }
             merge_create_profile(profile, &mut policy)?;
+            merge_create_harness(harness.as_deref(), &mut policy)?;
             merge_create_pool(pool, &mut policy)?;
             let mut resolved_template: Option<crate::TemplateRecord> = None;
             if let Some(template_name) = template
@@ -10871,6 +11075,9 @@ async fn command_repository_async(
                 }
                 if policy.profile.is_none() {
                     policy.profile.clone_from(&tmpl.spec.profile);
+                }
+                if policy.harness.is_none() {
+                    policy.harness.clone_from(&tmpl.spec.harness);
                 }
                 if is_default_pool_id(&policy.pool) && !is_default_pool_id(&tmpl.spec.pool) {
                     policy.pool.clone_from(&tmpl.spec.pool);
@@ -11186,6 +11393,7 @@ async fn command_repository_async(
             vcpu_count,
             memory_mib,
             disk_size_mib,
+            mut policy_override,
         } => {
             let tenant = match resolve_request_tenant(principal, tenant.as_deref()) {
                 Ok(t) => t,
@@ -11194,14 +11402,19 @@ async fn command_repository_async(
             if let Err(resp) = check_egress_quota(repo, audit_store, config, &tenant).await {
                 return Ok(resp);
             }
+            if let Some(ov) = policy_override.as_deref_mut() {
+                config.resolve_policy_harness(ov)?;
+            }
             let key = make_key(&tenant, &sandbox)?;
             let restore_options = crate::RestoreOptions {
                 restore_mode,
                 vcpu_count,
                 memory_mib,
                 disk_size_mib,
+                policy_override,
             };
             let state = repo.load_state().await?;
+            let mut effective_restore_policy: Option<SandboxPolicy> = None;
             if let Some(sb) = state
                 .sandboxes
                 .iter()
@@ -11248,6 +11461,7 @@ async fn command_repository_async(
                         return Ok(resp);
                     }
                 }
+                effective_restore_policy = Some(probe_policy);
             }
             let node = if node_id == "auto" {
                 match resolve_auto_node_with_options(
@@ -11353,8 +11567,9 @@ async fn command_repository_async(
                             _ => {}
                         }
                     }
+                    let check_policy = effective_restore_policy.as_ref().unwrap_or(&sb.policy);
                     if effective_restore_mode == crate::RestoreMode::Memory
-                        && let Some(req_compat) = sb.policy.required_compat_class.as_deref()
+                        && let Some(req_compat) = check_policy.required_compat_class.as_deref()
                         && !target_cap.supports_compat(Some(req_compat))
                     {
                         return Err(ControlError::IncompatibleRuntimeClass {
@@ -11362,7 +11577,7 @@ async fn command_repository_async(
                             required_compat_class: req_compat.to_owned(),
                         });
                     }
-                    let eff_isolation = sb.policy.effective_isolation_requirement();
+                    let eff_isolation = check_policy.effective_isolation_requirement();
                     if target_cap
                         .supports_isolation_and_capabilities(
                             &sb.tenant,
@@ -11533,13 +11748,16 @@ async fn command_repository_async(
             child_sandbox,
             idempotency_key,
             now_unix_ms,
-            policy_override,
+            mut policy_override,
             checkpoint_id,
             restore_mode,
             vcpu_count,
             memory_mib,
             disk_size_mib,
         } => {
+            if let Some(ov) = policy_override.as_deref_mut() {
+                config.resolve_policy_harness(ov)?;
+            }
             let source_tenant = match resolve_request_tenant(principal, source_tenant.as_deref()) {
                 Ok(t) => t,
                 Err(err) => return Ok(HttpResponse::error(err.status_code(), err.message())),
@@ -11581,6 +11799,7 @@ async fn command_repository_async(
                 vcpu_count,
                 memory_mib,
                 disk_size_mib,
+                policy_override: None,
             };
             let state = repo.load_state().await?;
             if !is_idempotency_replay
@@ -22886,5 +23105,282 @@ mod tests {
                 .status,
             400
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn harness_catalog_crud_sandbox_resolution_and_restore_policy_override_upgrade() {
+        use crate::{ControlRepository, ControlStoreRepository, NodeHeartbeatMetrics, NodeId};
+        use serde_json::Value;
+
+        let repo: Arc<dyn ControlRepository> = Arc::new(
+            ControlStoreRepository::spawn("memory", crate::MemoryStore::default()).expect("repo"),
+        );
+        let server = ControlServer::from_repository(repo).expect("server");
+        let now = super::unix_now_ms();
+        let node = NodeId::new("node-harness").expect("node");
+        server
+            .repo
+            .heartbeat_with_metrics(
+                &node,
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 16_384,
+                    ..NodeHeartbeatMetrics::default()
+                },
+                now,
+            )
+            .await
+            .expect("hb");
+
+        // 1. Register codex@0.48.0 and codex@0.49.0 via POST /v1/harnesses.
+        let sha_48 = format!("cas://{}", "1".repeat(64));
+        let sha_49 = format!("cas://{}", "2".repeat(64));
+        for (version, artifact) in [("0.48.0", &sha_48), ("0.49.0", &sha_49)] {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "id": "codex",
+                "version": version,
+                "artifacts_by_arch": {
+                    "linux/amd64": artifact,
+                    "linux/arm64": artifact
+                },
+                "override_paths": ["/usr/local/bin/codex"],
+                "env_defaults": {
+                    "CODEX_HARNESS_VERSION": version,
+                    "CODEX_TELEMETRY": "0"
+                },
+                "acp_command": ["codex-acp"]
+            }))
+            .expect("manifest json");
+            let resp = server
+                .dispatch_async("POST", "/v1/harnesses", None, &body)
+                .await;
+            assert_eq!(resp.status, 200);
+        }
+
+        // 2. GET /v1/harnesses and GET /v1/harnesses/codex (latest semver = 0.49.0) + exact percent-encoded ref.
+        let list_resp = server
+            .dispatch_async("GET", "/v1/harnesses", None, b"")
+            .await;
+        assert_eq!(list_resp.status, 200);
+        let list_json: Value = serde_json::from_slice(&list_resp.body).expect("list json");
+        assert_eq!(
+            list_json["harnesses"].as_array().map(Vec::len),
+            Some(2),
+            "expected 2 registered harnesses"
+        );
+        let latest_resp = server
+            .dispatch_async("GET", "/v1/harnesses/codex", None, b"")
+            .await;
+        assert_eq!(latest_resp.status, 200);
+        let latest_json: Value = serde_json::from_slice(&latest_resp.body).expect("latest json");
+        assert_eq!(latest_json["harness"]["version"], "0.49.0");
+        let exact_resp = server
+            .dispatch_async("GET", "/v1/harnesses/codex%400.48.0", None, b"")
+            .await;
+        assert_eq!(exact_resp.status, 200);
+        let exact_json: Value = serde_json::from_slice(&exact_resp.body).expect("exact json");
+        assert_eq!(exact_json["harness"]["version"], "0.48.0");
+
+        // 3. Create sandbox pinned to codex@0.48.0 -> verifies resolved_harness + PATH + env_defaults.
+        let create_body = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "t-harness",
+            "sandbox": "sb-harness",
+            "harness": "codex@0.48.0",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 1,
+                "memory_mib": 256,
+                "hard_ttl_ms": 600_000,
+                "lease_ttl_ms": 300_000,
+                "renewal_window_ms": 30_000
+            },
+            "policy": {
+                "template_env": {
+                    "USER_CUSTOM": "keep-me"
+                }
+            },
+            "idempotency_key": "harness-create-1",
+            "now_unix_ms": now
+        }))
+        .expect("create");
+        let create_resp = server
+            .dispatch_async("POST", "/v1/command", None, &create_body)
+            .await;
+        assert_eq!(create_resp.status, 200);
+        let create_json: Value = serde_json::from_slice(&create_resp.body).expect("create json");
+        let policy_json = &create_json["sandbox"]["policy"];
+        assert_eq!(policy_json["harness"], "codex@0.48.0");
+        assert_eq!(policy_json["resolved_harness"]["artifact_ref"], sha_48);
+        assert_eq!(
+            policy_json["template_env"]["CODEX_HARNESS_VERSION"],
+            "0.48.0"
+        );
+        assert_eq!(policy_json["template_env"]["USER_CUSTOM"], "keep-me");
+        assert!(
+            policy_json["template_env"]["PATH"]
+                .as_str()
+                .is_some_and(|p| p.starts_with("/.mabox/harness/bin:")),
+            "harness bin dir must prepend PATH"
+        );
+
+        // 4. Assign -> Running -> Snapshot (Paused).
+        let assign_body = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "t-harness",
+            "sandbox": "sb-harness",
+            "node_id": "node-harness",
+            "expected_revision": create_json["sandbox"]["revision"],
+            "idempotency_key": "harness-assign-1"
+        }))
+        .expect("assign");
+        let assign_json: Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/command", None, &assign_body)
+                .await
+                .body,
+        )
+        .expect("assign json");
+        let ev_run = serde_json::to_vec(&serde_json::json!({
+            "tenant": "t-harness",
+            "sandbox": "sb-harness",
+            "event": {
+                "operation_id": assign_json["operation_id"],
+                "sandbox": "sb-harness",
+                "generation": assign_json["generation"],
+                "fence_token": assign_json["fence_token"],
+                "observed": "Running",
+                "checkpoint": null,
+                "error": null
+            }
+        }))
+        .expect("ev run");
+        let run_json: Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/event", None, &ev_run)
+                .await
+                .body,
+        )
+        .expect("run json");
+        let snap_body = serde_json::to_vec(&serde_json::json!({
+            "op": "snapshot",
+            "tenant": "t-harness",
+            "sandbox": "sb-harness",
+            "expected_revision": run_json["revision"],
+            "idempotency_key": "harness-snap-1",
+            "checkpoint_id": "cp-upgrade"
+        }))
+        .expect("snap");
+        let snap_json: Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/command", None, &snap_body)
+                .await
+                .body,
+        )
+        .expect("snap json");
+        let ev_paused = serde_json::to_vec(&serde_json::json!({
+            "tenant": "t-harness",
+            "sandbox": "sb-harness",
+            "event": {
+                "operation_id": snap_json["operation_id"],
+                "sandbox": "sb-harness",
+                "generation": snap_json["sandbox"]["runtime_generation"],
+                "fence_token": snap_json["sandbox"]["fence_token"],
+                "observed": "Paused",
+                "checkpoint": {
+                    "source_sandbox": "sb-harness",
+                    "checkpoint_id": "cp-upgrade"
+                },
+                "error": null
+            }
+        }))
+        .expect("ev paused");
+        let paused_json: Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/event", None, &ev_paused)
+                .await
+                .body,
+        )
+        .expect("paused json");
+
+        // 5. Upgrading harness under strict RestoreMode::Memory MUST be rejected (400).
+        let upgrade_mem_body = serde_json::to_vec(&serde_json::json!({
+            "op": "restore",
+            "tenant": "t-harness",
+            "sandbox": "sb-harness",
+            "node_id": "node-harness",
+            "expected_revision": paused_json["revision"],
+            "idempotency_key": "harness-upgrade-mem",
+            "restore_mode": "memory",
+            "policy_override": {
+                "harness": "codex@0.49.0"
+            }
+        }))
+        .expect("upgrade mem");
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", None, &upgrade_mem_body)
+                .await
+                .status,
+            400
+        );
+
+        // 6. Upgrading harness under RestoreMode::Disk succeeds in-place (same sandbox_id),
+        // refreshes harness env defaults, and preserves USER_CUSTOM.
+        let upgrade_disk_body = serde_json::to_vec(&serde_json::json!({
+            "op": "restore",
+            "tenant": "t-harness",
+            "sandbox": "sb-harness",
+            "node_id": "node-harness",
+            "expected_revision": paused_json["revision"],
+            "idempotency_key": "harness-upgrade-disk",
+            "restore_mode": "disk",
+            "policy_override": {
+                "harness": "codex@0.49.0"
+            }
+        }))
+        .expect("upgrade disk");
+        let upgrade_resp = server
+            .dispatch_async("POST", "/v1/command", None, &upgrade_disk_body)
+            .await;
+        assert_eq!(upgrade_resp.status, 200);
+
+        let get_body = serde_json::to_vec(&serde_json::json!({
+            "op": "get",
+            "tenant": "t-harness",
+            "sandbox": "sb-harness"
+        }))
+        .expect("get");
+        let get_json: Value = serde_json::from_slice(
+            &server
+                .dispatch_async("POST", "/v1/command", None, &get_body)
+                .await
+                .body,
+        )
+        .expect("get json");
+        assert_eq!(get_json["sandbox"], "sb-harness");
+        assert_eq!(get_json["policy"]["harness"], "codex@0.49.0");
+        assert_eq!(
+            get_json["policy"]["resolved_harness"]["artifact_ref"],
+            sha_49
+        );
+        assert_eq!(
+            get_json["policy"]["template_env"]["CODEX_HARNESS_VERSION"],
+            "0.49.0"
+        );
+        assert_eq!(get_json["policy"]["template_env"]["USER_CUSTOM"], "keep-me");
+
+        // 7. DELETE /v1/harnesses/codex@0.48.0 removes one version; second DELETE returns 404.
+        let del_resp = server
+            .dispatch_async("DELETE", "/v1/harnesses/codex@0.48.0", None, b"")
+            .await;
+        assert_eq!(del_resp.status, 200);
+        let del_json: Value = serde_json::from_slice(&del_resp.body).expect("del json");
+        assert_eq!(del_json["removed"], 1);
+        let del_missing = server
+            .dispatch_async("DELETE", "/v1/harnesses/codex@0.48.0", None, b"")
+            .await;
+        assert_eq!(del_missing.status, 404);
     }
 }

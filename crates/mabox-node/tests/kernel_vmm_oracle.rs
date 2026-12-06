@@ -1189,7 +1189,9 @@ fn disk_delta_and_memory_compaction_oracle() {
     //   gen2 -> 1 layer
     //   gen3 -> 2 layers
     //   gen4 -> 3 layers
-    //   gen5 -> exceeds 3 -> automatically compacts to 0 memory layers!
+    //   gen5 -> exceeds 3 -> automatically compacts into 1 delta layer while keeping
+    //           base memory pinned to cp-1!
+    let base_memory_ref = cp1.memory.clone();
     let mut parent_id = "cp-1".to_owned();
     let mut last_manifest = cp1;
     for generation in 2_usize..=5_usize {
@@ -1252,13 +1254,26 @@ fn disk_delta_and_memory_compaction_oracle() {
             "gen {generation} disk delta should stay tiny, got {delta_bytes}"
         );
 
+        assert_eq!(
+            manifest.memory, base_memory_ref,
+            "gen {generation} must keep base memory pinned to cp-1"
+        );
         if generation < 5 {
             assert_eq!(manifest.memory_layers.len(), generation - 1);
         } else {
             assert_eq!(
                 manifest.memory_layers.len(),
-                0,
-                "gen 5 must automatically compact memory layers back to 0"
+                1,
+                "gen 5 must automatically compact 4 incremental layers into 1 delta layer"
+            );
+            let compacted_packed = manifest.memory_layers[0]
+                .packed_blob
+                .as_ref()
+                .expect("compacted gen 5 delta layer must have a packed blob");
+            assert!(
+                compacted_packed.bytes < u64::try_from(mem_bytes).expect("u64"),
+                "compacted delta blob ({}) must stay smaller than full guest memory ({mem_bytes})",
+                compacted_packed.bytes
             );
         }
         parent_id = cp_id;

@@ -1056,9 +1056,45 @@ pub(crate) struct EdgeProxyState {
     resuming: ConcurrentHashMap<String, Arc<ResumingEntry>>,
     pub(crate) stats: EdgeProxyStats,
     release_id: String,
-    draining: AtomicBool,
-    active_streams: AtomicU64,
+    /// Authoritative packed lock-free graceful-drain barrier
+    /// (`mabox_core::fsm::tunnel::DrainBarrierFsm`).
+    drain_barrier: AtomicU64,
     drain_notify: Notify,
+}
+
+impl EdgeProxyState {
+    fn drain_snapshot(&self) -> mabox_core::fsm::tunnel::DrainBarrierState {
+        mabox_core::fsm::tunnel::DrainBarrierState::from_packed(
+            self.drain_barrier.load(Ordering::Acquire),
+        )
+    }
+
+    fn step_drain_barrier(
+        &self,
+        event: mabox_core::fsm::tunnel::DrainBarrierEvent,
+    ) -> mabox_core::fsm::tunnel::DrainBarrierState {
+        let mut raw = self.drain_barrier.load(Ordering::Acquire);
+        loop {
+            let current = mabox_core::fsm::tunnel::DrainBarrierState::from_packed(raw);
+            let (next, effect) =
+                mabox_core::fsm::tunnel::DrainBarrierFsm::transition(current, event);
+            match self.drain_barrier.compare_exchange_weak(
+                raw,
+                next.to_packed(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    if effect == Some(mabox_core::fsm::tunnel::DrainBarrierEffect::NotifyActiveZero)
+                    {
+                        self.drain_notify.notify_waiters();
+                    }
+                    return next;
+                }
+                Err(observed) => raw = observed,
+            }
+        }
+    }
 }
 
 struct ActiveStreamGuard {
@@ -1067,7 +1103,7 @@ struct ActiveStreamGuard {
 
 impl ActiveStreamGuard {
     fn enter(state: &Arc<EdgeProxyState>) -> Self {
-        state.active_streams.fetch_add(1, Ordering::AcqRel);
+        let _ = state.step_drain_barrier(mabox_core::fsm::tunnel::DrainBarrierEvent::Enter);
         Self {
             state: Arc::clone(state),
         }
@@ -1076,9 +1112,9 @@ impl ActiveStreamGuard {
 
 impl Drop for ActiveStreamGuard {
     fn drop(&mut self) {
-        if self.state.active_streams.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.state.drain_notify.notify_waiters();
-        }
+        let _ = self
+            .state
+            .step_drain_barrier(mabox_core::fsm::tunnel::DrainBarrierEvent::Leave);
     }
 }
 
@@ -1241,8 +1277,9 @@ impl EdgeProxyHandle {
             resuming: ConcurrentHashMap::new(),
             stats: EdgeProxyStats::default(),
             release_id,
-            draining: AtomicBool::new(false),
-            active_streams: AtomicU64::new(0),
+            drain_barrier: AtomicU64::new(
+                mabox_core::fsm::tunnel::DrainBarrierState::new().to_packed(),
+            ),
             drain_notify: Notify::new(),
         });
         let (public_stop_tx, mut public_shutdown) = watch::channel(false);
@@ -1341,7 +1378,7 @@ impl EdgeProxyHandle {
                         biased;
                         _ = hb_stop_rx.changed() => break,
                         _ = hb_shutdown.changed() => {
-                            if !hb_state.draining.load(Ordering::Acquire)
+                            if !hb_state.drain_snapshot().draining
                                 && let Err(err) = hb_state
                                     .resolver
                                     .deregister_edge(&reg.edge_id, control_reg_token.as_deref())
@@ -1352,7 +1389,7 @@ impl EdgeProxyHandle {
                             break;
                         }
                         _ = ticker.tick() => {
-                            if hb_state.draining.load(Ordering::Acquire) {
+                            if hb_state.drain_snapshot().draining {
                                 break;
                             }
                             let report = EdgeHeartbeatReport {
@@ -1422,19 +1459,21 @@ impl EdgeProxyHandle {
     /// Returns whether this edge proxy replica is currently draining.
     #[must_use]
     pub fn is_draining(&self) -> bool {
-        self.state.draining.load(Ordering::Acquire)
+        self.state.drain_snapshot().draining
     }
 
     /// Returns the live count of non-probe public streams currently being served.
     #[must_use]
     pub fn active_streams(&self) -> u64 {
-        self.state.active_streams.load(Ordering::Acquire)
+        self.state.drain_snapshot().active
     }
 
     /// Transitions `/readyz` immediately to `503 Service Unavailable` while
     /// keeping `/healthz` healthy and existing streams/tunnels alive (ADR-012).
     pub fn begin_drain(&self) {
-        self.state.draining.store(true, Ordering::Release);
+        let _ = self
+            .state
+            .step_drain_barrier(mabox_core::fsm::tunnel::DrainBarrierEvent::BeginDrain);
     }
 
     /// Executes the ADR-012 two-phase zero-drop edge drain:
@@ -1485,11 +1524,11 @@ impl EdgeProxyHandle {
 
         if !stream_drain_timeout.is_zero() {
             let deadline = tokio::time::Instant::now() + stream_drain_timeout;
-            while self.state.active_streams.load(Ordering::Acquire) > 0 {
+            while !self.state.drain_snapshot().is_drained() {
                 let notified = self.state.drain_notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                if self.state.active_streams.load(Ordering::Acquire) == 0 {
+                if self.state.drain_snapshot().is_drained() {
                     break;
                 }
                 if tokio::time::timeout_at(deadline, notified).await.is_err() {
@@ -1498,7 +1537,7 @@ impl EdgeProxyHandle {
             }
         }
 
-        let remaining_streams = self.state.active_streams.load(Ordering::Acquire);
+        let remaining_streams = self.state.drain_snapshot().active;
         let _ = self.shutdown_tx.send(true);
         EdgeDrainReport {
             deregistered,
@@ -1570,8 +1609,9 @@ async fn handle_public_connection(
 
     if method == "GET" && matches!(path, "/healthz" | "/readyz" | "/version") {
         let workers = state.tunnels.connected_nodes().len();
-        let draining = state.draining.load(Ordering::Acquire);
-        let active_streams = state.active_streams.load(Ordering::Acquire);
+        let barrier = state.drain_snapshot();
+        let draining = barrier.draining;
+        let active_streams = barrier.active;
         let pool_json =
             serde_json::to_string(&state.config.pool).unwrap_or_else(|_| "\"default\"".to_owned());
         let release_json =
@@ -2728,13 +2768,31 @@ struct ResumeLeaderGuard<'a> {
     state: &'a EdgeProxyState,
     sandbox_id: String,
     entry: Arc<ResumingEntry>,
+    fsm: mabox_core::fsm::checkpoint::InFlightFetchPhase,
+}
+
+impl ResumeLeaderGuard<'_> {
+    fn mark_ready(&mut self) {
+        let (next, _) = mabox_core::fsm::checkpoint::InFlightFetchFsm::transition(
+            self.fsm,
+            mabox_core::fsm::checkpoint::InFlightFetchEvent::SetReady,
+        );
+        self.fsm = next;
+    }
 }
 
 impl Drop for ResumeLeaderGuard<'_> {
     fn drop(&mut self) {
-        self.state.resuming.pin().remove(&self.sandbox_id);
-        self.entry.done.store(true, Ordering::Release);
-        self.entry.notify.notify_waiters();
+        let (next, effect) = mabox_core::fsm::checkpoint::InFlightFetchFsm::transition(
+            self.fsm,
+            mabox_core::fsm::checkpoint::InFlightFetchEvent::DropLeader,
+        );
+        self.fsm = next;
+        if effect.is_some() {
+            self.state.resuming.pin().remove(&self.sandbox_id);
+            self.entry.done.store(true, Ordering::Release);
+            self.entry.notify.notify_waiters();
+        }
     }
 }
 
@@ -2754,16 +2812,21 @@ async fn coalesce_auto_resume(
 
     match winner_or_waiter {
         Ok(entry) => {
-            let _leader_guard = ResumeLeaderGuard {
+            let mut leader_guard = ResumeLeaderGuard {
                 state,
                 sandbox_id: sandbox_id.clone(),
                 entry,
+                fsm: mabox_core::fsm::checkpoint::InFlightFetchPhase::Pending,
             };
             state
                 .stats
                 .auto_resume_triggers
                 .fetch_add(1, Ordering::Relaxed);
-            drive_auto_resume_leader(state, &sandbox_id, initial_route).await
+            let res = drive_auto_resume_leader(state, &sandbox_id, initial_route).await;
+            if res.is_ok() {
+                leader_guard.mark_ready();
+            }
+            res
         }
         Err(existing) => {
             state
@@ -3310,8 +3373,9 @@ mod tests {
             resuming: ConcurrentHashMap::new(),
             stats: EdgeProxyStats::default(),
             release_id: String::new(),
-            draining: AtomicBool::new(false),
-            active_streams: AtomicU64::new(0),
+            drain_barrier: AtomicU64::new(
+                mabox_core::fsm::tunnel::DrainBarrierState::new().to_packed(),
+            ),
             drain_notify: Notify::new(),
         });
 
@@ -3684,8 +3748,9 @@ mod tests {
             resuming: ConcurrentHashMap::new(),
             stats: EdgeProxyStats::default(),
             release_id: String::new(),
-            draining: AtomicBool::new(false),
-            active_streams: AtomicU64::new(0),
+            drain_barrier: AtomicU64::new(
+                mabox_core::fsm::tunnel::DrainBarrierState::new().to_packed(),
+            ),
             drain_notify: Notify::new(),
         });
 
@@ -3971,8 +4036,9 @@ mod tests {
             resuming: ConcurrentHashMap::new(),
             stats: EdgeProxyStats::default(),
             release_id: String::new(),
-            draining: AtomicBool::new(false),
-            active_streams: AtomicU64::new(0),
+            drain_barrier: AtomicU64::new(
+                mabox_core::fsm::tunnel::DrainBarrierState::new().to_packed(),
+            ),
             drain_notify: Notify::new(),
         };
         let make_route = |auth_mode: &str| ServiceRouteInfo {
@@ -4165,8 +4231,9 @@ mod tests {
             resuming: ConcurrentHashMap::new(),
             stats: EdgeProxyStats::default(),
             release_id: String::new(),
-            draining: AtomicBool::new(false),
-            active_streams: AtomicU64::new(0),
+            drain_barrier: AtomicU64::new(
+                mabox_core::fsm::tunnel::DrainBarrierState::new().to_packed(),
+            ),
             drain_notify: Notify::new(),
         });
 
@@ -4289,8 +4356,9 @@ mod tests {
             resuming: ConcurrentHashMap::new(),
             stats: EdgeProxyStats::default(),
             release_id: String::new(),
-            draining: AtomicBool::new(false),
-            active_streams: AtomicU64::new(0),
+            drain_barrier: AtomicU64::new(
+                mabox_core::fsm::tunnel::DrainBarrierState::new().to_packed(),
+            ),
             drain_notify: Notify::new(),
         });
 

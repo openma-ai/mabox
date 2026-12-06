@@ -66,11 +66,10 @@ use crate::{
     validate_api_key_record, validate_checkpoint_id, validate_template_id,
 };
 
+use mabox_core::fsm::persistence::{
+    CommitWaiterEffect, CommitWaiterEvent, CommitWaiterFsm, CommitWaiterPhase,
+};
 use mabox_core::fsm::sandbox::{IdemSlotEffect, IdemSlotEvent, IdemSlotFsm, IdemSlotState};
-
-const SYNC_PENDING: u8 = 0;
-const SYNC_OK: u8 = 1;
-const SYNC_ERR: u8 = 2;
 
 /// Leading magic byte distinguishing compact `MessagePack` records from legacy
 /// JSON records (which always begin with `{` = `0x7b`).
@@ -227,24 +226,60 @@ struct SyncWaiter {
 impl SyncWaiter {
     fn new() -> Self {
         Self {
-            state: AtomicU8::new(SYNC_PENDING),
+            state: AtomicU8::new(CommitWaiterPhase::Pending.as_u8()),
             thread: thread::current(),
         }
     }
 
-    fn wait(&self) -> u8 {
+    fn wait(&self) -> CommitWaiterPhase {
         loop {
-            let state = self.state.load(Ordering::Acquire);
-            if state != SYNC_PENDING {
-                return state;
+            let phase = CommitWaiterPhase::from_u8(self.state.load(Ordering::Acquire));
+            if phase.is_settled() {
+                return phase;
             }
             thread::park();
         }
     }
 
-    fn complete(&self, code: u8) {
-        self.state.store(code, Ordering::Release);
-        self.thread.unpark();
+    fn settle(&self, event: CommitWaiterEvent) {
+        let mut raw = self.state.load(Ordering::Acquire);
+        loop {
+            let current = CommitWaiterPhase::from_u8(raw);
+            let (next, effect) = CommitWaiterFsm::transition(current, event);
+            let Some(CommitWaiterEffect::PublishAndUnpark(target)) = effect else {
+                return;
+            };
+            debug_assert_eq!(next, target);
+            match self.state.compare_exchange_weak(
+                raw,
+                target.as_u8(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.thread.unpark();
+                    return;
+                }
+                Err(observed) => raw = observed,
+            }
+        }
+    }
+}
+
+struct SyncLoopShutdownGuard<'a> {
+    rx: &'a mut mpsc::UnboundedReceiver<Arc<SyncWaiter>>,
+    waiters: Vec<Arc<SyncWaiter>>,
+}
+
+impl Drop for SyncLoopShutdownGuard<'_> {
+    fn drop(&mut self) {
+        self.rx.close();
+        for waiter in self.waiters.drain(..) {
+            waiter.settle(CommitWaiterEvent::AbortOnShutdownOrDrop);
+        }
+        while let Ok(waiter) = self.rx.try_recv() {
+            waiter.settle(CommitWaiterEvent::AbortOnShutdownOrDrop);
+        }
     }
 }
 
@@ -876,7 +911,7 @@ impl LsmBackend {
                 .persist(self.durability.persist_mode())
                 .map_err(lsm_err);
         }
-        if waiter.wait() == SYNC_OK {
+        if waiter.wait() == CommitWaiterPhase::Succeeded {
             Ok(())
         } else {
             // Re-run persist directly to surface the exact storage error.
@@ -1205,20 +1240,23 @@ impl LsmStore {
             let handle = thread::Builder::new()
                 .name("mabox-lsm-group-commit".into())
                 .spawn(move || {
-                    let mut waiters = Vec::with_capacity(64);
-                    while let Some(first) = rx.blocking_recv() {
-                        waiters.clear();
-                        waiters.push(first);
-                        while let Ok(next) = rx.try_recv() {
-                            waiters.push(next);
+                    let mut guard = SyncLoopShutdownGuard {
+                        rx: &mut rx,
+                        waiters: Vec::with_capacity(64),
+                    };
+                    while let Some(first) = guard.rx.blocking_recv() {
+                        guard.waiters.clear();
+                        guard.waiters.push(first);
+                        while let Ok(next) = guard.rx.try_recv() {
+                            guard.waiters.push(next);
                         }
-                        let code = if sync_db.persist(mode).is_ok() {
-                            SYNC_OK
+                        let event = if sync_db.persist(mode).is_ok() {
+                            CommitWaiterEvent::CompleteOk
                         } else {
-                            SYNC_ERR
+                            CommitWaiterEvent::CompleteErr
                         };
-                        for waiter in waiters.drain(..) {
-                            waiter.complete(code);
+                        for waiter in guard.waiters.drain(..) {
+                            waiter.settle(event);
                         }
                     }
                 })

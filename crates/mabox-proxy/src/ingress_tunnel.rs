@@ -50,6 +50,8 @@ pub const GUEST_AGENT_MUX_PORT: u16 = mabox_core::fsm::tunnel::RESERVED_GUEST_AG
 pub const MAX_MUX_PAYLOAD_BYTES: usize = 64 * 1024;
 /// Initial per-stream credit window (256 KiB).
 pub const INITIAL_STREAM_WINDOW: u32 = 256 * 1024;
+/// Upper bound on peer-granted send window (1 MiB, prevents unbounded credit overflow; Bug #32).
+const MAX_STREAM_WINDOW: u32 = INITIAL_STREAM_WINDOW * 4;
 /// Credit replenishment threshold (128 KiB).
 const WINDOW_UPDATE_THRESHOLD: u32 = INITIAL_STREAM_WINDOW / 2;
 const FRAME_HEADER_LEN: usize = 9;
@@ -200,78 +202,86 @@ struct StreamSlot {
     /// so the tunnel reader loop NEVER blocks awaiting a slow stream (zero `HoL`
     /// blocking and zero `WindowUpdate` deadlock).
     inbound_tx: mpsc::UnboundedSender<InboundEvent>,
-    /// Remaining receive credit the peer is permitted to send before we RST.
-    recv_window: AtomicU32,
-    send_window: AtomicU32,
+    /// Authoritative pure Sans-I/O bidirectional flow-control & two-half close FSM
+    /// (`mabox_core::fsm::tunnel::MuxStreamFlowFsm`).
+    flow: std::sync::Mutex<mabox_core::fsm::tunnel::MuxStreamFlowState>,
     window_notify: Notify,
-    closed: AtomicBool,
 }
 
 impl StreamSlot {
     fn new(inbound_tx: mpsc::UnboundedSender<InboundEvent>) -> Self {
         Self {
             inbound_tx,
-            recv_window: AtomicU32::new(INITIAL_STREAM_WINDOW),
-            send_window: AtomicU32::new(INITIAL_STREAM_WINDOW),
+            flow: std::sync::Mutex::new(mabox_core::fsm::tunnel::MuxStreamFlowState::new(
+                INITIAL_STREAM_WINDOW,
+                MAX_STREAM_WINDOW,
+            )),
             window_notify: Notify::new(),
-            closed: AtomicBool::new(false),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.flow
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .closed
+    }
+
+    fn mark_closed(&self) {
+        let changed = self
+            .flow
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mark_closed();
+        if changed {
+            self.window_notify.notify_waiters();
         }
     }
 
     fn consume_recv_credit(&self, len: u32) -> bool {
-        loop {
-            let cur = self.recv_window.load(Ordering::Acquire);
-            if len > cur {
-                return false;
-            }
-            if self
-                .recv_window
-                .compare_exchange_weak(cur, cur - len, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return true;
-            }
+        let ok = self
+            .flow
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .consume_recv_credit(len);
+        if !ok {
+            self.window_notify.notify_waiters();
         }
+        ok
     }
 
-    fn replenish_recv_credit(&self, delta: u32) {
-        let _ = self
-            .recv_window
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                Some(cur.saturating_add(delta))
-            });
+    fn record_inbound_delivered(&self, len: u32, threshold: u32) -> Option<u32> {
+        self.flow
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record_inbound_delivered(len, threshold)
     }
 
     fn add_credit(&self, delta: u32) {
-        let _ = self
-            .send_window
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                Some(cur.saturating_add(delta))
-            });
-        self.window_notify.notify_waiters();
+        let notify = self
+            .flow
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .apply_window_update(delta);
+        if notify {
+            self.window_notify.notify_waiters();
+        }
     }
 
     fn take_credit(&self, wanted: usize) -> usize {
+        let max_payload = u32::try_from(MAX_MUX_PAYLOAD_BYTES).unwrap_or(u32::MAX);
         let wanted_u32 = u32::try_from(wanted.min(MAX_MUX_PAYLOAD_BYTES)).unwrap_or(u32::MAX);
-        loop {
-            let current = self.send_window.load(Ordering::Acquire);
-            if current == 0 {
-                return 0;
-            }
-            let grant = current.min(wanted_u32);
-            if self
-                .send_window
-                .compare_exchange_weak(
-                    current,
-                    current - grant,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok()
-            {
-                return grant as usize;
-            }
-        }
+        self.flow
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_send_credit(wanted_u32, max_payload) as usize
+    }
+
+    fn close_half(&self) -> bool {
+        self.flow
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .close_half()
     }
 }
 
@@ -355,7 +365,6 @@ fn spawn_stream_pumps(
     activity_tracker: Option<Arc<SandboxStreamTracker>>,
 ) {
     let (mux_read, mux_write) = tokio::io::split(mux_side);
-    let active_halves = Arc::new(std::sync::atomic::AtomicU8::new(2));
 
     tokio::spawn(run_inbound_stream_pump(
         stream_id,
@@ -363,7 +372,6 @@ fn spawn_stream_pumps(
         inbound_rx,
         outbound_tx.clone(),
         Arc::clone(&streams),
-        Arc::clone(&active_halves),
         mux_write,
         activity_tracker.clone(),
     ));
@@ -373,7 +381,6 @@ fn spawn_stream_pumps(
         slot,
         outbound_tx,
         streams,
-        active_halves,
         mux_read,
         activity_tracker,
     ));
@@ -381,13 +388,13 @@ fn spawn_stream_pumps(
 
 async fn wait_slot_closed(slot: &StreamSlot) {
     loop {
-        if slot.closed.load(Ordering::Acquire) {
+        if slot.is_closed() {
             return;
         }
         let notified = slot.window_notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        if slot.closed.load(Ordering::Acquire) {
+        if slot.is_closed() {
             return;
         }
         notified.await;
@@ -416,13 +423,11 @@ async fn run_inbound_stream_pump(
     mut inbound_rx: mpsc::UnboundedReceiver<InboundEvent>,
     inbound_out_tx: mpsc::Sender<MuxFrame>,
     inbound_streams: Arc<ConcurrentHashMap<u32, Arc<StreamSlot>>>,
-    inbound_halves: Arc<std::sync::atomic::AtomicU8>,
     mut mux_write: tokio::io::WriteHalf<DuplexStream>,
     inbound_tracker: Option<Arc<SandboxStreamTracker>>,
 ) {
-    let mut unacked: u32 = 0;
     loop {
-        if inbound_slot.closed.load(Ordering::Acquire) {
+        if inbound_slot.is_closed() {
             break;
         }
         let maybe_event = tokio::select! {
@@ -450,8 +455,7 @@ async fn run_inbound_stream_pump(
                     Ok(()) => {}
                     Err(true) => break,
                     Err(false) => {
-                        inbound_slot.closed.store(true, Ordering::Release);
-                        inbound_slot.window_notify.notify_waiters();
+                        inbound_slot.mark_closed();
                         let _ = inbound_out_tx.try_send(MuxFrame {
                             frame_type: FRAME_RST,
                             stream_id,
@@ -460,11 +464,9 @@ async fn run_inbound_stream_pump(
                         break;
                     }
                 }
-                unacked = unacked.saturating_add(len);
-                if unacked >= WINDOW_UPDATE_THRESHOLD {
-                    let credit = unacked;
-                    unacked = 0;
-                    inbound_slot.replenish_recv_credit(credit);
+                if let Some(credit) =
+                    inbound_slot.record_inbound_delivered(len, WINDOW_UPDATE_THRESHOLD)
+                {
                     let send_res = tokio::select! {
                         biased;
                         () = wait_slot_closed(&inbound_slot) => false,
@@ -484,8 +486,7 @@ async fn run_inbound_stream_pump(
                 break;
             }
             InboundEvent::Rst => {
-                inbound_slot.closed.store(true, Ordering::Release);
-                inbound_slot.window_notify.notify_waiters();
+                inbound_slot.mark_closed();
                 let _ = mux_write.shutdown().await;
                 break;
             }
@@ -493,7 +494,7 @@ async fn run_inbound_stream_pump(
     }
     let _ = mux_write.shutdown().await;
     drop(mux_write);
-    if inbound_halves.fetch_sub(1, Ordering::AcqRel) == 1 {
+    if inbound_slot.close_half() {
         inbound_streams.pin().remove(&stream_id);
     }
 }
@@ -504,25 +505,24 @@ async fn run_outbound_stream_pump(
     slot: Arc<StreamSlot>,
     outbound_tx: mpsc::Sender<MuxFrame>,
     streams: Arc<ConcurrentHashMap<u32, Arc<StreamSlot>>>,
-    active_halves: Arc<std::sync::atomic::AtomicU8>,
     mut mux_read: tokio::io::ReadHalf<DuplexStream>,
     activity_tracker: Option<Arc<SandboxStreamTracker>>,
 ) {
     let mut buf = vec![0_u8; MAX_MUX_PAYLOAD_BYTES];
     loop {
-        if slot.closed.load(Ordering::Acquire) {
+        if slot.is_closed() {
             break;
         }
         let closed_notify = slot.window_notify.notified();
         tokio::pin!(closed_notify);
         closed_notify.as_mut().enable();
-        if slot.closed.load(Ordering::Acquire) {
+        if slot.is_closed() {
             break;
         }
         let read_res = tokio::select! {
             res = mux_read.read(&mut buf) => res,
             () = &mut closed_notify => {
-                if slot.closed.load(Ordering::Acquire) {
+                if slot.is_closed() {
                     break;
                 }
                 continue;
@@ -548,8 +548,7 @@ async fn run_outbound_stream_pump(
                 n
             }
             Err(_) => {
-                slot.closed.store(true, Ordering::Release);
-                slot.window_notify.notify_waiters();
+                slot.mark_closed();
                 let _ = outbound_tx.try_send(MuxFrame {
                     frame_type: FRAME_RST,
                     stream_id,
@@ -561,7 +560,7 @@ async fn run_outbound_stream_pump(
 
         let mut offset = 0;
         while offset < read_len {
-            if slot.closed.load(Ordering::Acquire) {
+            if slot.is_closed() {
                 break;
             }
             // Register waiter BEFORE checking send_window to prevent lost wakeups!
@@ -571,7 +570,7 @@ async fn run_outbound_stream_pump(
 
             let grant = slot.take_credit(read_len - offset);
             if grant == 0 {
-                if slot.closed.load(Ordering::Acquire) {
+                if slot.is_closed() {
                     break;
                 }
                 notified.await;
@@ -588,16 +587,15 @@ async fn run_outbound_stream_pump(
                 .await
                 .is_err()
             {
-                slot.closed.store(true, Ordering::Release);
-                slot.window_notify.notify_waiters();
+                slot.mark_closed();
                 break;
             }
         }
-        if slot.closed.load(Ordering::Acquire) {
+        if slot.is_closed() {
             break;
         }
     }
-    if active_halves.fetch_sub(1, Ordering::AcqRel) == 1 {
+    if slot.close_half() {
         streams.pin().remove(&stream_id);
     }
 }
@@ -627,8 +625,7 @@ impl PendingOpenGuard {
                 }
                 EdgeStreamOpenEffect::RemoveAndCloseSlot => {
                     if let Some(slot) = self.streams.pin().remove(&self.stream_id) {
-                        slot.closed.store(true, Ordering::Release);
-                        slot.window_notify.notify_waiters();
+                        slot.mark_closed();
                     }
                 }
                 EdgeStreamOpenEffect::SendRst => {
@@ -1256,8 +1253,6 @@ impl EdgeTunnelRegistry {
                         if slot.consume_recv_credit(len) {
                             let _ = slot.inbound_tx.send(InboundEvent::Data(frame.payload));
                         } else {
-                            slot.closed.store(true, Ordering::Release);
-                            slot.window_notify.notify_waiters();
                             let _ = slot.inbound_tx.send(InboundEvent::Rst);
                             let _ = outbound_tx.try_send(MuxFrame {
                                 frame_type: FRAME_RST,
@@ -1289,8 +1284,7 @@ impl EdgeTunnelRegistry {
                 FRAME_RST => {
                     let maybe_slot = streams.pin().remove(&frame.stream_id).cloned();
                     if let Some(slot) = maybe_slot {
-                        slot.closed.store(true, Ordering::Release);
-                        slot.window_notify.notify_waiters();
+                        slot.mark_closed();
                         let _ = slot.inbound_tx.send(InboundEvent::Rst);
                     }
                 }
@@ -1344,8 +1338,7 @@ fn teardown_all_streams(streams: &ConcurrentHashMap<u32, Arc<StreamSlot>>) {
         .collect();
     for (id, slot) in drained {
         guard.remove(&id);
-        slot.closed.store(true, Ordering::Release);
-        slot.window_notify.notify_waiters();
+        slot.mark_closed();
         let _ = slot.inbound_tx.send(InboundEvent::Rst);
     }
 }
@@ -2189,8 +2182,6 @@ where
                     if slot.consume_recv_credit(len) {
                         let _ = slot.inbound_tx.send(InboundEvent::Data(frame.payload));
                     } else {
-                        slot.closed.store(true, Ordering::Release);
-                        slot.window_notify.notify_waiters();
                         let _ = slot.inbound_tx.send(InboundEvent::Rst);
                         let _ = outbound_tx.try_send(MuxFrame {
                             frame_type: FRAME_RST,
@@ -2222,8 +2213,7 @@ where
             FRAME_RST => {
                 let maybe_slot = streams.pin().remove(&frame.stream_id).cloned();
                 if let Some(slot) = maybe_slot {
-                    slot.closed.store(true, Ordering::Release);
-                    slot.window_notify.notify_waiters();
+                    slot.mark_closed();
                     let _ = slot.inbound_tx.send(InboundEvent::Rst);
                 }
             }
@@ -2422,7 +2412,7 @@ async fn spawn_worker_backend_splice(
         }
     };
 
-    if slot.closed.load(Ordering::Acquire) {
+    if slot.is_closed() {
         streams.pin().remove(&stream_id);
         return;
     }
@@ -2935,14 +2925,28 @@ mod tests {
     fn credit_window_saturates_and_worker_drain_blocks_new_stream_guards() {
         let (tx, _rx) = mpsc::unbounded_channel();
         let slot = StreamSlot::new(tx);
+        // Bug #32 regression: add_credit caps at MAX_STREAM_WINDOW instead of wrapping or overflowing to u32::MAX.
         slot.add_credit(u32::MAX);
         assert_eq!(
-            slot.send_window.load(Ordering::Acquire),
-            u32::MAX,
-            "add_credit must saturate instead of wrapping to 0"
+            slot.flow.lock().expect("lock").send_window,
+            MAX_STREAM_WINDOW,
+            "add_credit must cap at MAX_STREAM_WINDOW instead of overflowing or wrapping"
         );
-        slot.replenish_recv_credit(u32::MAX);
-        assert_eq!(slot.recv_window.load(Ordering::Acquire), u32::MAX);
+        // Delivery replenishment caps recv_window at INITIAL_STREAM_WINDOW.
+        assert_eq!(
+            slot.record_inbound_delivered(u32::MAX, WINDOW_UPDATE_THRESHOLD),
+            Some(u32::MAX)
+        );
+        assert_eq!(
+            slot.flow.lock().expect("lock").recv_window,
+            INITIAL_STREAM_WINDOW
+        );
+        // Closed slot rejects further credit replenishment.
+        slot.mark_closed();
+        assert_eq!(
+            slot.record_inbound_delivered(WINDOW_UPDATE_THRESHOLD, WINDOW_UPDATE_THRESHOLD),
+            None
+        );
 
         let reg = WorkerIngressRegistry::new();
         reg.begin_stream_drain();
@@ -3001,7 +3005,8 @@ mod tests {
         let (outbound_tx, _outbound_rx) = mpsc::channel::<MuxFrame>(16);
         let streams = Arc::new(ConcurrentHashMap::new());
         streams.pin().insert(7, Arc::clone(&slot));
-        let halves = Arc::new(std::sync::atomic::AtomicU8::new(1));
+        // Only the inbound pump is spawned in this test; mark the outbound half already closed.
+        assert!(!slot.close_half());
 
         // Tiny duplex buffer (64 bytes) with nobody reading -> write_all(1024 bytes) blocks!
         let (_client_side, mux_side) = tokio::io::duplex(64);
@@ -3013,7 +3018,6 @@ mod tests {
             inbound_rx,
             outbound_tx,
             Arc::clone(&streams),
-            halves,
             mux_write,
             None,
         ));
@@ -3025,8 +3029,7 @@ mod tests {
         assert!(!pump.is_finished(), "pump should be blocked on full duplex");
 
         // Trigger external RST -> pump must wake and exit promptly!
-        slot.closed.store(true, Ordering::Release);
-        slot.window_notify.notify_waiters();
+        slot.mark_closed();
         timeout(Duration::from_secs(1), pump)
             .await
             .expect("stalled pump must terminate immediately on RST")

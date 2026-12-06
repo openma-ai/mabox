@@ -499,6 +499,12 @@ pub fn publish_patch_to_host_branch(
     )
     .map_err(|err| WorkspaceError::Git(format!("git apply --cached failed: {err}")))?;
 
+    // Post-apply index verification: inspect every path actually mutated by
+    // `git apply --cached` in `tmp_index` before creating any commit or updating
+    // any host branch ref. Eliminates parser differentials (e.g., retargeting an
+    // existing symlink without an `index ... 120000` line).
+    verify_staged_index_mutations(repo_root, &tmp_index, base_commit, hide_paths)?;
+
     let tree_out = git_cmd(repo_root)
         .env("GIT_INDEX_FILE", &tmp_index)
         .arg("write-tree")
@@ -581,6 +587,20 @@ pub fn publish_patch_to_host_working_tree(
         ));
     }
 
+    // Check whether any path touched by this patch is already a symlink on disk
+    // in `repo_root`. If so, re-validate treating those paths as symlinks so a
+    // guest patch omitting `index ... 120000` cannot retarget an existing host
+    // symlink outside the repository or into hidden/protected paths.
+    let existing_symlinks = collect_existing_symlinks(repo_root, &summary);
+    if !existing_symlinks.is_empty() {
+        let _ = crate::patch::validate_patch_with_existing_symlinks(
+            patch_bytes,
+            hide_paths,
+            max_patch_bytes,
+            &existing_symlinks,
+        )?;
+    }
+
     run_git_with_stdin(
         repo_root,
         None,
@@ -602,6 +622,119 @@ pub fn publish_patch_to_host_working_tree(
     .map_err(|err| WorkspaceError::Git(format!("git apply failed: {err}")))?;
 
     Ok(summary)
+}
+
+fn collect_existing_symlinks(
+    repo_root: &Path,
+    summary: &PatchSummary,
+) -> std::collections::BTreeSet<String> {
+    let mut symlinks = std::collections::BTreeSet::new();
+    let mut check = |rel: &str| {
+        if fs::symlink_metadata(repo_root.join(rel)).is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            symlinks.insert(rel.to_owned());
+        }
+    };
+    for p in &summary.added {
+        check(p);
+    }
+    for p in &summary.modified {
+        check(p);
+    }
+    for p in &summary.deleted {
+        check(p);
+    }
+    for (from, to) in &summary.renamed {
+        check(from);
+        check(to);
+    }
+    symlinks
+}
+
+fn verify_staged_index_mutations(
+    repo_root: &Path,
+    tmp_index: &Path,
+    base_commit: &str,
+    hide_paths: &[String],
+) -> Result<(), WorkspaceError> {
+    // `--raw -z` format: `:<old_mode> <new_mode> <old_sha> <new_sha> <status>\0<path>\0[<dst_path>\0]`
+    let out = git_cmd(repo_root)
+        .env("GIT_INDEX_FILE", tmp_index)
+        .args(["diff-index", "--cached", "--raw", "-z", base_commit])
+        .output()?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(WorkspaceError::Git(format!(
+            "git diff-index --cached failed: {stderr}"
+        )));
+    }
+    let mut fields = out.stdout.split(|&b| b == 0);
+    while let Some(meta_bytes) = fields.next() {
+        if meta_bytes.is_empty() {
+            continue;
+        }
+        let meta = std::str::from_utf8(meta_bytes).map_err(|_| {
+            WorkspaceError::UnsafePatch("non-UTF8 metadata in staged git diff-index".to_owned())
+        })?;
+        let parts: Vec<&str> = meta.trim_start_matches(':').split_whitespace().collect();
+        if parts.len() < 5 {
+            return Err(WorkspaceError::UnsafePatch(format!(
+                "malformed git diff-index record: `{meta}`"
+            )));
+        }
+        let new_mode = parts[1];
+        let new_sha = parts[3];
+        let status = parts[4];
+        let Some(path_bytes) = fields.next() else {
+            return Err(WorkspaceError::UnsafePatch(
+                "truncated git diff-index path".to_owned(),
+            ));
+        };
+        let path = std::str::from_utf8(path_bytes).map_err(|_| {
+            WorkspaceError::UnsafePatch("non-UTF8 path in staged git diff-index".to_owned())
+        })?;
+        crate::patch::validate_repo_relative_path(path, hide_paths)?;
+
+        let effective_path = if status.starts_with('R') || status.starts_with('C') {
+            let Some(dst_bytes) = fields.next() else {
+                return Err(WorkspaceError::UnsafePatch(
+                    "truncated git diff-index rename destination".to_owned(),
+                ));
+            };
+            let dst = std::str::from_utf8(dst_bytes).map_err(|_| {
+                WorkspaceError::UnsafePatch(
+                    "non-UTF8 rename destination in staged git diff-index".to_owned(),
+                )
+            })?;
+            crate::patch::validate_repo_relative_path(dst, hide_paths)?;
+            dst
+        } else {
+            path
+        };
+
+        if new_mode == "120000" {
+            let blob_out = git_cmd(repo_root)
+                .env("GIT_INDEX_FILE", tmp_index)
+                .args(["cat-file", "blob", new_sha])
+                .output()?;
+            if !blob_out.status.success() {
+                return Err(WorkspaceError::UnsafePatch(format!(
+                    "failed to inspect staged symlink blob {new_sha} for `{effective_path}`"
+                )));
+            }
+            let target = std::str::from_utf8(&blob_out.stdout).map_err(|_| {
+                WorkspaceError::UnsafePatch(format!(
+                    "non-UTF8 symlink target staged at `{effective_path}`"
+                ))
+            })?;
+            crate::patch::validate_symlink_target_with_hide_paths(
+                effective_path,
+                target,
+                hide_paths,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn resolve_ref_optional(
@@ -1620,6 +1753,136 @@ mod tests {
             matches!(res, Err(WorkspaceError::UnsafePatch(_))),
             "escaping symlink read must fail with UnsafePatch, got: {res:?}"
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn publish_patch_blocks_diff_git_space_bypass_octal_symlink_modes_and_existing_symlink_retarget()
+     {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "mabox-ws-patch-bypass-bughunt-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = git_cmd(&base).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "test@mabox.local"]);
+        run_git(&["config", "user.name", "mabox-test"]);
+        fs::write(base.join("README.md"), b"hello\n").unwrap();
+        symlink("README.md", base.join("docs_link")).unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-qm", "init"]);
+
+        let hides = vec![".env".to_owned(), ".env.*".to_owned()];
+
+        // Vector 11a: `diff --git` containing ` b/` inside filename hides `.env` tail.
+        let space_patch = concat!(
+            "diff --git a/x b/y b/.env b/x b/y b/.env\n",
+            "new file mode 100644\n",
+            "index 0000000..e69de29\n",
+        );
+        let space_outcome =
+            publish_patch_to_host_working_tree(&base, space_patch.as_bytes(), &hides, 65536);
+        assert!(
+            matches!(space_outcome, Err(WorkspaceError::UnsafePatch(_))),
+            "Bug #11a: diff --git space-delimiter bypass allowed creating hidden .env! res={space_outcome:?}"
+        );
+        assert!(!base.join("x b/y b/.env").exists());
+
+        // Vector 11b: leading-zero octal symlink mode `0120000` bypasses `== "120000"`.
+        let zero_mode_patch = concat!(
+            "diff --git a/pwn_zero b/pwn_zero\n",
+            "new file mode 0120000\n",
+            "--- /dev/null\n",
+            "+++ b/pwn_zero\n",
+            "@@ -0,0 +1 @@\n",
+            "+/etc/passwd\n",
+            "\\ No newline at end of file\n",
+        );
+        let zero_outcome =
+            publish_patch_to_host_working_tree(&base, zero_mode_patch.as_bytes(), &hides, 65536);
+        assert!(
+            matches!(zero_outcome, Err(WorkspaceError::UnsafePatch(_))),
+            "Bug #11b: leading-zero mode 0120000 bypassed symlink check! res={zero_outcome:?}"
+        );
+        assert!(fs::symlink_metadata(base.join("pwn_zero")).is_err());
+
+        // Vector 11c: S_IFLNK|0777 mode `120777` bypasses `== "120000"`.
+        let perm_mode_patch = concat!(
+            "diff --git a/pwn_777 b/pwn_777\n",
+            "new file mode 120777\n",
+            "--- /dev/null\n",
+            "+++ b/pwn_777\n",
+            "@@ -0,0 +1 @@\n",
+            "+/etc/passwd\n",
+            "\\ No newline at end of file\n",
+        );
+        let perm_outcome =
+            publish_patch_to_host_working_tree(&base, perm_mode_patch.as_bytes(), &hides, 65536);
+        assert!(
+            matches!(perm_outcome, Err(WorkspaceError::UnsafePatch(_))),
+            "Bug #11c: mode 120777 bypassed symlink check! res={perm_outcome:?}"
+        );
+        assert!(fs::symlink_metadata(base.join("pwn_777")).is_err());
+
+        // Vector 11d: modifying existing tracked symlink WITHOUT `index ... 120000` line!
+        let retarget_patch = concat!(
+            "diff --git a/docs_link b/docs_link\n",
+            "--- a/docs_link\n",
+            "+++ b/docs_link\n",
+            "@@ -1 +1 @@\n",
+            "-README.md\n",
+            "\\ No newline at end of file\n",
+            "+/etc/passwd\n",
+            "\\ No newline at end of file\n",
+        );
+        let retarget_outcome =
+            publish_patch_to_host_working_tree(&base, retarget_patch.as_bytes(), &hides, 65536);
+        assert!(
+            matches!(retarget_outcome, Err(WorkspaceError::UnsafePatch(_))),
+            "Bug #11d: retargeting existing symlink without index 120000 bypassed check! res={retarget_outcome:?}"
+        );
+        assert_eq!(
+            fs::read_link(base.join("docs_link")).unwrap(),
+            Path::new("README.md"),
+            "Bug #11d: host symlink docs_link was retargeted to /etc/passwd!"
+        );
+
+        // Also verify `publish_patch_to_host_branch` rejects vector 11d via post-apply index inspection!
+        let head = resolve_commit(&base, "HEAD").unwrap();
+        let branch_outcome = publish_patch_to_host_branch(
+            &base,
+            &head,
+            retarget_patch.as_bytes(),
+            "evil-branch",
+            "attempt",
+            &hides,
+            65536,
+            false,
+        );
+        assert!(
+            matches!(branch_outcome, Err(WorkspaceError::UnsafePatch(_))),
+            "Bug #11d branch publish must reject existing symlink retargeting! res={branch_outcome:?}"
+        );
+        assert!(
+            resolve_ref_optional(&base, "refs/heads/evil-branch")
+                .unwrap()
+                .is_none()
+        );
+
         let _ = fs::remove_dir_all(&base);
     }
 }

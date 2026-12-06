@@ -1866,6 +1866,17 @@ where
             .await;
             None
         }
+        RewriteOutcome::PayloadTooLarge => {
+            let _ = write_json_error(
+                client,
+                413,
+                "Payload Too Large",
+                "rewritten_payload_too_large",
+                "rewritten HTTP request exceeds maximum allowed size",
+            )
+            .await;
+            None
+        }
     }
 }
 
@@ -2455,10 +2466,19 @@ where
         let chunk_size = usize::from_str_radix(size_hex, 16)
             .map_err(|_| ProxyError::InvalidRequest("invalid chunk size".to_owned()))?;
         if chunk_size == 0 {
+            let mut trailer_count = 0_usize;
+            let mut trailer_bytes = 0_usize;
             loop {
                 let trailer = read_crlf_line(reader, buf, MAX_CHUNK_LINE_BYTES, io_timeout).await?;
                 if trailer.is_empty() {
                     break;
+                }
+                trailer_count += 1;
+                trailer_bytes = trailer_bytes.saturating_add(trailer.len().saturating_add(2));
+                if trailer_count > MAX_HEADERS || trailer_bytes > MAX_HEADER_BYTES {
+                    return Err(ProxyError::InvalidRequest(
+                        "chunked request trailers exceed header limit".to_owned(),
+                    ));
                 }
             }
             return Ok(body);
@@ -2645,6 +2665,7 @@ enum RewriteOutcome {
     Allowed(RewrittenRequest),
     BlockedCrossHostExfil(Vec<String>),
     BlockedPlaintextSecret,
+    PayloadTooLarge,
 }
 
 fn inspect_and_rewrite_request(
@@ -2700,7 +2721,11 @@ fn inspect_and_rewrite_request(
         let replacement = binding.secret_value.as_bytes();
         let mut replaced_any = false;
 
-        let (updated_target, changed) = replace_subslice(&new_target, needle, replacement);
+        let Ok((updated_target, changed)) =
+            replace_subslice_bounded(&new_target, needle, replacement, MAX_HEADER_BYTES)
+        else {
+            return RewriteOutcome::PayloadTooLarge;
+        };
         if changed {
             new_target = updated_target;
             replaced_any = true;
@@ -2713,14 +2738,22 @@ fn inspect_and_rewrite_request(
             {
                 continue;
             }
-            let (updated_val, changed) = replace_subslice(value, needle, replacement);
+            let Ok((updated_val, changed)) =
+                replace_subslice_bounded(value, needle, replacement, MAX_HEADER_BYTES)
+            else {
+                return RewriteOutcome::PayloadTooLarge;
+            };
             if changed {
                 *value = updated_val;
                 replaced_any = true;
             }
         }
 
-        let (updated_body, changed) = replace_subslice(&new_body, needle, replacement);
+        let Ok((updated_body, changed)) =
+            replace_subslice_bounded(&new_body, needle, replacement, MAX_BODY_BYTES)
+        else {
+            return RewriteOutcome::PayloadTooLarge;
+        };
         if changed {
             new_body = updated_body;
             replaced_any = true;
@@ -2862,26 +2895,44 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     find_subslice(haystack, needle).is_some()
 }
 
-fn replace_subslice(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> (Vec<u8>, bool) {
+fn replace_subslice_bounded(
+    haystack: &[u8],
+    needle: &[u8],
+    replacement: &[u8],
+    max_output_bytes: usize,
+) -> Result<(Vec<u8>, bool), ()> {
     if needle.is_empty() || needle.len() > haystack.len() {
-        return (haystack.to_vec(), false);
+        return Ok((haystack.to_vec(), false));
     }
-    let mut out = Vec::with_capacity(haystack.len());
+    let mut out = Vec::with_capacity(haystack.len().min(max_output_bytes));
     let mut cursor = 0;
     let mut changed = false;
 
     while let Some(rel_pos) = find_subslice(&haystack[cursor..], needle) {
         let abs_pos = cursor + rel_pos;
+        let prefix_len = abs_pos - cursor;
+        if out
+            .len()
+            .saturating_add(prefix_len)
+            .saturating_add(replacement.len())
+            > max_output_bytes
+        {
+            return Err(());
+        }
         out.extend_from_slice(&haystack[cursor..abs_pos]);
         out.extend_from_slice(replacement);
         cursor = abs_pos + needle.len();
         changed = true;
     }
     if changed {
+        let tail_len = haystack.len() - cursor;
+        if out.len().saturating_add(tail_len) > max_output_bytes {
+            return Err(());
+        }
         out.extend_from_slice(&haystack[cursor..]);
-        (out, true)
+        Ok((out, true))
     } else {
-        (haystack.to_vec(), false)
+        Ok((haystack.to_vec(), false))
     }
 }
 
@@ -4265,5 +4316,42 @@ mod tests {
         let mut out = Vec::new();
         prefixed.read_to_end(&mut out).await.expect("read all");
         assert_eq!(out, b"pipelined-head:inner-tail");
+    }
+
+    #[tokio::test]
+    async fn chunked_body_rejects_excessive_trailers_and_secret_rewrite_caps_amplification() {
+        // Bug #14a: unbounded chunked trailers must be rejected at MAX_HEADERS.
+        let mut wire = Vec::from(&b"0\r\n"[..]);
+        for i in 0..(MAX_HEADERS + 16) {
+            wire.extend_from_slice(format!("X-T-{i}: 1\r\n").as_bytes());
+        }
+        wire.extend_from_slice(b"\r\n");
+        let mut cursor = io::Cursor::new(wire);
+        let mut buf = BytesMut::new();
+        let res = read_chunked_body(&mut cursor, &mut buf, Duration::from_secs(2)).await;
+        assert!(
+            res.is_err(),
+            "Bug #14a: read_chunked_body accepted unbounded trailer headers!"
+        );
+
+        // Bug #14b: secret placeholder expansion must never exceed MAX_BODY_BYTES.
+        let mut policy = EgressProxyPolicy::default();
+        policy.secrets.push(ProxySecretBinding {
+            env_name: "BIG_SECRET".to_owned(),
+            placeholder: "P".to_owned(),
+            allowed_hosts: vec!["api.example.com".to_owned()],
+            secret_value: "S".repeat(4096),
+        });
+        // 4096 repetitions of 1-byte placeholder -> 16 MiB (> 8 MiB MAX_BODY_BYTES)!
+        let body = vec![b'P'; 4096];
+        let outcome =
+            inspect_and_rewrite_request("api.example.com", b"/", &[], &body, &policy, true);
+        if let RewriteOutcome::Allowed(rewritten) = outcome {
+            assert!(
+                rewritten.body.len() <= MAX_BODY_BYTES,
+                "Bug #14b: secret placeholder replacement amplified body to {} bytes (> MAX_BODY_BYTES={MAX_BODY_BYTES})!",
+                rewritten.body.len()
+            );
+        }
     }
 }

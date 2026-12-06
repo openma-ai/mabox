@@ -63,8 +63,7 @@ use crate::{
     is_lifecycle_command_op, metering_state_transition_details, normalize_pool_id,
     operation_matches_filter, requested_audit_action, sandbox_blocks_node_drain,
     sandbox_matches_filter, transitioned_audit_action, unix_now_ms, validate_api_key_id,
-    validate_api_key_record, validate_checkpoint_id, validate_node_event_transition,
-    validate_template_id,
+    validate_api_key_record, validate_checkpoint_id, validate_template_id,
 };
 
 const IDEM_PENDING: u8 = 0;
@@ -3385,10 +3384,15 @@ impl LsmStore {
         let current_sb = self
             .get_sandbox_ref(key)
             .ok_or_else(|| ControlError::NotFound(key.clone()))?;
-        if current_sb.runtime_generation != event.generation
-            || current_sb.fence_token != event.fence_token
-            || existing_op.item.generation != event.generation
-            || existing_op.item.fence_token != event.fence_token
+        if mabox_core::fsm::sandbox::validate_node_event_fences(
+            mabox_core::fsm::FenceStamp::new(current_sb.runtime_generation, current_sb.fence_token),
+            mabox_core::fsm::FenceStamp::new(
+                existing_op.item.generation,
+                existing_op.item.fence_token,
+            ),
+            mabox_core::fsm::FenceStamp::new(event.generation, event.fence_token),
+        )
+        .is_err()
         {
             return Err(ControlError::StaleFence {
                 expected_generation: current_sb.runtime_generation,
@@ -3405,8 +3409,11 @@ impl LsmStore {
         let op_compute = op_g.compute(event.operation_id.clone(), |entry| match entry {
             None => Operation::Abort(false),
             Some((_, current)) => {
-                if current.item.phase == OperationPhase::Succeeded
-                    || current.item.phase == OperationPhase::Failed
+                if mabox_core::fsm::sandbox::validate_exec_completion(matches!(
+                    current.item.phase,
+                    OperationPhase::Succeeded | OperationPhase::Failed
+                ))
+                .is_err()
                 {
                     return Operation::Abort(true);
                 }
@@ -3442,39 +3449,60 @@ impl LsmStore {
         let sb_compute = sb_g.compute(key.clone(), |entry| match entry {
             None => Operation::Abort(ControlError::NotFound(key.clone())),
             Some((_, current)) => {
-                if current.item.runtime_generation != event.generation
-                    || current.item.fence_token != event.fence_token
+                if mabox_core::fsm::sandbox::validate_fence_exact(
+                    mabox_core::fsm::FenceStamp::new(
+                        current.item.runtime_generation,
+                        current.item.fence_token,
+                    ),
+                    mabox_core::fsm::FenceStamp::new(event.generation, event.fence_token),
+                )
+                .is_err()
                 {
                     return Operation::Abort(ControlError::StaleFence {
                         expected_generation: current.item.runtime_generation,
                         expected_fence: current.item.fence_token,
                     });
                 }
-                if let Err(error) =
-                    validate_node_event_transition(current.item.observed, event.observed)
-                {
-                    return Operation::Abort(error);
-                }
+                let effects = match mabox_core::fsm::sandbox::evaluate_node_event_transition(
+                    current.item.observed.into(),
+                    event.observed.into(),
+                    event.error.is_some(),
+                    is_wake,
+                ) {
+                    Ok(effects) => effects,
+                    Err(err) => {
+                        return Operation::Abort(crate::map_node_event_fsm_error(
+                            err,
+                            event.observed,
+                        ));
+                    }
+                };
                 let mut updated = current.item.clone();
                 updated.observed = event.observed;
-                if event.error.is_some() {
-                    match event.observed {
-                        SandboxStateWire::Running => updated.desired = DesiredState::Running,
-                        SandboxStateWire::Paused => updated.desired = DesiredState::Paused,
-                        SandboxStateWire::Stopped => updated.desired = DesiredState::Stopped,
-                        SandboxStateWire::Creating
-                        | SandboxStateWire::Dormant
-                        | SandboxStateWire::Stopping
-                        | SandboxStateWire::Failed => {}
+                if let Some(desired_state) = effects.revert_desired_to {
+                    match desired_state {
+                        mabox_core::SandboxState::Running => {
+                            updated.desired = DesiredState::Running;
+                        }
+                        mabox_core::SandboxState::Paused => {
+                            updated.desired = DesiredState::Paused;
+                        }
+                        mabox_core::SandboxState::Stopped => {
+                            updated.desired = DesiredState::Stopped;
+                        }
+                        mabox_core::SandboxState::Creating
+                        | mabox_core::SandboxState::Dormant
+                        | mabox_core::SandboxState::Stopping
+                        | mabox_core::SandboxState::Failed => {}
                     }
                 }
-                if event.observed == SandboxStateWire::Running && is_wake {
+                if effects.refresh_activity {
                     updated.last_activity_unix_ms = at_unix_ms;
                 }
                 if event.checkpoint.is_some() {
                     updated.checkpoint.clone_from(&event.checkpoint);
                 }
-                if event.observed == SandboxStateWire::Stopped {
+                if effects.clear_assigned_node {
                     updated.assigned_node = None;
                 }
                 updated.revision = updated.revision.saturating_add(1);
@@ -3510,63 +3538,71 @@ impl LsmStore {
         let audit_seq = self.inner.alloc_seq();
         let order = self.inner.alloc_order();
         let audit = make_op_transitioned_audit_at(audit_seq, &new_op.item, at_unix_ms);
-        let metering_audit = (old_sb.item.observed != new_sb.item.observed).then(|| {
-            let m_seq = self.inner.alloc_seq();
-            let m_order = self.inner.alloc_order();
-            let m_event = make_metering_state_transition_audit(
-                m_seq,
-                &new_op.item.tenant,
-                &new_op.item.sandbox,
-                Some(new_op.item.id.clone()),
-                new_sb.item.observed,
-                new_sb.item.spec.vcpu_count,
-                new_sb.item.spec.memory_mib,
-                new_sb.item.runtime_generation,
-                new_sb.item.fence_token,
-                at_unix_ms,
-            );
-            (m_order, m_event)
-        });
+        let committed_effects = mabox_core::fsm::sandbox::evaluate_node_event_transition(
+            old_sb.item.observed.into(),
+            new_sb.item.observed.into(),
+            event.error.is_some(),
+            is_wake,
+        )
+        .ok();
+        let metering_audit = committed_effects
+            .is_some_and(|e| e.emit_metering_transition)
+            .then(|| {
+                let m_seq = self.inner.alloc_seq();
+                let m_order = self.inner.alloc_order();
+                let m_event = make_metering_state_transition_audit(
+                    m_seq,
+                    &new_op.item.tenant,
+                    &new_op.item.sandbox,
+                    Some(new_op.item.id.clone()),
+                    new_sb.item.observed,
+                    new_sb.item.spec.vcpu_count,
+                    new_sb.item.spec.memory_mib,
+                    new_sb.item.runtime_generation,
+                    new_sb.item.fence_token,
+                    at_unix_ms,
+                );
+                (m_order, m_event)
+            });
         let _ = self.inner.bump_store_revision();
 
-        let checkpoint_record =
-            if event.observed == SandboxStateWire::Paused && event.error.is_none() {
-                event.checkpoint.as_ref().map(|cp| {
-                    let cp_key = (
-                        key.tenant.clone(),
-                        cp.source_sandbox.clone(),
-                        cp.checkpoint_id.clone(),
-                    );
-                    let existing = self.inner.checkpoints.pin().get(&cp_key).cloned();
-                    let mut rec = existing.map_or_else(
-                        || CheckpointRecord {
-                            tenant: key.tenant.clone(),
-                            sandbox: cp.source_sandbox.clone(),
-                            checkpoint_id: cp.checkpoint_id.clone(),
-                            status: CheckpointStatus::Active,
-                            pool: new_sb.item.pool_id().to_owned(),
-                            node_id: new_sb.item.assigned_node.clone(),
-                            storage_bytes: None,
-                            compat_class_id: new_sb.item.policy.required_compat_class.clone(),
-                            created_unix_ms: at_unix_ms,
-                            deleted_unix_ms: None,
-                            error: None,
-                            remote_state: CheckpointRemoteState::Durable,
-                            durable_unix_ms: None,
-                        },
-                        |prev| prev.as_ref().clone(),
-                    );
-                    rec.status = CheckpointStatus::Active;
-                    rec.deleted_unix_ms = None;
-                    rec.error = None;
-                    if rec.node_id.is_none() {
-                        rec.node_id.clone_from(&new_sb.item.assigned_node);
-                    }
-                    (cp_key, Arc::new(rec))
-                })
-            } else {
-                None
-            };
+        let checkpoint_record = if committed_effects.is_some_and(|e| e.record_active_checkpoint) {
+            event.checkpoint.as_ref().map(|cp| {
+                let cp_key = (
+                    key.tenant.clone(),
+                    cp.source_sandbox.clone(),
+                    cp.checkpoint_id.clone(),
+                );
+                let existing = self.inner.checkpoints.pin().get(&cp_key).cloned();
+                let mut rec = existing.map_or_else(
+                    || CheckpointRecord {
+                        tenant: key.tenant.clone(),
+                        sandbox: cp.source_sandbox.clone(),
+                        checkpoint_id: cp.checkpoint_id.clone(),
+                        status: CheckpointStatus::Active,
+                        pool: new_sb.item.pool_id().to_owned(),
+                        node_id: new_sb.item.assigned_node.clone(),
+                        storage_bytes: None,
+                        compat_class_id: new_sb.item.policy.required_compat_class.clone(),
+                        created_unix_ms: at_unix_ms,
+                        deleted_unix_ms: None,
+                        error: None,
+                        remote_state: CheckpointRemoteState::Durable,
+                        durable_unix_ms: None,
+                    },
+                    |prev| prev.as_ref().clone(),
+                );
+                rec.status = CheckpointStatus::Active;
+                rec.deleted_unix_ms = None;
+                rec.error = None;
+                if rec.node_id.is_none() {
+                    rec.node_id.clone_from(&new_sb.item.assigned_node);
+                }
+                (cp_key, Arc::new(rec))
+            })
+        } else {
+            None
+        };
 
         let mut batch = self.inner.new_batch();
         let persist_result = (|| -> Result<(), StoreError> {
@@ -3911,7 +3947,11 @@ impl LsmStore {
         let op_compute = op_g.compute(result.operation_id.clone(), |entry| match entry {
             None => Operation::Abort(None),
             Some((_, current)) => {
-                if current.item.phase != OperationPhase::Running {
+                if mabox_core::fsm::sandbox::validate_exec_running_for_completion(
+                    current.item.phase == OperationPhase::Running,
+                )
+                .is_err()
+                {
                     return Operation::Abort(Some(current.item.phase));
                 }
                 let mut updated = current.item.clone();
@@ -5274,14 +5314,18 @@ impl LsmStore {
         now_unix_ms: u64,
         lease_ttl_ms: u64,
     ) -> Result<Option<std::collections::BTreeMap<String, u64>>, ControlError> {
-        let expires_at = now_unix_ms.saturating_add(lease_ttl_ms.max(1_000));
+        let expires_at =
+            mabox_core::fsm::rollout::compute_autoscaler_lease_expiry(now_unix_ms, lease_ttl_ms);
         let guard = self.inner.autoscaler_state.pin();
         let outcome = guard.compute(0, |existing| {
             let current = existing.map(|(_, value)| value.as_ref());
             let can_acquire = current.is_none_or(|state| {
-                state.lease_holder.is_empty()
-                    || state.lease_holder == holder
-                    || state.lease_expires_at_unix_ms <= now_unix_ms
+                mabox_core::fsm::rollout::can_acquire_autoscaler_lease(
+                    &state.lease_holder,
+                    state.lease_expires_at_unix_ms,
+                    holder,
+                    now_unix_ms,
+                )
             });
             if !can_acquire {
                 return Operation::Abort(());
@@ -5323,9 +5367,12 @@ impl LsmStore {
             let Some((_, current)) = existing else {
                 return Operation::Abort(());
             };
-            if current.lease_holder != holder
-                || (!release_lease && current.lease_expires_at_unix_ms == 0)
-            {
+            if !mabox_core::fsm::rollout::can_commit_autoscaler_state(
+                &current.lease_holder,
+                current.lease_expires_at_unix_ms,
+                holder,
+                release_lease,
+            ) {
                 return Operation::Abort(());
             }
             Operation::Insert(Arc::new(crate::autoscaler::PersistedAutoscalerState {
@@ -7140,7 +7187,7 @@ impl LsmStore {
         let norm_pool = normalize_pool_id(&rollout.pool).to_owned();
         let ro_g = self.inner.rollouts.pin();
         let pool_g = self.inner.active_pool_rollouts.pin();
-        let claimed_pool = !rollout.status.is_terminal();
+        let claimed_pool = rollout.status.as_fsm_status().is_active();
         if claimed_pool
             && pool_g
                 .try_insert(norm_pool.clone(), rollout.rollout_id.clone())

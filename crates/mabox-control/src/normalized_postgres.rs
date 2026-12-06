@@ -2540,7 +2540,7 @@ impl NormalizedPostgresStore {
         let client = self.get_client().await?;
         let now = u64_to_i64(now_unix_ms, "autoscaler.now_unix_ms")?;
         let expires = u64_to_i64(
-            now_unix_ms.saturating_add(lease_ttl_ms.max(1_000)),
+            mabox_core::fsm::rollout::compute_autoscaler_lease_expiry(now_unix_ms, lease_ttl_ms),
             "autoscaler.lease_expires_at_unix_ms",
         )?;
         let stmt = client

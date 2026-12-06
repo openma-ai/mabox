@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ControlState, NodeLifecycleState, RolloutPhase, RolloutRecord, RolloutStatus, RolloutStrategy,
+    ControlState, NodeLifecycleState, RolloutPhase, RolloutRecord, RolloutStrategy,
     normalize_pool_id, select_wave_drain_nodes,
 };
 
@@ -99,7 +99,7 @@ pub fn plan_k8s_rollout_sync(
 
     // Fail closed whenever the rollout is paused, rolling back, or terminal:
     // never emit pod deletions, node drains, or handovers on non-running rollouts.
-    if rollout.status != RolloutStatus::Running {
+    if !rollout.status.as_fsm_status().allows_k8s_sync_mutation() {
         return plan;
     }
 

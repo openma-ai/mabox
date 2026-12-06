@@ -9638,7 +9638,11 @@ impl<S: ControlStore> ControlPlane<S> {
                     error: existing.error.clone(),
                 });
             }
-            if operation.phase != OperationPhase::Running {
+            if mabox_core::fsm::sandbox::validate_exec_running_for_completion(
+                operation.phase == OperationPhase::Running,
+            )
+            .is_err()
+            {
                 return Err(ControlError::InvalidNodeState(format!(
                     "exec operation {} is no longer running ({:?})",
                     operation.id, operation.phase
@@ -10646,55 +10650,58 @@ impl<S: ControlStore> ControlPlane<S> {
                 })
                 .ok_or_else(|| ControlError::NotFound(key.clone()))?;
             let sandbox = &state.sandboxes[sandbox_index];
-            if sandbox.runtime_generation != generation || sandbox.fence_token != fence_token {
+            if mabox_core::fsm::sandbox::validate_node_event_fences(
+                mabox_core::fsm::FenceStamp::new(sandbox.runtime_generation, sandbox.fence_token),
+                mabox_core::fsm::FenceStamp::new(operation.generation, operation.fence_token),
+                mabox_core::fsm::FenceStamp::new(generation, fence_token),
+            )
+            .is_err()
+            {
                 return Err(ControlError::StaleFence {
                     expected_generation: sandbox.runtime_generation,
                     expected_fence: sandbox.fence_token,
                 });
             }
-            if operation.generation != generation || operation.fence_token != fence_token {
-                return Err(ControlError::StaleFence {
-                    expected_generation: sandbox.runtime_generation,
-                    expected_fence: sandbox.fence_token,
-                });
-            }
-            if operation.phase == OperationPhase::Succeeded
-                || operation.phase == OperationPhase::Failed
+            if mabox_core::fsm::sandbox::validate_exec_completion(matches!(
+                operation.phase,
+                OperationPhase::Succeeded | OperationPhase::Failed
+            ))
+            .is_err()
             {
                 return sandbox.to_public();
             }
             let prev_observed = sandbox.observed;
-            validate_node_event_transition(prev_observed, observed)?;
+            let is_wake = matches!(
+                operation.kind,
+                OperationKind::Resume | OperationKind::Restore
+            );
+            let effects = mabox_core::fsm::sandbox::evaluate_node_event_transition(
+                prev_observed.into(),
+                observed.into(),
+                error.is_some(),
+                is_wake,
+            )
+            .map_err(|err| map_node_event_fsm_error(err, observed))?;
             let mut updated_sandbox = sandbox.clone();
             updated_sandbox.observed = observed;
-            // On failed lifecycle transitions where the VM remains in a steady state
-            // (e.g. failed Pause/Snapshot leaving VM Running, or failed Resume leaving
-            // VM Paused), revert `desired` to match `observed` so EdgeProxy and
-            // reconcilers never wedge in permanent `desired != observed`.
-            if error.is_some() {
-                match observed {
-                    SandboxStateWire::Running => updated_sandbox.desired = DesiredState::Running,
-                    SandboxStateWire::Paused => updated_sandbox.desired = DesiredState::Paused,
-                    SandboxStateWire::Stopped => updated_sandbox.desired = DesiredState::Stopped,
-                    SandboxStateWire::Creating
-                    | SandboxStateWire::Dormant
-                    | SandboxStateWire::Stopping
-                    | SandboxStateWire::Failed => {}
+            if let Some(desired_state) = effects.revert_desired_to {
+                match desired_state {
+                    SandboxState::Running => updated_sandbox.desired = DesiredState::Running,
+                    SandboxState::Paused => updated_sandbox.desired = DesiredState::Paused,
+                    SandboxState::Stopped => updated_sandbox.desired = DesiredState::Stopped,
+                    SandboxState::Creating
+                    | SandboxState::Dormant
+                    | SandboxState::Stopping
+                    | SandboxState::Failed => {}
                 }
             }
-            if observed == SandboxStateWire::Running
-                && matches!(
-                    operation.kind,
-                    OperationKind::Resume | OperationKind::Restore
-                )
-            {
+            if effects.refresh_activity {
                 updated_sandbox.last_activity_unix_ms = at_unix_ms;
             }
             if checkpoint.is_some() {
                 updated_sandbox.checkpoint.clone_from(&checkpoint);
             }
-            if observed == SandboxStateWire::Paused
-                && error.is_none()
+            if effects.record_active_checkpoint
                 && let Some(cp) = &checkpoint
             {
                 let pool = updated_sandbox.pool_id().to_owned();
@@ -10728,7 +10735,7 @@ impl<S: ControlStore> ControlPlane<S> {
                     });
                 }
             }
-            if observed == SandboxStateWire::Stopped {
+            if effects.clear_assigned_node {
                 updated_sandbox.assigned_node = None;
             }
             updated_sandbox.revision = updated_sandbox.revision.saturating_add(1);
@@ -10747,7 +10754,7 @@ impl<S: ControlStore> ControlPlane<S> {
             operation.error = error;
             let updated_op = operation.clone();
             push_operation_transitioned_audit_at(state, &updated_op, at_unix_ms);
-            if prev_observed != observed {
+            if effects.emit_metering_transition {
                 push_metering_state_transition_audit(
                     state,
                     &updated_op.tenant,
@@ -12557,11 +12564,13 @@ impl<S: ControlStore> ControlPlane<S> {
                     rollout.rollout_id
                 )));
             }
-            if state
+            let existing_pool_statuses: Vec<_> = state
                 .rollouts
                 .iter()
-                .any(|r| normalize_pool_id(&r.pool) == norm_pool && !r.status.is_terminal())
-            {
+                .filter(|r| normalize_pool_id(&r.pool) == norm_pool)
+                .map(|r| r.status.as_fsm_status())
+                .collect();
+            if !mabox_core::fsm::rollout::can_create_rollout_on_pool(&existing_pool_statuses) {
                 return Err(ControlError::InvalidSpec(format!(
                     "pool {norm_pool:?} already has an active non-terminal rollout"
                 )));
@@ -12805,12 +12814,16 @@ impl<S: ControlStore> ControlPlane<S> {
         now_unix_ms: u64,
         lease_ttl_ms: u64,
     ) -> Result<Option<BTreeMap<String, u64>>, ControlError> {
-        let expires_at = now_unix_ms.saturating_add(lease_ttl_ms.max(1_000));
+        let expires_at =
+            mabox_core::fsm::rollout::compute_autoscaler_lease_expiry(now_unix_ms, lease_ttl_ms);
         let mut acquired = None;
         self.mutate(|state| {
-            let can_acquire = state.autoscaler.lease_holder.is_empty()
-                || state.autoscaler.lease_holder == holder
-                || state.autoscaler.lease_expires_at_unix_ms <= now_unix_ms;
+            let can_acquire = mabox_core::fsm::rollout::can_acquire_autoscaler_lease(
+                &state.autoscaler.lease_holder,
+                state.autoscaler.lease_expires_at_unix_ms,
+                holder,
+                now_unix_ms,
+            );
             if can_acquire {
                 holder.clone_into(&mut state.autoscaler.lease_holder);
                 state.autoscaler.lease_expires_at_unix_ms = expires_at;
@@ -12834,9 +12847,12 @@ impl<S: ControlStore> ControlPlane<S> {
         release_lease: bool,
     ) -> Result<(), ControlError> {
         self.mutate(|state| {
-            if state.autoscaler.lease_holder == holder
-                && (release_lease || state.autoscaler.lease_expires_at_unix_ms > 0)
-            {
+            if mabox_core::fsm::rollout::can_commit_autoscaler_state(
+                &state.autoscaler.lease_holder,
+                state.autoscaler.lease_expires_at_unix_ms,
+                holder,
+                release_lease,
+            ) {
                 state.autoscaler.idle_since_ms = idle_since_ms.clone();
                 if release_lease {
                     state.autoscaler.lease_holder.clear();
@@ -13227,51 +13243,50 @@ fn find_sandbox_mut<'a>(
         .ok_or_else(|| ControlError::NotFound(key.clone()))
 }
 
-pub(crate) const fn is_assignable_sandbox_state(observed: SandboxStateWire) -> bool {
-    !matches!(
-        observed,
-        SandboxStateWire::Running | SandboxStateWire::Stopping | SandboxStateWire::Stopped
-    )
+pub(crate) fn is_assignable_sandbox_state(observed: SandboxStateWire) -> bool {
+    mabox_core::fsm::sandbox::is_assignable_sandbox_state(observed.into())
+}
+
+pub(crate) fn map_node_event_fsm_error(
+    err: mabox_core::fsm::sandbox::SandboxFsmError,
+    next: SandboxStateWire,
+) -> ControlError {
+    match err {
+        mabox_core::fsm::sandbox::SandboxFsmError::CannotDormantWithDirtyRam => {
+            ControlError::InvalidNodeState(
+                "cannot transition directly from Paused to Dormant; resume or discard memory checkpoint first"
+                    .into(),
+            )
+        }
+        mabox_core::fsm::sandbox::SandboxFsmError::IllegalTransition {
+            from: SandboxState::Stopped,
+            ..
+        } => ControlError::InvalidNodeState(format!(
+            "cannot transition terminal Stopped sandbox to {next:?}"
+        )),
+        mabox_core::fsm::sandbox::SandboxFsmError::IllegalTransition {
+            from: SandboxState::Failed,
+            ..
+        } => ControlError::InvalidNodeState(format!(
+            "cannot transition Failed sandbox directly to {next:?}; assign/restore or destroy first"
+        )),
+        other => ControlError::InvalidNodeState(format!("invalid node event transition: {other:?}")),
+    }
 }
 
 pub(crate) fn validate_node_event_transition(
     prev: SandboxStateWire,
     next: SandboxStateWire,
 ) -> Result<(), ControlError> {
-    match (prev, next) {
-        (SandboxStateWire::Paused, SandboxStateWire::Dormant) => {
-            Err(ControlError::InvalidNodeState(
-                "cannot transition directly from Paused to Dormant; resume or discard memory checkpoint first"
-                    .into(),
-            ))
-        }
-        (SandboxStateWire::Stopped, other) if other != SandboxStateWire::Stopped => {
-            Err(ControlError::InvalidNodeState(format!(
-                "cannot transition terminal Stopped sandbox to {other:?}"
-            )))
-        }
-        (SandboxStateWire::Failed, other)
-            if !matches!(
-                other,
-                SandboxStateWire::Stopping | SandboxStateWire::Stopped | SandboxStateWire::Failed
-            ) =>
-        {
-            Err(ControlError::InvalidNodeState(format!(
-                "cannot transition Failed sandbox directly to {other:?}; assign/restore or destroy first"
-            )))
-        }
-        _ => Ok(()),
-    }
+    mabox_core::fsm::sandbox::validate_node_event_transition(prev.into(), next.into())
+        .map_err(|err| map_node_event_fsm_error(err, next))
 }
 
-pub(crate) const fn sandbox_blocks_node_drain(sandbox: &PersistedSandbox) -> bool {
-    matches!(
-        sandbox.observed,
-        SandboxStateWire::Creating
-            | SandboxStateWire::Running
-            | SandboxStateWire::Stopping
-            | SandboxStateWire::Dormant
-    ) || (matches!(sandbox.observed, SandboxStateWire::Paused) && sandbox.checkpoint.is_none())
+pub(crate) fn sandbox_blocks_node_drain(sandbox: &PersistedSandbox) -> bool {
+    mabox_core::fsm::rollout::is_sandbox_blocking_node_delete(
+        sandbox.observed.into(),
+        sandbox.checkpoint.is_some(),
+    )
 }
 
 pub(crate) const fn is_lifecycle_command_op(kind: OperationKind) -> bool {

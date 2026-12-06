@@ -229,6 +229,9 @@ mutants() {
         --file crates/mabox-core/src/fsm/tunnel.rs \
         --file crates/mabox-core/src/fsm/guest_vfs.rs \
         --file crates/mabox-core/src/fsm/checkpoint.rs \
+        --file crates/mabox-core/src/fsm/vfs.rs \
+        --file crates/mabox-core/src/fsm/rollout.rs \
+        --file crates/mabox-core/src/fsm/sandbox.rs \
         --output target/mutants-core \
         -- --locked
 }

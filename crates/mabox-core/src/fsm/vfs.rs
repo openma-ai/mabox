@@ -1,5 +1,8 @@
 //! Pure Sans-I/O Host-Managed VFS Sync-Barrier & Monotonic Fencing FSM
 //! (mirrors `VfsSyncFencePipeline.tla`).
+//!
+//! Directly embedded by `crates/mabox-vfs/src/engine.rs` (`VfsFenceFsm` +
+//! `validate_vfs_mutation` + `should_clear_staged_entry_after_flush`).
 
 use std::collections::BTreeMap;
 
@@ -66,6 +69,112 @@ pub const fn validate_vfs_mutation(
 pub const fn should_clear_staged_entry_after_flush(captured_seq: u64, current_seq: u64) -> bool {
     captured_seq == current_seq
 }
+
+// ---------------------------------------------------------------------------
+// Production-Embedded VFS Mount Fence FSM (`MaboxVfsEngine`)
+// ---------------------------------------------------------------------------
+
+/// Pure mount-level monotonic fence state embedded directly inside
+/// `mabox-vfs/src/engine.rs`'s `EngineState` (`INV-S7`).
+#[derive(
+    Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize,
+)]
+pub struct VfsFenceState {
+    pub active_fence_token: u64,
+    pub max_seen_fence_token: u64,
+    pub fenced_out: bool,
+}
+
+impl VfsFenceState {
+    /// Creates an active (un-fenced) mount fence initialized at `active_fence_token`.
+    #[must_use]
+    pub const fn new(active_fence_token: u64) -> Self {
+        Self {
+            active_fence_token,
+            max_seen_fence_token: active_fence_token,
+            fenced_out: false,
+        }
+    }
+
+    /// Validates that the mount is not currently fenced out.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VfsFsmError::FencedOut`] when fenced out.
+    pub const fn check_active(&self) -> Result<(), VfsFsmError> {
+        validate_vfs_mutation(
+            self.fenced_out,
+            self.active_fence_token,
+            self.active_fence_token,
+        )
+    }
+
+    /// Validates that the mount is not fenced out and matches `incoming_fence`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VfsFsmError::FencedOut`] or [`VfsFsmError::StaleFence`].
+    pub const fn check_token(&self, incoming_fence: u64) -> Result<(), VfsFsmError> {
+        validate_vfs_mutation(self.fenced_out, self.active_fence_token, incoming_fence)
+    }
+}
+
+/// Events driving [`VfsFenceFsm`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+pub enum VfsFenceEvent {
+    UpdateFence { new_fence: u64 },
+    FenceOut,
+}
+
+/// Pure Sans-I/O mount fence FSM embedded by `mabox-vfs` (`INV-S7`).
+pub struct VfsFenceFsm;
+
+impl PureStateMachine for VfsFenceFsm {
+    type State = VfsFenceState;
+    type Event = VfsFenceEvent;
+    type Effect = ();
+    type Error = VfsFsmError;
+
+    fn step(
+        state: &Self::State,
+        event: &Self::Event,
+    ) -> Result<StepOutcome<Self::State, Self::Effect>, Self::Error> {
+        let mut next = *state;
+        match *event {
+            VfsFenceEvent::UpdateFence { new_fence } => {
+                let updated = validate_vfs_fence_update(next.active_fence_token, new_fence)?;
+                if next.fenced_out {
+                    if updated <= next.active_fence_token {
+                        return Err(VfsFsmError::FencedOut {
+                            expected: next.active_fence_token,
+                        });
+                    }
+                    next.fenced_out = false;
+                }
+                next.active_fence_token = updated;
+                next.max_seen_fence_token = next.max_seen_fence_token.max(updated);
+            }
+            VfsFenceEvent::FenceOut => {
+                next.fenced_out = true;
+            }
+        }
+        Ok(StepOutcome {
+            state: next,
+            effects: Vec::new(),
+        })
+    }
+
+    fn check_invariants(state: &Self::State) -> Result<(), &'static str> {
+        if state.active_fence_token < state.max_seen_fence_token {
+            return Err("FenceTokenMonotonic");
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Full BarrierSync Flush & Fence Verification FSM
+// ---------------------------------------------------------------------------
 
 /// Canonical pure state modeling `BarrierSync` staged writes, concurrent v2
 /// writes during an in-flight flush, and monotonic fencing.
@@ -159,14 +268,16 @@ impl PureStateMachine for VfsFsm {
                 }
             }
             VfsEvent::UpdateFence { new_fence } => {
-                let updated = validate_vfs_fence_update(next.active_fence, new_fence)?;
-                next.active_fence = updated;
-                if updated > next.max_seen_fence {
-                    next.max_seen_fence = updated;
-                }
-                if updated > state.active_fence {
-                    next.fenced_out = false;
-                }
+                let cur_fence = VfsFenceState {
+                    active_fence_token: next.active_fence,
+                    max_seen_fence_token: next.max_seen_fence,
+                    fenced_out: next.fenced_out,
+                };
+                let updated =
+                    VfsFenceFsm::step(&cur_fence, &VfsFenceEvent::UpdateFence { new_fence })?.state;
+                next.active_fence = updated.active_fence_token;
+                next.max_seen_fence = updated.max_seen_fence_token;
+                next.fenced_out = updated.fenced_out;
             }
             VfsEvent::FenceOut => {
                 next.fenced_out = true;
@@ -217,10 +328,39 @@ impl PureStateMachine for VfsFsm {
 #[cfg(test)]
 mod tests {
     use super::{
-        VfsBarrierState, VfsEvent, VfsFsm, VfsFsmError, should_clear_staged_entry_after_flush,
-        validate_vfs_fence_update,
+        VfsBarrierState, VfsEffect, VfsEvent, VfsFenceEvent, VfsFenceFsm, VfsFenceState, VfsFsm,
+        VfsFsmError, should_clear_staged_entry_after_flush, validate_vfs_fence_update,
+        validate_vfs_mutation,
     };
     use crate::fsm::{PureStateMachine, bfs_verify};
+
+    #[test]
+    fn exhaustive_bfs_vfs_fence_fsm_preserves_monotonicity() {
+        let report = bfs_verify::<VfsFenceFsm, _>(
+            VfsFenceState::new(1),
+            |s| {
+                let mut acts = vec![
+                    VfsFenceEvent::FenceOut,
+                    VfsFenceEvent::UpdateFence {
+                        new_fence: s.active_fence_token.saturating_sub(1),
+                    },
+                    VfsFenceEvent::UpdateFence {
+                        new_fence: s.active_fence_token,
+                    },
+                ];
+                if s.active_fence_token < 3 {
+                    acts.push(VfsFenceEvent::UpdateFence {
+                        new_fence: s.active_fence_token + 1,
+                    });
+                }
+                acts
+            },
+            128,
+        )
+        .expect("VfsFenceFsm must preserve FenceTokenMonotonic");
+        assert!(!report.truncated);
+        assert_eq!(report.states_explored, 6);
+    }
 
     #[test]
     fn exhaustive_bfs_proves_vfs_barrier_flush_and_monotonic_fencing() {
@@ -275,12 +415,109 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn concurrent_v2_write_during_flush_survives_v1_commit_and_fence_blocks_stale_flush() {
+        // Direct VfsFenceState / VfsFenceFsm boundaries and anti-vacuity.
+        let f0 = VfsFenceState::new(5);
+        assert_eq!(f0.check_active(), Ok(()));
+        assert_eq!(f0.check_token(5), Ok(()));
+        assert_eq!(
+            f0.check_token(4),
+            Err(VfsFsmError::StaleFence {
+                expected: 5,
+                actual: 4,
+            })
+        );
+        // Same token while active succeeds without lowering max_seen.
+        let f_same = VfsFenceFsm::step(&f0, &VfsFenceEvent::UpdateFence { new_fence: 5 })
+            .unwrap()
+            .state;
+        assert_eq!(f_same.active_fence_token, 5);
+        assert_eq!(f_same.max_seen_fence_token, 5);
+        // Advancing while active updates both active and max_seen.
+        let f_adv = VfsFenceFsm::step(&f0, &VfsFenceEvent::UpdateFence { new_fence: 6 })
+            .unwrap()
+            .state;
+        assert_eq!(f_adv.active_fence_token, 6);
+        assert_eq!(f_adv.max_seen_fence_token, 6);
+        // FenceOut rejects active/token checks and same-token unfence; strictly newer token unfences.
+        let f_out = VfsFenceFsm::step(&f_adv, &VfsFenceEvent::FenceOut)
+            .unwrap()
+            .state;
+        assert_eq!(
+            f_out.check_active(),
+            Err(VfsFsmError::FencedOut { expected: 6 })
+        );
+        assert_eq!(
+            f_out.check_token(6),
+            Err(VfsFsmError::FencedOut { expected: 6 })
+        );
+        assert_eq!(
+            VfsFenceFsm::step(&f_out, &VfsFenceEvent::UpdateFence { new_fence: 6 }),
+            Err(VfsFsmError::FencedOut { expected: 6 })
+        );
+        assert_eq!(
+            VfsFenceFsm::step(&f_out, &VfsFenceEvent::UpdateFence { new_fence: 5 }),
+            Err(VfsFsmError::StaleFence {
+                expected: 6,
+                actual: 5,
+            })
+        );
+        let f_unfenced = VfsFenceFsm::step(&f_out, &VfsFenceEvent::UpdateFence { new_fence: 7 })
+            .unwrap()
+            .state;
+        assert!(!f_unfenced.fenced_out);
+        assert_eq!(f_unfenced.active_fence_token, 7);
+        assert_eq!(f_unfenced.max_seen_fence_token, 7);
+        assert!(VfsFenceFsm::check_invariants(&f_unfenced).is_ok());
+        let mut bad_fence = f_unfenced;
+        bad_fence.active_fence_token = 6;
+        assert!(VfsFenceFsm::check_invariants(&bad_fence).is_err());
+
+        // Direct validate_vfs_mutation & validate_vfs_fence_update boundary tests.
+        assert_eq!(validate_vfs_fence_update(5, 5), Ok(5));
+        assert_eq!(
+            validate_vfs_fence_update(5, 4),
+            Err(VfsFsmError::StaleFence {
+                expected: 5,
+                actual: 4,
+            })
+        );
+        assert_eq!(validate_vfs_mutation(false, 5, 5), Ok(()));
+        assert_eq!(
+            validate_vfs_mutation(false, 5, 4),
+            Err(VfsFsmError::StaleFence {
+                expected: 5,
+                actual: 4,
+            })
+        );
+        assert_eq!(
+            validate_vfs_mutation(true, 5, 5),
+            Err(VfsFsmError::FencedOut { expected: 5 })
+        );
+        assert!(should_clear_staged_entry_after_flush(3, 3));
+        assert!(!should_clear_staged_entry_after_flush(3, 4));
+
+        // VfsFsm barrier flush + v2 survival + metadata delete + anti-vacuity invariants.
         let s0 = VfsBarrierState {
             active_fence: 5,
             max_seen_fence: 5,
             ..VfsBarrierState::default()
         };
+        assert_eq!(
+            VfsFsm::step(
+                &s0,
+                &VfsEvent::StartFlush {
+                    file_key: 1,
+                    fence: 5
+                }
+            ),
+            Err(VfsFsmError::NothingStaged)
+        );
+        assert_eq!(
+            VfsFsm::step(&s0, &VfsEvent::CommitInflightFlush),
+            Err(VfsFsmError::NothingStaged)
+        );
         let s1 = VfsFsm::step(
             &s0,
             &VfsEvent::StageWrite {
@@ -300,6 +537,17 @@ mod tests {
         )
         .expect("start flush v1")
         .state;
+        // Starting a second overlapping flush while one is in flight is rejected.
+        assert_eq!(
+            VfsFsm::step(
+                &s2,
+                &VfsEvent::StartFlush {
+                    file_key: 1,
+                    fence: 5
+                }
+            ),
+            Err(VfsFsmError::NothingStaged)
+        );
         // Concurrent v2 write arrives while v1 is uploading!
         let s3 = VfsFsm::step(
             &s2,
@@ -311,14 +559,52 @@ mod tests {
         )
         .expect("stage v2")
         .state;
-        let s4 = VfsFsm::step(&s3, &VfsEvent::CommitInflightFlush)
-            .expect("commit v1")
-            .state;
+        let s4_out = VfsFsm::step(&s3, &VfsEvent::CommitInflightFlush).expect("commit v1");
+        assert_eq!(
+            s4_out.effects,
+            vec![VfsEffect::PutRemoteObject {
+                file_key: 1,
+                value: 10,
+            }]
+        );
+        let s4 = s4_out.state;
         assert_eq!(s4.remote.get(&1), Some(&10));
         // v2 MUST still remain staged!
         assert_eq!(s4.staged.get(&1).map(|(v, _)| *v), Some(20));
 
-        // Fenced-out mount MUST reject in-flight flush commit and regressive fence update.
+        // Clean flush with no concurrent write clears staged entry.
+        let s4_flush = VfsFsm::step(
+            &s4,
+            &VfsEvent::StartFlush {
+                file_key: 1,
+                fence: 5,
+            },
+        )
+        .unwrap()
+        .state;
+        let s4_committed = VfsFsm::step(&s4_flush, &VfsEvent::CommitInflightFlush)
+            .unwrap()
+            .state;
+        assert!(s4_committed.staged.is_empty());
+        assert_eq!(s4_committed.remote.get(&1), Some(&20));
+
+        // MutateMetadata deletes key and emits DeleteRemoteObject.
+        let del_out = VfsFsm::step(
+            &s4_committed,
+            &VfsEvent::MutateMetadata {
+                file_key: 1,
+                fence: 5,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            del_out.effects,
+            vec![VfsEffect::DeleteRemoteObject { file_key: 1 }]
+        );
+        assert!(del_out.state.remote.is_empty());
+        assert!(del_out.state.expected_latest.is_empty());
+
+        // Fenced-out mount MUST reject in-flight flush commit and regressive/same fence update.
         let s5 = VfsFsm::step(
             &s4,
             &VfsEvent::StartFlush {
@@ -335,14 +621,26 @@ mod tests {
             VfsFsm::step(&s6, &VfsEvent::CommitInflightFlush),
             Err(VfsFsmError::FencedOut { expected: 5 })
         );
-        assert_eq!(
-            validate_vfs_fence_update(5, 4),
-            Err(VfsFsmError::StaleFence {
-                expected: 5,
-                actual: 4,
-            })
-        );
-        assert!(should_clear_staged_entry_after_flush(3, 3));
-        assert!(!should_clear_staged_entry_after_flush(3, 4));
+        let s7 = VfsFsm::step(&s6, &VfsEvent::UpdateFence { new_fence: 6 })
+            .expect("unfence on newer token")
+            .state;
+        assert!(!s7.fenced_out);
+        assert_eq!(s7.active_fence, 6);
+        assert_eq!(s7.max_seen_fence, 6);
+
+        // Anti-vacuity checks on VfsFsm::check_invariants.
+        assert!(VfsFsm::check_invariants(&s4).is_ok());
+
+        let mut bad_mono = s4.clone();
+        bad_mono.active_fence = 4;
+        assert!(VfsFsm::check_invariants(&bad_mono).is_err());
+
+        let mut bad_seq = s5;
+        bad_seq.inflight_flush = Some((1, 20, bad_seq.next_seq + 1, 5));
+        assert!(VfsFsm::check_invariants(&bad_seq).is_err());
+
+        let mut bad_clobber = s4;
+        bad_clobber.staged.remove(&1);
+        assert!(VfsFsm::check_invariants(&bad_clobber).is_err());
     }
 }

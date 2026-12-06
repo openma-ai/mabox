@@ -304,8 +304,20 @@ impl RolloutStatus {
     }
 
     #[must_use]
+    pub const fn as_fsm_status(self) -> mabox_core::fsm::rollout::RolloutLifecycleStatus {
+        match self {
+            Self::Running => mabox_core::fsm::rollout::RolloutLifecycleStatus::InProgress,
+            Self::Paused => mabox_core::fsm::rollout::RolloutLifecycleStatus::Paused,
+            Self::Succeeded => mabox_core::fsm::rollout::RolloutLifecycleStatus::Succeeded,
+            Self::RollingBack => mabox_core::fsm::rollout::RolloutLifecycleStatus::RollingBack,
+            Self::RolledBack => mabox_core::fsm::rollout::RolloutLifecycleStatus::RolledBack,
+            Self::Failed => mabox_core::fsm::rollout::RolloutLifecycleStatus::Failed,
+        }
+    }
+
+    #[must_use]
     pub const fn is_terminal(self) -> bool {
-        matches!(self, Self::Succeeded | Self::RolledBack | Self::Failed)
+        !self.as_fsm_status().is_active()
     }
 }
 
@@ -878,18 +890,18 @@ pub async fn promote_rollout(
         .get_rollout(rollout_id)
         .await?
         .ok_or_else(|| ControlError::InvalidSpec(format!("rollout {rollout_id:?} not found")))?;
-    if rollout.status.is_terminal() {
-        return Err(ControlError::InvalidSpec(format!(
-            "rollout {rollout_id:?} is already terminal ({})",
-            rollout.status.as_str()
-        )));
-    }
-    if rollout.status == RolloutStatus::Paused {
-        return Err(ControlError::InvalidSpec(format!(
-            "rollout {rollout_id:?} is paused; resume it before promoting"
-        )));
-    }
-    if rollout.status != RolloutStatus::Running {
+    if !rollout.status.as_fsm_status().can_promote() {
+        if rollout.status.is_terminal() {
+            return Err(ControlError::InvalidSpec(format!(
+                "rollout {rollout_id:?} is already terminal ({})",
+                rollout.status.as_str()
+            )));
+        }
+        if rollout.status == RolloutStatus::Paused {
+            return Err(ControlError::InvalidSpec(format!(
+                "rollout {rollout_id:?} is paused; resume it before promoting"
+            )));
+        }
         return Err(ControlError::InvalidSpec(format!(
             "rollout {rollout_id:?} is in state {}; cannot promote",
             rollout.status.as_str()
@@ -1019,7 +1031,7 @@ pub async fn pause_rollout(
         .get_rollout(rollout_id)
         .await?
         .ok_or_else(|| ControlError::InvalidSpec(format!("rollout {rollout_id:?} not found")))?;
-    if rollout.status != RolloutStatus::Running {
+    if !rollout.status.as_fsm_status().can_pause() {
         return Err(ControlError::InvalidSpec(format!(
             "cannot pause rollout {rollout_id:?} in state {}",
             rollout.status.as_str()
@@ -1044,7 +1056,7 @@ pub async fn resume_rollout(
         .get_rollout(rollout_id)
         .await?
         .ok_or_else(|| ControlError::InvalidSpec(format!("rollout {rollout_id:?} not found")))?;
-    if rollout.status != RolloutStatus::Paused {
+    if !rollout.status.as_fsm_status().can_resume() {
         return Err(ControlError::InvalidSpec(format!(
             "cannot resume rollout {rollout_id:?} in state {}",
             rollout.status.as_str()
@@ -1073,7 +1085,7 @@ pub async fn rollback_rollout(
         .get_rollout(rollout_id)
         .await?
         .ok_or_else(|| ControlError::InvalidSpec(format!("rollout {rollout_id:?} not found")))?;
-    if rollout.status.is_terminal() {
+    if !rollout.status.as_fsm_status().can_rollback() {
         return Err(ControlError::InvalidSpec(format!(
             "rollout {rollout_id:?} is already terminal ({})",
             rollout.status.as_str()
@@ -1086,14 +1098,24 @@ pub async fn rollback_rollout(
     let mut cordoned_new_nodes = Vec::new();
 
     for node in state.node_capacities() {
-        if node.pool != norm_pool || node.lifecycle_state == NodeLifecycleState::Retired {
+        if node.pool != norm_pool {
             continue;
         }
         let Ok(node_id) = crate::NodeId::new(node.id.clone()) else {
             continue;
         };
-        if node.release_id == rollout.target_release_id {
-            if node.lifecycle_state == NodeLifecycleState::Active {
+        let pure_lifecycle = match node.lifecycle_state {
+            NodeLifecycleState::Active => mabox_core::fsm::rollout::PureNodeLifecycle::Active,
+            NodeLifecycleState::Cordoned => mabox_core::fsm::rollout::PureNodeLifecycle::Cordoned,
+            NodeLifecycleState::Draining => mabox_core::fsm::rollout::PureNodeLifecycle::Draining,
+            NodeLifecycleState::Drained => mabox_core::fsm::rollout::PureNodeLifecycle::Drained,
+            NodeLifecycleState::Retired => mabox_core::fsm::rollout::PureNodeLifecycle::Retired,
+        };
+        match mabox_core::fsm::rollout::evaluate_node_rollback_action(
+            pure_lifecycle,
+            node.release_id == rollout.target_release_id,
+        ) {
+            mabox_core::fsm::rollout::RollbackNodeAction::CordonNewNode => {
                 let _ = repo
                     .set_node_lifecycle_state(
                         &node_id,
@@ -1105,22 +1127,19 @@ pub async fn rollback_rollout(
                     .await?;
                 cordoned_new_nodes.push(node.id);
             }
-        } else if matches!(
-            node.lifecycle_state,
-            NodeLifecycleState::Cordoned
-                | NodeLifecycleState::Draining
-                | NodeLifecycleState::Drained
-        ) {
-            let _ = repo
-                .set_node_lifecycle_state(
-                    &node_id,
-                    NodeLifecycleState::Active,
-                    None,
-                    None,
-                    now_unix_ms,
-                )
-                .await?;
-            uncordoned_old_nodes.push(node.id);
+            mabox_core::fsm::rollout::RollbackNodeAction::UncordonOldNode => {
+                let _ = repo
+                    .set_node_lifecycle_state(
+                        &node_id,
+                        NodeLifecycleState::Active,
+                        None,
+                        None,
+                        now_unix_ms,
+                    )
+                    .await?;
+                uncordoned_old_nodes.push(node.id);
+            }
+            mabox_core::fsm::rollout::RollbackNodeAction::Noop => {}
         }
     }
 

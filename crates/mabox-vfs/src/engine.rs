@@ -273,14 +273,64 @@ struct EngineState {
     used_staging_bytes: u64,
     /// Recent remote upload completion timestamps for `max_uploads_per_minute`.
     upload_timestamps: VecDeque<Instant>,
-    /// Active sandbox generation fence token.
-    active_fence_token: u64,
-    /// Set to `true` when this mount has been fenced out by a newer owner.
-    fenced_out: bool,
+    /// Authoritative pure Sans-I/O mount fence state (`VfsFenceFsm`, `INV-S7`).
+    fence: mabox_control::fsm::vfs::VfsFenceState,
     /// Whether this mount's backend access has been verified for private cache reads.
     auth_verified: bool,
     /// Peak in-memory buffer observed (useful for streaming telemetry/tests).
     peak_write_buffer_bytes: usize,
+}
+
+impl EngineState {
+    fn step_fence(&mut self, event: mabox_control::fsm::vfs::VfsFenceEvent) {
+        if let Ok(outcome) =
+            <mabox_control::fsm::vfs::VfsFenceFsm as mabox_control::fsm::PureStateMachine>::step(
+                &self.fence,
+                &event,
+            )
+        {
+            assert!(
+                <mabox_control::fsm::vfs::VfsFenceFsm as mabox_control::fsm::PureStateMachine>::check_invariants(
+                    &outcome.state
+                )
+                .is_ok(),
+                "VfsFenceFsm violated FenceTokenMonotonic after {event:?}"
+            );
+            self.fence = outcome.state;
+        }
+    }
+
+    fn ensure_not_fenced(&self) -> Result<(), VfsError> {
+        self.fence.check_active().map_err(|err| match err {
+            mabox_control::fsm::vfs::VfsFsmError::FencedOut { expected }
+            | mabox_control::fsm::vfs::VfsFsmError::StaleFence { expected, .. } => {
+                VfsError::StaleFence {
+                    expected,
+                    actual: 0,
+                }
+            }
+            mabox_control::fsm::vfs::VfsFsmError::NothingStaged => VfsError::StaleFence {
+                expected: self.fence.active_fence_token,
+                actual: 0,
+            },
+        })
+    }
+
+    fn ensure_fence_token(&self, incoming: u64) -> Result<(), VfsError> {
+        self.fence.check_token(incoming).map_err(|err| match err {
+            mabox_control::fsm::vfs::VfsFsmError::FencedOut { expected }
+            | mabox_control::fsm::vfs::VfsFsmError::StaleFence { expected, .. } => {
+                VfsError::StaleFence {
+                    expected,
+                    actual: incoming,
+                }
+            }
+            mabox_control::fsm::vfs::VfsFsmError::NothingStaged => VfsError::StaleFence {
+                expected: self.fence.active_fence_token,
+                actual: incoming,
+            },
+        })
+    }
 }
 
 /// Host-managed VFS engine backing Dormant direct RPCs, L1 `crun`, L2 `gVisor`,
@@ -364,8 +414,7 @@ impl MaboxVfsEngine {
                 staged: BTreeMap::new(),
                 used_staging_bytes: 0,
                 upload_timestamps: VecDeque::new(),
-                active_fence_token,
-                fenced_out: false,
+                fence: mabox_control::fsm::vfs::VfsFenceState::new(active_fence_token),
                 auth_verified: false,
                 peak_write_buffer_bytes: 0,
             }),
@@ -411,7 +460,7 @@ impl MaboxVfsEngine {
             tenant_id: self.options.tenant_id.clone(),
             mount_path: self.options.mount_path.clone(),
             config: self.options.config.clone(),
-            active_fence_token: guard.active_fence_token,
+            active_fence_token: guard.fence.active_fence_token,
             next_ino: guard.next_ino,
             inodes,
             local_dirs: guard.local_dirs.iter().cloned().collect(),
@@ -509,28 +558,16 @@ impl MaboxVfsEngine {
     /// newer token (`new_fence_token > active_fence_token`) can clear `fenced_out`.
     pub fn update_fence_token(&self, new_fence_token: u64) {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let Ok(updated) = mabox_control::fsm::vfs::validate_vfs_fence_update(
-            guard.active_fence_token,
-            new_fence_token,
-        ) else {
-            return;
-        };
-        if guard.fenced_out {
-            if updated <= guard.active_fence_token {
-                return;
-            }
-            guard.active_fence_token = updated;
-            guard.fenced_out = false;
-        } else {
-            guard.active_fence_token = updated;
-        }
+        guard.step_fence(mabox_control::fsm::vfs::VfsFenceEvent::UpdateFence {
+            new_fence: new_fence_token,
+        });
     }
 
     /// Marks this mount as fenced out so subsequent remote writes fail with
     /// [`VfsError::StaleFence`] (`-EACCES`).
     pub fn fence_out(&self) {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.fenced_out = true;
+        guard.step_fence(mabox_control::fsm::vfs::VfsFenceEvent::FenceOut);
     }
 
     /// Returns the peak in-memory write buffer size observed across streaming writes.
@@ -598,13 +635,7 @@ impl MaboxVfsEngine {
 
     fn check_not_fenced(&self) -> Result<(), VfsError> {
         let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.fenced_out {
-            return Err(VfsError::StaleFence {
-                expected: guard.active_fence_token,
-                actual: 0,
-            });
-        }
-        Ok(())
+        guard.ensure_not_fenced()
     }
 
     fn reclaim_inode_locked(guard: &mut EngineState, rel_path: &str) {
@@ -1256,12 +1287,7 @@ impl MaboxVfsEngine {
 
         let preload_len = u64::try_from(preload_bytes.len()).unwrap_or(u64::MAX);
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.fenced_out {
-            return Err(VfsError::StaleFence {
-                expected: guard.active_fence_token,
-                actual: 0,
-            });
-        }
+        guard.ensure_not_fenced()?;
 
         // Enforce `max_pending_uploads` (concurrent active write handles).
         let active_writers = guard
@@ -1556,12 +1582,7 @@ impl MaboxVfsEngine {
         let mut flush_batch: Option<PendingMultipartBatch> = None;
         {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if guard.fenced_out {
-                return Err(VfsError::StaleFence {
-                    expected: guard.active_fence_token,
-                    actual: 0,
-                });
-            }
+            guard.ensure_not_fenced()?;
             let used_before = guard.used_staging_bytes;
             let Some(handle) = guard.handles.get_mut(&fh) else {
                 return Err(VfsError::InvalidInput(format!("unknown file handle {fh}")));
@@ -1746,8 +1767,8 @@ impl MaboxVfsEngine {
 
         let commit = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let is_fenced_out = guard.fenced_out;
-            let expected_fence = guard.active_fence_token;
+            let is_fenced_out = guard.ensure_not_fenced().is_err();
+            let expected_fence = guard.fence.active_fence_token;
             let Some(handle) = guard.handles.get_mut(&fh) else {
                 return Ok(());
             };
@@ -2004,12 +2025,7 @@ impl MaboxVfsEngine {
             return Err(VfsError::AlreadyExists(rel_path));
         }
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.fenced_out {
-            return Err(VfsError::StaleFence {
-                expected: guard.active_fence_token,
-                actual: 0,
-            });
-        }
+        guard.ensure_not_fenced()?;
         let ino = self.ensure_inode_locked(&mut guard, &rel_path, true)?;
         guard.local_dirs.insert(rel_path);
         Ok(VfsAttr {
@@ -2074,12 +2090,7 @@ impl MaboxVfsEngine {
         // Check if file exists only as an uncommitted BarrierSync Create (never existed remotely).
         {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if guard.fenced_out {
-                return Err(VfsError::StaleFence {
-                    expected: guard.active_fence_token,
-                    actual: 0,
-                });
-            }
+            guard.ensure_not_fenced()?;
             if let Some(StagedMutation::Write {
                 kind: VfsDiffKind::Create,
                 staging_file,
@@ -2119,12 +2130,7 @@ impl MaboxVfsEngine {
 
         if self.options.config.sync_mode == VfsSyncMode::BarrierSync {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if guard.fenced_out {
-                return Err(VfsError::StaleFence {
-                    expected: guard.active_fence_token,
-                    actual: 0,
-                });
-            }
+            guard.ensure_not_fenced()?;
             if !guard.staged.contains_key(&rel_path)
                 && u64::try_from(guard.staged.len()).unwrap_or(u64::MAX)
                     >= self.options.config.quotas.max_dirty_files
@@ -2218,12 +2224,7 @@ impl MaboxVfsEngine {
             return Err(VfsError::DirectoryNotEmpty(rel_path));
         }
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.fenced_out {
-            return Err(VfsError::StaleFence {
-                expected: guard.active_fence_token,
-                actual: 0,
-            });
-        }
+        guard.ensure_not_fenced()?;
         guard.local_dirs.remove(&rel_path);
         Self::reclaim_inode_locked(&mut guard, &rel_path);
         Ok(())
@@ -2314,12 +2315,7 @@ impl MaboxVfsEngine {
         // BarrierSync mode: pure local staging swap (zero OSS calls!).
         if self.options.config.sync_mode == VfsSyncMode::BarrierSync {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if guard.fenced_out {
-                return Err(VfsError::StaleFence {
-                    expected: guard.active_fence_token,
-                    actual: 0,
-                });
-            }
+            guard.ensure_not_fenced()?;
             let moved_mutation = if let Some(existing_staged) = guard.staged.remove(&src_rel) {
                 // If `src_rel` was a staged overwrite/append of a pre-existing
                 // remote object (`created_in_session == false`), record a
@@ -2350,12 +2346,9 @@ impl MaboxVfsEngine {
                 fs::write(&stage_path, &bytes)?;
                 let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
                 guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                if guard.fenced_out {
+                if let Err(err) = guard.ensure_not_fenced() {
                     let _ = fs::remove_file(&stage_path);
-                    return Err(VfsError::StaleFence {
-                        expected: guard.active_fence_token,
-                        actual: 0,
-                    });
+                    return Err(err);
                 }
                 guard.used_staging_bytes = guard.used_staging_bytes.saturating_add(len);
                 let del_seq = Self::next_mutation_seq_locked(&mut guard);
@@ -2619,12 +2612,7 @@ impl MaboxVfsEngine {
 
         let plan: Vec<PlannedOp> = {
             let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if guard.fenced_out || fence_token != guard.active_fence_token {
-                return Err(VfsError::StaleFence {
-                    expected: guard.active_fence_token,
-                    actual: fence_token,
-                });
-            }
+            guard.ensure_fence_token(fence_token)?;
             if guard.staged.is_empty() {
                 return Ok(VfsFlushReport {
                     mount_name: self.options.mount_name.clone(),
@@ -2710,18 +2698,7 @@ impl MaboxVfsEngine {
             // `fence_out()` immediately stops remaining remote ops.
             {
                 let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                if mabox_control::fsm::vfs::validate_vfs_mutation(
-                    guard.fenced_out,
-                    guard.active_fence_token,
-                    fence_token,
-                )
-                .is_err()
-                {
-                    return Err(VfsError::StaleFence {
-                        expected: guard.active_fence_token,
-                        actual: fence_token,
-                    });
-                }
+                guard.ensure_fence_token(fence_token)?;
             }
 
             match op {

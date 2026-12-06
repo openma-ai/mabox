@@ -490,11 +490,11 @@ impl RuntimeSlotRegistry {
             let Some(evict) = oldest_key else {
                 break;
             };
-            self.slots.remove(&evict);
             let dir = self.root.join(&evict);
             if dir.exists() {
                 fs::remove_dir_all(&dir).map_err(StorageError::Io)?;
             }
+            self.slots.remove(&evict);
         }
         Ok(())
     }

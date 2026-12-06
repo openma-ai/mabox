@@ -240,7 +240,7 @@ impl From<&VethSlotAttachment> for CrunNetworkAttachment {
 ///
 /// # Errors
 ///
-/// Returns an error if `slot` is zero or exceeds [`MAX_CRUN_NET_SLOTS`].
+/// Returns an error if `slot` is zero or exceeds `MAX_CRUN_NET_SLOTS`.
 pub fn allocate_crun_slot_ips(slot: u32) -> Result<(Ipv4Addr, Ipv4Addr), String> {
     if slot == 0 || slot > MAX_CRUN_NET_SLOTS {
         return Err(format!(

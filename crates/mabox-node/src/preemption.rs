@@ -444,7 +444,7 @@ impl PreemptionProbeSource for HttpWebhookPreemptionProbe {
 ///
 /// Local probes (such as [`FilePreemptionProbe`]) are checked on every poll so
 /// operator/test triggers take effect immediately, while network metadata probes
-/// are throttled to [`Self::poll_interval`]. Once [`PreemptionSeverity::Imminent`]
+/// are throttled to `poll_interval`. Once [`PreemptionSeverity::Imminent`]
 /// is observed, the chain latches permanently without issuing further metadata
 /// requests. When [`PreemptionSeverity::RebalanceRecommended`] is observed, the
 /// chain reports active preemption and keeps polling so it can still escalate to

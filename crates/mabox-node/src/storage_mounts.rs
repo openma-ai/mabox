@@ -79,6 +79,12 @@ pub enum GuestMountDirective {
         source_path: String,
         target_path: String,
     },
+    /// Read-only single-file bind mount (`mabox.bind=src:dst`), executed in PID 1
+    /// via two-step `MS_BIND` + `MS_BIND | MS_REMOUNT | MS_RDONLY` (ADR-020).
+    BindReadOnly {
+        source_path: String,
+        target_path: String,
+    },
     /// Host-managed VFS (`ObjectStore`, `OciImage`, `VirtualFs`) attached via
     /// `FUSE-over-vsock` (`GUEST_VFS_VSOCK_PORT = 1028`, ADR-015 Phase 2).
     Vfs {
@@ -305,6 +311,14 @@ pub fn encode_guest_mount_boot_args(
                 validate_cmdline_path(source_path, "vault source_path")?;
                 validate_cmdline_path(target_path, "vault target_path")?;
                 tokens.push(format!("mabox.vault={source_path}:{target_path}"));
+            }
+            GuestMountDirective::BindReadOnly {
+                source_path,
+                target_path,
+            } => {
+                validate_cmdline_path(source_path, "bind source_path")?;
+                validate_cmdline_path(target_path, "bind target_path")?;
+                tokens.push(format!("mabox.bind={source_path}:{target_path}"));
             }
             GuestMountDirective::Vfs {
                 mount_id,
@@ -649,6 +663,101 @@ pub fn prepare_firecracker_mounts(
                     read_only,
                 });
             }
+        }
+    }
+
+    // Materialize optional pluggable read-only harness bundle (ADR-020) and any
+    // declared `override_paths` read-only bind directives.
+    if let Some(harness) = &policy.resolved_harness {
+        harness
+            .validate()
+            .map_err(|err| format!("invalid resolved_harness: {err}"))?;
+        if harness.artifact_ref.starts_with("oci://") {
+            let mount_id = u32::try_from(out.vfs_mounts.len() + 1)
+                .map_err(|_| "too many VFS mounts on sandbox".to_owned())?;
+            out.vfs_mounts.push(PreparedVfsMount {
+                mount_id,
+                mount_name: "harness".to_owned(),
+                mount_path: harness.mount_path.clone(),
+                read_only: true,
+            });
+            out.directives.push(GuestMountDirective::Vfs {
+                mount_id,
+                mount_path: harness.mount_path.clone(),
+                read_only: true,
+            });
+        } else {
+            if !needs_mounts_dir {
+                fs::create_dir_all(&mounts_dir).map_err(|err| err.to_string())?;
+                needs_mounts_dir = true;
+            }
+            let filename = "harness.ext4";
+            let host_path = mounts_dir.join(filename);
+            let relative_path = format!("mounts/{filename}");
+            if let Some(cas_hex) = harness.artifact_ref.strip_prefix("cas://") {
+                let hex = cas_hex.strip_prefix("sha256:").unwrap_or(cas_hex);
+                let digest = Digest::parse(hex).map_err(|err| {
+                    format!("invalid harness CAS digest {}: {err}", harness.artifact_ref)
+                })?;
+                let (_blob, blob_path) = storage.ensure_blob_local(&digest).map_err(|err| {
+                    format!(
+                        "failed to fetch harness {} blob {}: {err}",
+                        harness.harness_ref, harness.artifact_ref
+                    )
+                })?;
+                clone_file_cow(&blob_path, &host_path)
+                    .map_err(|err| format!("failed to clone harness ext4: {err}"))?;
+            } else {
+                let src = Path::new(&harness.artifact_ref);
+                if src.is_file() {
+                    clone_file_cow(src, &host_path).map_err(|err| {
+                        format!("failed to clone harness image {}: {err}", src.display())
+                    })?;
+                } else if src.is_dir() {
+                    let pack_res = pack_ext4_rootfs(
+                        src,
+                        &host_path,
+                        &Ext4PackOptions {
+                            min_size_mib: MIN_DISK_SIZE_MIB,
+                            headroom_mib: 16,
+                            label: "mabox-harness".to_owned(),
+                            mke2fs_bin: options.mke2fs_bin.clone(),
+                            ..Ext4PackOptions::default()
+                        },
+                    );
+                    pack_res.map_err(|err| {
+                        format!(
+                            "failed to pack harness {} from {}: {err}",
+                            harness.harness_ref,
+                            src.display()
+                        )
+                    })?;
+                } else {
+                    return Err(format!(
+                        "harness {} artifact {} does not exist",
+                        harness.harness_ref, harness.artifact_ref
+                    ));
+                }
+            }
+            let dev = virtio_blk_device_name(out.drives.len())?;
+            out.drives.push(PreparedDrive {
+                drive_id: "harness".to_owned(),
+                relative_path,
+                host_path,
+                is_read_only: true,
+                is_ephemeral: false,
+            });
+            out.directives.push(GuestMountDirective::Blk {
+                device: dev,
+                mount_path: harness.mount_path.clone(),
+                mode: BlkGuestMountMode::ReadOnly,
+            });
+        }
+        for (source_path, target_path) in harness.override_bindings() {
+            out.directives.push(GuestMountDirective::BindReadOnly {
+                source_path,
+                target_path,
+            });
         }
     }
 
@@ -1045,6 +1154,84 @@ done
             cmdline,
             "mabox.mount=vfs:1:/mnt/data:ro mabox.mount=vfs:2:/mnt/skills:rw"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn firecracker_prepares_cas_and_oci_harness_mounts_with_ro_bind_overrides() {
+        let dir = temp_test_dir("fc-harness-mounts");
+        let storage = LayerStore::new(dir.join("storage"));
+        let blob_meta = storage
+            .put_bytes(b"synthetic-harness-ext4-image")
+            .expect("put harness blob");
+        let cas_ref = format!("cas://{}", blob_meta.digest);
+
+        let cas_policy = SandboxPolicy {
+            harness: Some("codex@0.48.0".to_owned()),
+            resolved_harness: Some(mabox_control::ResolvedHarnessSpec {
+                harness_ref: "codex@0.48.0".to_owned(),
+                artifact_ref: cas_ref,
+                mount_path: mabox_control::DEFAULT_HARNESS_MOUNT_PATH.to_owned(),
+                bin_rel_path: mabox_control::DEFAULT_HARNESS_BIN_REL_PATH.to_owned(),
+                override_paths: vec!["/usr/local/bin/codex".to_owned()],
+                env_defaults: BTreeMap::new(),
+                acp_command: vec!["codex-acp".to_owned()],
+            }),
+            ..SandboxPolicy::default()
+        };
+        let cas_prepared = prepare_firecracker_mounts(
+            &storage,
+            &dir.join("sb-cas"),
+            &cas_policy,
+            &BTreeMap::new(),
+            &PrepareMountsOptions::default(),
+        )
+        .expect("prepare cas harness");
+        assert_eq!(cas_prepared.drives.len(), 1);
+        assert_eq!(cas_prepared.drives[0].drive_id, "harness");
+        assert!(cas_prepared.drives[0].is_read_only);
+        assert!(!cas_prepared.drives[0].is_ephemeral);
+        assert_eq!(cas_prepared.drives[0].relative_path, "mounts/harness.ext4");
+        assert!(cas_prepared.drives[0].host_path.is_file());
+        let cas_cmdline = encode_guest_mount_boot_args(&cas_prepared.directives, false)
+            .expect("encode cas harness boot args");
+        assert_eq!(
+            cas_cmdline,
+            "mabox.mount=blk:/dev/vdb:/.mabox/harness:ro mabox.bind=/.mabox/harness/bin/codex:/usr/local/bin/codex"
+        );
+
+        let oci_policy = SandboxPolicy {
+            harness: Some("opencode@1.2.0".to_owned()),
+            resolved_harness: Some(mabox_control::ResolvedHarnessSpec {
+                harness_ref: "opencode@1.2.0".to_owned(),
+                artifact_ref: "oci://ghcr.io/openma-ai/harness-opencode:1.2.0".to_owned(),
+                mount_path: mabox_control::DEFAULT_HARNESS_MOUNT_PATH.to_owned(),
+                bin_rel_path: mabox_control::DEFAULT_HARNESS_BIN_REL_PATH.to_owned(),
+                override_paths: vec!["/usr/local/bin/opencode".to_owned()],
+                env_defaults: BTreeMap::new(),
+                acp_command: vec!["opencode".to_owned(), "acp".to_owned()],
+            }),
+            ..SandboxPolicy::default()
+        };
+        let oci_prepared = prepare_firecracker_mounts(
+            &storage,
+            &dir.join("sb-oci"),
+            &oci_policy,
+            &BTreeMap::new(),
+            &PrepareMountsOptions::default(),
+        )
+        .expect("prepare oci harness");
+        assert_eq!(oci_prepared.drives.len(), 0);
+        assert_eq!(oci_prepared.vfs_mounts.len(), 1);
+        assert_eq!(oci_prepared.vfs_mounts[0].mount_name, "harness");
+        assert!(oci_prepared.vfs_mounts[0].read_only);
+        let oci_cmdline = encode_guest_mount_boot_args(&oci_prepared.directives, false)
+            .expect("encode oci harness boot args");
+        assert_eq!(
+            oci_cmdline,
+            "mabox.mount=vfs:1:/.mabox/harness:ro mabox.bind=/.mabox/harness/bin/opencode:/usr/local/bin/opencode"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

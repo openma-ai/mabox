@@ -73,7 +73,8 @@ use crate::engine_kit::{
     DetachedSandboxRecord, EngineHostPresetConfig, EnginePlatform, EnginePlatformConfig,
     PinnedEngineCpus, VethPoolBackend, VethPoolConfig, VethSlotAttachment, VethSlotPoolStats,
     attach_lazy_oci_vfs_lowerdir, clone_tree_cow, copy_tree_cow_with_hides,
-    materialize_overlay_or_cow, trigger_cgroup_v2_memory_reclaim, unmount_overlay_if_mounted,
+    materialize_overlay_or_cow, read_cgroup_v2_frozen, set_cgroup_v2_frozen,
+    trigger_cgroup_v2_memory_reclaim, unmount_overlay_if_mounted,
 };
 use crate::template_builder::{self, TemplateBuildOutcome};
 
@@ -2069,28 +2070,51 @@ impl GVisorRuntime {
             .unwrap_or(false)
     }
 
-    /// Triggers proactive Linux 6.1+ `cgroup v2` `memory.reclaim` for `id` if
-    /// its container cgroup path is resolvable.
-    pub fn reclaim_memory(&self, id: &SandboxId, reclaim_bytes: u64) -> bool {
-        let Some((_, pid)) = self.query_runsc_state(id.as_str()) else {
-            return false;
-        };
+    fn resolve_container_cgroup_dir(&self, id: &SandboxId) -> Option<PathBuf> {
+        let (_, pid) = self.query_runsc_state(id.as_str())?;
         if pid == 0 {
-            return false;
+            return None;
         }
-        let Ok(cgroup_raw) = fs::read_to_string(format!("/proc/{pid}/cgroup")) else {
-            return false;
-        };
-        let Some(rel) = cgroup_raw
+        let cgroup_raw = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+        let rel = cgroup_raw
             .lines()
             .find_map(|line| line.strip_prefix("0::"))
             .map(|p| p.trim().trim_start_matches('/'))
-            .filter(|p| !p.is_empty())
-        else {
+            .filter(|p| !p.is_empty())?;
+        Some(Path::new("/sys/fs/cgroup").join(rel))
+    }
+
+    /// Triggers proactive Linux 6.1+ `cgroup v2` `memory.reclaim` for `id` if
+    /// its container cgroup path is resolvable.
+    pub fn reclaim_memory(&self, id: &SandboxId, reclaim_bytes: u64) -> bool {
+        let Some(cgroup_dir) = self.resolve_container_cgroup_dir(id) else {
             return false;
         };
-        let cgroup_dir = Path::new("/sys/fs/cgroup").join(rel);
         trigger_cgroup_v2_memory_reclaim(&cgroup_dir, reclaim_bytes)
+    }
+
+    /// Freezes all processes inside gVisor sandbox `id` via Linux `cgroup v2`
+    /// `cgroup.freeze = 1` (ADR-020 sub-ms idle pause).
+    pub fn freeze_sandbox(&self, id: &SandboxId) -> bool {
+        let Some(cgroup_dir) = self.resolve_container_cgroup_dir(id) else {
+            return false;
+        };
+        set_cgroup_v2_frozen(&cgroup_dir, true)
+    }
+
+    /// Thaws a frozen gVisor sandbox `id` via Linux `cgroup v2` `cgroup.freeze = 0`.
+    pub fn thaw_sandbox(&self, id: &SandboxId) -> bool {
+        let Some(cgroup_dir) = self.resolve_container_cgroup_dir(id) else {
+            return false;
+        };
+        set_cgroup_v2_frozen(&cgroup_dir, false)
+    }
+
+    /// Returns whether gVisor sandbox `id` is currently frozen via `cgroup v2`.
+    #[must_use]
+    pub fn is_sandbox_frozen(&self, id: &SandboxId) -> Option<bool> {
+        let cgroup_dir = self.resolve_container_cgroup_dir(id)?;
+        read_cgroup_v2_frozen(&cgroup_dir)
     }
 
     /// Returns the configured `runsc` state root.
@@ -2918,6 +2942,31 @@ impl GVisorRuntime {
                 }
                 MountKind::ObjectStore | MountKind::OciImage | MountKind::VirtualFs => {
                     // Handled by host-managed `SandboxVfsManager` (ADR-015).
+                }
+            }
+        }
+        if let Some(harness) = &policy.resolved_harness {
+            let src = Path::new(&harness.artifact_ref);
+            if src.is_dir() {
+                extra_mounts.push(json!({
+                    "destination": harness.mount_path,
+                    "type": "bind",
+                    "source": src.display().to_string(),
+                    "options": ["rbind", "ro", "nosuid", "nodev"]
+                }));
+                let host_bin_dir = src.join(&harness.bin_rel_path);
+                for target in &harness.override_paths {
+                    if let Some(basename) = target.rsplit('/').next().filter(|n| !n.is_empty()) {
+                        let host_bin = host_bin_dir.join(basename);
+                        if host_bin.is_file() {
+                            extra_mounts.push(json!({
+                                "destination": target,
+                                "type": "bind",
+                                "source": host_bin.display().to_string(),
+                                "options": ["bind", "ro", "nosuid", "nodev"]
+                            }));
+                        }
+                    }
                 }
             }
         }
@@ -4884,6 +4933,7 @@ mod tests {
             registry_auth_ref: None,
             bake_snapshot: false,
             profile: None,
+            harness: None,
             auto_prewarm: false,
             prewarm_replicas: None,
         };

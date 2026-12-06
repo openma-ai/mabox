@@ -161,6 +161,10 @@ pub struct TemplateSpec {
     /// Optional named `RuntimeProfile` used for default VMM flags when launching.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// Optional default pluggable harness reference inherited by sandboxes
+    /// launched from this template (`id`, `id@version`, `cas://...`, or `oci://...`, ADR-020).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
     /// When `true`, the control plane automatically replicates this template's
     /// base rootfs and Golden Snapshot to its top CHBL Home nodes upon build
     /// completion and on pool scale-out (zero warm VM RAM overhead).
@@ -269,6 +273,9 @@ impl TemplateSpec {
                     }
                 }
             }
+        }
+        if let Some(harness) = &self.harness {
+            crate::validate_harness_ref(harness)?;
         }
         if let Some(replicas) = self.prewarm_replicas
             && (replicas == 0 || replicas > 64)
@@ -693,6 +700,7 @@ mod tests {
                 registry_auth_ref: None,
                 bake_snapshot: true,
                 profile: None,
+                harness: None,
                 auto_prewarm: false,
                 prewarm_replicas: None,
             },
@@ -788,6 +796,7 @@ mod tests {
                 registry_auth_ref: None,
                 bake_snapshot: false,
                 profile: None,
+                harness: None,
                 auto_prewarm: false,
                 prewarm_replicas: None,
             },

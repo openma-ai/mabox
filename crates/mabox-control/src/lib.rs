@@ -29,6 +29,7 @@ pub mod audit_store;
 pub mod auth;
 pub mod autoscaler;
 pub mod checkpoints;
+pub mod harness;
 pub mod http_client;
 pub mod http_server;
 pub mod k8s_rollout;
@@ -64,6 +65,11 @@ pub use checkpoints::{
     CheckpointRemoteState, CheckpointStatus, NodeCheckpointDeleteDispatch,
     check_checkpoint_delete_safety, check_checkpoint_delete_safety_for_tenant,
     resolve_checkpoint_remote_state, resolve_sandbox_checkpoint_in_state, validate_checkpoint_id,
+};
+pub use harness::{
+    DEFAULT_HARNESS_BIN_REL_PATH, DEFAULT_HARNESS_MOUNT_PATH, HarnessCatalog, HarnessManifest,
+    ResolvedHarnessSpec, default_harness_arch, validate_harness_id, validate_harness_ref,
+    validate_harness_version,
 };
 pub use live_relay::{
     CachedSandboxRoute, DataRpcResultPayload, DirectExecHub, DirectExecSnapshot, ExecSignalEvent,
@@ -764,23 +770,40 @@ pub struct RestoreOptions {
     /// (`64..=1_048_576`, requires `disk` or `auto` restore mode when changed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_size_mib: Option<u32>,
+    /// Optional replacement policy applied during restore (ADR-020).
+    ///
+    /// Host-side policy updates (`network`, `secrets`, `autopause`, `labels`)
+    /// apply cleanly to both memory and disk restores. Structural guest changes
+    /// (`harness`/`resolved_harness`, `mounts`, `disk_size_mib`) require
+    /// `restore_mode = "disk"` or `"auto"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_override: Option<Box<SandboxPolicy>>,
 }
 
 impl RestoreOptions {
-    /// Returns `true` when no restore mode or VM shape overrides are present.
+    /// Returns `true` when no restore mode, VM shape, or policy overrides are present.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.restore_mode.is_none()
             && self.vcpu_count.is_none()
             && self.memory_mib.is_none()
             && self.disk_size_mib.is_none()
+            && self.policy_override.is_none()
     }
 
     /// Returns the effective [`RestoreMode`] combining this override with the
     /// sandbox's persisted policy.
     #[must_use]
     pub fn effective_restore_mode(&self, policy: &SandboxPolicy) -> RestoreMode {
-        self.restore_mode.unwrap_or(policy.restore_mode)
+        if let Some(mode) = self.restore_mode {
+            return mode;
+        }
+        if let Some(override_policy) = self.policy_override.as_deref()
+            && !override_policy.restore_mode.is_memory()
+        {
+            return override_policy.restore_mode;
+        }
+        policy.restore_mode
     }
 
     /// Returns `true` when any requested shape field differs from the sandbox's
@@ -794,13 +817,29 @@ impl RestoreOptions {
                 .is_some_and(|d| Some(d) != policy.disk_size_mib)
     }
 
+    /// Returns `true` when `policy_override` introduces a structural guest-mount
+    /// or rootfs-layout change incompatible with resuming a frozen VM RAM snapshot.
+    #[must_use]
+    pub fn has_structural_policy_change(&self, policy: &SandboxPolicy) -> bool {
+        let Some(override_policy) = self.policy_override.as_deref() else {
+            return false;
+        };
+        override_policy.harness != policy.harness
+            || override_policy.resolved_harness != policy.resolved_harness
+            || override_policy.mounts != policy.mounts
+            || (self.disk_size_mib.is_none()
+                && override_policy.disk_size_mib.is_some()
+                && override_policy.disk_size_mib != policy.disk_size_mib)
+    }
+
     /// Validates and applies these overrides onto `(spec, policy)` in place.
     ///
     /// # Errors
     ///
     /// Returns [`ControlError::InvalidSpec`] when `vcpu_count`/`memory_mib`/
-    /// `disk_size_mib` bounds are invalid, or [`ControlError::InvalidNodeState`]
-    /// when a shape resize is requested under strict [`RestoreMode::Memory`].
+    /// `disk_size_mib` or `policy_override` bounds are invalid, or
+    /// [`ControlError::InvalidNodeState`] when a shape resize or structural
+    /// guest policy change is requested under strict [`RestoreMode::Memory`].
     pub fn validate_and_apply(
         &self,
         spec: &mut PersistedSpec,
@@ -829,11 +868,59 @@ impl RestoreOptions {
             ));
         }
         let shape_resized = self.has_shape_resize(spec, policy);
-        if shape_resized && effective_mode == RestoreMode::Memory {
+        let structural_policy_changed = self.has_structural_policy_change(policy);
+        if (shape_resized || structural_policy_changed) && effective_mode == RestoreMode::Memory {
             return Err(ControlError::InvalidNodeState(
-                "memory restore cannot resize vcpu_count, memory_mib, or disk_size_mib; set restore_mode=\"disk\" or \"auto\""
+                "memory restore cannot resize VM shape or change harness/mounts; set restore_mode=\"disk\" or \"auto\""
                     .into(),
             ));
+        }
+        if let Some(override_policy) = self.policy_override.as_deref() {
+            let mut merged = override_policy.clone();
+            // Preserve pool, template launch metadata, and base disk size when omitted.
+            if merged.pool.trim().is_empty() || is_default_pool_id(&merged.pool) {
+                merged.pool.clone_from(&policy.pool);
+            }
+            if merged.template.is_none() {
+                merged.template.clone_from(&policy.template);
+            }
+            if merged.template_snapshot.is_none() {
+                merged
+                    .template_snapshot
+                    .clone_from(&policy.template_snapshot);
+            }
+            if merged.template_workdir.is_none() {
+                merged.template_workdir.clone_from(&policy.template_workdir);
+            }
+            if merged.template_init_path.is_none() {
+                merged
+                    .template_init_path
+                    .clone_from(&policy.template_init_path);
+            }
+            if merged.disk_size_mib.is_none() {
+                merged.disk_size_mib = policy.disk_size_mib;
+            }
+            // Carry over template_env entries while stripping unchanged defaults
+            // belonging solely to the previous resolved harness so upgrades refresh cleanly.
+            if !policy.template_env.is_empty() {
+                let mut carried = policy.template_env.clone();
+                if let Some(prev_harness) = &policy.resolved_harness {
+                    for (key, prev_val) in &prev_harness.env_defaults {
+                        if carried.get(key) == Some(prev_val) {
+                            carried.remove(key);
+                        }
+                    }
+                }
+                for (key, value) in merged.template_env {
+                    carried.insert(key, value);
+                }
+                merged.template_env = carried;
+            }
+            if let Some(resolved) = merged.resolved_harness.clone() {
+                resolved.apply_env_defaults(&mut merged.template_env);
+            }
+            merged.ensure_secret_placeholders();
+            *policy = merged;
         }
         policy.restore_mode = effective_mode;
         if let Some(vcpu) = self.vcpu_count {
@@ -852,7 +939,7 @@ impl RestoreOptions {
         if let Some(disk_mib) = self.disk_size_mib {
             policy.disk_size_mib = Some(disk_mib);
         }
-        if effective_mode == RestoreMode::Disk || shape_resized {
+        if effective_mode == RestoreMode::Disk || shape_resized || structural_policy_changed {
             policy.required_compat_class = None;
         }
         policy.validate()?;
@@ -1121,6 +1208,14 @@ pub struct SandboxPolicy {
     /// `data-sandbox`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// Optional pluggable agent harness selector resolved against the active
+    /// [`HarnessCatalog`] (`id`, `id@version`, `cas://<sha256>`, or `oci://...`, ADR-020).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    /// Concrete read-only harness mount specification resolved by the control
+    /// plane at admission/restore time (ADR-020).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_harness: Option<ResolvedHarnessSpec>,
     /// Target worker pool co-locating KVM hosts with their same-region object
     /// storage bucket and edge ingress proxy (default `"default"`).
     #[serde(
@@ -1466,6 +1561,8 @@ impl Default for SandboxPolicy {
     fn default() -> Self {
         Self {
             profile: None,
+            harness: None,
+            resolved_harness: None,
             pool: default_pool_id(),
             fallback_pools: Vec::new(),
             autopause: AutopausePolicy::default(),
@@ -1661,6 +1758,12 @@ impl SandboxPolicy {
     pub fn validate(&self) -> Result<(), ControlError> {
         if let Some(profile) = &self.profile {
             validate_profile_name(profile)?;
+        }
+        if let Some(harness) = &self.harness {
+            validate_harness_ref(harness)?;
+        }
+        if let Some(resolved_harness) = &self.resolved_harness {
+            resolved_harness.validate()?;
         }
         if let Some(template) = &self.template {
             validate_template_id(template)?;
@@ -5086,6 +5189,11 @@ pub fn sandbox_preferred_artifacts(
         push_unique(cas_key);
     } else if let Some(path_key) = format_rootfs_path_affinity_key(&sandbox.spec.image_ref) {
         push_unique(path_key);
+    }
+    if let Some(harness) = &sandbox.policy.resolved_harness
+        && let Some(cas_key) = format_cas_affinity_key(&harness.artifact_ref)
+    {
+        push_unique(cas_key);
     }
 
     if let Some(tmpl_name) = sandbox.policy.template.as_deref()

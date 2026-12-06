@@ -54,7 +54,8 @@ pub use oci_rootfs::{
 pub use reattach::{DetachedSandboxLedger, DetachedSandboxRecord, ReattachScanResult};
 pub use resources::{
     EngineCpuPinPool, EngineHostPresetConfig, PinnedEngineCpus, apply_cgroup_v2_memory_high,
-    compute_cgroup_memory_high, trigger_cgroup_v2_memory_reclaim,
+    compute_cgroup_memory_high, read_cgroup_v2_frozen, set_cgroup_v2_frozen,
+    trigger_cgroup_v2_memory_reclaim,
 };
 
 use crate::{HostPreset, RuntimeBackendKind};

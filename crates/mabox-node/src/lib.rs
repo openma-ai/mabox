@@ -11853,6 +11853,7 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
             registry_auth_ref: None,
             bake_snapshot: true,
             profile: None,
+            harness: None,
             auto_prewarm: false,
             prewarm_replicas: None,
         };

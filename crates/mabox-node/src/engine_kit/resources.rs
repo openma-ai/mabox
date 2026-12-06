@@ -323,6 +323,30 @@ pub fn trigger_cgroup_v2_memory_reclaim(cgroup_dir: &Path, reclaim_bytes: u64) -
     fs::write(&target, reclaim_bytes.to_string()).is_ok()
 }
 
+/// Freezes (`frozen = true`) or thaws (`frozen = false`) all processes in a
+/// Linux `cgroup v2` directory via `cgroup.freeze` (ADR-020 sub-ms L1/L2 idle
+/// pause without CRIU or memory checkpoint serialization).
+#[must_use]
+pub fn set_cgroup_v2_frozen(cgroup_dir: &Path, frozen: bool) -> bool {
+    let target = cgroup_dir.join("cgroup.freeze");
+    if !target.exists() {
+        return false;
+    }
+    fs::write(&target, if frozen { "1" } else { "0" }).is_ok()
+}
+
+/// Reads the current `cgroup.freeze` desired state (`Some(true)` = frozen,
+/// `Some(false)` = running, `None` = unavailable).
+#[must_use]
+pub fn read_cgroup_v2_frozen(cgroup_dir: &Path) -> Option<bool> {
+    let raw = fs::read_to_string(cgroup_dir.join("cgroup.freeze")).ok()?;
+    match raw.trim() {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,5 +404,28 @@ mod tests {
             Some((1024 * 1024 * 1024_u64 * 85) / 100)
         );
         assert_eq!(compute_cgroup_memory_high(1024 * 1024 * 1024, 0), None);
+    }
+
+    #[test]
+    fn cgroup_v2_freezer_toggles_and_fails_closed_when_absent() {
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-cg-freeze-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        assert!(!set_cgroup_v2_frozen(&dir, true));
+        assert_eq!(read_cgroup_v2_frozen(&dir), None);
+
+        fs::write(dir.join("cgroup.freeze"), "0\n").expect("init freeze file");
+        assert_eq!(read_cgroup_v2_frozen(&dir), Some(false));
+        assert!(set_cgroup_v2_frozen(&dir, true));
+        assert_eq!(read_cgroup_v2_frozen(&dir), Some(true));
+        assert!(set_cgroup_v2_frozen(&dir, false));
+        assert_eq!(read_cgroup_v2_frozen(&dir), Some(false));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

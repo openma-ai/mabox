@@ -527,6 +527,7 @@ mod tests {
             registry_auth_ref: Some("env://SHOULD_NOT_ENTER_VM".to_owned()),
             bake_snapshot: true,
             profile: None,
+            harness: None,
             auto_prewarm: false,
             prewarm_replicas: None,
         };

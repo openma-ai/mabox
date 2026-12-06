@@ -1205,6 +1205,8 @@ pub fn normalize_http_route(raw_path: &str) -> String {
         ["v1", "templates"] => "/v1/templates".to_owned(),
         ["v1", "templates", _] => "/v1/templates/:id".to_owned(),
         ["v1", "templates", _, sub] => format!("/v1/templates/:id/{sub}"),
+        ["v1", "harnesses"] => "/v1/harnesses".to_owned(),
+        ["v1", "harnesses", _] => "/v1/harnesses/:id".to_owned(),
         ["v1", "ingress", "route", _] => "/v1/ingress/route/:id".to_owned(),
         ["v1", "auth", "keys"] => "/v1/auth/keys".to_owned(),
         ["v1", "auth", "keys", _] => "/v1/auth/keys/:id".to_owned(),

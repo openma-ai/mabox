@@ -16,6 +16,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use mabox_core::fsm::node::{GpuCheckpointCompatSpec, normalize_gpu_arch};
 use serde::{Deserialize, Serialize};
 
 use crate::{Digest, Sha256, StorageError};
@@ -60,8 +61,23 @@ pub struct RuntimeCompatFingerprint {
     /// Optional flag indicating whether the baked snapshot contains a `virtio-net` TAP NIC (`eth0`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tap_enabled: Option<bool>,
+    /// Optional NVIDIA GPU compute architecture (e.g. `"sm_89"`, `"sm_90"`) captured in a GPU checkpoint (ADR-012 / #93).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_arch: Option<String>,
+    /// Optional NVIDIA host driver major version (e.g. `550`) recorded at GPU checkpoint time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_driver_major: Option<u32>,
+    /// Optional NVIDIA host driver minor version (e.g. `54`) recorded at GPU checkpoint time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_driver_minor: Option<u32>,
+    /// Optional GPU VRAM footprint in MiB required to restore this GPU checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_vram_mib: Option<u32>,
+    /// Optional physical GPU slot count captured in this GPU checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_count: Option<u8>,
     /// Deterministic short compatibility class identifier derived from
-    /// `(arch, hypervisor, snapshot_abi_version, cpu_template, kernel_digest[, virtualization_tier])`.
+    /// `(arch, hypervisor, snapshot_abi_version, cpu_template, kernel_digest[, virtualization_tier][, gpu_arch])`.
     pub compat_class_id: String,
 }
 
@@ -138,6 +154,11 @@ impl RuntimeCompatFingerprint {
             vcpu_count: None,
             memory_mib: None,
             tap_enabled: None,
+            gpu_arch: None,
+            gpu_driver_major: None,
+            gpu_driver_minor: None,
+            gpu_vram_mib: None,
+            gpu_count: None,
             compat_class_id,
         }
     }
@@ -149,15 +170,74 @@ impl RuntimeCompatFingerprint {
     pub fn with_virtualization_tier(mut self, tier: impl Into<String>) -> Self {
         let normalized = tier.into().trim().to_ascii_lowercase();
         self.virtualization_tier = normalized;
-        self.compat_class_id = Self::compute_compat_class_id_with_tier(
+        self.compat_class_id = Self::compute_compat_class_id_with_tier_and_gpu(
             &self.arch,
             &self.hypervisor,
             &self.snapshot_abi_version,
             &self.cpu_template,
             &self.kernel_digest,
             &self.virtualization_tier,
+            self.gpu_arch.as_deref(),
         );
         self
+    }
+
+    /// Attaches NVIDIA `cuda-checkpoint` GPU compatibility metadata
+    /// (architecture, driver major/minor, VRAM footprint, and GPU slot count)
+    /// and recomputes `compat_class_id` so checkpoints from incompatible GPU
+    /// architectures (e.g. `sm_80` vs `sm_89` vs `sm_90`) never collide (ADR-012 / #93).
+    #[must_use]
+    pub fn with_gpu_compat(
+        mut self,
+        gpu_arch: impl AsRef<str>,
+        driver_major: u32,
+        driver_minor: u32,
+        vram_mib: u32,
+        gpu_count: u8,
+    ) -> Self {
+        let normalized_arch = normalize_gpu_arch(gpu_arch.as_ref())
+            .unwrap_or_else(|| gpu_arch.as_ref().trim().to_ascii_lowercase());
+        self.gpu_arch = (!normalized_arch.is_empty()).then_some(normalized_arch);
+        self.gpu_driver_major = Some(driver_major);
+        self.gpu_driver_minor = Some(driver_minor);
+        self.gpu_vram_mib = Some(vram_mib);
+        self.gpu_count = Some(gpu_count.max(1));
+        self.compat_class_id = Self::compute_compat_class_id_with_tier_and_gpu(
+            &self.arch,
+            &self.hypervisor,
+            &self.snapshot_abi_version,
+            &self.cpu_template,
+            &self.kernel_digest,
+            &self.virtualization_tier,
+            self.gpu_arch.as_deref(),
+        );
+        self
+    }
+
+    /// Returns `true` iff this compatibility fingerprint records NVIDIA GPU
+    /// checkpoint compatibility state.
+    #[must_use]
+    pub const fn has_gpu_checkpoint_state(&self) -> bool {
+        self.gpu_arch.is_some()
+            || self.gpu_driver_major.is_some()
+            || self.gpu_driver_minor.is_some()
+            || self.gpu_vram_mib.is_some()
+    }
+
+    /// Extracts a canonical [`GpuCheckpointCompatSpec`] when complete GPU
+    /// compatibility metadata is present on this fingerprint.
+    #[must_use]
+    pub fn gpu_compat_spec(&self) -> Option<GpuCheckpointCompatSpec> {
+        let gpu_arch = self.gpu_arch.as_deref().and_then(normalize_gpu_arch)?;
+        let driver_major = self.gpu_driver_major?;
+        let driver_minor = self.gpu_driver_minor?;
+        Some(GpuCheckpointCompatSpec {
+            driver_major,
+            driver_minor,
+            gpu_arch,
+            vram_mib: self.gpu_vram_mib.unwrap_or(0),
+            gpu_count: self.gpu_count.unwrap_or(1).max(1),
+        })
     }
 
     /// Records the baked microVM shape (`vcpu_count`, `memory_mib`, `tap_enabled`)
@@ -207,6 +287,31 @@ impl RuntimeCompatFingerprint {
         kernel_digest: &str,
         virtualization_tier: &str,
     ) -> String {
+        Self::compute_compat_class_id_with_tier_and_gpu(
+            arch,
+            hypervisor,
+            snapshot_abi_version,
+            cpu_template,
+            kernel_digest,
+            virtualization_tier,
+            None,
+        )
+    }
+
+    /// Computes a deterministic 16-hex compatibility class identifier including
+    /// an optional virtualization tier (`"l0"` / `"l1"`) and optional NVIDIA
+    /// GPU compute architecture (`"sm_89"` / `"sm_90"`). When both optional
+    /// tags are empty/`None`, produces the exact legacy v1 hash.
+    #[must_use]
+    pub fn compute_compat_class_id_with_tier_and_gpu(
+        arch: &str,
+        hypervisor: &str,
+        snapshot_abi_version: &str,
+        cpu_template: &str,
+        kernel_digest: &str,
+        virtualization_tier: &str,
+        gpu_arch: Option<&str>,
+    ) -> String {
         let mut hasher = Sha256::new();
         hasher.update(b"mabox-compat-v1\0");
         hasher.update(arch.trim().to_ascii_lowercase().as_bytes());
@@ -222,6 +327,12 @@ impl RuntimeCompatFingerprint {
         if !tier.is_empty() {
             hasher.update(b"\0tier=");
             hasher.update(tier.as_bytes());
+        }
+        if let Some(raw_gpu_arch) = gpu_arch.map(str::trim).filter(|s| !s.is_empty()) {
+            let normalized = normalize_gpu_arch(raw_gpu_arch)
+                .unwrap_or_else(|| raw_gpu_arch.to_ascii_lowercase());
+            hasher.update(b"\0gpu_arch=");
+            hasher.update(normalized.as_bytes());
         }
         let full = hex_lower(&hasher.finalize());
         format!(
@@ -700,5 +811,50 @@ mod tests {
         assert_eq!(l0.vcpu_count, Some(2));
         assert_eq!(l0.memory_mib, Some(2048));
         assert_eq!(l0.tap_enabled, Some(true));
+    }
+
+    #[test]
+    fn gpu_compat_fingerprint_isolates_architectures_and_stays_serde_backward_compatible() {
+        let base = RuntimeCompatFingerprint::new(
+            "x86_64",
+            "gvisor",
+            "release-20250101.0",
+            "gvisor-nvproxy-v1",
+            "host",
+            "",
+            1,
+        );
+        let sm89 = base.clone().with_gpu_compat("8.9", 550, 54, 24_576, 1);
+        let sm90 = base.clone().with_gpu_compat("9.0", 550, 54, 81_920, 1);
+        let sm89_newer_drv = base.with_gpu_compat("sm_89", 555, 42, 24_576, 1);
+
+        assert_eq!(sm89.gpu_arch.as_deref(), Some("sm_89"));
+        assert_eq!(sm90.gpu_arch.as_deref(), Some("sm_90"));
+        assert_ne!(sm89.compat_class_id, sm90.compat_class_id);
+        assert_eq!(sm89.compat_class_id, sm89_newer_drv.compat_class_id);
+        assert!(sm89.has_gpu_checkpoint_state());
+
+        let spec = sm89.gpu_compat_spec().expect("gpu compat spec");
+        assert_eq!(spec.gpu_arch, "sm_89");
+        assert_eq!(spec.driver_major, 550);
+        assert_eq!(spec.driver_minor, 54);
+        assert_eq!(spec.vram_mib, 24_576);
+        assert_eq!(spec.gpu_count, 1);
+
+        // Legacy JSON without any GPU fields deserializes cleanly.
+        let legacy_json = r#"{
+            "arch": "x86_64",
+            "hypervisor": "firecracker",
+            "hypervisor_version": "1.10.0",
+            "snapshot_abi_version": "1.10",
+            "cpu_template": "T2S",
+            "kernel_digest": "abcd",
+            "guest_protocol_version": 1,
+            "compat_class_id": "firecracker-x86_64-0123456789abcdef"
+        }"#;
+        let decoded: RuntimeCompatFingerprint =
+            serde_json::from_str(legacy_json).expect("legacy fingerprint must parse");
+        assert!(!decoded.has_gpu_checkpoint_state());
+        assert!(decoded.gpu_compat_spec().is_none());
     }
 }

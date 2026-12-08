@@ -459,6 +459,8 @@ impl ControlTransport for HttpControlTransport {
             gpu_model: request.gpu_model,
             gpu_vram_mib: request.gpu_vram_mib,
             cuda_driver_version: request.cuda_driver_version,
+            gpu_arch: request.gpu_arch,
+            cuda_checkpoint_available: request.cuda_checkpoint_available,
             trusted_tenant_scope: request.trusted_tenant_scope,
             host_zram: request.host_zram,
         };
@@ -999,6 +1001,30 @@ fn build_control_backend_runtime(
             if nvproxy_env {
                 cfg.nvproxy = true;
             }
+            let gvisor_gpu_arch = env::var("MABOX_GPU_ARCH")
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+                .or_else(|| host_report.gvisor.gpu_arch.clone());
+            let gvisor_cuda_driver = env::var("MABOX_CUDA_DRIVER_VERSION")
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+                .or_else(|| host_report.gvisor.cuda_driver_version.clone());
+            let gvisor_gpu_vram_mib = env::var("MABOX_GPU_VRAM_MIB")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(host_report.gvisor.gpu_vram_mib);
+            let gvisor_cuda_checkpoint_bin = env::var_os("MABOX_CUDA_CHECKPOINT_BIN")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| host_report.gvisor.cuda_checkpoint_binary.clone());
+            cfg.runsc_version.clone_from(&host_report.gvisor.version);
+            cfg.gpu_arch = gvisor_gpu_arch;
+            cfg.cuda_driver_version = gvisor_cuda_driver;
+            cfg.gpu_vram_mib = gvisor_gpu_vram_mib;
+            cfg.cuda_checkpoint_bin = gvisor_cuda_checkpoint_bin;
             if let Some(pause_bin) = env::var_os("MABOX_PAUSE_BIN").filter(|v| !v.is_empty()) {
                 cfg = cfg.with_pause_bin(PathBuf::from(pause_bin));
             }
@@ -1011,7 +1037,7 @@ fn build_control_backend_runtime(
             cfg.profiles = profiles.clone();
             if emit_banner {
                 eprintln!(
-                    "mabox-node-agent control transport ready runtime=gvisor preset={} platform={} network={} overlayfs={} pull_oci={} ro_rootfs={} nvproxy={} gpus={} cpu_ratio={} mem_ratio={} node_id={node_id} pool={node_pool} endpoint={control_endpoint} capacity_cpu={initial_cpu} capacity_memory_mib={detected_mem}",
+                    "mabox-node-agent control transport ready runtime=gvisor preset={} platform={} network={} overlayfs={} pull_oci={} ro_rootfs={} nvproxy={} gpus={} cuda_checkpoint={} cpu_ratio={} mem_ratio={} node_id={node_id} pool={node_pool} endpoint={control_endpoint} capacity_cpu={initial_cpu} capacity_memory_mib={detected_mem}",
                     host_settings.host_preset.as_str(),
                     platform.as_str(),
                     network_mode.as_str(),
@@ -1020,6 +1046,7 @@ fn build_control_backend_runtime(
                     cfg.read_only_rootfs,
                     cfg.nvproxy,
                     capacity_gpus,
+                    cfg.cuda_checkpoint_available(),
                     host_settings.overcommit.cpu_ratio,
                     host_settings.overcommit.memory_ratio,
                 );
@@ -1954,13 +1981,51 @@ fn serve_control(
     let gpu_vram_mib = env::var("MABOX_GPU_VRAM_MIB")
         .ok()
         .and_then(|value| value.trim().parse::<u32>().ok())
-        .unwrap_or(0);
+        .filter(|&v| v > 0)
+        .unwrap_or_else(|| {
+            if backend_kind == RuntimeBackendKind::GVisor {
+                host_report.gvisor.gpu_vram_mib
+            } else {
+                0
+            }
+        });
     let cuda_driver_version = env::var("MABOX_CUDA_DRIVER_VERSION")
         .ok()
         .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty());
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            if backend_kind == RuntimeBackendKind::GVisor {
+                host_report.gvisor.cuda_driver_version.clone()
+            } else {
+                None
+            }
+        });
+    let gpu_arch = env::var("MABOX_GPU_ARCH")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            if backend_kind == RuntimeBackendKind::GVisor {
+                host_report.gvisor.gpu_arch.clone()
+            } else {
+                None
+            }
+        })
+        .and_then(|raw| mabox_core::fsm::node::normalize_gpu_arch(&raw));
+    let cuda_checkpoint_bin_present = env::var_os("MABOX_CUDA_CHECKPOINT_BIN")
+        .is_some_and(|v| !v.is_empty())
+        || host_report.gvisor.cuda_checkpoint_binary.is_some();
+    let cuda_checkpoint_available = backend_kind == RuntimeBackendKind::GVisor
+        && capacity_gpus > 0
+        && cuda_checkpoint_bin_present
+        && gpu_arch.is_some()
+        && cuda_driver_version
+            .as_deref()
+            .and_then(mabox_core::fsm::node::NvidiaDriverVersion::parse)
+            .is_some_and(mabox_core::fsm::node::NvidiaDriverVersion::supports_cuda_checkpoint);
     let isolation_classes = vec![backend_kind.isolation_class()];
-    let capabilities = backend_kind.default_capabilities(capacity_gpus > 0);
+    let capabilities = backend_kind
+        .default_capabilities_with_gpu_checkpoint(capacity_gpus > 0, cuda_checkpoint_available);
     let trusted_tenant_scope = cloud_runtime_policy.trusted_tenant_scope;
     let checkpoint_on_shutdown =
         parse_bool_env_default(env::var("MABOX_SHUTDOWN_CHECKPOINT").ok().as_deref(), true);
@@ -2035,6 +2100,8 @@ fn serve_control(
         gpu_model,
         gpu_vram_mib,
         cuda_driver_version,
+        gpu_arch,
+        cuda_checkpoint_available,
         trusted_tenant_scope,
         dormant_handler: Some(dormant_handler),
         mesh_advertise_addr: env::var("MABOX_MESH_ADVERTISE_ADDR")
@@ -2475,6 +2542,10 @@ struct NodePollRequest {
     gpu_vram_mib: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     cuda_driver_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gpu_arch: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    cuda_checkpoint_available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     trusted_tenant_scope: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4427,6 +4498,7 @@ fn build_template_cli() -> Result<(), Box<dyn std::error::Error>> {
         steps,
         vcpu_count: vcpu,
         memory_mib,
+        gpu_count: 0,
         disk_size_mib,
         arch,
         pool: env::var("MABOX_NODE_POOL").unwrap_or_else(|_| "default".to_owned()),
@@ -4879,6 +4951,8 @@ MemAvailable:   12000000 kB
             gpu_model: None,
             gpu_vram_mib: 0,
             cuda_driver_version: None,
+            gpu_arch: None,
+            cuda_checkpoint_available: false,
             trusted_tenant_scope: None,
             host_zram: None,
         };
@@ -5217,6 +5291,8 @@ MemAvailable:   12000000 kB
             gpu_model: None,
             gpu_vram_mib: 0,
             cuda_driver_version: None,
+            gpu_arch: None,
+            cuda_checkpoint_available: false,
             trusted_tenant_scope: None,
             host_zram: None,
         };

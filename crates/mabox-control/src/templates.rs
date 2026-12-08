@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 
+use mabox_core::fsm::node::GpuCheckpointCompatSpec;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -188,6 +189,10 @@ pub struct TemplateSpec {
     /// and hot templates scale dynamically up to 3 Home nodes by launch heat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prewarm_replicas: Option<u32>,
+    /// Optional NVIDIA GPU slot count attached during template build / GPU Golden
+    /// Snapshot baking (`0` = CPU-only template; #93).
+    #[serde(default, skip_serializing_if = "crate::is_zero_u8")]
+    pub gpu_count: u8,
 }
 
 impl TemplateSpec {
@@ -343,6 +348,10 @@ pub struct TemplateRecord {
     /// Whether `golden_snapshot` was baked with a `virtio-net` TAP NIC (`eth0`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub golden_tap_enabled: Option<bool>,
+    /// Optional NVIDIA GPU compatibility spec recorded when baking a GPU Golden
+    /// Snapshot via `cuda-checkpoint` (#93 / ADR-012).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub golden_gpu_compat: Option<GpuCheckpointCompatSpec>,
     /// Guest init binary path inside rootfs (e.g. `"/sbin/mabox-init"` for OCI-built images).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub init_path: Option<String>,
@@ -558,6 +567,8 @@ pub struct TemplateBuildEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub golden_tap_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub golden_gpu_compat: Option<GpuCheckpointCompatSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub init_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oci_metadata: Option<TemplateOciMetadata>,
@@ -633,6 +644,9 @@ pub fn apply_template_build_event(record: &mut TemplateRecord, event: &TemplateB
         if let Some(tap) = event.golden_tap_enabled {
             record.golden_tap_enabled = Some(tap);
         }
+        if let Some(gpu_compat) = &event.golden_gpu_compat {
+            record.golden_gpu_compat = Some(gpu_compat.clone());
+        }
     }
     if let Some(init_path) = &event.init_path {
         record.init_path = Some(init_path.clone());
@@ -664,6 +678,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn golden_snapshot_for_launch_enforces_shape_tap_and_compat_class() {
         let mut by_compat = BTreeMap::new();
         let l0_ref = GoldenSnapshotRef {
@@ -700,6 +715,7 @@ mod tests {
                 harness: None,
                 auto_prewarm: false,
                 prewarm_replicas: None,
+                gpu_count: 0,
             },
             resolved_oci_digest: None,
             rootfs_digest: Some("a".repeat(64)),
@@ -710,6 +726,7 @@ mod tests {
             golden_vcpu_count: Some(2),
             golden_memory_mib: Some(2048),
             golden_tap_enabled: Some(true),
+            golden_gpu_compat: None,
             init_path: Some("/sbin/mabox-init".to_owned()),
             oci_metadata: TemplateOciMetadata::default(),
             cache_key: None,
@@ -796,6 +813,7 @@ mod tests {
                 harness: None,
                 auto_prewarm: false,
                 prewarm_replicas: None,
+                gpu_count: 0,
             },
             resolved_oci_digest: None,
             rootfs_digest: None,
@@ -806,6 +824,7 @@ mod tests {
             golden_vcpu_count: None,
             golden_memory_mib: None,
             golden_tap_enabled: None,
+            golden_gpu_compat: None,
             init_path: None,
             oci_metadata: TemplateOciMetadata::default(),
             cache_key: None,
@@ -829,6 +848,7 @@ mod tests {
             golden_vcpu_count: None,
             golden_memory_mib: None,
             golden_tap_enabled: None,
+            golden_gpu_compat: None,
             init_path: None,
             oci_metadata: None,
             cache_key: None,

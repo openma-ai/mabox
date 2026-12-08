@@ -1,6 +1,7 @@
 //! Durable sandbox checkpoint/snapshot catalog, deletion safety checks, and
 //! worker GC reclamation dispatch for `mabox`.
 
+use mabox_core::fsm::node::GpuCheckpointCompatSpec;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -204,6 +205,11 @@ pub struct CheckpointRecord {
     pub storage_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compat_class_id: Option<String>,
+    /// Optional NVIDIA GPU checkpoint compatibility metadata (driver major/minor,
+    /// GPU architecture e.g. `sm_89`/`sm_90`, VRAM footprint, GPU count) recorded
+    /// when pausing/snapshotting an L2 gVisor `--nvproxy` GPU sandbox (#93 / ADR-012).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_compat: Option<GpuCheckpointCompatSpec>,
     pub created_unix_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deleted_unix_ms: Option<u64>,
@@ -305,6 +311,68 @@ pub fn resolve_checkpoint_remote_state(
             && cp.checkpoint_id == target.checkpoint_id
     })?;
     Some((target, rec.remote_state.clone()))
+}
+
+/// Resolves any [`GpuCheckpointCompatSpec`] associated with the checkpoint or
+/// GPU Golden Snapshot that `sandbox` will restore/fork/launch from.
+#[must_use]
+pub fn resolve_checkpoint_gpu_compat(
+    state: &ControlState,
+    sandbox: &PersistedSandbox,
+    override_checkpoint_id: Option<&str>,
+) -> Option<GpuCheckpointCompatSpec> {
+    if let Some(req_id) = override_checkpoint_id
+        && let Some(rec) = state.checkpoints.iter().find(|cp| {
+            cp.tenant == sandbox.tenant
+                && cp.sandbox == sandbox.sandbox
+                && cp.checkpoint_id == req_id
+        })
+        && let Some(compat) = &rec.gpu_compat
+    {
+        return Some(compat.clone());
+    }
+
+    let target = if let Some(req_id) = override_checkpoint_id {
+        sandbox
+            .checkpoint
+            .as_ref()
+            .filter(|cp| cp.checkpoint_id == req_id)
+            .cloned()
+    } else {
+        sandbox.checkpoint.clone()
+    };
+
+    if let Some(cp_ref) = target
+        && let Some(rec) = state.checkpoints.iter().find(|cp| {
+            cp.tenant == sandbox.tenant
+                && cp.sandbox == cp_ref.source_sandbox
+                && cp.checkpoint_id == cp_ref.checkpoint_id
+        })
+        && let Some(compat) = &rec.gpu_compat
+    {
+        return Some(compat.clone());
+    }
+
+    if let Some(golden) = &sandbox.policy.template_snapshot {
+        if let Some(rec) = state.checkpoints.iter().find(|cp| {
+            cp.tenant == sandbox.tenant
+                && cp.sandbox == golden.source_sandbox
+                && cp.checkpoint_id == golden.checkpoint_id
+        }) && let Some(compat) = &rec.gpu_compat
+        {
+            return Some(compat.clone());
+        }
+        if let Some(tmpl) = state.templates.iter().find(|t| {
+            t.tenant == sandbox.tenant
+                && (t.golden_snapshot.as_ref() == Some(golden)
+                    || t.golden_snapshots_by_compat.values().any(|g| g == golden))
+        }) && let Some(compat) = &tmpl.golden_gpu_compat
+        {
+            return Some(compat.clone());
+        }
+    }
+
+    None
 }
 
 /// Validates a checkpoint identifier so it is safe for URLs, SQL keys, and

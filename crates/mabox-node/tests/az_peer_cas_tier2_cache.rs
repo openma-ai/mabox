@@ -357,6 +357,7 @@ async fn phase0_multi_az_peer_hint_routing_and_local_only_exception() {
         error: None,
         remote_state: CheckpointRemoteState::Durable,
         durable_unix_ms: Some(now_ms),
+        gpu_compat: None,
     })
     .await
     .expect("upsert durable cp");
@@ -376,6 +377,7 @@ async fn phase0_multi_az_peer_hint_routing_and_local_only_exception() {
             owner_node_id: "node-a1".to_owned(),
         },
         durable_unix_ms: None,
+        gpu_compat: None,
     })
     .await
     .expect("upsert local_only cp");

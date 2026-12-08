@@ -5,8 +5,11 @@
 pub mod edge_agent;
 pub mod edge_proxy;
 pub mod ingress_tunnel;
+pub mod parking;
 pub mod preview_token;
 pub mod service_router;
+
+pub use mabox_core::{ConnectionParkingConfig, ConnectionParkingMode};
 
 use std::collections::BTreeMap;
 use std::fmt;

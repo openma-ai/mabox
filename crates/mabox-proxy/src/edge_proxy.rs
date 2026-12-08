@@ -61,6 +61,8 @@ pub struct SandboxRouteInfo {
     pub revision: u64,
     pub runtime_generation: u64,
     pub fence_token: u64,
+    #[serde(default)]
+    pub connection_parking: mabox_core::ConnectionParkingConfig,
 }
 
 impl SandboxRouteInfo {
@@ -191,6 +193,15 @@ pub trait EdgeRouteResolver: Send + Sync {
         _queued: u32,
     ) -> Pin<Box<dyn Future<Output = Result<Option<u32>, String>> + Send + 'a>> {
         Box::pin(async { Ok(None) })
+    }
+
+    /// Signals live wake activity for `sandbox_id` so pending autopause races
+    /// are immediately cancelled when a parked connection wakes (Issue #95).
+    fn signal_wake_activity<'a>(
+        &'a self,
+        _sandbox_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
     }
 }
 
@@ -778,6 +789,26 @@ impl EdgeRouteResolver for HttpControlRouteResolver {
             Ok(desired)
         })
     }
+
+    fn signal_wake_activity<'a>(
+        &'a self,
+        sandbox_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            if !is_valid_sandbox_id(sandbox_id) {
+                return Err(format!("invalid sandbox_id {sandbox_id:?}"));
+            }
+            let path = format!("/v1/ingress/route/{sandbox_id}/activity");
+            let (status, resp) = self.http_request("POST", &path, Some(b"{}")).await?;
+            if matches!(status, 200 | 204 | 404) {
+                return Ok(());
+            }
+            Err(format!(
+                "POST {path} returned HTTP {status}: {}",
+                String::from_utf8_lossy(&resp).trim()
+            ))
+        })
+    }
 }
 
 /// Configuration for [`EdgeProxyHandle`].
@@ -857,6 +888,18 @@ pub struct EdgeProxyStats {
     pub agent_fs_total: AtomicU64,
     pub agent_pty_total: AtomicU64,
     pub agent_stdio_total: AtomicU64,
+    /// Live gauge of client sockets currently parked inside `mabox-edge-proxy`.
+    pub parked_connections: AtomicU64,
+    /// Total connections that transitioned into the `Parked` state.
+    pub connections_parked_total: AtomicU64,
+    /// Total wakeups triggered by client payloads arriving on parked sockets.
+    pub parked_wakes_total: AtomicU64,
+    /// Total RFC 6455 WebSocket `Ping -> Pong` replies served natively while parked.
+    pub parked_ping_pongs_total: AtomicU64,
+    /// Total parked sockets closed cleanly (Close/Terminate/FIN/drain) without waking backend.
+    pub parked_clean_closes_total: AtomicU64,
+    /// Total parked sockets rejected fail-closed due to oversized wake payload without waking backend.
+    pub parked_oversized_rejections_total: AtomicU64,
 }
 
 /// Snapshot of [`EdgeProxyStats`].
@@ -873,6 +916,12 @@ pub struct EdgeProxyStatsSnapshot {
     pub agent_fs_total: u64,
     pub agent_pty_total: u64,
     pub agent_stdio_total: u64,
+    pub parked_connections: u64,
+    pub connections_parked_total: u64,
+    pub parked_wakes_total: u64,
+    pub parked_ping_pongs_total: u64,
+    pub parked_clean_closes_total: u64,
+    pub parked_oversized_rejections_total: u64,
 }
 
 impl EdgeProxyStats {
@@ -890,6 +939,14 @@ impl EdgeProxyStats {
             agent_fs_total: self.agent_fs_total.load(Ordering::Relaxed),
             agent_pty_total: self.agent_pty_total.load(Ordering::Relaxed),
             agent_stdio_total: self.agent_stdio_total.load(Ordering::Relaxed),
+            parked_connections: self.parked_connections.load(Ordering::Acquire),
+            connections_parked_total: self.connections_parked_total.load(Ordering::Relaxed),
+            parked_wakes_total: self.parked_wakes_total.load(Ordering::Relaxed),
+            parked_ping_pongs_total: self.parked_ping_pongs_total.load(Ordering::Relaxed),
+            parked_clean_closes_total: self.parked_clean_closes_total.load(Ordering::Relaxed),
+            parked_oversized_rejections_total: self
+                .parked_oversized_rejections_total
+                .load(Ordering::Relaxed),
         }
     }
 
@@ -1022,6 +1079,26 @@ impl EdgeProxyStats {
             out,
             "mabox_edge_connected_workers{{pool=\"{escaped_pool}\"}} {connected_workers}"
         );
+        let _ = writeln!(
+            out,
+            "# HELP mabox_edge_parked_connections Current number of client sockets parked in mabox-edge-proxy."
+        );
+        let _ = writeln!(out, "# TYPE mabox_edge_parked_connections gauge");
+        let _ = writeln!(
+            out,
+            "mabox_edge_parked_connections{{pool=\"{escaped_pool}\"}} {}",
+            snap.parked_connections
+        );
+        let _ = writeln!(
+            out,
+            "# HELP mabox_edge_parked_wakes_total Total wakeups triggered from parked connections."
+        );
+        let _ = writeln!(out, "# TYPE mabox_edge_parked_wakes_total counter");
+        let _ = writeln!(
+            out,
+            "mabox_edge_parked_wakes_total{{pool=\"{escaped_pool}\"}} {}",
+            snap.parked_wakes_total
+        );
         out
     }
 }
@@ -1049,17 +1126,19 @@ impl ResumingEntry {
 pub(crate) struct EdgeProxyState {
     pub(crate) config: EdgeProxyConfig,
     pub(crate) tunnels: Arc<EdgeTunnelRegistry>,
-    resolver: Arc<dyn EdgeRouteResolver>,
+    pub(crate) resolver: Arc<dyn EdgeRouteResolver>,
     route_cache: ShardedAdmissionCache<String, CachedRoute>,
-    service_router: Arc<ServiceRouter>,
+    pub(crate) service_router: Arc<ServiceRouter>,
     service_roll_cursor: AtomicU64,
     resuming: ConcurrentHashMap<String, Arc<ResumingEntry>>,
     pub(crate) stats: EdgeProxyStats,
     release_id: String,
+    ephemeral_resume_secret: String,
     /// Authoritative packed lock-free graceful-drain barrier
     /// (`mabox_core::fsm::tunnel::DrainBarrierFsm`).
     drain_barrier: AtomicU64,
     drain_notify: Notify,
+    drain_tx: watch::Sender<bool>,
 }
 
 impl EdgeProxyState {
@@ -1067,6 +1146,28 @@ impl EdgeProxyState {
         mabox_core::fsm::tunnel::DrainBarrierState::from_packed(
             self.drain_barrier.load(Ordering::Acquire),
         )
+    }
+
+    pub(crate) fn is_draining(&self) -> bool {
+        self.drain_snapshot().draining
+    }
+
+    pub(crate) fn subscribe_drain(&self) -> watch::Receiver<bool> {
+        self.drain_tx.subscribe()
+    }
+
+    pub(crate) fn effective_resume_signing_secret(&self) -> &str {
+        self.config
+            .preview_signing_secret
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.config
+                    .control_api_token
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or(self.ephemeral_resume_secret.as_str())
     }
 
     fn step_drain_barrier(
@@ -1085,6 +1186,9 @@ impl EdgeProxyState {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
+                    if !current.draining && next.draining {
+                        let _ = self.drain_tx.send(true);
+                    }
                     if effect == Some(mabox_core::fsm::tunnel::DrainBarrierEffect::NotifyActiveZero)
                     {
                         self.drain_notify.notify_waiters();
@@ -1095,6 +1199,16 @@ impl EdgeProxyState {
             }
         }
     }
+}
+
+fn generate_ephemeral_resume_secret() -> String {
+    let mut raw = [0_u8; 32];
+    let _ = openssl::rand::rand_bytes(&mut raw);
+    let mut out = String::with_capacity(64);
+    for b in raw {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 struct ActiveStreamGuard {
@@ -1264,6 +1378,7 @@ impl EdgeProxyHandle {
 
         let route_cache_capacity = config.route_cache_capacity.max(1);
         let route_cache_ttl = config.route_cache_ttl;
+        let (drain_tx, _drain_rx) = watch::channel(false);
         let state = Arc::new(EdgeProxyState {
             config,
             tunnels: Arc::new(EdgeTunnelRegistry::new()),
@@ -1277,10 +1392,12 @@ impl EdgeProxyHandle {
             resuming: ConcurrentHashMap::new(),
             stats: EdgeProxyStats::default(),
             release_id,
+            ephemeral_resume_secret: generate_ephemeral_resume_secret(),
             drain_barrier: AtomicU64::new(
                 mabox_core::fsm::tunnel::DrainBarrierState::new().to_packed(),
             ),
             drain_notify: Notify::new(),
+            drain_tx,
         });
         let (public_stop_tx, mut public_shutdown) = watch::channel(false);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1468,6 +1585,12 @@ impl EdgeProxyHandle {
         self.state.drain_snapshot().active
     }
 
+    /// Returns the live count of client sockets currently parked in proxy memory.
+    #[must_use]
+    pub fn parked_connections(&self) -> u64 {
+        self.state.stats.parked_connections.load(Ordering::Acquire)
+    }
+
     /// Transitions `/readyz` immediately to `503 Service Unavailable` while
     /// keeping `/healthz` healthy and existing streams/tunnels alive (ADR-012).
     pub fn begin_drain(&self) {
@@ -1592,8 +1715,14 @@ async fn handle_public_connection(
 ) {
     state.stats.requests_total.fetch_add(1, Ordering::Relaxed);
 
-    let Ok(Some((head_bytes, leftover))) = read_http_head(&mut client).await else {
-        return;
+    let (head_bytes, leftover) = match read_initial_protocol_or_http_head(&mut client).await {
+        Ok(Some(InitialPublicConnection::Http(head, leftover))) => (head, leftover),
+        Ok(Some(InitialPublicConnection::Postgres(prefix))) => {
+            let _stream_guard = ActiveStreamGuard::enter(&state);
+            handle_direct_postgres_connection(client, &prefix, state).await;
+            return;
+        }
+        Ok(None) | Err(()) => return,
     };
 
     let mut headers_storage = [httparse::EMPTY_HEADER; MAX_INGRESS_HEADERS];
@@ -1918,19 +2047,52 @@ async fn handle_public_connection(
     }
 
     // Resolve active worker route (with coalesced Auto-Resume if Paused) and open MuxStream.
-    let mut mux_stream =
-        match open_sandbox_stream_with_reroute(&state, &target, verified_tenant.as_deref()).await {
-            Ok(stream) => stream,
-            Err((status, reason, msg)) => {
-                let _ = send_simple_response(&mut client, status, reason, &msg).await;
-                return;
-            }
-        };
+    let (mut mux_stream, resolved_route) = match open_sandbox_stream_with_route_info(
+        &state,
+        &target,
+        verified_tenant.as_deref(),
+    )
+    .await
+    {
+        Ok(opened) => opened,
+        Err((status, reason, msg)) => {
+            let _ = send_simple_response(&mut client, status, reason, &msg).await;
+            return;
+        }
+    };
 
     if is_connect {
         state.stats.connect_tunnels.fetch_add(1, Ordering::Relaxed);
         let ok = b"HTTP/1.1 200 Connection Established\r\nX-Robots-Tag: noindex, nofollow\r\n\r\n";
         if client.write_all(ok).await.is_err() || client.flush().await.is_err() {
+            return;
+        }
+        if resolved_route.connection_parking.mode == mabox_core::ConnectionParkingMode::Postgres {
+            let Ok((startup, pg_leftover)) =
+                crate::parking::read_pg_client_startup(&mut client, &leftover, HEADER_READ_TIMEOUT)
+                    .await
+            else {
+                return;
+            };
+            let attached = crate::parking::AttachedUpstream {
+                stream: mux_stream,
+                sandbox_id: resolved_route.sandbox.clone(),
+                _lease: None,
+            };
+            let route_target = crate::parking::ParkingRouteTarget::Sandbox {
+                tenant: resolved_route.tenant.clone(),
+                target,
+            };
+            crate::parking::serve_parked_postgres(
+                &mut client,
+                attached,
+                route_target,
+                &state,
+                &resolved_route.connection_parking,
+                startup,
+                &pg_leftover,
+            )
+            .await;
             return;
         }
         if !leftover.is_empty() && mux_stream.write_all(&leftover).await.is_err() {
@@ -1966,6 +2128,32 @@ async fn handle_public_connection(
         peer_addr,
         is_websocket_upgrade,
     );
+
+    if is_websocket_upgrade
+        && resolved_route.connection_parking.mode
+            == mabox_core::ConnectionParkingMode::WebsocketHibernation
+    {
+        let attached = crate::parking::AttachedUpstream {
+            stream: mux_stream,
+            sandbox_id: resolved_route.sandbox.clone(),
+            _lease: None,
+        };
+        let route_target = crate::parking::ParkingRouteTarget::Sandbox {
+            tenant: resolved_route.tenant.clone(),
+            target,
+        };
+        crate::parking::serve_hibernating_websocket(
+            &mut client,
+            attached,
+            route_target,
+            &state,
+            &resolved_route.connection_parking,
+            &rewritten_head,
+            &leftover,
+        )
+        .await;
+        return;
+    }
 
     if mux_stream.write_all(&rewritten_head).await.is_err() {
         let _ =
@@ -2090,7 +2278,7 @@ async fn handle_service_http_request(
         Duration::from_millis(revision.cold_start_timeout_ms.clamp(250, 15_000));
     let deadline = Instant::now() + cold_start_budget;
 
-    let (mut mux_stream, _chosen_replica, _lease) = loop {
+    let (mut mux_stream, chosen_replica, lease) = loop {
         let max_attempts = revision.replicas.len().max(1);
         match state
             .service_router
@@ -2186,6 +2374,41 @@ async fn handle_service_http_request(
     let _ = write!(head, "X-Mabox-Service: {}\r\n", route.service_id);
     let _ = write!(head, "X-Mabox-Revision: {}\r\n", revision.revision_id);
     head.extend_from_slice(b"\r\n");
+
+    if ctx.is_websocket_upgrade
+        && revision.connection_parking.mode
+            == mabox_core::ConnectionParkingMode::WebsocketHibernation
+    {
+        state
+            .stats
+            .websocket_upgrades
+            .fetch_add(1, Ordering::Relaxed);
+        let parking_cfg = revision.connection_parking.clone();
+        let attached = crate::parking::AttachedUpstream {
+            stream: mux_stream,
+            sandbox_id: chosen_replica.sandbox_id.clone(),
+            _lease: Some(lease),
+        };
+        let route_target = crate::parking::ParkingRouteTarget::Service {
+            tenant: route.tenant.clone(),
+            service_id: route.service_id.clone(),
+            revision_id: revision.revision_id.clone(),
+            host: ctx.host.to_owned(),
+            revision,
+            last_sandbox_id: chosen_replica.sandbox_id,
+        };
+        crate::parking::serve_hibernating_websocket(
+            client,
+            attached,
+            route_target,
+            state,
+            &parking_cfg,
+            &head,
+            ctx.leftover,
+        )
+        .await;
+        return true;
+    }
 
     if mux_stream.write_all(&head).await.is_err() {
         let _ =
@@ -2501,11 +2724,21 @@ pub(crate) async fn open_agent_stream_with_reroute(
     ))
 }
 
-async fn open_sandbox_stream_with_reroute(
+pub(crate) async fn open_sandbox_stream_with_reroute(
     state: &EdgeProxyState,
     target: &ParsedIngressTarget,
     expected_tenant: Option<&str>,
 ) -> Result<MuxStream, (u16, &'static str, String)> {
+    open_sandbox_stream_with_route_info(state, target, expected_tenant)
+        .await
+        .map(|(stream, _)| stream)
+}
+
+async fn open_sandbox_stream_with_route_info(
+    state: &EdgeProxyState,
+    target: &ParsedIngressTarget,
+    expected_tenant: Option<&str>,
+) -> Result<(MuxStream, SandboxRouteInfo), (u16, &'static str, String)> {
     for attempt in 0..2 {
         let force_refresh = attempt > 0;
         let route = resolve_active_route(state, &target.sandbox_id, force_refresh).await?;
@@ -2543,7 +2776,7 @@ async fn open_sandbox_stream_with_reroute(
             .open_sandbox_stream(node_id, &route.sandbox, target.guest_port)
             .await
         {
-            Ok(stream) => return Ok(stream),
+            Ok(stream) => return Ok((stream, route)),
             Err(err) if attempt == 0 => {
                 // Route may be stale right after a Wave 7 hot migration; evict cache and retry once.
                 state.route_cache.remove(&target.sandbox_id);
@@ -3029,7 +3262,14 @@ fn strip_cookie(raw_cookie: &str, name: &str) -> Option<String> {
     }
 }
 
-async fn read_http_head(stream: &mut TcpStream) -> Result<Option<(Vec<u8>, Vec<u8>)>, ()> {
+enum InitialPublicConnection {
+    Http(Vec<u8>, Vec<u8>),
+    Postgres(Vec<u8>),
+}
+
+async fn read_initial_protocol_or_http_head(
+    stream: &mut TcpStream,
+) -> Result<Option<InitialPublicConnection>, ()> {
     let mut buf = BytesMut::with_capacity(2048);
     let mut chunk = [0_u8; 2048];
     loop {
@@ -3039,15 +3279,269 @@ async fn read_http_head(stream: &mut TcpStream) -> Result<Option<(Vec<u8>, Vec<u
             _ => return Err(()),
         };
         buf.extend_from_slice(&chunk[..n]);
+        if buf.len() >= 8 && crate::parking::is_postgres_preamble(&buf[..8]) {
+            return Ok(Some(InitialPublicConnection::Postgres(buf.to_vec())));
+        }
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             let head = buf[..pos + 4].to_vec();
             let leftover = buf[pos + 4..].to_vec();
-            return Ok(Some((head, leftover)));
+            return Ok(Some(InitialPublicConnection::Http(head, leftover)));
         }
         if buf.len() > MAX_INGRESS_HEADER_BYTES {
             return Err(());
         }
     }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn handle_direct_postgres_connection(
+    mut client: TcpStream,
+    prefix: &[u8],
+    state: Arc<EdgeProxyState>,
+) {
+    let Ok((startup, leftover)) =
+        crate::parking::read_pg_client_startup(&mut client, prefix, HEADER_READ_TIMEOUT).await
+    else {
+        return;
+    };
+    let Some((target_name, clean_startup)) = startup.extract_route_target() else {
+        let _ = client
+            .write_all(&crate::parking::encode_pg_error_response(
+                "08004",
+                "missing PostgreSQL route target (set user=<user>@<host> or options='endpoint=<sandbox>')",
+            ))
+            .await;
+        return;
+    };
+
+    // 1. Try ADR-014 Service route first when target_name looks like a domain.
+    if target_name.contains('.') {
+        let route = if let Some(cached) = state.service_router.get_cached_route(&target_name) {
+            Some(cached)
+        } else {
+            match state.resolver.lookup_service_route(&target_name).await {
+                Ok(Some(fetched)) => {
+                    state.service_router.put_route(fetched.clone());
+                    Some(Arc::new(fetched))
+                }
+                _ => None,
+            }
+        };
+        if let Some(svc_route) = route {
+            if svc_route.pool != state.config.pool {
+                let _ = client
+                    .write_all(&crate::parking::encode_pg_error_response(
+                        "08004",
+                        "service pool does not match this edge proxy pool",
+                    ))
+                    .await;
+                return;
+            }
+            if !matches!(
+                mabox_core::fsm::service::parse_service_auth_mode(&svc_route.auth_mode),
+                Some(mabox_core::fsm::service::PureServiceAuthMode::Public)
+            ) {
+                state.stats.auth_rejections.fetch_add(1, Ordering::Relaxed);
+                let _ = client
+                    .write_all(&crate::parking::encode_pg_error_response(
+                        "28P01",
+                        "direct PostgreSQL ingress requires public service auth_mode or HTTP CONNECT auth",
+                    ))
+                    .await;
+                return;
+            }
+            let roll =
+                u8::try_from(state.service_roll_cursor.fetch_add(1, Ordering::Relaxed) % 100)
+                    .unwrap_or(0);
+            let Some(revision_id) = select_revision_by_weight(&svc_route.traffic, roll) else {
+                let _ = client
+                    .write_all(&crate::parking::encode_pg_error_response(
+                        "57P03",
+                        "service has no active traffic targets",
+                    ))
+                    .await;
+                return;
+            };
+            let Some(mut revision) = svc_route.revision(revision_id).cloned() else {
+                return;
+            };
+            if revision.connection_parking.mode != mabox_core::ConnectionParkingMode::Postgres {
+                let _ = client
+                    .write_all(&crate::parking::encode_pg_error_response(
+                        "0A000",
+                        "PostgreSQL connection parking is not enabled on this service revision",
+                    ))
+                    .await;
+                return;
+            }
+            let edge_id = state
+                .config
+                .registration
+                .as_ref()
+                .map_or("edge-local", |r| r.edge_id.as_str());
+            let cold_start_budget =
+                Duration::from_millis(revision.cold_start_timeout_ms.clamp(250, 15_000));
+            let deadline = Instant::now() + cold_start_budget;
+            let (mux_stream, chosen, lease) = loop {
+                let max_attempts = revision.replicas.len().max(1);
+                match state
+                    .service_router
+                    .open_service_stream_with_retry(
+                        &state.tunnels,
+                        &svc_route.tenant,
+                        &revision,
+                        1,
+                        max_attempts,
+                    )
+                    .await
+                {
+                    Ok(opened) => break opened,
+                    Err(err) => {
+                        if Instant::now() >= deadline {
+                            let _ = client
+                                .write_all(&crate::parking::encode_pg_error_response(
+                                    "57P03",
+                                    &format!("database replica unavailable: {err}"),
+                                ))
+                                .await;
+                            return;
+                        }
+                        state
+                            .stats
+                            .auto_resume_triggers
+                            .fetch_add(1, Ordering::Relaxed);
+                        let _ = state
+                            .resolver
+                            .report_service_scale_demand(
+                                &svc_route.tenant,
+                                &svc_route.service_id,
+                                edge_id,
+                                &revision.revision_id,
+                                0,
+                                1,
+                            )
+                            .await;
+                        tokio::time::sleep(AUTO_RESUME_POLL_INTERVAL).await;
+                        state.service_router.invalidate_host(&target_name);
+                        if let Ok(Some(refreshed)) =
+                            state.resolver.lookup_service_route(&target_name).await
+                        {
+                            state.service_router.put_route(refreshed.clone());
+                            if let Some(updated_rev) = refreshed.revision(revision_id) {
+                                revision = updated_rev.clone();
+                            }
+                        }
+                    }
+                }
+            };
+            let parking_cfg = revision.connection_parking.clone();
+            let attached = crate::parking::AttachedUpstream {
+                stream: mux_stream,
+                sandbox_id: chosen.sandbox_id.clone(),
+                _lease: Some(lease),
+            };
+            let route_target = crate::parking::ParkingRouteTarget::Service {
+                tenant: svc_route.tenant.clone(),
+                service_id: svc_route.service_id.clone(),
+                revision_id: revision.revision_id.clone(),
+                host: target_name,
+                revision,
+                last_sandbox_id: chosen.sandbox_id,
+            };
+            crate::parking::serve_parked_postgres(
+                &mut client,
+                attached,
+                route_target,
+                &state,
+                &parking_cfg,
+                clean_startup,
+                &leftover,
+            )
+            .await;
+            return;
+        }
+    }
+
+    // 2. Direct sandbox PostgreSQL route (default port 5432, fail-closed if auth required
+    //    or if connection_parking.mode != Postgres).
+    if !is_valid_sandbox_id(&target_name) {
+        let _ = client
+            .write_all(&crate::parking::encode_pg_error_response(
+                "08004",
+                "invalid PostgreSQL sandbox target",
+            ))
+            .await;
+        return;
+    }
+    let pg_port = 5432_u16;
+    if state.config.blocked_ports.contains(&pg_port) {
+        let _ = client
+            .write_all(&crate::parking::encode_pg_error_response(
+                "08004",
+                "target PostgreSQL port is blocked",
+            ))
+            .await;
+        return;
+    }
+    if state
+        .config
+        .preview_signing_secret
+        .as_deref()
+        .is_some_and(|s| !s.is_empty())
+        && !state.config.public_ports.contains(&pg_port)
+    {
+        state.stats.auth_rejections.fetch_add(1, Ordering::Relaxed);
+        let _ = client
+            .write_all(&crate::parking::encode_pg_error_response(
+                "28P01",
+                "direct PostgreSQL ingress requires port 5432 in public_ports or HTTP CONNECT auth",
+            ))
+            .await;
+        return;
+    }
+    let target = ParsedIngressTarget {
+        sandbox_id: target_name,
+        guest_port: pg_port,
+        pool_hint: None,
+    };
+    let (mux_stream, resolved_route) =
+        match open_sandbox_stream_with_route_info(&state, &target, None).await {
+            Ok(opened) => opened,
+            Err((_, _, msg)) => {
+                let _ = client
+                    .write_all(&crate::parking::encode_pg_error_response("57P03", &msg))
+                    .await;
+                return;
+            }
+        };
+    if resolved_route.connection_parking.mode != mabox_core::ConnectionParkingMode::Postgres {
+        let _ = client
+            .write_all(&crate::parking::encode_pg_error_response(
+                "0A000",
+                "PostgreSQL connection parking is not enabled on this sandbox",
+            ))
+            .await;
+        return;
+    }
+    let attached = crate::parking::AttachedUpstream {
+        stream: mux_stream,
+        sandbox_id: resolved_route.sandbox.clone(),
+        _lease: None,
+    };
+    let route_target = crate::parking::ParkingRouteTarget::Sandbox {
+        tenant: resolved_route.tenant.clone(),
+        target,
+    };
+    crate::parking::serve_parked_postgres(
+        &mut client,
+        attached,
+        route_target,
+        &state,
+        &resolved_route.connection_parking,
+        clean_startup,
+        &leftover,
+    )
+    .await;
 }
 
 pub(crate) async fn send_simple_response(
@@ -3269,6 +3763,7 @@ mod tests {
             revision: 6,
             runtime_generation: 1,
             fence_token: 1,
+            connection_parking: mabox_core::ConnectionParkingConfig::default(),
         };
         resolver
             .trigger_resume(&assigned)
@@ -3352,12 +3847,14 @@ mod tests {
                 revision: 4,
                 runtime_generation: 1,
                 fence_token: 1,
+                connection_parking: mabox_core::ConnectionParkingConfig::default(),
             }),
             lookups: AtomicU64::new(0),
             resume_calls: AtomicU64::new(0),
             resume_seen_revision: AtomicU64::new(0),
         });
 
+        let (drain_tx, _drain_rx) = watch::channel(false);
         let state = Arc::new(EdgeProxyState {
             config: EdgeProxyConfig {
                 pool: "gcp-us".to_owned(),
@@ -3373,10 +3870,12 @@ mod tests {
             resuming: ConcurrentHashMap::new(),
             stats: EdgeProxyStats::default(),
             release_id: String::new(),
+            ephemeral_resume_secret: "test-ephemeral-secret".to_owned(),
             drain_barrier: AtomicU64::new(
                 mabox_core::fsm::tunnel::DrainBarrierState::new().to_packed(),
             ),
             drain_notify: Notify::new(),
+            drain_tx,
         });
 
         // Fire 6 concurrent callers while the sandbox is mid-pause.
@@ -3719,6 +4218,7 @@ mod tests {
                         revision: 1,
                         runtime_generation: 1,
                         fence_token: 1,
+                        connection_parking: mabox_core::ConnectionParkingConfig::default(),
                     }))
                 })
             }
@@ -3734,6 +4234,7 @@ mod tests {
         let resolver = Arc::new(CountingResolver {
             lookups: AtomicU64::new(0),
         });
+        let (drain_tx, _drain_rx) = watch::channel(false);
         let state = Arc::new(EdgeProxyState {
             config: EdgeProxyConfig {
                 route_cache_ttl: Duration::from_secs(30),
@@ -3748,10 +4249,12 @@ mod tests {
             resuming: ConcurrentHashMap::new(),
             stats: EdgeProxyStats::default(),
             release_id: String::new(),
+            ephemeral_resume_secret: "test-ephemeral-secret".to_owned(),
             drain_barrier: AtomicU64::new(
                 mabox_core::fsm::tunnel::DrainBarrierState::new().to_packed(),
             ),
             drain_notify: Notify::new(),
+            drain_tx,
         });
 
         // Seed 4 hot sandboxes + padding entries so hot keys leave the admission
@@ -3911,6 +4414,7 @@ mod tests {
                             max_replicas: 4,
                             cold_start_timeout_ms: 3_000,
                             request_timeout_ms: 5_000,
+                            connection_parking: mabox_core::ConnectionParkingConfig::default(),
                             replicas,
                         }],
                     }))
@@ -4036,10 +4540,12 @@ mod tests {
             resuming: ConcurrentHashMap::new(),
             stats: EdgeProxyStats::default(),
             release_id: String::new(),
+            ephemeral_resume_secret: "test-ephemeral-secret".to_owned(),
             drain_barrier: AtomicU64::new(
                 mabox_core::fsm::tunnel::DrainBarrierState::new().to_packed(),
             ),
             drain_notify: Notify::new(),
+            drain_tx: watch::channel(false).0,
         };
         let make_route = |auth_mode: &str| ServiceRouteInfo {
             tenant: "acme".to_owned(),
@@ -4198,6 +4704,7 @@ mod tests {
                         revision: 1,
                         runtime_generation: 1,
                         fence_token: 1,
+                        connection_parking: mabox_core::ConnectionParkingConfig::default(),
                     }))
                 })
             }
@@ -4216,6 +4723,7 @@ mod tests {
         }
 
         let started = Arc::new(Notify::new());
+        let (drain_tx, _drain_rx) = watch::channel(false);
         let state = Arc::new(EdgeProxyState {
             config: EdgeProxyConfig {
                 auto_resume_timeout: Duration::from_secs(5),
@@ -4231,10 +4739,12 @@ mod tests {
             resuming: ConcurrentHashMap::new(),
             stats: EdgeProxyStats::default(),
             release_id: String::new(),
+            ephemeral_resume_secret: "test-ephemeral-secret".to_owned(),
             drain_barrier: AtomicU64::new(
                 mabox_core::fsm::tunnel::DrainBarrierState::new().to_packed(),
             ),
             drain_notify: Notify::new(),
+            drain_tx,
         });
 
         let route = SandboxRouteInfo {
@@ -4247,6 +4757,7 @@ mod tests {
             revision: 1,
             runtime_generation: 1,
             fence_token: 1,
+            connection_parking: mabox_core::ConnectionParkingConfig::default(),
         };
 
         let st_leader = Arc::clone(&state);
@@ -4334,6 +4845,7 @@ mod tests {
                         revision: 3,
                         runtime_generation: 1,
                         fence_token: 42,
+                        connection_parking: mabox_core::ConnectionParkingConfig::default(),
                     }))
                 })
             }
@@ -4346,6 +4858,7 @@ mod tests {
             }
         }
 
+        let (drain_tx, _drain_rx) = watch::channel(false);
         let state = Arc::new(EdgeProxyState {
             config: EdgeProxyConfig::default(),
             tunnels: Arc::new(EdgeTunnelRegistry::new()),
@@ -4356,10 +4869,12 @@ mod tests {
             resuming: ConcurrentHashMap::new(),
             stats: EdgeProxyStats::default(),
             release_id: String::new(),
+            ephemeral_resume_secret: "test-ephemeral-secret".to_owned(),
             drain_barrier: AtomicU64::new(
                 mabox_core::fsm::tunnel::DrainBarrierState::new().to_packed(),
             ),
             drain_notify: Notify::new(),
+            drain_tx,
         });
 
         let seen_fence = Arc::new(AtomicU64::new(0));

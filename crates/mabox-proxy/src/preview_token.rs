@@ -88,6 +88,21 @@ impl PreviewTokenClaims {
     }
 }
 
+/// Signed claims attached via `X-Mabox-Resume-Session` (or configured custom
+/// header) when `mabox-edge-proxy` re-attaches a hibernated WebSocket to a
+/// resumed backend sandbox.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WsResumeSessionClaims {
+    pub tenant: String,
+    pub sandbox: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_id: Option<String>,
+    pub session_id: String,
+    #[serde(default)]
+    pub wake_seq: u64,
+    pub exp_unix_s: u64,
+}
+
 /// Errors produced while signing or verifying a preview or agent token.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PreviewTokenError {
@@ -205,6 +220,74 @@ pub fn verify_agent_token(
         && claims.pool != pool
     {
         return Err(PreviewTokenError::PoolMismatch);
+    }
+    Ok(claims)
+}
+
+/// Signs [`WsResumeSessionClaims`] into a compact HMAC-SHA256 session resume token:
+/// `v1.<base64url(json)>.<hex(hmac_sha256)>`.
+///
+/// # Errors
+///
+/// Returns [`PreviewTokenError`] when serialization or HMAC signing fails.
+pub fn sign_ws_resume_token(
+    secret: &str,
+    claims: &WsResumeSessionClaims,
+) -> Result<String, PreviewTokenError> {
+    if secret.is_empty() {
+        return Err(PreviewTokenError::Crypto(
+            "resume signing secret must not be empty".to_owned(),
+        ));
+    }
+    let payload_json =
+        serde_json::to_vec(claims).map_err(|err| PreviewTokenError::Crypto(err.to_string()))?;
+    let payload_b64 = base64url_encode(&payload_json);
+    let signing_input = format!("{TOKEN_VERSION_PREFIX}.{payload_b64}");
+    let mac = hmac_sha256(secret.as_bytes(), signing_input.as_bytes())?;
+    Ok(format!("{signing_input}.{}", hex_encode(&mac)))
+}
+
+/// Verifies an HMAC-SHA256 signed WebSocket session resume token against `secret`,
+/// `expected_sandbox`, and `now_unix_s`.
+///
+/// # Errors
+///
+/// Returns [`PreviewTokenError`] when format, signature, expiry, or sandbox
+/// binding validation fails.
+pub fn verify_ws_resume_token(
+    secret: &str,
+    token: &str,
+    expected_sandbox: &str,
+    now_unix_s: u64,
+) -> Result<WsResumeSessionClaims, PreviewTokenError> {
+    if secret.is_empty() {
+        return Err(PreviewTokenError::Crypto(
+            "resume signing secret must not be empty".to_owned(),
+        ));
+    }
+    let mut parts = token.trim().split('.');
+    let version = parts.next().ok_or(PreviewTokenError::InvalidFormat)?;
+    let payload_b64 = parts.next().ok_or(PreviewTokenError::InvalidFormat)?;
+    let sig_hex = parts.next().ok_or(PreviewTokenError::InvalidFormat)?;
+    if version != TOKEN_VERSION_PREFIX || parts.next().is_some() {
+        return Err(PreviewTokenError::InvalidFormat);
+    }
+
+    let provided_sig = hex_decode(sig_hex).ok_or(PreviewTokenError::InvalidFormat)?;
+    let signing_input = format!("{version}.{payload_b64}");
+    let expected_sig = hmac_sha256(secret.as_bytes(), signing_input.as_bytes())?;
+    if provided_sig.len() != expected_sig.len() || !memcmp::eq(&provided_sig, &expected_sig) {
+        return Err(PreviewTokenError::InvalidSignature);
+    }
+
+    let payload_bytes = base64url_decode(payload_b64).ok_or(PreviewTokenError::InvalidFormat)?;
+    let claims: WsResumeSessionClaims =
+        serde_json::from_slice(&payload_bytes).map_err(|_| PreviewTokenError::InvalidFormat)?;
+    if now_unix_s > claims.exp_unix_s {
+        return Err(PreviewTokenError::Expired);
+    }
+    if !expected_sandbox.is_empty() && claims.sandbox != expected_sandbox {
+        return Err(PreviewTokenError::SandboxMismatch);
     }
     Ok(claims)
 }
@@ -533,6 +616,36 @@ mod tests {
                 1_500
             ),
             Err(PreviewTokenError::PoolMismatch)
+        );
+    }
+
+    #[test]
+    fn ws_resume_token_round_trips_and_enforces_signature_sandbox_and_expiry() {
+        let secret = "ws-resume-hmac-secret-2026";
+        let claims = WsResumeSessionClaims {
+            tenant: "acme".to_owned(),
+            sandbox: "sb-ws-1".to_owned(),
+            service_id: Some("ide-ws".to_owned()),
+            session_id: "sess-123".to_owned(),
+            wake_seq: 1,
+            exp_unix_s: 2_000,
+        };
+        let token = sign_ws_resume_token(secret, &claims).expect("sign resume");
+        assert_eq!(
+            verify_ws_resume_token(secret, &token, "sb-ws-1", 1_500).expect("verify"),
+            claims
+        );
+        assert_eq!(
+            verify_ws_resume_token("wrong", &token, "sb-ws-1", 1_500),
+            Err(PreviewTokenError::InvalidSignature)
+        );
+        assert_eq!(
+            verify_ws_resume_token(secret, &token, "sb-other", 1_500),
+            Err(PreviewTokenError::SandboxMismatch)
+        );
+        assert_eq!(
+            verify_ws_resume_token(secret, &token, "sb-ws-1", 2_001),
+            Err(PreviewTokenError::Expired)
         );
     }
 }

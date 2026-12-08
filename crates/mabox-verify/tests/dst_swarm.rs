@@ -53,7 +53,9 @@ use mabox_core::fsm::shim::{
 use mabox_core::fsm::tunnel::{
     DrainBarrierEvent, DrainBarrierFsm, DrainBarrierState, EdgeOpenPhase, EdgeStreamOpenEvent,
     EdgeStreamOpenFsm, EdgeStreamOpenState, MuxStreamFlowEvent, MuxStreamFlowFsm,
-    MuxStreamFlowState, TunnelReplicaEvent, TunnelReplicaFsm, TunnelReplicaState,
+    MuxStreamFlowState, PgParkingEvent, PgParkingFsm, PgParkingPhase, PgParkingState,
+    PgTxReadiness, TunnelReplicaEvent, TunnelReplicaFsm, TunnelReplicaState, WsParkingEvent,
+    WsParkingFsm, WsParkingPhase, WsParkingState,
 };
 use mabox_core::fsm::ublk_uffd::{
     UblkGraphLeaseEvent, UblkGraphLeaseFsm, UblkGraphLeaseState, UffdFaultEvent, UffdFaultFsm,
@@ -269,12 +271,14 @@ fn run_swarm_seed(seed: u64, steps_per_seed: usize) {
     let mut ka_pool_state = TenantKeepAlivePoolState::<u8, u8>::new(2, 10);
     let mut mux_flow_state = MuxStreamFlowState::new(8, 16);
     let mut drain_barrier_state = DrainBarrierState::new();
+    let mut ws_parking_state = WsParkingState::new(16, true);
+    let mut pg_parking_state = PgParkingState::new(16, false);
 
     let mut next_stream_id = 1_u32;
 
     for step in 0..steps_per_seed {
-        // Choose which FSM domain to step on this tick (weighted across all 37 FSMs).
-        match rng.usize_range(34) {
+        // Choose which FSM domain to step on this tick (weighted across all core FSMs).
+        match rng.usize_range(36) {
             0 => {
                 // SandboxFsm
                 let tenant = u8::try_from(1 + rng.usize_range(2)).unwrap_or(1);
@@ -1402,7 +1406,7 @@ fn run_swarm_seed(seed: u64, steps_per_seed: usize) {
                     mux_flow_state = MuxStreamFlowState::new(8, 16);
                 }
             }
-            _ => {
+            33 => {
                 // DrainBarrierFsm
                 let prev = drain_barrier_state;
                 let ev = match rng.usize_range(3) {
@@ -1426,6 +1430,82 @@ fn run_swarm_seed(seed: u64, steps_per_seed: usize) {
                     if drain_barrier_state.is_drained() && rng.one_in(3) {
                         drain_barrier_state = DrainBarrierState::new();
                     }
+                }
+            }
+            34 => {
+                // WsParkingFsm
+                let ev = match rng.usize_range(12) {
+                    0 => WsParkingEvent::ClientDataFrame {
+                        raw_bytes: 4,
+                        fin: true,
+                    },
+                    1 => WsParkingEvent::ClientDataFrame {
+                        raw_bytes: 4,
+                        fin: false,
+                    },
+                    2 => WsParkingEvent::ClientDataFrame {
+                        raw_bytes: 32,
+                        fin: true,
+                    },
+                    3 => WsParkingEvent::ClientContinuation {
+                        raw_bytes: 4,
+                        fin: true,
+                    },
+                    4 => WsParkingEvent::ServerDataFrame { fin: false },
+                    5 => WsParkingEvent::ServerContinuation { fin: true },
+                    6 => WsParkingEvent::ClientPing { raw_bytes: 4 },
+                    7 => WsParkingEvent::IdleTimeoutElapsed,
+                    8 => WsParkingEvent::UpstreamReattached,
+                    9 => WsParkingEvent::WakeFailedOrTimeout,
+                    10 => WsParkingEvent::ClientClose,
+                    _ => WsParkingEvent::ClientDisconnect,
+                };
+                drive_step::<WsParkingFsm>(
+                    "WsParkingFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut ws_parking_state,
+                    &ev,
+                );
+                if ws_parking_state.phase == WsParkingPhase::Closed && rng.one_in(2) {
+                    ws_parking_state = WsParkingState::new(16, (rng.next_u64() & 1) == 0);
+                }
+            }
+            _ => {
+                // PgParkingFsm
+                let ev = match rng.usize_range(11) {
+                    0 => PgParkingEvent::BackendReadyForQuery(PgTxReadiness::IdleOutsideTx),
+                    1 => PgParkingEvent::BackendReadyForQuery(PgTxReadiness::InTransaction),
+                    2 => PgParkingEvent::BackendReadyForQuery(PgTxReadiness::FailedTransaction),
+                    3 => PgParkingEvent::FrontendQuery {
+                        raw_bytes: 6,
+                        marks_dirty: false,
+                    },
+                    4 => PgParkingEvent::FrontendQuery {
+                        raw_bytes: 32,
+                        marks_dirty: false,
+                    },
+                    5 => PgParkingEvent::FrontendParse {
+                        raw_bytes: 6,
+                        named_statement: (rng.next_u64() & 1) == 0,
+                    },
+                    6 => PgParkingEvent::IdleTimeoutElapsed,
+                    7 => PgParkingEvent::UpstreamReattached,
+                    8 => PgParkingEvent::WakeFailedOrTimeout,
+                    9 => PgParkingEvent::FrontendTerminate,
+                    _ => PgParkingEvent::ClientDisconnect,
+                };
+                drive_step::<PgParkingFsm>(
+                    "PgParkingFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut pg_parking_state,
+                    &ev,
+                );
+                if pg_parking_state.phase == PgParkingPhase::Closed && rng.one_in(2) {
+                    pg_parking_state = PgParkingState::new(16, (rng.next_u64() & 1) == 0);
                 }
             }
         }

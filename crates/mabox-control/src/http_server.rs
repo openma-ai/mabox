@@ -1057,6 +1057,11 @@ struct IngressRouteResponse {
     revision: u64,
     runtime_generation: u64,
     fence_token: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::ConnectionParkingConfig::is_default"
+    )]
+    connection_parking: crate::ConnectionParkingConfig,
 }
 
 impl IngressRouteResponse {
@@ -1091,6 +1096,7 @@ impl IngressRouteResponse {
             revision: sb.revision,
             runtime_generation: sb.runtime_generation,
             fence_token: sb.fence_token,
+            connection_parking: sb.policy.connection_parking.clone(),
         }
     }
 }
@@ -3914,6 +3920,9 @@ impl ControlServer {
             let mut policy = action.policy.clone();
             policy.pool = action.pool.clone();
             policy.isolation = action.isolation.clone();
+            if !action.connection_parking.is_disabled() {
+                policy.connection_parking = action.connection_parking.clone();
+            }
             policy
                 .labels
                 .insert("mabox.service_id".to_owned(), action.service_id.clone());
@@ -6110,6 +6119,17 @@ impl ControlServer {
         if method == "GET" && route_path == "/v1/ingress/service-route" {
             return self.handle_get_service_route(query, &principal);
         }
+        if method == "POST"
+            && let Some(sandbox_id) = route_path
+                .strip_prefix("/v1/ingress/route/")
+                .and_then(|rest| rest.strip_suffix("/activity"))
+            && !sandbox_id.is_empty()
+            && !sandbox_id.contains('/')
+        {
+            return self
+                .handle_ingress_wake_activity(sandbox_id, &principal)
+                .await;
+        }
         if method == "GET" && route_path == "/v1/services" {
             let tenant = match principal
                 .resolve_list_tenant(parse_query_string(query, "tenant").as_deref())
@@ -7845,6 +7865,8 @@ impl ControlServer {
             scaling: crate::ServiceScalingPolicy,
             #[serde(default)]
             health_check: crate::ServiceHealthCheck,
+            #[serde(default)]
+            connection_parking: crate::ConnectionParkingConfig,
         }
         const fn default_svc_port() -> u16 {
             crate::DEFAULT_SERVICE_PORT
@@ -7908,6 +7930,7 @@ impl ControlServer {
             policy: r.policy,
             scaling: r.scaling,
             health_check: r.health_check,
+            connection_parking: r.connection_parking,
             status: crate::ServiceRevisionStatus::Active,
             created_unix_ms: now,
         });
@@ -7983,6 +8006,8 @@ impl ControlServer {
             scaling: crate::ServiceScalingPolicy,
             #[serde(default)]
             health_check: crate::ServiceHealthCheck,
+            #[serde(default)]
+            connection_parking: crate::ConnectionParkingConfig,
         }
         const fn default_rev_port() -> u16 {
             crate::DEFAULT_SERVICE_PORT
@@ -8029,6 +8054,7 @@ impl ControlServer {
             policy: req.policy,
             scaling: req.scaling,
             health_check: req.health_check,
+            connection_parking: req.connection_parking,
             status: crate::ServiceRevisionStatus::Active,
             created_unix_ms: now,
         };
@@ -8177,6 +8203,41 @@ impl ControlServer {
             return HttpResponse::error(err.status_code(), err.message());
         }
         HttpResponse::json(200, &snapshot)
+    }
+
+    async fn handle_ingress_wake_activity(
+        &self,
+        sandbox_id: &str,
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        match self.repo.find_sandbox_by_id(sandbox_id).await {
+            Ok(Some(sb)) => {
+                if let Err(err) = principal.check_tenant_access(&sb.tenant) {
+                    return HttpResponse::error(err.status_code(), err.message());
+                }
+                let now = unix_now_ms();
+                if let Some(node_id) = sb.assigned_node.as_deref() {
+                    self.runtime.record_direct_activity(node_id, &sb.sandbox);
+                }
+                let _ = self.runtime.services.record_replica_activity(
+                    &sb.tenant,
+                    &sb.sandbox,
+                    0,
+                    1,
+                    now,
+                );
+                HttpResponse::json(
+                    200,
+                    serde_json::json!({
+                        "accepted": true,
+                        "sandbox": sb.sandbox,
+                        "observed": IngressRouteResponse::observed_label(sb.observed),
+                    }),
+                )
+            }
+            Ok(None) => HttpResponse::error(404, "sandbox not found"),
+            Err(error) => error_response(ControlError::Store(error)),
+        }
     }
 
     async fn handle_service_scale_demand(

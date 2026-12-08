@@ -5,6 +5,10 @@ pub mod fsm;
 pub mod isolation;
 pub mod stdio;
 
+pub use fsm::tunnel::{
+    ConnectionParkingConfig, ConnectionParkingMode, DEFAULT_IDLE_PARK_TIMEOUT_MS,
+    DEFAULT_MAX_WAKE_BUFFER_BYTES, DEFAULT_RESUME_SESSION_HEADER, MAX_ALLOWED_WAKE_BUFFER_BYTES,
+};
 pub use isolation::{
     IsolationClass, IsolationRequirement, IsolationUpgradePolicy, MAX_CPU_MILLICORES,
     MIN_CPU_MILLICORES, RuntimeCapability, default_micro_vm_capabilities, driver_version_satisfies,

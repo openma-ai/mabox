@@ -27,7 +27,7 @@
 //!   3. Fallback when `/dev/ublk-control` is absent -> atomic local cached copy
 //!      + O(1) local `FICLONE` reflink.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -47,11 +47,14 @@ use mabox_core::fsm::ublk_gen_roll::{
     UblkGenRollEvent, UblkGenRollFsm, UblkGenRollState,
 };
 use mabox_storage::{
-    BlobRef, CheckpointLocalCommit, DiskCloneMode, DiskCloneOutcome, DiskDeltaRef, LayerStore,
-    LazyChunkedRootfs, LazyMemoryStatsSnapshot, LiveCowSnapshotSource, ReflinkWritableCloneBackend,
-    RuntimeCompatFingerprint, StorageError, WritableCloneBackend, WritableCloneStrategy,
-    WritableLayerHandle, select_writable_clone_strategy,
+    BlobRef, CheckpointLocalCommit, DEFAULT_MEMORY_CHUNK_BYTES,
+    DEFAULT_ROOTFS_WORKING_SET_MAX_BYTES, DiskCloneMode, DiskCloneOutcome, DiskDeltaRef,
+    LayerStore, LazyChunkedRootfs, LazyMemoryStatsSnapshot, LiveCowSnapshotSource,
+    ReflinkWritableCloneBackend, RuntimeCompatFingerprint, StorageError, WorkingSetProfile,
+    WritableCloneBackend, WritableCloneStrategy, WritableLayerHandle,
+    select_writable_clone_strategy,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::linux_ublk::{LinuxUblkCowBackend, is_ublk_supported};
 
@@ -107,6 +110,156 @@ pub struct GenerationRollStats {
     pub background_throttle_sleeps: u64,
 }
 
+/// Default logical chunk granularity recorded by [`RootfsWorkingSetRecorder`] (256 KiB).
+pub const DEFAULT_ROOTFS_WORKING_SET_CHUNK_BYTES: u32 = DEFAULT_MEMORY_CHUNK_BYTES;
+
+/// Snapshot of unique accessed rootfs chunks captured by a
+/// [`RootfsWorkingSetRecorder`] in exact first-access order (Issue #92).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RootfsWorkingSetTrace {
+    /// Logical chunk granularity in bytes (typically 64 KiB or 256 KiB).
+    pub chunk_bytes: u32,
+    /// Unique accessed rootfs chunk indices in exact first-access order.
+    pub chunk_indices: Vec<u32>,
+    /// Total clean base-read operations observed while recording was active.
+    pub total_reads_observed: u64,
+    /// `true` when the recorder hit its configured working-set chunk cap.
+    pub budget_reached: bool,
+}
+
+#[derive(Default)]
+struct RootfsWorkingSetRecorderInner {
+    seen_chunks: HashSet<u32>,
+    chunk_indices: Vec<u32>,
+    total_reads_observed: u64,
+}
+
+/// Bounded-budget, first-access-ordered rootfs block-access recorder attached
+/// optionally to [`LazyCowRootfsDevice`] during Golden Snapshot probe windows.
+///
+/// Normal runtime restores leave `working_set_recorder = None`, incurring zero
+/// allocation, lock, or atomic overhead.
+pub struct RootfsWorkingSetRecorder {
+    chunk_bytes: u32,
+    max_chunks: usize,
+    stopped: AtomicBool,
+    budget_reached: AtomicBool,
+    inner: Mutex<RootfsWorkingSetRecorderInner>,
+}
+
+impl fmt::Debug for RootfsWorkingSetRecorder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RootfsWorkingSetRecorder")
+            .field("chunk_bytes", &self.chunk_bytes)
+            .field("max_chunks", &self.max_chunks)
+            .field("active", &self.is_active())
+            .field("budget_reached", &self.is_budget_reached())
+            .finish_non_exhaustive()
+    }
+}
+
+impl RootfsWorkingSetRecorder {
+    /// Creates a recorder bounded to `max_working_set_bytes` at `chunk_bytes`
+    /// granularity (e.g., 64 KiB or 256 KiB).
+    #[must_use]
+    pub fn new(max_working_set_bytes: u64, chunk_bytes: u32) -> Self {
+        let chunk_bytes = chunk_bytes.max(u32::try_from(COW_BLOCK_BYTES).unwrap_or(4096));
+        let max_chunks =
+            usize::try_from(max_working_set_bytes.div_ceil(u64::from(chunk_bytes))).unwrap_or(0);
+        Self {
+            chunk_bytes,
+            max_chunks,
+            stopped: AtomicBool::new(false),
+            budget_reached: AtomicBool::new(max_chunks == 0),
+            inner: Mutex::new(RootfsWorkingSetRecorderInner::default()),
+        }
+    }
+
+    /// Creates a recorder with default 16 MiB budget and 256 KiB chunk granularity.
+    #[must_use]
+    pub fn with_defaults() -> Self {
+        Self::new(
+            DEFAULT_ROOTFS_WORKING_SET_MAX_BYTES,
+            DEFAULT_ROOTFS_WORKING_SET_CHUNK_BYTES,
+        )
+    }
+
+    /// Records every chunk overlapping `[offset, offset + len)` in first-access order.
+    #[inline]
+    pub fn record_range(&self, offset: u64, len: u64) {
+        if len == 0
+            || self.stopped.load(Ordering::Acquire)
+            || self.budget_reached.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let Some(end) = offset.checked_add(len) else {
+            return;
+        };
+        let chunk_size = u64::from(self.chunk_bytes);
+        let first_chunk = offset / chunk_size;
+        let last_chunk = (end - 1) / chunk_size;
+
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.total_reads_observed = inner.total_reads_observed.saturating_add(1);
+        for chunk_u64 in first_chunk..=last_chunk {
+            if inner.chunk_indices.len() >= self.max_chunks {
+                self.budget_reached.store(true, Ordering::Release);
+                break;
+            }
+            if let Ok(ci) = u32::try_from(chunk_u64)
+                && inner.seen_chunks.insert(ci)
+            {
+                inner.chunk_indices.push(ci);
+                if inner.chunk_indices.len() >= self.max_chunks {
+                    self.budget_reached.store(true, Ordering::Release);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Stops recording further rootfs accesses immediately.
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` while recording has not been stopped.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        !self.stopped.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` once the configured chunk budget has been reached.
+    #[must_use]
+    pub fn is_budget_reached(&self) -> bool {
+        self.budget_reached.load(Ordering::Acquire)
+    }
+
+    /// Returns the configured chunk granularity in bytes.
+    #[must_use]
+    pub const fn chunk_bytes(&self) -> u32 {
+        self.chunk_bytes
+    }
+
+    /// Captures a point-in-time [`RootfsWorkingSetTrace`] preserving exact first-access order.
+    #[must_use]
+    pub fn snapshot(&self) -> RootfsWorkingSetTrace {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        RootfsWorkingSetTrace {
+            chunk_bytes: self.chunk_bytes,
+            chunk_indices: inner.chunk_indices.clone(),
+            total_reads_observed: inner.total_reads_observed,
+            budget_reached: self.budget_reached.load(Ordering::Acquire),
+        }
+    }
+}
 /// Abstract read-write block device consumed by the Linux `ublk` (`io_uring`)
 /// queue worker and cross-platform unit tests.
 pub trait CowBlockDevice: Send + Sync {
@@ -319,6 +472,62 @@ impl PosixBaseReadCache {
         })?;
         Ok(to_warm)
     }
+
+    /// Warms recorded hot rootfs chunks from `base_path` into this cache in
+    /// exact first-access order, bounded by `max_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if opening or reading `base_path` fails.
+    pub fn warm_working_set(
+        &self,
+        base_path: &Path,
+        chunk_bytes: u32,
+        hot_chunk_indices: &[u32],
+        max_bytes: usize,
+    ) -> io::Result<usize> {
+        if chunk_bytes == 0 || hot_chunk_indices.is_empty() || max_bytes == 0 {
+            return Ok(0);
+        }
+        let canonical = fs::canonicalize(base_path).unwrap_or_else(|_| base_path.to_path_buf());
+        let file = File::open(&canonical)?;
+        let logical_bytes = file.metadata()?.len();
+        if logical_bytes == 0 {
+            return Ok(0);
+        }
+        let file_id = format!("{}:{logical_bytes}", canonical.display());
+        let chunk_size = u64::from(chunk_bytes);
+        let budget = max_bytes.min(self.max_bytes);
+        let mut warmed = 0_usize;
+        let mut scratch = Vec::new();
+        for &ci in hot_chunk_indices {
+            if warmed >= budget {
+                break;
+            }
+            let Some(offset) = u64::from(ci).checked_mul(chunk_size) else {
+                continue;
+            };
+            if offset >= logical_bytes {
+                continue;
+            }
+            let chunk_len = usize::try_from((logical_bytes - offset).min(chunk_size))
+                .unwrap_or(0)
+                .min(budget.saturating_sub(warmed));
+            if chunk_len == 0 {
+                continue;
+            }
+            scratch.resize(chunk_len, 0);
+            self.read_exact_at(
+                &file_id,
+                logical_bytes,
+                offset,
+                &mut scratch[..chunk_len],
+                |off, dst| read_file_exact_at(&file, off, dst),
+            )?;
+            warmed = warmed.saturating_add(chunk_len);
+        }
+        Ok(warmed)
+    }
 }
 
 fn read_file_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
@@ -432,7 +641,7 @@ impl LocalPosixBase {
 }
 
 enum CowBaseSource {
-    LazyRemote(LazyChunkedRootfs),
+    LazyRemote(Box<LazyChunkedRootfs>),
     LocalPosix(LocalPosixBase),
 }
 
@@ -1239,6 +1448,9 @@ pub struct LazyCowRootfsDevice {
     read_bytes_from_base: AtomicU64,
     read_bytes_from_overlay: AtomicU64,
     written_bytes: AtomicU64,
+    /// Optional probe-time working-set chunk access recorder (`None` on normal
+    /// runtime restores for zero overhead).
+    working_set_recorder: Option<Arc<RootfsWorkingSetRecorder>>,
 }
 
 impl fmt::Debug for LazyCowRootfsDevice {
@@ -1285,7 +1497,11 @@ impl LazyCowRootfsDevice {
         overlay_path: impl Into<PathBuf>,
         config: GenerationRollConfig,
     ) -> io::Result<Self> {
-        Self::with_source_and_config(CowBaseSource::LazyRemote(base), overlay_path, config)
+        Self::with_source_and_config(
+            CowBaseSource::LazyRemote(Box::new(base)),
+            overlay_path,
+            config,
+        )
     }
 
     /// Creates a new sparse per-sandbox `CoW` overlay layered over any read-only
@@ -1436,6 +1652,7 @@ impl LazyCowRootfsDevice {
             read_bytes_from_base: AtomicU64::new(0),
             read_bytes_from_overlay: AtomicU64::new(0),
             written_bytes: AtomicU64::new(0),
+            working_set_recorder: None,
         })
     }
 
@@ -1686,6 +1903,20 @@ impl LazyCowRootfsDevice {
         }
     }
 
+    /// Attaches an optional probe-time [`RootfsWorkingSetRecorder`] to capture
+    /// accessed base rootfs chunks in exact first-access order.
+    #[must_use]
+    pub fn with_working_set_recorder(mut self, recorder: Arc<RootfsWorkingSetRecorder>) -> Self {
+        self.working_set_recorder = Some(recorder);
+        self
+    }
+
+    /// Returns the attached [`RootfsWorkingSetRecorder`], if recording is enabled.
+    #[must_use]
+    pub fn working_set_recorder(&self) -> Option<&Arc<RootfsWorkingSetRecorder>> {
+        self.working_set_recorder.as_ref()
+    }
+
     /// Returns the underlying shared [`LazyChunkedRootfs`] when backed by a
     /// remote chunked rootfs (`None` for local/POSIX-file `CoW` mode).
     #[must_use]
@@ -1706,11 +1937,50 @@ impl LazyCowRootfsDevice {
         }
     }
 
-    /// Triggers background ext4 metadata prefetch when backed by remote chunks
-    /// (no-op for local/POSIX-file `CoW` mode).
+    /// Triggers directed working-set replay prefetch when a
+    /// [`WorkingSetProfile`] is attached on the backing [`LazyChunkedRootfs`],
+    /// otherwise falls back to blind offset-`0` ext4 metadata prefetch (no-op
+    /// for local/POSIX-file `CoW` mode).
     pub fn prefetch_ext4_metadata(&self, budget_bytes: u64) {
         if let CowBaseSource::LazyRemote(lazy) = &self.shared.base {
             lazy.prefetch_ext4_metadata(budget_bytes);
+        }
+    }
+
+    /// Triggers directed working-set replay prefetch on a remote chunked base,
+    /// returning `true` when a [`WorkingSetProfile`] was used and `false` when
+    /// it fell back to blind offset-`0` prefetch (or local POSIX mode).
+    #[must_use]
+    pub fn prefetch_working_set(&self, budget_bytes: u64) -> bool {
+        if let CowBaseSource::LazyRemote(lazy) = &self.shared.base {
+            lazy.prefetch_working_set(budget_bytes)
+        } else {
+            false
+        }
+    }
+
+    /// Pre-warms a local POSIX base's shared [`PosixBaseReadCache`] using
+    /// recorded hot chunk indices from `profile` in exact first-access order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if reading the base file fails.
+    pub fn warm_local_working_set(
+        &self,
+        profile: &WorkingSetProfile,
+        max_bytes: usize,
+    ) -> io::Result<usize> {
+        if let CowBaseSource::LocalPosix(local) = &self.shared.base
+            && let Some(cache) = &local.read_cache
+        {
+            cache.warm_working_set(
+                &local.base_path,
+                profile.chunk_bytes,
+                &profile.hot_chunk_indices,
+                max_bytes,
+            )
+        } else {
+            Ok(0)
         }
     }
 
@@ -1973,6 +2243,9 @@ impl CowBlockDevice for LazyCowRootfsDevice {
                 self.read_bytes_from_overlay
                     .fetch_add(run_len as u64, Ordering::Relaxed);
             } else {
+                if let Some(recorder) = &self.working_set_recorder {
+                    recorder.record_range(run_offset, run_len as u64);
+                }
                 self.shared.base.read_exact_at(run_offset, dst)?;
                 self.read_bytes_from_base
                     .fetch_add(run_len as u64, Ordering::Relaxed);
@@ -2036,6 +2309,11 @@ impl CowBlockDevice for LazyCowRootfsDevice {
                 // fetch full 4 KiB from the newest sealed generation covering
                 // this block (or shared `base`), merge written slice, write full
                 // 4 KiB to active `gen_N`, then flip active dirty bit.
+                if sealed_source.is_none()
+                    && let Some(recorder) = &self.working_set_recorder
+                {
+                    recorder.record_range(block_start, block_len as u64);
+                }
                 let mut merged = [0_u8; COW_BLOCK_BYTES];
                 if let Some(sealed_file) = sealed_source {
                     sealed_file.read_exact_at(block_start, &mut merged[..block_len])?;
@@ -2127,6 +2405,9 @@ impl CowBlockDevice for LazyCowRootfsDevice {
                     let zeros = [0_u8; COW_BLOCK_BYTES];
                     active_file.write_all_at(cursor, &zeros[..take])?;
                 } else {
+                    if let Some(recorder) = &self.working_set_recorder {
+                        recorder.record_range(block_start, block_len as u64);
+                    }
                     let mut merged = [0_u8; COW_BLOCK_BYTES];
                     if let Some(sealed_file) = sealed_source {
                         sealed_file.read_exact_at(block_start, &mut merged[..block_len])?;
@@ -3180,6 +3461,70 @@ mod tests {
     }
 
     #[test]
+    fn rootfs_working_set_recorder_tracks_first_access_order_dedup_and_budget_64k_and_256k() {
+        let dir = TestDir::new("rootfs-ws-recorder");
+        let base_path = dir.path().join("base.ext4");
+        let mut base = vec![0_u8; 2 * 1024 * 1024]; // 2 MiB = 32 x 64 KiB = 8 x 256 KiB
+        for (idx, byte) in base.iter_mut().enumerate() {
+            *byte = u8::try_from((idx % 251) + 1).expect("u8");
+        }
+        fs::write(&base_path, &base).expect("write base");
+
+        // 1) Disabled mode (`working_set_recorder() == None`) has zero recorder state.
+        let dev_disabled =
+            LazyCowRootfsDevice::from_local_file(&base_path, dir.path().join("disabled.overlay"))
+                .expect("disabled dev");
+        assert!(dev_disabled.working_set_recorder().is_none());
+        let mut tmp = vec![0_u8; 4096];
+        dev_disabled.read_at(512 * 1024, &mut tmp).expect("read");
+        dev_disabled.remove_overlay_file();
+
+        // 2) 64 KiB granularity with 192 KiB (3-chunk) budget: deduplicated first-access order.
+        let rec_64k = Arc::new(super::RootfsWorkingSetRecorder::new(192 * 1024, 64 * 1024));
+        let dev_64k =
+            LazyCowRootfsDevice::from_local_file(&base_path, dir.path().join("rec64k.overlay"))
+                .expect("dev 64k")
+                .with_working_set_recorder(Arc::clone(&rec_64k));
+        // Read chunk 20, chunk 5, chunk 20 again (dedup), partial-block RMW in chunk 11,
+        // then chunk 3 (exceeds 3-chunk budget -> skipped!).
+        dev_64k
+            .read_at(20 * 64 * 1024 + 4096, &mut tmp)
+            .expect("r1");
+        dev_64k.read_at(5 * 64 * 1024, &mut tmp).expect("r2");
+        dev_64k.read_at(20 * 64 * 1024, &mut tmp).expect("r3");
+        dev_64k
+            .write_at(11 * 64 * 1024 + 512, b"rmw-touch")
+            .expect("rmw");
+        dev_64k.read_at(3 * 64 * 1024, &mut tmp).expect("r4");
+
+        let trace_64k = rec_64k.snapshot();
+        assert_eq!(trace_64k.chunk_bytes, 64 * 1024);
+        assert_eq!(trace_64k.chunk_indices, vec![20, 5, 11]);
+        assert!(trace_64k.budget_reached);
+        dev_64k.remove_overlay_file();
+
+        // 3) 256 KiB granularity + explicit `stop()` halts recording immediately.
+        let rec_256k = Arc::new(super::RootfsWorkingSetRecorder::new(
+            1024 * 1024,
+            256 * 1024,
+        ));
+        let dev_256k =
+            LazyCowRootfsDevice::from_local_file(&base_path, dir.path().join("rec256k.overlay"))
+                .expect("dev 256k")
+                .with_working_set_recorder(Arc::clone(&rec_256k));
+        dev_256k.read_at(6 * 256 * 1024, &mut tmp).expect("r1");
+        dev_256k.read_at(2 * 256 * 1024, &mut tmp).expect("r2");
+        rec_256k.stop();
+        assert!(!rec_256k.is_active());
+        dev_256k.read_at(4 * 256 * 1024, &mut tmp).expect("r3");
+        let trace_256k = rec_256k.snapshot();
+        assert_eq!(trace_256k.chunk_bytes, 256 * 1024);
+        assert_eq!(trace_256k.chunk_indices, vec![6, 2]);
+        assert!(!trace_256k.budget_reached);
+        dev_256k.remove_overlay_file();
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)]
     fn generation_roll_point_in_time_isolation_partial_rmw_and_compaction_integrity() {
         let dir = TestDir::new("gen-roll-pit-integrity");
@@ -3408,5 +3753,127 @@ mod tests {
             .roll_generation()
             .expect("roll must succeed once compaction freed a slot");
         rolled_after.finish_export(true);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn rootfs_working_set_directed_replay_prefetch_warms_scattered_hot_chunks_and_posix_cache() {
+        let dir = TestDir::new("rootfs-ws-replay");
+        let root = dir.path();
+        let remote_root = root.join("remote");
+        let compressed =
+            CompressedObjectStore::with_defaults(FilesystemObjectStore::new(&remote_root));
+        let backend: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(compressed));
+
+        // Node 1 builds a 4 MiB rootfs (16 x 256 KiB chunks) and publishes RootfsChunkIndex.
+        let node1 = LayerStore::with_backend(
+            root.join("node-1"),
+            LayerStoreConfig::default(),
+            Arc::clone(&backend),
+        )
+        .with_chunked_lazy_rootfs(true)
+        .with_rootfs_chunk_min_bytes(256 * 1024);
+
+        let mut base_bytes = vec![0_u8; 4 * 1024 * 1024];
+        for chunk in 0..16_usize {
+            let start = chunk * 256 * 1024;
+            base_bytes[start..start + 4096].fill(u8::try_from(chunk + 0x20).expect("u8"));
+        }
+        let base_path = root.join("base.ext4");
+        fs::write(&base_path, &base_bytes).expect("write base");
+        let base_blob = node1.put_file(&base_path).expect("put base");
+        let _idx = node1
+            .build_and_publish_rootfs_chunk_index(&base_blob.digest)
+            .expect("publish rootfs chunk index")
+            .expect("some index");
+
+        // Record scattered rootfs chunks [14, 9, 12] via RootfsWorkingSetRecorder on a probe device.
+        let rec = Arc::new(super::RootfsWorkingSetRecorder::new(
+            2 * 1024 * 1024,
+            256 * 1024,
+        ));
+        let probe_dev =
+            LazyCowRootfsDevice::from_local_file(&base_path, root.join("probe.overlay"))
+                .expect("probe dev")
+                .with_working_set_recorder(Arc::clone(&rec));
+        let mut probe_buf = vec![0_u8; 4096];
+        for &ci in &[14_u64, 9, 12] {
+            probe_dev
+                .read_at(ci * 256 * 1024, &mut probe_buf)
+                .expect("probe read");
+        }
+        rec.stop();
+        probe_dev.remove_overlay_file();
+        let trace = rec.snapshot();
+        assert_eq!(trace.chunk_indices, vec![14, 9, 12]);
+
+        // Pack & attach contiguous rootfs working set onto RootfsChunkIndex.
+        let updated_idx = node1
+            .pack_and_attach_rootfs_working_set(
+                &base_blob.digest,
+                &trace.chunk_indices,
+                2 * 1024 * 1024,
+            )
+            .expect("pack rootfs working set");
+        let ws = updated_idx
+            .effective_working_set()
+            .expect("rootfs working set attached");
+        assert!(ws.packed_blob.is_some());
+
+        // Cold Node 2 opens LazyChunkedRootfs -> streams working set automatically in 1 fetch!
+        let node2 = LayerStore::with_backend(
+            root.join("node-2"),
+            LayerStoreConfig::default(),
+            Arc::clone(&backend),
+        );
+        let lazy2 = node2
+            .open_lazy_rootfs(&base_blob.digest)
+            .expect("open lazy2")
+            .expect("some lazy2");
+        assert!(lazy2.wait_for_prefetch_idle(std::time::Duration::from_secs(5)));
+        let dev2 = LazyCowRootfsDevice::new(lazy2.clone(), root.join("sb2.overlay")).expect("dev2");
+        assert!(dev2.prefetch_working_set(2 * 1024 * 1024));
+
+        // All 3 scattered hot chunks [14, 9, 12] are already cached -> ZERO demand Range-GETs!
+        for &ci in &[14_u64, 9, 12] {
+            let mut got = vec![0_u8; 4096];
+            dev2.read_at(ci * 256 * 1024, &mut got).expect("hot read");
+            assert_eq!(got, vec![u8::try_from(ci + 0x20).expect("u8"); 4096]);
+        }
+        let stats2 = dev2.stats().base_lazy_stats;
+        assert_eq!(
+            stats2.demand_range_fetches, 0,
+            "directed rootfs working-set replay must eliminate all demand misses on hot chunks: {stats2:?}"
+        );
+        assert_eq!(stats2.working_set_chunks_loaded, 3);
+        assert_eq!(stats2.working_set_blob_fetches, 1);
+        dev2.remove_overlay_file();
+
+        // Also verify PosixBaseReadCache::warm_working_set warms only hot chunks on local POSIX CoW!
+        let posix_cache = Arc::new(PosixBaseReadCache::new(2 * 1024 * 1024, 64 * 1024));
+        let local_dev = LazyCowRootfsDevice::from_local_file_cached(
+            &base_path,
+            root.join("local.overlay"),
+            Some(Arc::clone(&posix_cache)),
+        )
+        .expect("local dev");
+        let warmed = local_dev
+            .warm_local_working_set(ws, 2 * 1024 * 1024)
+            .expect("warm local working set");
+        assert_eq!(warmed, 3 * 256 * 1024);
+        let before_misses = posix_cache.stats().misses;
+        for &ci in &[14_u64, 9, 12] {
+            let mut got = vec![0_u8; 4096];
+            local_dev
+                .read_at(ci * 256 * 1024, &mut got)
+                .expect("warmed local read");
+            assert_eq!(got, vec![u8::try_from(ci + 0x20).expect("u8"); 4096]);
+        }
+        assert_eq!(
+            posix_cache.stats().misses,
+            before_misses,
+            "warmed local POSIX base cache must serve all hot rootfs chunks with 0 misses"
+        );
+        local_dev.remove_overlay_file();
     }
 }

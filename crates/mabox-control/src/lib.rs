@@ -16,11 +16,12 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use mabox_core::{
-    IsolationClass, IsolationRequirement, IsolationUpgradePolicy, MAX_CPU_MILLICORES,
-    MIN_CPU_MILLICORES, NvmeCacheDomain, NvmeCachePoolState, RuntimeCapability,
-    SharedNvmeCacheBudget, default_micro_vm_capabilities, driver_version_satisfies,
-    effective_cpu_millicores, fsm, hrw_chunk_score, hrw_score, normalize_isolation_classes,
-    normalize_runtime_capabilities, parse_allowed_cloud_isolation_classes, rank_cache_nodes_hrw,
+    AntiAffinityEnforcement, AntiAffinityPolicy, IsolationClass, IsolationRequirement,
+    IsolationUpgradePolicy, MAX_CPU_MILLICORES, MIN_CPU_MILLICORES, NvmeCacheDomain,
+    NvmeCachePoolState, RuntimeCapability, SharedNvmeCacheBudget, TopologyDomain,
+    default_micro_vm_capabilities, driver_version_satisfies, effective_cpu_millicores, fsm,
+    hrw_chunk_score, hrw_score, normalize_isolation_classes, normalize_runtime_capabilities,
+    parse_allowed_cloud_isolation_classes, rank_cache_nodes_hrw,
 };
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use serde::{Deserialize, Serialize};
@@ -41,6 +42,7 @@ pub mod migrations;
 mod normalized_ops;
 mod normalized_postgres;
 pub mod observability;
+pub mod postgres_ha;
 pub mod prewarm;
 pub mod quotas;
 pub mod releases;
@@ -92,8 +94,9 @@ pub use live_relay::{
 pub use lsm_store::{LsmDurability, LsmStore};
 pub use mabox_core::CheckpointKind;
 pub use mabox_protocol::{
-    CacheNodeInfo, DirEntry, ExecSignal, NodeRole, OutputStream,
-    availability_zones_compatible_for_peer_cache, normalize_availability_zone,
+    CacheNodeInfo, DirEntry, ExecSignal, NodeRole, OutputStream, PgBaselineRef, PgCompactorSpec,
+    PgCowForkSpec, PgDurableClusterSpec, PgPitrTarget, PgPromotionPlan, PgPromotionReceipt,
+    PgWalArchiveConfig, availability_zones_compatible_for_peer_cache, normalize_availability_zone,
 };
 pub use migrations::{
     AppliedMigration, CURRENT_SCHEMA_VERSION, MAX_SUPPORTED_SCHEMA_VERSION,
@@ -932,6 +935,9 @@ impl RestoreOptions {
             if merged.disk_size_mib.is_none() {
                 merged.disk_size_mib = policy.disk_size_mib;
             }
+            if merged.anti_affinity.is_none() {
+                merged.anti_affinity.clone_from(&policy.anti_affinity);
+            }
             // Carry over template_env entries while stripping unchanged defaults
             // belonging solely to the previous resolved harness so upgrades refresh cleanly.
             if !policy.template_env.is_empty() {
@@ -1390,6 +1396,11 @@ pub struct SandboxPolicy {
     /// physical capacity bounds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub affinity_key: Option<String>,
+    /// Optional cross-node or cross-AZ anti-affinity placement policy preventing
+    /// HA database replicas or multi-replica services from co-locating in the
+    /// same failure domain (Issue #90).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anti_affinity: Option<AntiAffinityPolicy>,
     /// Optional user-defined metadata labels for filtering via
     /// `GET /v1/sandboxes?label=key=value` (max 32 labels).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1488,6 +1499,8 @@ pub struct SchedulingRequirements<'a> {
     pub isolation: IsolationRequirement,
     pub required_compat_class: Option<&'a str>,
     pub cloud_policy: Option<&'a CloudIsolationPolicy>,
+    pub anti_affinity: Option<&'a AntiAffinityPolicy>,
+    pub exclude_sandbox: Option<&'a str>,
 }
 
 impl<'a> SchedulingRequirements<'a> {
@@ -1507,6 +1520,8 @@ impl<'a> SchedulingRequirements<'a> {
             isolation: sandbox.policy.effective_isolation_requirement(),
             required_compat_class: sandbox.policy.required_compat_class.as_deref(),
             cloud_policy,
+            anti_affinity: sandbox.policy.anti_affinity.as_ref(),
+            exclude_sandbox: Some(sandbox.sandbox.as_str()),
         }
     }
 }
@@ -1659,6 +1674,7 @@ impl Default for SandboxPolicy {
             lazy_compute: false,
             dormant_idle_ms: None,
             affinity_key: None,
+            anti_affinity: None,
             labels: BTreeMap::new(),
         }
     }
@@ -1849,6 +1865,11 @@ impl SandboxPolicy {
                         .to_owned(),
                 ));
             }
+        }
+        if let Some(anti_affinity) = &self.anti_affinity {
+            anti_affinity
+                .validate()
+                .map_err(ControlError::InvalidSpec)?;
         }
         if let Some(golden) = &self.template_snapshot
             && (golden.source_sandbox.trim().is_empty()
@@ -2818,12 +2839,75 @@ pub struct MountSpec {
     pub virtual_fs: Option<VirtualFsMountConfig>,
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_working_set_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_working_set_u32(value: &u32) -> bool {
+    *value == 0
+}
+
+/// Lightweight summary reference to pre-recorded working-set prefetch blobs
+/// attached to a Golden Snapshot's checkpoint manifest (Issue #92).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WorkingSetRef {
+    /// Content-addressed SHA-256 digest of the contiguous packed memory
+    /// working-set CAS blob, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_blob_digest: Option<String>,
+    /// Encoded wire size in bytes of the packed memory working-set blob.
+    #[serde(default, skip_serializing_if = "is_zero_working_set_u64")]
+    pub memory_blob_bytes: u64,
+    /// Number of hot memory chunks captured in the working-set profile.
+    #[serde(default, skip_serializing_if = "is_zero_working_set_u32")]
+    pub memory_hot_chunks: u32,
+    /// Content-addressed SHA-256 digest of the contiguous packed rootfs
+    /// working-set CAS blob, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rootfs_blob_digest: Option<String>,
+    /// Encoded wire size in bytes of the packed rootfs working-set blob.
+    #[serde(default, skip_serializing_if = "is_zero_working_set_u64")]
+    pub rootfs_blob_bytes: u64,
+    /// Number of hot rootfs chunks captured in the working-set profile.
+    #[serde(default, skip_serializing_if = "is_zero_working_set_u32")]
+    pub rootfs_hot_chunks: u32,
+}
+
+impl WorkingSetRef {
+    /// Returns `true` when neither memory nor rootfs working-set metadata is present.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.memory_blob_digest.is_none()
+            && self.memory_hot_chunks == 0
+            && self.rootfs_blob_digest.is_none()
+            && self.rootfs_hot_chunks == 0
+    }
+}
+
 /// Checkpoint reference identifying a pre-warmed Golden Snapshot template
 /// stored in the node/remote CAS for sub-50ms clone launches.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct GoldenSnapshotRef {
     pub source_sandbox: String,
     pub checkpoint_id: String,
+    /// Optional summary reference to pre-recorded working-set prefetch blobs
+    /// stored alongside this Golden Snapshot's checkpoint manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_set: Option<WorkingSetRef>,
+}
+
+impl GoldenSnapshotRef {
+    /// Creates a [`GoldenSnapshotRef`] with no working-set summary attached.
+    #[must_use]
+    pub fn new(source_sandbox: impl Into<String>, checkpoint_id: impl Into<String>) -> Self {
+        Self {
+            source_sandbox: source_sandbox.into(),
+            checkpoint_id: checkpoint_id.into(),
+            working_set: None,
+        }
+    }
 }
 
 const fn default_profile_vcpu() -> u8 {
@@ -5759,10 +5843,7 @@ pub fn sandbox_preferred_artifacts(
 pub(crate) struct PendingAssignmentCandidate {
     pub(crate) tenant: String,
     pub(crate) sandbox: String,
-    pub(crate) vcpu_count: u8,
-    pub(crate) memory_mib: u32,
     pub(crate) revision: u64,
-    pub(crate) pool: String,
     pub(crate) preferred_artifacts: Vec<String>,
 }
 
@@ -6560,6 +6641,8 @@ impl ControlState {
             isolation: IsolationRequirement::default(),
             required_compat_class,
             cloud_policy: None,
+            anti_affinity: None,
+            exclude_sandbox: None,
         };
         self.select_node_for_requirements(
             &req,
@@ -6571,15 +6654,69 @@ impl ControlState {
         )
     }
 
+    /// Collects active peer placements in the same `(tenant, anti_affinity_key)`
+    /// group, optionally excluding `exclude_sandbox` itself.
+    #[must_use]
+    pub(crate) fn active_anti_affinity_peers(
+        &self,
+        tenant: &str,
+        anti_affinity_key: &str,
+        exclude_sandbox: Option<&str>,
+    ) -> Vec<mabox_core::fsm::postgres_ha::PlacedPeer> {
+        let normalized_key = anti_affinity_key.trim();
+        let node_az_by_id: HashMap<&str, Option<&str>> = self
+            .nodes
+            .iter()
+            .map(|n| (n.id.as_str(), n.availability_zone.as_deref()))
+            .collect();
+        self.sandboxes
+            .iter()
+            .filter_map(|sb| {
+                if sb.tenant != tenant {
+                    return None;
+                }
+                if exclude_sandbox == Some(sb.sandbox.as_str()) {
+                    return None;
+                }
+                if !matches!(
+                    sb.observed,
+                    SandboxStateWire::Creating
+                        | SandboxStateWire::Running
+                        | SandboxStateWire::Stopping
+                        | SandboxStateWire::Dormant
+                ) {
+                    return None;
+                }
+                let node_id = sb.assigned_node.as_deref()?;
+                let peer_key = sb
+                    .policy
+                    .anti_affinity
+                    .as_ref()
+                    .map(AntiAffinityPolicy::normalized_key)?;
+                if peer_key != normalized_key {
+                    return None;
+                }
+                let az = node_az_by_id
+                    .get(node_id)
+                    .and_then(|opt| opt.map(str::to_owned));
+                Some(mabox_core::fsm::postgres_ha::PlacedPeer {
+                    node_id: node_id.to_owned(),
+                    availability_zone: az,
+                })
+            })
+            .collect()
+    }
+
     /// Selects the optimal schedulable fresh node satisfying full ADR-014
     /// [`SchedulingRequirements`] (fail-closed isolation floor/ceiling,
     /// orthogonal runtime capabilities, sub-core CPU millicores, GPU slots/model/driver,
-    /// hard `Container` tenant gate, and cloud isolation policy) with CHBL soft
-    /// cache affinity.
+    /// hard `Container` tenant gate, cloud isolation policy, and cross-node /
+    /// cross-AZ anti-affinity) with CHBL soft cache affinity.
     ///
     /// When multiple isolation classes satisfy an `AutoUpgrade` workload, prefers
     /// the lowest valid class first (cost-optimal while respecting the security
-    /// floor), then applies comfort-zone, cache-affinity, CHBL, and strategy tie-breaks.
+    /// floor), then enforces anti-affinity spread, comfort-zone, cache-affinity,
+    /// CHBL, and strategy tie-breaks.
     #[must_use]
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn select_node_for_requirements(
@@ -6593,6 +6730,9 @@ impl ControlState {
     ) -> Option<NodeCapacityView> {
         let target_pool = pool.map(normalize_pool_id);
         let need_millicores = u64::from(req.cpu_millicores);
+        let existing_peers = req.anti_affinity.map(|aa| {
+            self.active_anti_affinity_peers(req.tenant, aa.normalized_key(), req.exclude_sandbox)
+        });
         let candidates = self.node_capacities().into_iter().filter_map(|node| {
             if !node.schedulable {
                 return None;
@@ -6607,8 +6747,27 @@ impl ControlState {
             {
                 return None;
             }
+            let spread_penalty =
+                if let (Some(aa), Some(peers)) = (req.anti_affinity, existing_peers.as_deref()) {
+                    match mabox_core::fsm::postgres_ha::evaluate_anti_affinity_candidate(
+                        aa,
+                        &node.id,
+                        node.availability_zone.as_deref(),
+                        placement_role_from_node_role(node.role),
+                        peers,
+                    ) {
+                        mabox_core::fsm::postgres_ha::AntiAffinityDecision::Eligible {
+                            spread_penalty,
+                        } => spread_penalty,
+                        mabox_core::fsm::postgres_ha::AntiAffinityDecision::Rejected(_) => {
+                            return None;
+                        }
+                    }
+                } else {
+                    mabox_core::fsm::postgres_ha::AntiAffinityPenalty::default()
+                };
             let matched_class = node.match_isolation_and_resources(req)?;
-            Some((node, matched_class))
+            Some((node, matched_class, spread_penalty))
         });
         let fits_comfort = |node: &NodeCapacityView| -> bool {
             let physical_millicores = u64::from(node.physical_cpu).saturating_mul(1_000);
@@ -6642,8 +6801,8 @@ impl ControlState {
             node.host_memory_used_pct < 75 && node.host_cpu_used_pct < 75
         };
         let chosen = match strategy {
-            SchedulerStrategy::LeastLoaded => {
-                candidates.max_by(|(left, left_class), (right, right_class)| {
+            SchedulerStrategy::LeastLoaded => candidates.max_by(
+                |(left, left_class, left_penalty), (right, right_class, right_penalty)| {
                     let left_comfort = fits_comfort(left);
                     let right_comfort = fits_comfort(right);
                     let left_affinity = affinity_rank(left);
@@ -6654,6 +6813,7 @@ impl ControlState {
                     let right_hrw = chbl_score(right);
                     right_class
                         .cmp(left_class)
+                        .then_with(|| right_penalty.cmp(left_penalty))
                         .then_with(|| left_comfort.cmp(&right_comfort))
                         .then_with(|| {
                             if left_comfort {
@@ -6690,10 +6850,10 @@ impl ControlState {
                                 .cmp(&right.available_cpu_millicores)
                         })
                         .then_with(|| right.id.cmp(&left.id))
-                })
-            }
-            SchedulerStrategy::MostLoaded => {
-                candidates.max_by(|(left, left_class), (right, right_class)| {
+                },
+            ),
+            SchedulerStrategy::MostLoaded => candidates.max_by(
+                |(left, left_class, left_penalty), (right, right_class, right_penalty)| {
                     let left_comfort = fits_comfort(left);
                     let right_comfort = fits_comfort(right);
                     let left_affinity = affinity_rank(left);
@@ -6706,6 +6866,7 @@ impl ControlState {
                     let right_active = right.active_sandboxes > 0;
                     right_class
                         .cmp(left_class)
+                        .then_with(|| right_penalty.cmp(left_penalty))
                         .then_with(|| left_comfort.cmp(&right_comfort))
                         .then_with(|| {
                             if left_comfort {
@@ -6747,10 +6908,10 @@ impl ControlState {
                             }
                         })
                         .then_with(|| right.id.cmp(&left.id))
-                })
-            }
-            SchedulerStrategy::DensePack => {
-                candidates.max_by(|(left, left_class), (right, right_class)| {
+                },
+            ),
+            SchedulerStrategy::DensePack => candidates.max_by(
+                |(left, left_class, left_penalty), (right, right_class, right_penalty)| {
                     let left_cool = is_cool(left);
                     let right_cool = is_cool(right);
                     let left_affinity = affinity_rank(left);
@@ -6761,6 +6922,7 @@ impl ControlState {
                     let right_active = right.active_sandboxes > 0;
                     right_class
                         .cmp(left_class)
+                        .then_with(|| right_penalty.cmp(left_penalty))
                         .then_with(|| left_cool.cmp(&right_cool))
                         .then_with(|| {
                             if left_cool {
@@ -6813,10 +6975,10 @@ impl ControlState {
                             }
                         })
                         .then_with(|| right.id.cmp(&left.id))
-                })
-            }
+                },
+            ),
         };
-        chosen.map(|(node, _)| node)
+        chosen.map(|(node, _, _)| node)
     }
 
     /// Selects a schedulable fresh node able to fit `(vcpu_count, memory_mib)` using
@@ -6840,6 +7002,45 @@ impl ControlState {
             }
         }
         updated
+    }
+}
+
+/// Projects a protocol [`NodeRole`] into the pure FVDD anti-affinity node role.
+#[must_use]
+pub(crate) const fn placement_role_from_node_role(
+    role: NodeRole,
+) -> mabox_core::fsm::postgres_ha::PlacementNodeRole {
+    match role {
+        NodeRole::Compute => mabox_core::fsm::postgres_ha::PlacementNodeRole::Compute,
+        NodeRole::CacheOnly => mabox_core::fsm::postgres_ha::PlacementNodeRole::CacheOnly,
+    }
+}
+
+/// Formats a consistent fail-closed error message when a `Hard` anti-affinity
+/// constraint rejects placing `sandbox` onto `node_id`.
+#[must_use]
+pub(crate) fn format_anti_affinity_rejection(
+    sandbox: &str,
+    node_id: &str,
+    policy: &AntiAffinityPolicy,
+    reason: mabox_core::fsm::postgres_ha::AntiAffinityRejection,
+) -> String {
+    let key = policy.normalized_key();
+    match reason {
+        mabox_core::fsm::postgres_ha::AntiAffinityRejection::CacheOnlyNode => format!(
+            "node {node_id} has role cache_only and cannot accept sandbox {sandbox} (anti-affinity group {key:?})"
+        ),
+        mabox_core::fsm::postgres_ha::AntiAffinityRejection::SameNodeConflict => format!(
+            "hard anti-affinity rejected: sandbox {sandbox} conflicts with an active peer in group {key:?} on node {node_id}"
+        ),
+        mabox_core::fsm::postgres_ha::AntiAffinityRejection::SameAvailabilityZoneConflict => {
+            format!(
+                "hard anti-affinity rejected: sandbox {sandbox} conflicts with an active peer in group {key:?} in node {node_id}'s availability zone"
+            )
+        }
+        mabox_core::fsm::postgres_ha::AntiAffinityRejection::MissingAvailabilityZone => format!(
+            "hard anti-affinity rejected: sandbox {sandbox} (group {key:?}) requires availability_zone metadata on node {node_id}"
+        ),
     }
 }
 
@@ -7585,6 +7786,13 @@ impl ControlState {
                     ));
                 }
                 CheckpointRemoteState::Uploading { owner_node_id } => {
+                    let aa_peers = req.anti_affinity.map(|aa| {
+                        self.active_anti_affinity_peers(
+                            req.tenant,
+                            aa.normalized_key(),
+                            req.exclude_sandbox,
+                        )
+                    });
                     let owner = self.node_capacities().into_iter().find(|node| {
                         node.id == owner_node_id
                             && node.schedulable
@@ -7592,6 +7800,18 @@ impl ControlState {
                                 || now_unix_ms.saturating_sub(node.last_heartbeat_unix_ms)
                                     <= max_heartbeat_age_ms)
                             && node.match_isolation_and_resources(&req).is_some()
+                            && req.anti_affinity.is_none_or(|aa| {
+                                matches!(
+                                    mabox_core::fsm::postgres_ha::evaluate_anti_affinity_candidate(
+                                        aa,
+                                        &node.id,
+                                        node.availability_zone.as_deref(),
+                                        placement_role_from_node_role(node.role),
+                                        aa_peers.as_deref().unwrap_or(&[]),
+                                    ),
+                                    mabox_core::fsm::postgres_ha::AntiAffinityDecision::Eligible { .. }
+                                )
+                            })
                     });
                     return match owner {
                         Some(node) => Ok(Some(node)),
@@ -7602,6 +7822,13 @@ impl ControlState {
                     };
                 }
                 CheckpointRemoteState::LocalOnly { owner_node_id } => {
+                    let aa_peers = req.anti_affinity.map(|aa| {
+                        self.active_anti_affinity_peers(
+                            req.tenant,
+                            aa.normalized_key(),
+                            req.exclude_sandbox,
+                        )
+                    });
                     let owner = self.node_capacities().into_iter().find(|node| {
                         node.id == owner_node_id
                             && node.schedulable
@@ -7609,6 +7836,18 @@ impl ControlState {
                                 || now_unix_ms.saturating_sub(node.last_heartbeat_unix_ms)
                                     <= max_heartbeat_age_ms)
                             && node.match_isolation_and_resources(&req).is_some()
+                            && req.anti_affinity.is_none_or(|aa| {
+                                matches!(
+                                    mabox_core::fsm::postgres_ha::evaluate_anti_affinity_candidate(
+                                        aa,
+                                        &node.id,
+                                        node.availability_zone.as_deref(),
+                                        placement_role_from_node_role(node.role),
+                                        aa_peers.as_deref().unwrap_or(&[]),
+                                    ),
+                                    mabox_core::fsm::postgres_ha::AntiAffinityDecision::Eligible { .. }
+                                )
+                            })
                     });
                     if let Some(node) = owner {
                         return Ok(Some(node));
@@ -10993,11 +11232,18 @@ impl<S: ControlStore> ControlPlane<S> {
                     kind: command_kind,
                 });
             }
-            let (target_pool, target_lifecycle, target_role) = state
+            let (target_pool, target_lifecycle, target_role, target_az) = state
                 .nodes
                 .iter()
                 .find(|entry| entry.id == node.0)
-                .map(|entry| (entry.pool_id().to_owned(), entry.lifecycle_state, entry.role))
+                .map(|entry| {
+                    (
+                        entry.pool_id().to_owned(),
+                        entry.lifecycle_state,
+                        entry.role,
+                        entry.availability_zone.clone(),
+                    )
+                })
                 .ok_or_else(|| ControlError::NodeNotFound(node.clone()))?;
             if target_role.is_cache_only() {
                 return Err(ControlError::InvalidNodeState(format!(
@@ -11034,6 +11280,28 @@ impl<S: ControlStore> ControlPlane<S> {
                     "cross-pool assignment rejected: sandbox {} requires pool {sandbox_pool}, node {} belongs to pool {target_pool}",
                     key.sandbox, node.0
                 )));
+            }
+            if let Some(aa) = state.sandboxes[sandbox_index].policy.anti_affinity.as_ref()
+                && aa.enforcement == AntiAffinityEnforcement::Hard
+            {
+                let peers = state.active_anti_affinity_peers(
+                    &key.tenant,
+                    aa.normalized_key(),
+                    Some(key.sandbox.as_str()),
+                );
+                if let mabox_core::fsm::postgres_ha::AntiAffinityDecision::Rejected(reason) =
+                    mabox_core::fsm::postgres_ha::evaluate_anti_affinity_candidate(
+                        aa,
+                        &node.0,
+                        target_az.as_deref(),
+                        placement_role_from_node_role(target_role),
+                        &peers,
+                    )
+                {
+                    return Err(ControlError::InvalidNodeState(
+                        format_anti_affinity_rejection(key.sandbox.as_str(), &node.0, aa, reason),
+                    ));
+                }
             }
             if state.sandboxes[sandbox_index].revision != expected_revision {
                 return Err(ControlError::RevisionConflict {
@@ -11216,11 +11484,18 @@ impl<S: ControlStore> ControlPlane<S> {
                     kind: command_kind,
                 });
             }
-            let (target_pool, target_lifecycle, target_role) = state
+            let (target_pool, target_lifecycle, target_role, target_az) = state
                 .nodes
                 .iter()
                 .find(|entry| entry.id == node.0)
-                .map(|entry| (entry.pool_id().to_owned(), entry.lifecycle_state, entry.role))
+                .map(|entry| {
+                    (
+                        entry.pool_id().to_owned(),
+                        entry.lifecycle_state,
+                        entry.role,
+                        entry.availability_zone.clone(),
+                    )
+                })
                 .ok_or_else(|| ControlError::NodeNotFound(node.clone()))?;
             if target_role.is_cache_only() {
                 return Err(ControlError::InvalidNodeState(format!(
@@ -11287,6 +11562,28 @@ impl<S: ControlStore> ControlPlane<S> {
                 &mut next_policy,
                 snapshot_kind,
             )?;
+            if let Some(aa) = next_policy.anti_affinity.as_ref()
+                && aa.enforcement == AntiAffinityEnforcement::Hard
+            {
+                let peers = state.active_anti_affinity_peers(
+                    &key.tenant,
+                    aa.normalized_key(),
+                    Some(key.sandbox.as_str()),
+                );
+                if let mabox_core::fsm::postgres_ha::AntiAffinityDecision::Rejected(reason) =
+                    mabox_core::fsm::postgres_ha::evaluate_anti_affinity_candidate(
+                        aa,
+                        &node.0,
+                        target_az.as_deref(),
+                        placement_role_from_node_role(target_role),
+                        &peers,
+                    )
+                {
+                    return Err(ControlError::InvalidNodeState(
+                        format_anti_affinity_rejection(key.sandbox.as_str(), &node.0, aa, reason),
+                    ));
+                }
+            }
             let (generation, fence_token, command_kind) = {
                 let sandbox = &mut state.sandboxes[sandbox_index];
                 sandbox.spec = next_spec;
@@ -13925,15 +14222,11 @@ impl<S: ControlStore> ControlPlane<S> {
                     && sb.assigned_node.is_none()
             })
             .map(|sb| {
-                let pool = sb.pool_id().to_owned();
                 let preferred_artifacts = sandbox_preferred_artifacts(&sb, None, None);
                 PendingAssignmentCandidate {
                     tenant: sb.tenant,
                     sandbox: sb.sandbox,
-                    vcpu_count: sb.spec.vcpu_count,
-                    memory_mib: sb.spec.memory_mib,
                     revision: sb.revision,
-                    pool,
                     preferred_artifacts,
                 }
             })
@@ -13946,14 +14239,21 @@ impl<S: ControlStore> ControlPlane<S> {
 
         for candidate in pending {
             let state = self.state()?;
-            let Some(target) = state.select_node_for_spec_with_affinity_in_pool(
-                u32::from(candidate.vcpu_count),
-                u64::from(candidate.memory_mib),
+            let Some(sb) = state
+                .sandboxes
+                .iter()
+                .find(|sb| sb.tenant == candidate.tenant && sb.sandbox == candidate.sandbox)
+            else {
+                continue;
+            };
+            let Ok(Some(target)) = state.select_node_for_sandbox_with_policy(
+                sb,
+                None,
                 now_unix_ms,
                 max_heartbeat_age_ms,
                 strategy,
-                Some(candidate.pool.as_str()),
                 &candidate.preferred_artifacts,
+                None,
             ) else {
                 continue;
             };
@@ -18093,6 +18393,8 @@ mod tests {
             isolation: IsolationRequirement::default(),
             required_compat_class: None,
             cloud_policy: Some(&cloud_all),
+            anti_affinity: None,
+            exclude_sandbox: None,
         };
         let picked = state
             .select_node_for_requirements(
@@ -18141,6 +18443,8 @@ mod tests {
             },
             required_compat_class: None,
             cloud_policy: Some(&cloud_all),
+            anti_affinity: None,
+            exclude_sandbox: None,
         };
         let picked_low = state
             .select_node_for_requirements(
@@ -18314,6 +18618,8 @@ mod tests {
             isolation: pin_container,
             required_compat_class: None,
             cloud_policy: Some(&allow_container_untrusted),
+            anti_affinity: None,
+            exclude_sandbox: None,
         };
         assert_eq!(
             state
@@ -18575,6 +18881,8 @@ mod tests {
             },
             required_compat_class: None,
             cloud_policy: Some(&cloud_policy),
+            anti_affinity: None,
+            exclude_sandbox: None,
         };
         let picked_sub = state_after
             .select_node_for_requirements(
@@ -18600,6 +18908,8 @@ mod tests {
             isolation: IsolationRequirement::default(),
             required_compat_class: None,
             cloud_policy: Some(&default_cloud),
+            anti_affinity: None,
+            exclude_sandbox: None,
         };
         let picked_legacy = state_after
             .select_node_for_requirements(

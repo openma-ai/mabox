@@ -546,6 +546,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
             golden_snapshot: Some(GoldenSnapshotRef {
                 source_sandbox: "tmpl-build-py-tck".to_owned(),
                 checkpoint_id: "tmpl-py-tck-v1".to_owned(),
+                working_set: None,
             }),
             compat_class_id: Some("compat-fc110-c3-v1".to_owned()),
             golden_vcpu_count: Some(1),
@@ -1610,6 +1611,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
         GoldenSnapshotRef {
             source_sandbox: "tpl-ro-build".to_owned(),
             checkpoint_id: "golden-v1".to_owned(),
+            working_set: None,
         },
     );
     let ro_tpl = TemplateRecord {
@@ -1641,6 +1643,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
         golden_snapshot: Some(GoldenSnapshotRef {
             source_sandbox: "tpl-ro-build".to_owned(),
             checkpoint_id: "golden-v1".to_owned(),
+            working_set: None,
         }),
         golden_snapshots_by_compat: ro_tpl_map,
         golden_vcpu_count: Some(1),
@@ -1726,6 +1729,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
             golden_snapshot: Some(GoldenSnapshotRef {
                 source_sandbox: "tpl-ro-build-v2".to_owned(),
                 checkpoint_id: "golden-v2".to_owned(),
+                working_set: None,
             }),
             compat_class_id: Some("compat-fc111-v2".to_owned()),
             golden_vcpu_count: Some(1),
@@ -2397,6 +2401,127 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
         vec!["http://10.85.1.10:9201".to_owned()],
         "[{backend}] Ephemeral exchange must allow cross-AZ peer hint since remote OSS has no copy"
     );
+
+    // -----------------------------------------------------------------------
+    // 15. Issue #90: Cross-AZ & Cross-Node Anti-Affinity Scheduling
+    // -----------------------------------------------------------------------
+    let ha_pool = "pg-ha-tck-pool";
+    let ha_nodes = [
+        ("ha-node-a", "us-east-1a", mabox_control::NodeRole::Compute),
+        ("ha-node-b", "us-east-1b", mabox_control::NodeRole::Compute),
+        ("ha-node-c", "us-east-1c", mabox_control::NodeRole::Compute),
+        (
+            "ha-cache-c",
+            "us-east-1c",
+            mabox_control::NodeRole::CacheOnly,
+        ),
+    ];
+    for (nid, az, role) in ha_nodes {
+        repo.heartbeat_with_metrics(
+            &NodeId::new(nid).expect("ha node id"),
+            NodeHeartbeatMetrics {
+                capacity_cpu: 8,
+                capacity_memory_mib: 8192,
+                pool: ha_pool.to_owned(),
+                availability_zone: Some(az.to_owned()),
+                role,
+                ..NodeHeartbeatMetrics::default()
+            },
+            31_000,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] heartbeat {nid}: {e}"));
+    }
+
+    let ha_policy = SandboxPolicy {
+        pool: ha_pool.to_owned(),
+        anti_affinity: Some(mabox_control::AntiAffinityPolicy::hard_az("pg-tck-ha")),
+        ..SandboxPolicy::default()
+    };
+    let mut ha_keys = Vec::new();
+    for idx in 1..=4 {
+        let sb_key = key("tenant-tck", &format!("pg-tck-r{idx}"));
+        let op = repo
+            .create_with_policy(
+                &CreateRequest {
+                    key: sb_key.clone(),
+                    spec: sample_spec(None, None),
+                    idempotency_key: idem(&format!("idem-ha-create-{idx}")),
+                    now_unix_ms: 31_100 + idx,
+                },
+                &ha_policy,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("[{backend}] create pg-tck-r{idx}: {e}"));
+        repo.queue_pending_assignment(&sb_key, op.sandbox.revision)
+            .await
+            .unwrap_or_else(|e| panic!("[{backend}] queue pg-tck-r{idx}: {e}"));
+        ha_keys.push(sb_key);
+    }
+
+    let claimed = repo
+        .claim_pending_assignments(SchedulerStrategy::DensePack, 31_200, 60_000)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] claim_pending_assignments HA: {e}"));
+    assert_eq!(
+        claimed.len(),
+        3,
+        "[{backend}] Hard cross-AZ anti-affinity must place exactly 3 replicas across 3 AZs and fail closed on the 4th"
+    );
+    let assigned_nodes: std::collections::BTreeSet<String> =
+        claimed.iter().map(|(n, _)| n.as_str().to_owned()).collect();
+    assert_eq!(
+        assigned_nodes,
+        ["ha-node-a", "ha-node-b", "ha-node-c"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        "[{backend}] 3 replicas must spread 1-per-AZ and never land on CacheOnly"
+    );
+
+    // 4th replica stays pending AND direct assign_node onto an occupied AZ fails closed!
+    let fourth = repo.get_public_sandbox(&ha_keys[3]).await.expect("get 4th");
+    assert!(
+        fourth.assigned_node.is_none(),
+        "[{backend}] 4th hard-AZ replica must remain unassigned"
+    );
+    let conflict = repo
+        .assign_node(
+            &ha_keys[3],
+            &NodeId::new("ha-node-a").expect("n"),
+            fourth.revision,
+            &idem("idem-ha-direct-conflict"),
+        )
+        .await;
+    assert!(
+        matches!(conflict, Err(ControlError::InvalidNodeState(_))),
+        "[{backend}] direct assign_node violating hard AZ anti-affinity must fail closed, got {conflict:?}"
+    );
+
+    // Distinct tenant with the exact same anti-affinity key must NOT be blocked (INV-SEC1).
+    let other_tenant_key = key("tenant-other", "pg-other-tck-r1");
+    let other_op = repo
+        .create_with_policy(
+            &CreateRequest {
+                key: other_tenant_key.clone(),
+                spec: sample_spec(None, None),
+                idempotency_key: idem("idem-ha-other-tenant"),
+                now_unix_ms: 31_300,
+            },
+            &ha_policy,
+        )
+        .await
+        .expect("create other tenant HA replica");
+    repo.assign_node(
+        &other_tenant_key,
+        &NodeId::new("ha-node-a").expect("n"),
+        other_op.sandbox.revision,
+        &idem("idem-ha-other-assign"),
+    )
+    .await
+    .unwrap_or_else(|e| {
+        panic!("[{backend}] distinct tenant with same anti-affinity key must not conflict: {e}")
+    });
 }
 
 #[tokio::test]

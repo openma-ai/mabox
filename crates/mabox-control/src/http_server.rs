@@ -805,6 +805,8 @@ struct ScheduleRequest {
     #[serde(default)]
     affinity_key: Option<String>,
     #[serde(default)]
+    anti_affinity: Option<crate::AntiAffinityPolicy>,
+    #[serde(default)]
     image_ref: Option<String>,
     #[serde(default)]
     max_heartbeat_age_ms: Option<u64>,
@@ -8298,6 +8300,8 @@ impl ControlServer {
             #[serde(default)]
             default_isolation: crate::IsolationRequirement,
             #[serde(default)]
+            default_anti_affinity: Option<crate::AntiAffinityPolicy>,
+            #[serde(default)]
             revision: Option<InitialRevisionInput>,
         }
 
@@ -8351,6 +8355,7 @@ impl ControlServer {
             traffic: req.traffic,
             auth_mode: req.auth_mode,
             default_isolation: req.default_isolation,
+            default_anti_affinity: req.default_anti_affinity,
             route_version: 1,
             created_unix_ms: now,
             updated_unix_ms: now,
@@ -9332,6 +9337,11 @@ fn handle_schedule_on_state(
     if let Err(err) = req.isolation.validate() {
         return HttpResponse::error(400, err);
     }
+    if let Some(aa) = req.anti_affinity.as_ref()
+        && let Err(err) = aa.validate()
+    {
+        return HttpResponse::error(400, err);
+    }
     let mut isolation = req.isolation.clone();
     if req.gpu_count > 0
         && !isolation
@@ -9384,6 +9394,8 @@ fn handle_schedule_on_state(
         isolation,
         required_compat_class: req.required_compat_class.as_deref(),
         cloud_policy: config.cloud_isolation_policy.as_ref(),
+        anti_affinity: req.anti_affinity.as_ref(),
+        exclude_sandbox: None,
     };
     let node = effective_state.select_node_for_requirements(
         &sched_req,

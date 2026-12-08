@@ -49,7 +49,7 @@ pub use oci_rootfs::{
     UpperdirSnapshotManifest, attach_lazy_oci_vfs_lowerdir, clone_tree_cow,
     copy_tree_cow_with_hides, discover_static_pause_bin, is_dynamically_linked_linux_elf,
     materialize_overlay_or_cow, restore_overlay_upperdir, snapshot_overlay_upperdir,
-    unmount_overlay_if_mounted,
+    snapshot_overlay_upperdir_with_metadata, unmount_overlay_if_mounted,
 };
 pub use reattach::{DetachedSandboxLedger, DetachedSandboxRecord, ReattachScanResult};
 pub use resources::{

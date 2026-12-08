@@ -1418,6 +1418,17 @@ impl RuntimeControl for IsolateRuntime {
         ))
     }
 
+    fn live_disk_snapshot(
+        &mut self,
+        _id: &SandboxId,
+        _checkpoint: &CheckpointRef,
+        _metadata: &BTreeMap<String, String>,
+    ) -> Result<(), Self::Error> {
+        Err(IsolateRuntimeError::UnsupportedCapability(
+            "LiveDiskSnapshot".to_owned(),
+        ))
+    }
+
     fn restore(&mut self, _id: &SandboxId, _checkpoint: &CheckpointRef) -> Result<(), Self::Error> {
         Err(IsolateRuntimeError::UnsupportedCapability(
             "MemoryCheckpoint".to_owned(),

@@ -225,6 +225,13 @@ struct LinuxNsCheckpointMeta {
     vcpu_count: u8,
     memory_mib: u32,
     policy: SandboxPolicy,
+    #[serde(
+        default,
+        skip_serializing_if = "mabox_core::CheckpointKind::is_full_memory_and_disk"
+    )]
+    snapshot_kind: mabox_core::CheckpointKind,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    metadata: BTreeMap<String, String>,
 }
 
 #[derive(Debug)]
@@ -739,6 +746,7 @@ impl LinuxNamespaceRuntime {
         id: &SandboxId,
         source_sandbox: &str,
         checkpoint: &CheckpointRef,
+        spec_override: Option<&SandboxSpec>,
         policy_override: Option<&SandboxPolicy>,
     ) -> Result<(), LinuxNamespaceError> {
         let cp_dir = self.checkpoint_dir(source_sandbox, &checkpoint.id);
@@ -753,13 +761,21 @@ impl LinuxNamespaceRuntime {
             serde_json::from_slice(&fs::read(&meta_path)?).map_err(|error| {
                 LinuxNamespaceError::CommandFailed(format!("corrupt checkpoint.json: {error}"))
             })?;
-        let spec = SandboxSpec {
-            image_ref: meta.image_ref,
-            vcpu_count: meta.vcpu_count,
-            memory_mib: meta.memory_mib,
-            hard_ttl: None,
-            lease_ttl: None,
-            renewal_window: Duration::from_secs(30),
+        let spec = if let Some(override_spec) = spec_override {
+            let mut merged = override_spec.clone();
+            if merged.image_ref.trim().is_empty() {
+                merged.image_ref = meta.image_ref;
+            }
+            merged
+        } else {
+            SandboxSpec {
+                image_ref: meta.image_ref,
+                vcpu_count: meta.vcpu_count,
+                memory_mib: meta.memory_mib,
+                hard_ttl: None,
+                lease_ttl: None,
+                renewal_window: Duration::from_secs(30),
+            }
         };
         let policy = policy_override.cloned().unwrap_or(meta.policy);
         self.launch_from_rootfs(id, &spec, &policy, &cp_dir.join("rootfs"), false)
@@ -792,7 +808,13 @@ impl RuntimeControl for LinuxNamespaceRuntime {
             let cp_dir = self.checkpoint_dir(&golden.source_sandbox, &golden.checkpoint_id);
             if cp_dir.join("checkpoint.json").is_file() {
                 let cp_ref = CheckpointRef::new(golden.checkpoint_id.clone());
-                return self.restore_internal(id, &golden.source_sandbox, &cp_ref, Some(policy));
+                return self.restore_internal(
+                    id,
+                    &golden.source_sandbox,
+                    &cp_ref,
+                    Some(spec),
+                    Some(policy),
+                );
             }
         }
         let base_rootfs = self.resolve_base_rootfs(spec)?;
@@ -974,6 +996,61 @@ impl RuntimeControl for LinuxNamespaceRuntime {
             vcpu_count: sandbox.spec.vcpu_count,
             memory_mib: sandbox.spec.memory_mib,
             policy: sanitized,
+            snapshot_kind: mabox_core::CheckpointKind::FullMemoryAndDisk,
+            metadata: BTreeMap::new(),
+        };
+        fs::write(
+            cp_dir.join("checkpoint.json"),
+            serde_json::to_vec_pretty(&meta).map_err(|error| {
+                LinuxNamespaceError::CommandFailed(format!("serialize checkpoint meta: {error}"))
+            })?,
+        )?;
+        self.last_telemetry.insert(
+            id.clone(),
+            SandboxTelemetrySnapshot {
+                proxy_egress_bytes: None,
+                paused_storage_bytes: Some(bytes),
+            },
+        );
+        Ok(())
+    }
+
+    fn live_disk_snapshot(
+        &mut self,
+        id: &SandboxId,
+        checkpoint: &CheckpointRef,
+        metadata: &BTreeMap<String, String>,
+    ) -> Result<(), Self::Error> {
+        let sandbox = self
+            .sandboxes
+            .get(id)
+            .ok_or_else(|| LinuxNamespaceError::NotFound(id.clone()))?;
+        if !matches!(
+            sandbox.lifecycle,
+            mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen
+                | mabox_core::fsm::node::RuntimeInstancePhase::RunningQuarantined
+        ) {
+            return Err(LinuxNamespaceError::CommandFailed(format!(
+                "sandbox {id} must be Running for live_disk_snapshot (phase={:?})",
+                sandbox.lifecycle
+            )));
+        }
+        // Non-negotiable invariant: NEVER send SIGSTOP and NEVER fence proxy egress.
+        let cp_dir = self.checkpoint_dir(id.as_str(), &checkpoint.id);
+        let cp_rootfs = cp_dir.join("rootfs");
+        if cp_rootfs.exists() {
+            fs::remove_dir_all(&cp_rootfs)?;
+        }
+        let bytes = copy_tree_cow_with_hides(&sandbox.rootfs_dir, &cp_rootfs, &[])?;
+        let mut sanitized = sandbox.policy.clone();
+        sanitized.ensure_secret_placeholders();
+        let meta = LinuxNsCheckpointMeta {
+            image_ref: sandbox.spec.image_ref.clone(),
+            vcpu_count: sandbox.spec.vcpu_count,
+            memory_mib: sandbox.spec.memory_mib,
+            policy: sanitized,
+            snapshot_kind: mabox_core::CheckpointKind::DiskOnly,
+            metadata: metadata.clone(),
         };
         fs::write(
             cp_dir.join("checkpoint.json"),
@@ -996,7 +1073,7 @@ impl RuntimeControl for LinuxNamespaceRuntime {
             .source_sandbox
             .as_deref()
             .unwrap_or_else(|| id.as_str());
-        self.restore_internal(id, source, checkpoint, None)
+        self.restore_internal(id, source, checkpoint, None, None)
     }
 
     fn restore_with_policy(
@@ -1009,7 +1086,7 @@ impl RuntimeControl for LinuxNamespaceRuntime {
             .source_sandbox
             .as_deref()
             .unwrap_or_else(|| id.as_str());
-        self.restore_internal(id, source, checkpoint, Some(policy))
+        self.restore_internal(id, source, checkpoint, None, Some(policy))
     }
 
     fn restore_from(
@@ -1018,7 +1095,7 @@ impl RuntimeControl for LinuxNamespaceRuntime {
         source_sandbox: &str,
         checkpoint: &CheckpointRef,
     ) -> Result<(), Self::Error> {
-        self.restore_internal(id, source_sandbox, checkpoint, None)
+        self.restore_internal(id, source_sandbox, checkpoint, None, None)
     }
 
     fn restore_from_with_policy(
@@ -1028,7 +1105,18 @@ impl RuntimeControl for LinuxNamespaceRuntime {
         checkpoint: &CheckpointRef,
         policy: &SandboxPolicy,
     ) -> Result<(), Self::Error> {
-        self.restore_internal(id, source_sandbox, checkpoint, Some(policy))
+        self.restore_internal(id, source_sandbox, checkpoint, None, Some(policy))
+    }
+
+    fn restore_from_with_spec_and_policy(
+        &mut self,
+        id: &SandboxId,
+        spec: &SandboxSpec,
+        source_sandbox: &str,
+        checkpoint: &CheckpointRef,
+        policy: &SandboxPolicy,
+    ) -> Result<(), Self::Error> {
+        self.restore_internal(id, source_sandbox, checkpoint, Some(spec), Some(policy))
     }
 
     fn resume(&mut self, id: &SandboxId) -> Result<(), Self::Error> {

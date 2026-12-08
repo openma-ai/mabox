@@ -44,9 +44,9 @@ use crate::sqlite_store::{
     make_put_exec_result_op, make_put_node_op, make_put_operation_op, make_put_sandbox_op,
 };
 use crate::{
-    ApiKeyRecord, AuditEvent, CheckpointDeleteEvent, CheckpointDurabilityEvent, CheckpointRecord,
-    CheckpointRef, CheckpointRemoteState, CheckpointStatus, ControlError, ControlState,
-    ControlStore, CreateRequest, DEFRAG_MIGRATION_PLANNED_ACTION, DefragConfig,
+    ApiKeyRecord, AuditEvent, CheckpointDeleteEvent, CheckpointDurabilityEvent, CheckpointKind,
+    CheckpointRecord, CheckpointRef, CheckpointRemoteState, CheckpointStatus, ControlError,
+    ControlState, ControlStore, CreateRequest, DEFRAG_MIGRATION_PLANNED_ACTION, DefragConfig,
     DefragExecutionReport, DesiredState, ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey,
     LeaseRecord, METERING_STATE_TRANSITION_ACTION, NodeApplyRequest, NodeCheckpointDeleteDispatch,
     NodeCommand, NodeCommandKind, NodeDispatch, NodeEvent, NodeExecDispatch, NodeExecRequest,
@@ -55,15 +55,16 @@ use crate::{
     OperationPhase, OperationRef, PREEMPTION_PARKED_ACTION, PersistedExecRequest,
     PersistedExecResult, PersistedIdempotency, PersistedNode, PersistedOperation, PersistedSandbox,
     PersistedSpec, PruneStats, RebalanceAction, RebalanceConfig, RebalanceExecutionReport,
-    STATE_VERSION, SandboxKey, SandboxListFilter, SandboxListPage, SandboxPolicy, SandboxRecord,
-    SandboxStateWire, SchedulerStrategy, StoreError, TemplateBuildEvent, TemplateRecord,
-    TemplateStatus, apply_template_build_event, command_is_valid_for_state,
+    RestoreOptions, STATE_VERSION, SandboxKey, SandboxListFilter, SandboxListPage, SandboxPolicy,
+    SandboxRecord, SandboxStateWire, SchedulerStrategy, StoreError, TemplateBuildEvent,
+    TemplateRecord, TemplateStatus, apply_template_build_event, command_is_valid_for_state,
     decode_operation_cursor, decode_sandbox_cursor, default_pool_id, encode_operation_cursor,
-    encode_sandbox_cursor, is_assignable_sandbox_state, is_default_pool_id,
-    is_lifecycle_command_op, metering_state_transition_details, normalize_pool_id,
-    operation_matches_filter, requested_audit_action, sandbox_blocks_node_drain,
+    encode_sandbox_cursor, extract_live_disk_snapshot_metadata, is_assignable_sandbox_state,
+    is_default_pool_id, is_lifecycle_command_op, metering_state_transition_details,
+    normalize_pool_id, operation_matches_filter, requested_audit_action, sandbox_blocks_node_drain,
     sandbox_matches_filter, transitioned_audit_action, unix_now_ms, validate_api_key_id,
-    validate_api_key_record, validate_checkpoint_id, validate_template_id,
+    validate_api_key_record, validate_checkpoint_id, validate_checkpoint_metadata,
+    validate_template_id,
 };
 
 use mabox_core::fsm::persistence::{
@@ -2596,6 +2597,8 @@ impl LsmStore {
                 CheckpointRemoteState::Durable
             },
             durable_unix_ms,
+            snapshot_kind: CheckpointKind::FullMemoryAndDisk,
+            metadata: std::collections::BTreeMap::new(),
         });
         let audit_seq = self.inner.alloc_seq();
         let audit_order = self.inner.alloc_order();
@@ -2982,6 +2985,24 @@ impl LsmStore {
                 )));
             }
 
+            let target_cp = override_checkpoint
+                .cloned()
+                .or_else(|| self.get_sandbox_ref(key).and_then(|sb| sb.checkpoint));
+            let resolved_snapshot_kind = target_cp
+                .as_ref()
+                .and_then(|cp| {
+                    self.inner
+                        .checkpoints
+                        .pin()
+                        .get(&(
+                            key.tenant.clone(),
+                            cp.source_sandbox.clone(),
+                            cp.checkpoint_id.clone(),
+                        ))
+                        .map(|rec| rec.snapshot_kind)
+                })
+                .unwrap_or(CheckpointKind::FullMemoryAndDisk);
+
             let sb_g = self.inner.sandboxes.pin();
             let compute = sb_g.compute(key.clone(), |entry| match entry {
                 None => Operation::Abort(ControlError::NotFound(key.clone())),
@@ -3017,11 +3038,13 @@ impl LsmStore {
                     if let Some(cp) = override_checkpoint {
                         updated.checkpoint = Some(cp.clone());
                     }
-                    if let Some(opts) = restore_options
-                        && !opts.is_empty()
-                        && let Err(error) =
-                            opts.validate_and_apply(&mut updated.spec, &mut updated.policy)
-                    {
+                    let default_opts = RestoreOptions::default();
+                    let effective_opts = restore_options.unwrap_or(&default_opts);
+                    if let Err(error) = effective_opts.validate_and_apply_for_snapshot_kind(
+                        &mut updated.spec,
+                        &mut updated.policy,
+                        resolved_snapshot_kind,
+                    ) {
                         return Operation::Abort(error);
                     }
                     updated.fence_token = updated.fence_token.saturating_add(1);
@@ -3291,6 +3314,14 @@ impl LsmStore {
         desired: DesiredState,
         command_kind: &NodeCommandKind,
     ) -> Result<OperationRef, ControlError> {
+        if let NodeCommandKind::LiveDiskSnapshot {
+            checkpoint_id,
+            metadata,
+        } = command_kind
+        {
+            validate_checkpoint_id(checkpoint_id)?;
+            validate_checkpoint_metadata(metadata)?;
+        }
         let idem_key = (key.tenant.clone(), idempotency_key.0.clone());
         loop {
             if let Some(existing) = self.inner.idempotency.pin().get(&idem_key).cloned() {
@@ -3584,73 +3615,79 @@ impl LsmStore {
             new_op.item.kind,
             OperationKind::Resume | OperationKind::Restore
         );
+        let is_live_disk_snapshot = new_op.item.kind == OperationKind::LiveDiskSnapshot;
+        let live_snapshot_metadata =
+            extract_live_disk_snapshot_metadata(new_op.item.command.as_ref());
         let sb_g = self.inner.sandboxes.pin();
-        let sb_compute = sb_g.compute(key.clone(), |entry| match entry {
-            None => Operation::Abort(ControlError::NotFound(key.clone())),
-            Some((_, current)) => {
-                if mabox_core::fsm::sandbox::validate_fence_exact(
-                    mabox_core::fsm::FenceStamp::new(
-                        current.item.runtime_generation,
-                        current.item.fence_token,
-                    ),
-                    mabox_core::fsm::FenceStamp::new(event.generation, event.fence_token),
-                )
-                .is_err()
-                {
-                    return Operation::Abort(ControlError::StaleFence {
-                        expected_generation: current.item.runtime_generation,
-                        expected_fence: current.item.fence_token,
-                    });
-                }
-                let effects = match mabox_core::fsm::sandbox::evaluate_node_event_transition(
-                    current.item.observed.into(),
-                    event.observed.into(),
-                    event.error.is_some(),
-                    is_wake,
-                ) {
-                    Ok(effects) => effects,
-                    Err(err) => {
-                        return Operation::Abort(crate::map_node_event_fsm_error(
-                            err,
-                            event.observed,
-                        ));
+        let sb_compute =
+            sb_g.compute(key.clone(), |entry| match entry {
+                None => Operation::Abort(ControlError::NotFound(key.clone())),
+                Some((_, current)) => {
+                    if mabox_core::fsm::sandbox::validate_fence_exact(
+                        mabox_core::fsm::FenceStamp::new(
+                            current.item.runtime_generation,
+                            current.item.fence_token,
+                        ),
+                        mabox_core::fsm::FenceStamp::new(event.generation, event.fence_token),
+                    )
+                    .is_err()
+                    {
+                        return Operation::Abort(ControlError::StaleFence {
+                            expected_generation: current.item.runtime_generation,
+                            expected_fence: current.item.fence_token,
+                        });
                     }
-                };
-                let mut updated = current.item.clone();
-                updated.observed = event.observed;
-                if let Some(desired_state) = effects.revert_desired_to {
-                    match desired_state {
-                        mabox_core::SandboxState::Running => {
-                            updated.desired = DesiredState::Running;
+                    let effects =
+                        match mabox_core::fsm::sandbox::evaluate_node_event_transition_with_op(
+                            current.item.observed.into(),
+                            event.observed.into(),
+                            event.error.is_some(),
+                            is_wake,
+                            is_live_disk_snapshot,
+                        ) {
+                            Ok(effects) => effects,
+                            Err(err) => {
+                                return Operation::Abort(crate::map_node_event_fsm_error(
+                                    err,
+                                    event.observed,
+                                ));
+                            }
+                        };
+                    let mut updated = current.item.clone();
+                    updated.observed = event.observed;
+                    if let Some(desired_state) = effects.revert_desired_to {
+                        match desired_state {
+                            mabox_core::SandboxState::Running => {
+                                updated.desired = DesiredState::Running;
+                            }
+                            mabox_core::SandboxState::Paused => {
+                                updated.desired = DesiredState::Paused;
+                            }
+                            mabox_core::SandboxState::Stopped => {
+                                updated.desired = DesiredState::Stopped;
+                            }
+                            mabox_core::SandboxState::Creating
+                            | mabox_core::SandboxState::Dormant
+                            | mabox_core::SandboxState::Stopping
+                            | mabox_core::SandboxState::Failed => {}
                         }
-                        mabox_core::SandboxState::Paused => {
-                            updated.desired = DesiredState::Paused;
-                        }
-                        mabox_core::SandboxState::Stopped => {
-                            updated.desired = DesiredState::Stopped;
-                        }
-                        mabox_core::SandboxState::Creating
-                        | mabox_core::SandboxState::Dormant
-                        | mabox_core::SandboxState::Stopping
-                        | mabox_core::SandboxState::Failed => {}
                     }
+                    if effects.refresh_activity {
+                        updated.last_activity_unix_ms = at_unix_ms;
+                    }
+                    if event.checkpoint.is_some() {
+                        updated.checkpoint.clone_from(&event.checkpoint);
+                    }
+                    if effects.clear_assigned_node {
+                        updated.assigned_node = None;
+                    }
+                    updated.revision = updated.revision.saturating_add(1);
+                    Operation::Insert(Arc::new(Ordered {
+                        order: current.order,
+                        item: updated,
+                    }))
                 }
-                if effects.refresh_activity {
-                    updated.last_activity_unix_ms = at_unix_ms;
-                }
-                if event.checkpoint.is_some() {
-                    updated.checkpoint.clone_from(&event.checkpoint);
-                }
-                if effects.clear_assigned_node {
-                    updated.assigned_node = None;
-                }
-                updated.revision = updated.revision.saturating_add(1);
-                Operation::Insert(Arc::new(Ordered {
-                    order: current.order,
-                    item: updated,
-                }))
-            }
-        });
+            });
         let (old_sb, new_sb) = match sb_compute {
             Compute::Updated { old, new } => (Arc::clone(old.1), Arc::clone(new.1)),
             Compute::Aborted(error) => {
@@ -3677,11 +3714,12 @@ impl LsmStore {
         let audit_seq = self.inner.alloc_seq();
         let order = self.inner.alloc_order();
         let audit = make_op_transitioned_audit_at(audit_seq, &new_op.item, at_unix_ms);
-        let committed_effects = mabox_core::fsm::sandbox::evaluate_node_event_transition(
+        let committed_effects = mabox_core::fsm::sandbox::evaluate_node_event_transition_with_op(
             old_sb.item.observed.into(),
             new_sb.item.observed.into(),
             event.error.is_some(),
             is_wake,
+            is_live_disk_snapshot,
         )
         .ok();
         let metering_audit = committed_effects
@@ -3712,6 +3750,16 @@ impl LsmStore {
                     cp.source_sandbox.clone(),
                     cp.checkpoint_id.clone(),
                 );
+                let snapshot_kind = if is_live_disk_snapshot {
+                    CheckpointKind::DiskOnly
+                } else {
+                    CheckpointKind::FullMemoryAndDisk
+                };
+                let compat_class_id = if is_live_disk_snapshot {
+                    None
+                } else {
+                    new_sb.item.policy.required_compat_class.clone()
+                };
                 let existing = self.inner.checkpoints.pin().get(&cp_key).cloned();
                 let mut rec = existing.map_or_else(
                     || CheckpointRecord {
@@ -3722,18 +3770,27 @@ impl LsmStore {
                         pool: new_sb.item.pool_id().to_owned(),
                         node_id: new_sb.item.assigned_node.clone(),
                         storage_bytes: None,
-                        compat_class_id: new_sb.item.policy.required_compat_class.clone(),
+                        compat_class_id: compat_class_id.clone(),
                         created_unix_ms: at_unix_ms,
                         deleted_unix_ms: None,
                         error: None,
                         remote_state: CheckpointRemoteState::Durable,
                         durable_unix_ms: None,
+                        snapshot_kind,
+                        metadata: live_snapshot_metadata.clone(),
                     },
                     |prev| prev.as_ref().clone(),
                 );
                 rec.status = CheckpointStatus::Active;
                 rec.deleted_unix_ms = None;
                 rec.error = None;
+                rec.snapshot_kind = snapshot_kind;
+                if !live_snapshot_metadata.is_empty() {
+                    rec.metadata = live_snapshot_metadata.clone();
+                }
+                if is_live_disk_snapshot {
+                    rec.compat_class_id = None;
+                }
                 if rec.node_id.is_none() {
                     rec.node_id.clone_from(&new_sb.item.assigned_node);
                 }
@@ -4347,6 +4404,17 @@ impl LsmStore {
                 }
             };
 
+            let snapshot_kind = self
+                .inner
+                .checkpoints
+                .pin()
+                .get(&(
+                    source.tenant.clone(),
+                    checkpoint.source_sandbox.clone(),
+                    checkpoint.checkpoint_id.clone(),
+                ))
+                .map_or(CheckpointKind::FullMemoryAndDisk, |rec| rec.snapshot_kind);
+
             let mut child_record = source_record;
             child.tenant.clone_into(&mut child_record.tenant);
             child_name.clone_into(&mut child_record.sandbox);
@@ -4367,10 +4435,11 @@ impl LsmStore {
                 }
                 child_record.policy = override_policy;
             }
-            if !options.is_empty()
-                && let Err(error) =
-                    options.validate_and_apply(&mut child_record.spec, &mut child_record.policy)
-            {
+            if let Err(error) = options.validate_and_apply_for_snapshot_kind(
+                &mut child_record.spec,
+                &mut child_record.policy,
+                snapshot_kind,
+            ) {
                 self.inner.sandbox_ids.pin().remove(&child_name);
                 return Err(error);
             }
@@ -7045,16 +7114,27 @@ impl LsmStore {
         } else {
             // Never resurrect deleted or unknown checkpoints; only allow upsert
             // during the narrow race where a fast background upload finishes
-            // before an in-flight Pause/Snapshot event arrives.
-            let has_inflight_snapshot = self.inner.operations.pin().values().any(|op| {
-                op.item.tenant == resolved_tenant
-                    && op.item.sandbox == event.source_sandbox
-                    && matches!(
-                        op.item.phase,
-                        OperationPhase::Pending | OperationPhase::Running
-                    )
-                    && matches!(op.item.kind, OperationKind::Pause | OperationKind::Snapshot)
-            });
+            // before an in-flight Pause/Snapshot/LiveDiskSnapshot event arrives.
+            let inflight_op = self
+                .inner
+                .operations
+                .pin()
+                .values()
+                .find(|op| {
+                    op.item.tenant == resolved_tenant
+                        && op.item.sandbox == event.source_sandbox
+                        && matches!(
+                            op.item.phase,
+                            OperationPhase::Pending | OperationPhase::Running
+                        )
+                        && matches!(
+                            op.item.kind,
+                            OperationKind::Pause
+                                | OperationKind::Snapshot
+                                | OperationKind::LiveDiskSnapshot
+                        )
+                })
+                .cloned();
             let already_deleted = self.inner.audit_events.pin().values().any(|audit| {
                 audit.tenant == resolved_tenant
                     && audit.sandbox == event.source_sandbox
@@ -7065,9 +7145,18 @@ impl LsmStore {
                         .and_then(serde_json::Value::as_str)
                         == Some(event.checkpoint_id.as_str())
             });
-            if !has_inflight_snapshot || already_deleted {
+            let Some(inflight_op) = inflight_op else {
+                return Ok(None);
+            };
+            if already_deleted {
                 return Ok(None);
             }
+            let snapshot_kind = if inflight_op.item.kind == OperationKind::LiveDiskSnapshot {
+                CheckpointKind::DiskOnly
+            } else {
+                CheckpointKind::FullMemoryAndDisk
+            };
+            let metadata = extract_live_disk_snapshot_metadata(inflight_op.item.command.as_ref());
             CheckpointRecord {
                 tenant: resolved_tenant,
                 sandbox: event.source_sandbox.clone(),
@@ -7085,6 +7174,8 @@ impl LsmStore {
                 },
                 durable_unix_ms: event.remote_state.is_durable().then_some(event.at_unix_ms),
                 remote_state: event.remote_state.clone(),
+                snapshot_kind,
+                metadata,
             }
         };
         if regressed {

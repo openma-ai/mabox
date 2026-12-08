@@ -1010,6 +1010,13 @@ struct VzCheckpointMetadata {
     arch: String,
     #[serde(default)]
     kernel_fingerprint: String,
+    #[serde(
+        default,
+        skip_serializing_if = "mabox_core::CheckpointKind::is_full_memory_and_disk"
+    )]
+    snapshot_kind: mabox_core::CheckpointKind,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    metadata: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug)]
@@ -3494,6 +3501,8 @@ impl RuntimeControl for AppleVzRuntime {
             } else {
                 file_fingerprint(&settings.kernel_image)
             },
+            snapshot_kind: mabox_core::CheckpointKind::FullMemoryAndDisk,
+            metadata: std::collections::BTreeMap::new(),
         };
         let meta_bytes = serde_json::to_vec_pretty(&meta).map_err(|error| {
             AppleVzRuntimeError::Control(format!(
@@ -3534,6 +3543,112 @@ impl RuntimeControl for AppleVzRuntime {
             SandboxTelemetrySnapshot {
                 proxy_egress_bytes: egress_bytes,
                 paused_storage_bytes: Some(rootfs_clone.bytes.saturating_add(vmstate_bytes)),
+            },
+        );
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn live_disk_snapshot(
+        &mut self,
+        id: &SandboxId,
+        checkpoint: &CheckpointRef,
+        metadata: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), Self::Error> {
+        let sandbox = self
+            .sandboxes
+            .get(id)
+            .ok_or_else(|| AppleVzRuntimeError::NotFound(id.clone()))?;
+        if !matches!(
+            sandbox.lifecycle,
+            mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen
+                | mabox_core::fsm::node::RuntimeInstancePhase::RunningQuarantined
+        ) {
+            return Err(AppleVzRuntimeError::Control(format!(
+                "sandbox {id} must be Running for live_disk_snapshot (phase={:?})",
+                sandbox.lifecycle
+            )));
+        }
+        // Non-negotiable invariant: NEVER pause VM, NEVER call `save`, NEVER fence egress.
+        let cp_dir = self.checkpoint_dir(id.as_str(), &checkpoint.id);
+        fs::create_dir_all(&cp_dir)?;
+        let rootfs_dst_name = if sandbox.guest_os == VzGuestOs::MacOs {
+            "rootfs.img"
+        } else {
+            "rootfs.ext4"
+        };
+        let rootfs_clone = clone_file_cow(&sandbox.rootfs_path, &cp_dir.join(rootfs_dst_name))?;
+        if sandbox.machine_id_path.is_file() {
+            fs::copy(&sandbox.machine_id_path, cp_dir.join("machine-id.bin"))?;
+        }
+        let has_auxiliary_storage = if let Some(aux) = &sandbox.auxiliary_storage_path
+            && aux.is_file()
+        {
+            let _ = clone_file_cow(aux, &cp_dir.join("aux.img"))?;
+            true
+        } else {
+            false
+        };
+        let has_data_disk = if let Some(data_disk) = &sandbox.data_disk_path
+            && data_disk.is_file()
+        {
+            let _ = clone_file_cow(data_disk, &cp_dir.join("data.ext4"))?;
+            true
+        } else {
+            false
+        };
+        let src_stage = sandbox.sandbox_dir.join("stage");
+        if src_stage.is_dir() && dir_has_entries(&src_stage) {
+            let cp_stage = cp_dir.join("stage");
+            if cp_stage.exists() {
+                let _ = fs::remove_dir_all(&cp_stage);
+            }
+            copy_dir_cow_with_hides(&src_stage, &cp_stage, &[])?;
+        }
+        let settings = self.resolve_vz_settings(&sandbox.policy, &sandbox.spec);
+        let mut sanitized_policy = sandbox.policy.clone();
+        sanitized_policy.ensure_secret_placeholders();
+        let meta = VzCheckpointMetadata {
+            spec: PersistedVzSpec {
+                image_ref: sandbox.spec.image_ref.clone(),
+                vcpu_count: sandbox.spec.vcpu_count,
+                memory_mib: sandbox.spec.memory_mib,
+            },
+            policy: sanitized_policy,
+            guest_os: sandbox.guest_os,
+            has_vmstate: false,
+            has_data_disk,
+            has_placeholder_vdb: !has_data_disk && sandbox.has_placeholder_vdb,
+            has_auxiliary_storage,
+            hardware_model_path: sandbox
+                .hardware_model_path
+                .as_ref()
+                .map(|p| p.display().to_string()),
+            host_shares: sandbox.host_shares.clone(),
+            arch: env::consts::ARCH.to_owned(),
+            kernel_fingerprint: if sandbox.guest_os == VzGuestOs::MacOs {
+                String::new()
+            } else {
+                file_fingerprint(&settings.kernel_image)
+            },
+            snapshot_kind: mabox_core::CheckpointKind::DiskOnly,
+            metadata: metadata.clone(),
+        };
+        let meta_bytes = serde_json::to_vec_pretty(&meta).map_err(|error| {
+            AppleVzRuntimeError::Control(format!(
+                "failed to serialize checkpoint metadata: {error}"
+            ))
+        })?;
+        fs::write(cp_dir.join("checkpoint.json"), meta_bytes)?;
+        let egress_bytes = sandbox.proxy_handle.as_ref().map(|handle| {
+            let stats = handle.stats();
+            stats.bytes_tx.saturating_add(stats.bytes_rx)
+        });
+        self.last_telemetry.insert(
+            id.clone(),
+            SandboxTelemetrySnapshot {
+                proxy_egress_bytes: egress_bytes,
+                paused_storage_bytes: Some(rootfs_clone.bytes),
             },
         );
         Ok(())
@@ -4340,6 +4455,8 @@ mod tests {
             host_shares: Vec::new(),
             arch: foreign_arch.to_owned(),
             kernel_fingerprint: "deadbeef".to_owned(),
+            snapshot_kind: mabox_core::CheckpointKind::FullMemoryAndDisk,
+            metadata: std::collections::BTreeMap::new(),
         };
         fs::write(
             cp_dir.join("checkpoint.json"),

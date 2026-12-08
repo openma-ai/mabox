@@ -3200,6 +3200,7 @@ async fn execute_command_dispatch<T: ControlTransport>(
         &tenant,
     );
     let is_start = matches!(command.kind, NodeCommandKind::Start);
+    let is_live_disk_snapshot = matches!(command.kind, NodeCommandKind::LiveDiskSnapshot { .. });
     let required_compat_class = dispatch.request.spec.policy.required_compat_class.clone();
     let profile_ephemeral = dispatch
         .request
@@ -3814,7 +3815,8 @@ async fn execute_command_dispatch<T: ControlTransport>(
         hook(shape.0, shape.1);
     }
 
-    let checkpoint_remote_state = if event.observed == SandboxStateWire::Paused
+    let checkpoint_remote_state = if (event.observed == SandboxStateWire::Paused
+        || (is_live_disk_snapshot && event.observed == SandboxStateWire::Running))
         && event.error.is_none()
         && event.checkpoint.is_some()
     {

@@ -241,8 +241,33 @@ pub const fn evaluate_node_event_transition(
     has_error: bool,
     is_wake_op: bool,
 ) -> Result<NodeEventTransitionEffects, SandboxFsmError> {
+    evaluate_node_event_transition_with_op(prev, next, has_error, is_wake_op, false)
+}
+
+/// Variant of [`evaluate_node_event_transition`] that also enforces zero-pause
+/// `LiveDiskSnapshot` invariants (`INV-S14`): a successful live disk snapshot
+/// MUST observe `SandboxState::Running`, records an active checkpoint, keeps
+/// `assigned_node` intact, and never pauses or stops the sandbox.
+///
+/// # Errors
+///
+/// Returns [`SandboxFsmError::CannotDormantWithDirtyRam`] or
+/// [`SandboxFsmError::IllegalTransition`].
+pub const fn evaluate_node_event_transition_with_op(
+    prev: SandboxState,
+    next: SandboxState,
+    has_error: bool,
+    is_wake_op: bool,
+    is_live_disk_snapshot: bool,
+) -> Result<NodeEventTransitionEffects, SandboxFsmError> {
     if let Err(err) = validate_node_event_transition(prev, next) {
         return Err(err);
+    }
+    if is_live_disk_snapshot && !has_error && !matches!(next, SandboxState::Running) {
+        return Err(SandboxFsmError::IllegalTransition {
+            from: prev,
+            to: next,
+        });
     }
     let revert_desired_to = if has_error {
         match next {
@@ -259,7 +284,9 @@ pub const fn evaluate_node_event_transition(
         revert_desired_to,
         refresh_activity: matches!(next, SandboxState::Running) && is_wake_op,
         clear_assigned_node: matches!(next, SandboxState::Stopped),
-        record_active_checkpoint: matches!(next, SandboxState::Paused) && !has_error,
+        record_active_checkpoint: !has_error
+            && (matches!(next, SandboxState::Paused)
+                || (is_live_disk_snapshot && matches!(next, SandboxState::Running))),
         emit_metering_transition: !matches!(
             (prev, next),
             (SandboxState::Creating, SandboxState::Creating)
@@ -322,6 +349,14 @@ pub enum SandboxEvent {
         fence: FenceStamp,
     },
     Pause {
+        caller_tenant: u8,
+        sandbox_id: u8,
+        node_id: u8,
+        fence: FenceStamp,
+    },
+    /// Zero-pause, zero-egress-fence live disk-only checkpoint while the
+    /// sandbox stays strictly `Running` on `node_id` with its live VM intact.
+    LiveDiskSnapshot {
         caller_tenant: u8,
         sandbox_id: u8,
         node_id: u8,
@@ -547,6 +582,30 @@ impl PureStateMachine for SandboxFsm {
                 sb.assigned_node = None;
                 sb.fence = sb.fence.next_fence();
                 next.live_vms.remove(&(node_id, sandbox_id));
+            }
+            SandboxEvent::LiveDiskSnapshot {
+                caller_tenant,
+                sandbox_id,
+                node_id,
+                fence,
+            } => {
+                let Some(sb) = next.sandboxes.get_mut(&sandbox_id) else {
+                    return Err(SandboxFsmError::NotFound);
+                };
+                Self::check_tenant(sb, caller_tenant)?;
+                validate_fence_exact(sb.fence, fence)?;
+                if sb.assigned_node != Some(node_id) {
+                    return Err(SandboxFsmError::WrongOwnerNode);
+                }
+                if sb.observed != SandboxState::Running {
+                    return Err(SandboxFsmError::IllegalTransition {
+                        from: sb.observed,
+                        to: SandboxState::Running,
+                    });
+                }
+                // Sandbox stays strictly `Running` on `node_id` with its live
+                // VM and active network untouched!
+                sb.has_checkpoint = true;
             }
             SandboxEvent::EnterDormant {
                 caller_tenant,
@@ -887,8 +946,9 @@ mod tests {
     use super::{
         FenceStamp, IdemSlotEffect, IdemSlotEvent, IdemSlotFsm, IdemSlotState,
         NodeEventTransitionEffects, SandboxClusterState, SandboxEvent, SandboxFsm, SandboxFsmError,
-        evaluate_node_event_transition, is_assignable_sandbox_state, validate_emergency_checkpoint,
-        validate_exec_completion, validate_exec_running_for_completion, validate_node_event_fences,
+        evaluate_node_event_transition, evaluate_node_event_transition_with_op,
+        is_assignable_sandbox_state, validate_emergency_checkpoint, validate_exec_completion,
+        validate_exec_running_for_completion, validate_node_event_fences,
         validate_node_event_transition, validate_volume_attach,
     };
     use crate::SandboxState;
@@ -1210,6 +1270,53 @@ mod tests {
                 emit_metering_transition: true,
             })
         );
+        // LiveDiskSnapshot keeps observed == Running, records active checkpoint,
+        // keeps assigned_node intact, and rejects any non-Running clean observation.
+        assert_eq!(
+            evaluate_node_event_transition_with_op(
+                SandboxState::Running,
+                SandboxState::Running,
+                false,
+                false,
+                true
+            ),
+            Ok(NodeEventTransitionEffects {
+                revert_desired_to: None,
+                refresh_activity: false,
+                clear_assigned_node: false,
+                record_active_checkpoint: true,
+                emit_metering_transition: false,
+            })
+        );
+        assert_eq!(
+            evaluate_node_event_transition_with_op(
+                SandboxState::Running,
+                SandboxState::Paused,
+                false,
+                false,
+                true
+            ),
+            Err(SandboxFsmError::IllegalTransition {
+                from: SandboxState::Running,
+                to: SandboxState::Paused,
+            })
+        );
+        assert_eq!(
+            evaluate_node_event_transition_with_op(
+                SandboxState::Running,
+                SandboxState::Running,
+                true,
+                false,
+                true
+            ),
+            Ok(NodeEventTransitionEffects {
+                revert_desired_to: Some(SandboxState::Running),
+                refresh_activity: false,
+                clear_assigned_node: false,
+                record_active_checkpoint: false,
+                emit_metering_transition: false,
+            })
+        );
         let _ = BTreeMap::<u8, u8>::new();
     }
 
@@ -1338,6 +1445,67 @@ mod tests {
         assert!(st.live_vms.contains_key(&(1, 1)));
         assert!(st.live_vms.contains_key(&(2, 2)));
         assert!(SandboxFsm::check_invariants(&st).is_ok());
+
+        // LiveDiskSnapshot keeps sandbox strictly Running with active live VM
+        // intact, sets has_checkpoint, and rejects cross-tenant / wrong-node / stale-fence calls.
+        assert_eq!(
+            SandboxFsm::step(
+                &st,
+                &SandboxEvent::LiveDiskSnapshot {
+                    caller_tenant: 2,
+                    sandbox_id: 1,
+                    node_id: 1,
+                    fence: f1,
+                },
+            ),
+            Err(SandboxFsmError::CrossTenantAccess)
+        );
+        assert_eq!(
+            SandboxFsm::step(
+                &st,
+                &SandboxEvent::LiveDiskSnapshot {
+                    caller_tenant: 1,
+                    sandbox_id: 1,
+                    node_id: 2,
+                    fence: f1,
+                },
+            ),
+            Err(SandboxFsmError::WrongOwnerNode)
+        );
+        assert_eq!(
+            SandboxFsm::step(
+                &st,
+                &SandboxEvent::LiveDiskSnapshot {
+                    caller_tenant: 1,
+                    sandbox_id: 1,
+                    node_id: 1,
+                    fence: FenceStamp::new(0, 0),
+                },
+            ),
+            Err(SandboxFsmError::StaleFence {
+                expected: f1,
+                actual: FenceStamp::new(0, 0),
+            })
+        );
+        let live_snapped = SandboxFsm::step(
+            &st,
+            &SandboxEvent::LiveDiskSnapshot {
+                caller_tenant: 1,
+                sandbox_id: 1,
+                node_id: 1,
+                fence: f1,
+            },
+        )
+        .unwrap();
+        assert_eq!(live_snapped.effects, Vec::new());
+        assert_eq!(
+            live_snapped.state.sandboxes[&1].observed,
+            SandboxState::Running
+        );
+        assert_eq!(live_snapped.state.sandboxes[&1].assigned_node, Some(1));
+        assert!(live_snapped.state.sandboxes[&1].has_checkpoint);
+        assert!(live_snapped.state.live_vms.contains_key(&(1, 1)));
+        assert!(SandboxFsm::check_invariants(&live_snapped.state).is_ok());
 
         // Duplicate NodeStarted while already Running rejected; worker HWM replay rejected.
         assert_eq!(

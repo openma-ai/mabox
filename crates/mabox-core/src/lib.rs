@@ -75,6 +75,45 @@ pub enum SandboxState {
     Failed,
 }
 
+/// Classification of checkpoint payload captured for a sandbox.
+#[derive(
+    Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointKind {
+    /// Full VM memory + device state + writable disk state (`Pause` / `Snapshot`).
+    #[default]
+    FullMemoryAndDisk,
+    /// Crash-consistent disk-only checkpoint captured without pausing or
+    /// fencing the running sandbox (`LiveDiskSnapshot`).
+    DiskOnly,
+}
+
+impl CheckpointKind {
+    /// Returns `true` when this checkpoint is [`Self::FullMemoryAndDisk`].
+    #[must_use]
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    pub const fn is_full_memory_and_disk(&self) -> bool {
+        matches!(self, Self::FullMemoryAndDisk)
+    }
+
+    /// Returns `true` when this checkpoint is [`Self::DiskOnly`].
+    #[must_use]
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    pub const fn is_disk_only(&self) -> bool {
+        matches!(self, Self::DiskOnly)
+    }
+
+    /// Stable lowercase wire/SQL representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FullMemoryAndDisk => "full_memory_and_disk",
+            Self::DiskOnly => "disk_only",
+        }
+    }
+}
+
 impl SandboxState {
     /// Returns whether a lifecycle transition is valid for this state machine.
     ///

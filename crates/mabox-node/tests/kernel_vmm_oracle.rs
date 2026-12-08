@@ -851,7 +851,7 @@ fn cow_fork_isolation_and_zero_copy_cas_immutability() {
 
     let cas_mem_path = runtime
         .storage()
-        .resolve(&manifest.memory.digest)
+        .resolve(&manifest.memory.as_ref().expect("memory").digest)
         .expect("resolve immutable CAS memory blob");
 
     // Restore parent-sb and fork child-sb from parent-sb/cp-full.
@@ -1069,7 +1069,7 @@ fn chaos_corrupted_blob_and_missing_golden_fail_closed() {
     // Flip 1 byte in the immutable CAS object on disk!
     let cas_mem_path = runtime
         .storage()
-        .resolve(&manifest.memory.digest)
+        .resolve(&manifest.memory.as_ref().expect("memory").digest)
         .expect("resolve CAS memory object");
     let mut corrupted = fs::read(&cas_mem_path).expect("read CAS object");
     corrupted[123] ^= 0xFF;
@@ -6045,7 +6045,7 @@ fn remote_cas_template_prewarm_and_persistent_protection_oracle() {
     assert!(!report.already_warm);
     assert!(report.memory_warmed);
     assert!(
-        store2.has_local_blob(&manifest.memory.digest),
+        store2.has_local_blob(&manifest.memory.as_ref().expect("memory").digest),
         "materialized raw golden memory must be locally cached for instant file_map_private"
     );
 
@@ -6060,7 +6060,9 @@ fn remote_cas_template_prewarm_and_persistent_protection_oracle() {
     let store2_restarted =
         LayerStore::with_backend(&node2_storage_root, cfg2, Arc::clone(&backend));
     assert!(store2_restarted.is_template_protected(&rootfs_blob.digest));
-    assert!(store2_restarted.is_template_protected(&manifest.memory.digest));
+    assert!(
+        store2_restarted.is_template_protected(&manifest.memory.as_ref().expect("memory").digest)
+    );
 
     for i in 0..8_u8 {
         let junk = root.join(format!("oneshot-{i}.bin"));
@@ -6072,7 +6074,7 @@ fn remote_cas_template_prewarm_and_persistent_protection_oracle() {
         "template rootfs must survive one-shot cache pressure across node restart"
     );
     assert!(
-        store2_restarted.has_local_blob(&manifest.memory.digest),
+        store2_restarted.has_local_blob(&manifest.memory.as_ref().expect("memory").digest),
         "golden snapshot memory must survive one-shot cache pressure across node restart"
     );
 
@@ -6366,8 +6368,16 @@ fn restore_mode_cross_tier_disk_only_resize_and_auto_fallback_oracle() {
         ),
         "unexpected error: {err:?}"
     );
-    assert!(!rt_l1.storage().has_local_blob(&manifest.vm_state.digest));
-    assert!(!rt_l1.storage().has_local_blob(&manifest.memory.digest));
+    assert!(
+        !rt_l1
+            .storage()
+            .has_local_blob(&manifest.vm_state.as_ref().expect("vm_state").digest)
+    );
+    assert!(
+        !rt_l1
+            .storage()
+            .has_local_blob(&manifest.memory.as_ref().expect("memory").digest)
+    );
 
     // B) `RestoreMode::Auto` on L1 host transparently falls back to disk-only cold boot,
     //    preserves DiskDelta, skips vm_state/memory fetch, and reports explicit RestoreOutcome!
@@ -6410,8 +6420,12 @@ fn restore_mode_cross_tier_disk_only_resize_and_auto_fallback_oracle() {
         Some(RestoreOutcome::disk("virtualization_tier_mismatch"))
     );
     assert!(
-        !rt_l1.storage().has_local_blob(&manifest.vm_state.digest)
-            && !rt_l1.storage().has_local_blob(&manifest.memory.digest),
+        !rt_l1
+            .storage()
+            .has_local_blob(&manifest.vm_state.as_ref().expect("vm_state").digest)
+            && !rt_l1
+                .storage()
+                .has_local_blob(&manifest.memory.as_ref().expect("memory").digest),
         "cross-tier auto fallback must never download unusable vm_state or memory blobs"
     );
     let mut probe = vec![0_u8; 23];

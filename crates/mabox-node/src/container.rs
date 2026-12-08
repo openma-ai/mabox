@@ -400,6 +400,13 @@ struct PersistedContainerCheckpoint {
     vcpu_count: u8,
     memory_mib: u32,
     policy: SandboxPolicy,
+    #[serde(
+        default,
+        skip_serializing_if = "mabox_core::CheckpointKind::is_full_memory_and_disk"
+    )]
+    snapshot_kind: mabox_core::CheckpointKind,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    metadata: BTreeMap<String, String>,
 }
 
 struct ContainerRecord {
@@ -1379,6 +1386,64 @@ impl RuntimeControl for ContainerRuntime {
             vcpu_count: record.vcpu_count,
             memory_mib: record.memory_mib,
             policy: record.policy.clone(),
+            snapshot_kind: mabox_core::CheckpointKind::FullMemoryAndDisk,
+            metadata: BTreeMap::new(),
+        };
+        let encoded = serde_json::to_vec_pretty(&meta)
+            .map_err(|error| ContainerRuntimeError::Policy(error.to_string()))?;
+        fs::write(&checkpoint_path, encoded)?;
+
+        let proxy_egress_bytes = record.proxy.as_ref().map(|handle| {
+            handle
+                .stats()
+                .bytes_tx
+                .saturating_add(handle.stats().bytes_rx)
+        });
+        self.last_telemetry.insert(
+            id.clone(),
+            SandboxTelemetrySnapshot {
+                proxy_egress_bytes,
+                paused_storage_bytes: None,
+            },
+        );
+        Ok(())
+    }
+
+    fn live_disk_snapshot(
+        &mut self,
+        id: &SandboxId,
+        checkpoint: &CheckpointRef,
+        metadata: &BTreeMap<String, String>,
+    ) -> Result<(), Self::Error> {
+        let record = self
+            .sandboxes
+            .get(id)
+            .ok_or_else(|| ContainerRuntimeError::NotFound(id.clone()))?;
+        let source_sandbox = checkpoint.source_sandbox.as_deref().unwrap_or(id.as_str());
+        let checkpoint_path = self.checkpoint_path(source_sandbox, &checkpoint.id)?;
+        if let Some(parent) = checkpoint_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let image_tag = checkpoint_image_tag(source_sandbox, &checkpoint.id);
+
+        // Zero-intrusion invariant: commit with `--pause=false`, never pause or fence.
+        let mut commit = Command::new(&self.config.engine_bin);
+        commit
+            .arg("commit")
+            .arg("--pause=false")
+            .arg(&record.container_name)
+            .arg(&image_tag);
+        run_command("live_disk_snapshot", commit)?;
+
+        let meta = PersistedContainerCheckpoint {
+            source_sandbox: source_sandbox.to_owned(),
+            checkpoint_id: checkpoint.id.clone(),
+            image_tag,
+            vcpu_count: record.vcpu_count,
+            memory_mib: record.memory_mib,
+            policy: record.policy.clone(),
+            snapshot_kind: mabox_core::CheckpointKind::DiskOnly,
+            metadata: metadata.clone(),
         };
         let encoded = serde_json::to_vec_pretty(&meta)
             .map_err(|error| ContainerRuntimeError::Policy(error.to_string()))?;

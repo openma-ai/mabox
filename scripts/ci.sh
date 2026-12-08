@@ -263,6 +263,7 @@ mutants() {
         --file crates/mabox-core/src/fsm/tunnel/drain.rs \
         --file crates/mabox-core/src/fsm/tunnel/session.rs \
         --file crates/mabox-core/src/fsm/tunnel/stream_flow.rs \
+        --file crates/mabox-core/src/fsm/ublk_gen_roll.rs \
         --file crates/mabox-core/src/fsm/ublk_uffd.rs \
         --file crates/mabox-core/src/fsm/vfs/cache.rs \
         --file crates/mabox-core/src/fsm/vfs/fence.rs \

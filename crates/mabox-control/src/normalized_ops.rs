@@ -26,14 +26,15 @@ use crate::normalized_postgres::{
     operation_kind_to_str, operation_phase_to_str, sandbox_state_to_str, u64_to_i64,
 };
 use crate::{
-    AuditEvent, CheckpointRecord, CheckpointRef, CheckpointStatus, ControlError, CreateRequest,
-    DesiredState, ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey, LeaseRecord,
-    NodeCommand, NodeCommandKind, NodeEvent, NodeExecRequest, NodeExecResult, NodeHeartbeatMetrics,
-    NodeId, NodeRestartReconcileReport, Operation, OperationKind, OperationPhase, OperationRef,
-    PersistedOperation, PersistedSandbox, PersistedSpec, PruneStats, SandboxKey, SandboxPolicy,
-    SandboxRecord, SandboxStateWire, StoreError, command_is_valid_for_state,
-    is_assignable_sandbox_state, is_default_pool_id, requested_audit_action, unix_now_ms,
-    validate_checkpoint_id, validate_node_event_transition,
+    AuditEvent, CheckpointKind, CheckpointRecord, CheckpointRef, CheckpointStatus, ControlError,
+    CreateRequest, DesiredState, ExecOperationRef, ExecRecord, ExecRequest, IdempotencyKey,
+    LeaseRecord, NodeCommand, NodeCommandKind, NodeEvent, NodeExecRequest, NodeExecResult,
+    NodeHeartbeatMetrics, NodeId, NodeRestartReconcileReport, Operation, OperationKind,
+    OperationPhase, OperationRef, PersistedOperation, PersistedSandbox, PersistedSpec, PruneStats,
+    SandboxKey, SandboxPolicy, SandboxRecord, SandboxStateWire, StoreError,
+    command_is_valid_for_state, extract_live_disk_snapshot_metadata, is_assignable_sandbox_state,
+    is_default_pool_id, map_node_event_fsm_error, requested_audit_action, unix_now_ms,
+    validate_checkpoint_id, validate_checkpoint_metadata,
 };
 
 fn is_unique_violation(error: &tokio_postgres::Error, constraint: &str) -> bool {
@@ -135,7 +136,9 @@ fn build_replay_op_ref(
 
 fn allowed_observed_states(command: &NodeCommandKind) -> &'static [&'static str] {
     match command {
-        NodeCommandKind::Pause | NodeCommandKind::Snapshot { .. } => &["Running"],
+        NodeCommandKind::Pause
+        | NodeCommandKind::Snapshot { .. }
+        | NodeCommandKind::LiveDiskSnapshot { .. } => &["Running"],
         NodeCommandKind::Resume => &["Paused", "Dormant"],
         NodeCommandKind::Destroy => &["Running", "Paused", "Dormant", "Failed"],
         NodeCommandKind::Start | NodeCommandKind::Restore { .. } => &["Creating", "Dormant"],
@@ -1010,6 +1013,14 @@ pub(crate) async fn op_request_node_command(
     command_kind: &NodeCommandKind,
     external_audit: Option<&dyn crate::AuditStore>,
 ) -> Result<OperationRef, ControlError> {
+    if let NodeCommandKind::LiveDiskSnapshot {
+        checkpoint_id,
+        metadata,
+    } = command_kind
+    {
+        validate_checkpoint_id(checkpoint_id)?;
+        validate_checkpoint_metadata(metadata)?;
+    }
     let tenant = key.tenant.as_str();
     let sandbox_id = key.sandbox.as_str();
     let desired_str = desired_state_to_str(desired);
@@ -1042,7 +1053,7 @@ pub(crate) async fn op_request_node_command(
                      AND o.generation = mabox_sandboxes.runtime_generation \
                      AND o.fence_token = mabox_sandboxes.fence_token \
                      AND o.phase IN ('Pending', 'Running') \
-                     AND o.kind IN ('Pause', 'Snapshot', 'Resume', 'Destroy')\
+                     AND o.kind IN ('Pause', 'Snapshot', 'LiveDiskSnapshot', 'Resume', 'Destroy')\
                ) \
                AND NOT EXISTS (\
                    SELECT 1 FROM mabox_idempotency_keys \
@@ -1193,7 +1204,7 @@ pub(crate) async fn op_request_node_command(
                    AND generation = $3 \
                    AND fence_token = $4 \
                    AND phase IN ('Pending', 'Running') \
-                   AND kind IN ('Pause', 'Snapshot', 'Resume', 'Destroy') \
+                   AND kind IN ('Pause', 'Snapshot', 'LiveDiskSnapshot', 'Resume', 'Destroy') \
                  LIMIT 1",
             )
             .await
@@ -1268,7 +1279,8 @@ pub(crate) async fn op_apply_node_event_at(
                    AND o.generation = $4 \
                    AND o.fence_token = $5 \
                    AND o.phase NOT IN ('Succeeded', 'Failed') \
-                 RETURNING o.kind, p.prev_observed\
+                   AND NOT (o.kind = 'LiveDiskSnapshot' AND $7 = 'Succeeded' AND $6 <> 'Running') \
+                 RETURNING o.kind, p.prev_observed, o.command\
              ), updated_sb AS (\
                  UPDATE mabox_sandboxes s \
                  SET observed = $6, \
@@ -1312,7 +1324,7 @@ pub(crate) async fn op_apply_node_event_at(
                      s.runtime_generation, s.fence_token, s.assigned_node, s.checkpoint, \
                      s.lease_expires_at_unix_ms, s.lease_hard_deadline_unix_ms, \
                      s.lease_renewal_window_ms, s.revision, s.policy, \
-                     s.last_activity_unix_ms, s.pending_assignment, o.kind AS op_kind, o.prev_observed\
+                     s.last_activity_unix_ms, s.pending_assignment, o.kind AS op_kind, o.prev_observed, o.command AS op_command\
              ), ins_audit AS (\
                  INSERT INTO mabox_audit_events (\
                      event_id, at_unix_ms, tenant_id, sandbox_id, \
@@ -1351,7 +1363,7 @@ pub(crate) async fn op_apply_node_event_at(
                     u.lease_renewal_window_ms, u.revision, u.policy, \
                     u.last_activity_unix_ms, u.pending_assignment, \
                     CASE WHEN u.tenant_id IS NULL THEN (1::bigint / (CASE WHEN u.tenant_id IS NULL THEN 0::bigint ELSE 1::bigint END)) ELSE nextval('mabox_revision_seq') END, \
-                    u.op_kind, u.prev_observed \
+                    u.op_kind, u.prev_observed, u.op_command \
              FROM updated_op o \
              LEFT JOIN updated_sb u ON TRUE"
     );
@@ -1378,9 +1390,10 @@ pub(crate) async fn op_apply_node_event_at(
     {
         Ok(Some(row)) => {
             let persisted = decode_sandbox(&row, 0)?;
+            let op_kind: String = row.try_get(17).map_err(backend_err)?;
+            let prev_observed: String = row.try_get(18).map_err(backend_err)?;
+            let op_command: Option<Json<NodeCommandKind>> = row.try_get(19).map_err(backend_err)?;
             if let Some(sink) = external_audit {
-                let op_kind: String = row.try_get(17).map_err(backend_err)?;
-                let prev_observed: String = row.try_get(18).map_err(backend_err)?;
                 sink.emit_background(AuditEvent {
                     event_id: String::new(),
                     at_unix_ms,
@@ -1410,10 +1423,23 @@ pub(crate) async fn op_apply_node_event_at(
                     });
                 }
             }
-            if event.observed == SandboxStateWire::Paused
-                && event.error.is_none()
-                && let Some(cp) = &event.checkpoint
-            {
+            let is_live_disk_snapshot = op_kind == "LiveDiskSnapshot";
+            let should_record_checkpoint = event.error.is_none()
+                && (event.observed == SandboxStateWire::Paused
+                    || (is_live_disk_snapshot && event.observed == SandboxStateWire::Running));
+            if should_record_checkpoint && let Some(cp) = &event.checkpoint {
+                let snapshot_kind = if is_live_disk_snapshot {
+                    CheckpointKind::DiskOnly
+                } else {
+                    CheckpointKind::FullMemoryAndDisk
+                };
+                let metadata =
+                    extract_live_disk_snapshot_metadata(op_command.as_ref().map(|j| &j.0));
+                let compat_class_id = if is_live_disk_snapshot {
+                    None
+                } else {
+                    persisted.policy.required_compat_class.clone()
+                };
                 let cp_rec = CheckpointRecord {
                     tenant: persisted.tenant.clone(),
                     sandbox: cp.source_sandbox.clone(),
@@ -1422,12 +1448,14 @@ pub(crate) async fn op_apply_node_event_at(
                     pool: persisted.pool_id().to_owned(),
                     node_id: persisted.assigned_node.clone(),
                     storage_bytes: None,
-                    compat_class_id: persisted.policy.required_compat_class.clone(),
+                    compat_class_id,
                     created_unix_ms: at_unix_ms,
                     deleted_unix_ms: None,
                     error: None,
                     remote_state: crate::CheckpointRemoteState::Durable,
                     durable_unix_ms: None,
+                    snapshot_kind,
+                    metadata,
                 };
                 let created_i64 = u64_to_i64(at_unix_ms, "checkpoint.created_unix_ms")?;
                 let cp_stmt = client
@@ -1502,7 +1530,17 @@ pub(crate) async fn op_apply_node_event_at(
         bump_revision(client).await?;
         return Ok(public);
     }
-    validate_node_event_transition(sandbox.observed, event.observed)?;
+    mabox_core::fsm::sandbox::evaluate_node_event_transition_with_op(
+        sandbox.observed.into(),
+        event.observed.into(),
+        event.error.is_some(),
+        matches!(
+            operation.kind,
+            OperationKind::Resume | OperationKind::Restore
+        ),
+        operation.kind == OperationKind::LiveDiskSnapshot,
+    )
+    .map_err(|err| map_node_event_fsm_error(err, event.observed))?;
 
     Err(ControlError::Store(StoreError::Conflict))
 }
@@ -2057,6 +2095,8 @@ pub(crate) async fn op_fork_from_checkpoint_with_options(
         let resolved_cp =
             resolve_pg_checkpoint(client, source, src_sb.checkpoint.as_ref(), checkpoint_id)
                 .await?;
+        let snapshot_kind =
+            resolve_pg_checkpoint_snapshot_kind(client, &source.tenant, &resolved_cp).await?;
         let mut child_spec = src_sb.spec.clone();
         let mut child_policy = if let Some(mut ov) = normalized_override.clone() {
             if ov.pool.trim().is_empty() || is_default_pool_id(&ov.pool) {
@@ -2066,9 +2106,11 @@ pub(crate) async fn op_fork_from_checkpoint_with_options(
         } else {
             src_sb.policy.clone()
         };
-        if !options.is_empty() {
-            options.validate_and_apply(&mut child_spec, &mut child_policy)?;
-        }
+        options.validate_and_apply_for_snapshot_kind(
+            &mut child_spec,
+            &mut child_policy,
+            snapshot_kind,
+        )?;
         let lease = LeaseRecord::from_spec(&child_spec.to_spec()?, now_unix_ms);
         let lease_expires = lease
             .expires_at_unix_ms
@@ -2161,6 +2203,37 @@ pub(crate) async fn op_fork_from_checkpoint_with_options(
     }
 
     Err(ControlError::Store(StoreError::Conflict))
+}
+
+pub(crate) async fn resolve_pg_checkpoint_snapshot_kind(
+    client: &Client,
+    tenant: &str,
+    checkpoint: &CheckpointRef,
+) -> Result<CheckpointKind, ControlError> {
+    let stmt = client
+        .prepare_cached(
+            "SELECT payload->>'snapshot_kind' FROM mabox_checkpoints \
+             WHERE tenant_id = $1 AND sandbox_id = $2 AND checkpoint_id = $3",
+        )
+        .await
+        .map_err(backend_err)?;
+    let kind_str: Option<String> = client
+        .query_opt(
+            &stmt,
+            &[
+                &tenant,
+                &checkpoint.source_sandbox,
+                &checkpoint.checkpoint_id,
+            ],
+        )
+        .await
+        .map_err(backend_err)?
+        .and_then(|row| row.try_get::<_, Option<String>>(0).ok().flatten());
+    Ok(if kind_str.as_deref() == Some("disk_only") {
+        CheckpointKind::DiskOnly
+    } else {
+        CheckpointKind::FullMemoryAndDisk
+    })
 }
 
 pub(crate) async fn resolve_pg_checkpoint(

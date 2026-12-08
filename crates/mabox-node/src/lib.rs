@@ -729,6 +729,20 @@ pub trait RuntimeControl {
     /// Returns the runtime-specific error when checkpoint creation fails.
     fn snapshot(&mut self, id: &SandboxId, checkpoint: &CheckpointRef) -> Result<(), Self::Error>;
 
+    /// Captures a crash-consistent live disk-only checkpoint while the runtime
+    /// remains continuously `Running` (zero pause, zero egress fence).
+    ///
+    /// # Errors
+    ///
+    /// Returns the runtime-specific error when the sandbox is not running or
+    /// the disk-only checkpoint cannot be captured.
+    fn live_disk_snapshot(
+        &mut self,
+        id: &SandboxId,
+        checkpoint: &CheckpointRef,
+        metadata: &BTreeMap<String, String>,
+    ) -> Result<(), Self::Error>;
+
     /// Restores a checkpoint into a fresh isolated runtime.
     ///
     /// # Errors
@@ -2310,6 +2324,17 @@ impl FirecrackerRuntime {
         self.cpu_allocator.clone()
     }
 
+    /// Replaces the `LayerStore`'s `WritableCloneBackend` (e.g., to inject a
+    /// custom `UblkCowWritableCloneBackend` with test hooks or custom roll config).
+    #[must_use]
+    pub fn with_writable_clone_backend(
+        mut self,
+        backend: Arc<dyn mabox_storage::WritableCloneBackend>,
+    ) -> Self {
+        self.storage = self.storage.with_writable_clone_backend(backend);
+        self
+    }
+
     /// Overrides the physical CPU core allocator so all worker shards share
     /// one node-wide core pool (preventing cross-shard core oversubscription).
     #[must_use]
@@ -2810,11 +2835,13 @@ impl FirecrackerRuntime {
                         golden_compat,
                     )
                     .map_err(FirecrackerRuntimeError::Storage)?;
-                let mut protected = vec![
-                    manifest.base_layer.digest.clone(),
-                    manifest.vm_state.digest.clone(),
-                    manifest.memory.digest.clone(),
-                ];
+                let mut protected = vec![manifest.base_layer.digest.clone()];
+                if let Some(vm_state) = &manifest.vm_state {
+                    protected.push(vm_state.digest.clone());
+                }
+                if let Some(memory) = &manifest.memory {
+                    protected.push(memory.digest.clone());
+                }
                 if let Some(chunk_idx) = &manifest.memory_chunk_index {
                     protected.push(chunk_idx.chunked_blob.digest.clone());
                 }
@@ -3119,11 +3146,13 @@ impl FirecrackerRuntime {
                             .storage
                             .stamp_checkpoint_compat(&bake_sandbox_name, &checkpoint_id, compat)
                             .map_err(FirecrackerRuntimeError::Storage)?;
-                        let mut protected = vec![
-                            manifest.base_layer.digest.clone(),
-                            manifest.vm_state.digest.clone(),
-                            manifest.memory.digest.clone(),
-                        ];
+                        let mut protected = vec![manifest.base_layer.digest.clone()];
+                        if let Some(vm_state) = &manifest.vm_state {
+                            protected.push(vm_state.digest.clone());
+                        }
+                        if let Some(memory) = &manifest.memory {
+                            protected.push(memory.digest.clone());
+                        }
                         if let Some(chunk_idx) = &manifest.memory_chunk_index {
                             protected.push(chunk_idx.chunked_blob.digest.clone());
                         }
@@ -4311,6 +4340,17 @@ impl FirecrackerRuntime {
             .cloned()
             .or(evicted_spec)
             .unwrap_or_else(fallback_spec);
+
+        if manifest.is_disk_only() {
+            return self.restore_disk_only_cold_boot(
+                id,
+                &effective_spec,
+                source_sandbox,
+                checkpoint,
+                &normalized_policy,
+                "disk_only_checkpoint",
+            );
+        }
 
         match normalized_policy.restore_mode {
             mabox_control::RestoreMode::Disk => self.restore_disk_only_cold_boot(
@@ -5693,6 +5733,17 @@ impl RuntimeControl for FirecrackerRuntime {
 
     #[allow(clippy::too_many_lines)]
     fn snapshot(&mut self, id: &SandboxId, checkpoint: &CheckpointRef) -> Result<(), Self::Error> {
+        enum SnapshotCowSource {
+            UblkDevice {
+                base_ref: BlobRef,
+                device: Arc<mabox_ublk::LazyCowRootfsDevice>,
+                dirty_extents: Vec<(u64, u64)>,
+            },
+            StorageCow {
+                base_ref: BlobRef,
+                dirty_extents: Vec<(u64, u64)>,
+            },
+        }
         validate_path_component(checkpoint.id.as_str())?;
         let (settings, estimated_upload_bytes, local_only_checkpoint) = {
             let record = self
@@ -5775,7 +5826,7 @@ impl RuntimeControl for FirecrackerRuntime {
                 let _ = mabox_ublk::CowBlockDevice::flush(ublk.device.as_ref());
                 Some((
                     ublk.base.clone(),
-                    ublk.device.overlay_path().to_path_buf(),
+                    Arc::clone(&ublk.device),
                     ublk.device.export_dirty_extents(),
                 ))
             } else {
@@ -5811,8 +5862,12 @@ impl RuntimeControl for FirecrackerRuntime {
                 .with_vm_shape(spec_vcpu, spec_memory_mib, Some(tap_enabled));
         let commit_started_at = Instant::now();
         let mut promoted_base_layer: Option<Digest> = None;
-        let cow_snapshot = if let Some(ublk_snap) = ublk_cow_snapshot {
-            Some(ublk_snap)
+        let cow_snapshot = if let Some((base_ref, device, dirty_extents)) = ublk_cow_snapshot {
+            Some(SnapshotCowSource::UblkDevice {
+                base_ref,
+                device,
+                dirty_extents,
+            })
         } else if let Some((overlay_path, dirty_extents)) =
             self.storage.export_cow_dirty_extents(&writable_rootfs)
         {
@@ -5820,6 +5875,7 @@ impl RuntimeControl for FirecrackerRuntime {
             // digest to avoid full copies on ephemeral runs. When a checkpoint
             // is committed, promote the raw base rootfs into CAS so the
             // resulting manifest references a real, restorable base blob.
+            let overlay_len = fs::metadata(&overlay_path).map_or(0, |m| m.len());
             let base_ref = if !self.storage.has_local_blob(&base_layer)
                 && let Some(ref raw_image_ref) = spec_image_ref
                 && parse_cas_ref(raw_image_ref).is_none()
@@ -5828,13 +5884,15 @@ impl RuntimeControl for FirecrackerRuntime {
                 promoted_base_layer = Some(real_base.digest.clone());
                 real_base
             } else {
-                let base_bytes = fs::metadata(&overlay_path).map_or(0, |m| m.len());
                 BlobRef {
                     digest: base_layer.clone(),
-                    bytes: base_bytes,
+                    bytes: overlay_len,
                 }
             };
-            Some((base_ref, overlay_path, dirty_extents))
+            Some(SnapshotCowSource::StorageCow {
+                base_ref,
+                dirty_extents,
+            })
         } else {
             None
         };
@@ -5843,48 +5901,82 @@ impl RuntimeControl for FirecrackerRuntime {
         {
             record.base_layer = real_digest;
         }
-        let commit_result = if let Some((base_ref, overlay_path, dirty_extents)) = cow_snapshot {
-            self.storage
-                .commit_checkpoint_from_cow_extents_with_options(
-                    id.as_str(),
-                    checkpoint.id.as_str(),
-                    &base_ref,
-                    &overlay_path,
-                    &dirty_extents,
-                    &snapshot_path,
-                    &mem_file_path,
-                    Some(snapshot_compat),
-                    local_only_checkpoint,
-                )
-                .and_then(|commit| {
-                    if checkpoint.local_only {
-                        let digests = mabox_storage::manifest_digests(&commit.manifest);
-                        let _ = self.storage.pin_migration_checkpoint(
-                            id.as_str(),
-                            checkpoint.id.as_str(),
-                            &digests,
-                            Duration::from_secs(600),
-                        );
-                    }
-                    if local_only_checkpoint {
-                        Ok((commit.manifest, false))
-                    } else if let Some(uploader) = self.upload_manager.as_ref() {
-                        let pending = if let Some(upload) = commit.pending_upload {
-                            uploader.enqueue(upload);
-                            true
-                        } else {
-                            false
-                        };
-                        Ok((commit.manifest, pending))
-                    } else if self.storage.has_remote() {
-                        let published = self
-                            .storage
-                            .publish_checkpoint_remote(id.as_str(), checkpoint.id.as_str())?;
-                        Ok((published, false))
+        let commit_result = if let Some(cow_source) = cow_snapshot {
+            let local_commit = match cow_source {
+                SnapshotCowSource::UblkDevice {
+                    base_ref,
+                    device,
+                    dirty_extents,
+                } => self
+                    .storage
+                    .commit_checkpoint_from_extent_reader_with_options(
+                        id.as_str(),
+                        checkpoint.id.as_str(),
+                        &base_ref,
+                        &dirty_extents,
+                        |offset, buf| {
+                            mabox_ublk::CowBlockDevice::read_at(device.as_ref(), offset, buf)
+                        },
+                        &snapshot_path,
+                        &mem_file_path,
+                        Some(snapshot_compat),
+                        local_only_checkpoint,
+                    ),
+                SnapshotCowSource::StorageCow {
+                    base_ref,
+                    dirty_extents,
+                } => self
+                    .storage
+                    .commit_checkpoint_from_extent_reader_with_options(
+                        id.as_str(),
+                        checkpoint.id.as_str(),
+                        &base_ref,
+                        &dirty_extents,
+                        |offset, buf| {
+                            self.storage
+                                .read_cow_device_at(&writable_rootfs, offset, buf)
+                                .unwrap_or_else(|| {
+                                    Err(io::Error::new(
+                                        io::ErrorKind::NotFound,
+                                        "cow device unregistered during snapshot",
+                                    ))
+                                })
+                        },
+                        &snapshot_path,
+                        &mem_file_path,
+                        Some(snapshot_compat),
+                        local_only_checkpoint,
+                    ),
+            };
+            local_commit.and_then(|commit| {
+                if checkpoint.local_only {
+                    let digests = mabox_storage::manifest_digests(&commit.manifest);
+                    let _ = self.storage.pin_migration_checkpoint(
+                        id.as_str(),
+                        checkpoint.id.as_str(),
+                        &digests,
+                        Duration::from_secs(600),
+                    );
+                }
+                if local_only_checkpoint {
+                    Ok((commit.manifest, false))
+                } else if let Some(uploader) = self.upload_manager.as_ref() {
+                    let pending = if let Some(upload) = commit.pending_upload {
+                        uploader.enqueue(upload);
+                        true
                     } else {
-                        Ok((commit.manifest, false))
-                    }
-                })
+                        false
+                    };
+                    Ok((commit.manifest, pending))
+                } else if self.storage.has_remote() {
+                    let published = self
+                        .storage
+                        .publish_checkpoint_remote(id.as_str(), checkpoint.id.as_str())?;
+                    Ok((published, false))
+                } else {
+                    Ok((commit.manifest, false))
+                }
+            })
         } else if local_only_checkpoint {
             let local_res = if incremental {
                 let Some(parent) = parent_checkpoint else {
@@ -6051,6 +6143,213 @@ impl RuntimeControl for FirecrackerRuntime {
         if settings.evict_on_pause {
             self.evict_paused_sandbox(id, checkpoint)?;
         }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn live_disk_snapshot(
+        &mut self,
+        id: &SandboxId,
+        checkpoint: &CheckpointRef,
+        metadata: &BTreeMap<String, String>,
+    ) -> Result<(), Self::Error> {
+        validate_path_component(checkpoint.id.as_str())?;
+        let (base_layer, writable_rootfs, ublk_rootfs, spec_image_ref, local_only_checkpoint) = {
+            let record = self
+                .sandboxes
+                .get(id)
+                .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
+            if !matches!(
+                record.lifecycle,
+                mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen
+                    | mabox_core::fsm::node::RuntimeInstancePhase::RunningQuarantined
+            ) {
+                return Err(FirecrackerRuntimeError::Policy(format!(
+                    "sandbox {} must be Running for live_disk_snapshot (phase={:?})",
+                    id.as_str(),
+                    record.lifecycle
+                )));
+            }
+            let profile_ephemeral = record
+                .policy
+                .profile
+                .as_deref()
+                .and_then(|name| self.config.profiles.get(name))
+                .is_some_and(|profile| profile.default_ephemeral);
+            (
+                record.base_layer.clone(),
+                record.writable_rootfs.clone(),
+                record
+                    .ublk_rootfs
+                    .as_ref()
+                    .map(|ublk| (ublk.base.clone(), Arc::clone(&ublk.device))),
+                record.spec.as_ref().map(|spec| spec.image_ref.clone()),
+                checkpoint.local_only
+                    || record.policy.is_local_only_checkpoints()
+                    || profile_ephemeral,
+            )
+        };
+        // Non-negotiable invariant: NEVER pause vCPUs, NEVER fence egress,
+        // NEVER clear guest_agent pool, NEVER overwrite `record.last_checkpoint`
+        // (memory-diff parent for subsequent full Pause/Snapshot).
+        let commit_started_at = Instant::now();
+        let mut promoted_base_layer: Option<Digest> = None;
+        let local_commit = if let Some((base_ref, device)) = ublk_rootfs {
+            let rolled = device
+                .roll_generation()
+                .map_err(FirecrackerRuntimeError::Io)?;
+            emit_checkpoint_timing(
+                id.as_str(),
+                checkpoint.id.as_str(),
+                "live_disk_snapshot_cutover",
+                rolled.cutover_duration(),
+            );
+            rolled
+                .export_to_store(
+                    &self.storage,
+                    id.as_str(),
+                    checkpoint.id.as_str(),
+                    &base_ref,
+                    None,
+                    metadata.clone(),
+                    local_only_checkpoint,
+                )
+                .map_err(FirecrackerRuntimeError::Storage)?
+        } else if let Some(rolled) = self
+            .storage
+            .roll_cow_generation(&writable_rootfs)
+            .map_err(FirecrackerRuntimeError::Storage)?
+        {
+            emit_checkpoint_timing(
+                id.as_str(),
+                checkpoint.id.as_str(),
+                "live_disk_snapshot_cutover",
+                Duration::from_nanos(rolled.cutover_duration_ns()),
+            );
+            let base_ref = if !self.storage.has_local_blob(&base_layer)
+                && let Some(ref raw_image_ref) = spec_image_ref
+                && parse_cas_ref(raw_image_ref).is_none()
+            {
+                let real_base = self.import_raw_rootfs_for_cas(Path::new(raw_image_ref))?;
+                promoted_base_layer = Some(real_base.digest.clone());
+                real_base
+            } else {
+                BlobRef {
+                    digest: base_layer.clone(),
+                    bytes: rolled.logical_bytes(),
+                }
+            };
+            let dirty_extents = rolled.dirty_extents();
+            let res = self.storage.commit_disk_only_checkpoint_from_extent_reader(
+                id.as_str(),
+                checkpoint.id.as_str(),
+                &base_ref,
+                &dirty_extents,
+                |offset, buf| rolled.read_extent_at(offset, buf),
+                None,
+                metadata.clone(),
+                local_only_checkpoint,
+            );
+            rolled.finish_export(res.is_ok());
+            res.map_err(FirecrackerRuntimeError::Storage)?
+        } else {
+            // Non-ublk raw writable rootfs fallback: stream-copy into a staging
+            // file without FICLONE or guest pause, then commit DiskOnly CAS.
+            let staging_dir = self.sandbox_dir(id).join("staging");
+            fs::create_dir_all(&staging_dir).map_err(FirecrackerRuntimeError::Io)?;
+            let staged_rootfs = staging_dir.join(format!("{}.live_rootfs.tmp", checkpoint.id));
+            let copy_res = (|| -> io::Result<()> {
+                let mut src = fs::File::open(&writable_rootfs)?;
+                let mut dst = fs::File::create(&staged_rootfs)?;
+                let _ = io::copy(&mut src, &mut dst)?;
+                Ok(())
+            })();
+            if let Err(err) = copy_res {
+                let _ = fs::remove_file(&staged_rootfs);
+                return Err(FirecrackerRuntimeError::Io(err));
+            }
+            let base_digest = if !self.storage.has_local_blob(&base_layer)
+                && let Some(ref raw_image_ref) = spec_image_ref
+                && parse_cas_ref(raw_image_ref).is_none()
+            {
+                let real_base = self.import_raw_rootfs_for_cas(Path::new(raw_image_ref))?;
+                promoted_base_layer = Some(real_base.digest.clone());
+                real_base.digest
+            } else {
+                base_layer.clone()
+            };
+            let res = self.storage.commit_disk_only_checkpoint_from_writable_file(
+                id.as_str(),
+                checkpoint.id.as_str(),
+                &base_digest,
+                &staged_rootfs,
+                None,
+                metadata.clone(),
+                local_only_checkpoint,
+            );
+            let _ = fs::remove_file(&staged_rootfs);
+            res.map_err(FirecrackerRuntimeError::Storage)?
+        };
+        if let Some(real_digest) = promoted_base_layer
+            && let Some(record) = self.sandboxes.get_mut(id)
+        {
+            record.base_layer = real_digest;
+        }
+        if checkpoint.local_only {
+            let digests = mabox_storage::manifest_digests(&local_commit.manifest);
+            let _ = self.storage.pin_migration_checkpoint(
+                id.as_str(),
+                checkpoint.id.as_str(),
+                &digests,
+                Duration::from_secs(600),
+            );
+        }
+        let (manifest, upload_pending) = if local_only_checkpoint {
+            (local_commit.manifest, false)
+        } else if let Some(uploader) = self.upload_manager.as_ref() {
+            let pending = if let Some(upload) = local_commit.pending_upload {
+                uploader.enqueue(upload);
+                true
+            } else {
+                false
+            };
+            (local_commit.manifest, pending)
+        } else if self.storage.has_remote() {
+            let published = self
+                .storage
+                .publish_checkpoint_remote(id.as_str(), checkpoint.id.as_str())
+                .map_err(FirecrackerRuntimeError::Storage)?;
+            (published, false)
+        } else {
+            (local_commit.manifest, false)
+        };
+        emit_checkpoint_timing(
+            id.as_str(),
+            checkpoint.id.as_str(),
+            "live_disk_snapshot_commit",
+            commit_started_at.elapsed(),
+        );
+        emit_checkpoint_storage(id.as_str(), checkpoint.id.as_str(), &manifest);
+        let storage_bytes = manifest_storage_bytes(&manifest);
+        let proxy_egress_bytes = self
+            .sandboxes
+            .get(id)
+            .and_then(|record| record.egress_proxy.as_ref())
+            .map(|proxy| {
+                let stats = proxy.stats();
+                stats.bytes_tx.saturating_add(stats.bytes_rx)
+            });
+        self.last_telemetry.insert(
+            id.clone(),
+            SandboxTelemetrySnapshot {
+                proxy_egress_bytes,
+                paused_storage_bytes: Some(storage_bytes),
+            },
+        );
+        self.last_checkpoint_upload_pending
+            .insert(id.clone(), upload_pending);
+        self.last_checkpoint_local_only
+            .insert(id.clone(), local_only_checkpoint);
         Ok(())
     }
 
@@ -6531,8 +6830,11 @@ impl FirecrackerRuntime {
             should_use_shared_local_memory_file(
                 self.config.prefer_shared_local_memory,
                 &prepared_ref.manifest,
-                self.storage
-                    .has_local_blob(&prepared_ref.manifest.memory.digest),
+                prepared_ref
+                    .manifest
+                    .memory
+                    .as_ref()
+                    .is_some_and(|m| self.storage.has_local_blob(&m.digest)),
             )
         });
         if use_shared_local_file {
@@ -7003,7 +7305,7 @@ fn link_sandbox_rootfs(sandbox_dir: &Path, writable_rootfs: &Path) -> io::Result
 }
 
 fn manifest_storage_bytes(manifest: &CheckpointManifest) -> u64 {
-    let mut total = manifest.vm_state.bytes;
+    let mut total = manifest.vm_state.as_ref().map_or(0, |b| b.bytes);
     let writable_bytes = match &manifest.writable_delta {
         Some(delta) => delta.packed_blob.as_ref().map_or(0, |blob| blob.bytes),
         None => manifest.writable_layer.bytes,
@@ -7012,7 +7314,9 @@ fn manifest_storage_bytes(manifest: &CheckpointManifest) -> u64 {
     let base_memory_bytes = manifest
         .memory_chunk_index
         .as_ref()
-        .map_or(manifest.memory.bytes, |idx| idx.chunked_blob.bytes);
+        .map_or(manifest.memory.as_ref().map_or(0, |b| b.bytes), |idx| {
+            idx.chunked_blob.bytes
+        });
     total = total.saturating_add(base_memory_bytes);
     for layer in &manifest.memory_layers {
         if let Some(packed) = &layer.packed_blob {
@@ -8875,6 +9179,39 @@ where
         self.status_or_not_found(id)
     }
 
+    /// Captures a crash-consistent live disk-only checkpoint while keeping the
+    /// sandbox continuously `Running` (zero pause, zero egress fence, unchanged
+    /// runtime generation).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the sandbox is absent, not running, lease-expired,
+    /// or the runtime fails to capture the live disk snapshot.
+    pub fn live_disk_snapshot(
+        &mut self,
+        id: &SandboxId,
+        checkpoint: CheckpointRef,
+        metadata: &BTreeMap<String, String>,
+    ) -> Result<SandboxStatus, NodeError<R::Error>> {
+        let record = self.record(id)?;
+        ensure_lease_allows_work(id, record)?;
+        if record.state != SandboxState::Running {
+            return Err(NodeError::InvalidTransition {
+                id: id.clone(),
+                state: record.state,
+                operation: "live_disk_snapshot",
+            });
+        }
+
+        self.runtime
+            .live_disk_snapshot(id, &checkpoint, metadata)
+            .map_err(NodeError::Runtime)?;
+
+        let record = self.record_mut(id)?;
+        record.checkpoint = Some(checkpoint);
+        self.status_or_not_found(id)
+    }
+
     /// Resumes a sandbox that was paused in the current runtime process.
     ///
     /// # Errors
@@ -9172,6 +9509,14 @@ where
             NodeCommandKind::Snapshot { checkpoint_id } => self.agent.pause(
                 &id,
                 CheckpointRef::new(checkpoint_id.clone()).with_local_only(local_only_checkpoint),
+            ),
+            NodeCommandKind::LiveDiskSnapshot {
+                checkpoint_id,
+                metadata,
+            } => self.agent.live_disk_snapshot(
+                &id,
+                CheckpointRef::new(checkpoint_id.clone()).with_local_only(local_only_checkpoint),
+                metadata,
             ),
             NodeCommandKind::Restore { checkpoint } => {
                 let source_sandbox = checkpoint.source_sandbox.as_str();
@@ -9503,14 +9848,16 @@ mod tests {
             schema_version: 1,
             sandbox_id: "sandbox-a".to_owned(),
             checkpoint_id: "checkpoint-1".to_owned(),
+            snapshot_kind: mabox_storage::CheckpointKind::FullMemoryAndDisk,
             base_layer: blob.clone(),
             writable_layer: blob.clone(),
             writable_delta: None,
-            vm_state: blob.clone(),
-            memory: blob,
+            vm_state: Some(blob.clone()),
+            memory: Some(blob),
             memory_chunk_index: None,
             memory_layers: Vec::new(),
             runtime_compat: None,
+            metadata: std::collections::BTreeMap::new(),
             created_at_unix_ms: 1,
         };
         let lease = provider
@@ -9554,14 +9901,16 @@ mod tests {
             schema_version: 1,
             sandbox_id: "sandbox-a".to_owned(),
             checkpoint_id: "checkpoint-1".to_owned(),
+            snapshot_kind: mabox_storage::CheckpointKind::FullMemoryAndDisk,
             base_layer: blob.clone(),
             writable_layer: blob.clone(),
             writable_delta: None,
-            vm_state: blob.clone(),
-            memory: blob,
+            vm_state: Some(blob.clone()),
+            memory: Some(blob),
             memory_chunk_index: None,
             memory_layers: Vec::new(),
             runtime_compat: None,
+            metadata: std::collections::BTreeMap::new(),
             created_at_unix_ms: 1,
         };
         let result = provider.acquire("sandbox-a", "checkpoint-1", &manifest);
@@ -9682,6 +10031,21 @@ mod tests {
             self.events.push(format!("snapshot:{id}:{}", checkpoint.id));
             if self.fail_snapshot {
                 Err("snapshot failed")
+            } else {
+                Ok(())
+            }
+        }
+
+        fn live_disk_snapshot(
+            &mut self,
+            id: &SandboxId,
+            checkpoint: &CheckpointRef,
+            _metadata: &std::collections::BTreeMap<String, String>,
+        ) -> Result<(), Self::Error> {
+            self.events
+                .push(format!("live_disk_snapshot:{id}:{}", checkpoint.id));
+            if self.fail_snapshot {
+                Err("live disk snapshot failed")
             } else {
                 Ok(())
             }
@@ -11211,15 +11575,17 @@ mod tests {
             schema_version: 1,
             sandbox_id: "golden".to_owned(),
             checkpoint_id: "v1".to_owned(),
+            snapshot_kind: mabox_storage::CheckpointKind::FullMemoryAndDisk,
             created_at_unix_ms: 0,
             base_layer: blob.clone(),
             writable_layer: blob.clone(),
             writable_delta: None,
-            vm_state: blob.clone(),
-            memory: blob.clone(),
+            vm_state: Some(blob.clone()),
+            memory: Some(blob.clone()),
             memory_chunk_index: None,
             memory_layers: Vec::new(),
             runtime_compat: None,
+            metadata: std::collections::BTreeMap::new(),
         };
 
         // Local full Golden Snapshot + policy enabled -> share OS page cache via File!
@@ -11421,8 +11787,18 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         assert!(runtime.storage().load_checkpoint("sb-gc", "cp-1").is_err());
         assert!(runtime.storage().load_checkpoint("sb-gc", "cp-2").is_ok());
         assert!(runtime.storage().verify(&base_blob.digest).is_ok());
-        assert!(runtime.storage().verify(&m2.memory.digest).is_ok());
-        assert!(runtime.storage().verify(&m1.memory.digest).is_err());
+        assert!(
+            runtime
+                .storage()
+                .verify(&m2.memory.as_ref().expect("m2 memory").digest)
+                .is_ok()
+        );
+        assert!(
+            runtime
+                .storage()
+                .verify(&m1.memory.as_ref().expect("m1 memory").digest)
+                .is_err()
+        );
 
         std::fs::remove_dir_all(root).expect("cleanup");
     }

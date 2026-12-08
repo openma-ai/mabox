@@ -340,6 +340,7 @@ def check_production_delegation(errors: list[str]) -> int:
         ("crates/mabox-vfs/src/cache.rs", "TenantChunkLruState"),
         ("crates/mabox-vfs/src/cache.rs", "is_metadata_cache_fresh"),
         ("crates/mabox-ublk/src/lease.rs", "UblkGraphLeaseFsm::step"),
+        ("crates/mabox-ublk/src/rootfs.rs", "UblkGenRollFsm::step"),
         ("crates/mabox-ublk/src/backend.rs", "InFlightFetchFsm::transition"),
         ("crates/mabox-ublk/src/linux_ublk.rs", "UblkDeviceLifecycle"),
         ("crates/mabox-uffd/src/lib.rs", "UffdFaultFsm::step"),

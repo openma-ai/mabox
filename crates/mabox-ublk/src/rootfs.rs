@@ -27,7 +27,7 @@
 //!   3. Fallback when `/dev/ublk-control` is absent -> atomic local cached copy
 //!      + O(1) local `FICLONE` reflink.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -36,13 +36,21 @@ use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
+use mabox_core::fsm::PureStateMachine;
+use mabox_core::fsm::ublk_gen_roll::{
+    DEFAULT_MAX_SEALED_GENERATIONS, SealedGenExportPhase, StandbyOverlaySlot, UblkGenRollError,
+    UblkGenRollEvent, UblkGenRollFsm, UblkGenRollState,
+};
 use mabox_storage::{
-    DiskCloneMode, DiskCloneOutcome, DiskDeltaRef, LayerStore, LazyChunkedRootfs,
-    LazyMemoryStatsSnapshot, ReflinkWritableCloneBackend, StorageError, WritableCloneBackend,
-    WritableCloneStrategy, WritableLayerHandle, select_writable_clone_strategy,
+    BlobRef, CheckpointLocalCommit, DiskCloneMode, DiskCloneOutcome, DiskDeltaRef, LayerStore,
+    LazyChunkedRootfs, LazyMemoryStatsSnapshot, LiveCowSnapshotSource, ReflinkWritableCloneBackend,
+    RuntimeCompatFingerprint, StorageError, WritableCloneBackend, WritableCloneStrategy,
+    WritableLayerHandle, select_writable_clone_strategy,
 };
 
 use crate::linux_ublk::{LinuxUblkCowBackend, is_ublk_supported};
@@ -55,6 +63,49 @@ pub const DEFAULT_BASE_CACHE_PAGE_BYTES: usize = 64 * 1024;
 
 /// Default total memory cap for the shared node-local [`PosixBaseReadCache`] (64 MiB).
 pub const DEFAULT_BASE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Default background export/compaction I/O bandwidth ceiling (64 MiB/s) so
+/// throttled reads from immutable sealed overlay generations never starve live
+/// guest `NVMe` IOPS.
+pub const DEFAULT_BACKGROUND_IO_MAX_BYTES_PER_SEC: u64 = 64 * 1024 * 1024;
+
+/// Configuration governing [`LazyCowRootfsDevice`] generation overlay rolling,
+/// throttled background export, and bounded sealed-chain compaction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GenerationRollConfig {
+    /// Hard upper bound on immutable sealed generations retained in the read
+    /// chain before [`LazyCowRootfsDevice::roll_generation`] fails closed
+    /// (default `3`, minimum `1`).
+    pub max_sealed_generations: u8,
+    /// Optional background I/O rate limit in bytes/sec for exporting dirty
+    /// extents and compacting sealed generations (`None` or `Some(0)` disables
+    /// pacing).
+    pub background_io_max_bytes_per_sec: Option<u64>,
+}
+
+impl Default for GenerationRollConfig {
+    fn default() -> Self {
+        Self {
+            max_sealed_generations: DEFAULT_MAX_SEALED_GENERATIONS,
+            background_io_max_bytes_per_sec: Some(DEFAULT_BACKGROUND_IO_MAX_BYTES_PER_SEC),
+        }
+    }
+}
+
+/// Point-in-time telemetry snapshot for [`LazyCowRootfsDevice`] generation rolls
+/// and background compaction.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GenerationRollStats {
+    pub active_gen_id: u64,
+    pub sealed_depth: usize,
+    pub max_sealed_generations: u8,
+    pub standby_ready: bool,
+    pub total_rolls: u64,
+    pub total_compactions: u64,
+    pub last_roll_duration_ns: u64,
+    pub background_bytes_throttled: u64,
+    pub background_throttle_sleeps: u64,
+}
 
 /// Abstract read-write block device consumed by the Linux `ublk` (`io_uring`)
 /// queue worker and cross-platform unit tests.
@@ -410,22 +461,776 @@ impl CowBaseSource {
     }
 }
 
-/// Per-sandbox read-write `CoW` block device backed by a shared immutable
-/// base ([`LazyChunkedRootfs`] or any read-only POSIX `.ext4` file) and a local
-/// sparse `NVMe` `cow.overlay` file with a compact 4 KiB dirty bitmap (64 KiB
-/// of RAM per 2 GiB rootfs).
-pub struct LazyCowRootfsDevice {
+/// Simple monotonic pacer for background sealed-overlay export and compaction
+/// reads so background I/O respects `max_bytes_per_sec` without starving live
+/// guest `NVMe` IOPS.
+struct IoThrottle {
+    max_bytes_per_sec: u64,
+    started_at: Instant,
+    bytes_processed: u64,
+}
+
+impl IoThrottle {
+    fn new(max_bytes_per_sec: Option<u64>) -> Self {
+        Self {
+            max_bytes_per_sec: max_bytes_per_sec.unwrap_or(0),
+            started_at: Instant::now(),
+            bytes_processed: 0,
+        }
+    }
+
+    fn pace(&mut self, bytes: u64, shared: &OverlayChainShared) {
+        if self.max_bytes_per_sec == 0 || bytes == 0 {
+            return;
+        }
+        self.bytes_processed = self.bytes_processed.saturating_add(bytes);
+        shared
+            .background_bytes_throttled
+            .fetch_add(bytes, Ordering::Relaxed);
+        let expected_ns = u128::from(self.bytes_processed).saturating_mul(1_000_000_000)
+            / u128::from(self.max_bytes_per_sec);
+        let elapsed_ns = self.started_at.elapsed().as_nanos();
+        if expected_ns > elapsed_ns {
+            let sleep_ns = u64::try_from(expected_ns - elapsed_ns).unwrap_or(u64::MAX);
+            if sleep_ns > 0 {
+                shared
+                    .background_throttle_sleeps
+                    .fetch_add(1, Ordering::Relaxed);
+                thread::sleep(Duration::from_nanos(sleep_ns));
+            }
+        }
+    }
+}
+
+/// Reference-counted sparse overlay backing file.
+///
+/// Closes the file descriptor BEFORE optional `unlink_on_drop` cleanup so
+/// unlinking replaced generations is safe across Linux, macOS, and Windows.
+struct OverlayFile {
+    path: PathBuf,
+    file: Option<File>,
+    #[cfg(not(unix))]
+    io_lock: Mutex<()>,
+    unlink_on_drop: AtomicBool,
+}
+
+impl OverlayFile {
+    fn create_sparse(path: PathBuf, logical_bytes: u64, unlink_on_drop: bool) -> io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)?;
+        file.set_len(logical_bytes)?;
+        Ok(Self {
+            path,
+            file: Some(file),
+            #[cfg(not(unix))]
+            io_lock: Mutex::new(()),
+            unlink_on_drop: AtomicBool::new(unlink_on_drop),
+        })
+    }
+
+    fn mark_unlink_on_drop(&self) {
+        self.unlink_on_drop.store(true, Ordering::Release);
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let file = self
+            .file
+            .as_ref()
+            .ok_or_else(|| io::Error::other("overlay file closed"))?;
+        #[cfg(unix)]
+        {
+            file.read_exact_at(buf, offset)
+        }
+        #[cfg(not(unix))]
+        {
+            let _guard = self
+                .io_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut f = file;
+            f.seek(SeekFrom::Start(offset))?;
+            f.read_exact(buf)
+        }
+    }
+
+    fn write_all_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let file = self
+            .file
+            .as_ref()
+            .ok_or_else(|| io::Error::other("overlay file closed"))?;
+        #[cfg(unix)]
+        {
+            file.write_all_at(data, offset)
+        }
+        #[cfg(not(unix))]
+        {
+            let _guard = self
+                .io_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut f = file;
+            f.seek(SeekFrom::Start(offset))?;
+            f.write_all(data)
+        }
+    }
+
+    fn sync_data(&self) -> io::Result<()> {
+        let file = self
+            .file
+            .as_ref()
+            .ok_or_else(|| io::Error::other("overlay file closed"))?;
+        file.sync_data()
+    }
+}
+
+impl Drop for OverlayFile {
+    fn drop(&mut self) {
+        let _ = self.file.take();
+        if self.unlink_on_drop.load(Ordering::Acquire) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+struct SealedOverlayGen {
+    gen_id: u64,
+    file: Arc<OverlayFile>,
+    dirty_bitmap: Vec<u64>,
+}
+
+struct ActiveOverlayGen {
+    gen_id: u64,
+    file: Arc<OverlayFile>,
+    dirty_bitmap: Vec<u64>,
+    dirty_blocks: u64,
+}
+
+struct StandbyOverlayGen {
+    gen_id: u64,
+    file: Arc<OverlayFile>,
+    dirty_bitmap: Vec<u64>,
+}
+
+struct OverlayChainState {
+    /// Authoritative pure Sans-I/O generation overlay roll FSM (`INV-S14`).
+    fsm: UblkGenRollState,
+    active: ActiveOverlayGen,
+    sealed: Vec<Arc<SealedOverlayGen>>,
+    standby: Option<StandbyOverlayGen>,
+    bg_compacting: bool,
+    total_rolls: u64,
+    total_compactions: u64,
+    last_roll_duration_ns: u64,
+}
+
+struct OverlayChainShared {
     base: CowBaseSource,
     logical_bytes: u64,
     total_blocks: usize,
-    overlay_path: PathBuf,
-    overlay_file: File,
-    /// 1 bit per 4 KiB block: `0` = read from shared `base`, `1` = read from `overlay_file`.
-    dirty_bitmap: RwLock<Vec<u64>>,
-    /// Serializes writes and partial-4K read-modify-write transitions atomically.
+    bitmap_words: usize,
+    overlay_base_path: PathBuf,
+    chain: RwLock<OverlayChainState>,
+    bg_notify_lock: Mutex<()>,
+    bg_cv: Condvar,
+    shutdown: AtomicBool,
+    background_io_max_bytes_per_sec: AtomicU64,
+    background_bytes_throttled: AtomicU64,
+    background_throttle_sleeps: AtomicU64,
+    compact_seq: AtomicU64,
+}
+
+impl OverlayChainShared {
+    fn generation_path(&self, gen_id: u64) -> PathBuf {
+        if gen_id == 0 {
+            return self.overlay_base_path.clone();
+        }
+        let mut os = self.overlay_base_path.as_os_str().to_os_string();
+        os.push(format!(".gen{gen_id}"));
+        PathBuf::from(os)
+    }
+
+    fn compacted_path(&self, target_gen_id: u64) -> PathBuf {
+        let seq = self.compact_seq.fetch_add(1, Ordering::Relaxed);
+        let mut os = self.overlay_base_path.as_os_str().to_os_string();
+        os.push(format!(".compact{target_gen_id}-{seq}"));
+        PathBuf::from(os)
+    }
+
+    fn background_rate_limit(&self) -> Option<u64> {
+        let rate = self.background_io_max_bytes_per_sec.load(Ordering::Relaxed);
+        (rate > 0).then_some(rate)
+    }
+
+    fn notify_bg(&self) {
+        let _guard = self
+            .bg_notify_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.bg_cv.notify_all();
+    }
+
+    fn block_len(&self, block: usize) -> usize {
+        let start = (block as u64) * (COW_BLOCK_BYTES as u64);
+        usize::try_from((self.logical_bytes - start).min(COW_BLOCK_BYTES as u64))
+            .unwrap_or(COW_BLOCK_BYTES)
+    }
+
+    fn preallocate_standby_for(&self, gen_id: u64) -> io::Result<StandbyOverlayGen> {
+        let path = self.generation_path(gen_id);
+        let file = Arc::new(OverlayFile::create_sparse(path, self.logical_bytes, true)?);
+        let dirty_bitmap = vec![0_u64; self.bitmap_words];
+        Ok(StandbyOverlayGen {
+            gen_id,
+            file,
+            dirty_bitmap,
+        })
+    }
+
+    fn install_standby(&self, standby: StandbyOverlayGen) {
+        let gen_id = standby.gen_id;
+        let mut guard = self
+            .chain
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Ok(outcome) = UblkGenRollFsm::step(
+            &guard.fsm,
+            &UblkGenRollEvent::PrepareStandbyComplete { gen_id },
+        ) {
+            guard.fsm = outcome.state;
+            guard.standby = Some(standby);
+        }
+        drop(guard);
+        self.notify_bg();
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn run_one_maintenance_step(&self) -> bool {
+        // 1. Pre-allocate standby gen_{N+1} if requested.
+        let need_standby = {
+            let guard = self
+                .chain
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match guard.fsm.standby {
+                StandbyOverlaySlot::Allocating { gen_id } if guard.standby.is_none() => {
+                    Some(gen_id)
+                }
+                _ => None,
+            }
+        };
+        if let Some(gen_id) = need_standby {
+            if let Ok(standby) = self.preallocate_standby_for(gen_id) {
+                self.install_standby(standby);
+            }
+            return true;
+        }
+
+        // 2. Prune any unpinned empty exported sealed generation directly (O(1)).
+        let pruned_any = {
+            let mut guard = self
+                .chain
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(empty_gen_id) = guard.fsm.prunable_empty_gen()
+                && let Ok(outcome) = UblkGenRollFsm::step(
+                    &guard.fsm,
+                    &UblkGenRollEvent::PruneEmptySealed {
+                        gen_id: empty_gen_id,
+                    },
+                )
+            {
+                guard.fsm = outcome.state;
+                if let Some(pos) = guard.sealed.iter().position(|g| g.gen_id == empty_gen_id) {
+                    let removed = guard.sealed.remove(pos);
+                    removed.file.mark_unlink_on_drop();
+                }
+                guard.total_compactions = guard.total_compactions.saturating_add(1);
+                true
+            } else {
+                false
+            }
+        };
+        if pruned_any {
+            self.notify_bg();
+            return true;
+        }
+
+        // 3. Compact oldest adjacent unpinned exported pair [gen_a, gen_b] -> [merged]
+        //    off the hot path with configurable background I/O throttling!
+        let pair_to_merge: Option<(Arc<SealedOverlayGen>, Arc<SealedOverlayGen>)> = {
+            let mut guard = self
+                .chain
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((older_id, newer_id)) = guard.fsm.compactable_oldest_pair()
+                && guard.sealed.len() >= 2
+                && guard.sealed[0].gen_id == older_id
+                && guard.sealed[1].gen_id == newer_id
+            {
+                // Temporarily pin both generations while merging outside the lock.
+                if let Ok(p1) = UblkGenRollFsm::step(
+                    &guard.fsm,
+                    &UblkGenRollEvent::PinSealed { gen_id: older_id },
+                ) && let Ok(p2) = UblkGenRollFsm::step(
+                    &p1.state,
+                    &UblkGenRollEvent::PinSealed { gen_id: newer_id },
+                ) {
+                    guard.fsm = p2.state;
+                    guard.bg_compacting = true;
+                    Some((Arc::clone(&guard.sealed[0]), Arc::clone(&guard.sealed[1])))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        let Some((older, newer)) = pair_to_merge else {
+            return false;
+        };
+
+        // Perform throttled merge completely outside all locks so live guest
+        // reads and writes on `active` experience zero stalls!
+        let merged_result = self.merge_sealed_pair_off_hot_path(&older, &newer);
+
+        let mut old_handles_to_drop: Vec<Arc<SealedOverlayGen>> = Vec::new();
+        {
+            let mut guard = self
+                .chain
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.bg_compacting = false;
+            // Release compactor's temporary pins first.
+            if let Ok(u1) = UblkGenRollFsm::step(
+                &guard.fsm,
+                &UblkGenRollEvent::UnpinSealed {
+                    gen_id: older.gen_id,
+                },
+            ) {
+                guard.fsm = u1.state;
+            }
+            if let Ok(u2) = UblkGenRollFsm::step(
+                &guard.fsm,
+                &UblkGenRollEvent::UnpinSealed {
+                    gen_id: newer.gen_id,
+                },
+            ) {
+                guard.fsm = u2.state;
+            }
+            if let Ok(merged_gen) = merged_result
+                && guard.sealed.len() >= 2
+                && guard.sealed[0].gen_id == older.gen_id
+                && guard.sealed[1].gen_id == newer.gen_id
+                && let Ok(outcome) =
+                    UblkGenRollFsm::step(&guard.fsm, &UblkGenRollEvent::CompactOldestPair)
+            {
+                guard.fsm = outcome.state;
+                let removed_a = guard.sealed.remove(0);
+                let removed_b = guard.sealed.remove(0);
+                removed_a.file.mark_unlink_on_drop();
+                removed_b.file.mark_unlink_on_drop();
+                old_handles_to_drop.push(removed_a);
+                old_handles_to_drop.push(removed_b);
+                guard.sealed.insert(0, Arc::new(merged_gen));
+                guard.total_compactions = guard.total_compactions.saturating_add(1);
+            }
+        }
+        // Drop replaced handles outside the lock so file unlinks never hold chain.write().
+        drop(old_handles_to_drop);
+        drop(older);
+        drop(newer);
+        self.notify_bg();
+        true
+    }
+
+    fn merge_sealed_pair_off_hot_path(
+        &self,
+        older: &SealedOverlayGen,
+        newer: &SealedOverlayGen,
+    ) -> io::Result<SealedOverlayGen> {
+        let merged_path = self.compacted_path(newer.gen_id);
+        let merged_file = Arc::new(OverlayFile::create_sparse(
+            merged_path,
+            self.logical_bytes,
+            true,
+        )?);
+        let mut merged_bitmap = vec![0_u64; self.bitmap_words];
+        let mut throttle = IoThrottle::new(self.background_rate_limit());
+        let mut block_buf = [0_u8; COW_BLOCK_BYTES];
+
+        for (word_idx, merged_slot) in merged_bitmap.iter_mut().enumerate().take(self.bitmap_words)
+        {
+            let old_w = older.dirty_bitmap.get(word_idx).copied().unwrap_or(0);
+            let new_w = newer.dirty_bitmap.get(word_idx).copied().unwrap_or(0);
+            let combined = old_w | new_w;
+            *merged_slot = combined;
+            if combined == 0 {
+                continue;
+            }
+            let base_block = word_idx * 64;
+            let limit = (base_block + 64).min(self.total_blocks);
+            for block in base_block..limit {
+                let bit = 1_u64 << (block - base_block);
+                if (combined & bit) == 0 {
+                    continue;
+                }
+                let block_offset = (block as u64) * (COW_BLOCK_BYTES as u64);
+                let block_len = self.block_len(block);
+                let slice = &mut block_buf[..block_len];
+                if (new_w & bit) != 0 {
+                    newer.file.read_exact_at(block_offset, slice)?;
+                } else {
+                    older.file.read_exact_at(block_offset, slice)?;
+                }
+                merged_file.write_all_at(block_offset, slice)?;
+                throttle.pace(block_len as u64, self);
+            }
+        }
+        // Keep merged file live until replaced or device removed.
+        merged_file.unlink_on_drop.store(false, Ordering::Release);
+        Ok(SealedOverlayGen {
+            gen_id: newer.gen_id,
+            file: merged_file,
+            dirty_bitmap: merged_bitmap,
+        })
+    }
+
+    fn maintenance_loop(shared: &Self) {
+        loop {
+            if shared.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            if shared.run_one_maintenance_step() {
+                continue;
+            }
+            let guard = shared
+                .bg_notify_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if shared.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            let _ = shared
+                .bg_cv
+                .wait_timeout(guard, Duration::from_millis(50))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+/// Immutable point-in-time overlay snapshot produced by
+/// [`LazyCowRootfsDevice::roll_generation`] in `< 10 µs` without pausing the
+/// guest, invoking `FICLONE`, or calling `fsync`.
+///
+/// Holds reference-counted handles to the frozen sealed generation chain
+/// `[gen_0 .. gen_N]` at cutover time so throttled background export can stream
+/// compact `DiskDeltaRef` extents while concurrent guest writes land exclusively
+/// in `gen_{N+1}`.
+pub struct RolledOverlaySnapshot {
+    gen_id: u64,
+    layers: Vec<Arc<SealedOverlayGen>>,
+    pinned_earlier_gen_ids: Vec<u64>,
+    shared: Arc<OverlayChainShared>,
+    cutover_duration_ns: u64,
+    throttle: Mutex<IoThrottle>,
+    finished: AtomicBool,
+}
+
+impl fmt::Debug for RolledOverlaySnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RolledOverlaySnapshot")
+            .field("gen_id", &self.gen_id)
+            .field("layer_count", &self.layers.len())
+            .field("cutover_duration_ns", &self.cutover_duration_ns)
+            .field("finished", &self.finished.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl RolledOverlaySnapshot {
+    /// Generation identifier of the newly sealed active overlay (`gen_N`).
+    #[must_use]
+    pub const fn gen_id(&self) -> u64 {
+        self.gen_id
+    }
+
+    /// Number of immutable sealed overlay layers captured in this snapshot chain.
+    #[must_use]
+    pub fn layer_count(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// Measured atomic cutover barrier duration.
+    #[must_use]
+    pub const fn cutover_duration(&self) -> Duration {
+        Duration::from_nanos(self.cutover_duration_ns)
+    }
+
+    /// Reads exact logical bytes `[offset..offset + buf.len())` from this
+    /// point-in-time snapshot (checking sealed layers newest-to-oldest, falling
+    /// back to the immutable base image for unmodified blocks) while pacing
+    /// reads with the configured background I/O rate limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error on out-of-bounds access or underlying read failure.
+    pub fn read_logical_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let end = offset.checked_add(buf.len() as u64).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "snapshot read offset overflow")
+        })?;
+        if end > self.shared.logical_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "snapshot read out of bounds",
+            ));
+        }
+
+        let block_size = COW_BLOCK_BYTES as u64;
+        let first_block = usize::try_from(offset / block_size)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "block index overflow"))?;
+        let last_block = usize::try_from((end - 1) / block_size)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "block index overflow"))?;
+
+        let mut cursor = offset;
+        let mut buf_pos = 0_usize;
+        let mut block = first_block;
+        while cursor < end && block <= last_block {
+            let source = self.resolve_block_file(block);
+            let run_start = cursor;
+            while block <= last_block && option_arc_ptr_eq(self.resolve_block_file(block), source) {
+                let block_end = (((block as u64) + 1) * block_size).min(end);
+                cursor = block_end;
+                block += 1;
+            }
+            let run_len = usize::try_from(cursor - run_start)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "run length overflow"))?;
+            let dst = &mut buf[buf_pos..buf_pos + run_len];
+            if let Some(overlay_file) = source {
+                overlay_file.read_exact_at(run_start, dst)?;
+            } else {
+                self.shared.base.read_exact_at(run_start, dst)?;
+            }
+            {
+                let mut throttle = self
+                    .throttle
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                throttle.pace(run_len as u64, &self.shared);
+            }
+            buf_pos += run_len;
+        }
+        Ok(())
+    }
+
+    fn resolve_block_file(&self, block: usize) -> Option<&Arc<OverlayFile>> {
+        for layer in self.layers.iter().rev() {
+            if is_bit_set(&layer.dirty_bitmap, block) {
+                return Some(&layer.file);
+            }
+        }
+        None
+    }
+
+    /// Exports this immutable rolled snapshot to `store` as a
+    /// [`mabox_storage::CheckpointKind::DiskOnly`] checkpoint with caller
+    /// `metadata`, pacing background reads according to the configured I/O
+    /// rate limit and marking export complete on completion so background
+    /// compaction keeps sealed chain depth bounded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if extent packing or manifest persistence fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn export_to_store(
+        &self,
+        store: &LayerStore,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        base: &BlobRef,
+        runtime_compat: Option<RuntimeCompatFingerprint>,
+        metadata: BTreeMap<String, String>,
+        local_only: bool,
+    ) -> Result<CheckpointLocalCommit, StorageError> {
+        let extents = self.dirty_extents();
+        let res = store.commit_disk_only_checkpoint_from_extent_reader(
+            sandbox_id,
+            checkpoint_id,
+            base,
+            &extents,
+            |offset, buf| self.read_extent_at(offset, buf),
+            runtime_compat,
+            metadata,
+            local_only,
+        );
+        self.finish_export(res.is_ok());
+        res
+    }
+}
+
+impl LiveCowSnapshotSource for RolledOverlaySnapshot {
+    fn logical_bytes(&self) -> u64 {
+        self.shared.logical_bytes
+    }
+
+    fn dirty_extents(&self) -> Vec<(u64, u64)> {
+        let mut union = vec![0_u64; self.shared.bitmap_words];
+        for layer in &self.layers {
+            for (dst, &src) in union.iter_mut().zip(layer.dirty_bitmap.iter()) {
+                *dst |= src;
+            }
+        }
+        coalesce_bitmap_extents(&union, self.shared.total_blocks, self.shared.logical_bytes)
+    }
+
+    fn read_extent_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.read_logical_at(offset, buf)
+    }
+
+    fn finish_export(&self, succeeded: bool) {
+        if self.finished.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        {
+            let mut guard = self
+                .shared
+                .chain
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(meta) = guard
+                .fsm
+                .sealed_chain
+                .iter()
+                .find(|m| m.gen_id == self.gen_id)
+                .copied()
+                && meta.export_phase == SealedGenExportPhase::PendingExport
+                && let Ok(begun) = UblkGenRollFsm::step(
+                    &guard.fsm,
+                    &UblkGenRollEvent::BeginExport {
+                        gen_id: self.gen_id,
+                    },
+                )
+            {
+                guard.fsm = begun.state;
+            }
+            if let Ok(done) = UblkGenRollFsm::step(
+                &guard.fsm,
+                &UblkGenRollEvent::CompleteExport {
+                    gen_id: self.gen_id,
+                    succeeded,
+                },
+            ) {
+                guard.fsm = done.state;
+            }
+            if !succeeded
+                && let Ok(abandoned) = UblkGenRollFsm::step(
+                    &guard.fsm,
+                    &UblkGenRollEvent::AbandonFailedExport {
+                        gen_id: self.gen_id,
+                    },
+                )
+            {
+                guard.fsm = abandoned.state;
+            }
+            for &pinned_id in &self.pinned_earlier_gen_ids {
+                if let Ok(unpinned) = UblkGenRollFsm::step(
+                    &guard.fsm,
+                    &UblkGenRollEvent::UnpinSealed { gen_id: pinned_id },
+                ) {
+                    guard.fsm = unpinned.state;
+                }
+            }
+        }
+        self.shared.notify_bg();
+    }
+
+    fn cutover_duration_ns(&self) -> u64 {
+        self.cutover_duration_ns
+    }
+}
+
+impl Drop for RolledOverlaySnapshot {
+    fn drop(&mut self) {
+        self.finish_export(false);
+    }
+}
+
+#[inline]
+fn option_arc_ptr_eq<T>(a: Option<&Arc<T>>, b: Option<&Arc<T>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_bit_set(bitmap: &[u64], block: usize) -> bool {
+    let word = block / 64;
+    let bit = 1_u64 << (block % 64);
+    bitmap.get(word).is_some_and(|w| (*w & bit) != 0)
+}
+
+fn coalesce_bitmap_extents(
+    bitmap: &[u64],
+    total_blocks: usize,
+    logical_bytes: u64,
+) -> Vec<(u64, u64)> {
+    let mut extents: Vec<(u64, u64)> = Vec::new();
+    let mut run_start_block: Option<usize> = None;
+
+    for (word_idx, &word) in bitmap.iter().enumerate() {
+        if word == 0 {
+            if let Some(start) = run_start_block.take() {
+                let end = word_idx * 64;
+                push_clamped_extent(&mut extents, start, end, logical_bytes);
+            }
+            continue;
+        }
+        let base_block = word_idx * 64;
+        let limit = (base_block + 64).min(total_blocks);
+        for block in base_block..limit {
+            let bit = 1_u64 << (block - base_block);
+            if (word & bit) != 0 {
+                if run_start_block.is_none() {
+                    run_start_block = Some(block);
+                }
+            } else if let Some(start) = run_start_block.take() {
+                push_clamped_extent(&mut extents, start, block, logical_bytes);
+            }
+        }
+    }
+    if let Some(start) = run_start_block.take() {
+        push_clamped_extent(&mut extents, start, total_blocks, logical_bytes);
+    }
+    extents
+}
+
+/// Per-sandbox read-write `CoW` block device backed by a shared immutable
+/// base ([`LazyChunkedRootfs`] or any read-only POSIX `.ext4` file) and a local
+/// sparse `NVMe` generation overlay chain (`[gen_0 .. gen_{N-1}]` sealed +
+/// active `gen_N` + pre-allocated standby `gen_{N+1}`) with 4 KiB dirty bitmaps.
+pub struct LazyCowRootfsDevice {
+    shared: Arc<OverlayChainShared>,
+    /// Serializes writes, discards, and atomic generation roll cutovers.
     write_lock: Mutex<()>,
-    #[cfg(not(unix))]
-    overlay_io_lock: Mutex<()>,
+    bg_worker: Mutex<Option<JoinHandle<()>>>,
     dirty_block_count: AtomicU64,
     reads: AtomicU64,
     writes: AtomicU64,
@@ -440,14 +1245,21 @@ impl fmt::Debug for LazyCowRootfsDevice {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LazyCowRootfsDevice")
             .field("base_path", &self.base_path())
-            .field("logical_bytes", &self.logical_bytes)
-            .field("total_blocks", &self.total_blocks)
-            .field("overlay_path", &self.overlay_path)
+            .field("logical_bytes", &self.shared.logical_bytes)
+            .field("total_blocks", &self.shared.total_blocks)
+            .field("overlay_path", &self.shared.overlay_base_path)
             .field(
                 "dirty_blocks",
                 &self.dirty_block_count.load(Ordering::Relaxed),
             )
+            .field("generation_stats", &self.generation_stats())
             .finish_non_exhaustive()
+    }
+}
+
+impl Drop for LazyCowRootfsDevice {
+    fn drop(&mut self) {
+        self.shutdown_bg_worker();
     }
 }
 
@@ -459,7 +1271,21 @@ impl LazyCowRootfsDevice {
     ///
     /// Returns an I/O error if creating or sizing `overlay_path` fails.
     pub fn new(base: LazyChunkedRootfs, overlay_path: impl Into<PathBuf>) -> io::Result<Self> {
-        Self::with_source(CowBaseSource::LazyRemote(base), overlay_path)
+        Self::new_with_config(base, overlay_path, GenerationRollConfig::default())
+    }
+
+    /// Creates a new sparse per-sandbox `CoW` overlay layered over a remote
+    /// [`LazyChunkedRootfs`] with explicit [`GenerationRollConfig`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if creating or sizing `overlay_path` fails.
+    pub fn new_with_config(
+        base: LazyChunkedRootfs,
+        overlay_path: impl Into<PathBuf>,
+        config: GenerationRollConfig,
+    ) -> io::Result<Self> {
+        Self::with_source_and_config(CowBaseSource::LazyRemote(base), overlay_path, config)
     }
 
     /// Creates a new sparse per-sandbox `CoW` overlay layered over any read-only
@@ -477,6 +1303,20 @@ impl LazyCowRootfsDevice {
         Self::from_local_file_cached(base_path, overlay_path, None)
     }
 
+    /// Opens a read-write `CoW` block device over a read-only POSIX `.ext4`
+    /// file with explicit [`GenerationRollConfig`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if opening `base_path` or creating overlays fails.
+    pub fn from_local_file_with_config(
+        base_path: impl AsRef<Path>,
+        overlay_path: impl Into<PathBuf>,
+        config: GenerationRollConfig,
+    ) -> io::Result<Self> {
+        Self::from_local_file_cached_with_config(base_path, overlay_path, None, config)
+    }
+
     /// Opens a read-write `CoW` block device over any read-only POSIX `.ext4`
     /// file at `base_path` with an optional shared node-local [`PosixBaseReadCache`].
     ///
@@ -489,11 +1329,37 @@ impl LazyCowRootfsDevice {
         overlay_path: impl Into<PathBuf>,
         read_cache: Option<Arc<PosixBaseReadCache>>,
     ) -> io::Result<Self> {
-        let base = LocalPosixBase::open(base_path.as_ref(), read_cache)?;
-        Self::with_source(CowBaseSource::LocalPosix(base), overlay_path)
+        Self::from_local_file_cached_with_config(
+            base_path,
+            overlay_path,
+            read_cache,
+            GenerationRollConfig::default(),
+        )
     }
 
-    fn with_source(base: CowBaseSource, overlay_path: impl Into<PathBuf>) -> io::Result<Self> {
+    /// Opens a read-write `CoW` block device over a read-only POSIX `.ext4`
+    /// file with an optional shared [`PosixBaseReadCache`] and explicit
+    /// [`GenerationRollConfig`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if `base_path` cannot be opened read-only or
+    /// `overlay_path` cannot be created and sized sparsely.
+    pub fn from_local_file_cached_with_config(
+        base_path: impl AsRef<Path>,
+        overlay_path: impl Into<PathBuf>,
+        read_cache: Option<Arc<PosixBaseReadCache>>,
+        config: GenerationRollConfig,
+    ) -> io::Result<Self> {
+        let base = LocalPosixBase::open(base_path.as_ref(), read_cache)?;
+        Self::with_source_and_config(CowBaseSource::LocalPosix(base), overlay_path, config)
+    }
+
+    fn with_source_and_config(
+        base: CowBaseSource,
+        overlay_path: impl Into<PathBuf>,
+        config: GenerationRollConfig,
+    ) -> io::Result<Self> {
         let logical_bytes = base.logical_bytes();
         if logical_bytes == 0 {
             return Err(io::Error::new(
@@ -502,32 +1368,66 @@ impl LazyCowRootfsDevice {
             ));
         }
         let overlay_path = overlay_path.into();
-        if let Some(parent) = overlay_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let overlay_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&overlay_path)?;
-        overlay_file.set_len(logical_bytes)?;
-
         let total_blocks = usize::try_from(logical_bytes.div_ceil(COW_BLOCK_BYTES as u64))
             .map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidInput, "rootfs block count overflow")
             })?;
-        let words = total_blocks.div_ceil(64);
-        Ok(Self {
+        let bitmap_words = total_blocks.div_ceil(64);
+
+        let active_file = Arc::new(OverlayFile::create_sparse(
+            overlay_path.clone(),
+            logical_bytes,
+            false,
+        )?);
+        let mut standby_os = overlay_path.as_os_str().to_os_string();
+        standby_os.push(".gen1");
+        let standby_file = Arc::new(OverlayFile::create_sparse(
+            PathBuf::from(standby_os),
+            logical_bytes,
+            true,
+        )?);
+
+        let max_sealed = config.max_sealed_generations.max(1);
+        let chain = OverlayChainState {
+            fsm: UblkGenRollState::new(max_sealed, true),
+            active: ActiveOverlayGen {
+                gen_id: 0,
+                file: active_file,
+                dirty_bitmap: vec![0_u64; bitmap_words],
+                dirty_blocks: 0,
+            },
+            sealed: Vec::new(),
+            standby: Some(StandbyOverlayGen {
+                gen_id: 1,
+                file: standby_file,
+                dirty_bitmap: vec![0_u64; bitmap_words],
+            }),
+            bg_compacting: false,
+            total_rolls: 0,
+            total_compactions: 0,
+            last_roll_duration_ns: 0,
+        };
+        let shared = Arc::new(OverlayChainShared {
             base,
             logical_bytes,
             total_blocks,
-            overlay_path,
-            overlay_file,
-            dirty_bitmap: RwLock::new(vec![0_u64; words]),
+            bitmap_words,
+            overlay_base_path: overlay_path,
+            chain: RwLock::new(chain),
+            bg_notify_lock: Mutex::new(()),
+            bg_cv: Condvar::new(),
+            shutdown: AtomicBool::new(false),
+            background_io_max_bytes_per_sec: AtomicU64::new(
+                config.background_io_max_bytes_per_sec.unwrap_or(0),
+            ),
+            background_bytes_throttled: AtomicU64::new(0),
+            background_throttle_sleeps: AtomicU64::new(0),
+            compact_seq: AtomicU64::new(1),
+        });
+        Ok(Self {
+            shared,
             write_lock: Mutex::new(()),
-            #[cfg(not(unix))]
-            overlay_io_lock: Mutex::new(()),
+            bg_worker: Mutex::new(None),
             dirty_block_count: AtomicU64::new(0),
             reads: AtomicU64::new(0),
             writes: AtomicU64::new(0),
@@ -539,11 +1439,258 @@ impl LazyCowRootfsDevice {
         })
     }
 
+    fn ensure_bg_worker_started(&self) {
+        let mut slot = self
+            .bg_worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() && !self.shared.shutdown.load(Ordering::Acquire) {
+            let shared = Arc::clone(&self.shared);
+            if let Ok(handle) = thread::Builder::new()
+                .name("mabox-ublk-gen-bg".to_owned())
+                .spawn(move || OverlayChainShared::maintenance_loop(&shared))
+            {
+                *slot = Some(handle);
+            }
+        }
+    }
+
+    fn shutdown_bg_worker(&self) {
+        self.shared.shutdown.store(true, Ordering::Release);
+        self.shared.notify_bg();
+        let handle = self
+            .bg_worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+
+    /// Updates the background export & compaction I/O bandwidth ceiling in
+    /// bytes/sec (`None` or `Some(0)` disables throttling).
+    pub fn set_background_io_max_bytes_per_sec(&self, max_bytes_per_sec: Option<u64>) {
+        self.shared
+            .background_io_max_bytes_per_sec
+            .store(max_bytes_per_sec.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    /// Atomically rolls the active writable overlay generation (`gen_N`) into
+    /// the immutable sealed chain and swaps writes onto the pre-allocated empty
+    /// standby overlay (`gen_{N+1}`) without pausing the guest, invoking
+    /// `FICLONE`, or blocking on `fsync`.
+    ///
+    /// Immediately schedules asynchronous standby pre-allocation for `gen_{N+2}`
+    /// off the hot path and returns an immutable [`RolledOverlaySnapshot`] ready
+    /// for throttled background CAS export.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::WouldBlock`] if the sealed generation chain has
+    /// already reached `max_sealed_generations` (fail closed), or an I/O error
+    /// if standby preparation fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn roll_generation(&self) -> io::Result<RolledOverlaySnapshot> {
+        self.ensure_bg_worker_started();
+
+        // Ensure standby is ready BEFORE entering the write barrier so file
+        // creation and bitmap allocation NEVER happen under `write_lock`.
+        let maybe_prepare_gen = {
+            let guard = self
+                .shared
+                .chain
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.standby.is_none() {
+                guard.fsm.active_gen_id.checked_add(1)
+            } else {
+                None
+            }
+        };
+        if let Some(gen_id) = maybe_prepare_gen {
+            let standby = self.shared.preallocate_standby_for(gen_id)?;
+            self.shared.install_standby(standby);
+        }
+
+        // Brief atomic write barrier: pure in-memory pointer & Arc swap ONLY!
+        // Zero open(), zero set_len(), zero fsync(), zero FICLONE, zero bitmap alloc!
+        let (sealed_gen_id, layers, pinned_earlier_gen_ids, cutover_ns) = {
+            let _write_guard = self
+                .write_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let barrier_start = Instant::now();
+            let mut guard = self
+                .shared
+                .chain
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+            let active_has_dirty = guard.active.dirty_blocks > 0;
+            let outcome = match UblkGenRollFsm::step(
+                &guard.fsm,
+                &UblkGenRollEvent::RollGeneration {
+                    active_has_dirty_blocks: active_has_dirty,
+                },
+            ) {
+                Ok(outcome) => outcome,
+                Err(UblkGenRollError::MaxSealedDepthExceeded) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        format!(
+                            "max sealed overlay generation depth ({}) exceeded; wait for background export/compaction",
+                            guard.fsm.max_sealed_generations
+                        ),
+                    ));
+                }
+                Err(UblkGenRollError::StandbyNotReady) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "standby overlay generation is not ready",
+                    ));
+                }
+                Err(err) => {
+                    return Err(io::Error::other(format!(
+                        "overlay generation roll rejected: {err:?}"
+                    )));
+                }
+            };
+
+            let Some(standby) = guard.standby.take() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "standby overlay slot unexpectedly empty",
+                ));
+            };
+            // Promoted active file stays owned by the device until replaced or removed.
+            standby.file.unlink_on_drop.store(false, Ordering::Release);
+
+            let sealed_gen_id = guard.active.gen_id;
+            let new_active = ActiveOverlayGen {
+                gen_id: standby.gen_id,
+                file: standby.file,
+                dirty_bitmap: standby.dirty_bitmap,
+                dirty_blocks: 0,
+            };
+            let prev_active = std::mem::replace(&mut guard.active, new_active);
+            let sealed_gen = Arc::new(SealedOverlayGen {
+                gen_id: prev_active.gen_id,
+                file: prev_active.file,
+                dirty_bitmap: prev_active.dirty_bitmap,
+            });
+
+            // Pin any pre-existing sealed layers so background compaction never
+            // drops them before this snapshot's exporter finishes reading.
+            let mut next_fsm = outcome.state;
+            let mut pinned_earlier = Vec::with_capacity(guard.sealed.len());
+            for existing in &guard.sealed {
+                if let Ok(pinned) = UblkGenRollFsm::step(
+                    &next_fsm,
+                    &UblkGenRollEvent::PinSealed {
+                        gen_id: existing.gen_id,
+                    },
+                ) {
+                    next_fsm = pinned.state;
+                    pinned_earlier.push(existing.gen_id);
+                }
+            }
+            guard.sealed.push(sealed_gen);
+            let layers = guard.sealed.clone();
+            guard.fsm = next_fsm;
+
+            let cutover_ns = u64::try_from(barrier_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            guard.total_rolls = guard.total_rolls.saturating_add(1);
+            guard.last_roll_duration_ns = cutover_ns;
+            (sealed_gen_id, layers, pinned_earlier, cutover_ns)
+        };
+
+        // Wake background maintenance thread to pre-allocate gen_{N+2} off hot path!
+        self.shared.notify_bg();
+
+        Ok(RolledOverlaySnapshot {
+            gen_id: sealed_gen_id,
+            layers,
+            pinned_earlier_gen_ids,
+            shared: Arc::clone(&self.shared),
+            cutover_duration_ns: cutover_ns,
+            throttle: Mutex::new(IoThrottle::new(self.shared.background_rate_limit())),
+            finished: AtomicBool::new(false),
+        })
+    }
+
+    /// Returns telemetry for the generation overlay roll chain.
+    #[must_use]
+    pub fn generation_stats(&self) -> GenerationRollStats {
+        let guard = self
+            .shared
+            .chain
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        GenerationRollStats {
+            active_gen_id: guard.fsm.active_gen_id,
+            sealed_depth: guard.fsm.sealed_depth(),
+            max_sealed_generations: guard.fsm.max_sealed_generations,
+            standby_ready: guard.fsm.is_standby_ready() && guard.standby.is_some(),
+            total_rolls: guard.total_rolls,
+            total_compactions: guard.total_compactions,
+            last_roll_duration_ns: guard.last_roll_duration_ns,
+            background_bytes_throttled: self
+                .shared
+                .background_bytes_throttled
+                .load(Ordering::Relaxed),
+            background_throttle_sleeps: self
+                .shared
+                .background_throttle_sleeps
+                .load(Ordering::Relaxed),
+        }
+    }
+
+    /// Runs pending background maintenance (standby pre-allocation and
+    /// sealed-chain compaction) synchronously until idle or `timeout` expires.
+    /// Returns `true` when standby is ready and no further compaction/pruning
+    /// work is eligible.
+    pub fn wait_background_idle(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let idle = {
+                let guard = self
+                    .shared
+                    .chain
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let standby_ok = guard.fsm.is_standby_ready() && guard.standby.is_some();
+                let not_compacting = !guard.bg_compacting;
+                let no_prune = guard.fsm.prunable_empty_gen().is_none();
+                let no_compact = guard.fsm.compactable_oldest_pair().is_none();
+                standby_ok && not_compacting && no_prune && no_compact
+            };
+            if idle {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            let bg_guard = self
+                .shared
+                .bg_notify_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let wait = remaining.min(Duration::from_millis(10));
+            let _ = self
+                .shared
+                .bg_cv
+                .wait_timeout(bg_guard, wait)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
     /// Returns the underlying shared [`LazyChunkedRootfs`] when backed by a
     /// remote chunked rootfs (`None` for local/POSIX-file `CoW` mode).
     #[must_use]
     pub fn base(&self) -> Option<&LazyChunkedRootfs> {
-        match &self.base {
+        match &self.shared.base {
             CowBaseSource::LazyRemote(lazy) => Some(lazy),
             CowBaseSource::LocalPosix(_) => None,
         }
@@ -553,7 +1700,7 @@ impl LazyCowRootfsDevice {
     /// file (`None` for remote chunked rootfs mode).
     #[must_use]
     pub fn base_path(&self) -> Option<&Path> {
-        match &self.base {
+        match &self.shared.base {
             CowBaseSource::LazyRemote(_) => None,
             CowBaseSource::LocalPosix(local) => Some(local.base_path.as_path()),
         }
@@ -562,15 +1709,15 @@ impl LazyCowRootfsDevice {
     /// Triggers background ext4 metadata prefetch when backed by remote chunks
     /// (no-op for local/POSIX-file `CoW` mode).
     pub fn prefetch_ext4_metadata(&self, budget_bytes: u64) {
-        if let CowBaseSource::LazyRemote(lazy) = &self.base {
+        if let CowBaseSource::LazyRemote(lazy) = &self.shared.base {
             lazy.prefetch_ext4_metadata(budget_bytes);
         }
     }
 
-    /// Returns the local per-sandbox sparse overlay file path.
+    /// Returns the local per-sandbox base sparse overlay file path.
     #[must_use]
     pub fn overlay_path(&self) -> &Path {
-        &self.overlay_path
+        &self.shared.overlay_base_path
     }
 
     /// Replays a checkpoint's [`DiskDeltaRef`] directly into this sandbox's
@@ -587,8 +1734,9 @@ impl LazyCowRootfsDevice {
         store.replay_disk_delta(delta, |offset, bytes| self.write_at(offset, bytes))
     }
 
-    /// Exports all dirty 4 KiB blocks coalesced into sorted, non-overlapping
-    /// `(offset_bytes, length_bytes)` extents clamped to `logical_bytes`.
+    /// Exports all dirty 4 KiB blocks across active and sealed generations,
+    /// coalesced into sorted, non-overlapping `(offset_bytes, length_bytes)`
+    /// extents clamped to `logical_bytes`.
     #[must_use]
     pub fn export_dirty_extents(&self) -> Vec<(u64, u64)> {
         let _write_guard = self
@@ -608,38 +1756,18 @@ impl LazyCowRootfsDevice {
     }
 
     fn export_dirty_extents_locked(&self) -> Vec<(u64, u64)> {
-        let bitmap = self
-            .dirty_bitmap
+        let guard = self
+            .shared
+            .chain
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut extents: Vec<(u64, u64)> = Vec::new();
-        let mut run_start_block: Option<usize> = None;
-
-        for (word_idx, &word) in bitmap.iter().enumerate() {
-            if word == 0 {
-                if let Some(start) = run_start_block.take() {
-                    let end = word_idx * 64;
-                    push_clamped_extent(&mut extents, start, end, self.logical_bytes);
-                }
-                continue;
-            }
-            let base_block = word_idx * 64;
-            let limit = (base_block + 64).min(self.total_blocks);
-            for block in base_block..limit {
-                let bit = 1_u64 << (block - base_block);
-                if (word & bit) != 0 {
-                    if run_start_block.is_none() {
-                        run_start_block = Some(block);
-                    }
-                } else if let Some(start) = run_start_block.take() {
-                    push_clamped_extent(&mut extents, start, block, self.logical_bytes);
-                }
+        let mut union = guard.active.dirty_bitmap.clone();
+        for layer in &guard.sealed {
+            for (dst, &src) in union.iter_mut().zip(layer.dirty_bitmap.iter()) {
+                *dst |= src;
             }
         }
-        if let Some(start) = run_start_block.take() {
-            push_clamped_extent(&mut extents, start, self.total_blocks, self.logical_bytes);
-        }
-        extents
+        coalesce_bitmap_extents(&union, self.shared.total_blocks, self.shared.logical_bytes)
     }
 
     /// Returns a point-in-time telemetry snapshot for this `CoW` block device.
@@ -657,96 +1785,83 @@ impl LazyCowRootfsDevice {
             dirty_blocks,
             dirty_bytes: dirty_blocks
                 .saturating_mul(COW_BLOCK_BYTES as u64)
-                .min(self.logical_bytes),
-            base_lazy_stats: self.base.lazy_stats(),
+                .min(self.shared.logical_bytes),
+            base_lazy_stats: self.shared.base.lazy_stats(),
         }
     }
 
-    /// Removes the local sparse `cow.overlay` file from disk.
+    /// Shuts down background maintenance and removes all local sparse overlay
+    /// generation files (`active`, `sealed`, and `standby`) from disk.
     pub fn remove_overlay_file(&self) {
-        let _ = fs::remove_file(&self.overlay_path);
+        self.shutdown_bg_worker();
+        let paths = {
+            let mut guard = self
+                .shared
+                .chain
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut paths = vec![
+                self.shared.overlay_base_path.clone(),
+                guard.active.file.path.clone(),
+            ];
+            guard.active.file.mark_unlink_on_drop();
+            for layer in &guard.sealed {
+                layer.file.mark_unlink_on_drop();
+                paths.push(layer.file.path.clone());
+            }
+            if let Some(standby) = guard.standby.take() {
+                standby.file.mark_unlink_on_drop();
+                paths.push(standby.file.path.clone());
+            }
+            paths
+        };
+        for path in paths {
+            let _ = fs::remove_file(path);
+        }
     }
 
-    #[inline]
-    fn is_block_dirty_locked(bitmap: &[u64], block: usize) -> bool {
-        let word = block / 64;
-        let bit = 1_u64 << (block % 64);
-        bitmap.get(word).is_some_and(|w| (*w & bit) != 0)
-    }
-
-    fn set_block_dirty(&self, block: usize) {
-        let mut bitmap = self
-            .dirty_bitmap
+    fn set_active_block_dirty(&self, block: usize) {
+        let mut guard = self
+            .shared
+            .chain
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let word = block / 64;
         let bit = 1_u64 << (block % 64);
-        if let Some(slot) = bitmap.get_mut(word)
+        let was_dirty_anywhere = is_bit_set(&guard.active.dirty_bitmap, block)
+            || guard
+                .sealed
+                .iter()
+                .any(|layer| is_bit_set(&layer.dirty_bitmap, block));
+        if let Some(slot) = guard.active.dirty_bitmap.get_mut(word)
             && (*slot & bit) == 0
         {
             *slot |= bit;
-            self.dirty_block_count.fetch_add(1, Ordering::Relaxed);
+            guard.active.dirty_blocks = guard.active.dirty_blocks.saturating_add(1);
+            if !was_dirty_anywhere {
+                self.dirty_block_count.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
-    fn read_overlay_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        if buf.is_empty() {
-            return Ok(());
-        }
-        #[cfg(unix)]
-        {
-            self.overlay_file.read_exact_at(buf, offset)
-        }
-        #[cfg(not(unix))]
-        {
-            let _guard = self
-                .overlay_io_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut f = &self.overlay_file;
-            f.seek(SeekFrom::Start(offset))?;
-            f.read_exact(buf)
-        }
-    }
-
-    fn write_overlay_all_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        #[cfg(unix)]
-        {
-            self.overlay_file.write_all_at(data, offset)
-        }
-        #[cfg(not(unix))]
-        {
-            let _guard = self
-                .overlay_io_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut f = &self.overlay_file;
-            f.seek(SeekFrom::Start(offset))?;
-            f.write_all(data)
-        }
-    }
-
-    fn zero_overlay_block(&self, block: usize) -> io::Result<()> {
+    fn zero_overlay_block(&self, active_file: &OverlayFile, block: usize) -> io::Result<()> {
         let offset = (block as u64) * (COW_BLOCK_BYTES as u64);
-        let len = (self.logical_bytes - offset).min(COW_BLOCK_BYTES as u64);
+        let len = (self.shared.logical_bytes - offset).min(COW_BLOCK_BYTES as u64);
         let len_usize = usize::try_from(len).unwrap_or(COW_BLOCK_BYTES);
         let zeros = [0_u8; COW_BLOCK_BYTES];
-        self.write_overlay_all_at(offset, &zeros[..len_usize])
+        active_file.write_all_at(offset, &zeros[..len_usize])
     }
 
     fn ensure_bounds(&self, offset: u64, len: u64) -> io::Result<u64> {
         let end = offset.checked_add(len).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "block I/O offset overflow")
         })?;
-        if end > self.logical_bytes {
+        if end > self.shared.logical_bytes {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
                     "block I/O [{offset}..{end}) exceeds logical size {}",
-                    self.logical_bytes
+                    self.shared.logical_bytes
                 ),
             ));
         }
@@ -754,9 +1869,34 @@ impl LazyCowRootfsDevice {
     }
 
     fn block_len(&self, block: usize) -> usize {
-        let start = (block as u64) * (COW_BLOCK_BYTES as u64);
-        usize::try_from((self.logical_bytes - start).min(COW_BLOCK_BYTES as u64))
-            .unwrap_or(COW_BLOCK_BYTES)
+        self.shared.block_len(block)
+    }
+
+    fn resolve_block_for_read_locked(
+        guard: &OverlayChainState,
+        block: usize,
+    ) -> Option<Arc<OverlayFile>> {
+        if is_bit_set(&guard.active.dirty_bitmap, block) {
+            return Some(Arc::clone(&guard.active.file));
+        }
+        for layer in guard.sealed.iter().rev() {
+            if is_bit_set(&layer.dirty_bitmap, block) {
+                return Some(Arc::clone(&layer.file));
+            }
+        }
+        None
+    }
+
+    fn resolve_sealed_block_locked(
+        guard: &OverlayChainState,
+        block: usize,
+    ) -> Option<Arc<OverlayFile>> {
+        for layer in guard.sealed.iter().rev() {
+            if is_bit_set(&layer.dirty_bitmap, block) {
+                return Some(Arc::clone(&layer.file));
+            }
+        }
+        None
     }
 }
 
@@ -778,7 +1918,7 @@ fn push_clamped_extent(
 
 impl CowBlockDevice for LazyCowRootfsDevice {
     fn logical_bytes(&self) -> u64 {
-        self.logical_bytes
+        self.shared.logical_bytes
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
@@ -794,20 +1934,26 @@ impl CowBlockDevice for LazyCowRootfsDevice {
         let last_block = usize::try_from((end - 1) / block_size)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "block index overflow"))?;
 
-        // Snapshot contiguous clean/dirty runs under a brief read lock so
-        // remote Range-GETs or POSIX base reads never hold the bitmap lock.
-        let mut runs: Vec<(u64, usize, bool)> = Vec::new();
+        // Snapshot contiguous runs hitting the same overlay generation (or base)
+        // under a brief read lock so disk/remote I/O NEVER holds the chain lock.
+        let mut runs: Vec<(u64, usize, Option<Arc<OverlayFile>>)> = Vec::new();
         {
-            let bitmap = self
-                .dirty_bitmap
+            let guard = self
+                .shared
+                .chain
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut cursor = offset;
             let mut block = first_block;
             while cursor < end && block <= last_block {
-                let dirty = Self::is_block_dirty_locked(&bitmap, block);
+                let source = Self::resolve_block_for_read_locked(&guard, block);
                 let run_start = cursor;
-                while block <= last_block && Self::is_block_dirty_locked(&bitmap, block) == dirty {
+                while block <= last_block
+                    && option_arc_ptr_eq(
+                        Self::resolve_block_for_read_locked(&guard, block).as_ref(),
+                        source.as_ref(),
+                    )
+                {
                     let block_end = (((block as u64) + 1) * block_size).min(end);
                     cursor = block_end;
                     block += 1;
@@ -815,19 +1961,19 @@ impl CowBlockDevice for LazyCowRootfsDevice {
                 let run_len = usize::try_from(cursor - run_start).map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidInput, "run length overflow")
                 })?;
-                runs.push((run_start, run_len, dirty));
+                runs.push((run_start, run_len, source));
             }
         }
 
         let mut buf_pos = 0_usize;
-        for (run_offset, run_len, dirty) in runs {
+        for (run_offset, run_len, source) in runs {
             let dst = &mut buf[buf_pos..buf_pos + run_len];
-            if dirty {
-                self.read_overlay_exact_at(run_offset, dst)?;
+            if let Some(overlay_file) = source {
+                overlay_file.read_exact_at(run_offset, dst)?;
                 self.read_bytes_from_overlay
                     .fetch_add(run_len as u64, Ordering::Relaxed);
             } else {
-                self.base.read_exact_at(run_offset, dst)?;
+                self.shared.base.read_exact_at(run_offset, dst)?;
                 self.read_bytes_from_base
                     .fetch_add(run_len as u64, Ordering::Relaxed);
             }
@@ -846,6 +1992,15 @@ impl CowBlockDevice for LazyCowRootfsDevice {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
+        let active_file = {
+            let guard = self
+                .shared
+                .chain
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(&guard.active.file)
+        };
+
         let block_size = COW_BLOCK_BYTES as u64;
         let mut cursor = offset;
         let mut src_pos = 0_usize;
@@ -859,29 +2014,42 @@ impl CowBlockDevice for LazyCowRootfsDevice {
             let take = (block_len - in_block_off).min(data.len() - src_pos);
             let is_full_block = in_block_off == 0 && take == block_len;
 
-            let already_dirty = {
-                let bitmap = self
-                    .dirty_bitmap
+            let (already_dirty_in_active, sealed_source) = {
+                let guard = self
+                    .shared
+                    .chain
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                Self::is_block_dirty_locked(&bitmap, block)
+                let in_active = is_bit_set(&guard.active.dirty_bitmap, block);
+                let sealed = if in_active || is_full_block {
+                    None
+                } else {
+                    Self::resolve_sealed_block_locked(&guard, block)
+                };
+                (in_active, sealed)
             };
 
-            if is_full_block || already_dirty {
-                self.write_overlay_all_at(cursor, &data[src_pos..src_pos + take])?;
+            if is_full_block || already_dirty_in_active {
+                active_file.write_all_at(cursor, &data[src_pos..src_pos + take])?;
             } else {
-                // Partial write into a clean 4 KiB block: fetch base 4 KiB,
-                // merge written slice, write full 4 KiB to overlay, then flip
-                // dirty bit so readers never observe half-initialized bytes.
+                // Partial write into a block not yet dirty in active `gen_N`:
+                // fetch full 4 KiB from the newest sealed generation covering
+                // this block (or shared `base`), merge written slice, write full
+                // 4 KiB to active `gen_N`, then flip active dirty bit.
                 let mut merged = [0_u8; COW_BLOCK_BYTES];
-                self.base
-                    .read_exact_at(block_start, &mut merged[..block_len])?;
+                if let Some(sealed_file) = sealed_source {
+                    sealed_file.read_exact_at(block_start, &mut merged[..block_len])?;
+                } else {
+                    self.shared
+                        .base
+                        .read_exact_at(block_start, &mut merged[..block_len])?;
+                }
                 merged[in_block_off..in_block_off + take]
                     .copy_from_slice(&data[src_pos..src_pos + take]);
-                self.write_overlay_all_at(block_start, &merged[..block_len])?;
+                active_file.write_all_at(block_start, &merged[..block_len])?;
             }
-            if !already_dirty {
-                self.set_block_dirty(block);
+            if !already_dirty_in_active {
+                self.set_active_block_dirty(block);
             }
             cursor += take as u64;
             src_pos += take;
@@ -895,7 +2063,15 @@ impl CowBlockDevice for LazyCowRootfsDevice {
 
     fn flush(&self) -> io::Result<()> {
         self.flushes.fetch_add(1, Ordering::Relaxed);
-        self.overlay_file.sync_data()
+        let active_file = {
+            let guard = self
+                .shared
+                .chain
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(&guard.active.file)
+        };
+        active_file.sync_data()
     }
 
     fn discard(&self, offset: u64, len: u64) -> io::Result<()> {
@@ -907,6 +2083,15 @@ impl CowBlockDevice for LazyCowRootfsDevice {
             .write_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let active_file = {
+            let guard = self
+                .shared
+                .chain
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(&guard.active.file)
+        };
 
         let block_size = COW_BLOCK_BYTES as u64;
         let mut cursor = offset;
@@ -921,26 +2106,38 @@ impl CowBlockDevice for LazyCowRootfsDevice {
             let is_full_block = in_block_off == 0 && take == block_len;
 
             if is_full_block {
-                self.zero_overlay_block(block)?;
-                self.set_block_dirty(block);
+                self.zero_overlay_block(&active_file, block)?;
+                self.set_active_block_dirty(block);
             } else {
-                let already_dirty = {
-                    let bitmap = self
-                        .dirty_bitmap
+                let (already_dirty_in_active, sealed_source) = {
+                    let guard = self
+                        .shared
+                        .chain
                         .read()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    Self::is_block_dirty_locked(&bitmap, block)
+                    let in_active = is_bit_set(&guard.active.dirty_bitmap, block);
+                    let sealed = if in_active {
+                        None
+                    } else {
+                        Self::resolve_sealed_block_locked(&guard, block)
+                    };
+                    (in_active, sealed)
                 };
-                if already_dirty {
+                if already_dirty_in_active {
                     let zeros = [0_u8; COW_BLOCK_BYTES];
-                    self.write_overlay_all_at(cursor, &zeros[..take])?;
+                    active_file.write_all_at(cursor, &zeros[..take])?;
                 } else {
                     let mut merged = [0_u8; COW_BLOCK_BYTES];
-                    self.base
-                        .read_exact_at(block_start, &mut merged[..block_len])?;
+                    if let Some(sealed_file) = sealed_source {
+                        sealed_file.read_exact_at(block_start, &mut merged[..block_len])?;
+                    } else {
+                        self.shared
+                            .base
+                            .read_exact_at(block_start, &mut merged[..block_len])?;
+                    }
                     merged[in_block_off..in_block_off + take].fill(0);
-                    self.write_overlay_all_at(block_start, &merged[..block_len])?;
-                    self.set_block_dirty(block);
+                    active_file.write_all_at(block_start, &merged[..block_len])?;
+                    self.set_active_block_dirty(block);
                 }
             }
             cursor += take as u64;
@@ -1229,6 +2426,42 @@ impl WritableCloneBackend for UblkCowWritableCloneBackend {
         Some((device.overlay_path().to_path_buf(), extents))
     }
 
+    fn roll_cow_generation(
+        &self,
+        writable_path: &Path,
+    ) -> Result<Option<Box<dyn LiveCowSnapshotSource>>, StorageError> {
+        let device = {
+            let guard = self
+                .active_leases
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .get(writable_path)
+                .map(|lease| Arc::clone(&lease.device))
+        };
+        let Some(device) = device else {
+            return Ok(None);
+        };
+        let rolled = device.roll_generation().map_err(StorageError::Io)?;
+        Ok(Some(Box::new(rolled)))
+    }
+
+    fn read_cow_device_at(
+        &self,
+        writable_path: &Path,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Option<io::Result<()>> {
+        let device = {
+            let guard = self
+                .active_leases
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(&guard.get(writable_path)?.device)
+        };
+        Some(device.read_at(offset, buf))
+    }
+
     fn release_cow_device(&self, writable_path: &Path) -> bool {
         let lease = {
             let mut guard = self
@@ -1280,21 +2513,22 @@ fn cow_overlay_filename(sandbox_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::thread;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use mabox_storage::{
         ArtifactBackend, BlobRef, CompressedObjectStore, Digest, DiskCloneMode,
-        FilesystemObjectStore, LayerStore, LayerStoreConfig, ObjectArtifactBackend,
-        WritableCloneBackend, WritableCloneStrategy,
+        FilesystemObjectStore, LayerStore, LayerStoreConfig, LiveCowSnapshotSource,
+        ObjectArtifactBackend, WritableCloneBackend, WritableCloneStrategy,
     };
 
     use super::{
-        COW_BLOCK_BYTES, CowBlockDevice, LazyCowRootfsDevice, MountedCowBlockDevice,
-        PosixBaseReadCache, UblkCowWritableCloneBackend,
+        COW_BLOCK_BYTES, CowBlockDevice, GenerationRollConfig, LazyCowRootfsDevice,
+        MountedCowBlockDevice, PosixBaseReadCache, UblkCowWritableCloneBackend,
     };
 
     struct TestDir(PathBuf);
@@ -1795,5 +3029,384 @@ mod tests {
         let mut buf2 = [0_u8; 14];
         dev2.read_at(0, &mut buf2).expect("read 2");
         assert_eq!(&buf2, b"SECOND-SANDBOX");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+    fn generation_roll_sub_millisecond_cutover_under_active_4k_random_write_load() {
+        let dir = TestDir::new("gen-roll-latency-stress");
+        let base_path = dir.path().join("base.ext4");
+        let logical_size = 2 * 1024 * 1024_usize; // 2 MiB = 512 x 4 KiB blocks
+        let mut base_bytes = vec![0_u8; logical_size];
+        for (idx, chunk) in base_bytes.as_chunks_mut::<4096>().0.iter_mut().enumerate() {
+            chunk.fill(u8::try_from(idx & 0xFF).unwrap_or(0));
+        }
+        fs::write(&base_path, &base_bytes).expect("write base");
+
+        let store = LayerStore::new(dir.path().join("cas"));
+        let base_ref = store.put_file(&base_path).expect("put base");
+
+        let overlay_path = dir.path().join("cow.overlay");
+        let roll_cfg = GenerationRollConfig {
+            max_sealed_generations: 3,
+            background_io_max_bytes_per_sec: None,
+        };
+        let device = Arc::new(
+            LazyCowRootfsDevice::from_local_file_with_config(&base_path, &overlay_path, roll_cfg)
+                .expect("create cow device"),
+        );
+
+        // Pre-seed a partial-block pattern across generation 0 before starting load.
+        device.write_at(0, &[0xAB; 4096]).expect("seed block 0");
+        device.write_at(8192, &[0xCD; 4096]).expect("seed block 2");
+
+        // Concurrent writer hammering random 4 KiB blocks + sub-block partial writes.
+        let writer_dev = Arc::clone(&device);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_writer = Arc::clone(&stop);
+        let writes_done = Arc::new(AtomicU64::new(0));
+        let writes_counter = Arc::clone(&writes_done);
+        let writer = std::thread::spawn(move || {
+            let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+            let mut block_buf = [0_u8; 4096];
+            while !stop_writer.load(Ordering::Relaxed) {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let block_idx = (rng % 512) as usize;
+                let seq = writes_counter.fetch_add(1, Ordering::Relaxed);
+                let tag = u8::try_from((seq % 251) + 1).unwrap_or(1);
+                if seq.is_multiple_of(5) {
+                    // Sub-block partial write exercising sealed-gen RMW path!
+                    let partial = [tag; 512];
+                    writer_dev
+                        .write_at((block_idx * 4096 + 1024) as u64, &partial)
+                        .expect("concurrent partial write");
+                } else {
+                    block_buf.fill(tag);
+                    writer_dev
+                        .write_at((block_idx * 4096) as u64, &block_buf)
+                        .expect("concurrent 4k write");
+                }
+            }
+        });
+
+        // Wait until writer has completed a few hundred writes.
+        while writes_done.load(Ordering::Relaxed) < 200 {
+            std::thread::yield_now();
+        }
+
+        let mut cutover_nanos = Vec::with_capacity(24);
+        for roll_idx in 0..24_u32 {
+            // Let standby pre-allocation finish between rolls (steady state).
+            assert!(
+                device.wait_background_idle(Duration::from_secs(5)),
+                "background worker should finish standby/compaction promptly"
+            );
+            let rolled = device.roll_generation().expect("roll generation");
+            cutover_nanos.push(rolled.cutover_duration_ns());
+
+            let stats_mid = device.generation_stats();
+            assert!(
+                stats_mid.sealed_depth <= 3,
+                "sealed chain depth {} exceeded bound 3",
+                stats_mid.sealed_depth
+            );
+
+            let mut meta = std::collections::BTreeMap::new();
+            meta.insert("roll".to_owned(), roll_idx.to_string());
+            let commit = rolled
+                .export_to_store(
+                    &store,
+                    "sb-stress",
+                    &format!("cp-{roll_idx}"),
+                    &base_ref,
+                    None,
+                    meta,
+                    true,
+                )
+                .expect("export rolled snapshot to CAS");
+            assert!(commit.manifest.is_disk_only());
+            assert_eq!(
+                commit.manifest.metadata.get("roll").map(String::as_str),
+                Some(roll_idx.to_string().as_str())
+            );
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        writer.join().expect("writer join");
+        assert!(
+            device.wait_background_idle(Duration::from_secs(5)),
+            "background compaction must settle"
+        );
+
+        let final_stats = device.generation_stats();
+        assert_eq!(final_stats.total_rolls, 24);
+        assert!(
+            final_stats.sealed_depth <= 1,
+            "compaction must bound steady-state sealed depth <= 1; got {}",
+            final_stats.sealed_depth
+        );
+        assert!(
+            final_stats.total_compactions > 0,
+            "expected async pair compactions across 24 rolls"
+        );
+
+        cutover_nanos.sort_unstable();
+        let median_us = cutover_nanos[cutover_nanos.len() / 2] as f64 / 1000.0;
+        let p99_idx = ((cutover_nanos.len() * 99) / 100).min(cutover_nanos.len() - 1);
+        let p99_nanos = cutover_nanos[p99_idx];
+        let p99_us = p99_nanos as f64 / 1000.0;
+        let max_us = *cutover_nanos.last().unwrap_or(&0) as f64 / 1000.0;
+        eprintln!(
+            "mabox_ublk_gen_roll_latency rolls=24 concurrent_writes={} p50_us={median_us:.2} p99_us={p99_us:.2} max_us={max_us:.2}",
+            writes_done.load(Ordering::Relaxed)
+        );
+        assert!(
+            p99_nanos < 1_000_000,
+            "P99 cutover latency {p99_us:.2} us exceeded 1 ms budget (max={max_us:.2} us)"
+        );
+
+        // Verify the latest exported snapshot restores cleanly with valid size.
+        let restored = store
+            .prepare_checkpoint_disk_only("sb-stress-restore", "sb-stress", "cp-23", false)
+            .expect("restore latest disk-only snapshot");
+        assert_eq!(
+            fs::metadata(&restored.writable_rootfs)
+                .expect("stat restored")
+                .len(),
+            logical_size as u64
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn generation_roll_point_in_time_isolation_partial_rmw_and_compaction_integrity() {
+        let dir = TestDir::new("gen-roll-pit-integrity");
+        let base_path = dir.path().join("base.ext4");
+        let logical_size = 256 * 1024_usize; // 64 x 4 KiB blocks
+        let base_bytes = vec![0x10_u8; logical_size];
+        fs::write(&base_path, &base_bytes).expect("write base");
+
+        let store = LayerStore::new(dir.path().join("cas"));
+        let base_ref = store.put_file(&base_path).expect("put base");
+
+        let overlay_path = dir.path().join("cow.overlay");
+        let device = LazyCowRootfsDevice::from_local_file_with_config(
+            &base_path,
+            &overlay_path,
+            GenerationRollConfig {
+                max_sealed_generations: 3,
+                background_io_max_bytes_per_sec: None,
+            },
+        )
+        .expect("create cow device");
+
+        let mut oracle = base_bytes.clone();
+
+        // Gen 0 writes: blocks 0, 1, 2
+        device.write_at(0, &[0x21; 4096]).expect("write b0");
+        oracle[0..4096].fill(0x21);
+        device.write_at(4096, &[0x22; 4096]).expect("write b1");
+        oracle[4096..8192].fill(0x22);
+        device.write_at(8192, &[0x23; 4096]).expect("write b2");
+        oracle[8192..12288].fill(0x23);
+
+        let snap0_oracle = oracle.clone();
+        let rolled0 = device.roll_generation().expect("roll 0");
+
+        // Post-cutover writes in Gen 1:
+        // - overwrite block 0 fully
+        // - partial sub-block write into middle of block 1 (RMW must preserve 0x22 edges!)
+        // - leave block 2 untouched (lives only in sealed gen 0!)
+        device.write_at(0, &[0x31; 4096]).expect("overwrite b0");
+        oracle[0..4096].fill(0x31);
+        device
+            .write_at(4096 + 512, &[0x99; 1024])
+            .expect("partial rmw b1");
+        oracle[4096 + 512..4096 + 1536].fill(0x99);
+
+        // Export snap0 AFTER Gen 1 writes already landed: snap0 must match pre-cutover oracle!
+        rolled0
+            .export_to_store(
+                &store,
+                "sb-pit",
+                "cp-0",
+                &base_ref,
+                None,
+                std::collections::BTreeMap::new(),
+                true,
+            )
+            .expect("export cp-0");
+        let restored0 = store
+            .prepare_checkpoint_disk_only("sb-pit-r0", "sb-pit", "cp-0", false)
+            .expect("restore cp-0");
+        assert_eq!(
+            fs::read(&restored0.writable_rootfs).expect("read r0"),
+            snap0_oracle,
+            "sealed snapshot 0 must be completely isolated from post-cutover writes"
+        );
+
+        // Run 8 more rolls with distinct block updates + compactions, verifying
+        // live reads AND exported snapshots match oracle byte-for-byte after every roll!
+        for step in 1..=8_usize {
+            assert!(device.wait_background_idle(Duration::from_secs(5)));
+            let blk = (step + 3) * 4096;
+            let fill = u8::try_from(0x40 + step).unwrap_or(0x40);
+            device.write_at(blk as u64, &[fill; 4096]).expect("write");
+            oracle[blk..blk + 4096].fill(fill);
+
+            let expected_disk = oracle.clone();
+            let rolled = device.roll_generation().expect("roll step");
+            rolled
+                .export_to_store(
+                    &store,
+                    "sb-pit",
+                    &format!("cp-{step}"),
+                    &base_ref,
+                    None,
+                    std::collections::BTreeMap::new(),
+                    true,
+                )
+                .expect("export step");
+            let r = store
+                .prepare_checkpoint_disk_only(
+                    &format!("sb-pit-r{step}"),
+                    "sb-pit",
+                    &format!("cp-{step}"),
+                    false,
+                )
+                .expect("restore step");
+            assert_eq!(
+                fs::read(&r.writable_rootfs).expect("read step"),
+                expected_disk,
+                "snapshot cp-{step} must equal cumulative point-in-time oracle"
+            );
+        }
+
+        assert!(device.wait_background_idle(Duration::from_secs(5)));
+        let stats = device.generation_stats();
+        assert!(stats.sealed_depth <= 1);
+
+        // Verify live device reads across compacted sealed + active + base match oracle!
+        let mut live_read = vec![0_u8; logical_size];
+        device.read_at(0, &mut live_read).expect("read full live");
+        assert_eq!(
+            live_read, oracle,
+            "live reads after compaction must preserve every sealed and active block"
+        );
+
+        // Verify full Pause/Snapshot AFTER LiveDiskSnapshot captures all generations via extent reader!
+        let vm_path = dir.path().join("vm.state");
+        let mem_path = dir.path().join("mem.bin");
+        fs::write(&vm_path, b"vmstate").expect("write vm");
+        fs::write(&mem_path, vec![0xEE; 16 * 1024]).expect("write mem");
+        let dirty = device.export_dirty_extents();
+        let full_commit = store
+            .commit_checkpoint_from_extent_reader_with_options(
+                "sb-pit",
+                "cp-full-after-live",
+                &base_ref,
+                &dirty,
+                |offset, buf| device.read_at(offset, buf),
+                &vm_path,
+                &mem_path,
+                None,
+                true,
+            )
+            .expect("commit full snapshot after live disk snapshots");
+        assert!(!full_commit.manifest.is_disk_only());
+        let prepared = store
+            .prepare_checkpoint_as("sb-pit-full-r", "sb-pit", "cp-full-after-live")
+            .expect("prepare full");
+        let materialized = store
+            .finish_prepared_checkpoint(prepared)
+            .expect("finish full");
+        assert_eq!(
+            fs::read(&materialized.writable_rootfs).expect("read full rootfs"),
+            oracle,
+            "full snapshot after multiple live rolls must include blocks from sealed+compacted+active gens"
+        );
+    }
+
+    #[test]
+    fn generation_roll_throttled_background_export_and_bounded_depth_rejection() {
+        let dir = TestDir::new("gen-roll-throttle-and-bound");
+        let base_path = dir.path().join("base.ext4");
+        let logical_size = 512 * 1024_usize;
+        fs::write(&base_path, vec![0_u8; logical_size]).expect("write base");
+
+        let store = LayerStore::new(dir.path().join("cas"));
+        let base_ref = store.put_file(&base_path).expect("put base");
+
+        let overlay_path = dir.path().join("cow.overlay");
+        let device = LazyCowRootfsDevice::from_local_file_with_config(
+            &base_path,
+            &overlay_path,
+            GenerationRollConfig {
+                max_sealed_generations: 2,
+                // Throttle background export to 1 MiB/s so 256 KiB takes ~250 ms.
+                background_io_max_bytes_per_sec: Some(1024 * 1024),
+            },
+        )
+        .expect("create cow device");
+
+        // Write 256 KiB of dirty data and verify throttled export enforces rate ceiling.
+        device
+            .write_at(0, &vec![0x5A; 256 * 1024])
+            .expect("write 256k");
+        let rolled = device.roll_generation().expect("roll throttled");
+        let started = std::time::Instant::now();
+        rolled
+            .export_to_store(
+                &store,
+                "sb-throttle",
+                "cp-throttled",
+                &base_ref,
+                None,
+                std::collections::BTreeMap::new(),
+                true,
+            )
+            .expect("export throttled");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(120),
+            "throttled export of 256 KiB at 1 MiB/s completed too fast ({elapsed:?})"
+        );
+
+        // Disable throttle for fast bounded-depth rejection check.
+        device.set_background_io_max_bytes_per_sec(None);
+        assert!(device.wait_background_idle(Duration::from_secs(5)));
+
+        // Pin up to max_sealed_generations (2): remember compaction keeps at most 1
+        // already-exported gen, so 1 more pinned roll fills depth=2, and the next fails closed!
+        device.write_at(0, &[0x11; 4096]).expect("write p1");
+        let pinned1 = device.roll_generation().expect("pinned roll 1");
+        // Now depth is 2 (1 compacted + 1 newly sealed) -> next roll MUST fail closed with WouldBlock!
+        let err = device
+            .roll_generation()
+            .expect_err("must reject roll when sealed chain reaches max_sealed_generations=2");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+
+        // Complete export of pinned1, let compaction merge [gen_0, gen_1] -> [merged] (depth=1),
+        // then verify rolling succeeds again!
+        pinned1
+            .export_to_store(
+                &store,
+                "sb-throttle",
+                "cp-p1",
+                &base_ref,
+                None,
+                std::collections::BTreeMap::new(),
+                true,
+            )
+            .expect("export p1");
+        assert!(device.wait_background_idle(Duration::from_secs(5)));
+        assert_eq!(device.generation_stats().sealed_depth, 1);
+
+        let rolled_after = device
+            .roll_generation()
+            .expect("roll must succeed once compaction freed a slot");
+        rolled_after.finish_export(true);
     }
 }

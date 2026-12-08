@@ -773,6 +773,13 @@ struct GVisorCheckpointMeta {
     runsc_image_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rootfs_archive_digest: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "mabox_core::CheckpointKind::is_full_memory_and_disk"
+    )]
+    snapshot_kind: mabox_core::CheckpointKind,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    metadata: BTreeMap<String, String>,
 }
 
 /// Errors returned by [`GVisorRuntime`].
@@ -3712,6 +3719,7 @@ impl RuntimeControl for GVisorRuntime {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn snapshot(&mut self, id: &SandboxId, checkpoint: &CheckpointRef) -> Result<(), Self::Error> {
         let (
             nvproxy_enabled,
@@ -3757,11 +3765,19 @@ impl RuntimeControl for GVisorRuntime {
         let mut archive_bytes = 0_u64;
         let mut rootfs_archive_digest = None;
         if rootfs_dir.is_dir() {
+            let live_stage = cp_dir.join(".live-stage");
+            let _ = fs::remove_dir_all(&live_stage);
+            crate::engine_kit::oci_rootfs::copy_dir_cow_live(&rootfs_dir, &live_stage)?;
             let tar_path = cp_dir.join("rootfs.tar");
-            let file = fs::File::create(&tar_path)?;
-            let mut builder = tar::Builder::new(file);
-            let _ = append_dir_to_tar(&mut builder, &rootfs_dir, Path::new(""))?;
-            builder.finish()?;
+            let tar_res = (|| -> Result<(), GVisorRuntimeError> {
+                let file = fs::File::create(&tar_path)?;
+                let mut builder = tar::Builder::new(file);
+                let _ = append_dir_to_tar(&mut builder, &live_stage, Path::new(""))?;
+                builder.finish()?;
+                Ok(())
+            })();
+            let _ = fs::remove_dir_all(&live_stage);
+            tar_res?;
             archive_bytes = fs::metadata(&tar_path).map_or(0, |m| m.len());
             has_rootfs_archive = true;
             if !checkpoint.local_only {
@@ -3797,6 +3813,125 @@ impl RuntimeControl for GVisorRuntime {
             has_rootfs_archive,
             runsc_image_digest,
             rootfs_archive_digest,
+            snapshot_kind: mabox_core::CheckpointKind::FullMemoryAndDisk,
+            metadata: BTreeMap::new(),
+        };
+        let meta_bytes = serde_json::to_vec_pretty(&meta).map_err(|err| {
+            GVisorRuntimeError::InvalidBundle(format!("failed to encode checkpoint meta: {err}"))
+        })?;
+        fs::write(cp_dir.join("metadata.json"), meta_bytes)?;
+        self.last_checkpoint_upload_pending
+            .insert(id.clone(), upload_pending);
+        self.last_telemetry.insert(
+            id.clone(),
+            SandboxTelemetrySnapshot {
+                paused_storage_bytes: Some(archive_bytes),
+                proxy_egress_bytes: None,
+            },
+        );
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn live_disk_snapshot(
+        &mut self,
+        id: &SandboxId,
+        checkpoint: &CheckpointRef,
+        metadata: &BTreeMap<String, String>,
+    ) -> Result<(), Self::Error> {
+        let (rootfs_dir, cpu_millicores, memory_mib, gpu_count) = {
+            let record = self
+                .sandboxes
+                .get(id)
+                .ok_or_else(|| GVisorRuntimeError::NotFound(id.clone()))?;
+            if !matches!(
+                record.lifecycle,
+                mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen
+                    | mabox_core::fsm::node::RuntimeInstancePhase::RunningQuarantined
+            ) {
+                return Err(GVisorRuntimeError::InvalidBundle(format!(
+                    "gVisor sandbox {} must be Running for live_disk_snapshot (phase={:?})",
+                    id.as_str(),
+                    record.lifecycle
+                )));
+            }
+            (
+                record.rootfs_dir.clone(),
+                record.cpu_millicores,
+                record.memory_mib,
+                u32::try_from(record.allocated_gpus.len()).unwrap_or(0),
+            )
+        };
+        // Non-negotiable invariant: NEVER call `runsc pause` / `runsc checkpoint`
+        // and NEVER fence egress during live_disk_snapshot.
+        let source_sandbox = checkpoint
+            .source_sandbox
+            .as_deref()
+            .unwrap_or(id.as_str())
+            .to_owned();
+        let cp_dir = self.checkpoint_dir(&source_sandbox, &checkpoint.id);
+        fs::create_dir_all(&cp_dir)?;
+
+        let mut has_rootfs_archive = false;
+        let mut archive_bytes = 0_u64;
+        let mut rootfs_archive_digest = None;
+        if rootfs_dir.is_dir() {
+            let live_stage = cp_dir.join(".live-stage");
+            let _ = fs::remove_dir_all(&live_stage);
+            crate::engine_kit::oci_rootfs::copy_dir_cow_live(&rootfs_dir, &live_stage)?;
+            let tar_path = cp_dir.join("rootfs.tar");
+            let tar_res = (|| -> Result<(), GVisorRuntimeError> {
+                let file = fs::File::create(&tar_path)?;
+                let mut builder = tar::Builder::new(file);
+                let _ = append_dir_to_tar(&mut builder, &live_stage, Path::new(""))?;
+                builder.finish()?;
+                Ok(())
+            })();
+            let _ = fs::remove_dir_all(&live_stage);
+            tar_res?;
+            archive_bytes = fs::metadata(&tar_path).map_or(0, |m| m.len());
+            has_rootfs_archive = true;
+            let label = format!("gv-live-rootfs-{source_sandbox}-{}", checkpoint.id);
+            let digest_opt = if checkpoint.local_only {
+                self.storage
+                    .put_file_local_only(&tar_path)
+                    .ok()
+                    .map(|b| b.digest)
+            } else {
+                self.platform
+                    .async_cas()
+                    .commit_file_async(&label, &tar_path)
+                    .ok()
+            };
+            if let Some(digest) = digest_opt {
+                let blob_ref = mabox_storage::BlobRef {
+                    digest: digest.clone(),
+                    bytes: archive_bytes,
+                };
+                let _ = self.storage.commit_disk_only_checkpoint_from_blob(
+                    &source_sandbox,
+                    &checkpoint.id,
+                    &blob_ref,
+                    metadata.clone(),
+                    checkpoint.local_only,
+                );
+                rootfs_archive_digest = Some(digest.as_str().to_owned());
+            }
+        }
+        let upload_pending =
+            !checkpoint.local_only && self.platform.async_cas().pending_count() > 0;
+        let meta = GVisorCheckpointMeta {
+            source_sandbox,
+            checkpoint_id: checkpoint.id.clone(),
+            cpu_millicores,
+            memory_mib,
+            gpu_count,
+            has_runsc_image: false,
+            has_rootfs_archive,
+            runsc_image_digest: None,
+            rootfs_archive_digest,
+            snapshot_kind: mabox_core::CheckpointKind::DiskOnly,
+            metadata: metadata.clone(),
         };
         let meta_bytes = serde_json::to_vec_pretty(&meta).map_err(|err| {
             GVisorRuntimeError::InvalidBundle(format!("failed to encode checkpoint meta: {err}"))
@@ -3815,45 +3950,239 @@ impl RuntimeControl for GVisorRuntime {
     }
 
     fn restore(&mut self, id: &SandboxId, checkpoint: &CheckpointRef) -> Result<(), Self::Error> {
-        self.restore_with_policy(id, checkpoint, &SandboxPolicy::default())
+        self.restore_with_spec_and_policy_inner(id, None, checkpoint, &SandboxPolicy::default())
     }
 
-    #[allow(clippy::too_many_lines)]
     fn restore_with_policy(
         &mut self,
         id: &SandboxId,
         checkpoint: &CheckpointRef,
         policy: &SandboxPolicy,
     ) -> Result<(), Self::Error> {
+        self.restore_with_spec_and_policy_inner(id, None, checkpoint, policy)
+    }
+
+    fn restore_from_with_spec_and_policy(
+        &mut self,
+        id: &SandboxId,
+        spec: &SandboxSpec,
+        source_sandbox: &str,
+        checkpoint: &CheckpointRef,
+        policy: &SandboxPolicy,
+    ) -> Result<(), Self::Error> {
+        let mut scoped = checkpoint.clone();
+        scoped.source_sandbox = Some(source_sandbox.to_owned());
+        self.restore_with_spec_and_policy_inner(id, Some(spec), &scoped, policy)
+    }
+
+    fn resume(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
+        use mabox_core::fsm::node::InstanceResumePlan;
+        let (effective_network_mode, nvproxy_enabled, net_to_unfence) = {
+            let record = self
+                .sandboxes
+                .get(id)
+                .ok_or_else(|| GVisorRuntimeError::NotFound(id.clone()))?;
+            let plan = record
+                .lifecycle
+                .plan_resume()
+                .map_err(|_| GVisorRuntimeError::NotFound(id.clone()))?;
+            if plan == InstanceResumePlan::AlreadyRunningNoOp {
+                return Ok(());
+            }
+            (
+                record.effective_network_mode,
+                record.nvproxy_enabled,
+                record
+                    .network
+                    .clone()
+                    .map(|att| (att, record.bundle_dir.clone())),
+            )
+        };
+        let mut command = self.command_for(effective_network_mode, nvproxy_enabled);
+        command.arg("resume").arg(id.as_str());
+        Self::run_command("resume", command)?;
+        // Unfence host network FIRST so proxy & lifecycle stay fail-closed on failure (Bug #21).
+        let unfence_res = if let Some((att, bundle_dir)) = net_to_unfence {
+            self.platform
+                .unfence_network(&att, &bundle_dir)
+                .map_err(GVisorRuntimeError::InvalidBundle)
+        } else {
+            Ok(())
+        };
+        if let Some(record) = self.sandboxes.get_mut(id) {
+            if unfence_res.is_ok()
+                && let Some(handle) = record.proxy_handle.as_ref()
+            {
+                handle.unfence();
+            }
+            let _ = record.lifecycle.commit_resumed(unfence_res.is_ok());
+        }
+        unfence_res
+    }
+    fn destroy(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
+        let (nvproxy_enabled, effective_network_mode) = {
+            let record = self
+                .sandboxes
+                .get(id)
+                .ok_or_else(|| GVisorRuntimeError::NotFound(id.clone()))?;
+            (record.nvproxy_enabled, record.effective_network_mode)
+        };
+        // Fail-closed egress fencing before killing the sandbox (PR #68).
+        let _ = self.fence_egress(id);
+        let mut kill = self.command_for(effective_network_mode, nvproxy_enabled);
+        kill.arg("kill").arg(id.as_str()).arg("KILL");
+        let _ = kill.output();
+        let mut delete = self.command_for(effective_network_mode, nvproxy_enabled);
+        delete.arg("delete").arg("--force").arg(id.as_str());
+        let delete_res = Self::run_command("delete", delete);
+        if let Some(vfs_mgr) = &self.config.vfs_manager {
+            vfs_mgr.teardown_sandbox(id.as_str(), None);
+        }
+        if let Some(mut record) = self.sandboxes.remove(id) {
+            record.lifecycle.mark_destroyed();
+            if let Some(mut handle) = record.proxy_handle.take() {
+                handle.shutdown();
+            }
+            if let Some(att) = record.network.take() {
+                self.platform.release_network(&att);
+            }
+            self.platform.remove_detached(id.as_str());
+            drop(record.pinned_cpus.take());
+            self.release_resources(
+                record.cpu_millicores,
+                record.memory_mib,
+                &record.allocated_gpus,
+            );
+            if record.overlay_mounted {
+                unmount_overlay_if_mounted(&record.rootfs_dir);
+            }
+            if record.owns_bundle {
+                let _ = fs::remove_dir_all(&record.bundle_dir);
+            }
+        }
+        delete_res.map(|_| ())
+    }
+
+    fn fence_egress(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
+        use mabox_core::fsm::node::InstanceFencePlan;
+        let (should_commit, net_to_fence) = if let Some(record) = self.sandboxes.get(id) {
+            match record.lifecycle.plan_fence() {
+                Ok(InstanceFencePlan::ApplyFence) => {
+                    if let Some(handle) = record.proxy_handle.as_ref() {
+                        handle.fence();
+                    }
+                    (
+                        true,
+                        record
+                            .network
+                            .clone()
+                            .map(|att| (att, record.bundle_dir.clone())),
+                    )
+                }
+                Ok(InstanceFencePlan::AlreadyFencedNoOp) | Err(_) => (false, None),
+            }
+        } else {
+            (false, None)
+        };
+        if let Some((att, bundle_dir)) = net_to_fence {
+            self.platform
+                .fence_network(&att, &bundle_dir)
+                .map_err(GVisorRuntimeError::InvalidBundle)?;
+        }
+        if should_commit && let Some(record) = self.sandboxes.get_mut(id) {
+            let _ = record.lifecycle.commit_quarantine_fence();
+        }
+        Ok(())
+    }
+
+    fn is_egress_fenced(&self, id: &SandboxId) -> bool {
+        self.sandboxes.get(id).is_some_and(|record| {
+            record.lifecycle.is_egress_fenced()
+                || record
+                    .proxy_handle
+                    .as_ref()
+                    .is_some_and(ProxyServerHandle::is_fenced)
+        })
+    }
+}
+
+impl GVisorRuntime {
+    #[allow(clippy::too_many_lines)]
+    fn restore_with_spec_and_policy_inner(
+        &mut self,
+        id: &SandboxId,
+        spec_override: Option<&SandboxSpec>,
+        checkpoint: &CheckpointRef,
+        policy: &SandboxPolicy,
+    ) -> Result<(), GVisorRuntimeError> {
         if self.sandboxes.contains_key(id) {
             return Err(GVisorRuntimeError::AlreadyExists(id.clone()));
         }
         let source_sandbox = checkpoint.source_sandbox.as_deref().unwrap_or(id.as_str());
         let cp_dir = self.checkpoint_dir(source_sandbox, &checkpoint.id);
-        let meta_raw = fs::read(cp_dir.join("metadata.json")).map_err(|err| {
-            GVisorRuntimeError::InvalidBundle(format!(
-                "missing checkpoint metadata in {}: {err}",
-                cp_dir.display()
-            ))
-        })?;
-        let meta: GVisorCheckpointMeta = serde_json::from_slice(&meta_raw).map_err(|err| {
-            GVisorRuntimeError::InvalidBundle(format!("invalid checkpoint metadata: {err}"))
-        })?;
+        let meta: GVisorCheckpointMeta = match fs::read(cp_dir.join("metadata.json")) {
+            Ok(meta_raw) => serde_json::from_slice(&meta_raw).map_err(|err| {
+                GVisorRuntimeError::InvalidBundle(format!("invalid checkpoint metadata: {err}"))
+            })?,
+            Err(local_err) => {
+                // Cold peer fallback: load a portable DiskOnly CheckpointManifest
+                // from shared/peer CAS when local sidecar metadata is absent.
+                let cp_manifest = self
+                    .storage
+                    .load_checkpoint(source_sandbox, &checkpoint.id)
+                    .map_err(|_| {
+                        GVisorRuntimeError::InvalidBundle(format!(
+                            "missing checkpoint metadata in {}: {local_err}",
+                            cp_dir.display()
+                        ))
+                    })?;
+                if !cp_manifest.is_disk_only() {
+                    return Err(GVisorRuntimeError::InvalidBundle(format!(
+                        "missing checkpoint metadata in {}: {local_err}",
+                        cp_dir.display()
+                    )));
+                }
+                GVisorCheckpointMeta {
+                    source_sandbox: source_sandbox.to_owned(),
+                    checkpoint_id: checkpoint.id.clone(),
+                    cpu_millicores: spec_override
+                        .map_or(1_000, |s| u64::from(s.vcpu_count.max(1)) * 1_000),
+                    memory_mib: spec_override.map_or(256, |s| u64::from(s.memory_mib.max(128))),
+                    gpu_count: u32::from(policy.gpu_count),
+                    has_runsc_image: false,
+                    has_rootfs_archive: true,
+                    runsc_image_digest: None,
+                    rootfs_archive_digest: Some(
+                        cp_manifest.writable_layer.digest.as_str().to_owned(),
+                    ),
+                    snapshot_kind: mabox_core::CheckpointKind::DiskOnly,
+                    metadata: cp_manifest.metadata,
+                }
+            }
+        };
 
-        let vcpu_count =
-            u8::try_from(meta.cpu_millicores.div_ceil(1_000).clamp(1, 255)).unwrap_or(1);
-        let memory_mib =
-            u32::try_from(meta.memory_mib.clamp(1, u64::from(u32::MAX))).unwrap_or(256);
-        let synthetic_spec = SandboxSpec {
-            image_ref: "checkpoint".to_owned(),
-            vcpu_count,
-            memory_mib,
-            hard_ttl: None,
-            lease_ttl: None,
-            renewal_window: Duration::from_secs(30),
+        let synthetic_spec = if !meta.has_runsc_image
+            && let Some(override_spec) = spec_override
+        {
+            override_spec.clone()
+        } else {
+            let vcpu_count =
+                u8::try_from(meta.cpu_millicores.div_ceil(1_000).clamp(1, 255)).unwrap_or(1);
+            let memory_mib =
+                u32::try_from(meta.memory_mib.clamp(1, u64::from(u32::MAX))).unwrap_or(256);
+            SandboxSpec {
+                image_ref: "checkpoint".to_owned(),
+                vcpu_count,
+                memory_mib,
+                hard_ttl: None,
+                lease_ttl: None,
+                renewal_window: Duration::from_secs(30),
+            }
         };
         let mut effective_policy = policy.clone();
-        if effective_policy.cpu_millicores.is_none() {
+        if effective_policy.cpu_millicores.is_none()
+            && (meta.has_runsc_image || spec_override.is_none())
+        {
             effective_policy.cpu_millicores = u32::try_from(meta.cpu_millicores).ok();
         }
         if effective_policy.gpu_count == 0 && meta.gpu_count > 0 {
@@ -4106,136 +4435,6 @@ impl RuntimeControl for GVisorRuntime {
             },
         );
         Ok(())
-    }
-
-    fn resume(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
-        use mabox_core::fsm::node::InstanceResumePlan;
-        let (effective_network_mode, nvproxy_enabled, net_to_unfence) = {
-            let record = self
-                .sandboxes
-                .get(id)
-                .ok_or_else(|| GVisorRuntimeError::NotFound(id.clone()))?;
-            let plan = record
-                .lifecycle
-                .plan_resume()
-                .map_err(|_| GVisorRuntimeError::NotFound(id.clone()))?;
-            if plan == InstanceResumePlan::AlreadyRunningNoOp {
-                return Ok(());
-            }
-            (
-                record.effective_network_mode,
-                record.nvproxy_enabled,
-                record
-                    .network
-                    .clone()
-                    .map(|att| (att, record.bundle_dir.clone())),
-            )
-        };
-        let mut command = self.command_for(effective_network_mode, nvproxy_enabled);
-        command.arg("resume").arg(id.as_str());
-        Self::run_command("resume", command)?;
-        // Unfence host network FIRST so proxy & lifecycle stay fail-closed on failure (Bug #21).
-        let unfence_res = if let Some((att, bundle_dir)) = net_to_unfence {
-            self.platform
-                .unfence_network(&att, &bundle_dir)
-                .map_err(GVisorRuntimeError::InvalidBundle)
-        } else {
-            Ok(())
-        };
-        if let Some(record) = self.sandboxes.get_mut(id) {
-            if unfence_res.is_ok()
-                && let Some(handle) = record.proxy_handle.as_ref()
-            {
-                handle.unfence();
-            }
-            let _ = record.lifecycle.commit_resumed(unfence_res.is_ok());
-        }
-        unfence_res
-    }
-    fn destroy(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
-        let (nvproxy_enabled, effective_network_mode) = {
-            let record = self
-                .sandboxes
-                .get(id)
-                .ok_or_else(|| GVisorRuntimeError::NotFound(id.clone()))?;
-            (record.nvproxy_enabled, record.effective_network_mode)
-        };
-        // Fail-closed egress fencing before killing the sandbox (PR #68).
-        let _ = self.fence_egress(id);
-        let mut kill = self.command_for(effective_network_mode, nvproxy_enabled);
-        kill.arg("kill").arg(id.as_str()).arg("KILL");
-        let _ = kill.output();
-        let mut delete = self.command_for(effective_network_mode, nvproxy_enabled);
-        delete.arg("delete").arg("--force").arg(id.as_str());
-        let delete_res = Self::run_command("delete", delete);
-        if let Some(vfs_mgr) = &self.config.vfs_manager {
-            vfs_mgr.teardown_sandbox(id.as_str(), None);
-        }
-        if let Some(mut record) = self.sandboxes.remove(id) {
-            record.lifecycle.mark_destroyed();
-            if let Some(mut handle) = record.proxy_handle.take() {
-                handle.shutdown();
-            }
-            if let Some(att) = record.network.take() {
-                self.platform.release_network(&att);
-            }
-            self.platform.remove_detached(id.as_str());
-            drop(record.pinned_cpus.take());
-            self.release_resources(
-                record.cpu_millicores,
-                record.memory_mib,
-                &record.allocated_gpus,
-            );
-            if record.overlay_mounted {
-                unmount_overlay_if_mounted(&record.rootfs_dir);
-            }
-            if record.owns_bundle {
-                let _ = fs::remove_dir_all(&record.bundle_dir);
-            }
-        }
-        delete_res.map(|_| ())
-    }
-
-    fn fence_egress(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
-        use mabox_core::fsm::node::InstanceFencePlan;
-        let (should_commit, net_to_fence) = if let Some(record) = self.sandboxes.get(id) {
-            match record.lifecycle.plan_fence() {
-                Ok(InstanceFencePlan::ApplyFence) => {
-                    if let Some(handle) = record.proxy_handle.as_ref() {
-                        handle.fence();
-                    }
-                    (
-                        true,
-                        record
-                            .network
-                            .clone()
-                            .map(|att| (att, record.bundle_dir.clone())),
-                    )
-                }
-                Ok(InstanceFencePlan::AlreadyFencedNoOp) | Err(_) => (false, None),
-            }
-        } else {
-            (false, None)
-        };
-        if let Some((att, bundle_dir)) = net_to_fence {
-            self.platform
-                .fence_network(&att, &bundle_dir)
-                .map_err(GVisorRuntimeError::InvalidBundle)?;
-        }
-        if should_commit && let Some(record) = self.sandboxes.get_mut(id) {
-            let _ = record.lifecycle.commit_quarantine_fence();
-        }
-        Ok(())
-    }
-
-    fn is_egress_fenced(&self, id: &SandboxId) -> bool {
-        self.sandboxes.get(id).is_some_and(|record| {
-            record.lifecycle.is_egress_fenced()
-                || record
-                    .proxy_handle
-                    .as_ref()
-                    .is_some_and(ProxyServerHandle::is_fenced)
-        })
     }
 }
 
@@ -4583,6 +4782,8 @@ mod tests {
             has_rootfs_archive: true,
             rootfs_archive_digest: None,
             runsc_image_digest: None,
+            snapshot_kind: mabox_core::CheckpointKind::FullMemoryAndDisk,
+            metadata: BTreeMap::new(),
         };
         fs::write(
             cp_dir.join("metadata.json"),

@@ -63,9 +63,12 @@ pub use auth::{
 };
 pub use checkpoints::{
     CheckpointDeleteEvent, CheckpointDurability, CheckpointDurabilityEvent, CheckpointRecord,
-    CheckpointRemoteState, CheckpointStatus, NodeCheckpointDeleteDispatch,
-    check_checkpoint_delete_safety, check_checkpoint_delete_safety_for_tenant,
-    resolve_checkpoint_remote_state, resolve_sandbox_checkpoint_in_state, validate_checkpoint_id,
+    CheckpointRemoteState, CheckpointStatus, MAX_CHECKPOINT_METADATA_ENTRIES,
+    MAX_CHECKPOINT_METADATA_KEY_BYTES, MAX_CHECKPOINT_METADATA_VALUE_BYTES,
+    NodeCheckpointDeleteDispatch, check_checkpoint_delete_safety,
+    check_checkpoint_delete_safety_for_tenant, resolve_checkpoint_remote_state,
+    resolve_checkpoint_snapshot_kind, resolve_sandbox_checkpoint_in_state, validate_checkpoint_id,
+    validate_checkpoint_metadata,
 };
 pub use exchanges::{
     CommitBarrierRequest, CreateExchangeRequest, DEFAULT_EXCHANGE_POOL, ExchangeDurabilityMode,
@@ -85,6 +88,7 @@ pub use live_relay::{
     NodeDataRpcDispatch, NodeExecSignalDispatch, SandboxDataRpcKind, SandboxRouteCache,
 };
 pub use lsm_store::{LsmDurability, LsmStore};
+pub use mabox_core::CheckpointKind;
 pub use mabox_protocol::{DirEntry, ExecSignal, OutputStream};
 pub use migrations::{
     AppliedMigration, CURRENT_SCHEMA_VERSION, MAX_SUPPORTED_SCHEMA_VERSION,
@@ -337,6 +341,9 @@ pub enum OperationKind {
     Pause,
     Resume,
     Snapshot,
+    /// Zero-pause, zero-egress-fence live disk-only snapshot via `ublk`
+    /// generation overlay roll (or backend `CoW` disk staging).
+    LiveDiskSnapshot,
     Restore,
     Fork,
     Destroy,
@@ -350,8 +357,19 @@ pub enum NodeCommandKind {
     Start,
     Pause,
     Resume,
-    Snapshot { checkpoint_id: String },
-    Restore { checkpoint: CheckpointRef },
+    Snapshot {
+        checkpoint_id: String,
+    },
+    /// Capture a crash-consistent live disk-only checkpoint while keeping the
+    /// sandbox continuously `Running` (zero pause, zero egress fence).
+    LiveDiskSnapshot {
+        checkpoint_id: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        metadata: BTreeMap<String, String>,
+    },
+    Restore {
+        checkpoint: CheckpointRef,
+    },
     Destroy,
 }
 
@@ -952,6 +970,44 @@ impl RestoreOptions {
             policy.required_compat_class = None;
         }
         policy.validate()?;
+        Ok(())
+    }
+
+    /// Validates and applies `RestoreOptions`, automatically promoting
+    /// [`RestoreMode::Disk`] (and clearing `required_compat_class`) when
+    /// `snapshot_kind` is [`CheckpointKind::DiskOnly`].
+    ///
+    /// Fails closed if the caller explicitly requests [`RestoreMode::Memory`]
+    /// on a `DiskOnly` checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidNodeState`] when `restore_mode` is
+    /// explicitly [`RestoreMode::Memory`] for a `DiskOnly` checkpoint, or
+    /// propagates [`Self::validate_and_apply`] errors.
+    pub fn validate_and_apply_for_snapshot_kind(
+        &self,
+        spec: &mut PersistedSpec,
+        policy: &mut SandboxPolicy,
+        snapshot_kind: CheckpointKind,
+    ) -> Result<(), ControlError> {
+        if snapshot_kind.is_disk_only() {
+            if self.restore_mode == Some(RestoreMode::Memory) {
+                return Err(ControlError::InvalidNodeState(
+                    "disk_only checkpoint has no memory snapshot; omit restore_mode or set restore_mode=\"disk\""
+                        .into(),
+                ));
+            }
+            policy.restore_mode = RestoreMode::Disk;
+            policy.required_compat_class = None;
+        }
+        if !self.is_empty() {
+            self.validate_and_apply(spec, policy)?;
+        }
+        if snapshot_kind.is_disk_only() {
+            policy.restore_mode = RestoreMode::Disk;
+            policy.required_compat_class = None;
+        }
         Ok(())
     }
 }
@@ -3318,13 +3374,16 @@ pub fn parse_operation_kind(raw: &str) -> Result<OperationKind, String> {
         "pause" => Ok(OperationKind::Pause),
         "resume" => Ok(OperationKind::Resume),
         "snapshot" => Ok(OperationKind::Snapshot),
+        "live_disk_snapshot" | "live-disk-snapshot" | "livedisksnapshot" => {
+            Ok(OperationKind::LiveDiskSnapshot)
+        }
         "restore" => Ok(OperationKind::Restore),
         "fork" => Ok(OperationKind::Fork),
         "destroy" => Ok(OperationKind::Destroy),
         "renew_lease" | "renewlease" => Ok(OperationKind::RenewLease),
         "exec" => Ok(OperationKind::Exec),
         other => Err(format!(
-            "unknown operation kind {other:?}; expected create|start|pause|resume|snapshot|restore|fork|destroy|renew_lease|exec"
+            "unknown operation kind {other:?}; expected create|start|pause|resume|snapshot|live_disk_snapshot|restore|fork|destroy|renew_lease|exec"
         )),
     }
 }
@@ -6460,6 +6519,7 @@ impl ControlState {
             NodeCommandKind::Pause
             | NodeCommandKind::Resume
             | NodeCommandKind::Snapshot { .. }
+            | NodeCommandKind::LiveDiskSnapshot { .. }
             | NodeCommandKind::Destroy => return Vec::new(),
         }
 
@@ -6745,7 +6805,10 @@ impl ControlState {
                 }
                 dispatch.request.peer_hints = hints;
             }
-            NodeCommandKind::Pause | NodeCommandKind::Resume | NodeCommandKind::Destroy => {}
+            NodeCommandKind::Pause
+            | NodeCommandKind::Resume
+            | NodeCommandKind::LiveDiskSnapshot { .. }
+            | NodeCommandKind::Destroy => {}
         }
     }
 
@@ -6811,7 +6874,10 @@ impl ControlState {
         cloud_policy: Option<&CloudIsolationPolicy>,
     ) -> Result<Option<NodeCapacityView>, String> {
         let mut req = SchedulingRequirements::from_sandbox(sandbox, cloud_policy);
-        if sandbox.policy.restore_mode == RestoreMode::Disk {
+        if sandbox.policy.restore_mode == RestoreMode::Disk
+            || resolve_checkpoint_snapshot_kind(self, sandbox, override_checkpoint_id)
+                .is_some_and(|kind| kind.is_disk_only())
+        {
             req.required_compat_class = None;
         }
 
@@ -10472,11 +10538,22 @@ impl<S: ControlStore> ControlPlane<S> {
                 state.sandboxes[sandbox_index].checkpoint.as_ref(),
                 Some(resolved.checkpoint_id.as_str()),
             )?;
+            let snapshot_kind = state
+                .checkpoints
+                .iter()
+                .find(|cp| {
+                    cp.tenant == key.tenant
+                        && cp.sandbox == resolved_cp.source_sandbox
+                        && cp.checkpoint_id == resolved_cp.checkpoint_id
+                })
+                .map_or(CheckpointKind::FullMemoryAndDisk, |cp| cp.snapshot_kind);
             let mut next_spec = state.sandboxes[sandbox_index].spec.clone();
             let mut next_policy = state.sandboxes[sandbox_index].policy.clone();
-            if !options.is_empty() {
-                options.validate_and_apply(&mut next_spec, &mut next_policy)?;
-            }
+            options.validate_and_apply_for_snapshot_kind(
+                &mut next_spec,
+                &mut next_policy,
+                snapshot_kind,
+            )?;
             let (generation, fence_token, command_kind) = {
                 let sandbox = &mut state.sandboxes[sandbox_index];
                 sandbox.spec = next_spec;
@@ -10549,6 +10626,38 @@ impl<S: ControlStore> ControlPlane<S> {
             DesiredState::Paused,
             NodeCommandKind::Snapshot {
                 checkpoint_id: checkpoint_id.into(),
+            },
+        )
+    }
+
+    /// Requests a zero-pause, zero-egress-fence live disk-only snapshot on the
+    /// assigned node while keeping `DesiredState::Running`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the checkpoint ID or metadata is invalid, the
+    /// sandbox is not running or assigned, the revision is stale, or the
+    /// idempotency key conflicts.
+    pub fn live_disk_snapshot(
+        &mut self,
+        key: &SandboxKey,
+        expected_revision: u64,
+        idempotency_key: IdempotencyKey,
+        checkpoint_id: impl Into<String>,
+        metadata: BTreeMap<String, String>,
+    ) -> Result<OperationRef, ControlError> {
+        let checkpoint_id = checkpoint_id.into();
+        validate_checkpoint_id(&checkpoint_id)?;
+        validate_checkpoint_metadata(&metadata)?;
+        self.request_node_command(
+            key,
+            expected_revision,
+            idempotency_key,
+            OperationKind::LiveDiskSnapshot,
+            DesiredState::Running,
+            NodeCommandKind::LiveDiskSnapshot {
+                checkpoint_id,
+                metadata,
             },
         )
     }
@@ -10694,11 +10803,15 @@ impl<S: ControlStore> ControlPlane<S> {
                 operation.kind,
                 OperationKind::Resume | OperationKind::Restore
             );
-            let effects = mabox_core::fsm::sandbox::evaluate_node_event_transition(
+            let is_live_disk_snapshot = operation.kind == OperationKind::LiveDiskSnapshot;
+            let live_snapshot_metadata =
+                extract_live_disk_snapshot_metadata(operation.command.as_ref());
+            let effects = mabox_core::fsm::sandbox::evaluate_node_event_transition_with_op(
                 prev_observed.into(),
                 observed.into(),
                 error.is_some(),
                 is_wake,
+                is_live_disk_snapshot,
             )
             .map_err(|err| map_node_event_fsm_error(err, observed))?;
             let mut updated_sandbox = sandbox.clone();
@@ -10725,6 +10838,16 @@ impl<S: ControlStore> ControlPlane<S> {
             {
                 let pool = updated_sandbox.pool_id().to_owned();
                 let node_id = updated_sandbox.assigned_node.clone();
+                let snapshot_kind = if is_live_disk_snapshot {
+                    CheckpointKind::DiskOnly
+                } else {
+                    CheckpointKind::FullMemoryAndDisk
+                };
+                let compat_class_id = if is_live_disk_snapshot {
+                    None
+                } else {
+                    updated_sandbox.policy.required_compat_class.clone()
+                };
                 if let Some(existing) = state.checkpoints.iter_mut().find(|entry| {
                     entry.tenant == key.tenant
                         && entry.sandbox == cp.source_sandbox
@@ -10733,6 +10856,13 @@ impl<S: ControlStore> ControlPlane<S> {
                     existing.status = CheckpointStatus::Active;
                     existing.deleted_unix_ms = None;
                     existing.error = None;
+                    existing.snapshot_kind = snapshot_kind;
+                    if !live_snapshot_metadata.is_empty() {
+                        existing.metadata = live_snapshot_metadata;
+                    }
+                    if is_live_disk_snapshot {
+                        existing.compat_class_id = None;
+                    }
                     if existing.node_id.is_none() {
                         existing.node_id = node_id;
                     }
@@ -10745,12 +10875,14 @@ impl<S: ControlStore> ControlPlane<S> {
                         pool,
                         node_id,
                         storage_bytes: None,
-                        compat_class_id: updated_sandbox.policy.required_compat_class.clone(),
+                        compat_class_id,
                         created_unix_ms: at_unix_ms,
                         deleted_unix_ms: None,
                         error: None,
                         remote_state: CheckpointRemoteState::Durable,
                         durable_unix_ms: None,
+                        snapshot_kind,
+                        metadata: live_snapshot_metadata,
                     });
                 }
             }
@@ -10801,6 +10933,14 @@ impl<S: ControlStore> ControlPlane<S> {
         desired: DesiredState,
         command_kind: NodeCommandKind,
     ) -> Result<OperationRef, ControlError> {
+        if let NodeCommandKind::LiveDiskSnapshot {
+            checkpoint_id,
+            metadata,
+        } = &command_kind
+        {
+            validate_checkpoint_id(checkpoint_id)?;
+            validate_checkpoint_metadata(metadata)?;
+        }
         if let Some(op_ref) = self.store.try_request_node_command(
             key,
             expected_revision,
@@ -11153,6 +11293,15 @@ impl<S: ControlStore> ControlPlane<S> {
                 source_record.checkpoint.as_ref(),
                 checkpoint_id,
             )?;
+            let snapshot_kind = state
+                .checkpoints
+                .iter()
+                .find(|cp| {
+                    cp.tenant == source.tenant
+                        && cp.sandbox == checkpoint.source_sandbox
+                        && cp.checkpoint_id == checkpoint.checkpoint_id
+                })
+                .map_or(CheckpointKind::FullMemoryAndDisk, |cp| cp.snapshot_kind);
             let mut child_record = source_record;
             child.tenant.clone_into(&mut child_record.tenant);
             child.sandbox.as_str().clone_into(&mut child_record.sandbox);
@@ -11174,9 +11323,11 @@ impl<S: ControlStore> ControlPlane<S> {
                 }
                 child_record.policy = override_policy;
             }
-            if !options.is_empty() {
-                options.validate_and_apply(&mut child_record.spec, &mut child_record.policy)?;
-            }
+            options.validate_and_apply_for_snapshot_kind(
+                &mut child_record.spec,
+                &mut child_record.policy,
+                snapshot_kind,
+            )?;
             child_record.lease = LeaseRecord::from_spec(&child_record.spec.to_spec()?, now_unix_ms);
             child_record.last_activity_unix_ms = now_unix_ms;
             let public_sandbox = child_record.to_public()?;
@@ -11642,12 +11793,17 @@ impl<S: ControlStore> ControlPlane<S> {
             } else {
                 // Never resurrect an already-deleted or unknown checkpoint; only allow
                 // creating a record during the narrow race where a fast background upload
-                // completes before an in-flight Pause/Snapshot event arrives.
-                let has_inflight_snapshot = state.operations.iter().any(|op| {
+                // completes before an in-flight Pause/Snapshot/LiveDiskSnapshot event arrives.
+                let inflight_snapshot = state.operations.iter().find(|op| {
                     op.tenant == event.tenant
                         && op.sandbox == event.source_sandbox
                         && matches!(op.phase, OperationPhase::Pending | OperationPhase::Running)
-                        && matches!(op.kind, OperationKind::Pause | OperationKind::Snapshot)
+                        && matches!(
+                            op.kind,
+                            OperationKind::Pause
+                                | OperationKind::Snapshot
+                                | OperationKind::LiveDiskSnapshot
+                        )
                 });
                 let already_deleted = state.audit_events.iter().any(|audit| {
                     audit.tenant == event.tenant
@@ -11659,9 +11815,18 @@ impl<S: ControlStore> ControlPlane<S> {
                             .and_then(serde_json::Value::as_str)
                             == Some(event.checkpoint_id.as_str())
                 });
-                if !has_inflight_snapshot || already_deleted {
+                let Some(inflight_op) = inflight_snapshot else {
+                    return Ok(None);
+                };
+                if already_deleted {
                     return Ok(None);
                 }
+                let snapshot_kind = if inflight_op.kind == OperationKind::LiveDiskSnapshot {
+                    CheckpointKind::DiskOnly
+                } else {
+                    CheckpointKind::FullMemoryAndDisk
+                };
+                let metadata = extract_live_disk_snapshot_metadata(inflight_op.command.as_ref());
                 let pool = state
                     .sandboxes
                     .iter()
@@ -11684,6 +11849,8 @@ impl<S: ControlStore> ControlPlane<S> {
                     },
                     durable_unix_ms: event.remote_state.is_durable().then_some(event.at_unix_ms),
                     remote_state: event.remote_state.clone(),
+                    snapshot_kind,
+                    metadata,
                 };
                 state.checkpoints.push(rec.clone());
                 rec
@@ -12451,6 +12618,8 @@ impl<S: ControlStore> ControlPlane<S> {
                     error: None,
                     remote_state,
                     durable_unix_ms,
+                    snapshot_kind: CheckpointKind::FullMemoryAndDisk,
+                    metadata: BTreeMap::new(),
                 });
             }
             state.next_sequence = state.next_sequence.saturating_add(1);
@@ -13486,14 +13655,6 @@ pub(crate) fn map_node_event_fsm_error(
     }
 }
 
-pub(crate) fn validate_node_event_transition(
-    prev: SandboxStateWire,
-    next: SandboxStateWire,
-) -> Result<(), ControlError> {
-    mabox_core::fsm::sandbox::validate_node_event_transition(prev.into(), next.into())
-        .map_err(|err| map_node_event_fsm_error(err, next))
-}
-
 pub(crate) fn sandbox_blocks_node_drain(sandbox: &PersistedSandbox) -> bool {
     mabox_core::fsm::rollout::is_sandbox_blocking_node_delete(
         sandbox.observed.into(),
@@ -13501,11 +13662,21 @@ pub(crate) fn sandbox_blocks_node_drain(sandbox: &PersistedSandbox) -> bool {
     )
 }
 
+pub(crate) fn extract_live_disk_snapshot_metadata(
+    command: Option<&NodeCommandKind>,
+) -> BTreeMap<String, String> {
+    match command {
+        Some(NodeCommandKind::LiveDiskSnapshot { metadata, .. }) => metadata.clone(),
+        _ => BTreeMap::new(),
+    }
+}
+
 pub(crate) const fn is_lifecycle_command_op(kind: OperationKind) -> bool {
     matches!(
         kind,
         OperationKind::Pause
             | OperationKind::Snapshot
+            | OperationKind::LiveDiskSnapshot
             | OperationKind::Resume
             | OperationKind::Destroy
     )
@@ -13530,9 +13701,9 @@ fn fail_building_templates_for_node(
 
 fn command_is_valid_for_state(command: &NodeCommandKind, observed: SandboxStateWire) -> bool {
     match command {
-        NodeCommandKind::Pause | NodeCommandKind::Snapshot { .. } => {
-            observed == SandboxStateWire::Running
-        }
+        NodeCommandKind::Pause
+        | NodeCommandKind::Snapshot { .. }
+        | NodeCommandKind::LiveDiskSnapshot { .. } => observed == SandboxStateWire::Running,
         NodeCommandKind::Resume => {
             matches!(
                 observed,

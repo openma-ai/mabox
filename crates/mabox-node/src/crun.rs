@@ -68,7 +68,7 @@ use crate::engine_kit::{
     UpperdirSnapshotManifest, VethPoolBackend, VethPoolConfig, VethSlotAttachment,
     VethSlotPoolStats, attach_lazy_oci_vfs_lowerdir, clone_tree_cow, copy_tree_cow_with_hides,
     discover_static_pause_bin, materialize_overlay_or_cow, read_cgroup_v2_frozen,
-    restore_overlay_upperdir, set_cgroup_v2_frozen, snapshot_overlay_upperdir,
+    restore_overlay_upperdir, set_cgroup_v2_frozen, snapshot_overlay_upperdir_with_metadata,
     trigger_cgroup_v2_memory_reclaim,
 };
 pub(crate) use crate::engine_kit::{is_dynamically_linked_linux_elf, unmount_overlay_if_mounted};
@@ -2391,6 +2391,23 @@ impl CrunRuntime {
         id: &SandboxId,
         checkpoint_id: &str,
     ) -> Result<UpperdirSnapshotManifest, CrunRuntimeError> {
+        self.snapshot_disk_with_metadata(id, checkpoint_id, &BTreeMap::new(), false)
+    }
+
+    /// Zero-pause, zero-egress-fence live disk-only snapshot capturing the
+    /// container's `overlayfs` `upperdir` (or rootfs) with caller-supplied
+    /// `metadata`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrunRuntimeError`] when `id` is not running or snapshotting fails.
+    pub fn snapshot_disk_with_metadata(
+        &mut self,
+        id: &SandboxId,
+        checkpoint_id: &str,
+        metadata: &BTreeMap<String, String>,
+        local_only: bool,
+    ) -> Result<UpperdirSnapshotManifest, CrunRuntimeError> {
         let id_str = id.as_str();
         let (image_ref, bundle_dir, rootfs_dir, overlay_mounted) = {
             let guard = self
@@ -2400,6 +2417,16 @@ impl CrunRuntime {
             let entry = guard
                 .get(id_str)
                 .ok_or_else(|| CrunRuntimeError::SandboxNotFound(id_str.to_owned()))?;
+            if !matches!(
+                entry.lifecycle,
+                mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen
+                    | mabox_core::fsm::node::RuntimeInstancePhase::RunningQuarantined
+            ) {
+                return Err(CrunRuntimeError::Config(format!(
+                    "crun sandbox {id_str} must be Running for live_disk_snapshot (phase={:?})",
+                    entry.lifecycle
+                )));
+            }
             (
                 entry.image_ref.clone(),
                 entry.bundle_dir.clone(),
@@ -2407,7 +2434,7 @@ impl CrunRuntime {
                 entry.overlay_mounted,
             )
         };
-        snapshot_overlay_upperdir(
+        snapshot_overlay_upperdir_with_metadata(
             self.platform.async_cas(),
             &self.config.work_dir,
             id_str,
@@ -2417,6 +2444,8 @@ impl CrunRuntime {
             &bundle_dir,
             &rootfs_dir,
             overlay_mounted,
+            metadata,
+            local_only,
         )
         .map_err(CrunRuntimeError::Config)
     }
@@ -3437,10 +3466,127 @@ impl RuntimeControl for CrunRuntime {
         ))
     }
 
-    fn restore(&mut self, _id: &SandboxId, _checkpoint: &CheckpointRef) -> Result<(), Self::Error> {
-        Err(CrunRuntimeError::UnsupportedOperation(
-            "crun Container runtime does not support MemoryCheckpoint restore".to_owned(),
-        ))
+    fn live_disk_snapshot(
+        &mut self,
+        id: &SandboxId,
+        checkpoint: &CheckpointRef,
+        metadata: &BTreeMap<String, String>,
+    ) -> Result<(), Self::Error> {
+        let _manifest = self.snapshot_disk_with_metadata(
+            id,
+            checkpoint.id.as_str(),
+            metadata,
+            checkpoint.local_only,
+        )?;
+        Ok(())
+    }
+
+    fn restore(&mut self, id: &SandboxId, checkpoint: &CheckpointRef) -> Result<(), Self::Error> {
+        let source = checkpoint
+            .source_sandbox
+            .as_deref()
+            .unwrap_or_else(|| id.as_str());
+        let default_spec = SandboxSpec {
+            image_ref: String::new(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        let _ = self.restore_disk_snapshot(
+            id,
+            source,
+            checkpoint.id.as_str(),
+            &default_spec,
+            &SandboxPolicy::default(),
+        )?;
+        Ok(())
+    }
+
+    fn restore_with_policy(
+        &mut self,
+        id: &SandboxId,
+        checkpoint: &CheckpointRef,
+        policy: &SandboxPolicy,
+    ) -> Result<(), Self::Error> {
+        let source = checkpoint
+            .source_sandbox
+            .as_deref()
+            .unwrap_or_else(|| id.as_str());
+        let default_spec = SandboxSpec {
+            image_ref: String::new(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        let _ =
+            self.restore_disk_snapshot(id, source, checkpoint.id.as_str(), &default_spec, policy)?;
+        Ok(())
+    }
+
+    fn restore_from(
+        &mut self,
+        id: &SandboxId,
+        source_sandbox: &str,
+        checkpoint: &CheckpointRef,
+    ) -> Result<(), Self::Error> {
+        let default_spec = SandboxSpec {
+            image_ref: String::new(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        let _ = self.restore_disk_snapshot(
+            id,
+            source_sandbox,
+            checkpoint.id.as_str(),
+            &default_spec,
+            &SandboxPolicy::default(),
+        )?;
+        Ok(())
+    }
+
+    fn restore_from_with_policy(
+        &mut self,
+        id: &SandboxId,
+        source_sandbox: &str,
+        checkpoint: &CheckpointRef,
+        policy: &SandboxPolicy,
+    ) -> Result<(), Self::Error> {
+        let default_spec = SandboxSpec {
+            image_ref: String::new(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        let _ = self.restore_disk_snapshot(
+            id,
+            source_sandbox,
+            checkpoint.id.as_str(),
+            &default_spec,
+            policy,
+        )?;
+        Ok(())
+    }
+
+    fn restore_from_with_spec_and_policy(
+        &mut self,
+        id: &SandboxId,
+        spec: &SandboxSpec,
+        source_sandbox: &str,
+        checkpoint: &CheckpointRef,
+        policy: &SandboxPolicy,
+    ) -> Result<(), Self::Error> {
+        let _ =
+            self.restore_disk_snapshot(id, source_sandbox, checkpoint.id.as_str(), spec, policy)?;
+        Ok(())
     }
 
     fn destroy(&mut self, id: &SandboxId) -> Result<(), Self::Error> {

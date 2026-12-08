@@ -22,6 +22,7 @@ pub use dormant::{
     OCI_WHITEOUT_PREFIX, normalize_dormant_segments,
 };
 pub use ext4_reader::{Ext4DirEntry, Ext4Error, Ext4FileData, Ext4Reader, Ext4Stat};
+pub use mabox_core::CheckpointKind;
 pub use pack::{
     CoalescedPackSink, CoalescedPackSinkConfig, CoalescedPackSinkStats, DEFAULT_PACK_FLUSH_WINDOW,
     DEFAULT_PACK_MAX_BYTES, DEFAULT_PACK_MAX_ITEMS, DEFAULT_PACK_MAX_OPEN_EXCHANGES,
@@ -531,6 +532,12 @@ pub struct CheckpointManifest {
     pub schema_version: u32,
     pub sandbox_id: String,
     pub checkpoint_id: String,
+    /// Checkpoint payload classification (`FullMemoryAndDisk` default vs `DiskOnly`).
+    #[serde(
+        default,
+        skip_serializing_if = "CheckpointKind::is_full_memory_and_disk"
+    )]
+    pub snapshot_kind: CheckpointKind,
     pub base_layer: BlobRef,
     pub writable_layer: BlobRef,
     /// Optional block-level diff of the writable rootfs against `base_layer`.
@@ -539,8 +546,12 @@ pub struct CheckpointManifest {
     /// `extents` from `packed_blob` onto a copy/reflink of `base_layer`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writable_delta: Option<DiskDeltaRef>,
-    pub vm_state: BlobRef,
-    pub memory: BlobRef,
+    /// Serialized VMM device state blob (`None` / omitted for [`CheckpointKind::DiskOnly`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_state: Option<BlobRef>,
+    /// Base guest memory image blob (`None` / omitted for [`CheckpointKind::DiskOnly`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<BlobRef>,
     /// Optional seekable chunk index for cross-node lazy UFFD restore via HTTP
     /// Range-GET without downloading the monolithic base memory image up front.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -557,7 +568,52 @@ pub struct CheckpointManifest {
     /// kernel digest/guest protocol) for safe cross-release scheduling (ADR-012).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_compat: Option<RuntimeCompatFingerprint>,
+    /// Optional caller-supplied arbitrary tags (e.g., PostgreSQL `backup_label`,
+    /// LSN, or backup timestamp).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, String>,
     pub created_at_unix_ms: u64,
+}
+
+impl CheckpointManifest {
+    /// Returns `true` when this checkpoint carries disk state only (no VM memory
+    /// or device state blobs) and must be restored via cold boot onto its disk baseline.
+    #[must_use]
+    pub const fn is_disk_only(&self) -> bool {
+        matches!(self.snapshot_kind, CheckpointKind::DiskOnly)
+            || self.vm_state.is_none()
+            || self.memory.is_none()
+    }
+
+    /// Returns the `vm_state` blob reference if present.
+    #[must_use]
+    pub const fn vm_state_ref(&self) -> Option<&BlobRef> {
+        self.vm_state.as_ref()
+    }
+
+    /// Returns the base `memory` blob reference if present.
+    #[must_use]
+    pub const fn memory_ref(&self) -> Option<&BlobRef> {
+        self.memory.as_ref()
+    }
+
+    fn require_vm_state(&self) -> Result<&BlobRef, StorageError> {
+        self.vm_state.as_ref().ok_or_else(|| {
+            StorageError::Backend(format!(
+                "checkpoint {}/{} is disk-only and contains no vm_state blob",
+                self.sandbox_id, self.checkpoint_id
+            ))
+        })
+    }
+
+    fn require_memory(&self) -> Result<&BlobRef, StorageError> {
+        self.memory.as_ref().ok_or_else(|| {
+            StorageError::Backend(format!(
+                "checkpoint {}/{} is disk-only and contains no guest memory blob",
+                self.sandbox_id, self.checkpoint_id
+            ))
+        })
+    }
 }
 
 /// Returns `(dirty_bytes, logical_bytes)` for a checkpoint's writable disk.
@@ -1904,6 +1960,32 @@ impl DiskCloneStats {
     }
 }
 
+/// Point-in-time immutable overlay snapshot returned by a `CoW` block backend
+/// after an atomic generation roll (zero pause, zero `FICLONE`, zero `fsync`).
+pub trait LiveCowSnapshotSource: Send + Sync {
+    /// Logical byte capacity of the snapshotted block device.
+    fn logical_bytes(&self) -> u64;
+
+    /// Coalesced sorted dirty `(offset_bytes, length_bytes)` byte ranges
+    /// relative to the immutable base image at cutover time.
+    fn dirty_extents(&self) -> Vec<(u64, u64)>;
+
+    /// Reads exact bytes starting at logical `offset` from the immutable
+    /// sealed overlay chain, applying any configured background I/O pacing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if reading from the immutable sealed layers fails.
+    fn read_extent_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
+
+    /// Marks the background export as complete (unpinning sealed generations
+    /// and allowing asynchronous compaction/pruning to keep chain depth bounded).
+    fn finish_export(&self, succeeded: bool);
+
+    /// Measured atomic cutover duration in nanoseconds.
+    fn cutover_duration_ns(&self) -> u64;
+}
+
 /// Pluggable block/filesystem copy-on-write backend for materializing private
 /// writable rootfs files from immutable base images (CAS blobs or read-only
 /// cross-FS POSIX `.ext4` files).
@@ -1947,6 +2029,27 @@ pub trait WritableCloneBackend: Send + Sync + fmt::Debug {
         &self,
         _writable_path: &Path,
     ) -> Option<(PathBuf, Vec<(u64, u64)>)> {
+        None
+    }
+
+    /// Atomically rolls an active `CoW` block device to its pre-allocated
+    /// standby overlay generation without pausing the guest or calling `FICLONE`,
+    /// returning an immutable [`LiveCowSnapshotSource`] for throttled export.
+    fn roll_cow_generation(
+        &self,
+        _writable_path: &Path,
+    ) -> Result<Option<Box<dyn LiveCowSnapshotSource>>, StorageError> {
+        Ok(None)
+    }
+
+    /// Reads exact logical bytes from an active `CoW` block device (spanning
+    /// active + sealed generations) without opening raw overlay files directly.
+    fn read_cow_device_at(
+        &self,
+        _writable_path: &Path,
+        _offset: u64,
+        _buf: &mut [u8],
+    ) -> Option<io::Result<()>> {
         None
     }
 
@@ -5573,12 +5676,15 @@ impl LayerStore {
         })
     }
 
-    fn import_cow_overlay_delta_unlocked(
+    fn import_cow_extent_reader_delta_unlocked<F>(
         &self,
         base: &BlobRef,
-        overlay_path: &Path,
         dirty_ranges: &[(u64, u64)],
-    ) -> Result<ImportedWritableLayer, StorageError> {
+        mut read_extent: F,
+    ) -> Result<ImportedWritableLayer, StorageError>
+    where
+        F: FnMut(u64, &mut [u8]) -> io::Result<()>,
+    {
         let mut dirty_bytes = 0_u64;
         let mut normalized_ranges = Vec::with_capacity(dirty_ranges.len());
         for &(offset, len) in dirty_ranges {
@@ -5614,12 +5720,11 @@ impl LayerStore {
             });
         }
 
-        let mut overlay_file = File::open(overlay_path).map_err(StorageError::Io)?;
-        let imported = self.pack_file_extents_to_cas(
-            &mut overlay_file,
+        let imported = self.pack_reader_extents_to_cas(
             &normalized_ranges,
             dirty_bytes,
             "cow-disk-delta-pack",
+            &mut read_extent,
         )?;
         let packed_blob = imported.blob;
         let mut blob_offset = 0_u64;
@@ -5644,6 +5749,24 @@ impl LayerStore {
             }),
             packed_precompressed_source: imported.precompressed_source,
             packed_precompression_attempted: imported.precompression_attempted,
+        })
+    }
+
+    fn import_cow_overlay_delta_unlocked(
+        &self,
+        base: &BlobRef,
+        overlay_path: &Path,
+        dirty_ranges: &[(u64, u64)],
+    ) -> Result<ImportedWritableLayer, StorageError> {
+        let mut overlay_file: Option<File> = None;
+        self.import_cow_extent_reader_delta_unlocked(base, dirty_ranges, |offset, buf| {
+            let file = if let Some(file) = overlay_file.as_mut() {
+                file
+            } else {
+                overlay_file.insert(File::open(overlay_path)?)
+            };
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(buf)
         })
     }
 
@@ -5714,14 +5837,16 @@ impl LayerStore {
                 schema_version: MANIFEST_SCHEMA_VERSION,
                 sandbox_id: sandbox_id.to_owned(),
                 checkpoint_id: checkpoint_id.to_owned(),
+                snapshot_kind: CheckpointKind::FullMemoryAndDisk,
                 base_layer: base.clone(),
                 writable_layer: imported_writable.writable_layer,
                 writable_delta: imported_writable.writable_delta,
-                vm_state: vm_state.blob,
-                memory: memory.blob,
+                vm_state: Some(vm_state.blob),
+                memory: Some(memory.blob),
                 memory_chunk_index: None,
                 memory_layers: Vec::new(),
                 runtime_compat: runtime_compat.or_else(|| self.default_runtime_compat.clone()),
+                metadata: BTreeMap::new(),
                 created_at_unix_ms: unix_now_ms(),
             };
             let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
@@ -5739,8 +5864,9 @@ impl LayerStore {
                     .map_or(0, |b| b.bytes);
                 let estimated_bytes = manifest
                     .vm_state
-                    .bytes
-                    .saturating_add(manifest.memory.bytes)
+                    .as_ref()
+                    .map_or(0, |b| b.bytes)
+                    .saturating_add(manifest.memory.as_ref().map_or(0, |b| b.bytes))
                     .saturating_add(writable_bytes);
                 let pending = PendingRemoteUpload {
                     sandbox_id: sandbox_id.to_owned(),
@@ -6804,14 +6930,16 @@ impl LayerStore {
             schema_version: MANIFEST_SCHEMA_VERSION,
             sandbox_id: params.sandbox_id.to_owned(),
             checkpoint_id: params.checkpoint_id.to_owned(),
+            snapshot_kind: CheckpointKind::FullMemoryAndDisk,
             base_layer: params.base_layer.clone(),
             writable_layer: params.writable_layer.clone(),
             writable_delta: params.writable_delta.cloned(),
-            vm_state: params.vm_state.clone(),
-            memory: params.parent_memory,
+            vm_state: Some(params.vm_state.clone()),
+            memory: Some(params.parent_memory),
             memory_chunk_index: params.parent_memory_chunk_index,
             memory_layers: params.memory_layers,
             runtime_compat: params.runtime_compat.cloned(),
+            metadata: BTreeMap::new(),
             created_at_unix_ms: unix_now_ms(),
         };
         let view = self.open_memory_snapshot_view(&candidate)?;
@@ -6935,30 +7063,29 @@ impl LayerStore {
         &self,
         manifest: &CheckpointManifest,
     ) -> Result<BlobRef, StorageError> {
-        match self.verify_unlocked(&manifest.memory.digest) {
-            Ok(verified) if verified.bytes == manifest.memory.bytes => return Ok(verified),
+        let memory = manifest.require_memory()?;
+        match self.verify_unlocked(&memory.digest) {
+            Ok(verified) if verified.bytes == memory.bytes => return Ok(verified),
             Ok(verified) => {
                 if self.remote.is_none() && manifest.memory_chunk_index.is_none() {
                     return Err(StorageError::Backend(format!(
                         "verified base memory size {} does not match manifest size {}",
-                        verified.bytes, manifest.memory.bytes
+                        verified.bytes, memory.bytes
                     )));
                 }
-                self.invalidate_verified(&manifest.memory.digest);
+                self.invalidate_verified(&memory.digest);
             }
             Err(local_error) => {
                 if self.remote.is_none() && manifest.memory_chunk_index.is_none() {
                     return Err(local_error);
                 }
                 if manifest.memory_chunk_index.is_some()
-                    && self.object_path(&manifest.memory.digest).is_file()
+                    && self.object_path(&memory.digest).is_file()
                 {
-                    self.invalidate_verified(&manifest.memory.digest);
-                    let _ = fs::remove_file(self.object_path(&manifest.memory.digest));
-                    let _ =
-                        fs::remove_file(self.cache_path(CacheTier::Hot, &manifest.memory.digest));
-                    let _ =
-                        fs::remove_file(self.cache_path(CacheTier::Warm, &manifest.memory.digest));
+                    self.invalidate_verified(&memory.digest);
+                    let _ = fs::remove_file(self.object_path(&memory.digest));
+                    let _ = fs::remove_file(self.cache_path(CacheTier::Hot, &memory.digest));
+                    let _ = fs::remove_file(self.cache_path(CacheTier::Warm, &memory.digest));
                 }
             }
         }
@@ -6967,11 +7094,11 @@ impl LayerStore {
             return self.reconstruct_manifest_memory_from_chunks_unlocked(manifest, chunk_index);
         }
 
-        let verified = self.verify_or_fetch_unlocked(&manifest.memory.digest)?;
-        if verified.bytes != manifest.memory.bytes {
+        let verified = self.verify_or_fetch_unlocked(&memory.digest)?;
+        if verified.bytes != memory.bytes {
             return Err(StorageError::Backend(format!(
                 "verified base memory size {} does not match manifest size {}",
-                verified.bytes, manifest.memory.bytes
+                verified.bytes, memory.bytes
             )));
         }
         Ok(verified)
@@ -6982,7 +7109,8 @@ impl LayerStore {
         manifest: &CheckpointManifest,
         chunk_index: &MemoryChunkIndex,
     ) -> Result<BlobRef, StorageError> {
-        validate_memory_chunk_index(chunk_index, manifest.memory.bytes)?;
+        let memory = manifest.require_memory()?;
+        validate_memory_chunk_index(chunk_index, memory.bytes)?;
         let verified_chunked = self.verify_or_fetch_unlocked(&chunk_index.chunked_blob.digest)?;
         if verified_chunked.bytes != chunk_index.chunked_blob.bytes {
             return Err(StorageError::Backend(format!(
@@ -7026,20 +7154,20 @@ impl LayerStore {
             }
 
             let actual_full_digest = Digest(hex_encode(&full_hasher.finalize()));
-            if actual_full_digest != manifest.memory.digest {
+            if actual_full_digest != memory.digest {
                 return Err(StorageError::CorruptBlob {
-                    expected: manifest.memory.digest.clone(),
+                    expected: memory.digest.clone(),
                     actual: actual_full_digest,
                 });
             }
             output.sync_all().map_err(StorageError::Io)?;
             drop(output);
 
-            let object = self.object_path(&manifest.memory.digest);
+            let object = self.object_path(&memory.digest);
             Self::commit_object(&temp_raw, &object)?;
-            self.promote_hot(&manifest.memory.digest)?;
-            self.record_verified(&manifest.memory.digest, &object, manifest.memory.bytes);
-            Ok(manifest.memory.clone())
+            self.promote_hot(&memory.digest)?;
+            self.record_verified(&memory.digest, &object, memory.bytes);
+            Ok(memory.clone())
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temp_raw);
@@ -7047,13 +7175,16 @@ impl LayerStore {
         result
     }
 
-    fn pack_file_extents_to_cas(
+    fn pack_reader_extents_to_cas<F>(
         &self,
-        input: &mut File,
         ranges: &[(u64, u64)],
         total_dirty_bytes: u64,
         temp_prefix: &str,
-    ) -> Result<ImportedBlob, StorageError> {
+        read_extent: &mut F,
+    ) -> Result<ImportedBlob, StorageError>
+    where
+        F: FnMut(u64, &mut [u8]) -> io::Result<()>,
+    {
         if total_dirty_bytes <= PACK_IN_MEMORY_MAX_BYTES {
             let total_len = usize::try_from(total_dirty_bytes)
                 .map_err(|_| StorageError::Backend("delta exceeds addressable memory".into()))?;
@@ -7063,16 +7194,10 @@ impl LayerStore {
                 let len = usize::try_from(length).map_err(|_| {
                     StorageError::Backend("delta extent exceeds addressable memory".into())
                 })?;
-                input
-                    .seek(SeekFrom::Start(offset))
-                    .map_err(StorageError::Io)?;
-                input
-                    .read_exact(&mut packed_bytes[cursor..cursor + len])
+                read_extent(offset, &mut packed_bytes[cursor..cursor + len])
                     .map_err(StorageError::Io)?;
                 cursor += len;
             }
-            // Remote-backed checkpoint publication is the durability barrier.
-            // Skip local fsync and defer cache eviction scans when remote-backed.
             let blob = self.put_bytes_unlocked_with_options(
                 &packed_bytes,
                 false,
@@ -7092,19 +7217,17 @@ impl LayerStore {
                 let mut output = File::create(&pack_path).map_err(StorageError::Io)?;
                 with_io_buf(|buffer| -> Result<(), StorageError> {
                     for &(offset, length) in ranges {
-                        input
-                            .seek(SeekFrom::Start(offset))
-                            .map_err(StorageError::Io)?;
+                        let mut cur_offset = offset;
                         let mut remaining = length;
                         while remaining > 0 {
                             let to_read = usize::try_from(remaining.min(buffer.len() as u64))
                                 .unwrap_or(buffer.len());
-                            input
-                                .read_exact(&mut buffer[..to_read])
+                            read_extent(cur_offset, &mut buffer[..to_read])
                                 .map_err(StorageError::Io)?;
                             output
                                 .write_all(&buffer[..to_read])
                                 .map_err(StorageError::Io)?;
+                            cur_offset += to_read as u64;
                             remaining -= to_read as u64;
                         }
                     }
@@ -7116,6 +7239,24 @@ impl LayerStore {
         })();
         let _ = fs::remove_file(&pack_path);
         pack_result
+    }
+
+    fn pack_file_extents_to_cas(
+        &self,
+        input: &mut File,
+        ranges: &[(u64, u64)],
+        total_dirty_bytes: u64,
+        temp_prefix: &str,
+    ) -> Result<ImportedBlob, StorageError> {
+        self.pack_reader_extents_to_cas(
+            ranges,
+            total_dirty_bytes,
+            temp_prefix,
+            &mut |offset, buf| {
+                input.seek(SeekFrom::Start(offset))?;
+                input.read_exact(buf)
+            },
+        )
     }
 
     fn pack_memory_extents_to_cas(
@@ -7380,14 +7521,14 @@ impl LayerStore {
             if !manifest_was_local {
                 report.already_warm = false;
             }
-            if include_memory {
-                let mem_was_local = self.has_local_blob(&manifest.memory.digest);
+            if include_memory && let Some(mem) = manifest.memory.as_ref() {
+                let mem_was_local = self.has_local_blob(&mem.digest);
                 let verified = self.ensure_manifest_memory_local_unlocked(&manifest)?;
                 self.promote_hot_with_protected(
-                    &manifest.memory.digest,
-                    &[&manifest.memory.digest, &manifest.base_layer.digest],
+                    &mem.digest,
+                    &[&mem.digest, &manifest.base_layer.digest],
                 )?;
-                template_digests.push(manifest.memory.digest.clone());
+                template_digests.push(mem.digest.clone());
                 if let Some(chunk_idx) = &manifest.memory_chunk_index {
                     template_digests.push(chunk_idx.chunked_blob.digest.clone());
                 }
@@ -7402,8 +7543,10 @@ impl LayerStore {
                 }
                 report.memory_warmed = true;
             }
-            ensure_one(&manifest.vm_state.digest, &mut report)?;
-            template_digests.push(manifest.vm_state.digest.clone());
+            if let Some(vm_state) = manifest.vm_state.as_ref() {
+                ensure_one(&vm_state.digest, &mut report)?;
+                template_digests.push(vm_state.digest.clone());
+            }
             if let Some(delta) = &manifest.writable_delta {
                 if let Some(packed) = &delta.packed_blob {
                     ensure_one(&packed.digest, &mut report)?;
@@ -7701,27 +7844,56 @@ impl LayerStore {
         self.clone_backend.active_cow_device_count()
     }
 
-    /// Commits a checkpoint locally directly from a `mabox-ublk` `CoW` sparse
-    /// overlay's coalesced `dirty_ranges` without reading or copying the base
-    /// `.ext4` image. When `local_only` is `true` (or no writable remote store
-    /// is configured), skips remote upload WAL creation (zero OSS writes).
+    /// Atomically rolls an active `CoW` block device to its pre-allocated
+    /// standby overlay generation without pausing the guest or invoking `FICLONE`.
     ///
     /// # Errors
     ///
-    /// Returns [`StorageError`] if identifiers are invalid or packing fails.
+    /// Returns [`StorageError`] if rolling fails (e.g., max sealed chain depth exceeded).
+    pub fn roll_cow_generation(
+        &self,
+        writable_path: &Path,
+    ) -> Result<Option<Box<dyn LiveCowSnapshotSource>>, StorageError> {
+        self.clone_backend.roll_cow_generation(writable_path)
+    }
+
+    /// Reads exact logical bytes from an active `CoW` block device (spanning
+    /// active + sealed overlay generations) if managed by the clone backend.
+    pub fn read_cow_device_at(
+        &self,
+        writable_path: &Path,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Option<io::Result<()>> {
+        self.clone_backend
+            .read_cow_device_at(writable_path, offset, buf)
+    }
+
+    /// Commits a crash-consistent **disk-only** checkpoint (`CheckpointKind::DiskOnly`)
+    /// directly from a `mabox-ublk` rolled overlay chain's coalesced `dirty_ranges`
+    /// and extent reader callback (which may apply background I/O rate limiting),
+    /// omitting `vm_state` and `memory` blobs completely and preserving caller
+    /// `metadata`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if identifiers are invalid, reading extents
+    /// fails, or manifest/WAL persistence fails.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    pub fn commit_checkpoint_from_cow_extents_with_options(
+    pub fn commit_disk_only_checkpoint_from_extent_reader<F>(
         &self,
         sandbox_id: &str,
         checkpoint_id: &str,
         base: &BlobRef,
-        overlay_path: &Path,
         dirty_ranges: &[(u64, u64)],
-        snapshot_path: &Path,
-        memory_path: &Path,
+        read_extent: F,
         runtime_compat: Option<RuntimeCompatFingerprint>,
+        metadata: BTreeMap<String, String>,
         local_only: bool,
-    ) -> Result<CheckpointLocalCommit, StorageError> {
+    ) -> Result<CheckpointLocalCommit, StorageError>
+    where
+        F: FnMut(u64, &mut [u8]) -> io::Result<()>,
+    {
         validate_component(sandbox_id)?;
         validate_component(checkpoint_id)?;
         self.ensure_layout()?;
@@ -7732,7 +7904,294 @@ impl LayerStore {
 
         let commit_res = (|| -> Result<CheckpointLocalCommit, StorageError> {
             let imported_writable =
-                self.import_cow_overlay_delta_unlocked(base, overlay_path, dirty_ranges)?;
+                self.import_cow_extent_reader_delta_unlocked(base, dirty_ranges, read_extent)?;
+            temp_cleanup.track(imported_writable.packed_precompressed_source.clone());
+            if enqueue_remote
+                && let Some(packed) = imported_writable
+                    .writable_delta
+                    .as_ref()
+                    .and_then(|d| d.packed_blob.as_ref())
+            {
+                self.pin_upload_digests(std::slice::from_ref(&packed.digest));
+                local_pins.push(packed.digest.clone());
+            }
+
+            let manifest = CheckpointManifest {
+                schema_version: MANIFEST_SCHEMA_VERSION,
+                sandbox_id: sandbox_id.to_owned(),
+                checkpoint_id: checkpoint_id.to_owned(),
+                snapshot_kind: CheckpointKind::DiskOnly,
+                base_layer: base.clone(),
+                writable_layer: imported_writable.writable_layer,
+                writable_delta: imported_writable.writable_delta,
+                vm_state: None,
+                memory: None,
+                memory_chunk_index: None,
+                memory_layers: Vec::new(),
+                runtime_compat,
+                metadata,
+                created_at_unix_ms: unix_now_ms(),
+            };
+            let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
+            write_atomic(&self.manifest_path(sandbox_id, checkpoint_id), &encoded)?;
+
+            let pending_upload = if enqueue_remote {
+                let blobs = manifest_digests(&manifest);
+                self.pin_upload_digests(&blobs);
+                self.unpin_upload_digests(&local_pins);
+                local_pins.clone_from(&blobs);
+                let writable_bytes = manifest
+                    .writable_delta
+                    .as_ref()
+                    .and_then(|d| d.packed_blob.as_ref())
+                    .map_or(0, |b| b.bytes);
+                let pending = PendingRemoteUpload {
+                    sandbox_id: sandbox_id.to_owned(),
+                    checkpoint_id: checkpoint_id.to_owned(),
+                    blobs,
+                    estimated_bytes: writable_bytes,
+                    needs_memory_chunk_index: false,
+                    raw_blob_digest: None,
+                    enqueued_at_unix_ms: unix_now_ms(),
+                };
+                self.write_pending_remote_upload(&pending)?;
+                self.clear_local_only_manifest(sandbox_id, checkpoint_id);
+                Some(pending)
+            } else {
+                self.record_local_only_manifest(
+                    sandbox_id,
+                    checkpoint_id,
+                    &manifest_digests(&manifest),
+                )?;
+                None
+            };
+            Ok(CheckpointLocalCommit {
+                manifest,
+                pending_upload,
+            })
+        })();
+
+        drop(temp_cleanup);
+        if commit_res.is_err() && !local_pins.is_empty() && enqueue_remote {
+            self.unpin_upload_digests(&local_pins);
+        }
+        commit_res
+    }
+
+    /// Commits a crash-consistent **disk-only** checkpoint (`CheckpointKind::DiskOnly`)
+    /// from a writable rootfs file (computing a compact block-level `DiskDeltaRef`
+    /// against `base_layer` when eligible), omitting `vm_state` and `memory`
+    /// blobs completely and preserving caller `metadata`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if identifiers are invalid, reading the file
+    /// fails, or manifest/WAL persistence fails.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn commit_disk_only_checkpoint_from_writable_file(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        base_layer: &Digest,
+        writable_rootfs: &Path,
+        runtime_compat: Option<RuntimeCompatFingerprint>,
+        metadata: BTreeMap<String, String>,
+        local_only: bool,
+    ) -> Result<CheckpointLocalCommit, StorageError> {
+        validate_component(sandbox_id)?;
+        validate_component(checkpoint_id)?;
+        self.ensure_layout()?;
+        let base = self.verify_unlocked(base_layer)?;
+
+        let mut temp_cleanup = TempFileCleanup::default();
+        let mut local_pins: Vec<Digest> = Vec::new();
+        let enqueue_remote = !local_only && self.has_remote();
+
+        let commit_res = (|| -> Result<CheckpointLocalCommit, StorageError> {
+            let imported_writable = self.import_writable_delta_unlocked(&base, writable_rootfs)?;
+            temp_cleanup.track(imported_writable.packed_precompressed_source.clone());
+            if enqueue_remote {
+                if let Some(packed) = imported_writable
+                    .writable_delta
+                    .as_ref()
+                    .and_then(|d| d.packed_blob.as_ref())
+                {
+                    self.pin_upload_digests(std::slice::from_ref(&packed.digest));
+                    local_pins.push(packed.digest.clone());
+                } else {
+                    self.pin_upload_digests(std::slice::from_ref(
+                        &imported_writable.writable_layer.digest,
+                    ));
+                    local_pins.push(imported_writable.writable_layer.digest.clone());
+                }
+            }
+
+            let manifest = CheckpointManifest {
+                schema_version: MANIFEST_SCHEMA_VERSION,
+                sandbox_id: sandbox_id.to_owned(),
+                checkpoint_id: checkpoint_id.to_owned(),
+                snapshot_kind: CheckpointKind::DiskOnly,
+                base_layer: base.clone(),
+                writable_layer: imported_writable.writable_layer,
+                writable_delta: imported_writable.writable_delta,
+                vm_state: None,
+                memory: None,
+                memory_chunk_index: None,
+                memory_layers: Vec::new(),
+                runtime_compat,
+                metadata,
+                created_at_unix_ms: unix_now_ms(),
+            };
+            let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
+            write_atomic(&self.manifest_path(sandbox_id, checkpoint_id), &encoded)?;
+
+            let pending_upload = if enqueue_remote {
+                let blobs = manifest_digests(&manifest);
+                self.pin_upload_digests(&blobs);
+                self.unpin_upload_digests(&local_pins);
+                local_pins.clone_from(&blobs);
+                let writable_bytes = manifest
+                    .writable_delta
+                    .as_ref()
+                    .and_then(|d| d.packed_blob.as_ref())
+                    .map_or(manifest.writable_layer.bytes, |b| b.bytes);
+                let pending = PendingRemoteUpload {
+                    sandbox_id: sandbox_id.to_owned(),
+                    checkpoint_id: checkpoint_id.to_owned(),
+                    blobs,
+                    estimated_bytes: writable_bytes,
+                    needs_memory_chunk_index: false,
+                    raw_blob_digest: None,
+                    enqueued_at_unix_ms: unix_now_ms(),
+                };
+                self.write_pending_remote_upload(&pending)?;
+                self.clear_local_only_manifest(sandbox_id, checkpoint_id);
+                Some(pending)
+            } else {
+                self.record_local_only_manifest(
+                    sandbox_id,
+                    checkpoint_id,
+                    &manifest_digests(&manifest),
+                )?;
+                None
+            };
+            Ok(CheckpointLocalCommit {
+                manifest,
+                pending_upload,
+            })
+        })();
+
+        drop(temp_cleanup);
+        if commit_res.is_err() && !local_pins.is_empty() && enqueue_remote {
+            self.unpin_upload_digests(&local_pins);
+        }
+        commit_res
+    }
+
+    /// Commits a crash-consistent **disk-only** checkpoint manifest directly from
+    /// an already-committed immutable CAS blob (for example, an OCI `upperdir`
+    /// or container rootfs archive published via `AsyncCasWriteback`), omitting
+    /// `vm_state` and `memory` and preserving caller `metadata`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if identifiers are invalid or manifest write fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_disk_only_checkpoint_from_blob(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        disk_blob: &BlobRef,
+        metadata: BTreeMap<String, String>,
+        local_only: bool,
+    ) -> Result<CheckpointLocalCommit, StorageError> {
+        validate_component(sandbox_id)?;
+        validate_component(checkpoint_id)?;
+        self.ensure_layout()?;
+
+        let enqueue_remote = !local_only && self.has_remote();
+        let manifest = CheckpointManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            sandbox_id: sandbox_id.to_owned(),
+            checkpoint_id: checkpoint_id.to_owned(),
+            snapshot_kind: CheckpointKind::DiskOnly,
+            base_layer: disk_blob.clone(),
+            writable_layer: disk_blob.clone(),
+            writable_delta: None,
+            vm_state: None,
+            memory: None,
+            memory_chunk_index: None,
+            memory_layers: Vec::new(),
+            runtime_compat: None,
+            metadata,
+            created_at_unix_ms: unix_now_ms(),
+        };
+        let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
+        write_atomic(&self.manifest_path(sandbox_id, checkpoint_id), &encoded)?;
+
+        let pending_upload = if enqueue_remote {
+            let blobs = manifest_digests(&manifest);
+            self.pin_upload_digests(&blobs);
+            let pending = PendingRemoteUpload {
+                sandbox_id: sandbox_id.to_owned(),
+                checkpoint_id: checkpoint_id.to_owned(),
+                blobs,
+                estimated_bytes: disk_blob.bytes,
+                needs_memory_chunk_index: false,
+                raw_blob_digest: None,
+                enqueued_at_unix_ms: unix_now_ms(),
+            };
+            self.write_pending_remote_upload(&pending)?;
+            self.clear_local_only_manifest(sandbox_id, checkpoint_id);
+            Some(pending)
+        } else {
+            self.record_local_only_manifest(
+                sandbox_id,
+                checkpoint_id,
+                &manifest_digests(&manifest),
+            )?;
+            None
+        };
+        Ok(CheckpointLocalCommit {
+            manifest,
+            pending_upload,
+        })
+    }
+
+    /// Commits a full memory+disk checkpoint locally from an extent reader
+    /// (supporting multi-generation `mabox-ublk` overlays where dirty blocks may
+    /// span both sealed and active overlay generations).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if identifiers are invalid or packing fails.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn commit_checkpoint_from_extent_reader_with_options<F>(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        base: &BlobRef,
+        dirty_ranges: &[(u64, u64)],
+        read_extent: F,
+        snapshot_path: &Path,
+        memory_path: &Path,
+        runtime_compat: Option<RuntimeCompatFingerprint>,
+        local_only: bool,
+    ) -> Result<CheckpointLocalCommit, StorageError>
+    where
+        F: FnMut(u64, &mut [u8]) -> io::Result<()>,
+    {
+        validate_component(sandbox_id)?;
+        validate_component(checkpoint_id)?;
+        self.ensure_layout()?;
+
+        let mut temp_cleanup = TempFileCleanup::default();
+        let mut local_pins: Vec<Digest> = Vec::new();
+        let enqueue_remote = !local_only && self.has_remote();
+
+        let commit_res = (|| -> Result<CheckpointLocalCommit, StorageError> {
+            let imported_writable =
+                self.import_cow_extent_reader_delta_unlocked(base, dirty_ranges, read_extent)?;
             temp_cleanup.track(imported_writable.packed_precompressed_source.clone());
             if enqueue_remote
                 && let Some(packed) = imported_writable
@@ -7763,14 +8222,16 @@ impl LayerStore {
                 schema_version: MANIFEST_SCHEMA_VERSION,
                 sandbox_id: sandbox_id.to_owned(),
                 checkpoint_id: checkpoint_id.to_owned(),
+                snapshot_kind: CheckpointKind::FullMemoryAndDisk,
                 base_layer: base.clone(),
                 writable_layer: imported_writable.writable_layer,
                 writable_delta: imported_writable.writable_delta,
-                vm_state: vm_state.blob,
-                memory: memory.blob,
+                vm_state: Some(vm_state.blob),
+                memory: Some(memory.blob),
                 memory_chunk_index: None,
                 memory_layers: Vec::new(),
                 runtime_compat: runtime_compat.or_else(|| self.default_runtime_compat.clone()),
+                metadata: BTreeMap::new(),
                 created_at_unix_ms: unix_now_ms(),
             };
             let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
@@ -7788,8 +8249,9 @@ impl LayerStore {
                     .map_or(0, |b| b.bytes);
                 let estimated_bytes = manifest
                     .vm_state
-                    .bytes
-                    .saturating_add(manifest.memory.bytes)
+                    .as_ref()
+                    .map_or(0, |b| b.bytes)
+                    .saturating_add(manifest.memory.as_ref().map_or(0, |b| b.bytes))
                     .saturating_add(writable_bytes);
                 let pending = PendingRemoteUpload {
                     sandbox_id: sandbox_id.to_owned(),
@@ -7822,6 +8284,49 @@ impl LayerStore {
             self.unpin_upload_digests(&local_pins);
         }
         commit_res
+    }
+
+    /// Commits a checkpoint locally directly from a `mabox-ublk` `CoW` sparse
+    /// overlay's coalesced `dirty_ranges` without reading or copying the base
+    /// `.ext4` image. When `local_only` is `true` (or no writable remote store
+    /// is configured), skips remote upload WAL creation (zero OSS writes).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if identifiers are invalid or packing fails.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn commit_checkpoint_from_cow_extents_with_options(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        base: &BlobRef,
+        overlay_path: &Path,
+        dirty_ranges: &[(u64, u64)],
+        snapshot_path: &Path,
+        memory_path: &Path,
+        runtime_compat: Option<RuntimeCompatFingerprint>,
+        local_only: bool,
+    ) -> Result<CheckpointLocalCommit, StorageError> {
+        let mut overlay_file: Option<File> = None;
+        self.commit_checkpoint_from_extent_reader_with_options(
+            sandbox_id,
+            checkpoint_id,
+            base,
+            dirty_ranges,
+            |offset, buf| {
+                let file = if let Some(file) = overlay_file.as_mut() {
+                    file
+                } else {
+                    overlay_file.insert(File::open(overlay_path)?)
+                };
+                file.seek(SeekFrom::Start(offset))?;
+                file.read_exact(buf)
+            },
+            snapshot_path,
+            memory_path,
+            runtime_compat,
+            local_only,
+        )
     }
 
     fn writable_remote(&self) -> Option<&Arc<dyn ArtifactBackend>> {
@@ -8231,14 +8736,16 @@ impl LayerStore {
                 schema_version: MANIFEST_SCHEMA_VERSION,
                 sandbox_id: sandbox_id.to_owned(),
                 checkpoint_id: checkpoint_id.to_owned(),
+                snapshot_kind: CheckpointKind::FullMemoryAndDisk,
                 base_layer: base,
                 writable_layer: imported_writable.writable_layer,
                 writable_delta: imported_writable.writable_delta,
-                vm_state: vm_state.blob,
-                memory: memory.blob,
+                vm_state: Some(vm_state.blob),
+                memory: Some(memory.blob),
                 memory_chunk_index,
                 memory_layers: Vec::new(),
                 runtime_compat: runtime_compat.or_else(|| self.default_runtime_compat.clone()),
+                metadata: BTreeMap::new(),
                 created_at_unix_ms: unix_now_ms(),
             };
             let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
@@ -8265,8 +8772,9 @@ impl LayerStore {
                     .map_or(manifest.writable_layer.bytes, |b| b.bytes);
                 let estimated_bytes = manifest
                     .vm_state
-                    .bytes
-                    .saturating_add(manifest.memory.bytes)
+                    .as_ref()
+                    .map_or(0, |b| b.bytes)
+                    .saturating_add(manifest.memory.as_ref().map_or(0, |b| b.bytes))
                     .saturating_add(writable_bytes);
                 let pending = PendingRemoteUpload {
                     sandbox_id: sandbox_id.to_owned(),
@@ -8435,16 +8943,17 @@ impl LayerStore {
                 "incremental checkpoint base layer differs from parent".into(),
             ));
         }
+        let parent_memory = parent.require_memory()?.clone();
         let verified_base_memory = self.ensure_manifest_memory_local_unlocked(&parent)?;
-        if verified_base_memory.bytes != parent.memory.bytes {
+        if verified_base_memory.bytes != parent_memory.bytes {
             return Err(StorageError::Backend(format!(
                 "verified parent base memory size {} does not match manifest size {}",
-                verified_base_memory.bytes, parent.memory.bytes
+                verified_base_memory.bytes, parent_memory.bytes
             )));
         }
         let mut verified_parent_blobs = BTreeMap::new();
         for layer in &parent.memory_layers {
-            validate_memory_layer(layer, parent.memory.bytes)?;
+            validate_memory_layer(layer, parent_memory.bytes)?;
             if let Some(packed) = &layer.packed_blob {
                 let actual_bytes = if let Some(&bytes) = verified_parent_blobs.get(&packed.digest) {
                     bytes
@@ -8480,7 +8989,7 @@ impl LayerStore {
         }
 
         let mut temp_cleanup = TempFileCleanup::default();
-        let mut local_pins: Vec<Digest> = vec![base.digest.clone(), parent.memory.digest.clone()];
+        let mut local_pins: Vec<Digest> = vec![base.digest.clone(), parent_memory.digest.clone()];
         if enqueue_remote {
             self.pin_upload_digests(&local_pins);
         }
@@ -8507,7 +9016,7 @@ impl LayerStore {
             let memory_started_at = Instant::now();
             let imported_layer = self.import_memory_delta_unlocked(memory_diff_path)?;
             temp_cleanup.track(imported_layer.packed_precompressed_source.clone());
-            validate_memory_layer(&imported_layer.layer, parent.memory.bytes)?;
+            validate_memory_layer(&imported_layer.layer, parent_memory.bytes)?;
             emit_checkpoint_timing(
                 sandbox_id,
                 checkpoint_id,
@@ -8536,7 +9045,7 @@ impl LayerStore {
                     writable_layer: &imported_writable.writable_layer,
                     writable_delta: imported_writable.writable_delta.as_ref(),
                     vm_state: &vm_state.blob,
-                    parent_memory: parent.memory,
+                    parent_memory: parent_memory.clone(),
                     parent_memory_chunk_index: parent.memory_chunk_index,
                     memory_layers,
                     imported_layer_precompressed: (
@@ -8553,14 +9062,16 @@ impl LayerStore {
                 schema_version: MANIFEST_SCHEMA_VERSION,
                 sandbox_id: sandbox_id.to_owned(),
                 checkpoint_id: checkpoint_id.to_owned(),
+                snapshot_kind: CheckpointKind::FullMemoryAndDisk,
                 base_layer: base,
                 writable_layer: imported_writable.writable_layer,
                 writable_delta: imported_writable.writable_delta,
-                vm_state: vm_state.blob,
-                memory: auto_compacted.memory,
+                vm_state: Some(vm_state.blob),
+                memory: Some(auto_compacted.memory),
                 memory_chunk_index: auto_compacted.memory_chunk_index,
                 memory_layers: auto_compacted.memory_layers,
                 runtime_compat: inherited_compat,
+                metadata: BTreeMap::new(),
                 created_at_unix_ms: unix_now_ms(),
             };
             let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
@@ -8585,7 +9096,8 @@ impl LayerStore {
                     .map_or(manifest.writable_layer.bytes, |b| b.bytes);
                 let estimated_bytes = manifest
                     .vm_state
-                    .bytes
+                    .as_ref()
+                    .map_or(0, |b| b.bytes)
                     .saturating_add(auto_compacted.new_memory_bytes)
                     .saturating_add(writable_bytes);
                 let needs_chunk_index = self.chunked_lazy_memory
@@ -8665,19 +9177,19 @@ impl LayerStore {
 
         if let Some(remote) = self.writable_remote() {
             let mut manifest_updated = false;
-            if self.chunked_lazy_memory
+            if !manifest.is_disk_only()
+                && self.chunked_lazy_memory
                 && manifest.memory_chunk_index.is_none()
                 && manifest.memory_layers.is_empty()
+                && let Some(mem) = manifest.memory.as_ref()
             {
                 let chunk_started_at = Instant::now();
-                let mem_path = self.object_path(&manifest.memory.digest);
+                let mem_path = self.object_path(&mem.digest);
                 if !mem_path.is_file() {
-                    let _ = self.verify_or_fetch_unlocked(&manifest.memory.digest)?;
+                    let _ = self.verify_or_fetch_unlocked(&mem.digest)?;
                 }
-                let index = self.build_memory_chunk_index_unlocked(
-                    &self.object_path(&manifest.memory.digest),
-                    manifest.memory.bytes,
-                )?;
+                let index = self
+                    .build_memory_chunk_index_unlocked(&self.object_path(&mem.digest), mem.bytes)?;
                 emit_checkpoint_timing(
                     sandbox_id,
                     checkpoint_id,
@@ -8736,24 +9248,26 @@ impl LayerStore {
                     precompression_attempted: false,
                     raw_transport: true,
                 });
-            } else {
+            } else if let Some(mem) = &manifest.memory {
                 blobs.push(BlobUpload {
-                    digest: manifest.memory.digest.clone(),
-                    source: self.object_path(&manifest.memory.digest),
-                    bytes: manifest.memory.bytes,
+                    digest: mem.digest.clone(),
+                    source: self.object_path(&mem.digest),
+                    bytes: mem.bytes,
                     precompressed_source: None,
                     precompression_attempted: false,
                     raw_transport: false,
                 });
             }
-            blobs.push(BlobUpload {
-                digest: manifest.vm_state.digest.clone(),
-                source: self.object_path(&manifest.vm_state.digest),
-                bytes: manifest.vm_state.bytes,
-                precompressed_source: None,
-                precompression_attempted: false,
-                raw_transport: false,
-            });
+            if let Some(vm_state) = &manifest.vm_state {
+                blobs.push(BlobUpload {
+                    digest: vm_state.digest.clone(),
+                    source: self.object_path(&vm_state.digest),
+                    bytes: vm_state.bytes,
+                    precompressed_source: None,
+                    precompression_attempted: false,
+                    raw_transport: false,
+                });
+            }
             for layer in &manifest.memory_layers {
                 if let Some(packed) = &layer.packed_blob {
                     blobs.push(BlobUpload {
@@ -8949,14 +9463,16 @@ impl LayerStore {
             schema_version: MANIFEST_SCHEMA_VERSION,
             sandbox_id: sandbox_id.to_owned(),
             checkpoint_id: checkpoint_id.to_owned(),
+            snapshot_kind: CheckpointKind::FullMemoryAndDisk,
             base_layer: base,
             writable_layer: imported_writable.writable_layer,
             writable_delta: imported_writable.writable_delta,
-            vm_state: vm_state.blob.clone(),
-            memory: memory.blob.clone(),
+            vm_state: Some(vm_state.blob.clone()),
+            memory: Some(memory.blob.clone()),
             memory_chunk_index,
             memory_layers: Vec::new(),
             runtime_compat: runtime_compat.or_else(|| self.default_runtime_compat.clone()),
+            metadata: BTreeMap::new(),
             created_at_unix_ms: unix_now_ms(),
         };
         if publish_remote && let Some(remote) = self.writable_remote() {
@@ -8997,9 +9513,9 @@ impl LayerStore {
                 });
             }
             blobs.push(BlobUpload {
-                digest: manifest.vm_state.digest.clone(),
-                source: self.object_path(&manifest.vm_state.digest),
-                bytes: manifest.vm_state.bytes,
+                digest: vm_state.blob.digest.clone(),
+                source: self.object_path(&vm_state.blob.digest),
+                bytes: vm_state.blob.bytes,
                 precompressed_source: vm_state.precompressed_source.clone(),
                 precompression_attempted: vm_state.precompression_attempted,
                 raw_transport: false,
@@ -9015,9 +9531,9 @@ impl LayerStore {
                 });
             } else {
                 blobs.push(BlobUpload {
-                    digest: manifest.memory.digest.clone(),
-                    source: self.object_path(&manifest.memory.digest),
-                    bytes: manifest.memory.bytes,
+                    digest: memory.blob.digest.clone(),
+                    source: self.object_path(&memory.blob.digest),
+                    bytes: memory.blob.bytes,
                     precompressed_source: memory.precompressed_source.clone(),
                     precompression_attempted: memory.precompression_attempted,
                     raw_transport: false,
@@ -9169,16 +9685,17 @@ impl LayerStore {
                 "incremental checkpoint base layer differs from parent".into(),
             ));
         }
+        let parent_memory = parent.require_memory()?.clone();
         let verified_base_memory = self.ensure_manifest_memory_local_unlocked(&parent)?;
-        if verified_base_memory.bytes != parent.memory.bytes {
+        if verified_base_memory.bytes != parent_memory.bytes {
             return Err(StorageError::Backend(format!(
                 "verified parent base memory size {} does not match manifest size {}",
-                verified_base_memory.bytes, parent.memory.bytes
+                verified_base_memory.bytes, parent_memory.bytes
             )));
         }
         let mut verified_parent_blobs = BTreeMap::new();
         for layer in &parent.memory_layers {
-            validate_memory_layer(layer, parent.memory.bytes)?;
+            validate_memory_layer(layer, parent_memory.bytes)?;
             if let Some(packed) = &layer.packed_blob {
                 let actual_bytes = if let Some(&bytes) = verified_parent_blobs.get(&packed.digest) {
                     bytes
@@ -9235,7 +9752,7 @@ impl LayerStore {
         let memory_started_at = Instant::now();
         let imported_layer = self.import_memory_delta_unlocked(memory_diff_path)?;
         temp_cleanup.track(imported_layer.packed_precompressed_source.clone());
-        validate_memory_layer(&imported_layer.layer, parent.memory.bytes)?;
+        validate_memory_layer(&imported_layer.layer, parent_memory.bytes)?;
         emit_checkpoint_timing(
             sandbox_id,
             checkpoint_id,
@@ -9263,7 +9780,7 @@ impl LayerStore {
                 writable_layer: &imported_writable.writable_layer,
                 writable_delta: imported_writable.writable_delta.as_ref(),
                 vm_state: &vm_state.blob,
-                parent_memory: parent.memory,
+                parent_memory,
                 parent_memory_chunk_index: parent.memory_chunk_index,
                 memory_layers,
                 imported_layer_precompressed: (
@@ -9281,14 +9798,16 @@ impl LayerStore {
             schema_version: MANIFEST_SCHEMA_VERSION,
             sandbox_id: sandbox_id.to_owned(),
             checkpoint_id: checkpoint_id.to_owned(),
+            snapshot_kind: CheckpointKind::FullMemoryAndDisk,
             base_layer: base,
             writable_layer: imported_writable.writable_layer,
             writable_delta: imported_writable.writable_delta,
-            vm_state: vm_state.blob.clone(),
-            memory: auto_compacted.memory,
+            vm_state: Some(vm_state.blob.clone()),
+            memory: Some(auto_compacted.memory.clone()),
             memory_chunk_index: auto_compacted.memory_chunk_index,
             memory_layers: auto_compacted.memory_layers,
             runtime_compat: inherited_compat,
+            metadata: BTreeMap::new(),
             created_at_unix_ms: unix_now_ms(),
         };
 
@@ -9347,18 +9866,18 @@ impl LayerStore {
                         .as_ref()
                         .map_or((None, false), |(src, attempted)| (src.clone(), *attempted));
                 blobs.push(BlobUpload {
-                    digest: manifest.memory.digest.clone(),
-                    source: self.object_path(&manifest.memory.digest),
-                    bytes: manifest.memory.bytes,
+                    digest: auto_compacted.memory.digest.clone(),
+                    source: self.object_path(&auto_compacted.memory.digest),
+                    bytes: auto_compacted.memory.bytes,
                     precompressed_source: mem_precompressed_source,
                     precompression_attempted: mem_precompression_attempted,
                     raw_transport: false,
                 });
             }
             blobs.push(BlobUpload {
-                digest: manifest.vm_state.digest.clone(),
-                source: self.object_path(&manifest.vm_state.digest),
-                bytes: manifest.vm_state.bytes,
+                digest: vm_state.blob.digest.clone(),
+                source: self.object_path(&vm_state.blob.digest),
+                bytes: vm_state.blob.bytes,
                 precompressed_source: vm_state.precompressed_source.clone(),
                 precompression_attempted: vm_state.precompression_attempted,
                 raw_transport: false,
@@ -9451,12 +9970,13 @@ impl LayerStore {
             return Ok(manifest);
         }
 
+        let manifest_memory = manifest.require_memory()?;
         let mut memory_digests = Vec::new();
-        if !self.object_path(&manifest.memory.digest).is_file() {
+        if !self.object_path(&manifest_memory.digest).is_file() {
             if let Some(chunk_index) = &manifest.memory_chunk_index {
                 memory_digests.push(chunk_index.chunked_blob.digest.clone());
             } else {
-                memory_digests.push(manifest.memory.digest.clone());
+                memory_digests.push(manifest_memory.digest.clone());
             }
         }
         for layer in &manifest.memory_layers {
@@ -9500,7 +10020,7 @@ impl LayerStore {
         };
 
         let updated_manifest = CheckpointManifest {
-            memory: compacted.blob.clone(),
+            memory: Some(compacted.blob.clone()),
             memory_chunk_index: new_chunk_index,
             memory_layers: Vec::new(),
             ..manifest
@@ -9664,7 +10184,7 @@ impl LayerStore {
             .any(|layer| layer.shared);
         let mut compacted = self.compact_memory_layers_to_delta_unlocked(
             &manifest.memory_layers[range.clone()],
-            manifest.memory.bytes,
+            manifest.require_memory()?.bytes,
         )?;
         temp_cleanup.track(compacted.packed_precompressed_source.clone());
         compacted.layer.shared = mark_shared || any_shared;
@@ -9966,16 +10486,17 @@ impl LayerStore {
             ));
         }
         let memory_path = (|| {
-            let object = self.object_path(&prepared.manifest.memory.digest);
+            let mem = prepared.manifest.require_memory()?;
+            let object = self.object_path(&mem.digest);
             if object.is_file() {
                 Ok(object)
             } else {
                 let _ = self.ensure_manifest_memory_local_unlocked(&prepared.manifest)?;
-                let object = self.object_path(&prepared.manifest.memory.digest);
+                let object = self.object_path(&mem.digest);
                 if object.is_file() {
                     Ok(object)
                 } else {
-                    self.resolve_unlocked(&prepared.manifest.memory.digest)
+                    self.resolve_unlocked(&mem.digest)
                 }
             }
         })();
@@ -10090,18 +10611,19 @@ impl LayerStore {
         &self,
         manifest: &CheckpointManifest,
     ) -> Result<BaseMemorySource, StorageError> {
-        let base_object = self.object_path(&manifest.memory.digest);
+        let mem = manifest.require_memory()?;
+        let base_object = self.object_path(&mem.digest);
         if base_object.is_file() {
             // Verify against the immutable CAS object directly instead of calling
             // `resolve_unlocked`/`promote_hot`: large guest memory images (e.g. >=1 GiB)
             // exceed the hot-cache budget and would otherwise evict small blobs from
             // `cache/hot` right between `prepare_checkpoint_as` and Firecracker load.
-            match self.verify_or_fetch_unlocked(&manifest.memory.digest) {
+            match self.verify_or_fetch_unlocked(&mem.digest) {
                 Ok(verified_base) => {
-                    if verified_base.bytes != manifest.memory.bytes {
+                    if verified_base.bytes != mem.bytes {
                         return Err(StorageError::Backend(format!(
                             "verified base memory size {} does not match manifest size {}",
-                            verified_base.bytes, manifest.memory.bytes
+                            verified_base.bytes, mem.bytes
                         )));
                     }
                     return Ok(BaseMemorySource::Local(SnapshotFile::open(&base_object)?));
@@ -10111,20 +10633,13 @@ impl LayerStore {
                         (&manifest.memory_chunk_index, &self.remote)
                         && remote.supports_range_fetch()
                     {
-                        self.invalidate_verified(&manifest.memory.digest);
+                        self.invalidate_verified(&mem.digest);
                         let _ = fs::remove_file(&base_object);
-                        let _ = fs::remove_file(
-                            self.cache_path(CacheTier::Hot, &manifest.memory.digest),
-                        );
-                        let _ = fs::remove_file(
-                            self.cache_path(CacheTier::Warm, &manifest.memory.digest),
-                        );
-                        validate_memory_chunk_index(chunk_index, manifest.memory.bytes)?;
-                        let lazy = self.open_or_create_lazy_chunked(
-                            manifest.memory.bytes,
-                            chunk_index,
-                            remote,
-                        )?;
+                        let _ = fs::remove_file(self.cache_path(CacheTier::Hot, &mem.digest));
+                        let _ = fs::remove_file(self.cache_path(CacheTier::Warm, &mem.digest));
+                        validate_memory_chunk_index(chunk_index, mem.bytes)?;
+                        let lazy =
+                            self.open_or_create_lazy_chunked(mem.bytes, chunk_index, remote)?;
                         return Ok(BaseMemorySource::LazyRemote(lazy));
                     }
                     return Err(error);
@@ -10134,18 +10649,16 @@ impl LayerStore {
         if let (Some(chunk_index), Some(remote)) = (&manifest.memory_chunk_index, &self.remote)
             && remote.supports_range_fetch()
         {
-            validate_memory_chunk_index(chunk_index, manifest.memory.bytes)?;
-            let lazy =
-                self.open_or_create_lazy_chunked(manifest.memory.bytes, chunk_index, remote)?;
+            validate_memory_chunk_index(chunk_index, mem.bytes)?;
+            let lazy = self.open_or_create_lazy_chunked(mem.bytes, chunk_index, remote)?;
             return Ok(BaseMemorySource::LazyRemote(lazy));
         }
         let _ = self.ensure_manifest_memory_local_unlocked(manifest)?;
-        let (verified_base, base_path) =
-            self.verify_and_resolve_unlocked(&manifest.memory.digest)?;
-        if verified_base.bytes != manifest.memory.bytes {
+        let (verified_base, base_path) = self.verify_and_resolve_unlocked(&mem.digest)?;
+        if verified_base.bytes != mem.bytes {
             return Err(StorageError::Backend(format!(
                 "verified base memory size {} does not match manifest size {}",
-                verified_base.bytes, manifest.memory.bytes
+                verified_base.bytes, mem.bytes
             )));
         }
         Ok(BaseMemorySource::Local(SnapshotFile::open(&base_path)?))
@@ -10171,11 +10684,12 @@ impl LayerStore {
         &self,
         manifest: &CheckpointManifest,
     ) -> Result<MemorySnapshotView, StorageError> {
+        let mem = manifest.require_memory()?;
         let base_source = self.open_base_memory_source(manifest)?;
         let (layer_files, extents) =
-            self.coalesce_memory_layers_unlocked(&manifest.memory_layers, manifest.memory.bytes)?;
+            self.coalesce_memory_layers_unlocked(&manifest.memory_layers, mem.bytes)?;
         Ok(MemorySnapshotView {
-            logical_bytes: manifest.memory.bytes,
+            logical_bytes: mem.bytes,
             layer_count: manifest.memory_layers.len(),
             base_source,
             layer_files: layer_files.into(),
@@ -10519,16 +11033,18 @@ impl LayerStore {
     ) -> Result<PreparedCheckpoint, StorageError> {
         validate_component(target_owner)?;
         let manifest = self.load_checkpoint(source_sandbox_id, checkpoint_id)?;
+        let manifest_vm_state = manifest.require_vm_state()?.clone();
+        let manifest_memory = manifest.require_memory()?.clone();
         if let Some(delta) = &manifest.writable_delta {
             validate_disk_delta(delta, manifest.base_layer.bytes)?;
         }
         if let Some(chunk_index) = &manifest.memory_chunk_index {
-            validate_memory_chunk_index(chunk_index, manifest.memory.bytes)?;
+            validate_memory_chunk_index(chunk_index, manifest_memory.bytes)?;
         }
         for layer in &manifest.memory_layers {
-            validate_memory_layer(layer, manifest.memory.bytes)?;
+            validate_memory_layer(layer, manifest_memory.bytes)?;
         }
-        let base_memory_is_local = self.object_path(&manifest.memory.digest).is_file();
+        let base_memory_is_local = self.object_path(&manifest_memory.digest).is_file();
         let can_lazy_remote = manifest.memory_chunk_index.is_some()
             && self
                 .remote
@@ -10577,7 +11093,7 @@ impl LayerStore {
             && self.remote_eager_prefetch_mib > 0
             && let (Some(chunk_index), Some(remote)) = (&manifest.memory_chunk_index, &self.remote)
         {
-            let _ = self.open_or_create_lazy_chunked(manifest.memory.bytes, chunk_index, remote);
+            let _ = self.open_or_create_lazy_chunked(manifest_memory.bytes, chunk_index, remote);
         }
 
         // When `writable_delta` is absent, restore materializes the writable
@@ -10585,14 +11101,14 @@ impl LayerStore {
         // `manifest.base_layer`, avoiding an unnecessary download of the base
         // image. When `writable_delta` is present, restore starts from
         // `manifest.base_layer` and overlays the packed delta blob.
-        let mut required = vec![manifest.vm_state.digest.clone()];
+        let mut required = vec![manifest_vm_state.digest.clone()];
         if !defer_base_memory {
             if let Some(chunk_index) = &manifest.memory_chunk_index
                 && reconstruct_base_memory
             {
                 required.push(chunk_index.chunked_blob.digest.clone());
             } else {
-                required.push(manifest.memory.digest.clone());
+                required.push(manifest_memory.digest.clone());
             }
         }
         if let Some(delta) = &manifest.writable_delta {
@@ -10619,7 +11135,7 @@ impl LayerStore {
         for digest in &required {
             if !verified_sizes.contains_key(digest) {
                 let verified =
-                    if *digest == manifest.memory.digest && manifest.memory_chunk_index.is_some() {
+                    if *digest == manifest_memory.digest && manifest.memory_chunk_index.is_some() {
                         self.ensure_manifest_memory_local_unlocked(&manifest)?
                     } else {
                         self.verify_or_fetch_unlocked(digest)?
@@ -10651,17 +11167,17 @@ impl LayerStore {
         if !defer_base_memory {
             if reconstruct_base_memory {
                 let verified_mem = self.ensure_manifest_memory_local_unlocked(&manifest)?;
-                if verified_mem.bytes != manifest.memory.bytes {
+                if verified_mem.bytes != manifest_memory.bytes {
                     return Err(StorageError::Backend(format!(
                         "verified base memory size {} does not match manifest size {}",
-                        verified_mem.bytes, manifest.memory.bytes
+                        verified_mem.bytes, manifest_memory.bytes
                     )));
                 }
-            } else if verified_sizes.get(&manifest.memory.digest) != Some(&manifest.memory.bytes) {
+            } else if verified_sizes.get(&manifest_memory.digest) != Some(&manifest_memory.bytes) {
                 return Err(StorageError::Backend(format!(
                     "verified base memory size {:?} does not match manifest size {}",
-                    verified_sizes.get(&manifest.memory.digest),
-                    manifest.memory.bytes
+                    verified_sizes.get(&manifest_memory.digest),
+                    manifest_memory.bytes
                 )));
             }
         }
@@ -10707,7 +11223,7 @@ impl LayerStore {
         let mut pinned = required;
         pinned.push(manifest.base_layer.digest.clone());
         pinned.push(manifest.writable_layer.digest.clone());
-        pinned.push(manifest.memory.digest.clone());
+        pinned.push(manifest_memory.digest.clone());
         if let Some(chunk_index) = &manifest.memory_chunk_index {
             pinned.push(chunk_index.chunked_blob.digest.clone());
         }
@@ -10715,11 +11231,11 @@ impl LayerStore {
             pinned.push(lazy.chunked_blob_digest().clone());
         }
         self.pin_verified_unlocked(target_owner, &pinned)?;
-        let snapshot_object = self.object_path(&manifest.vm_state.digest);
+        let snapshot_object = self.object_path(&manifest_vm_state.digest);
         let snapshot_path = if snapshot_object.is_file() {
             snapshot_object
         } else {
-            self.resolve_unlocked(&manifest.vm_state.digest)?
+            self.resolve_unlocked(&manifest_vm_state.digest)?
         };
         Ok(PreparedCheckpoint {
             snapshot_path,
@@ -10827,11 +11343,12 @@ impl LayerStore {
         prepared: PreparedCheckpoint,
     ) -> Result<RestoredCheckpoint, StorageError> {
         let memory_path = (|| {
-            if !self.object_path(&prepared.manifest.memory.digest).is_file() {
+            let mem = prepared.manifest.require_memory()?;
+            if !self.object_path(&mem.digest).is_file() {
                 let _ = self.ensure_manifest_memory_local_unlocked(&prepared.manifest)?;
             }
             if prepared.manifest.memory_layers.is_empty() {
-                self.resolve_unlocked(&prepared.manifest.memory.digest)
+                self.resolve_unlocked(&mem.digest)
             } else {
                 let path = self.temp_path("restored-memory")?;
                 self.materialize_memory_verified_unlocked(&prepared.manifest, &path)?;
@@ -10859,11 +11376,12 @@ impl LayerStore {
         destination: &Path,
     ) -> Result<RestoredCheckpoint, StorageError> {
         let memory_result = (|| {
-            if !self.object_path(&prepared.manifest.memory.digest).is_file() {
+            let mem = prepared.manifest.require_memory()?;
+            if !self.object_path(&mem.digest).is_file() {
                 let _ = self.ensure_manifest_memory_local_unlocked(&prepared.manifest)?;
             }
             if prepared.manifest.memory_layers.is_empty() {
-                self.materialize_verified_unlocked(&prepared.manifest.memory.digest, destination)
+                self.materialize_verified_unlocked(&mem.digest, destination)
             } else {
                 self.materialize_memory_verified_unlocked(&prepared.manifest, destination)
             }
@@ -10886,14 +11404,12 @@ impl LayerStore {
         destination: &Path,
     ) -> Result<RestoredCheckpoint, StorageError> {
         let memory_result = (|| {
-            if !self.object_path(&prepared.manifest.memory.digest).is_file() {
+            let mem = prepared.manifest.require_memory()?;
+            if !self.object_path(&mem.digest).is_file() {
                 let _ = self.ensure_manifest_memory_local_unlocked(&prepared.manifest)?;
             }
             if prepared.manifest.memory_layers.is_empty() {
-                self.materialize_verified_ephemeral_unlocked(
-                    &prepared.manifest.memory.digest,
-                    destination,
-                )
+                self.materialize_verified_ephemeral_unlocked(&mem.digest, destination)
             } else {
                 self.materialize_memory_coalesced_unlocked(&prepared.manifest, destination, false)
             }
@@ -10924,11 +11440,12 @@ impl LayerStore {
         destination: &Path,
         sync: bool,
     ) -> Result<(), StorageError> {
-        if !self.object_path(&manifest.memory.digest).is_file() {
+        let mem = manifest.require_memory()?;
+        if !self.object_path(&mem.digest).is_file() {
             let _ = self.ensure_manifest_memory_local_unlocked(manifest)?;
         }
         let view = self.open_memory_snapshot_view(manifest)?;
-        let base_source = self.resolve_unlocked(&manifest.memory.digest)?;
+        let base_source = self.resolve_unlocked(&mem.digest)?;
         let parent = destination
             .parent()
             .ok_or_else(|| StorageError::InvalidPath(destination.to_owned()))?;
@@ -12216,7 +12733,9 @@ fn object_exists_under(storage_root: &Path, digest: &Digest) -> bool {
 }
 
 fn checkpoint_eager_blobs_local(storage_root: &Path, manifest: &CheckpointManifest) -> bool {
-    if !object_exists_under(storage_root, &manifest.vm_state.digest) {
+    if let Some(vm_state) = &manifest.vm_state
+        && !object_exists_under(storage_root, &vm_state.digest)
+    {
         return false;
     }
     if let Some(delta) = &manifest.writable_delta {
@@ -13371,9 +13890,13 @@ pub fn manifest_digests(manifest: &CheckpointManifest) -> Vec<Digest> {
     let mut digests = vec![
         manifest.base_layer.digest.clone(),
         manifest.writable_layer.digest.clone(),
-        manifest.vm_state.digest.clone(),
-        manifest.memory.digest.clone(),
     ];
+    if let Some(vm_state) = &manifest.vm_state {
+        digests.push(vm_state.digest.clone());
+    }
+    if let Some(memory) = &manifest.memory {
+        digests.push(memory.digest.clone());
+    }
     if let Some(packed) = manifest
         .writable_delta
         .as_ref()
@@ -13408,16 +13931,27 @@ fn validate_manifest(
     {
         return Err(StorageError::InvalidManifest(path.to_owned()));
     }
+    if manifest.snapshot_kind == CheckpointKind::FullMemoryAndDisk
+        && (manifest.vm_state.is_none() || manifest.memory.is_none())
+    {
+        return Err(StorageError::InvalidManifest(path.to_owned()));
+    }
     if let Some(delta) = &manifest.writable_delta {
         validate_disk_delta(delta, manifest.base_layer.bytes)
             .map_err(|_| StorageError::InvalidManifest(path.to_owned()))?;
     }
     if let Some(chunk_index) = &manifest.memory_chunk_index {
-        validate_memory_chunk_index(chunk_index, manifest.memory.bytes)
+        let Some(memory) = &manifest.memory else {
+            return Err(StorageError::InvalidManifest(path.to_owned()));
+        };
+        validate_memory_chunk_index(chunk_index, memory.bytes)
             .map_err(|_| StorageError::InvalidManifest(path.to_owned()))?;
     }
     for layer in &manifest.memory_layers {
-        validate_memory_layer(layer, manifest.memory.bytes)
+        let Some(memory) = &manifest.memory else {
+            return Err(StorageError::InvalidManifest(path.to_owned()));
+        };
+        validate_memory_layer(layer, memory.bytes)
             .map_err(|_| StorageError::InvalidManifest(path.to_owned()))?;
     }
     Ok(())
@@ -13909,14 +14443,16 @@ mod tests {
             schema_version: MANIFEST_SCHEMA_VERSION,
             sandbox_id: "sandbox-a".into(),
             checkpoint_id: "checkpoint-1".into(),
+            snapshot_kind: CheckpointKind::FullMemoryAndDisk,
             base_layer: first.clone(),
             writable_layer: first.clone(),
             writable_delta: None,
-            vm_state: first.clone(),
-            memory: first,
+            vm_state: Some(first.clone()),
+            memory: Some(first),
             memory_chunk_index: None,
             memory_layers: Vec::new(),
             runtime_compat: None,
+            metadata: BTreeMap::new(),
             created_at_unix_ms: 1,
         };
         remote.puts.store(0, AtomicOrdering::Relaxed);
@@ -13954,14 +14490,16 @@ mod tests {
             schema_version: MANIFEST_SCHEMA_VERSION,
             sandbox_id: "sandbox-a".into(),
             checkpoint_id: "checkpoint-duplicates".into(),
+            snapshot_kind: CheckpointKind::FullMemoryAndDisk,
             base_layer: second_blob.clone(),
             writable_layer: second_blob.clone(),
             writable_delta: None,
-            vm_state: second_blob.clone(),
-            memory: second_blob,
+            vm_state: Some(second_blob.clone()),
+            memory: Some(second_blob),
             memory_chunk_index: None,
             memory_layers: Vec::new(),
             runtime_compat: None,
+            metadata: BTreeMap::new(),
             created_at_unix_ms: 2,
         };
         remote.puts.store(0, AtomicOrdering::Relaxed);
@@ -14369,14 +14907,16 @@ mod tests {
             schema_version: MANIFEST_SCHEMA_VERSION,
             sandbox_id: "sandbox-a".into(),
             checkpoint_id: "checkpoint-1".into(),
+            snapshot_kind: CheckpointKind::FullMemoryAndDisk,
             base_layer: blob.clone(),
             writable_layer: blob.clone(),
             writable_delta: None,
-            vm_state: blob.clone(),
-            memory: blob,
+            vm_state: Some(blob.clone()),
+            memory: Some(blob),
             memory_chunk_index: None,
             memory_layers: Vec::new(),
             runtime_compat: None,
+            metadata: BTreeMap::new(),
             created_at_unix_ms: 1,
         };
         backend
@@ -15481,8 +16021,11 @@ mod tests {
             )
             .expect("publish checkpoint");
 
-        fs::write(store.object_path(&manifest.memory.digest), b"truncated")
-            .expect("corrupt local memory object");
+        fs::write(
+            store.object_path(&manifest.memory.as_ref().expect("mem").digest),
+            b"truncated",
+        )
+        .expect("corrupt local memory object");
         fs::write(
             store.object_path(&manifest.writable_layer.digest),
             b"truncated",
@@ -15785,7 +16328,11 @@ mod tests {
         );
         mutate_in_place(&restored.writable_rootfs, &[(0, b"CHILD-ROOTFS-MUTATION")]);
 
-        assert_cas_blob_intact(&store, &manifest.memory, &original_memory);
+        assert_cas_blob_intact(
+            &store,
+            manifest.memory.as_ref().expect("mem"),
+            &original_memory,
+        );
         assert_cas_blob_intact(&store, &manifest.base_layer, &original_base);
         assert_eq!(manifest.writable_layer, manifest.base_layer);
         let packed_disk_delta = manifest
@@ -16067,8 +16614,10 @@ mod tests {
             "restore must not download unused base_layer blob"
         );
         assert!(downloaded.contains_key(&blob_key(&manifest.writable_layer.digest)));
-        assert!(downloaded.contains_key(&blob_key(&manifest.vm_state.digest)));
-        assert!(downloaded.contains_key(&blob_key(&manifest.memory.digest)));
+        assert!(
+            downloaded.contains_key(&blob_key(&manifest.vm_state.as_ref().expect("vm").digest))
+        );
+        assert!(downloaded.contains_key(&blob_key(&manifest.memory.as_ref().expect("mem").digest)));
 
         // Base layer remains reachable for remote GC via manifest lineage.
         let gc_report = reader.gc_remote().expect("gc remote");
@@ -16527,7 +17076,9 @@ mod tests {
             2,
             "expected exactly 1 vm_state blob + 1 packed memory blob, got {uploaded_blob_keys:?}"
         );
-        assert!(uploaded_blob_keys.contains(&blob_key(&manifest.vm_state.digest)));
+        assert!(
+            uploaded_blob_keys.contains(&blob_key(&manifest.vm_state.as_ref().expect("vm").digest))
+        );
         assert!(uploaded_blob_keys.contains(&blob_key(&packed.digest)));
 
         // Restore on a fresh node sharing only the remote backend and verify bit-for-bit equality.
@@ -17128,7 +17679,7 @@ mod tests {
             .expect("resolve readonly full memory");
         assert_eq!(
             ro_restored.memory_path,
-            store.object_path(&full_manifest.memory.digest)
+            store.object_path(&full_manifest.memory.as_ref().expect("mem").digest)
         );
         assert!(store.pin_path("ro-owner").is_file());
         store.unpin_owner("ro-owner").expect("unpin ro-owner");
@@ -17915,7 +18466,10 @@ mod tests {
                     // Remote publication uploads only vm_state + compacted delta blob, never a fresh full base.
                     let uploaded = remote.uploaded_keys.pin();
                     assert!(uploaded.contains_key(&blob_key(&compacted_packed.digest)));
-                    assert!(!uploaded.contains_key(&blob_key(&cp0.memory.digest)));
+                    assert!(
+                        !uploaded
+                            .contains_key(&blob_key(&cp0.memory.as_ref().expect("mem").digest))
+                    );
                     assert_eq!(
                         remote.blob_puts.load(AtomicOrdering::SeqCst),
                         2,
@@ -17990,7 +18544,10 @@ mod tests {
             .compact_checkpoint("sb-compact", "cp-5")
             .expect("explicitly compact cp-5");
         assert_eq!(compacted_cp5.memory_layers.len(), 0);
-        assert_ne!(compacted_cp5.memory.digest, cp0.memory.digest);
+        assert_ne!(
+            compacted_cp5.memory.as_ref().expect("mem").digest,
+            cp0.memory.as_ref().expect("mem").digest
+        );
         // Calling compact_checkpoint again on an already-flat checkpoint is an immediate no-op.
         let compacted_cp5_again = writer
             .compact_checkpoint("sb-compact", "cp-5")
@@ -18214,7 +18771,7 @@ mod tests {
                 "gen {gen_num} must never re-upload template chunked base"
             );
             assert!(
-                !uploaded.contains_key(&blob_key(&cp0.memory.digest)),
+                !uploaded.contains_key(&blob_key(&cp0.memory.as_ref().expect("mem").digest)),
                 "gen {gen_num} must never upload monolithic base memory"
             );
             assert_eq!(
@@ -18487,7 +19044,10 @@ mod tests {
             )
             .expect("commit zero child cp with max_memory_layers=Some(0)");
         assert_eq!(zero_child_cp.memory_layers.len(), 0);
-        assert_ne!(zero_child_cp.memory.digest, zero_base_cp.memory.digest);
+        assert_ne!(
+            zero_child_cp.memory.as_ref().expect("mem").digest,
+            zero_base_cp.memory.as_ref().expect("mem").digest
+        );
         let zero_restored = store_zero
             .restore_checkpoint_as("owner-zero", "sb-zero", "cp-1")
             .expect("restore zero-max compacted");
@@ -19788,7 +20348,7 @@ mod tests {
             .collect();
         assert!(remote_blobs.contains(&chunk_index.chunked_blob.digest));
         assert!(
-            !remote_blobs.contains(&manifest.memory.digest),
+            !remote_blobs.contains(&manifest.memory.as_ref().expect("mem").digest),
             "monolithic base memory must not be uploaded when memory_chunk_index is published"
         );
 
@@ -19805,7 +20365,9 @@ mod tests {
             .prepare_checkpoint_for_lazy_uffd("sb-cold-b", "sb-lazy", "cp-0")
             .expect("prepare checkpoint for lazy UFFD on cold node");
         assert!(
-            !node_b.object_path(&manifest.memory.digest).is_file(),
+            !node_b
+                .object_path(&manifest.memory.as_ref().expect("mem").digest)
+                .is_file(),
             "cold node must not download monolithic memory up front"
         );
         assert!(
@@ -20236,7 +20798,7 @@ mod tests {
             .map(|b| b.digest)
             .collect();
         assert!(remote_digests.contains(&chunk_index.chunked_blob.digest));
-        assert!(!remote_digests.contains(&cp_full.memory.digest));
+        assert!(!remote_digests.contains(&cp_full.memory.as_ref().expect("mem").digest));
 
         // Commit an incremental layer on top.
         let diff_path = directory.path.join("inc.diff");
@@ -20671,7 +21233,7 @@ mod tests {
         assert_eq!(keys, sorted, "affinity keys must be sorted and unique");
 
         // Removing the local vm_state blob disqualifies the checkpoint key from ready affinity.
-        let vm_obj = store.object_path(&manifest.vm_state.digest);
+        let vm_obj = store.object_path(&manifest.vm_state.as_ref().expect("vm").digest);
         fs::remove_file(&vm_obj).expect("remove vm_state");
         let after = scan_cached_affinity_keys(store.root(), DEFAULT_CACHED_ARTIFACT_LIMIT);
         assert!(
@@ -20718,7 +21280,7 @@ mod tests {
                 &mem_path,
             )
             .expect("commit checkpoint");
-        assert!(store.has_local_object(&manifest.memory.digest));
+        assert!(store.has_local_object(&manifest.memory.as_ref().expect("mem").digest));
 
         let prepared = store
             .prepare_checkpoint_for_lazy_uffd("sb-evict", "sb-evict", "cp-0")
@@ -20924,7 +21486,10 @@ mod tests {
         }
         assert_eq!(view.lazy_stats().remote_range_fetches, 1);
         assert_eq!(counting_inner.range_gets.load(AtomicOrdering::Relaxed), 1);
-        assert_eq!(manifest.memory.bytes, MEM_BYTES as u64);
+        assert_eq!(
+            manifest.memory.as_ref().expect("mem").bytes,
+            MEM_BYTES as u64
+        );
     }
 
     #[test]
@@ -21313,9 +21878,9 @@ mod tests {
                 .warmed_affinity_keys
                 .contains(&format!("cas:{}", base.digest.as_str()))
         );
-        assert!(node2.has_local_blob(&manifest.memory.digest));
+        assert!(node2.has_local_blob(&manifest.memory.as_ref().expect("mem").digest));
         assert!(node2.is_template_protected(&base.digest));
-        assert!(node2.is_template_protected(&manifest.memory.digest));
+        assert!(node2.is_template_protected(&manifest.memory.as_ref().expect("mem").digest));
 
         // Heartbeat affinity scanner immediately advertises both cp: and cas:.
         let affinity = scan_cached_affinity_keys(&node2_root, 32);
@@ -21340,7 +21905,9 @@ mod tests {
         let node2_restarted =
             LayerStore::with_backend(&node2_root, node2_cfg, Arc::clone(&backend));
         assert!(node2_restarted.is_template_protected(&base.digest));
-        assert!(node2_restarted.is_template_protected(&manifest.memory.digest));
+        assert!(
+            node2_restarted.is_template_protected(&manifest.memory.as_ref().expect("mem").digest)
+        );
 
         let mut oneshot_digests = Vec::new();
         for idx in 0..4_u8 {
@@ -21361,10 +21928,16 @@ mod tests {
         );
         assert!(
             node2_restarted
-                .cache_path(CacheTier::Hot, &manifest.memory.digest)
+                .cache_path(
+                    CacheTier::Hot,
+                    &manifest.memory.as_ref().expect("mem").digest
+                )
                 .is_file()
                 || node2_restarted
-                    .cache_path(CacheTier::Warm, &manifest.memory.digest)
+                    .cache_path(
+                        CacheTier::Warm,
+                        &manifest.memory.as_ref().expect("mem").digest
+                    )
                     .is_file(),
             "template golden memory must survive one-shot cache pressure after restart"
         );
@@ -21439,7 +22012,7 @@ mod tests {
             "cold node-2 must NOT download monolithic base rootfs when lazy_rootfs is active"
         );
         assert!(
-            !node2.has_local_blob(&manifest.memory.digest),
+            !node2.has_local_blob(&manifest.memory.as_ref().expect("mem").digest),
             "cold node-2 must NOT download monolithic base memory when lazy memory is active"
         );
         let lazy_rootfs = prepared.lazy_rootfs.expect("lazy_rootfs present");
@@ -22158,11 +22731,11 @@ mod tests {
             .expect("prepare disk only");
         let fetched_digests = fetched.lock().unwrap().clone();
         assert!(
-            !fetched_digests.contains(&manifest.vm_state.digest),
+            !fetched_digests.contains(&manifest.vm_state.as_ref().expect("vm").digest),
             "disk-only restore must NEVER fetch vm_state"
         );
         assert!(
-            !fetched_digests.contains(&manifest.memory.digest),
+            !fetched_digests.contains(&manifest.memory.as_ref().expect("mem").digest),
             "disk-only restore must NEVER fetch memory"
         );
         if let Some(chunk_idx) = &manifest.memory_chunk_index {
@@ -22194,8 +22767,8 @@ mod tests {
         assert!(prepared_lazy.lazy_rootfs.is_some());
         let fetched_lazy = fetched.lock().unwrap().clone();
         assert!(!fetched_lazy.contains(&manifest.base_layer.digest));
-        assert!(!fetched_lazy.contains(&manifest.vm_state.digest));
-        assert!(!fetched_lazy.contains(&manifest.memory.digest));
+        assert!(!fetched_lazy.contains(&manifest.vm_state.as_ref().expect("vm").digest));
+        assert!(!fetched_lazy.contains(&manifest.memory.as_ref().expect("mem").digest));
         store3
             .abort_prepared_disk_restore(&prepared_lazy)
             .expect("abort lazy");
@@ -22515,14 +23088,16 @@ mod tests {
             schema_version: MANIFEST_SCHEMA_VERSION,
             sandbox_id: "sb-fail".to_owned(),
             checkpoint_id: "cp-fail".to_owned(),
+            snapshot_kind: CheckpointKind::FullMemoryAndDisk,
             base_layer: dummy.clone(),
             writable_layer: dummy.clone(),
             writable_delta: None,
-            vm_state: dummy.clone(),
-            memory: dummy.clone(),
+            vm_state: Some(dummy.clone()),
+            memory: Some(dummy.clone()),
             memory_chunk_index: None,
             memory_layers: Vec::new(),
             runtime_compat: None,
+            metadata: BTreeMap::new(),
             created_at_unix_ms: 1,
         };
         let missing_upload = BlobUpload {
@@ -22601,5 +23176,135 @@ mod tests {
             fs::read(peer_path).expect("read peer blob"),
             b"hello-async-cas-writeback"
         );
+    }
+
+    #[test]
+    fn checkpoint_manifest_legacy_json_backward_compatibility() {
+        let digest = Digest::from_bytes(b"legacy-blob");
+        let legacy_json = serde_json::json!({
+            "schema_version": 1,
+            "sandbox_id": "sb-legacy",
+            "checkpoint_id": "cp-legacy-1",
+            "base_layer": { "digest": digest.as_str(), "bytes": 4096 },
+            "writable_layer": { "digest": digest.as_str(), "bytes": 4096 },
+            "vm_state": { "digest": digest.as_str(), "bytes": 512 },
+            "memory": { "digest": digest.as_str(), "bytes": 65536 },
+            "created_at_unix_ms": 1_700_000_000_000_u64
+        });
+        let parsed: CheckpointManifest =
+            serde_json::from_value(legacy_json).expect("legacy manifest JSON must deserialize");
+        assert_eq!(parsed.snapshot_kind, CheckpointKind::FullMemoryAndDisk);
+        assert!(!parsed.is_disk_only());
+        assert!(parsed.metadata.is_empty());
+        assert_eq!(parsed.vm_state.as_ref().expect("vm_state").bytes, 512);
+        assert_eq!(parsed.memory.as_ref().expect("memory").bytes, 65536);
+
+        let reencoded = serde_json::to_value(&parsed).expect("serialize legacy manifest");
+        assert!(
+            reencoded.get("snapshot_kind").is_none(),
+            "default FullMemoryAndDisk should omit snapshot_kind for wire compat"
+        );
+        assert!(
+            reencoded.get("metadata").is_none(),
+            "empty metadata map should be omitted for wire compat"
+        );
+    }
+
+    #[test]
+    fn disk_only_checkpoint_roundtrip_metadata_and_cold_node_restore() {
+        let dir = TestDirectory::new("disk-only-checkpoint-roundtrip");
+        let remote_root = dir.path.join("remote");
+        let node1_root = dir.path.join("node1");
+        let node2_root = dir.path.join("node2");
+
+        let raw_obj = FilesystemObjectStore::new(&remote_root);
+        let remote: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(raw_obj));
+
+        let store1 = LayerStore::with_backend(
+            &node1_root,
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        );
+        let store2 = LayerStore::with_backend(
+            &node2_root,
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        );
+
+        let base_path = dir.path.join("base.ext4");
+        let mut disk = vec![0xAA_u8; 64 * 1024];
+        fs::write(&base_path, &disk).expect("write base");
+        let base_ref = store1.put_file(&base_path).expect("put base");
+
+        // Mutate blocks 1 and 5 in-memory and export as DiskOnly with metadata.
+        disk[4096..8192].fill(0x55);
+        disk[20480..24576].fill(0x77);
+        let mut metadata = BTreeMap::new();
+        metadata.insert("backup_label".to_owned(), "pg-base-2026-01".to_owned());
+        metadata.insert("wal_lsn".to_owned(), "0/16B3748".to_owned());
+
+        let commit = store1
+            .commit_disk_only_checkpoint_from_extent_reader(
+                "sb-db",
+                "live-cp-1",
+                &base_ref,
+                &[(4096, 4096), (20480, 4096)],
+                |offset, buf| {
+                    let start = usize::try_from(offset).expect("offset");
+                    buf.copy_from_slice(&disk[start..start + buf.len()]);
+                    Ok(())
+                },
+                None,
+                metadata.clone(),
+                false,
+            )
+            .expect("commit disk-only checkpoint");
+        assert_eq!(commit.manifest.snapshot_kind, CheckpointKind::DiskOnly);
+        assert!(commit.manifest.is_disk_only());
+        assert!(commit.manifest.vm_state.is_none());
+        assert!(commit.manifest.memory.is_none());
+        assert_eq!(commit.manifest.metadata, metadata);
+
+        // Verify persisted JSON omits vm_state and memory and carries snapshot_kind + metadata.
+        let manifest_json: serde_json::Value = serde_json::from_slice(
+            &fs::read(
+                node1_root
+                    .join("manifests")
+                    .join("sb-db")
+                    .join("live-cp-1.json"),
+            )
+            .expect("read manifest json"),
+        )
+        .expect("parse json");
+        assert_eq!(manifest_json["snapshot_kind"], "disk_only");
+        assert!(manifest_json.get("vm_state").is_none());
+        assert!(manifest_json.get("memory").is_none());
+        assert_eq!(manifest_json["metadata"]["backup_label"], "pg-base-2026-01");
+        assert_eq!(manifest_json["metadata"]["wal_lsn"], "0/16B3748");
+
+        // Publish to remote so cold Node 2 can restore cleanly.
+        let published = store1
+            .publish_checkpoint_remote("sb-db", "live-cp-1")
+            .expect("publish remote");
+        assert!(published.is_disk_only());
+        assert_eq!(published.metadata, metadata);
+
+        // Memory restore on a DiskOnly checkpoint MUST fail closed.
+        let mem_err = store2
+            .prepare_checkpoint_as("sb-db-mem", "sb-db", "live-cp-1")
+            .expect_err("memory prepare must reject disk_only checkpoint");
+        assert!(
+            mem_err.to_string().contains("disk-only"),
+            "unexpected error: {mem_err}"
+        );
+
+        // Cold Node 2 disk-only restore recovers exact point-in-time disk image!
+        let restored = store2
+            .prepare_checkpoint_disk_only("sb-db-fork", "sb-db", "live-cp-1", false)
+            .expect("cold node disk-only restore");
+        assert!(restored.manifest.is_disk_only());
+        assert_eq!(restored.manifest.metadata, metadata);
+        let restored_bytes = fs::read(&restored.writable_rootfs).expect("read restored disk");
+        assert_eq!(restored_bytes, disk);
     }
 }

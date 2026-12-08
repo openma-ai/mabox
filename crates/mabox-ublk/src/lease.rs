@@ -35,12 +35,21 @@ use crate::protocol::{
 #[must_use]
 pub fn compute_graph_digest(manifest: &CheckpointManifest) -> Digest {
     let mut canonical = String::with_capacity(256);
-    let _ = writeln!(
-        canonical,
-        "v1|base:{}:{}",
-        manifest.memory.digest.as_str(),
-        manifest.memory.bytes
-    );
+    if let Some(memory) = manifest.memory.as_ref() {
+        let _ = writeln!(
+            canonical,
+            "v1|base:{}:{}",
+            memory.digest.as_str(),
+            memory.bytes
+        );
+    } else {
+        let _ = writeln!(
+            canonical,
+            "v1|disk_only:{}:{}",
+            manifest.base_layer.digest.as_str(),
+            manifest.base_layer.bytes
+        );
+    }
     if let Some(index) = &manifest.memory_chunk_index {
         let _ = writeln!(
             canonical,
@@ -521,7 +530,10 @@ impl LeaseManager {
             }
         };
         let pin_owner = format!("ublk:{graph_digest}");
-        let mut pin_digests = vec![manifest.memory.digest.clone()];
+        let mut pin_digests = Vec::new();
+        if let Some(memory) = manifest.memory.as_ref() {
+            pin_digests.push(memory.digest.clone());
+        }
         if let Some(idx) = &manifest.memory_chunk_index {
             pin_digests.push(idx.chunked_blob.digest.clone());
         }

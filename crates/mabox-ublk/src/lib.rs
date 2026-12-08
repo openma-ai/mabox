@@ -33,8 +33,9 @@ pub use protocol::{
 };
 pub use rootfs::{
     COW_BLOCK_BYTES, CowBlockDevice, DEFAULT_BASE_CACHE_MAX_BYTES, DEFAULT_BASE_CACHE_PAGE_BYTES,
-    LazyCowRootfsDevice, LazyCowRootfsStats, MountedCowBlockDevice, PosixBaseReadCache,
-    PosixBaseReadCacheStats, UblkCowWritableCloneBackend,
+    DEFAULT_ROOTFS_WORKING_SET_CHUNK_BYTES, LazyCowRootfsDevice, LazyCowRootfsStats,
+    MountedCowBlockDevice, PosixBaseReadCache, PosixBaseReadCacheStats, RootfsWorkingSetRecorder,
+    RootfsWorkingSetTrace, UblkCowWritableCloneBackend,
 };
 pub use server::{UblkMetricsServerHandle, UblkProviderServer, start_metrics_server};
 
@@ -146,6 +147,7 @@ mod tests {
             },
             memory_chunk_index: None,
             memory_layers: Vec::new(),
+            working_set: None,
             created_at_unix_ms: 1_700_000_000_000,
             runtime_compat: None,
         };

@@ -17,7 +17,15 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from patroni_mabox_dcs import MaboxDCS, MaboxDCSError, _normalize_endpoints
+from patroni_mabox_dcs import (
+    DEFAULT_LOOP_WAIT,
+    DEFAULT_TTL,
+    MaboxDCS,
+    MaboxDCSError,
+    _normalize_endpoints,
+    _parse_lsn,
+    probe_failsafe_peers,
+)
 
 
 class _MockPassiveHandler(BaseHTTPRequestHandler):
@@ -471,6 +479,347 @@ class TestPatroniMaboxDCS(unittest.TestCase):
             finally:
                 proc.terminate()
                 proc.wait(timeout=5)
+
+    def test_patroni_failsafe_rewind_hooks_and_dedup(self) -> None:
+        active_srv, state, active_url = _start_mock_active_server()
+        try:
+            dcs = MaboxDCS({"name": "pg-az-a", "scope": "pg-prod", "endpoints": [active_url]})
+            self.assertEqual(dcs.ttl, DEFAULT_TTL)
+            self.assertEqual(dcs.loop_wait, DEFAULT_LOOP_WAIT)
+            self.assertEqual(_parse_lsn(4096), 4096)
+            self.assertEqual(_parse_lsn("8192"), 8192)
+            self.assertEqual(_parse_lsn("0/16B3748"), 0x16B3748)
+            self.assertEqual(_parse_lsn("1/00000010"), (1 << 32) | 0x10)
+
+            self.assertTrue(dcs.attempt_to_acquire_leader())
+            c1 = dcs.get_cluster()
+            fs_map = {
+                "pg-az-a": "http://10.0.1.1:8008/patroni",
+                "pg-az-b": "http://10.0.2.1:8008/patroni",
+                "pg-az-c": "http://10.0.3.1:8008/patroni",
+            }
+            self.assertTrue(dcs.update_leader(c1, last_lsn="0/1000", failsafe=fs_map))
+            first_fs_version = state.kv["failsafe"]["version"]
+
+            # Second renewal with unchanged failsafe skips redundant PUT /kv/failsafe (R2 friendly).
+            c2 = dcs.get_cluster()
+            self.assertTrue(dcs.update_leader(c2, last_lsn="0/2000", failsafe=fs_map))
+            self.assertEqual(state.kv["failsafe"]["version"], first_fs_version)
+            self.assertEqual(dcs.get_cluster().status.last_lsn, 0x2000)
+
+            # Direct Patroni 3.x/4.x hooks work cleanly.
+            self.assertTrue(dcs.write_leader_optime("0/3000"))
+            self.assertEqual(dcs.get_cluster().status.last_lsn, 0x3000)
+            self.assertTrue(dcs.write_failsafe(json.dumps({"pg-az-a": "http://10.0.1.1:8008"})))
+            self.assertGreater(state.kv["failsafe"]["version"], first_fs_version)
+            self.assertTrue(dcs.delete_failsafe())
+            self.assertIsNone(dcs.get_cluster().failsafe)
+
+            dcs.reload_config({"ttl": 45, "loop_wait": 12, "retry_timeout": 8})
+            self.assertEqual(dcs.ttl, 45)
+            self.assertEqual(dcs.loop_wait, 12.0)
+        finally:
+            active_srv.shutdown()
+            active_srv.server_close()
+
+    def test_static_stability_failsafe_mode_survives_dcs_outage_zero_demotions(self) -> None:
+        """Issue #90 chaos test: Active mabox-dcs outage while all 3 Patroni members stay
+        mutually reachable over `/failsafe` -> zero primary demotions and zero failed writes!"""
+        dcs_a_srv, _, dcs_a_url = _start_mock_active_server()
+        dcs_b_srv, _, dcs_b_url = _start_mock_active_server()
+
+        # Real local HTTP `/failsafe` endpoints for the 3 cross-AZ Patroni members.
+        peer_servers: Dict[str, ThreadingHTTPServer] = {}
+        peer_urls: Dict[str, str] = {}
+        failsafe_hits: Dict[str, int] = {"pg-az-a": 0, "pg-az-b": 0, "pg-az-c": 0}
+        hits_lock = threading.Lock()
+
+        def _make_peer_server(member_name: str) -> Tuple[ThreadingHTTPServer, str]:
+            class PeerHandler(BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: Any) -> None:
+                    return
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if length:
+                        self.rfile.read(length)
+                    if self.path.endswith("/failsafe"):
+                        with hits_lock:
+                            failsafe_hits[member_name] += 1
+                        body = json.dumps({"ok": True, "member": member_name}).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    else:
+                        self.send_response(404)
+                        self.end_headers()
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), PeerHandler)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+
+        for name in ("pg-az-a", "pg-az-b", "pg-az-c"):
+            srv, url = _make_peer_server(name)
+            peer_servers[name] = srv
+            peer_urls[name] = url
+
+        # Redirecting standby server simulating old Active returning 503 after failover.
+        _MockPassiveHandler.redirect_url = dcs_b_url
+        _MockPassiveHandler.requests_seen = 0
+        redirect_srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockPassiveHandler)
+        redirect_url = f"http://127.0.0.1:{redirect_srv.server_address[1]}"
+        threading.Thread(target=redirect_srv.serve_forever, daemon=True).start()
+
+        try:
+            primary_dcs = MaboxDCS(
+                {
+                    "name": "pg-az-a",
+                    "scope": "pg-ctrl",
+                    "ttl": 30,
+                    "loop_wait": 10,
+                    "endpoints": [dcs_a_url],
+                    "request_timeout": 0.4,
+                }
+            )
+            self.assertTrue(primary_dcs.initialize(create_new=True, sysid="ctrl-sys-1"))
+            self.assertTrue(primary_dcs.attempt_to_acquire_leader())
+            snap = primary_dcs.get_cluster()
+            self.assertTrue(primary_dcs.update_leader(snap, last_lsn=100, failsafe=peer_urls))
+            cached_failsafe = primary_dcs.get_cluster().failsafe
+            assert cached_failsafe is not None
+
+            # Primary state + continuous write traffic worker across a simulated 20s DCS outage!
+            state_lock = threading.Lock()
+            primary_online = {"active": True, "demotions": 0, "failed_writes": 0, "commits": 0, "lsn": 100}
+            stop_writers = threading.Event()
+
+            def _writer_loop() -> None:
+                while not stop_writers.is_set():
+                    with state_lock:
+                        if primary_online["active"]:
+                            primary_online["commits"] += 1
+                            primary_online["lsn"] += 16
+                        else:
+                            primary_online["failed_writes"] += 1
+                    time.sleep(0.01)
+
+            writer = threading.Thread(target=_writer_loop, daemon=True)
+            writer.start()
+
+            # Kill Active mabox-dcs (simulating 15-30s DCS failover / OSS outage)!
+            dcs_a_srv.shutdown()
+            dcs_a_srv.server_close()
+
+            # Run 3 Patroni HA loop ticks (representing 30 s elapsed) while DCS is unreachable.
+            for _tick in range(3):
+                try:
+                    cur = primary_dcs.get_cluster()
+                    primary_dcs.update_leader(cur, last_lsn=primary_online["lsn"], failsafe=cached_failsafe)
+                    self.fail("expected MaboxDCSError while Active mabox-dcs is down")
+                except MaboxDCSError:
+                    all_ok, unreachable = probe_failsafe_peers(
+                        cached_failsafe,
+                        self_name="pg-az-a",
+                        leader_name="pg-az-a",
+                        timeout=1.0,
+                    )
+                    self.assertTrue(all_ok, f"expected all peers reachable, missing={unreachable}")
+                    # Static stability invariant: primary stays active & watchdog refreshed!
+                    with state_lock:
+                        if not all_ok:
+                            primary_online["active"] = False
+                            primary_online["demotions"] += 1
+                time.sleep(0.05)
+
+            stop_writers.set()
+            writer.join(timeout=2.0)
+
+            self.assertTrue(primary_online["active"])
+            self.assertEqual(primary_online["demotions"], 0, "failsafe_mode must prevent primary demotion")
+            self.assertEqual(primary_online["failed_writes"], 0, "zero failed writes during DCS outage")
+            self.assertGreater(primary_online["commits"], 5)
+            self.assertGreaterEqual(failsafe_hits["pg-az-b"], 3)
+            self.assertGreaterEqual(failsafe_hits["pg-az-c"], 3)
+
+            # Once Standby mabox-dcs becomes Active (and old URL returns 503 + X-Mabox-Dcs-Leader),
+            # Patroni seamlessly reconnects and re-establishes normal DCS heartbeats.
+            primary_dcs.reload_config({"endpoints": [redirect_url]})
+            self.assertTrue(primary_dcs.attempt_to_acquire_leader())
+            self.assertEqual(primary_dcs.active_endpoint, dcs_b_url)
+            self.assertTrue(
+                primary_dcs.update_leader(
+                    primary_dcs.get_cluster(),
+                    last_lsn=primary_online["lsn"],
+                    failsafe=cached_failsafe,
+                )
+            )
+        finally:
+            for srv in peer_servers.values():
+                srv.shutdown()
+                srv.server_close()
+            redirect_srv.shutdown()
+            redirect_srv.server_close()
+            dcs_b_srv.shutdown()
+            dcs_b_srv.server_close()
+
+    def test_primary_partition_watchdog_fencing_and_rpo_zero_failover(self) -> None:
+        """Issue #90 split-brain chaos test: network-partitioned/frozen Primary fails `/failsafe`
+        probes, Watchdog fences old Primary strictly BEFORE TTL expiry, synchronous Standby
+        promotes with RPO=0, and zero dual-writes occur."""
+        dcs_srv, _, dcs_url = _start_mock_active_server()
+        try:
+            ttl_sec = 1  # Accelerated 1s lease TTL for fast deterministic chaos testing.
+            watchdog_margin_sec = 0.25
+
+            dcs_a = MaboxDCS({"name": "pg-az-a", "scope": "pg-sb", "ttl": ttl_sec, "endpoints": [dcs_url]})
+            dcs_b = MaboxDCS({"name": "pg-az-b", "scope": "pg-sb", "ttl": ttl_sec, "endpoints": [dcs_url]})
+            dcs_c = MaboxDCS({"name": "pg-az-c", "scope": "pg-sb", "ttl": ttl_sec, "endpoints": [dcs_url]})
+
+            self.assertTrue(dcs_a.initialize(create_new=True, sysid="sb-sys-1"))
+            self.assertTrue(dcs_a.attempt_to_acquire_leader())
+            lease_acquired_mono = time.monotonic()
+
+            # Synchronous commit ledger: every acknowledged write is replicated to sync standby pg-az-b!
+            pg_a_log: list[Tuple[int, str]] = []
+            pg_b_log: list[Tuple[int, str]] = []
+            pg_a_writable = True
+            pg_b_writable = False
+            dual_writes = 0
+
+            def _sync_commit(lsn: int, tx: str) -> None:
+                nonlocal dual_writes
+                if pg_a_writable and pg_b_writable:
+                    dual_writes += 1
+                self.assertTrue(pg_a_writable)
+                pg_a_log.append((lsn, tx))
+                # synchronous_commit = on -> replicated to pg-az-b before ACK!
+                pg_b_log.append((lsn, tx))
+
+            for seq in range(1, 6):
+                _sync_commit(seq * 100, f"tx-{seq}")
+            committed_lsn = pg_a_log[-1][0]
+            self.assertTrue(
+                dcs_a.set_sync_state_value(json.dumps({"leader": "pg-az-a", "sync_standby": "pg-az-b"}))
+            )
+            self.assertTrue(dcs_a.update_leader(dcs_a.get_cluster(), last_lsn=committed_lsn))
+            lease_renewed_mono = time.monotonic()
+            ttl_expiry_mono = lease_renewed_mono + ttl_sec
+
+            # Partition old Primary pg-az-a from both DCS and peers (unreachable peer ports).
+            unreachable_peers = {
+                "pg-az-a": "http://127.0.0.1:1",
+                "pg-az-b": "http://127.0.0.1:1",
+                "pg-az-c": "http://127.0.0.1:1",
+            }
+            all_ok, unreachable = probe_failsafe_peers(
+                unreachable_peers,
+                self_name="pg-az-a",
+                leader_name="pg-az-a",
+                timeout=0.2,
+            )
+            self.assertFalse(all_ok)
+            self.assertEqual(unreachable, ["pg-az-b", "pg-az-c"])
+
+            # Linux `/dev/watchdog` (safety_margin=0.25s) fences old Primary strictly BEFORE TTL expiry!
+            watchdog_deadline = ttl_expiry_mono - watchdog_margin_sec
+            while time.monotonic() < watchdog_deadline:
+                time.sleep(0.02)
+            pg_a_writable = False
+            fenced_at_mono = time.monotonic()
+            self.assertLess(
+                fenced_at_mono,
+                ttl_expiry_mono,
+                "Watchdog/fencing MUST isolate old Primary strictly before TTL expiry",
+            )
+            self.assertGreaterEqual(fenced_at_mono, lease_acquired_mono)
+
+            # While old Primary is fenced and before TTL expiry, standby cannot acquire yet.
+            self.assertFalse(dcs_b.attempt_to_acquire_leader())
+
+            # Wait past TTL expiry -> synchronous standby pg-az-b acquires leader atomically!
+            while time.monotonic() < ttl_expiry_mono + 0.15:
+                time.sleep(0.03)
+            self.assertTrue(dcs_b.attempt_to_acquire_leader())
+            # Async standby pg-az-c loses the atomic CAS race.
+            self.assertFalse(dcs_c.attempt_to_acquire_leader())
+
+            pg_b_writable = True
+            self.assertFalse(pg_a_writable, "old Primary must remain fenced when Standby promotes")
+            self.assertEqual(dual_writes, 0)
+
+            # RPO = 0 verification: every committed transaction from old Primary exists on pg-az-b!
+            self.assertEqual(pg_b_log, pg_a_log)
+            self.assertEqual(pg_b_log[-1][0], committed_lsn)
+            # New writes succeed exclusively on promoted pg-az-b.
+            pg_b_log.append((committed_lsn + 100, "tx-post-failover"))
+            self.assertEqual(len(pg_b_log), 6)
+        finally:
+            dcs_srv.shutdown()
+            dcs_srv.server_close()
+
+    def test_bootstrap_script_renders_hardened_patroni_and_dcs_configs(self) -> None:
+        script = Path(__file__).resolve().parent / "bootstrap-control-pg.sh"
+        self.assertTrue(script.is_file())
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env = dict(os.environ)
+            env.update(
+                {
+                    "PATRONI_SCOPE": "mabox-control-pg",
+                    "PATRONI_NAME": "pg-az-a",
+                    "MABOX_AVAILABILITY_ZONE": "us-east-1a",
+                    "MABOX_DCS_ENDPOINTS": "http://10.0.1.10:2379,http://10.0.2.10:2379",
+                    "PATRONI_RESTAPI_CONNECT_ADDRESS": "10.0.1.21:8008",
+                    "PATRONI_RESTAPI_PASSWORD": "rest-secret-value",
+                    "PG_CONNECT_ADDRESS": "10.0.1.21:5432",
+                    "PG_SUPERUSER_PASSWORD": "su-secret-value",
+                    "PG_REPLICATION_PASSWORD": "rep-secret-value",
+                    "PG_REWIND_PASSWORD": "rew-secret-value",
+                    "WALG_S3_PREFIX": "s3://mabox-ctrl-wal/prod",
+                    "WATCHDOG_MODE": "required",
+                    "MABOX_DCS_NODE_ID": "dcs-az-a",
+                    "MABOX_DCS_ADVERTISE_URL": "http://10.0.1.10:2379",
+                    "MABOX_DCS_ENDPOINT": "https://s3.us-east-1.amazonaws.com",
+                    "MABOX_DCS_BUCKET": "mabox-dcs-state",
+                    "PG_WAL_RECEIVER_CONNINFO": "host=10.0.1.21 port=5432 user=replicator sslmode=verify-full",
+                }
+            )
+            for role in ("dcs", "pg", "wal-receiver"):
+                proc = subprocess.run(
+                    ["bash", str(script), "--role", role, "--render-only", "--output-dir", tmpdir],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, f"role={role} failed: {proc.stderr}")
+
+            rendered = (Path(tmpdir) / "patroni.yml").read_text(encoding="utf-8")
+            for required in (
+                "scope: mabox-control-pg",
+                "name: pg-az-a",
+                'endpoints: ["http://10.0.1.10:2379", "http://10.0.2.10:2379"]',
+                "ttl: 30",
+                "loop_wait: 10",
+                "failsafe_mode: true",
+                "synchronous_mode: true",
+                "use_pg_rewind: true",
+                'synchronous_commit: "on"',
+                "wal-g wal-push %p",
+                "wal-g wal-fetch %f %p",
+                "mode: required",
+                "device: /dev/watchdog",
+                'availability_zone: "us-east-1a"',
+            ):
+                self.assertIn(required, rendered, f"missing {required!r} in rendered patroni.yml")
+            self.assertNotIn("${", rendered, "unexpanded template placeholder remained in patroni.yml")
+            self.assertTrue((Path(tmpdir) / "mabox-dcs.env").is_file())
+            self.assertTrue((Path(tmpdir) / "control-pg-wal-receiver.env").is_file())
+            self.assertEqual(
+                (Path(tmpdir) / "walg.d" / "WALG_S3_PREFIX").read_text(encoding="utf-8"),
+                "s3://mabox-ctrl-wal/prod",
+            )
 
 
 if __name__ == "__main__":

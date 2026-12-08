@@ -33,14 +33,16 @@ use mabox_proxy::{
 };
 use mabox_storage::{
     ArtifactBackend, BlobRef, CheckpointManifest, CheckpointUploadConfig, CheckpointUploadManager,
-    DEFAULT_MAX_MEMORY_LAYERS, DEFAULT_REMOTE_EAGER_PREFETCH_MIB, DEFAULT_REMOTE_PREFETCH_CHUNKS,
-    Digest, LayerStore, LayerStoreConfig, LazyMemoryStatsSnapshot, MemoryReadKind,
-    MemorySnapshotView, RuntimeCompatFingerprint, StorageError, compute_file_sha256,
-    detect_host_virtualization_tier, disk_delta_stats, format_cas_ref, parse_cas_ref,
+    DEFAULT_MAX_MEMORY_LAYERS, DEFAULT_MEMORY_CHUNK_BYTES, DEFAULT_REMOTE_EAGER_PREFETCH_MIB,
+    DEFAULT_REMOTE_PREFETCH_CHUNKS, Digest, LayerStore, LayerStoreConfig, LazyMemoryStatsSnapshot,
+    MemoryReadKind, MemorySnapshotView, RuntimeCompatFingerprint, StorageError,
+    compute_file_sha256, detect_host_virtualization_tier, disk_delta_stats, format_cas_ref,
+    parse_cas_ref,
 };
 use mabox_uffd::{
-    DEFAULT_PREFETCH_PAGES, PageContent, PageSource, UffdMemoryServer, UffdServerConfig,
-    UffdServerHandle, UffdStatsSnapshot,
+    DEFAULT_PAGE_SIZE, DEFAULT_PREFETCH_PAGES, PageContent, PageSource, UffdMemoryServer,
+    UffdServerConfig, UffdServerHandle, UffdStatsSnapshot, UffdWorkingSetOptions,
+    WorkingSetRecorder, WorkingSetReplayPlan,
 };
 #[cfg(unix)]
 use nix::errno::Errno;
@@ -105,7 +107,9 @@ pub use tap_network::{
     TapAttachment, TapBackendKind, TapNetworkConfig, TapPoolConfig, TapSlotAllocator, TapSlotPool,
     TapSlotPoolStats,
 };
-pub use template_builder::TemplateBuildOutcome;
+pub use template_builder::{
+    TemplateBuildOutcome, WorkingSetCaptureConfig, WorkingSetCaptureReport,
+};
 
 pub use container::{
     ContainerCapabilities, ContainerEngineKind, ContainerRuntime, ContainerRuntimeConfig,
@@ -134,7 +138,7 @@ pub use local::{
 };
 pub use mabox_control::{
     GoldenSnapshotRef as RuntimeGoldenSnapshotRef, ProfileCatalog as RuntimeProfileCatalog,
-    RuntimeProfile as WorkloadRuntimeProfile,
+    RuntimeProfile as WorkloadRuntimeProfile, WorkingSetRef as RuntimeWorkingSetRef,
 };
 pub use mabox_firecracker::HugePagesConfig;
 pub use mabox_firecracker::{BalloonConfig, BalloonUpdate, CpuTemplate as FirecrackerCpuTemplate};
@@ -1473,6 +1477,10 @@ pub struct FirecrackerRuntimeConfig {
     /// Optional `cgroup v2` root directory override (`None` uses `/sys/fs/cgroup`
     /// on Linux; injectable for cross-platform unit tests).
     pub cgroup_v2_root: Option<PathBuf>,
+    /// Optional post-build working-set access capture configuration for Golden
+    /// Snapshot publication (`build_template` / `bake_golden_snapshot`).
+    /// When `None`, no post-build probe restore is run (zero overhead).
+    pub golden_working_set_capture: Option<WorkingSetCaptureConfig>,
 }
 
 /// Semantic host preset (`MABOX_HOST_PRESET`) selecting genuine Pareto frontier
@@ -1771,6 +1779,10 @@ impl fmt::Debug for FirecrackerRuntimeConfig {
             .field("zram_overcommit_enabled", &self.zram_overcommit_enabled)
             .field("zram_pool_disksize_bytes", &self.zram_pool_disksize_bytes)
             .field("cgroup_v2_root", &self.cgroup_v2_root)
+            .field(
+                "golden_working_set_capture",
+                &self.golden_working_set_capture,
+            )
             .finish()
     }
 }
@@ -1826,6 +1838,7 @@ impl FirecrackerRuntimeConfig {
             zram_overcommit_enabled: None,
             zram_pool_disksize_bytes: None,
             cgroup_v2_root: None,
+            golden_working_set_capture: None,
         }
     }
 }
@@ -1845,6 +1858,27 @@ impl PageSource for SnapshotPageSource {
             Ok(MemoryReadKind::Data) => Ok(PageContent::Data),
             Err(error) => Err(io::Error::other(error.to_string())),
         }
+    }
+
+    fn is_range_cached(&self, offset: u64, len: usize) -> bool {
+        self.view.is_range_cached(offset, len)
+    }
+
+    fn try_read_cached_range(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> io::Result<Option<PageContent>> {
+        match self.view.try_read_cached_at(offset, buf) {
+            Ok(Some(MemoryReadKind::Zero)) => Ok(Some(PageContent::Zero)),
+            Ok(Some(MemoryReadKind::Data)) => Ok(Some(PageContent::Data)),
+            Ok(None) => Ok(None),
+            Err(error) => Err(io::Error::other(error.to_string())),
+        }
+    }
+
+    fn is_prefetch_active(&self) -> bool {
+        self.view.is_prefetch_active()
     }
 }
 
@@ -2916,12 +2950,50 @@ impl FirecrackerRuntime {
             })();
 
         let destroy_res = self.destroy(&sandbox_id);
-        let (cold_boot_ready_ms, pause_commit_ms, manifest) = ready_result?;
+        let (cold_boot_ready_ms, pause_commit_ms, mut manifest) = ready_result?;
         destroy_res?;
+
+        let mut working_set_ref = template_builder::build_working_set_ref(&manifest);
+        if let Some(mut capture_cfg) = self.config.golden_working_set_capture.clone()
+            && mabox_uffd::is_supported()
+        {
+            if capture_cfg.probe_cmd.is_none()
+                && let Some((program, args)) = &request.warmup_command
+            {
+                let mut cmd_parts = Vec::with_capacity(1 + args.len());
+                cmd_parts.push(format!("'{}'", program.replace('\'', "'\\''")));
+                for arg in args {
+                    cmd_parts.push(format!("'{}'", arg.replace('\'', "'\\''")));
+                }
+                capture_cfg.probe_cmd = Some(cmd_parts.join(" "));
+            }
+            let mut probe_logs = Vec::new();
+            match self.capture_golden_working_set(
+                &request.sandbox_id,
+                &request.checkpoint_id,
+                &bake_spec,
+                &bake_policy,
+                &TemplateOciMetadata::default(),
+                &capture_cfg,
+                &mut probe_logs,
+            ) {
+                Ok((updated_manifest, report)) => {
+                    manifest = updated_manifest;
+                    working_set_ref = report.working_set_ref;
+                }
+                Err(error) => {
+                    eprintln!(
+                        "mabox golden working-set capture skipped sandbox_id={} checkpoint_id={} error={error}",
+                        request.sandbox_id, request.checkpoint_id
+                    );
+                }
+            }
+        }
 
         let golden_snapshot = GoldenSnapshotRef {
             source_sandbox: request.sandbox_id.clone(),
             checkpoint_id: request.checkpoint_id.clone(),
+            working_set: working_set_ref,
         };
         let mut profile = self
             .config
@@ -3227,13 +3299,48 @@ impl FirecrackerRuntime {
                             GoldenSnapshotRef {
                                 source_sandbox: bake_sandbox_name.clone(),
                                 checkpoint_id: checkpoint_id.clone(),
+                                working_set: None,
                             },
                             compat_id,
                         ))
                     })();
                 let destroy_res = self.destroy(&bake_id);
-                let (baked, compat_id) = run_res?;
+                let (mut baked, compat_id) = run_res?;
                 destroy_res?;
+                if let Some(mut capture_cfg) = self.config.golden_working_set_capture.clone()
+                    && mabox_uffd::is_supported()
+                {
+                    if capture_cfg.probe_cmd.is_none() {
+                        capture_cfg.probe_cmd =
+                            template_builder::extract_probe_cmd_from_steps(&spec.steps);
+                    }
+                    match self.capture_golden_working_set(
+                        &baked.source_sandbox,
+                        &baked.checkpoint_id,
+                        &build_spec,
+                        &build_policy,
+                        &oci_metadata,
+                        &capture_cfg,
+                        &mut logs,
+                    ) {
+                        Ok((_updated, report)) => {
+                            logs.push(format!(
+                                "captured golden working set: memory={} chunks ({} pages, {} packed bytes) rootfs={} chunks ({} packed bytes)",
+                                report.memory_hot_chunks,
+                                report.memory_hot_pages,
+                                report.memory_packed_bytes,
+                                report.rootfs_hot_chunks,
+                                report.rootfs_packed_bytes
+                            ));
+                            baked.working_set = report.working_set_ref;
+                        }
+                        Err(error) => {
+                            logs.push(format!(
+                                "warning: golden working-set capture skipped ({error})"
+                            ));
+                        }
+                    }
+                }
                 golden_snapshot = Some(baked);
                 golden_compat_class_id = Some(compat_id);
                 golden_vcpu_count = Some(spec.vcpu_count);
@@ -3258,6 +3365,87 @@ impl FirecrackerRuntime {
 
         template_builder::cleanup_staging_dir(&staging_dir);
         result
+    }
+
+    /// Runs an ephemeral probe restore against a committed Golden Snapshot with
+    /// UFFD memory and ublk rootfs working-set access recorders enabled, stops
+    /// recording once the probe/`ready_cmd` window completes, packs contiguous
+    /// working-set CAS blobs, and attaches them to the checkpoint manifest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError`] if probe restore, probe execution,
+    /// teardown, or working-set packing fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_golden_working_set(
+        &mut self,
+        source_sandbox: &str,
+        checkpoint_id: &str,
+        spec: &SandboxSpec,
+        policy: &SandboxPolicy,
+        oci_metadata: &TemplateOciMetadata,
+        capture: &WorkingSetCaptureConfig,
+        logs: &mut Vec<String>,
+    ) -> Result<(CheckpointManifest, WorkingSetCaptureReport), FirecrackerRuntimeError> {
+        let safe_src = template_builder::sanitize_template_path_segment(source_sandbox);
+        let probe_name = format!(
+            "wsprobe-{}-{}",
+            &safe_src[..safe_src.len().min(32)],
+            unix_now_ms() % 1_000_000
+        );
+        let probe_id = SandboxId::new(probe_name)
+            .map_err(|err| FirecrackerRuntimeError::Policy(err.to_string()))?;
+        let checkpoint_ref = CheckpointRef::from_source(source_sandbox, checkpoint_id);
+
+        let uffd_recorder = Arc::new(WorkingSetRecorder::new(
+            capture.max_memory_bytes,
+            DEFAULT_MEMORY_CHUNK_BYTES,
+        ));
+        let rootfs_recorder = Arc::new(mabox_ublk::RootfsWorkingSetRecorder::new(
+            capture.max_rootfs_bytes,
+            mabox_ublk::DEFAULT_ROOTFS_WORKING_SET_CHUNK_BYTES,
+        ));
+
+        self.restore_memory_and_disk_with_trace(
+            &probe_id,
+            Some(spec),
+            &checkpoint_ref,
+            policy,
+            RestoreTraceMode::Probe {
+                uffd_recorder: Arc::clone(&uffd_recorder),
+                rootfs_recorder: Arc::clone(&rootfs_recorder),
+            },
+        )?;
+
+        let mut next_req_id = 1_u64;
+        let probe_res = template_builder::run_working_set_probe_on_runtime(
+            self,
+            &probe_id,
+            capture.probe_cmd.as_deref(),
+            oci_metadata,
+            &mut next_req_id,
+            capture.probe_timeout,
+            logs,
+        );
+        uffd_recorder.stop();
+        rootfs_recorder.stop();
+        let destroy_res = self.destroy(&probe_id);
+        probe_res.map_err(FirecrackerRuntimeError::Policy)?;
+        destroy_res?;
+
+        let mem_trace = uffd_recorder.snapshot();
+        let rootfs_trace = rootfs_recorder.snapshot();
+        template_builder::pack_and_attach_golden_working_set(
+            &self.storage,
+            source_sandbox,
+            checkpoint_id,
+            (!mem_trace.chunk_indices.is_empty() || !mem_trace.page_offsets.is_empty())
+                .then_some(&mem_trace),
+            (!rootfs_trace.chunk_indices.is_empty()).then_some(&rootfs_trace),
+            capture.max_memory_bytes,
+            capture.max_rootfs_bytes,
+        )
+        .map_err(FirecrackerRuntimeError::Policy)
     }
 
     /// Removes a template's durable Golden Snapshot manifest so `LayerStore::gc`
@@ -6510,8 +6698,19 @@ impl RuntimeControl for FirecrackerRuntime {
     }
 }
 
+enum RestoreTraceMode {
+    /// Normal runtime restore: zero recording overhead; activates directed
+    /// working-set replay prefetch when a `WorkingSetProfile` is present.
+    Normal,
+    /// Ephemeral post-build probe restore: forces UFFD + optional ublk `CoW`
+    /// recording in first-access order without speculative replay prefetch.
+    Probe {
+        uffd_recorder: Arc<WorkingSetRecorder>,
+        rootfs_recorder: Arc<mabox_ublk::RootfsWorkingSetRecorder>,
+    },
+}
+
 impl FirecrackerRuntime {
-    #[allow(clippy::too_many_lines)]
     fn restore_memory_and_disk_inner(
         &mut self,
         id: &SandboxId,
@@ -6519,6 +6718,32 @@ impl FirecrackerRuntime {
         checkpoint: &CheckpointRef,
         policy: &SandboxPolicy,
     ) -> Result<(), FirecrackerRuntimeError> {
+        self.restore_memory_and_disk_with_trace(
+            id,
+            spec_opt,
+            checkpoint,
+            policy,
+            RestoreTraceMode::Normal,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn restore_memory_and_disk_with_trace(
+        &mut self,
+        id: &SandboxId,
+        spec_opt: Option<&SandboxSpec>,
+        checkpoint: &CheckpointRef,
+        policy: &SandboxPolicy,
+        trace_mode: RestoreTraceMode,
+    ) -> Result<(), FirecrackerRuntimeError> {
+        let is_probe = matches!(trace_mode, RestoreTraceMode::Probe { .. });
+        let (probe_uffd_recorder, probe_rootfs_recorder) = match trace_mode {
+            RestoreTraceMode::Normal => (None, None),
+            RestoreTraceMode::Probe {
+                uffd_recorder,
+                rootfs_recorder,
+            } => (Some(uffd_recorder), Some(rootfs_recorder)),
+        };
         validate_path_component(id.as_str())?;
         if self.sandboxes.contains_key(id) {
             return Err(FirecrackerRuntimeError::AlreadyRunning(id.clone()));
@@ -6583,6 +6808,13 @@ impl FirecrackerRuntime {
         {
             (Some(lazy_rootfs), _) => Some(
                 mabox_ublk::LazyCowRootfsDevice::new(lazy_rootfs, sandbox_dir.join("cow.overlay"))
+                    .map(|dev| {
+                        if let Some(rec) = &probe_rootfs_recorder {
+                            dev.with_working_set_recorder(Arc::clone(rec))
+                        } else {
+                            dev
+                        }
+                    })
                     .map_err(|e| format!("create lazy cow.overlay: {e}")),
             ),
             (None, Some((_base_ref, local_base_path))) => Some(
@@ -6590,6 +6822,13 @@ impl FirecrackerRuntime {
                     &local_base_path,
                     sandbox_dir.join("cow.overlay"),
                 )
+                .map(|dev| {
+                    if let Some(rec) = &probe_rootfs_recorder {
+                        dev.with_working_set_recorder(Arc::clone(rec))
+                    } else {
+                        dev
+                    }
+                })
                 .map_err(|e| format!("create local cow.overlay: {e}")),
             ),
             (None, None) => None,
@@ -6706,11 +6945,12 @@ impl FirecrackerRuntime {
 
         let memory_materialization_started_at = Instant::now();
         let lazy_memory_ready = probe_lazy_memory_capabilities().lazy_restore_ready();
-        if let Some(socket_path) = self
-            .config
-            .lazy_memory_socket
-            .clone()
-            .filter(|_| lazy_memory_ready)
+        if !is_probe
+            && let Some(socket_path) = self
+                .config
+                .lazy_memory_socket
+                .clone()
+                .filter(|_| lazy_memory_ready)
             && let Some(prepared_ref) = remaining_prepared.as_ref()
         {
             let provider =
@@ -6752,14 +6992,15 @@ impl FirecrackerRuntime {
         // through to `resolve_prepared_full_memory_readonly` (`MemoryBackendType::File`,
         // `O_RDONLY + MAP_PRIVATE`) so the kernel performs lazy demand paging and
         // shares read-only page-cache frames across concurrent forks.
-        let use_shared_local_file = remaining_prepared.as_ref().is_some_and(|prepared_ref| {
-            should_use_shared_local_memory_file(
-                self.config.prefer_shared_local_memory,
-                &prepared_ref.manifest,
-                self.storage
-                    .has_local_blob(&prepared_ref.manifest.memory.digest),
-            )
-        });
+        let use_shared_local_file = !is_probe
+            && remaining_prepared.as_ref().is_some_and(|prepared_ref| {
+                should_use_shared_local_memory_file(
+                    self.config.prefer_shared_local_memory,
+                    &prepared_ref.manifest,
+                    self.storage
+                        .has_local_blob(&prepared_ref.manifest.memory.digest),
+                )
+            });
         if use_shared_local_file {
             eprintln!(
                 "mabox shared_local_memory active sandbox_id={} checkpoint_id={} backend=file_map_private",
@@ -6770,7 +7011,7 @@ impl FirecrackerRuntime {
 
         if let Some(prepared_ref) = remaining_prepared.as_ref()
             && !use_shared_local_file
-            && settings.prefer_uffd
+            && (is_probe || settings.prefer_uffd)
             && mabox_uffd::is_supported()
         {
             let view = match self
@@ -6788,28 +7029,60 @@ impl FirecrackerRuntime {
             };
             let uffd_socket = sandbox_dir.join("uffd.sock");
             let uffd_config = UffdServerConfig {
-                prefetch_pages: self.config.uffd_prefetch_pages,
+                // Capture exact demand-faulted pages during probe recording.
+                prefetch_pages: if is_probe {
+                    1
+                } else {
+                    self.config.uffd_prefetch_pages
+                },
                 ..UffdServerConfig::default()
+            };
+            let replay_plan = if is_probe {
+                None
+            } else {
+                prepared_ref
+                    .manifest
+                    .effective_memory_working_set()
+                    .map(|ws| {
+                        WorkingSetReplayPlan::from_chunks_and_pages(
+                            ws.chunk_bytes,
+                            &ws.hot_chunk_indices,
+                            &ws.hot_page_offsets,
+                            DEFAULT_PAGE_SIZE,
+                        )
+                    })
+                    .filter(|plan| !plan.is_empty())
+            };
+            let working_set_chunks = prepared_ref
+                .manifest
+                .effective_memory_working_set()
+                .map_or(0, mabox_storage::WorkingSetProfile::hot_chunk_count);
+            let working_set_options = UffdWorkingSetOptions {
+                recorder: probe_uffd_recorder,
+                replay_plan,
             };
             let layer_count = view.layer_count();
             let extent_count = view.extent_count();
             let is_lazy_remote = view.is_lazy_remote();
             let view_for_stats = view.clone();
-            match UffdMemoryServer::spawn(
+            match UffdMemoryServer::spawn_with_options(
                 &uffd_socket,
                 Arc::new(SnapshotPageSource { view }),
                 uffd_config,
+                working_set_options,
             ) {
                 Ok(handle) => {
                     eprintln!(
-                        "mabox uffd active sandbox_id={} checkpoint_id={} socket={} layers={} extents={} prefetch_pages={} lazy_remote={}",
+                        "mabox uffd active sandbox_id={} checkpoint_id={} socket={} layers={} extents={} prefetch_pages={} lazy_remote={} working_set_chunks={} probe={}",
                         id.as_str(),
                         checkpoint.id.as_str(),
                         handle.socket_path().display(),
                         layer_count,
                         extent_count,
                         uffd_config.clamped_prefetch_pages(),
-                        is_lazy_remote
+                        is_lazy_remote,
+                        working_set_chunks,
+                        is_probe
                     );
                     memory_backend_path = Some(handle.socket_path().to_path_buf());
                     memory_backend_type = MemoryBackendType::Uffd;
@@ -7292,11 +7565,14 @@ fn emit_lazy_memory_stats(
 fn emit_uffd_stats(sandbox_id: &str, phase: &str, stats: UffdStatsSnapshot) {
     if std::env::var_os("MABOX_CHECKPOINT_TIMING").is_some() {
         eprintln!(
-            "mabox_uffd_stats sandbox_id={sandbox_id} phase={phase} faults_total={} pages_copied={} pages_zeroed={} prefetch_pages={} remove_events={} already_mapped={} errors={}",
+            "mabox_uffd_stats sandbox_id={sandbox_id} phase={phase} faults_total={} pages_copied={} pages_zeroed={} prefetch_pages={} replay_pages_copied={} replay_pages_zeroed={} replay_preemptions={} remove_events={} already_mapped={} errors={}",
             stats.faults_total,
             stats.pages_copied,
             stats.pages_zeroed,
             stats.prefetch_pages,
+            stats.replay_pages_copied,
+            stats.replay_pages_zeroed,
+            stats.replay_preemptions,
             stats.remove_events,
             stats.already_mapped,
             stats.errors
@@ -9755,6 +10031,7 @@ mod tests {
             memory: blob,
             memory_chunk_index: None,
             memory_layers: Vec::new(),
+            working_set: None,
             runtime_compat: None,
             created_at_unix_ms: 1,
         };
@@ -9806,6 +10083,7 @@ mod tests {
             memory: blob,
             memory_chunk_index: None,
             memory_layers: Vec::new(),
+            working_set: None,
             runtime_compat: None,
             created_at_unix_ms: 1,
         };
@@ -11466,6 +11744,7 @@ mod tests {
             memory: blob.clone(),
             memory_chunk_index: None,
             memory_layers: Vec::new(),
+            working_set: None,
             runtime_compat: None,
         };
 
@@ -11731,6 +12010,7 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         let golden = mabox_control::GoldenSnapshotRef {
             source_sandbox: "tmpl-sized-v1".to_owned(),
             checkpoint_id: "golden-v1".to_owned(),
+            working_set: None,
         };
         assert!(runtime.golden_snapshot_satisfies_disk_mib(&golden, 1));
         assert!(runtime.golden_snapshot_satisfies_disk_mib(&golden, 2));
@@ -11739,6 +12019,7 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
             &mabox_control::GoldenSnapshotRef {
                 source_sandbox: "missing".to_owned(),
                 checkpoint_id: "v1".to_owned(),
+                working_set: None,
             },
             1
         ));
@@ -12388,6 +12669,7 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
         let golden = mabox_control::GoldenSnapshotRef {
             source_sandbox: "sb-tap".to_owned(),
             checkpoint_id: "cp-tap".to_owned(),
+            working_set: None,
         };
         let matching_spec = SandboxSpec {
             image_ref: base_rootfs.display().to_string(),

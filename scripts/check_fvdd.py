@@ -350,6 +350,7 @@ def check_production_delegation(errors: list[str]) -> int:
         ("crates/mabox-ublk/src/linux_ublk.rs", "UblkDeviceLifecycle"),
         ("crates/mabox-uffd/src/lib.rs", "UffdFaultFsm::step"),
         ("crates/mabox-uffd/src/lib.rs", "evaluate_partial_op_pages"),
+        ("crates/mabox-uffd/src/lib.rs", "evaluate_uffd_replay_schedule"),
         ("crates/mabox-workspace/src/patch.rs", "PatchHunkFsm::transition"),
         ("crates/mabox-workspace/src/engine.rs", "resolve_worktree_rollback_target"),
         ("crates/mabox-workspace/src/engine.rs", "evaluate_merge_apply_outcome"),
@@ -397,6 +398,10 @@ def check_production_delegation(errors: list[str]) -> int:
         ("crates/mabox-dcs/src/coordinator.rs", "DcsTakeoverFsm::transition"),
         ("crates/mabox-dcs/src/coordinator.rs", "evaluate_standby_takeover"),
         ("crates/mabox-dcs/src/coordinator.rs", "compute_local_lease_deadline_ms"),
+        ("crates/mabox-control/src/lib.rs", "evaluate_anti_affinity_candidate"),
+        ("crates/mabox-control/src/lsm_store.rs", "evaluate_anti_affinity_candidate"),
+        ("crates/mabox-control/src/normalized_ops.rs", "evaluate_anti_affinity_candidate"),
+        ("crates/mabox-control/src/postgres_ha.rs", "PgPromotionFsm::transition"),
     )
     for rel_path, token in expected_refs:
         full = ROOT / rel_path

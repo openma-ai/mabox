@@ -1013,6 +1013,8 @@ struct NodePollRequest {
     #[serde(default)]
     trusted_tenant_scope: Option<String>,
     #[serde(default)]
+    host_zram: Option<crate::HostZramStatus>,
+    #[serde(default)]
     reattach_mode: Option<String>,
     #[serde(default)]
     reattached_sandboxes: Vec<ReattachedSandboxWire>,
@@ -1062,6 +1064,7 @@ impl NodePollRequest {
             gpu_vram_mib: self.gpu_vram_mib,
             cuda_driver_version: self.cuda_driver_version.clone(),
             trusted_tenant_scope: self.trusted_tenant_scope.clone(),
+            host_zram: self.host_zram.clone(),
         }
     }
 }
@@ -2784,6 +2787,7 @@ pub struct TypedNodePoll {
     pub gpu_vram_mib: u32,
     pub cuda_driver_version: Option<String>,
     pub trusted_tenant_scope: Option<String>,
+    pub host_zram: Option<crate::HostZramStatus>,
     pub reattach_mode: Option<String>,
     pub reattached_sandboxes: Vec<crate::ReattachedSandbox>,
     pub preserved_sandboxes: Vec<String>,
@@ -3111,6 +3115,7 @@ impl ControlServer {
             gpu_vram_mib: req.gpu_vram_mib,
             cuda_driver_version: req.cuda_driver_version,
             trusted_tenant_scope: req.trusted_tenant_scope,
+            host_zram: req.host_zram,
             reattach_mode: req.reattach_mode,
             reattached_sandboxes: req
                 .reattached_sandboxes
@@ -9680,6 +9685,7 @@ fn persisted_node_to_metrics(node: &crate::PersistedNode) -> NodeHeartbeatMetric
         gpu_vram_mib: node.gpu_vram_mib,
         cuda_driver_version: node.cuda_driver_version.clone(),
         trusted_tenant_scope: node.trusted_tenant_scope.clone(),
+        host_zram: node.host_zram.clone(),
     }
 }
 
@@ -12799,6 +12805,7 @@ async fn record_builder_template_affinity_async(
         gpu_vram_mib: existing.gpu_vram_mib,
         cuda_driver_version: existing.cuda_driver_version.clone(),
         trusted_tenant_scope: existing.trusted_tenant_scope.clone(),
+        host_zram: existing.host_zram.clone(),
     };
     let ts = existing
         .last_heartbeat_unix_ms

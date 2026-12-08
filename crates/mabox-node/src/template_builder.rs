@@ -16,6 +16,7 @@ use mabox_control::{
     TemplateOciMetadata, TemplateSpec, WorkingSetRef,
 };
 use mabox_core::SandboxId;
+use mabox_core::fsm::node::GpuCheckpointCompatSpec;
 use mabox_oci::{
     BuiltOciRootfs, Ext4PackOptions, GUEST_INIT_PATH, OciBuildRequest, OciImageConfig, OciPlatform,
     RegistryAuth, base64_decode, build_rootfs_from_oci, compute_step_cache_key,
@@ -25,7 +26,7 @@ use mabox_storage::{
     LayerStore, WorkingSetProfile,
 };
 
-use crate::{ExecRequest, RuntimeControl};
+use crate::{CheckpointRef, ExecRequest, RuntimeControl};
 
 const BUILD_READY_TIMEOUT: Duration = Duration::from_secs(45);
 const DEFAULT_STEP_TIMEOUT_MS: u64 = 600_000;
@@ -234,6 +235,7 @@ pub struct TemplateBuildOutcome {
     pub golden_vcpu_count: Option<u8>,
     pub golden_memory_mib: Option<u32>,
     pub golden_tap_enabled: Option<bool>,
+    pub golden_gpu_compat: Option<GpuCheckpointCompatSpec>,
     pub init_path: Option<String>,
     pub oci_metadata: TemplateOciMetadata,
     pub cache_key: Option<String>,
@@ -375,6 +377,7 @@ pub fn build_isolated_build_policy_for_host(
         pool: spec.pool.clone(),
         network,
         template_init_path: init_path,
+        gpu_count: spec.gpu_count,
         ..SandboxPolicy::default()
     }
 }
@@ -692,6 +695,43 @@ where
     Ok(())
 }
 
+/// Captures a Golden Snapshot (including live GPU VRAM state via
+/// `cuda-checkpoint` on L2 gVisor `--nvproxy` runtimes) immediately after build
+/// steps and `ready_cmd` complete so subsequent Serverless GPU replicas restore
+/// in seconds (#93).
+///
+/// # Errors
+///
+/// Returns an error string if pausing or checkpointing the warmed sandbox fails.
+pub fn bake_golden_snapshot_on_runtime<R>(
+    runtime: &mut R,
+    sandbox_id: &SandboxId,
+    checkpoint_id: &str,
+    logs: &mut Vec<String>,
+) -> Result<GoldenSnapshotRef, String>
+where
+    R: RuntimeControl,
+    R::Error: std::fmt::Display,
+{
+    runtime
+        .pause(sandbox_id)
+        .map_err(|err| format!("golden snapshot pause failed: {err}"))?;
+    let cp_ref = CheckpointRef::new(checkpoint_id.to_owned());
+    if let Err(err) = runtime.snapshot(sandbox_id, &cp_ref) {
+        let _ = runtime.resume(sandbox_id);
+        return Err(format!("golden snapshot capture failed: {err}"));
+    }
+    logs.push(format!(
+        "committed Golden Snapshot {}/{checkpoint_id}",
+        sandbox_id.as_str()
+    ));
+    Ok(GoldenSnapshotRef {
+        source_sandbox: sandbox_id.as_str().to_owned(),
+        checkpoint_id: checkpoint_id.to_owned(),
+        working_set: None,
+    })
+}
+
 /// Removes a temporary build staging directory best-effort.
 pub fn cleanup_staging_dir(dir: &Path) {
     let _ = fs::remove_dir_all(dir);
@@ -729,6 +769,7 @@ mod tests {
             harness: None,
             auto_prewarm: false,
             prewarm_replicas: None,
+            gpu_count: 0,
         };
         let airgapped = build_isolated_build_policy(&spec, Some("/sbin/mabox-init".to_owned()));
         assert_eq!(airgapped.network.default_egress, NetworkAction::Deny);

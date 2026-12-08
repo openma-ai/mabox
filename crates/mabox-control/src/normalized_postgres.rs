@@ -2619,7 +2619,7 @@ impl NormalizedPostgresStore {
                         agent_version, supported_compat_classes, lifecycle_state, drain_reason, \
                         drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, isolation_classes, capabilities, \
                         capacity_cpu_millicores, capacity_gpus, gpu_model, gpu_vram_mib, \
-                        cuda_driver_version, trusted_tenant_scope \
+                        cuda_driver_version, trusted_tenant_scope, availability_zone, node_role, host_zram \
                  FROM mabox_nodes ORDER BY insert_order ASC",
                 &[],
             )
@@ -2630,6 +2630,52 @@ impl NormalizedPostgresStore {
             nodes.push(decode_node(nr)?);
         }
         crate::build_exchange_ranges_response(&exchange.0, &nodes, query)
+    }
+
+    /// Returns healthy same-pool, same-AZ Tier-2 `CacheOnly` nodes from
+    /// PostgreSQL for worker heartbeat discovery (Issue #85 Phase 2).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on DB query failure.
+    pub async fn list_healthy_cache_nodes_async(
+        &self,
+        pool: &str,
+        requester_az: Option<&str>,
+        exclude_node_id: Option<&str>,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+    ) -> Result<Vec<crate::CacheNodeInfo>, StoreError> {
+        let client = self.get_client().await?;
+        let target_pool = crate::normalize_pool_id(pool);
+        let rows = client
+            .query(
+                "SELECT node_id, last_heartbeat_unix_ms, capacity_cpu, capacity_memory_mib, \
+                        physical_cpu, physical_memory_mib, host_memory_used_pct, host_cpu_used_pct, \
+                        preempting, pool, active_ingress_sandboxes, cached_artifacts, release_id, \
+                        agent_version, supported_compat_classes, lifecycle_state, drain_reason, \
+                        drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, isolation_classes, capabilities, \
+                        capacity_cpu_millicores, capacity_gpus, gpu_model, gpu_vram_mib, \
+                        cuda_driver_version, trusted_tenant_scope, availability_zone, node_role, host_zram \
+                 FROM mabox_nodes \
+                 WHERE pool = $1 AND node_role = 'cache_only' \
+                 ORDER BY node_id ASC",
+                &[&target_pool],
+            )
+            .await
+            .map_err(backend_err)?;
+        let mut nodes = Vec::with_capacity(rows.len());
+        for row in &rows {
+            nodes.push(decode_node(row)?);
+        }
+        Ok(crate::collect_healthy_cache_nodes(
+            &nodes,
+            target_pool,
+            requester_az,
+            exclude_node_id,
+            now_unix_ms,
+            max_heartbeat_age_ms,
+        ))
     }
 
     /// Drops an exchange by `(tenant, exchange_id)` in PostgreSQL.
@@ -2947,6 +2993,21 @@ impl NormalizedPostgresStore {
         let client = self.get_client().await?;
         normalized_ops::op_renew_lease(&client, key, expected_revision, extension_ms, now_unix_ms)
             .await
+    }
+
+    /// Async lock-free durable update of a sandbox's [`crate::NetworkPolicy`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on invalid policy, missing/terminal sandbox, or SQL error.
+    pub async fn update_sandbox_network_policy_async(
+        &self,
+        key: &SandboxKey,
+        network: &crate::NetworkPolicy,
+        now_unix_ms: u64,
+    ) -> Result<SandboxRecord, ControlError> {
+        let client = self.get_client().await?;
+        normalized_ops::op_update_sandbox_network_policy(&client, key, network, now_unix_ms).await
     }
 
     /// Async lock-free `fork`.
@@ -5002,7 +5063,7 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
                 agent_version, supported_compat_classes, lifecycle_state, drain_reason, \
                 drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, isolation_classes, capabilities, \
                 capacity_cpu_millicores, capacity_gpus, gpu_model, gpu_vram_mib, \
-                cuda_driver_version, trusted_tenant_scope, host_zram \
+                cuda_driver_version, trusted_tenant_scope, availability_zone, node_role, host_zram \
          FROM mabox_nodes ORDER BY insert_order ASC",
         decode_node,
     )
@@ -5542,6 +5603,8 @@ async fn apply_node_delta(
             u64_to_i64(node.capacity_cpu_millicores, "node.capacity_cpu_millicores")?;
         let capacity_gpus = i32::try_from(node.capacity_gpus).unwrap_or(i32::MAX);
         let gpu_vram_mib = i32::try_from(node.gpu_vram_mib).unwrap_or(i32::MAX);
+        let availability_zone = crate::normalize_availability_zone(node.availability_zone.clone());
+        let node_role = node.role.as_str();
         let host_zram = node.host_zram.as_ref().map(Json);
         let insert_order = usize_to_i64(order, "node.insert_order")?;
         let stmt = tx
@@ -5553,8 +5616,9 @@ async fn apply_node_delta(
                      cached_artifacts, release_id, agent_version, supported_compat_classes, lifecycle_state, \
                      drain_reason, drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, \
                      isolation_classes, capabilities, capacity_cpu_millicores, capacity_gpus, \
-                     gpu_model, gpu_vram_mib, cuda_driver_version, trusted_tenant_scope, host_zram, insert_order\
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30) \
+                     gpu_model, gpu_vram_mib, cuda_driver_version, trusted_tenant_scope, \
+                     availability_zone, node_role, host_zram, insert_order\
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32) \
                  ON CONFLICT (node_id) DO UPDATE SET \
                      last_heartbeat_unix_ms = EXCLUDED.last_heartbeat_unix_ms, \
                      capacity_cpu = EXCLUDED.capacity_cpu, \
@@ -5583,6 +5647,8 @@ async fn apply_node_delta(
                      gpu_vram_mib = EXCLUDED.gpu_vram_mib, \
                      cuda_driver_version = EXCLUDED.cuda_driver_version, \
                      trusted_tenant_scope = EXCLUDED.trusted_tenant_scope, \
+                     availability_zone = EXCLUDED.availability_zone, \
+                     node_role = EXCLUDED.node_role, \
                      host_zram = EXCLUDED.host_zram, \
                      insert_order = EXCLUDED.insert_order",
             )
@@ -5619,6 +5685,8 @@ async fn apply_node_delta(
                 &gpu_vram_mib,
                 &node.cuda_driver_version,
                 &node.trusted_tenant_scope,
+                &availability_zone,
+                &node_role,
                 &host_zram,
                 &insert_order,
             ],
@@ -5959,9 +6027,18 @@ fn decode_node(row: &Row) -> Result<PersistedNode, StoreError> {
             .unwrap_or(0),
         cuda_driver_version: row.try_get(26).map_err(backend_err)?,
         trusted_tenant_scope: row.try_get(27).map_err(backend_err)?,
+        availability_zone: crate::normalize_availability_zone(
+            row.try_get::<_, Option<String>>(28).ok().flatten(),
+        ),
+        role: row
+            .try_get::<_, String>(29)
+            .ok()
+            .and_then(|raw| crate::NodeRole::parse(&raw).ok())
+            .unwrap_or(crate::NodeRole::Compute),
         host_zram: row
-            .try_get::<_, Option<Json<crate::HostZramStatus>>>(28)
-            .map_err(backend_err)?
+            .try_get::<_, Option<Json<crate::HostZramStatus>>>(30)
+            .ok()
+            .flatten()
             .map(|v| v.0),
     })
 }

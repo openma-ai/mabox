@@ -86,6 +86,8 @@ impl ControlTransport for InProcessTransport {
                 host_zram: request.host_zram,
                 preempting: request.preempting,
                 pool: request.pool,
+                availability_zone: request.availability_zone,
+                role: request.role,
                 active_ingress_sandboxes: request.active_ingress_sandboxes,
                 recent_activity_sandboxes: request.recent_activity_sandboxes,
                 cached_artifacts: request.cached_artifacts,
@@ -118,6 +120,7 @@ impl ControlTransport for InProcessTransport {
             exec_signals: out.exec_signals,
             data_rpcs: out.data_rpcs,
             artifact_prewarms: out.artifact_prewarms,
+            cache_nodes: out.cache_nodes,
         })
     }
 
@@ -340,6 +343,7 @@ impl TestWorker {
                 max_concurrent_transfers: 16,
                 max_bandwidth_bytes_per_sec: None,
                 io_timeout: Duration::from_secs(5),
+                ..PeerServerConfig::default()
             },
         )
         .expect("start peer server");
@@ -358,6 +362,8 @@ impl TestWorker {
         let config = ShardedWorkerConfig {
             node_id: node_id.to_owned(),
             pool: DEFAULT_POOL_ID.to_owned(),
+            availability_zone: None,
+            role: mabox_control::NodeRole::Compute,
             physical_cpu: cpu,
             overcommit: OvercommitConfig::default(),
             explicit_cpu: Some(cpu),
@@ -405,6 +411,8 @@ impl TestWorker {
             cuda_driver_version: None,
             trusted_tenant_scope: None,
             dormant_handler: None,
+            vfs_manager: None,
+            peer_client_config: None,
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = oneshot::channel();

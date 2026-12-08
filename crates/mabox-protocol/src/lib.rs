@@ -2,12 +2,17 @@
 
 pub mod acp;
 pub mod exchange;
+pub mod peer;
 
 pub use exchange::{
     CommitBarrierRequest, CreateExchangeRequest, DEFAULT_EXCHANGE_POOL, ExchangeDurabilityMode,
     ExchangePackItem, ExchangePackPartition, ExchangePackRecord, ExchangePartitionRangeEntry,
     ExchangePartitionScheme, ExchangeRangeEntry, ExchangeRangeQuery, ExchangeRangesResponse,
     ExchangeRecord, SealPackRequest,
+};
+pub use peer::{
+    CacheNodeInfo, NodeRole, availability_zones_compatible_for_peer_cache,
+    normalize_availability_zone,
 };
 
 use std::collections::BTreeMap;

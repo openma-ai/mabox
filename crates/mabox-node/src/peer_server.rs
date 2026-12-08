@@ -13,16 +13,19 @@
 //! global outbound bandwidth pacing ensure peer transfers never starve live
 //! sandboxes on the serving host.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use mabox_control::constant_time_eq;
 use mabox_storage::{Digest, LayerStore, StorageError};
+use mabox_vfs::TenantReadCache;
 
 /// Default maximum concurrent peer artifact transfers per worker node.
 pub const DEFAULT_PEER_MAX_CONCURRENCY: usize = 16;
@@ -33,6 +36,7 @@ const MAX_REQUEST_HEADERS: usize = 64;
 
 /// Configuration for the node-local read-only Peer CAS HTTP/HTTPS server.
 #[derive(Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct PeerServerConfig {
     /// Socket address to bind (e.g. `"0.0.0.0:9201"` or `"127.0.0.1:0"`).
     pub listen_addr: String,
@@ -45,6 +49,18 @@ pub struct PeerServerConfig {
     pub tls_client_auth_required: bool,
     /// Explicitly allow unauthenticated requests (intended only for local dev/tests).
     pub allow_insecure_no_auth: bool,
+    /// When `true` (ONLY enabled on dedicated Tier-2 `NodeRole::CacheOnly` nodes),
+    /// cache misses on `GET /v1/peer/blobs/{digest}` and
+    /// `GET /v1/peer/manifests/{sandbox}/{checkpoint}` trigger a singleflight-coalesced
+    /// upstream fetch from the configured object store and cache the result on `NVMe`.
+    ///
+    /// Strictly `false` by default on compute worker nodes to prevent fetch
+    /// amplification on live sandbox hosts (Issue #85 Phase 1).
+    pub allow_upstream_fetch: bool,
+    /// Optional node-local [`TenantReadCache`] exposing locally cached immutable
+    /// VFS chunks by their full tenant-scoped SHA-256 [`mabox_vfs::TenantChunkKey::digest_hex`]
+    /// for same-AZ peer read acceleration (Issue #85).
+    pub vfs_read_cache: Option<Arc<TenantReadCache>>,
     /// Maximum concurrent in-flight blob/manifest transfers before returning `429`.
     pub max_concurrent_transfers: usize,
     /// Optional global outbound bandwidth ceiling across all peer transfers (bytes/sec).
@@ -61,6 +77,8 @@ impl Default for PeerServerConfig {
             tls_server_config: None,
             tls_client_auth_required: false,
             allow_insecure_no_auth: false,
+            allow_upstream_fetch: false,
+            vfs_read_cache: None,
             max_concurrent_transfers: DEFAULT_PEER_MAX_CONCURRENCY,
             max_bandwidth_bytes_per_sec: None,
             io_timeout: DEFAULT_PEER_IO_TIMEOUT,
@@ -79,6 +97,9 @@ pub struct PeerServerMetricsSnapshot {
     pub auth_rejected: u64,
     pub throttled_429: u64,
     pub active_transfers: usize,
+    pub upstream_fetches: u64,
+    pub upstream_coalesced_waits: u64,
+    pub range_cache_hits: u64,
 }
 
 /// Lock-free runtime counters for the Peer CAS server.
@@ -92,6 +113,9 @@ pub struct PeerServerMetrics {
     auth_rejected: AtomicU64,
     throttled_429: AtomicU64,
     active_transfers: AtomicUsize,
+    upstream_fetches: AtomicU64,
+    upstream_coalesced_waits: AtomicU64,
+    range_cache_hits: AtomicU64,
 }
 
 impl PeerServerMetrics {
@@ -107,6 +131,9 @@ impl PeerServerMetrics {
             auth_rejected: self.auth_rejected.load(Ordering::Relaxed),
             throttled_429: self.throttled_429.load(Ordering::Relaxed),
             active_transfers: self.active_transfers.load(Ordering::Relaxed),
+            upstream_fetches: self.upstream_fetches.load(Ordering::Relaxed),
+            upstream_coalesced_waits: self.upstream_coalesced_waits.load(Ordering::Relaxed),
+            range_cache_hits: self.range_cache_hits.load(Ordering::Relaxed),
         }
     }
 }
@@ -161,16 +188,115 @@ impl Drop for PeerArtifactServerHandle {
     }
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum UpstreamFetchKey {
+    FullBlob(Digest),
+    BlobRange {
+        digest: Digest,
+        start: u64,
+        end_inclusive: u64,
+    },
+    Manifest {
+        sandbox_id: String,
+        checkpoint_id: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+enum UpstreamFetchOutcome {
+    BlobPath(PathBuf),
+    RangeBytes(Vec<u8>),
+    ManifestBytes(Vec<u8>),
+    NotFound,
+    Failed,
+}
+
+struct InFlightUpstreamSlot {
+    outcome: Mutex<Option<UpstreamFetchOutcome>>,
+    cv: Condvar,
+}
+
+impl InFlightUpstreamSlot {
+    fn new() -> Self {
+        Self {
+            outcome: Mutex::new(None),
+            cv: Condvar::new(),
+        }
+    }
+}
+
+struct UpstreamLeaderGuard<'a> {
+    table: &'a Mutex<HashMap<UpstreamFetchKey, Arc<InFlightUpstreamSlot>>>,
+    key: UpstreamFetchKey,
+    slot: Arc<InFlightUpstreamSlot>,
+    fsm: mabox_core::fsm::checkpoint::InFlightFetchPhase,
+    outcome: Option<UpstreamFetchOutcome>,
+}
+
+impl UpstreamLeaderGuard<'_> {
+    fn set_ready(&mut self, outcome: UpstreamFetchOutcome) {
+        let (next, _) = mabox_core::fsm::checkpoint::InFlightFetchFsm::transition(
+            self.fsm,
+            mabox_core::fsm::checkpoint::InFlightFetchEvent::SetReady,
+        );
+        self.fsm = next;
+        self.outcome = Some(outcome);
+    }
+}
+
+impl Drop for UpstreamLeaderGuard<'_> {
+    fn drop(&mut self) {
+        let (next, effect) = mabox_core::fsm::checkpoint::InFlightFetchFsm::transition(
+            self.fsm,
+            mabox_core::fsm::checkpoint::InFlightFetchEvent::DropLeader,
+        );
+        self.fsm = next;
+        let Some(effect) = effect else {
+            return;
+        };
+        {
+            let mut map = self
+                .table
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if map
+                .get(&self.key)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.slot))
+            {
+                map.remove(&self.key);
+            }
+        }
+        let published = match effect {
+            mabox_core::fsm::checkpoint::InFlightFetchEffect::RemoveAndPublishReady => {
+                self.outcome.take().unwrap_or(UpstreamFetchOutcome::Failed)
+            }
+            mabox_core::fsm::checkpoint::InFlightFetchEffect::RemoveAndPublishFailed => {
+                UpstreamFetchOutcome::Failed
+            }
+        };
+        let mut guard = self
+            .slot
+            .outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(published);
+        self.slot.cv.notify_all();
+    }
+}
+
 struct SharedPeerServerState {
     storage: Arc<LayerStore>,
+    vfs_read_cache: Option<Arc<TenantReadCache>>,
     auth_token: Option<String>,
     tls_server_config: Option<Arc<rustls::ServerConfig>>,
     tls_client_auth_required: bool,
     allow_insecure_no_auth: bool,
+    allow_upstream_fetch: bool,
     max_concurrent_transfers: usize,
     io_timeout: Duration,
     bandwidth_limiter: Option<BandwidthLimiter>,
     metrics: Arc<PeerServerMetrics>,
+    in_flight_upstream: Mutex<HashMap<UpstreamFetchKey, Arc<InFlightUpstreamSlot>>>,
 }
 
 struct BandwidthLimiter {
@@ -288,10 +414,12 @@ pub fn start_peer_artifact_server(
     let shutdown = Arc::new(AtomicBool::new(false));
     let shared = Arc::new(SharedPeerServerState {
         storage,
+        vfs_read_cache: config.vfs_read_cache,
         auth_token,
         tls_server_config: config.tls_server_config,
         tls_client_auth_required: config.tls_client_auth_required,
         allow_insecure_no_auth: config.allow_insecure_no_auth,
+        allow_upstream_fetch: config.allow_upstream_fetch,
         max_concurrent_transfers: config.max_concurrent_transfers.max(1),
         io_timeout: config.io_timeout.max(Duration::from_millis(100)),
         bandwidth_limiter: config
@@ -299,6 +427,7 @@ pub fn start_peer_artifact_server(
             .filter(|&bps| bps > 0)
             .map(BandwidthLimiter::new),
         metrics: Arc::clone(&metrics),
+        in_flight_upstream: Mutex::new(HashMap::new()),
     });
 
     let accept_shutdown = Arc::clone(&shutdown);
@@ -508,26 +637,70 @@ fn is_authorized(req: &ParsedHttpRequest, state: &SharedPeerServerState, is_tls:
     state.allow_insecure_no_auth
 }
 
-fn handle_blob_request<S: Write>(
+fn coalesced_upstream_fetch<F>(
+    state: &SharedPeerServerState,
+    key: UpstreamFetchKey,
+    fetch_fn: F,
+) -> UpstreamFetchOutcome
+where
+    F: FnOnce() -> UpstreamFetchOutcome,
+{
+    let (slot, is_leader) = {
+        let mut map = state
+            .in_flight_upstream
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = map.get(&key) {
+            (Arc::clone(existing), false)
+        } else {
+            let fresh = Arc::new(InFlightUpstreamSlot::new());
+            map.insert(key.clone(), Arc::clone(&fresh));
+            (fresh, true)
+        }
+    };
+
+    if !is_leader {
+        state
+            .metrics
+            .upstream_coalesced_waits
+            .fetch_add(1, Ordering::Relaxed);
+        let mut guard = slot
+            .outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while guard.is_none() {
+            guard = slot
+                .cv
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        return guard.clone().unwrap_or(UpstreamFetchOutcome::Failed);
+    }
+
+    let mut leader_guard = UpstreamLeaderGuard {
+        table: &state.in_flight_upstream,
+        key,
+        slot,
+        fsm: mabox_core::fsm::checkpoint::InFlightFetchPhase::Pending,
+        outcome: None,
+    };
+    state
+        .metrics
+        .upstream_fetches
+        .fetch_add(1, Ordering::Relaxed);
+    let outcome = fetch_fn();
+    leader_guard.set_ready(outcome.clone());
+    drop(leader_guard);
+    outcome
+}
+
+fn serve_file_response<S: Write>(
     stream: &mut S,
     state: &SharedPeerServerState,
-    raw_digest: &str,
+    path: &Path,
     range_header: Option<&str>,
 ) -> io::Result<()> {
-    let Ok(digest) = Digest::parse(raw_digest) else {
-        return write_simple_response(stream, 400, "Bad Request", "invalid blob digest");
-    };
-
-    let Some(_permit) = TransferPermit::try_acquire(&state.metrics, state.max_concurrent_transfers)
-    else {
-        return write_throttled_response(stream);
-    };
-
-    let Some(path) = state.storage.local_object_path(&digest) else {
-        return write_simple_response(stream, 404, "Not Found", "blob not present on peer");
-    };
-
-    let mut file = match File::open(&path) {
+    let mut file = match File::open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             return write_simple_response(stream, 404, "Not Found", "blob not present on peer");
@@ -578,6 +751,178 @@ fn handle_blob_request<S: Write>(
     Ok(())
 }
 
+fn serve_range_slice_bytes<S: Write>(
+    stream: &mut S,
+    state: &SharedPeerServerState,
+    start: u64,
+    bytes: &[u8],
+) -> io::Result<()> {
+    let length = bytes.len() as u64;
+    if length == 0 {
+        return write_range_not_satisfiable(stream, 0);
+    }
+    let end_inclusive = start.saturating_add(length - 1);
+    let header = format!(
+        "HTTP/1.1 206 Partial Content\r\n\
+         Content-Type: application/octet-stream\r\n\
+         Accept-Ranges: bytes\r\n\
+         Content-Range: bytes {start}-{end_inclusive}/*\r\n\
+         Content-Length: {length}\r\n\
+         Connection: close\r\n\r\n"
+    );
+    stream.write_all(header.as_bytes())?;
+    let mut cursor = io::Cursor::new(bytes);
+    let sent = stream_file_bytes(
+        &mut cursor,
+        stream,
+        length,
+        state.bandwidth_limiter.as_ref(),
+    )?;
+    stream.flush()?;
+    state.metrics.ranges_served.fetch_add(1, Ordering::Relaxed);
+    state.metrics.bytes_sent.fetch_add(sent, Ordering::Relaxed);
+    Ok(())
+}
+
+fn parse_requested_finite_range(raw: &str) -> Option<(u64, u64)> {
+    let spec = raw.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (start_str, end_str) = spec.split_once('-')?;
+    if start_str.is_empty() || end_str.is_empty() {
+        return None;
+    }
+    let start: u64 = start_str.parse().ok()?;
+    let end_inclusive: u64 = end_str.parse().ok()?;
+    (end_inclusive >= start).then_some((start, end_inclusive))
+}
+
+#[allow(clippy::too_many_lines)]
+fn handle_blob_request<S: Write>(
+    stream: &mut S,
+    state: &SharedPeerServerState,
+    raw_digest: &str,
+    range_header: Option<&str>,
+) -> io::Result<()> {
+    let Ok(digest) = Digest::parse(raw_digest) else {
+        return write_simple_response(stream, 400, "Bad Request", "invalid blob digest");
+    };
+
+    let Some(_permit) = TransferPermit::try_acquire(&state.metrics, state.max_concurrent_transfers)
+    else {
+        return write_throttled_response(stream);
+    };
+
+    // 1. Local full CAS object hit.
+    if let Some(path) = state.storage.local_object_path(&digest) {
+        return serve_file_response(stream, state, &path, range_header);
+    }
+
+    // 2. Local cached peer byte-range hit (Tier-2 `CacheOnly` range cache).
+    let finite_range = range_header.and_then(parse_requested_finite_range);
+    if let Some((start, end_inclusive)) = finite_range
+        && let Some(range_path) = state
+            .storage
+            .local_peer_range_path(&digest, start, end_inclusive)
+        && let Ok(bytes) = std::fs::read(&range_path)
+    {
+        state
+            .metrics
+            .range_cache_hits
+            .fetch_add(1, Ordering::Relaxed);
+        return serve_range_slice_bytes(stream, state, start, &bytes);
+    }
+
+    // 3. Local tenant-scoped VFS chunk cache hit (`SHA-256(tenant_id, endpoint_hash, ...)`).
+    if let Some(vfs_cache) = &state.vfs_read_cache
+        && let Some(chunk_path) = vfs_cache.local_chunk_path_by_digest(digest.as_str())
+    {
+        state
+            .metrics
+            .range_cache_hits
+            .fetch_add(1, Ordering::Relaxed);
+        return serve_file_response(stream, state, &chunk_path, range_header);
+    }
+
+    // 4. Compute workers strictly fail closed on local miss (never amplify upstream fetches).
+    if !state.allow_upstream_fetch {
+        return write_simple_response(stream, 404, "Not Found", "blob not present on peer");
+    }
+
+    // 5. Tier-2 `CacheOnly` singleflight-coalesced upstream fetch.
+    if let Some((start, end_inclusive)) = finite_range
+        && state.storage.remote_supports_range_fetch()
+    {
+        let length = end_inclusive
+            .checked_sub(start)
+            .and_then(|d| d.checked_add(1));
+        let Some(length) = length else {
+            return write_range_not_satisfiable(stream, 0);
+        };
+        let key = UpstreamFetchKey::BlobRange {
+            digest: digest.clone(),
+            start,
+            end_inclusive,
+        };
+        let outcome = coalesced_upstream_fetch(state, key, || {
+            match state
+                .storage
+                .fetch_and_cache_peer_range(&digest, start, length)
+            {
+                Ok((bytes, _)) => UpstreamFetchOutcome::RangeBytes(bytes),
+                Err(StorageError::BlobNotFound(_) | StorageError::ObjectNotFound(_)) => {
+                    UpstreamFetchOutcome::NotFound
+                }
+                Err(_) => UpstreamFetchOutcome::Failed,
+            }
+        });
+        return match outcome {
+            UpstreamFetchOutcome::RangeBytes(bytes) => {
+                serve_range_slice_bytes(stream, state, start, &bytes)
+            }
+            UpstreamFetchOutcome::NotFound => {
+                write_simple_response(stream, 404, "Not Found", "blob not found upstream")
+            }
+            UpstreamFetchOutcome::Failed
+            | UpstreamFetchOutcome::BlobPath(_)
+            | UpstreamFetchOutcome::ManifestBytes(_) => write_simple_response(
+                stream,
+                502,
+                "Bad Gateway",
+                "upstream peer range fetch failed",
+            ),
+        };
+    }
+
+    let key = UpstreamFetchKey::FullBlob(digest.clone());
+    let outcome = coalesced_upstream_fetch(state, key, || {
+        match state.storage.ensure_blob_local(&digest) {
+            Ok((_, path)) => UpstreamFetchOutcome::BlobPath(path),
+            Err(StorageError::BlobNotFound(_) | StorageError::ObjectNotFound(_)) => {
+                UpstreamFetchOutcome::NotFound
+            }
+            Err(_) => UpstreamFetchOutcome::Failed,
+        }
+    });
+    match outcome {
+        UpstreamFetchOutcome::BlobPath(path) => {
+            serve_file_response(stream, state, &path, range_header)
+        }
+        UpstreamFetchOutcome::NotFound => {
+            write_simple_response(stream, 404, "Not Found", "blob not found upstream")
+        }
+        UpstreamFetchOutcome::Failed
+        | UpstreamFetchOutcome::RangeBytes(_)
+        | UpstreamFetchOutcome::ManifestBytes(_) => write_simple_response(
+            stream,
+            502,
+            "Bad Gateway",
+            "upstream peer blob fetch failed",
+        ),
+    }
+}
+
 fn handle_manifest_request<S: Write>(
     stream: &mut S,
     state: &SharedPeerServerState,
@@ -613,6 +958,50 @@ fn handle_manifest_request<S: Write>(
                 .bytes_sent
                 .fetch_add(bytes.len() as u64, Ordering::Relaxed);
             Ok(())
+        }
+        Ok(None) if state.allow_upstream_fetch => {
+            let key = UpstreamFetchKey::Manifest {
+                sandbox_id: sandbox_id.to_owned(),
+                checkpoint_id: checkpoint_id.to_owned(),
+            };
+            let outcome = coalesced_upstream_fetch(state, key, || {
+                match state
+                    .storage
+                    .load_or_fetch_manifest_bytes(sandbox_id, checkpoint_id)
+                {
+                    Ok(Some(bytes)) => UpstreamFetchOutcome::ManifestBytes(bytes),
+                    Ok(None) => UpstreamFetchOutcome::NotFound,
+                    Err(_) => UpstreamFetchOutcome::Failed,
+                }
+            });
+            match outcome {
+                UpstreamFetchOutcome::ManifestBytes(bytes) => {
+                    if let Some(limiter) = &state.bandwidth_limiter {
+                        limiter.acquire(bytes.len());
+                    }
+                    write_json_response(stream, 200, "OK", &bytes)?;
+                    state
+                        .metrics
+                        .manifests_served
+                        .fetch_add(1, Ordering::Relaxed);
+                    state
+                        .metrics
+                        .bytes_sent
+                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    Ok(())
+                }
+                UpstreamFetchOutcome::NotFound => {
+                    write_simple_response(stream, 404, "Not Found", "manifest not found upstream")
+                }
+                UpstreamFetchOutcome::Failed
+                | UpstreamFetchOutcome::BlobPath(_)
+                | UpstreamFetchOutcome::RangeBytes(_) => write_simple_response(
+                    stream,
+                    502,
+                    "Bad Gateway",
+                    "upstream peer manifest fetch failed",
+                ),
+            }
         }
         Ok(None) => write_simple_response(stream, 404, "Not Found", "manifest not present on peer"),
         Err(StorageError::InvalidPathComponent(_)) => {

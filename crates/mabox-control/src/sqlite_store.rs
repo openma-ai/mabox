@@ -2137,6 +2137,26 @@ impl SqliteStore {
         self.inner.commit_exchange_barrier(request)
     }
 
+    /// Returns healthy same-pool, same-AZ Tier-2 `CacheOnly` nodes for worker
+    /// heartbeat discovery (Issue #85 Phase 2).
+    #[must_use]
+    pub fn list_healthy_cache_nodes(
+        &self,
+        pool: &str,
+        requester_az: Option<&str>,
+        exclude_node_id: Option<&str>,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+    ) -> Vec<crate::CacheNodeInfo> {
+        self.inner.list_healthy_cache_nodes(
+            pool,
+            requester_az,
+            exclude_node_id,
+            now_unix_ms,
+            max_heartbeat_age_ms,
+        )
+    }
+
     /// Queries item and partition ranges with live `peer_hints` from SQLite node heartbeats.
     ///
     /// # Errors
@@ -2273,6 +2293,21 @@ impl SqliteStore {
     ) -> Result<SandboxRecord, ControlError> {
         self.inner
             .renew_lease(key, expected_revision, extension_ms, now_unix_ms)
+    }
+
+    /// Lock-free `update_sandbox_network_policy`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on invalid policy, missing/terminal sandbox, or SQLite failure.
+    pub fn update_sandbox_network_policy(
+        &self,
+        key: &SandboxKey,
+        network: &crate::NetworkPolicy,
+        now_unix_ms: u64,
+    ) -> Result<SandboxRecord, ControlError> {
+        self.inner
+            .update_sandbox_network_policy(key, network, now_unix_ms)
     }
 
     /// Lock-free `heartbeat`.

@@ -2143,6 +2143,52 @@ impl ManagedRuntime {
         }
     }
 
+    /// Hot-reloads a running sandbox's host-side `mabox-proxy` network/upstream-proxy
+    /// policy without restarting the guest VM or container.
+    ///
+    /// Returns anonymized `(upstream_route_id, upstream_proxy_host)` metadata on success.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedRuntimeError`] when the sandbox or its active proxy cannot be
+    /// found, secret resolution fails, or the policy is invalid.
+    pub fn update_egress_proxy_policy(
+        &mut self,
+        id: &SandboxId,
+        network: &mabox_control::NetworkPolicy,
+        drain_active: bool,
+    ) -> Result<(Option<String>, Option<String>), ManagedRuntimeError> {
+        match self {
+            Self::Firecracker(runtime) => runtime
+                .update_egress_proxy_policy(id, network, drain_active)
+                .map_err(ManagedRuntimeError::Firecracker),
+            Self::AppleVz(runtime) => runtime
+                .update_egress_proxy_policy(id, network, drain_active)
+                .map_err(ManagedRuntimeError::AppleVz),
+            Self::GVisor(runtime) => runtime
+                .update_egress_proxy_policy(id, network, drain_active)
+                .map_err(ManagedRuntimeError::GVisor),
+            Self::Crun(runtime) => runtime
+                .update_egress_proxy_policy(id, network, drain_active)
+                .map_err(ManagedRuntimeError::Crun),
+            Self::Isolate(runtime) => runtime
+                .update_egress_proxy_policy(id, network, drain_active)
+                .map_err(ManagedRuntimeError::Isolate),
+            Self::LinuxNamespace(runtime) => runtime
+                .update_egress_proxy_policy(id, network, drain_active)
+                .map_err(ManagedRuntimeError::LinuxNamespace),
+            Self::Wsl(runtime) => runtime
+                .update_egress_proxy_policy(id, network, drain_active)
+                .map_err(ManagedRuntimeError::Wsl),
+            Self::Container(runtime) => runtime
+                .update_egress_proxy_policy(id, network, drain_active)
+                .map_err(ManagedRuntimeError::Container),
+            Self::InMemory(runtime) => runtime
+                .update_egress_proxy_policy(id, network, drain_active)
+                .map_err(ManagedRuntimeError::InMemory),
+        }
+    }
+
     /// Returns the host-side `rootfs/` directory for directory-backed runtimes
     /// (`GVisor`, `Crun`, `LinuxNamespace`), enabling direct `dormant_upper/` flush.
     #[must_use]

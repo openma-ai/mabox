@@ -334,27 +334,56 @@ impl PeerChunkFetcher for PeerCasChunkFetcher {
         fetch_len: usize,
         cas_digest_hint: Option<&str>,
     ) -> Result<Option<Vec<u8>>, VfsError> {
-        let Some(digest) = self.resolve_digest(chunk_key, cas_digest_hint) else {
-            return Ok(None);
-        };
-        // Tier 1: Local NVMe LayerStore CAS hit.
-        if let Some(store) = &self.local_store
-            && let Some(local_path) = store.local_object_path(&digest)
-            && let Ok(mut file) = File::open(&local_path)
-            && file.seek(SeekFrom::Start(chunk_start)).is_ok()
-        {
-            let mut buf = vec![0_u8; fetch_len];
-            if file.read_exact(&mut buf).is_ok() {
-                return Ok(Some(buf));
-            }
-        }
-        // Tier 2: Same-Pool Peer NVMe HTTP 206 Range hit (returns Ok(None) on
-        // peer miss/throttle/loss so `MaboxVfsEngine` falls back cleanly to OSS).
         let fetch_len_u64 = u64::try_from(fetch_len)
             .map_err(|_| VfsError::InvalidInput("chunk fetch length exceeds u64".into()))?;
-        self.backend
-            .fetch_blob_range_peers_only(&digest, chunk_start, fetch_len_u64, &mut |_| Ok(()))
-            .map_err(map_sink_storage_error)
+        if let Some(digest) = self.resolve_digest(chunk_key, cas_digest_hint) {
+            // Tier 1: Local NVMe LayerStore CAS hit.
+            if let Some(store) = &self.local_store
+                && let Some(local_path) = store.local_object_path(&digest)
+                && let Ok(mut file) = File::open(&local_path)
+                && file.seek(SeekFrom::Start(chunk_start)).is_ok()
+            {
+                let mut buf = vec![0_u8; fetch_len];
+                if file.read_exact(&mut buf).is_ok() {
+                    return Ok(Some(buf));
+                }
+            }
+            // Tier 2: Same-AZ Peer NVMe / HRW Tier-2 Cache HTTP 206 Range hit
+            // (returns Ok(None) on peer miss/throttle/loss so `MaboxVfsEngine`
+            // falls back cleanly to OSS).
+            return self
+                .backend
+                .fetch_blob_range_peers_only_for_chunk(
+                    &digest,
+                    chunk_key.chunk_idx,
+                    chunk_start,
+                    fetch_len_u64,
+                    &mut |_| Ok(()),
+                )
+                .map_err(map_sink_storage_error);
+        }
+
+        // Tier 2 fallback for immutable ObjectStore / OCI chunks keyed by
+        // `SHA-256(tenant_id, endpoint_hash, bucket, object_key, etag, chunk_idx)`.
+        // `TenantReadCache::try_fetch_peer_chunk` has already enforced mandatory
+        // tenant authorization (`INV-SEC1`) and verified `etag` is non-empty.
+        if !chunk_key.etag.is_empty()
+            && self.backend.hints().has_any_peers_or_cache_nodes()
+            && let Ok(chunk_digest) = Digest::parse(chunk_key.digest_hex())
+        {
+            return self
+                .backend
+                .fetch_blob_range_peers_only_for_chunk(
+                    &chunk_digest,
+                    chunk_key.chunk_idx,
+                    0,
+                    fetch_len_u64,
+                    &mut |_| Ok(()),
+                )
+                .map_err(map_sink_storage_error);
+        }
+
+        Ok(None)
     }
 }
 

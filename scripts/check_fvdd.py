@@ -266,6 +266,7 @@ def check_verify_crate(errors: list[str]) -> int:
 def check_production_delegation(errors: list[str]) -> int:
     expected_refs = (
         ("crates/mabox-core/src/isolation.rs", "fsm::policy::"),
+        ("crates/mabox-core/src/cache.rs", "NvmeCachePoolState"),
         ("crates/mabox-control/src/lib.rs", "evaluate_node_event_transition"),
         ("crates/mabox-control/src/lib.rs", "validate_node_event_fences"),
         ("crates/mabox-control/src/lib.rs", "validate_exec_running_for_completion"),
@@ -311,11 +312,13 @@ def check_production_delegation(errors: list[str]) -> int:
         ("crates/mabox-control/src/live_relay.rs", "LiveExecStreamBudgetState"),
         ("crates/mabox-control/src/live_relay.rs", "RelaySlotFsm"),
         ("crates/mabox-storage/src/lib.rs", "can_evict_local_blob"),
+        ("crates/mabox-storage/src/lib.rs", "SharedNvmeCacheBudget"),
         ("crates/mabox-storage/src/pack.rs", "evaluate_exchange_writer_fence"),
         ("crates/mabox-storage/src/pack.rs", "evaluate_pack_stage_admission"),
         ("crates/mabox-storage/src/upload_queue.rs", "UploadQueueState"),
         ("crates/mabox-storage/src/upload_queue.rs", "evaluate_upload_attempt"),
         ("crates/mabox-storage/src/peer.rs", "InFlightFetchFsm::transition"),
+        ("crates/mabox-storage/src/peer.rs", "rank_cache_nodes_hrw"),
         ("crates/mabox-control/src/exchanges.rs", "evaluate_exchange_writer_fence"),
         ("crates/mabox-proxy/src/lib.rs", "mabox_core::fsm::policy::"),
         ("crates/mabox-proxy/src/ingress_tunnel.rs", "EdgeStreamOpenFsm::step"),
@@ -338,6 +341,7 @@ def check_production_delegation(errors: list[str]) -> int:
         ("crates/mabox-vfs/src/engine.rs", "WriteHandlePhase"),
         ("crates/mabox-vfs/src/cache.rs", "TenantScopeAuthTable"),
         ("crates/mabox-vfs/src/cache.rs", "TenantChunkLruState"),
+        ("crates/mabox-vfs/src/cache.rs", "SharedNvmeCacheBudget"),
         ("crates/mabox-vfs/src/cache.rs", "is_metadata_cache_fresh"),
         ("crates/mabox-ublk/src/lease.rs", "UblkGraphLeaseFsm::step"),
         ("crates/mabox-ublk/src/backend.rs", "InFlightFetchFsm::transition"),
@@ -381,6 +385,7 @@ def check_production_delegation(errors: list[str]) -> int:
             "should_destroy_paused_sandbox_for_local_checkpoint_delete",
         ),
         ("crates/mabox-node/src/worker.rs", "evaluate_drain_sandbox_action"),
+        ("crates/mabox-node/src/peer_server.rs", "InFlightFetchFsm::transition"),
     )
     for rel_path, token in expected_refs:
         full = ROOT / rel_path

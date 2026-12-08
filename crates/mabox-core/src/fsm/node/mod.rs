@@ -7,8 +7,10 @@
 //! - [`dormant`]: Node-local dormant rootfs, wake strategy, exclusive waking barrier, and quiesce lifecycle (`DormantLifecycleFsm`).
 //! - [`instance_lifecycle`]: Unified live runtime sandbox instance execution & egress-fencing lifecycle across all 7 host runtimes (`RuntimeInstanceLifecycleFsm`).
 //! - [`preemption`]: Cloud-agnostic monotonic preemption latching & network poll-throttling (`PreemptionLatchFsm`).
+//! - [`gpu_checkpoint`]: L2 gVisor `--nvproxy` NVIDIA `cuda-checkpoint` 2-phase pause/rollback/scale-to-zero & GPU compatibility matching (`GpuCheckpointFsm`, `evaluate_gpu_checkpoint_compat`).
 
 pub mod dormant;
+pub mod gpu_checkpoint;
 pub mod instance_lifecycle;
 pub mod preemption;
 pub mod resource_pool;
@@ -16,6 +18,7 @@ pub mod vz_slots;
 pub mod worker;
 
 pub use dormant::*;
+pub use gpu_checkpoint::*;
 pub use instance_lifecycle::*;
 pub use preemption::*;
 pub use resource_pool::*;

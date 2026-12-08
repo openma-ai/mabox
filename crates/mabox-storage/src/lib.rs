@@ -9790,6 +9790,60 @@ impl LayerStore {
         Ok(manifest)
     }
 
+    /// Atomically persists a [`CheckpointManifest`] referencing pre-packed CAS
+    /// blobs (for example, L2 gVisor `--nvproxy` + `cuda-checkpoint` archives
+    /// committed via `AsyncCasWriteback`) with its [`RuntimeCompatFingerprint`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if identifiers are invalid or persisting/publishing
+    /// the manifest fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_prepacked_checkpoint_manifest(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        base_layer: BlobRef,
+        writable_layer: BlobRef,
+        vm_state: BlobRef,
+        memory: BlobRef,
+        runtime_compat: Option<RuntimeCompatFingerprint>,
+        publish_remote: bool,
+    ) -> Result<CheckpointManifest, StorageError> {
+        validate_component(sandbox_id)?;
+        validate_component(checkpoint_id)?;
+        let manifest = CheckpointManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            sandbox_id: sandbox_id.to_owned(),
+            checkpoint_id: checkpoint_id.to_owned(),
+            base_layer,
+            writable_layer,
+            writable_delta: None,
+            vm_state,
+            memory,
+            memory_chunk_index: None,
+            memory_layers: Vec::new(),
+            runtime_compat: runtime_compat.or_else(|| self.default_runtime_compat.clone()),
+            created_at_unix_ms: unix_now_ms(),
+        };
+        let path = self.manifest_path(sandbox_id, checkpoint_id);
+        let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
+        write_atomic(&path, &encoded)?;
+        if publish_remote {
+            if let Some(remote) = self.writable_remote() {
+                remote.publish_manifest(&manifest)?;
+            }
+            self.clear_local_only_manifest(sandbox_id, checkpoint_id);
+        } else {
+            self.record_local_only_manifest(
+                sandbox_id,
+                checkpoint_id,
+                &manifest_digests(&manifest),
+            )?;
+        }
+        Ok(manifest)
+    }
+
     /// Resolves a checkpoint and materializes its writable rootfs.
     ///
     /// # Errors

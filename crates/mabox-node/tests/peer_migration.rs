@@ -108,6 +108,8 @@ impl ControlTransport for InProcessControlTransport {
                 gpu_model: request.gpu_model,
                 gpu_vram_mib: request.gpu_vram_mib,
                 cuda_driver_version: request.cuda_driver_version,
+                gpu_arch: request.gpu_arch,
+                cuda_checkpoint_available: request.cuda_checkpoint_available,
                 trusted_tenant_scope: request.trusted_tenant_scope,
             })
             .await
@@ -516,6 +518,8 @@ impl PeerTestNode {
             gpu_model: None,
             gpu_vram_mib: 0,
             cuda_driver_version: None,
+            gpu_arch: None,
+            cuda_checkpoint_available: false,
             trusted_tenant_scope: None,
             dormant_handler: None,
         };

@@ -65,7 +65,8 @@ pub use checkpoints::{
     CheckpointDeleteEvent, CheckpointDurability, CheckpointDurabilityEvent, CheckpointRecord,
     CheckpointRemoteState, CheckpointStatus, NodeCheckpointDeleteDispatch,
     check_checkpoint_delete_safety, check_checkpoint_delete_safety_for_tenant,
-    resolve_checkpoint_remote_state, resolve_sandbox_checkpoint_in_state, validate_checkpoint_id,
+    resolve_checkpoint_gpu_compat, resolve_checkpoint_remote_state,
+    resolve_sandbox_checkpoint_in_state, validate_checkpoint_id,
 };
 pub use exchanges::{
     CommitBarrierRequest, CreateExchangeRequest, DEFAULT_EXCHANGE_POOL, ExchangeDurabilityMode,
@@ -1336,7 +1337,7 @@ pub struct SandboxPolicy {
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
-const fn is_zero_u8(value: &u8) -> bool {
+pub(crate) const fn is_zero_u8(value: &u8) -> bool {
     *value == 0
 }
 
@@ -1426,6 +1427,7 @@ pub struct SchedulingRequirements<'a> {
     pub min_cuda_driver: Option<&'a str>,
     pub isolation: IsolationRequirement,
     pub required_compat_class: Option<&'a str>,
+    pub gpu_checkpoint_compat: Option<&'a mabox_core::fsm::node::GpuCheckpointCompatSpec>,
     pub cloud_policy: Option<&'a CloudIsolationPolicy>,
 }
 
@@ -1445,6 +1447,7 @@ impl<'a> SchedulingRequirements<'a> {
             min_cuda_driver: sandbox.policy.min_cuda_driver.as_deref(),
             isolation: sandbox.policy.effective_isolation_requirement(),
             required_compat_class: sandbox.policy.required_compat_class.as_deref(),
+            gpu_checkpoint_compat: None,
             cloud_policy,
         }
     }
@@ -3825,6 +3828,8 @@ pub trait ControlStore {
             && metrics.gpu_model.is_none()
             && metrics.gpu_vram_mib == 0
             && metrics.cuda_driver_version.is_none()
+            && metrics.gpu_arch.is_none()
+            && !metrics.cuda_checkpoint_available
             && metrics.trusted_tenant_scope.is_none()
         {
             return self.try_heartbeat(
@@ -4668,6 +4673,8 @@ impl ControlStore for MemoryStore {
             existing.gpu_model = metrics.gpu_model;
             existing.gpu_vram_mib = metrics.gpu_vram_mib;
             existing.cuda_driver_version = metrics.cuda_driver_version;
+            existing.gpu_arch = metrics.gpu_arch;
+            existing.cuda_checkpoint_available = metrics.cuda_checkpoint_available;
             existing.trusted_tenant_scope = metrics.trusted_tenant_scope;
         } else {
             let index = self.state.nodes.len();
@@ -4707,6 +4714,8 @@ impl ControlStore for MemoryStore {
                 gpu_model: metrics.gpu_model,
                 gpu_vram_mib: metrics.gpu_vram_mib,
                 cuda_driver_version: metrics.cuda_driver_version,
+                gpu_arch: metrics.gpu_arch,
+                cuda_checkpoint_available: metrics.cuda_checkpoint_available,
                 trusted_tenant_scope: metrics.trusted_tenant_scope,
             });
             self.indexes.node_by_id.insert(node.0.clone(), index);
@@ -5301,6 +5310,12 @@ pub struct NodeHeartbeatMetrics {
     /// Host NVIDIA driver version (e.g. `"550.54.15"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cuda_driver_version: Option<String>,
+    /// Canonical NVIDIA GPU compute architecture (e.g. `"sm_89"`, `"sm_90"`; #93).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_arch: Option<String>,
+    /// Whether this worker probed usable NVIDIA `cuda-checkpoint` support (driver R550+; #93).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cuda_checkpoint_available: bool,
     /// Optional single-tenant ownership lock enabling `IsolationClass::Container`
     /// for that tenant without exposing shared host kernels cross-tenant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5333,6 +5348,8 @@ impl Default for NodeHeartbeatMetrics {
             gpu_model: None,
             gpu_vram_mib: 0,
             cuda_driver_version: None,
+            gpu_arch: None,
+            cuda_checkpoint_available: false,
             trusted_tenant_scope: None,
         }
     }
@@ -5391,6 +5408,10 @@ pub struct PersistedNode {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cuda_driver_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_arch: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cuda_checkpoint_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trusted_tenant_scope: Option<String>,
 }
 
@@ -5399,6 +5420,31 @@ impl PersistedNode {
     #[must_use]
     pub fn pool_id(&self) -> &str {
         normalize_pool_id(&self.pool)
+    }
+
+    /// Derives a fail-closed [`mabox_core::fsm::node::GpuCheckpointCompatSpec`]
+    /// for a GPU sandbox paused/snapshotted on this node when the node supports
+    /// `cuda-checkpoint` and advertises valid driver + GPU architecture metadata.
+    #[must_use]
+    pub fn derive_gpu_checkpoint_compat(
+        &self,
+        gpu_count: u8,
+    ) -> Option<mabox_core::fsm::node::GpuCheckpointCompatSpec> {
+        if gpu_count == 0
+            || !self.cuda_checkpoint_available
+            || !normalize_runtime_capabilities(self.capabilities.clone())
+                .contains(&RuntimeCapability::GpuMemoryCheckpoint)
+        {
+            return None;
+        }
+        let driver = self.cuda_driver_version.as_deref()?;
+        let arch = self.gpu_arch.as_deref()?;
+        mabox_core::fsm::node::GpuCheckpointCompatSpec::from_raw(
+            driver,
+            arch,
+            self.gpu_vram_mib,
+            gpu_count,
+        )
     }
 }
 
@@ -5538,10 +5584,31 @@ pub struct NodeCapacityView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cuda_driver_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_arch: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cuda_checkpoint_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trusted_tenant_scope: Option<String>,
 }
 
 impl NodeCapacityView {
+    /// Projects this worker node onto the pure Sans-I/O
+    /// [`mabox_core::fsm::node::GpuNodeCompatCandidate`] for fail-closed GPU
+    /// checkpoint restore/fork compatibility validation (`INV-S14`).
+    #[must_use]
+    pub fn gpu_compat_candidate(&self) -> mabox_core::fsm::node::GpuNodeCompatCandidate {
+        let has_gpu_memory_checkpoint_cap = self
+            .effective_capabilities()
+            .contains(&RuntimeCapability::GpuMemoryCheckpoint);
+        mabox_core::fsm::node::GpuNodeCompatCandidate {
+            has_gpu_memory_checkpoint_cap,
+            cuda_checkpoint_available: self.cuda_checkpoint_available,
+            driver_version: self.cuda_driver_version.clone(),
+            gpu_arch: self.gpu_arch.clone(),
+            gpu_vram_mib: self.gpu_vram_mib,
+            available_gpus: self.available_gpus,
+        }
+    }
     /// Returns whether this worker supports `required_compat_class` (fail-closed
     /// when a non-empty compatibility class is required).
     #[must_use]
@@ -5643,6 +5710,12 @@ impl NodeCapacityView {
                     .as_deref()
                     .is_some_and(|actual| driver_version_satisfies(actual, min_driver))
             {
+                return None;
+            }
+        }
+        if let Some(gpu_cp) = req.gpu_checkpoint_compat {
+            let candidate = self.gpu_compat_candidate();
+            if mabox_core::fsm::node::evaluate_gpu_checkpoint_compat(gpu_cp, &candidate).is_err() {
                 return None;
             }
         }
@@ -5870,6 +5943,8 @@ impl ControlState {
                     gpu_model: node.gpu_model.clone(),
                     gpu_vram_mib: node.gpu_vram_mib,
                     cuda_driver_version: node.cuda_driver_version.clone(),
+                    gpu_arch: node.gpu_arch.clone(),
+                    cuda_checkpoint_available: node.cuda_checkpoint_available,
                     trusted_tenant_scope: node.trusted_tenant_scope.clone(),
                 }
             })
@@ -5999,6 +6074,7 @@ impl ControlState {
             min_cuda_driver: None,
             isolation: IsolationRequirement::default(),
             required_compat_class,
+            gpu_checkpoint_compat: None,
             cloud_policy: None,
         };
         self.select_node_for_requirements(
@@ -6654,7 +6730,25 @@ impl ControlState {
             .map_or_else(|| sandbox.pool_id(), PersistedNode::pool_id);
         let need_cpu = u32::from(sandbox.spec.vcpu_count);
         let need_mem = u64::from(sandbox.spec.memory_mib);
-        let sb_req = SchedulingRequirements::from_sandbox(sandbox, None);
+        let gpu_cp_compat = if sandbox.policy.restore_mode == RestoreMode::Disk {
+            None
+        } else {
+            resolve_checkpoint_gpu_compat(self, sandbox, None)
+        };
+        let mut sb_req = SchedulingRequirements::from_sandbox(sandbox, None);
+        if let Some(ref gpu_cp) = gpu_cp_compat {
+            sb_req.gpu_checkpoint_compat = Some(gpu_cp);
+            if !sb_req
+                .isolation
+                .required_capabilities
+                .contains(&RuntimeCapability::GpuMemoryCheckpoint)
+            {
+                sb_req
+                    .isolation
+                    .required_capabilities
+                    .push(RuntimeCapability::GpuMemoryCheckpoint);
+            }
+        }
 
         self.node_capacities()
             .into_iter()
@@ -6811,8 +6905,23 @@ impl ControlState {
         cloud_policy: Option<&CloudIsolationPolicy>,
     ) -> Result<Option<NodeCapacityView>, String> {
         let mut req = SchedulingRequirements::from_sandbox(sandbox, cloud_policy);
-        if sandbox.policy.restore_mode == RestoreMode::Disk {
+        let gpu_cp_compat = if sandbox.policy.restore_mode == RestoreMode::Disk {
             req.required_compat_class = None;
+            None
+        } else {
+            resolve_checkpoint_gpu_compat(self, sandbox, override_checkpoint_id)
+        };
+        if let Some(ref gpu_cp) = gpu_cp_compat {
+            req.gpu_checkpoint_compat = Some(gpu_cp);
+            if !req
+                .isolation
+                .required_capabilities
+                .contains(&RuntimeCapability::GpuMemoryCheckpoint)
+            {
+                req.isolation
+                    .required_capabilities
+                    .push(RuntimeCapability::GpuMemoryCheckpoint);
+            }
         }
 
         if let Some((cp_ref, remote_state)) =
@@ -9325,6 +9434,8 @@ impl<S: ControlStore> ControlPlane<S> {
                 existing
                     .cuda_driver_version
                     .clone_from(&metrics.cuda_driver_version);
+                existing.gpu_arch.clone_from(&metrics.gpu_arch);
+                existing.cuda_checkpoint_available = metrics.cuda_checkpoint_available;
                 existing
                     .trusted_tenant_scope
                     .clone_from(&metrics.trusted_tenant_scope);
@@ -9365,6 +9476,8 @@ impl<S: ControlStore> ControlPlane<S> {
                     gpu_model: metrics.gpu_model.clone(),
                     gpu_vram_mib: metrics.gpu_vram_mib,
                     cuda_driver_version: metrics.cuda_driver_version.clone(),
+                    gpu_arch: metrics.gpu_arch.clone(),
+                    cuda_checkpoint_available: metrics.cuda_checkpoint_available,
                     trusted_tenant_scope: metrics.trusted_tenant_scope.clone(),
                 });
             }
@@ -10725,6 +10838,12 @@ impl<S: ControlStore> ControlPlane<S> {
             {
                 let pool = updated_sandbox.pool_id().to_owned();
                 let node_id = updated_sandbox.assigned_node.clone();
+                let derived_gpu_compat = node_id
+                    .as_deref()
+                    .and_then(|nid| state.nodes.iter().find(|n| n.id == nid))
+                    .and_then(|node| {
+                        node.derive_gpu_checkpoint_compat(updated_sandbox.policy.gpu_count)
+                    });
                 if let Some(existing) = state.checkpoints.iter_mut().find(|entry| {
                     entry.tenant == key.tenant
                         && entry.sandbox == cp.source_sandbox
@@ -10736,6 +10855,9 @@ impl<S: ControlStore> ControlPlane<S> {
                     if existing.node_id.is_none() {
                         existing.node_id = node_id;
                     }
+                    if existing.gpu_compat.is_none() {
+                        existing.gpu_compat = derived_gpu_compat;
+                    }
                 } else {
                     state.checkpoints.push(CheckpointRecord {
                         tenant: key.tenant.clone(),
@@ -10746,6 +10868,7 @@ impl<S: ControlStore> ControlPlane<S> {
                         node_id,
                         storage_bytes: None,
                         compat_class_id: updated_sandbox.policy.required_compat_class.clone(),
+                        gpu_compat: derived_gpu_compat,
                         created_unix_ms: at_unix_ms,
                         deleted_unix_ms: None,
                         error: None,
@@ -11676,6 +11799,7 @@ impl<S: ControlStore> ControlPlane<S> {
                     node_id: Some(event.node_id.clone()),
                     storage_bytes: None,
                     compat_class_id: None,
+                    gpu_compat: None,
                     created_unix_ms: event.at_unix_ms,
                     deleted_unix_ms: None,
                     error: match &event.remote_state {
@@ -12402,6 +12526,7 @@ impl<S: ControlStore> ControlPlane<S> {
             sb.revision = sb.revision.saturating_add(1);
             sb.last_activity_unix_ms = report.at_unix_ms;
             let pool = sb.pool_id().to_owned();
+            let gpu_count_for_emergency = sb.policy.gpu_count;
             let compat_id = report
                 .compat_class_id
                 .clone()
@@ -12424,6 +12549,11 @@ impl<S: ControlStore> ControlPlane<S> {
             } else {
                 CheckpointRemoteState::Durable
             };
+            let derived_gpu_compat = state
+                .nodes
+                .iter()
+                .find(|n| n.id == report.node_id)
+                .and_then(|node| node.derive_gpu_checkpoint_compat(gpu_count_for_emergency));
             if let Some(existing) = state.checkpoints.iter_mut().find(|c| {
                 c.tenant == key.tenant
                     && c.sandbox == report.checkpoint.source_sandbox
@@ -12431,6 +12561,9 @@ impl<S: ControlStore> ControlPlane<S> {
             }) {
                 existing.status = CheckpointStatus::Active;
                 existing.compat_class_id = compat_id;
+                if existing.gpu_compat.is_none() {
+                    existing.gpu_compat = derived_gpu_compat;
+                }
                 existing.deleted_unix_ms = None;
                 existing.error = None;
                 existing.remote_state = remote_state;
@@ -12446,6 +12579,7 @@ impl<S: ControlStore> ControlPlane<S> {
                     node_id: Some(report.node_id.clone()),
                     storage_bytes: None,
                     compat_class_id: compat_id,
+                    gpu_compat: derived_gpu_compat,
                     created_unix_ms: report.at_unix_ms,
                     deleted_unix_ms: None,
                     error: None,
@@ -17127,6 +17261,7 @@ mod tests {
             min_cuda_driver: None,
             isolation: IsolationRequirement::default(),
             required_compat_class: None,
+            gpu_checkpoint_compat: None,
             cloud_policy: Some(&cloud_all),
         };
         let picked = state
@@ -17175,6 +17310,7 @@ mod tests {
                 required_capabilities: vec![RuntimeCapability::InvokeHttp],
             },
             required_compat_class: None,
+            gpu_checkpoint_compat: None,
             cloud_policy: Some(&cloud_all),
         };
         let picked_low = state
@@ -17348,6 +17484,7 @@ mod tests {
             min_cuda_driver: None,
             isolation: pin_container,
             required_compat_class: None,
+            gpu_checkpoint_compat: None,
             cloud_policy: Some(&allow_container_untrusted),
         };
         assert_eq!(
@@ -17609,6 +17746,7 @@ mod tests {
                 required_capabilities: vec![RuntimeCapability::SubCoreCpu],
             },
             required_compat_class: None,
+            gpu_checkpoint_compat: None,
             cloud_policy: Some(&cloud_policy),
         };
         let picked_sub = state_after
@@ -17634,6 +17772,7 @@ mod tests {
             min_cuda_driver: None,
             isolation: IsolationRequirement::default(),
             required_compat_class: None,
+            gpu_checkpoint_compat: None,
             cloud_policy: Some(&default_cloud),
         };
         let picked_legacy = state_after
@@ -18909,5 +19048,345 @@ mod tests {
             }),
             Err(ControlError::InvalidNodeState(_))
         ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn gpu_checkpoint_scheduler_enforces_arch_driver_vram_and_capability_fail_closed() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        let cloud_policy = CloudIsolationPolicy {
+            allowed_classes: vec![IsolationClass::UserKernel, IsolationClass::MicroVm],
+            trusted_internal_cluster: false,
+        };
+
+        let gpu_caps = vec![
+            RuntimeCapability::InvokeHttp,
+            RuntimeCapability::PosixExec,
+            RuntimeCapability::FilesystemRpc,
+            RuntimeCapability::SubCoreCpu,
+            RuntimeCapability::GpuNvidia,
+            RuntimeCapability::GpuMemoryCheckpoint,
+        ];
+
+        // Source node: sm_89 (L4), driver 550.54.15, 24 GiB VRAM, cuda-checkpoint available.
+        let src_node = NodeId::new("n-l4-src").expect("node");
+        plane
+            .heartbeat_with_metrics(
+                src_node.clone(),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 32_768,
+                    physical_cpu: 8,
+                    physical_memory_mib: 32_768,
+                    isolation_classes: vec![IsolationClass::UserKernel],
+                    capabilities: gpu_caps.clone(),
+                    capacity_cpu_millicores: 8_000,
+                    capacity_gpus: 1,
+                    gpu_model: Some("nvidia-l4".to_owned()),
+                    gpu_vram_mib: 24_576,
+                    cuda_driver_version: Some("550.54.15".to_owned()),
+                    gpu_arch: Some("sm_89".to_owned()),
+                    cuda_checkpoint_available: true,
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .expect("hb src");
+
+        // Incompatible node 1: sm_90 (H100) — wrong GPU arch!
+        plane
+            .heartbeat_with_metrics(
+                NodeId::new("n-h100-sm90").expect("node"),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 32_768,
+                    physical_cpu: 8,
+                    physical_memory_mib: 32_768,
+                    isolation_classes: vec![IsolationClass::UserKernel],
+                    capabilities: gpu_caps.clone(),
+                    capacity_cpu_millicores: 8_000,
+                    capacity_gpus: 2,
+                    gpu_model: Some("nvidia-h100".to_owned()),
+                    gpu_vram_mib: 81_920,
+                    cuda_driver_version: Some("550.90.07".to_owned()),
+                    gpu_arch: Some("sm_90".to_owned()),
+                    cuda_checkpoint_available: true,
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .expect("hb h100");
+
+        // Incompatible node 2: sm_89, but older driver (550.40 < 550.54).
+        plane
+            .heartbeat_with_metrics(
+                NodeId::new("n-l4-old-drv").expect("node"),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 32_768,
+                    physical_cpu: 8,
+                    physical_memory_mib: 32_768,
+                    isolation_classes: vec![IsolationClass::UserKernel],
+                    capabilities: gpu_caps.clone(),
+                    capacity_cpu_millicores: 8_000,
+                    capacity_gpus: 2,
+                    gpu_model: Some("nvidia-l4".to_owned()),
+                    gpu_vram_mib: 24_576,
+                    cuda_driver_version: Some("550.40.01".to_owned()),
+                    gpu_arch: Some("sm_89".to_owned()),
+                    cuda_checkpoint_available: true,
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .expect("hb old drv");
+
+        // Incompatible node 3: sm_89, driver 550.90, but insufficient VRAM (12 GiB < 24 GiB).
+        plane
+            .heartbeat_with_metrics(
+                NodeId::new("n-sm89-low-vram").expect("node"),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 32_768,
+                    physical_cpu: 8,
+                    physical_memory_mib: 32_768,
+                    isolation_classes: vec![IsolationClass::UserKernel],
+                    capabilities: gpu_caps.clone(),
+                    capacity_cpu_millicores: 8_000,
+                    capacity_gpus: 2,
+                    gpu_model: Some("nvidia-l4".to_owned()),
+                    gpu_vram_mib: 12_288,
+                    cuda_driver_version: Some("550.90.07".to_owned()),
+                    gpu_arch: Some("sm_89".to_owned()),
+                    cuda_checkpoint_available: true,
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .expect("hb low vram");
+
+        // Incompatible node 4: sm_89, driver 550.90, 24 GiB VRAM, but lacks GpuMemoryCheckpoint.
+        plane
+            .heartbeat_with_metrics(
+                NodeId::new("n-l4-no-cc").expect("node"),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 32_768,
+                    physical_cpu: 8,
+                    physical_memory_mib: 32_768,
+                    isolation_classes: vec![IsolationClass::UserKernel],
+                    capabilities: vec![
+                        RuntimeCapability::InvokeHttp,
+                        RuntimeCapability::PosixExec,
+                        RuntimeCapability::GpuNvidia,
+                    ],
+                    capacity_cpu_millicores: 8_000,
+                    capacity_gpus: 2,
+                    gpu_model: Some("nvidia-l4".to_owned()),
+                    gpu_vram_mib: 24_576,
+                    cuda_driver_version: Some("550.90.07".to_owned()),
+                    gpu_arch: Some("sm_89".to_owned()),
+                    cuda_checkpoint_available: false,
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .expect("hb no cc");
+
+        // Create, run, and pause a GPU sandbox on n-l4-src -> records gpu_compat on CheckpointRecord
+        // and immediately frees n-l4-src's GPU slot while Paused!
+        let key = SandboxKey::new("t1", SandboxId::new("sb-gpu-cp").expect("id")).expect("key");
+        let spec = SandboxSpec {
+            image_ref: "nvcr.io/nvidia/pytorch:24.08".to_owned(),
+            vcpu_count: 2,
+            memory_mib: 4_096,
+            hard_ttl: Some(Duration::from_secs(300)),
+            lease_ttl: Some(Duration::from_secs(120)),
+            renewal_window: Duration::from_secs(10),
+        };
+        let policy = SandboxPolicy {
+            isolation: IsolationRequirement {
+                min_class: IsolationClass::UserKernel,
+                max_class: Some(IsolationClass::UserKernel),
+                upgrade_policy: IsolationUpgradePolicy::PinExact,
+                required_capabilities: vec![
+                    RuntimeCapability::GpuNvidia,
+                    RuntimeCapability::GpuMemoryCheckpoint,
+                ],
+            },
+            gpu_count: 1,
+            ..SandboxPolicy::default()
+        };
+        let created = plane
+            .create_with_policy(
+                CreateRequest {
+                    key: key.clone(),
+                    spec,
+                    idempotency_key: IdempotencyKey::new("gpu-cp-create").expect("idem"),
+                    now_unix_ms: 1_100,
+                },
+                policy,
+            )
+            .expect("create");
+        let start_cmd = plane
+            .assign_node(
+                &key,
+                &src_node,
+                created.sandbox.revision,
+                IdempotencyKey::new("gpu-cp-assign").expect("idem"),
+            )
+            .expect("assign");
+        let running = plane
+            .apply_node_event(
+                &key,
+                NodeEvent {
+                    operation_id: start_cmd.operation_id,
+                    sandbox: "sb-gpu-cp".to_owned(),
+                    generation: start_cmd.generation,
+                    fence_token: start_cmd.fence_token,
+                    observed: SandboxStateWire::Running,
+                    checkpoint: None,
+                    error: None,
+                },
+            )
+            .expect("running");
+
+        // While Running, n-l4-src has 0 available GPUs.
+        let src_view_running = plane
+            .state()
+            .expect("state")
+            .node_capacities()
+            .into_iter()
+            .find(|n| n.id == "n-l4-src")
+            .expect("src node");
+        assert_eq!(src_view_running.available_gpus, 0);
+
+        // Pause -> CheckpointRecord captures gpu_compat (sm_89, 550.54, 24576 MiB) and releases GPU!
+        let pause_op = plane
+            .request_node_command(
+                &key,
+                running.revision,
+                IdempotencyKey::new("gpu-cp-pause").expect("idem"),
+                OperationKind::Snapshot,
+                DesiredState::Paused,
+                NodeCommandKind::Snapshot {
+                    checkpoint_id: "cp-gpu-1".to_owned(),
+                },
+            )
+            .expect("pause op");
+        let _paused = plane
+            .apply_node_event(
+                &key,
+                NodeEvent {
+                    operation_id: pause_op.operation.id,
+                    sandbox: "sb-gpu-cp".to_owned(),
+                    generation: pause_op.operation.generation,
+                    fence_token: pause_op.operation.fence_token,
+                    observed: SandboxStateWire::Paused,
+                    checkpoint: Some(CheckpointRef {
+                        source_sandbox: "sb-gpu-cp".to_owned(),
+                        checkpoint_id: "cp-gpu-1".to_owned(),
+                    }),
+                    error: None,
+                },
+            )
+            .expect("paused");
+
+        let state = plane.state().expect("state");
+        let cp_rec = state
+            .checkpoints
+            .iter()
+            .find(|c| c.checkpoint_id == "cp-gpu-1")
+            .expect("checkpoint record");
+        let gpu_compat = cp_rec.gpu_compat.as_ref().expect("derived gpu_compat");
+        assert_eq!(gpu_compat.gpu_arch, "sm_89");
+        assert_eq!(gpu_compat.driver_major, 550);
+        assert_eq!(gpu_compat.driver_minor, 54);
+        assert_eq!(gpu_compat.vram_mib, 24_576);
+        assert_eq!(gpu_compat.gpu_count, 1);
+
+        // Zero GPU hold while Paused: n-l4-src immediately shows 1 available GPU again!
+        let src_view_paused = state
+            .node_capacities()
+            .into_iter()
+            .find(|n| n.id == "n-l4-src")
+            .expect("src node");
+        assert_eq!(src_view_paused.available_gpus, 1);
+
+        // Cordon n-l4-src -> ONLY incompatible nodes remain -> scheduler MUST fail closed (None)!
+        plane
+            .set_node_lifecycle_state(
+                &src_node,
+                NodeLifecycleState::Cordoned,
+                Some("maintenance".to_owned()),
+                None,
+                1_200,
+            )
+            .expect("cordon src");
+        let state_cordoned = plane.state().expect("state");
+        let sb_paused = state_cordoned
+            .sandboxes
+            .iter()
+            .find(|s| s.sandbox == "sb-gpu-cp")
+            .expect("paused sb");
+        assert!(
+            state_cordoned
+                .select_node_for_sandbox_with_policy(
+                    sb_paused,
+                    None,
+                    1_250,
+                    60_000,
+                    SchedulerStrategy::LeastLoaded,
+                    &[],
+                    Some(&cloud_policy),
+                )
+                .expect("select ok")
+                .is_none(),
+            "incompatible sm_90, old driver, low VRAM, and non-cuda-checkpoint nodes must all fail closed"
+        );
+
+        // Register a compatible peer node (sm_89, newer minor driver 550.90, 24 GiB VRAM, GpuMemoryCheckpoint).
+        plane
+            .heartbeat_with_metrics(
+                NodeId::new("n-l4-peer").expect("node"),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 32_768,
+                    physical_cpu: 8,
+                    physical_memory_mib: 32_768,
+                    isolation_classes: vec![IsolationClass::UserKernel],
+                    capabilities: gpu_caps,
+                    capacity_cpu_millicores: 8_000,
+                    capacity_gpus: 1,
+                    gpu_model: Some("nvidia-l4".to_owned()),
+                    gpu_vram_mib: 24_576,
+                    cuda_driver_version: Some("550.90.07".to_owned()),
+                    gpu_arch: Some("sm_89".to_owned()),
+                    cuda_checkpoint_available: true,
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_250,
+            )
+            .expect("hb compatible peer");
+
+        let state_with_peer = plane.state().expect("state");
+        let sb_paused2 = state_with_peer
+            .sandboxes
+            .iter()
+            .find(|s| s.sandbox == "sb-gpu-cp")
+            .expect("paused sb");
+        let selected = state_with_peer
+            .select_node_for_sandbox_with_policy(
+                sb_paused2,
+                None,
+                1_260,
+                60_000,
+                SchedulerStrategy::LeastLoaded,
+                &[],
+                Some(&cloud_policy),
+            )
+            .expect("select ok")
+            .expect("must select compatible sm_89 peer");
+        assert_eq!(selected.id, "n-l4-peer");
     }
 }

@@ -104,6 +104,18 @@ impl RuntimeBackendKind {
     /// backend (ADR-014 / ADR-015).
     #[must_use]
     pub fn default_capabilities(self, has_gpu: bool) -> Vec<RuntimeCapability> {
+        self.default_capabilities_with_gpu_checkpoint(has_gpu, false)
+    }
+
+    /// Returns the default orthogonal runtime capabilities advertised by this
+    /// backend, including [`RuntimeCapability::GpuMemoryCheckpoint`] when an
+    /// L2 `gVisor` GPU host has verified NVIDIA `cuda-checkpoint` support (#93).
+    #[must_use]
+    pub fn default_capabilities_with_gpu_checkpoint(
+        self,
+        has_gpu: bool,
+        cuda_checkpoint_available: bool,
+    ) -> Vec<RuntimeCapability> {
         let mut caps = match self {
             Self::Firecracker | Self::AppleVz => vec![
                 RuntimeCapability::InvokeHttp,
@@ -167,6 +179,9 @@ impl RuntimeBackendKind {
             )
         {
             caps.push(RuntimeCapability::GpuNvidia);
+            if self == Self::GVisor && cuda_checkpoint_available {
+                caps.push(RuntimeCapability::GpuMemoryCheckpoint);
+            }
         }
         normalize_runtime_capabilities(caps)
     }
@@ -698,6 +713,7 @@ impl RuntimeSelection {
 }
 
 /// Host probe summary for gVisor (`runsc`) user-space kernel isolation (ADR-014).
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct GVisorCapabilities {
     pub supported: bool,
@@ -709,11 +725,22 @@ pub struct GVisorCapabilities {
     #[serde(default)]
     pub nvproxy_available: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_arch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda_driver_version: Option<String>,
+    #[serde(default)]
+    pub gpu_vram_mib: u32,
+    #[serde(default)]
+    pub cuda_checkpoint_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda_checkpoint_binary: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
 
 /// Probes whether gVisor (`runsc`) is installed on this Linux host and whether
-/// NVIDIA host devices (`/dev/nvidiactl`) are visible for `nvproxy`.
+/// NVIDIA host devices (`/dev/nvidiactl`) and `cuda-checkpoint` (R550+) are
+/// available for `--nvproxy` GPU passthrough & VRAM scale-to-zero (#93).
 #[must_use]
 pub fn probe_gvisor_capabilities() -> GVisorCapabilities {
     if !cfg!(target_os = "linux") {
@@ -723,6 +750,11 @@ pub fn probe_gvisor_capabilities() -> GVisorCapabilities {
             binary: None,
             version: None,
             nvproxy_available: false,
+            gpu_arch: None,
+            cuda_driver_version: None,
+            gpu_vram_mib: 0,
+            cuda_checkpoint_available: false,
+            cuda_checkpoint_binary: None,
             detail: Some("gVisor (runsc) requires a Linux host".to_owned()),
         };
     }
@@ -732,6 +764,11 @@ pub fn probe_gvisor_capabilities() -> GVisorCapabilities {
         .filter(|path| path.is_file())
         .or_else(|| find_binary_on_path("runsc"));
     let nvproxy_available = std::path::Path::new("/dev/nvidiactl").exists();
+    let gpu_probe = if nvproxy_available || env::var_os("MABOX_NVIDIA_SMI_BIN").is_some() {
+        crate::engine_kit::probe_host_nvidia_gpu_capabilities()
+    } else {
+        crate::engine_kit::NvidiaGpuProbeInfo::default()
+    };
 
     let Some(bin_path) = binary else {
         return GVisorCapabilities {
@@ -740,6 +777,11 @@ pub fn probe_gvisor_capabilities() -> GVisorCapabilities {
             binary: None,
             version: None,
             nvproxy_available,
+            gpu_arch: gpu_probe.gpu_arch,
+            cuda_driver_version: gpu_probe.driver_version,
+            gpu_vram_mib: gpu_probe.gpu_vram_mib,
+            cuda_checkpoint_available: gpu_probe.cuda_checkpoint_available,
+            cuda_checkpoint_binary: gpu_probe.cuda_checkpoint_bin,
             detail: Some("`runsc` binary not found in MABOX_RUNSC_BIN or PATH".to_owned()),
         };
     };
@@ -763,6 +805,11 @@ pub fn probe_gvisor_capabilities() -> GVisorCapabilities {
         binary: Some(bin_path),
         version,
         nvproxy_available,
+        gpu_arch: gpu_probe.gpu_arch,
+        cuda_driver_version: gpu_probe.driver_version,
+        gpu_vram_mib: gpu_probe.gpu_vram_mib,
+        cuda_checkpoint_available: gpu_probe.cuda_checkpoint_available,
+        cuda_checkpoint_binary: gpu_probe.cuda_checkpoint_bin,
         detail: None,
     }
 }
@@ -1733,8 +1780,8 @@ impl ManagedRuntime {
     pub fn host_compat_class_id(&self) -> Option<String> {
         match self {
             Self::Firecracker(runtime) => Some(runtime.host_runtime_compat().compat_class_id),
+            Self::GVisor(runtime) => runtime.host_runtime_compat().map(|c| c.compat_class_id),
             Self::AppleVz(_)
-            | Self::GVisor(_)
             | Self::Crun(_)
             | Self::Isolate(_)
             | Self::LinuxNamespace(_)
@@ -2890,8 +2937,23 @@ Pages purgeable:                                9368.
             binary: Some(PathBuf::from("/usr/bin/runsc")),
             version: Some("runsc version 2025".to_owned()),
             nvproxy_available: true,
+            gpu_arch: Some("sm_89".to_owned()),
+            cuda_driver_version: Some("550.54.15".to_owned()),
+            gpu_vram_mib: 24_576,
+            cuda_checkpoint_available: true,
+            cuda_checkpoint_binary: Some(PathBuf::from("/usr/local/bin/cuda-checkpoint")),
             detail: None,
         };
+        assert!(
+            RuntimeBackendKind::GVisor
+                .default_capabilities_with_gpu_checkpoint(true, true)
+                .contains(&RuntimeCapability::GpuMemoryCheckpoint)
+        );
+        assert!(
+            !RuntimeBackendKind::GVisor
+                .default_capabilities_with_gpu_checkpoint(true, false)
+                .contains(&RuntimeCapability::GpuMemoryCheckpoint)
+        );
 
         // 1) Default cloud policy ([MicroVm]): forbids gVisor and LinuxNamespace even when installed.
         let default_policy = CloudRuntimePolicy::default();

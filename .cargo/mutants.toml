@@ -9,6 +9,7 @@ examine_globs = [
     "crates/mabox-core/src/fsm/guest_vfs/bridge.rs",
     "crates/mabox-core/src/fsm/guest_vfs/service_proc.rs",
     "crates/mabox-core/src/fsm/node/dormant.rs",
+    "crates/mabox-core/src/fsm/node/gpu_checkpoint.rs",
     "crates/mabox-core/src/fsm/node/instance_lifecycle.rs",
     "crates/mabox-core/src/fsm/node/preemption.rs",
     "crates/mabox-core/src/fsm/node/resource_pool.rs",

@@ -123,6 +123,8 @@ pub struct WorkerPollRequest {
     pub gpu_model: Option<String>,
     pub gpu_vram_mib: u32,
     pub cuda_driver_version: Option<String>,
+    pub gpu_arch: Option<String>,
+    pub cuda_checkpoint_available: bool,
     pub trusted_tenant_scope: Option<String>,
 }
 
@@ -431,6 +433,10 @@ pub struct ShardedWorkerConfig {
     pub gpu_vram_mib: u32,
     /// Host NVIDIA driver version (e.g. `"550.54.15"`).
     pub cuda_driver_version: Option<String>,
+    /// Host NVIDIA GPU compute architecture (e.g. `"sm_89"`, `"sm_90"`).
+    pub gpu_arch: Option<String>,
+    /// Whether host `cuda-checkpoint` + driver `>= 550` support GPU VRAM checkpointing.
+    pub cuda_checkpoint_available: bool,
     /// Single-tenant ownership lock enabling `IsolationClass::Container` (ADR-014).
     pub trusted_tenant_scope: Option<String>,
     /// Optional node-wide zero-compute `Dormant` rootfs handler wired into
@@ -1304,6 +1310,8 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             gpu_model: config.gpu_model.clone(),
             gpu_vram_mib: config.gpu_vram_mib,
             cuda_driver_version: config.cuda_driver_version.clone(),
+            gpu_arch: config.gpu_arch.clone(),
+            cuda_checkpoint_available: config.cuda_checkpoint_available,
             trusted_tenant_scope: config.trusted_tenant_scope.clone(),
         };
 
@@ -2998,6 +3006,7 @@ async fn execute_template_build_dispatch<T: ControlTransport>(
             golden_vcpu_count: None,
             golden_memory_mib: None,
             golden_tap_enabled: None,
+            golden_gpu_compat: None,
             init_path: None,
             oci_metadata: None,
             cache_key: None,
@@ -3038,6 +3047,7 @@ async fn execute_template_build_dispatch<T: ControlTransport>(
             golden_vcpu_count: outcome.golden_vcpu_count,
             golden_memory_mib: outcome.golden_memory_mib,
             golden_tap_enabled: outcome.golden_tap_enabled,
+            golden_gpu_compat: outcome.golden_gpu_compat,
             init_path: outcome.init_path,
             oci_metadata: Some(outcome.oci_metadata),
             cache_key: outcome.cache_key,
@@ -3058,6 +3068,7 @@ async fn execute_template_build_dispatch<T: ControlTransport>(
             golden_vcpu_count: None,
             golden_memory_mib: None,
             golden_tap_enabled: None,
+            golden_gpu_compat: None,
             init_path: None,
             oci_metadata: None,
             cache_key: None,
@@ -4870,6 +4881,8 @@ mod tests {
             gpu_model: None,
             gpu_vram_mib: 0,
             cuda_driver_version: None,
+            gpu_arch: None,
+            cuda_checkpoint_available: false,
             trusted_tenant_scope: None,
             dormant_handler: None,
         };
@@ -5058,6 +5071,8 @@ mod tests {
             gpu_model: None,
             gpu_vram_mib: 0,
             cuda_driver_version: None,
+            gpu_arch: None,
+            cuda_checkpoint_available: false,
             trusted_tenant_scope: None,
             dormant_handler: None,
         };
@@ -5084,6 +5099,7 @@ mod tests {
                     steps: Vec::new(),
                     vcpu_count: 1,
                     memory_mib: 512,
+                    gpu_count: 0,
                     disk_size_mib: None,
                     arch: "amd64".to_owned(),
                     pool: DEFAULT_POOL_ID.to_owned(),
@@ -5197,6 +5213,8 @@ mod tests {
             gpu_model: None,
             gpu_vram_mib: 0,
             cuda_driver_version: None,
+            gpu_arch: None,
+            cuda_checkpoint_available: false,
             trusted_tenant_scope: None,
             dormant_handler: None,
         };
@@ -5354,6 +5372,8 @@ mod tests {
             gpu_model: None,
             gpu_vram_mib: 0,
             cuda_driver_version: None,
+            gpu_arch: None,
+            cuda_checkpoint_available: false,
             trusted_tenant_scope: None,
             dormant_handler: None,
         };
@@ -5607,6 +5627,8 @@ mod tests {
             gpu_model: None,
             gpu_vram_mib: 0,
             cuda_driver_version: None,
+            gpu_arch: None,
+            cuda_checkpoint_available: false,
             trusted_tenant_scope: None,
             dormant_handler: None,
         };
@@ -5829,6 +5851,8 @@ mod tests {
             gpu_model: None,
             gpu_vram_mib: 0,
             cuda_driver_version: None,
+            gpu_arch: None,
+            cuda_checkpoint_available: false,
             trusted_tenant_scope: None,
             dormant_handler: None,
         };
@@ -6116,6 +6140,8 @@ mod tests {
                 gpu_model: None,
                 gpu_vram_mib: 0,
                 cuda_driver_version: None,
+                gpu_arch: None,
+                cuda_checkpoint_available: false,
                 trusted_tenant_scope: None,
                 dormant_handler: None,
             };
@@ -6233,6 +6259,8 @@ mod tests {
                 gpu_model: None,
                 gpu_vram_mib: 0,
                 cuda_driver_version: None,
+                gpu_arch: None,
+                cuda_checkpoint_available: false,
                 trusted_tenant_scope: None,
                 dormant_handler: None,
             };
@@ -6393,6 +6421,8 @@ mod tests {
             gpu_model: None,
             gpu_vram_mib: 0,
             cuda_driver_version: None,
+            gpu_arch: None,
+            cuda_checkpoint_available: false,
             trusted_tenant_scope: None,
             dormant_handler: None,
         };
@@ -6581,6 +6611,8 @@ mod tests {
             gpu_model: None,
             gpu_vram_mib: 0,
             cuda_driver_version: None,
+            gpu_arch: None,
+            cuda_checkpoint_available: false,
             trusted_tenant_scope: None,
             dormant_handler: None,
         };
@@ -6962,6 +6994,8 @@ mod tests {
             gpu_model: None,
             gpu_vram_mib: 0,
             cuda_driver_version: None,
+            gpu_arch: None,
+            cuda_checkpoint_available: false,
             trusted_tenant_scope: None,
             dormant_handler: None,
         };
@@ -7080,6 +7114,8 @@ mod tests {
             gpu_model: None,
             gpu_vram_mib: 0,
             cuda_driver_version: None,
+            gpu_arch: None,
+            cuda_checkpoint_available: false,
             trusted_tenant_scope: None,
             dormant_handler: None,
         };
@@ -7219,6 +7255,8 @@ mod tests {
             gpu_model: None,
             gpu_vram_mib: 0,
             cuda_driver_version: None,
+            gpu_arch: None,
+            cuda_checkpoint_available: false,
             trusted_tenant_scope: None,
             dormant_handler: Some(Arc::clone(&dormant_handler)),
         };

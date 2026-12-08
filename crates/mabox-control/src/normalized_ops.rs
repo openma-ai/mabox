@@ -244,6 +244,7 @@ pub(crate) async fn op_heartbeat(
     )?;
     let capacity_gpus = i32::try_from(metrics.capacity_gpus).unwrap_or(i32::MAX);
     let gpu_vram_mib = i32::try_from(metrics.gpu_vram_mib).unwrap_or(i32::MAX);
+    let cuda_checkpoint_available = metrics.cuda_checkpoint_available;
     let node_id = node.0.as_str();
     let stmt = client
         .prepare_cached(
@@ -254,8 +255,8 @@ pub(crate) async fn op_heartbeat(
                      host_memory_used_pct, host_cpu_used_pct, preempting, pool, active_ingress_sandboxes, \
                      cached_artifacts, release_id, agent_version, supported_compat_classes, reattach_capable, peer_advertise_addr, \
                      isolation_classes, capabilities, capacity_cpu_millicores, capacity_gpus, \
-                     gpu_model, gpu_vram_mib, cuda_driver_version, trusted_tenant_scope, insert_order\
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, nextval('mabox_order_seq')) \
+                     gpu_model, gpu_vram_mib, cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, insert_order\
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, nextval('mabox_order_seq')) \
                  ON CONFLICT (node_id) DO UPDATE SET \
                      last_heartbeat_unix_ms = EXCLUDED.last_heartbeat_unix_ms, \
                      capacity_cpu = EXCLUDED.capacity_cpu, \
@@ -280,6 +281,8 @@ pub(crate) async fn op_heartbeat(
                      gpu_model = EXCLUDED.gpu_model, \
                      gpu_vram_mib = EXCLUDED.gpu_vram_mib, \
                      cuda_driver_version = EXCLUDED.cuda_driver_version, \
+                     gpu_arch = EXCLUDED.gpu_arch, \
+                     cuda_checkpoint_available = EXCLUDED.cuda_checkpoint_available, \
                      trusted_tenant_scope = EXCLUDED.trusted_tenant_scope \
                  RETURNING 1\
              ) \
@@ -315,6 +318,8 @@ pub(crate) async fn op_heartbeat(
                 &metrics.gpu_model,
                 &gpu_vram_mib,
                 &metrics.cuda_driver_version,
+                &metrics.gpu_arch,
+                &cuda_checkpoint_available,
                 &metrics.trusted_tenant_scope,
             ],
         )
@@ -1414,6 +1419,46 @@ pub(crate) async fn op_apply_node_event_at(
                 && event.error.is_none()
                 && let Some(cp) = &event.checkpoint
             {
+                let derived_gpu_compat = if persisted.policy.gpu_count > 0
+                    && let Some(nid) = persisted.assigned_node.as_deref()
+                {
+                    let node_stmt = client
+                        .prepare_cached(
+                            "SELECT capabilities, gpu_vram_mib, cuda_driver_version, gpu_arch, cuda_checkpoint_available \
+                             FROM mabox_nodes WHERE node_id = $1",
+                        )
+                        .await
+                        .map_err(backend_err)?;
+                    client
+                        .query_opt(&node_stmt, &[&nid])
+                        .await
+                        .map_err(backend_err)?
+                        .and_then(|nr| {
+                            let caps = nr
+                                .try_get::<_, Json<Vec<crate::RuntimeCapability>>>(0)
+                                .ok()?
+                                .0;
+                            let vram =
+                                u32::try_from(nr.try_get::<_, i32>(1).ok()?.max(0)).unwrap_or(0);
+                            let drv: Option<String> = nr.try_get(2).ok()?;
+                            let arch: Option<String> = nr.try_get(3).ok()?;
+                            let cc_avail: bool = nr.try_get(4).ok()?;
+                            if !cc_avail
+                                || !crate::normalize_runtime_capabilities(caps)
+                                    .contains(&crate::RuntimeCapability::GpuMemoryCheckpoint)
+                            {
+                                return None;
+                            }
+                            mabox_core::fsm::node::GpuCheckpointCompatSpec::from_raw(
+                                drv.as_deref()?,
+                                arch.as_deref()?,
+                                vram,
+                                persisted.policy.gpu_count,
+                            )
+                        })
+                } else {
+                    None
+                };
                 let cp_rec = CheckpointRecord {
                     tenant: persisted.tenant.clone(),
                     sandbox: cp.source_sandbox.clone(),
@@ -1423,6 +1468,7 @@ pub(crate) async fn op_apply_node_event_at(
                     node_id: persisted.assigned_node.clone(),
                     storage_bytes: None,
                     compat_class_id: persisted.policy.required_compat_class.clone(),
+                    gpu_compat: derived_gpu_compat,
                     created_unix_ms: at_unix_ms,
                     deleted_unix_ms: None,
                     error: None,

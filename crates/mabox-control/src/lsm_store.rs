@@ -2315,6 +2315,8 @@ impl LsmStore {
                 gpu_model: metrics.gpu_model,
                 gpu_vram_mib: metrics.gpu_vram_mib,
                 cuda_driver_version: metrics.cuda_driver_version,
+                gpu_arch: metrics.gpu_arch,
+                cuda_checkpoint_available: metrics.cuda_checkpoint_available,
                 trusted_tenant_scope: metrics.trusted_tenant_scope,
                 host_zram: metrics.host_zram,
             },
@@ -2600,6 +2602,15 @@ impl LsmStore {
             report.checkpoint.checkpoint_id.clone(),
         );
         let durable_unix_ms = (!report.local_only_peer_handoff).then_some(report.at_unix_ms);
+        let derived_gpu_compat = self
+            .inner
+            .nodes
+            .pin()
+            .get(&report.node_id)
+            .and_then(|node| {
+                node.item
+                    .derive_gpu_checkpoint_compat(new_sb.item.policy.gpu_count)
+            });
         let cp_rec = Arc::new(CheckpointRecord {
             tenant: key.tenant.clone(),
             sandbox: report.checkpoint.source_sandbox.clone(),
@@ -2612,6 +2623,7 @@ impl LsmStore {
                 .compat_class_id
                 .clone()
                 .or_else(|| new_sb.item.policy.required_compat_class.clone()),
+            gpu_compat: derived_gpu_compat,
             created_unix_ms: report.at_unix_ms,
             deleted_unix_ms: None,
             error: None,
@@ -3880,6 +3892,15 @@ impl LsmStore {
                     cp.checkpoint_id.clone(),
                 );
                 let existing = self.inner.checkpoints.pin().get(&cp_key).cloned();
+                let derived_gpu_compat = new_sb
+                    .item
+                    .assigned_node
+                    .as_deref()
+                    .and_then(|nid| self.inner.nodes.pin().get(nid).cloned())
+                    .and_then(|node| {
+                        node.item
+                            .derive_gpu_checkpoint_compat(new_sb.item.policy.gpu_count)
+                    });
                 let mut rec = existing.map_or_else(
                     || CheckpointRecord {
                         tenant: key.tenant.clone(),
@@ -3890,6 +3911,7 @@ impl LsmStore {
                         node_id: new_sb.item.assigned_node.clone(),
                         storage_bytes: None,
                         compat_class_id: new_sb.item.policy.required_compat_class.clone(),
+                        gpu_compat: derived_gpu_compat.clone(),
                         created_unix_ms: at_unix_ms,
                         deleted_unix_ms: None,
                         error: None,
@@ -3903,6 +3925,9 @@ impl LsmStore {
                 rec.error = None;
                 if rec.node_id.is_none() {
                     rec.node_id.clone_from(&new_sb.item.assigned_node);
+                }
+                if rec.gpu_compat.is_none() {
+                    rec.gpu_compat = derived_gpu_compat;
                 }
                 (cp_key, Arc::new(rec))
             })
@@ -7252,6 +7277,7 @@ impl LsmStore {
                 node_id: Some(event.node_id.clone()),
                 storage_bytes: None,
                 compat_class_id: None,
+                gpu_compat: None,
                 created_unix_ms: event.at_unix_ms,
                 deleted_unix_ms: None,
                 error: match &event.remote_state {

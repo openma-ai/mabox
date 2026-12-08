@@ -3774,6 +3774,7 @@ fn parse_template_build_args(
         harness: None,
         auto_prewarm,
         prewarm_replicas,
+        gpu_count: 0,
     };
 
     Ok(ParsedTemplateBuild {

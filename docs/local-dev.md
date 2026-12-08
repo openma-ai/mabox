@@ -254,7 +254,7 @@ mabox exec agent-a -- sh -c "echo persisted > /workspace/state.txt"
 
 # Pause to commit a durable checkpoint, then fork or restore later
 mabox pause agent-a
-mabox fork agent-a agent-b --mode disk --disk-size-mib 8192
+mabox fork agent-a --id agent-b --mode disk --disk-size-mib 8192
 mabox exec agent-b -- cat /workspace/state.txt
 ```
 

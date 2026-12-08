@@ -384,6 +384,12 @@ def check_production_delegation(errors: list[str]) -> int:
         ("crates/mabox-node/src/worker.rs", "IdleReclaimState"),
         ("crates/mabox-node/src/engine_kit/resources.rs", "evaluate_ksm_guardrail"),
         ("crates/mabox-node/src/engine_kit/resources.rs", "compute_sandbox_swap_max_bytes"),
+        ("crates/mabox-dcs/src/store.rs", "evaluate_serve_guard"),
+        ("crates/mabox-dcs/src/store.rs", "evaluate_cas_precondition"),
+        ("crates/mabox-dcs/src/store.rs", "is_record_ttl_expired"),
+        ("crates/mabox-dcs/src/coordinator.rs", "DcsTakeoverFsm::transition"),
+        ("crates/mabox-dcs/src/coordinator.rs", "evaluate_standby_takeover"),
+        ("crates/mabox-dcs/src/coordinator.rs", "compute_local_lease_deadline_ms"),
     )
     for rel_path, token in expected_refs:
         full = ROOT / rel_path

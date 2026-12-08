@@ -1,5 +1,14 @@
 [advisories]
 version = 2
+ignore = [
+    # Transitive unmaintained advisories with no upstream replacement yet in
+    # `object_store 0.14` / `slatedb 0.18` / `google-cloud-storage`:
+    # - chrono / humantime: used by object_store, slatedb, and existing cloud SDKs.
+    { id = "RUSTSEC-2026-0543", reason = "chrono is an upstream transitive dependency of object_store, slatedb, and google-cloud-storage with no safe upgrade available yet" },
+    { id = "RUSTSEC-2026-0542", reason = "humantime is an upstream transitive dependency of object_store 0.14 with no safe upgrade available yet" },
+    # - unsafe-libyaml: pulled unconditionally by slatedb -> figment (yaml feature); mabox-dcs never parses untrusted YAML.
+    { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml is pulled transitively by slatedb -> figment; mabox-dcs never invokes figment YAML parsing on untrusted input" },
+]
 
 [licenses]
 version = 2
@@ -16,6 +25,7 @@ allow = [
     "MIT",
     "MPL-2.0",
     "Unicode-3.0",
+    "Zlib",
 ]
 
 [bans]

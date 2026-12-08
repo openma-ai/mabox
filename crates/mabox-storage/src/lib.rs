@@ -22,6 +22,7 @@ pub use dormant::{
     OCI_WHITEOUT_PREFIX, normalize_dormant_segments,
 };
 pub use ext4_reader::{Ext4DirEntry, Ext4Error, Ext4FileData, Ext4Reader, Ext4Stat};
+pub use mabox_core::{NvmeCacheDomain, SharedNvmeCacheBudget};
 pub use pack::{
     CoalescedPackSink, CoalescedPackSinkConfig, CoalescedPackSinkStats, DEFAULT_PACK_FLUSH_WINDOW,
     DEFAULT_PACK_MAX_BYTES, DEFAULT_PACK_MAX_ITEMS, DEFAULT_PACK_MAX_OPEN_EXCHANGES,
@@ -31,8 +32,8 @@ pub use pack::{
     read_partition_span_verified, validate_pack_manifest,
 };
 pub use peer::{
-    PeerClientConfig, PeerFallbackBackend, PeerHintDirectory, PeerTransferStatsSnapshot,
-    normalize_peer_url,
+    CacheNodeEndpoint, DEFAULT_PEER_SHARD_CHUNK_BYTES, PeerClientConfig, PeerFallbackBackend,
+    PeerHintDirectory, PeerTransferStatsSnapshot, normalize_peer_url,
 };
 pub use upload_queue::{
     CheckpointLocalCommit, CheckpointUploadConfig, CheckpointUploadManager,
@@ -5035,6 +5036,9 @@ pub struct LayerStore {
     /// the in-memory `FrequencySketch` is cold).
     template_protected_digests: Arc<Mutex<BTreeSet<Digest>>>,
     default_runtime_compat: Option<RuntimeCompatFingerprint>,
+    /// Optional unified host `NVMe` cache budget shared across `LayerStore` and
+    /// `mabox-vfs` (`TenantReadCache`) (Issue #85).
+    nvme_budget: Option<Arc<SharedNvmeCacheBudget>>,
 }
 
 /// Summary of a node-local template artifact pre-warm operation.
@@ -5180,6 +5184,7 @@ impl LayerStore {
             upload_pinned_digests: Arc::new(Mutex::new(BTreeMap::new())),
             template_protected_digests: Arc::new(Mutex::new(template_protected)),
             default_runtime_compat: None,
+            nvme_budget: None,
         }
     }
 
@@ -5249,7 +5254,32 @@ impl LayerStore {
             upload_pinned_digests: Arc::new(Mutex::new(BTreeMap::new())),
             template_protected_digests: Arc::new(Mutex::new(template_protected)),
             default_runtime_compat: None,
+            nvme_budget: None,
         }
+    }
+
+    /// Attaches a unified host `NVMe` cache budget shared across `LayerStore` and
+    /// `mabox-vfs` (`TenantReadCache`) so idle domains never strand `NVMe`
+    /// capacity while enforcing a single host-wide capacity ceiling (Issue #85).
+    #[must_use]
+    pub fn with_shared_nvme_budget(mut self, budget: Arc<SharedNvmeCacheBudget>) -> Self {
+        let mut reclaimer_store = self.clone();
+        reclaimer_store.nvme_budget = None;
+        budget.register_reclaimer(
+            NvmeCacheDomain::LayerStore,
+            Arc::new(move |reclaim_bytes| {
+                Some(reclaimer_store.evict_cache_bytes_for_budget(reclaim_bytes, &[]))
+            }),
+        );
+        budget.set_usage_only(NvmeCacheDomain::LayerStore, self.cached_nvme_bytes());
+        self.nvme_budget = Some(budget);
+        self
+    }
+
+    /// Returns the attached unified host `NVMe` cache budget, if configured.
+    #[must_use]
+    pub fn shared_nvme_budget(&self) -> Option<Arc<SharedNvmeCacheBudget>> {
+        self.nvme_budget.clone()
     }
 
     /// Configures a custom [`WritableCloneBackend`] for materializing private
@@ -5782,6 +5812,81 @@ impl LayerStore {
         path.is_file().then_some(path)
     }
 
+    /// Returns the local `NVMe` cache path for a previously cached peer byte range
+    /// `[start, end_inclusive]` of CAS blob `digest` (Issue #85 Phase 1/2).
+    #[must_use]
+    pub fn local_peer_range_path(
+        &self,
+        digest: &Digest,
+        start: u64,
+        end_inclusive: u64,
+    ) -> Option<PathBuf> {
+        let path = self.peer_range_path(digest, start, end_inclusive);
+        path.is_file().then_some(path)
+    }
+
+    /// Returns whether this store's configured upstream remote backend supports
+    /// byte-range reads (`HTTP 206 Range` / S3 Range GET).
+    #[must_use]
+    pub fn remote_supports_range_fetch(&self) -> bool {
+        self.remote
+            .as_ref()
+            .is_some_and(|remote| remote.supports_range_fetch())
+    }
+
+    /// Fetches byte range `[start, start + length)` of immutable CAS blob
+    /// `digest` from the configured upstream remote backend, caches it
+    /// atomically under `<root>/cache/peer-ranges/`, and enforces the unified
+    /// host `NVMe` cache budget (used by Tier-2 `CacheOnly` nodes on HTTP 206
+    /// singleflight miss).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] when no remote backend is configured, range
+    /// arithmetic overflows, the upstream fetch fails, or local persistence fails.
+    pub fn fetch_and_cache_peer_range(
+        &self,
+        digest: &Digest,
+        start: u64,
+        length: u64,
+    ) -> Result<(Vec<u8>, PathBuf), StorageError> {
+        if length == 0 {
+            return Err(StorageError::Backend(
+                "peer range length must be non-zero".into(),
+            ));
+        }
+        let end_inclusive = start
+            .checked_add(length - 1)
+            .ok_or_else(|| StorageError::Backend("peer range offset overflow".into()))?;
+        let path = self.peer_range_path(digest, start, end_inclusive);
+        if path.is_file()
+            && let Ok(existing) = fs::read(&path)
+            && existing.len() as u64 == length
+        {
+            return Ok((existing, path));
+        }
+        let Some(remote) = &self.remote else {
+            return Err(StorageError::ObjectNotFound(blob_key(digest)));
+        };
+        let bytes = remote.fetch_blob_range(digest, start, length)?;
+        if bytes.is_empty() {
+            return Err(StorageError::ObjectNotFound(blob_key(digest)));
+        }
+        let actual_end = start
+            .checked_add((bytes.len() as u64).saturating_sub(1))
+            .ok_or_else(|| StorageError::Backend("peer range end overflow".into()))?;
+        let cache_path = self.peer_range_path(digest, start, actual_end);
+        self.ensure_layout()?;
+        write_atomic(&cache_path, &bytes)?;
+        if self.nvme_budget.is_some() {
+            self.sync_shared_nvme_budget(&[]);
+        } else {
+            let max_range_bytes = self.config.warm_cache_capacity_bytes;
+            let _ = self.trim_peer_range_cache(max_range_bytes);
+        }
+        Ok((bytes, cache_path))
+    }
+
     /// Reads the raw JSON bytes of a checkpoint manifest strictly from this
     /// node's local manifest directory (never hits peers/remote).
     ///
@@ -5800,6 +5905,30 @@ impl LayerStore {
             Ok(bytes) => Ok(Some(bytes)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(StorageError::Io(error)),
+        }
+    }
+
+    /// Loads checkpoint manifest JSON bytes from local storage or, on miss,
+    /// fetches and caches the manifest from the configured remote backend
+    /// (used by Tier-2 `CacheOnly` nodes with `allow_upstream_fetch = true`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] on invalid path components or backend/I/O error.
+    pub fn load_or_fetch_manifest_bytes(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        if let Some(bytes) = self.load_local_manifest_bytes(sandbox_id, checkpoint_id)? {
+            return Ok(Some(bytes));
+        }
+        match self.load_checkpoint(sandbox_id, checkpoint_id) {
+            Ok(_) => self.load_local_manifest_bytes(sandbox_id, checkpoint_id),
+            Err(StorageError::ManifestNotFound { .. } | StorageError::ObjectNotFound(_)) => {
+                Ok(None)
+            }
+            Err(error) => Err(error),
         }
     }
 
@@ -11741,6 +11870,7 @@ impl LayerStore {
             self.root.join("cache/hot"),
             self.root.join("cache/warm"),
             self.root.join("cache/lazy"),
+            self.root.join("cache/peer-ranges"),
             self.root.join("manifests"),
             self.root.join("rootfs-chunks"),
             self.root.join("pins"),
@@ -11775,6 +11905,204 @@ impl LayerStore {
             .join("cache")
             .join(tier.directory())
             .join(digest.as_str())
+    }
+
+    fn peer_range_path(&self, digest: &Digest, start: u64, end_inclusive: u64) -> PathBuf {
+        self.root
+            .join("cache/peer-ranges")
+            .join(&digest.0[..2])
+            .join(digest.as_str())
+            .join(format!("{start}-{end_inclusive}.range"))
+    }
+
+    fn collect_peer_range_files(&self) -> Vec<(PathBuf, u64, SystemTime)> {
+        let base = self.root.join("cache/peer-ranges");
+        let mut out = Vec::new();
+        let Ok(prefixes) = fs::read_dir(&base) else {
+            return out;
+        };
+        for prefix in prefixes.flatten() {
+            let Ok(digests) = fs::read_dir(prefix.path()) else {
+                continue;
+            };
+            for digest_dir in digests.flatten() {
+                let Ok(files) = fs::read_dir(digest_dir.path()) else {
+                    continue;
+                };
+                for file in files.flatten() {
+                    let path = file.path();
+                    if path.extension().and_then(|e| e.to_str()) != Some("range") {
+                        continue;
+                    }
+                    if let Ok(meta) = file.metadata()
+                        && meta.is_file()
+                    {
+                        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+                        out.push((path, meta.len(), modified));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn trim_peer_range_cache(&self, max_bytes: u64) -> u64 {
+        let mut files = self.collect_peer_range_files();
+        let mut total: u64 = files.iter().map(|(_, len, _)| *len).sum();
+        if total <= max_bytes {
+            return total;
+        }
+        files.sort_by_key(|(_, _, modified)| *modified);
+        for (path, len, _) in files {
+            if total <= max_bytes {
+                break;
+            }
+            if fs::remove_file(&path).is_ok() {
+                total = total.saturating_sub(len);
+            }
+        }
+        total
+    }
+
+    /// Returns total distinct cached `NVMe` bytes currently held by this
+    /// [`LayerStore`] across hot/warm CAS cache tiers (deduplicated by digest so
+    /// hardlinks are counted once) plus cached peer range slices.
+    #[must_use]
+    pub fn cached_nvme_bytes(&self) -> u64 {
+        let mut by_digest = BTreeMap::<Digest, u64>::new();
+        for tier in [CacheTier::Hot, CacheTier::Warm] {
+            if let Ok(entries) = cache_entries(&self.root.join("cache").join(tier.directory())) {
+                for entry in entries {
+                    by_digest
+                        .entry(entry.digest)
+                        .and_modify(|size| *size = (*size).max(entry.bytes))
+                        .or_insert(entry.bytes);
+                }
+            }
+        }
+        let cas_bytes: u64 = by_digest.values().copied().sum();
+        let range_bytes: u64 = self
+            .collect_peer_range_files()
+            .into_iter()
+            .map(|(_, len, _)| len)
+            .sum();
+        cas_bytes.saturating_add(range_bytes)
+    }
+
+    /// Evicts up to `target_free_bytes` of unpinned, non-`LocalOnly` cached `NVMe`
+    /// artifacts to satisfy a unified host `NVMe` cache budget reclaim request,
+    /// returning the authoritative post-eviction [`Self::cached_nvme_bytes`].
+    pub fn evict_cache_bytes_for_budget(
+        &self,
+        target_free_bytes: u64,
+        protected: &[&Digest],
+    ) -> u64 {
+        if target_free_bytes == 0 {
+            return self.cached_nvme_bytes();
+        }
+        let mut freed = 0_u64;
+
+        // 1. Evict oldest peer range slices first (always re-fetchable from remote).
+        let mut range_files = self.collect_peer_range_files();
+        range_files.sort_by_key(|(_, _, modified)| *modified);
+        for (path, len, _) in range_files {
+            if freed >= target_free_bytes {
+                break;
+            }
+            if fs::remove_file(&path).is_ok() {
+                freed = freed.saturating_add(len);
+            }
+        }
+
+        if freed < target_free_bytes {
+            let pinned = self.load_pinned_digests().unwrap_or_default();
+            let local_only_digests = self.load_local_only_manifest_digests();
+            let template_protected = self
+                .template_protected_digests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+
+            let mut candidates_map = BTreeMap::<Digest, (u64, u8, SystemTime)>::new();
+            for tier in [CacheTier::Warm, CacheTier::Hot] {
+                if let Ok(entries) = cache_entries(&self.root.join("cache").join(tier.directory()))
+                {
+                    for entry in entries {
+                        let freq = self.cache_frequency(&entry.digest);
+                        candidates_map
+                            .entry(entry.digest)
+                            .and_modify(|(bytes, f, m)| {
+                                *bytes = (*bytes).max(entry.bytes);
+                                *f = (*f).max(freq);
+                                *m = (*m).max(entry.modified);
+                            })
+                            .or_insert((entry.bytes, freq, entry.modified));
+                    }
+                }
+            }
+
+            let mut evictable: Vec<(Digest, u64, u8, SystemTime, bool)> = candidates_map
+                .into_iter()
+                .filter_map(|(digest, (bytes, freq, modified))| {
+                    let is_protected_or_pinned =
+                        protected.contains(&&digest) || pinned.contains(&digest);
+                    let is_local_only = local_only_digests.contains(&digest);
+                    if !mabox_core::fsm::checkpoint::can_evict_local_blob(
+                        self.has_remote(),
+                        is_local_only,
+                        is_protected_or_pinned,
+                    ) {
+                        return None;
+                    }
+                    Some((
+                        digest.clone(),
+                        bytes,
+                        freq,
+                        modified,
+                        template_protected.contains(&digest),
+                    ))
+                })
+                .collect();
+
+            // Evict cold non-template blobs before template-protected blobs,
+            // breaking ties by GDSF score and modification time.
+            evictable.sort_by(|left, right| {
+                left.4
+                    .cmp(&right.4)
+                    .then_with(|| {
+                        let left_score = u128::from(left.2) * u128::from(right.1.max(1));
+                        let right_score = u128::from(right.2) * u128::from(left.1.max(1));
+                        left_score.cmp(&right_score)
+                    })
+                    .then_with(|| left.3.cmp(&right.3))
+            });
+
+            for (digest, bytes, _, _, _) in evictable {
+                if freed >= target_free_bytes {
+                    break;
+                }
+                let _ = fs::remove_file(self.cache_path(CacheTier::Hot, &digest));
+                let _ = fs::remove_file(self.cache_path(CacheTier::Warm, &digest));
+                self.invalidate_verified(&digest);
+                let _ = fs::remove_file(self.object_path(&digest));
+                freed = freed.saturating_add(bytes);
+            }
+        }
+
+        self.cached_nvme_bytes()
+    }
+
+    fn sync_shared_nvme_budget(&self, protected: &[&Digest]) {
+        let Some(budget) = &self.nvme_budget else {
+            return;
+        };
+        let used = self.cached_nvme_bytes();
+        let effective_limit = budget.record_usage_and_reclaim(NvmeCacheDomain::LayerStore, used);
+        if used > effective_limit {
+            let new_used =
+                self.evict_cache_bytes_for_budget(used.saturating_sub(effective_limit), protected);
+            budget.set_usage_only(NvmeCacheDomain::LayerStore, new_used);
+        }
     }
 
     fn record_cache_access(&self, digest: &Digest) {
@@ -11876,12 +12204,17 @@ impl LayerStore {
             return Ok(());
         }
         self.promote_hot_without_eviction(digest)?;
-        self.enforce_cache_capacity(
-            CacheTier::Hot,
-            self.config.hot_cache_capacity_bytes,
-            true,
-            protected,
-        )
+        let hot_capacity =
+            self.nvme_budget
+                .as_ref()
+                .map_or(self.config.hot_cache_capacity_bytes, |budget| {
+                    self.config
+                        .hot_cache_capacity_bytes
+                        .min(budget.total_capacity_bytes())
+                });
+        self.enforce_cache_capacity(CacheTier::Hot, hot_capacity, true, protected)?;
+        self.sync_shared_nvme_budget(protected);
+        Ok(())
     }
 
     fn load_pinned_digests(&self) -> Result<BTreeSet<Digest>, StorageError> {
@@ -12030,12 +12363,13 @@ impl LayerStore {
             }
         }
         if demote_to_warm {
-            self.enforce_cache_capacity(
-                CacheTier::Warm,
-                self.config.warm_cache_capacity_bytes,
-                false,
-                protected,
-            )?;
+            let warm_capacity = self
+                .nvme_budget
+                .as_ref()
+                .map_or(self.config.warm_cache_capacity_bytes, |budget| {
+                    budget.total_capacity_bytes()
+                });
+            self.enforce_cache_capacity(CacheTier::Warm, warm_capacity, false, protected)?;
         }
         Ok(())
     }
@@ -12052,12 +12386,17 @@ impl LayerStore {
                 }
             }
         }
-        self.enforce_cache_capacity(
-            CacheTier::Hot,
-            self.config.hot_cache_capacity_bytes,
-            true,
-            &[],
-        )
+        let hot_capacity =
+            self.nvme_budget
+                .as_ref()
+                .map_or(self.config.hot_cache_capacity_bytes, |budget| {
+                    self.config
+                        .hot_cache_capacity_bytes
+                        .min(budget.total_capacity_bytes())
+                });
+        self.enforce_cache_capacity(CacheTier::Hot, hot_capacity, true, &[])?;
+        self.sync_shared_nvme_budget(&[]);
+        Ok(())
     }
 
     fn clean_lazy_cache(&self, refs: &RefIndex, cutoff: SystemTime) -> Result<(), StorageError> {

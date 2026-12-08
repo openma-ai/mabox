@@ -143,7 +143,8 @@ pub use mabox_control::{
 pub use mabox_firecracker::HugePagesConfig;
 pub use mabox_firecracker::{BalloonConfig, BalloonUpdate, CpuTemplate as FirecrackerCpuTemplate};
 pub use mabox_protocol::{
-    ActiveExecProcess, DirEntry as GuestDirEntry, ExecSignal, OutputStream as GuestOutputStream,
+    ActiveExecProcess, DirEntry as GuestDirEntry, ExecSignal, HostZramStatus,
+    OutputStream as GuestOutputStream,
 };
 pub use mabox_proxy::{
     EgressProxyPolicy as RuntimeEgressProxyPolicy,
@@ -1060,11 +1061,16 @@ where
     completed_exec_order: VecDeque<String>,
 }
 
-/// Snapshot of host physical RAM read from Linux `/proc/meminfo`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Snapshot of host physical RAM read from Linux `/proc/meminfo`, optionally
+/// enriched with active host `zram` compressed-RAM swap telemetry.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct HostMemoryInfo {
     pub total_mib: u64,
     pub available_mib: u64,
+    /// Active host `zram` compressed-RAM swap pool telemetry (`None` when
+    /// `/dev/zram*` swap is absent or on non-Linux hosts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zram: Option<HostZramStatus>,
 }
 
 impl HostMemoryInfo {
@@ -1078,6 +1084,45 @@ impl HostMemoryInfo {
         let used = self.total_mib.saturating_sub(self.available_mib);
         let pct = used.saturating_mul(100) / self.total_mib;
         u8::try_from(pct.min(100)).unwrap_or(100)
+    }
+
+    /// Returns `true` when at least one active `/dev/zram*` swap device is present.
+    #[must_use]
+    pub fn zram_active(&self) -> bool {
+        self.zram.as_ref().is_some_and(HostZramStatus::is_active)
+    }
+
+    /// Remaining uncompressed `zram` pool headroom in MiB (`0` when inactive).
+    #[must_use]
+    pub fn zram_headroom_mib(&self) -> u64 {
+        self.zram.as_ref().map_or(0, HostZramStatus::headroom_mib)
+    }
+
+    /// Observed `zram` compression ratio (`None` when `zram` is inactive or idle).
+    #[must_use]
+    pub fn zram_compression_ratio(&self) -> Option<f64> {
+        let ratio = self.zram.as_ref()?.compression_ratio();
+        (ratio > 0.0).then_some(ratio)
+    }
+
+    /// Effective uncompressed memory headroom (bytes) combining available host
+    /// RAM with bounded `zram` compressed swap expansion.
+    #[must_use]
+    pub fn effective_headroom_bytes(&self) -> u64 {
+        let avail_bytes = self.available_mib.saturating_mul(1024 * 1024);
+        self.zram
+            .as_ref()
+            .map_or(avail_bytes, |z| z.effective_headroom_bytes(avail_bytes))
+    }
+
+    /// Effective memory density multiplier relative to physical RAM (`>= 1.0`).
+    #[must_use]
+    pub fn effective_density_multiplier(&self) -> f64 {
+        let total_bytes = self.total_mib.saturating_mul(1024 * 1024);
+        let avail_bytes = self.available_mib.saturating_mul(1024 * 1024);
+        self.zram.as_ref().map_or(1.0, |z| {
+            z.effective_density_multiplier(total_bytes, avail_bytes)
+        })
     }
 }
 
@@ -1118,16 +1163,20 @@ pub fn parse_meminfo(meminfo: &str) -> Option<HostMemoryInfo> {
     Some(HostMemoryInfo {
         total_mib: total,
         available_mib: available,
+        zram: None,
     })
 }
 
-/// Reads current host physical memory totals from `/proc/meminfo` (returns
-/// `None` on non-Linux hosts or when `/proc/meminfo` is unreadable).
+/// Reads current host physical memory totals from `/proc/meminfo` and active
+/// `zram` swap telemetry (returns `None` on non-Linux hosts or when
+/// `/proc/meminfo` is unreadable).
 #[must_use]
 pub fn detect_host_memory() -> Option<HostMemoryInfo> {
-    fs::read_to_string("/proc/meminfo")
+    let mut info = fs::read_to_string("/proc/meminfo")
         .ok()
-        .and_then(|contents| parse_meminfo(&contents))
+        .and_then(|contents| parse_meminfo(&contents))?;
+    info.zram = crate::engine_kit::probe_host_zram();
+    Some(info)
 }
 
 /// Cumulative Linux `/proc/stat` aggregate CPU jiffy counters used to compute
@@ -1224,6 +1273,10 @@ pub struct OvercommitConfig {
     pub max_allocated_cpu: u32,
     /// Optional aggregate virtual memory ceiling in MiB across active sandboxes (`0` = unlimited).
     pub max_allocated_memory_mib: u64,
+    /// Semantic host preset governing density headroom reporting and reclaim posture.
+    pub host_preset: HostPreset,
+    /// Pure policy governing idle-aware proactive anonymous reclaim toward `zram`.
+    pub idle_reclaim: crate::engine_kit::IdleReclaimPolicy,
 }
 
 impl Default for OvercommitConfig {
@@ -1237,6 +1290,8 @@ impl Default for OvercommitConfig {
             balloon_reclaim_threshold_pct: 0,
             max_allocated_cpu: 0,
             max_allocated_memory_mib: 0,
+            host_preset: HostPreset::Balanced,
+            idle_reclaim: crate::engine_kit::IdleReclaimPolicy::default(),
         }
     }
 }
@@ -1244,7 +1299,7 @@ impl Default for OvercommitConfig {
 impl OvercommitConfig {
     /// Returns whether host physical memory has crossed the hard OOM-guard watermark.
     #[must_use]
-    pub fn is_under_hard_memory_pressure(&self, host_mem: HostMemoryInfo) -> bool {
+    pub fn is_under_hard_memory_pressure(&self, host_mem: &HostMemoryInfo) -> bool {
         self.max_host_memory_utilization_pct > 0
             && host_mem.used_pct() >= self.max_host_memory_utilization_pct
     }
@@ -1259,7 +1314,7 @@ impl OvercommitConfig {
 
     /// Returns whether host physical memory has crossed the soft balloon-reclaim watermark.
     #[must_use]
-    pub fn is_under_balloon_pressure(&self, host_mem: HostMemoryInfo) -> bool {
+    pub fn is_under_balloon_pressure(&self, host_mem: &HostMemoryInfo) -> bool {
         self.balloon_reclaim_threshold_pct > 0
             && host_mem.used_pct() >= self.balloon_reclaim_threshold_pct
     }
@@ -1276,7 +1331,7 @@ impl OvercommitConfig {
     pub fn effective_advertised_capacity(
         &self,
         physical_cpu: u32,
-        host_mem: Option<HostMemoryInfo>,
+        host_mem: Option<&HostMemoryInfo>,
     ) -> (u32, u64) {
         if let Some(mem) = host_mem
             && self.is_under_hard_memory_pressure(mem)
@@ -1418,6 +1473,24 @@ pub struct FirecrackerRuntimeConfig {
     /// Optional explicit virtualization tier override (`"l0"` bare-metal vs
     /// `"l1"` nested KVM hypervisor). When `None`, auto-detected from `/proc/cpuinfo`.
     pub host_virtualization_tier: Option<String>,
+    /// Semantic host preset governing `cgroup v2` `memory.high` and `memory.swap.max`
+    /// defaults when per-sandbox `zram` overcommit is active (`Balanced` by default).
+    pub host_preset: HostPreset,
+    /// Optional override for `cgroup v2` soft `memory.high` percentage (`0` disables;
+    /// `None` inherits `host_preset`).
+    pub cgroup_memory_high_pct: Option<u8>,
+    /// Optional override for `cgroup v2` bounded `memory.swap.max` percentage
+    /// (`0` forbids swap; `None` inherits `host_preset`).
+    pub cgroup_memory_swap_max_pct: Option<u8>,
+    /// Optional explicit toggle for per-sandbox Firecracker `cgroup v2` placement
+    /// (`None` auto-enables on Linux when active host `zram` is detected).
+    pub zram_overcommit_enabled: Option<bool>,
+    /// Optional host `zram` pool capacity override in bytes (`None` auto-probes
+    /// `/proc/swaps` + `/sys/block/zram*` on Linux).
+    pub zram_pool_disksize_bytes: Option<u64>,
+    /// Optional `cgroup v2` root directory override (`None` uses `/sys/fs/cgroup`
+    /// on Linux; injectable for cross-platform unit tests).
+    pub cgroup_v2_root: Option<PathBuf>,
     /// Optional post-build working-set access capture configuration for Golden
     /// Snapshot publication (`build_template` / `bake_golden_snapshot`).
     /// When `None`, no post-build probe restore is run (zero overhead).
@@ -1711,6 +1784,15 @@ impl fmt::Debug for FirecrackerRuntimeConfig {
                 &self.snapshot_upload_max_pending_bytes,
             )
             .field("host_virtualization_tier", &self.host_virtualization_tier)
+            .field("host_preset", &self.host_preset)
+            .field("cgroup_memory_high_pct", &self.cgroup_memory_high_pct)
+            .field(
+                "cgroup_memory_swap_max_pct",
+                &self.cgroup_memory_swap_max_pct,
+            )
+            .field("zram_overcommit_enabled", &self.zram_overcommit_enabled)
+            .field("zram_pool_disksize_bytes", &self.zram_pool_disksize_bytes)
+            .field("cgroup_v2_root", &self.cgroup_v2_root)
             .field(
                 "golden_working_set_capture",
                 &self.golden_working_set_capture,
@@ -1764,6 +1846,12 @@ impl FirecrackerRuntimeConfig {
             snapshot_upload_concurrency: DEFAULT_SNAPSHOT_UPLOAD_CONCURRENCY,
             snapshot_upload_max_pending_bytes: CheckpointUploadConfig::default().max_pending_bytes,
             host_virtualization_tier: None,
+            host_preset: HostPreset::Balanced,
+            cgroup_memory_high_pct: None,
+            cgroup_memory_swap_max_pct: None,
+            zram_overcommit_enabled: None,
+            zram_pool_disksize_bytes: None,
+            cgroup_v2_root: None,
             golden_working_set_capture: None,
         }
     }
@@ -2057,6 +2145,9 @@ struct FirecrackerRecord {
     policy: SandboxPolicy,
     tap_attachment: Option<TapAttachment>,
     cpu_pin_lease: Option<CpuPinLease>,
+    /// Optional per-sandbox Linux `cgroup v2` leaf directory attached when
+    /// `zram` overcommit is enabled (`memory.high` / `memory.swap.max` / `memory.reclaim`).
+    cgroup_dir: Option<PathBuf>,
     /// Authoritative pure Sans-I/O execution & egress-fencing phase
     /// (`mabox_core::fsm::node::RuntimeInstanceLifecycleFsm`).
     lifecycle: mabox_core::fsm::node::RuntimeInstancePhase,
@@ -3294,6 +3385,7 @@ impl FirecrackerRuntime {
                 golden_vcpu_count,
                 golden_memory_mib,
                 golden_tap_enabled,
+                golden_gpu_compat: None,
                 init_path,
                 oci_metadata,
                 cache_key: Some(cache_key),
@@ -3671,38 +3763,144 @@ impl FirecrackerRuntime {
             })
     }
 
-    /// Proactively inflates `virtio-balloon` on active microVMs with ballooning
-    /// enabled when host physical memory crosses the soft reclaim threshold.
-    /// Returns the number of microVMs whose balloon target was increased.
+    /// Returns the attached per-sandbox `cgroup v2` leaf directory for `id`
+    /// when `zram` overcommit placement is active.
+    #[must_use]
+    pub fn sandbox_cgroup_dir(&self, id: &SandboxId) -> Option<&Path> {
+        self.sandboxes
+            .get(id)
+            .and_then(|record| record.cgroup_dir.as_deref())
+    }
+
+    /// Returns the configured guest memory limit in bytes for an active Firecracker sandbox.
+    #[must_use]
+    pub fn sandbox_memory_limit_bytes(&self, id: &SandboxId) -> Option<u64> {
+        self.sandboxes
+            .get(id)
+            .and_then(|record| record.spec.as_ref())
+            .filter(|spec| spec.memory_mib > 0)
+            .map(|spec| u64::from(spec.memory_mib).saturating_mul(1024 * 1024))
+    }
+
+    /// Triggers bounded `cgroup v2` `memory.reclaim` toward `zram` on one
+    /// Firecracker sandbox without pausing the VM or dropping TCP connections.
+    pub fn reclaim_sandbox_memory(&mut self, id: &SandboxId, reclaim_bytes: u64) -> bool {
+        let Some(cgroup_dir) = self
+            .sandboxes
+            .get(id)
+            .and_then(|record| record.cgroup_dir.as_deref())
+        else {
+            return false;
+        };
+        crate::engine_kit::trigger_cgroup_v2_memory_reclaim(cgroup_dir, reclaim_bytes)
+    }
+
+    fn attach_firecracker_cgroup(
+        &self,
+        id: &SandboxId,
+        pid: u32,
+        guest_memory_mib: u32,
+    ) -> Option<PathBuf> {
+        let zram_pool_bytes = self.config.zram_pool_disksize_bytes.unwrap_or_else(|| {
+            crate::engine_kit::probe_host_zram().map_or(0, |z| z.total_disksize_bytes)
+        });
+        let enabled = self
+            .config
+            .zram_overcommit_enabled
+            .unwrap_or(zram_pool_bytes > 0);
+        if !enabled {
+            return None;
+        }
+        let cgroup_root = if let Some(explicit) = &self.config.cgroup_v2_root {
+            explicit.clone()
+        } else {
+            #[cfg(target_os = "linux")]
+            {
+                PathBuf::from("/sys/fs/cgroup")
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                return None;
+            }
+        };
+        let preset = crate::engine_kit::EngineHostPresetConfig::resolve(
+            RuntimeBackendKind::Firecracker,
+            self.config.host_preset,
+        );
+        let high_pct = self
+            .config
+            .cgroup_memory_high_pct
+            .unwrap_or(preset.cgroup_memory_high_pct);
+        let swap_pct = self
+            .config
+            .cgroup_memory_swap_max_pct
+            .unwrap_or(preset.cgroup_memory_swap_max_pct);
+        let guest_bytes = u64::from(guest_memory_mib).saturating_mul(1024 * 1024);
+        let memory_max_bytes =
+            guest_bytes.saturating_add(crate::engine_kit::FIRECRACKER_CGROUP_VMM_OVERHEAD_BYTES);
+        let memory_high_bytes =
+            crate::engine_kit::compute_cgroup_memory_high(guest_bytes, high_pct);
+        let memory_swap_max_bytes = crate::engine_kit::compute_cgroup_memory_swap_max(
+            guest_bytes,
+            swap_pct,
+            zram_pool_bytes,
+        );
+        crate::engine_kit::attach_pid_to_sandbox_cgroup_v2(
+            &cgroup_root,
+            id.as_str(),
+            pid,
+            crate::engine_kit::FirecrackerCgroupV2Limits {
+                memory_max_bytes,
+                memory_high_bytes,
+                memory_swap_max_bytes,
+            },
+        )
+        .ok()
+    }
+
+    /// Proactively inflates `virtio-balloon` and/or triggers `cgroup v2`
+    /// `memory.reclaim` on active microVMs when host physical memory crosses
+    /// the soft reclaim threshold. Returns the number of microVMs reclaimed.
     pub fn reclaim_memory_under_pressure(&mut self) -> usize {
         let mut reclaimed = 0_usize;
         for (id, record) in &mut self.sandboxes {
-            if !record.balloon_enabled {
-                continue;
-            }
-            let Some(spec) = &record.spec else {
-                continue;
-            };
-            let max_balloon = spec.memory_mib / 2;
-            if max_balloon == 0 || record.balloon_mib >= max_balloon {
-                continue;
-            }
-            let step = (max_balloon / 4).max(16);
-            let next_target = record.balloon_mib.saturating_add(step).min(max_balloon);
-            match record.session.patch_balloon(&BalloonUpdate {
-                amount_mib: next_target,
-            }) {
-                Ok(()) => {
-                    record.balloon_mib = next_target;
-                    reclaimed += 1;
+            let mut did_reclaim = false;
+            if record.balloon_enabled
+                && let Some(spec) = &record.spec
+            {
+                let max_balloon = spec.memory_mib / 2;
+                if max_balloon > 0 && record.balloon_mib < max_balloon {
+                    let step = (max_balloon / 4).max(16);
+                    let next_target = record.balloon_mib.saturating_add(step).min(max_balloon);
+                    match record.session.patch_balloon(&BalloonUpdate {
+                        amount_mib: next_target,
+                    }) {
+                        Ok(()) => {
+                            record.balloon_mib = next_target;
+                            did_reclaim = true;
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "mabox balloon pressure reclaim failed sandbox_id={} target_mib={} error={error}",
+                                id.as_str(),
+                                next_target
+                            );
+                        }
+                    }
                 }
-                Err(error) => {
-                    eprintln!(
-                        "mabox balloon pressure reclaim failed sandbox_id={} target_mib={} error={error}",
-                        id.as_str(),
-                        next_target
-                    );
+            }
+            if !did_reclaim && let Some(cgroup_dir) = &record.cgroup_dir {
+                let mem_mib = record
+                    .spec
+                    .as_ref()
+                    .map_or(512_u64, |s| u64::from(s.memory_mib).max(64));
+                let step_bytes = (mem_mib.saturating_mul(1024 * 1024)) / 4;
+                if crate::engine_kit::trigger_cgroup_v2_memory_reclaim(cgroup_dir, step_bytes) {
+                    did_reclaim = true;
                 }
+            }
+            if did_reclaim {
+                reclaimed += 1;
             }
         }
         reclaimed
@@ -3719,7 +3917,7 @@ impl FirecrackerRuntime {
     pub fn check_overcommit_admission(
         &mut self,
         spec: Option<&SandboxSpec>,
-        host_mem: Option<HostMemoryInfo>,
+        host_mem: Option<&HostMemoryInfo>,
     ) -> Result<(), FirecrackerRuntimeError> {
         let overcommit = self.config.overcommit;
         if let Some(spec) = spec {
@@ -4322,6 +4520,7 @@ impl FirecrackerRuntime {
             spec.vcpu_count,
             settings.pin_physical_cores,
         );
+        let cgroup_dir = self.attach_firecracker_cgroup(id, child.id(), spec.memory_mib);
         let fc_nic = tap_attachment
             .as_ref()
             .map(|att| att.to_firecracker_interface(&self.config.tap_network));
@@ -4337,6 +4536,9 @@ impl FirecrackerRuntime {
             Ok(session) => session,
             Err(error) => {
                 Self::cleanup_failed_child(&mut child, &socket_path);
+                if let Some(cg) = cgroup_dir.as_deref() {
+                    crate::engine_kit::remove_sandbox_cgroup_v2(cg);
+                }
                 if let Some(mut proxy) = egress_proxy.take() {
                     proxy.shutdown();
                 }
@@ -4397,6 +4599,7 @@ impl FirecrackerRuntime {
             policy: normalized_policy,
             tap_attachment,
             cpu_pin_lease,
+            cgroup_dir,
             lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
         };
         let _ = self.write_reattach_manifest(id, &record);
@@ -4545,7 +4748,7 @@ impl FirecrackerRuntime {
             .get(id)
             .and_then(|record| record.spec.clone());
         let admission_spec = spec_opt.or(evicted_spec.as_ref());
-        self.check_overcommit_admission(admission_spec, detect_host_memory())?;
+        self.check_overcommit_admission(admission_spec, detect_host_memory().as_ref())?;
         let mut normalized_policy = policy.clone();
         normalized_policy.ensure_secret_placeholders();
         let source_sandbox = checkpoint
@@ -4978,6 +5181,7 @@ impl FirecrackerRuntime {
                 policy: normalized_policy,
                 tap_attachment: manifest.tap_attachment.clone(),
                 cpu_pin_lease: None,
+                cgroup_dir: None,
                 lifecycle,
             };
             let _ = self.write_reattach_manifest(&id, &record);
@@ -5140,6 +5344,9 @@ impl FirecrackerRuntime {
             .remove(id)
             .ok_or_else(|| FirecrackerRuntimeError::NotFound(id.clone()))?;
         let _ = record.process.terminate();
+        if let Some(cg) = record.cgroup_dir.take() {
+            crate::engine_kit::remove_sandbox_cgroup_v2(&cg);
+        }
         if let Some(mut ublk) = record.ublk_rootfs.take() {
             emit_ublk_rootfs_stats(id.as_str(), "evict_on_pause", ublk.device.stats());
             ublk.shutdown_and_cleanup();
@@ -5645,7 +5852,7 @@ impl RuntimeControl for FirecrackerRuntime {
         if self.sandboxes.contains_key(id) || self.evicted_paused.contains_key(id) {
             return Err(FirecrackerRuntimeError::AlreadyRunning(id.clone()));
         }
-        self.check_overcommit_admission(Some(spec), detect_host_memory())?;
+        self.check_overcommit_admission(Some(spec), detect_host_memory().as_ref())?;
         let settings = self.resolve_vm_settings_for_spec(policy, Some(spec));
         if let Some(golden) = &settings.golden_snapshot {
             match self.check_golden_snapshot_compatibility(golden, spec, policy) {
@@ -6711,6 +6918,9 @@ impl RuntimeControl for FirecrackerRuntime {
                 id.as_str()
             );
         }
+        if let Some(cg) = record.cgroup_dir.take() {
+            crate::engine_kit::remove_sandbox_cgroup_v2(&cg);
+        }
         if let Some(mut ublk) = record.ublk_rootfs.take() {
             emit_ublk_rootfs_stats(id.as_str(), "destroy", ublk.device.stats());
             ublk.shutdown_and_cleanup();
@@ -6843,7 +7053,7 @@ impl FirecrackerRuntime {
             .get(id)
             .and_then(|record| record.spec.clone());
         let admission_spec = spec_opt.or(evicted_spec.as_ref());
-        self.check_overcommit_admission(admission_spec, detect_host_memory())?;
+        self.check_overcommit_admission(admission_spec, detect_host_memory().as_ref())?;
         let mut normalized_policy = policy.clone();
         normalized_policy.ensure_secret_placeholders();
         let settings = self.resolve_vm_settings(&normalized_policy);
@@ -7342,8 +7552,24 @@ impl FirecrackerRuntime {
                     .map(|p| p.default_vcpu_count)
             })
             .unwrap_or(1);
+        let restore_mem_mib = spec_opt
+            .map(|s| s.memory_mib)
+            .or_else(|| {
+                self.evicted_paused
+                    .get(id)
+                    .and_then(|r| r.spec.as_ref().map(|s| s.memory_mib))
+            })
+            .or_else(|| {
+                normalized_policy
+                    .profile
+                    .as_deref()
+                    .and_then(|name| self.config.profiles.get(name))
+                    .map(|p| p.default_memory_mib)
+            })
+            .unwrap_or(512);
         let cpu_pin_lease =
             self.pin_firecracker_child(id, child.id(), restore_vcpus, settings.pin_physical_cores);
+        let cgroup_dir = self.attach_firecracker_cgroup(id, child.id(), restore_mem_mib);
         let abs_snapshot_path =
             absolutize_path(&snapshot_path).map_err(FirecrackerRuntimeError::Io)?;
         let abs_memory_backend_path =
@@ -7391,6 +7617,9 @@ impl FirecrackerRuntime {
                     checkpoint.id.as_str()
                 );
                 Self::cleanup_failed_child(&mut child, &socket_path);
+                if let Some(cg) = cgroup_dir.as_deref() {
+                    crate::engine_kit::remove_sandbox_cgroup_v2(cg);
+                }
                 if let Some(mut uffd) = uffd_server.take() {
                     emit_uffd_stats(id.as_str(), "restore_failed", uffd.stats());
                     uffd.shutdown();
@@ -7515,6 +7744,7 @@ impl FirecrackerRuntime {
             policy: normalized_policy,
             tap_attachment,
             cpu_pin_lease,
+            cgroup_dir,
             lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
         };
         let _ = self.write_reattach_manifest(id, &record);
@@ -11596,6 +11826,7 @@ mod tests {
                 policy: SandboxPolicy::default(),
                 tap_attachment: None,
                 cpu_pin_lease: None,
+                cgroup_dir: None,
                 lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
             },
         );
@@ -11747,6 +11978,7 @@ mod tests {
                 policy: SandboxPolicy::default(),
                 tap_attachment: None,
                 cpu_pin_lease: None,
+                cgroup_dir: None,
                 lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
             },
         );
@@ -12521,6 +12753,7 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
                 policy: live_policy,
                 tap_attachment: Some(tap_att.clone()),
                 cpu_pin_lease: None,
+                cgroup_dir: None,
                 lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
             },
         );
@@ -12727,6 +12960,7 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
             steps: Vec::new(),
             vcpu_count: 2,
             memory_mib: 2048,
+            gpu_count: 0,
             disk_size_mib: None,
             arch: "amd64".to_owned(),
             pool: "default".to_owned(),
@@ -13002,6 +13236,133 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
             .prepare_golden_bake_spec(&prepared)
             .expect("cas passthrough");
         assert_eq!(passthrough.image_ref, prepared.image_ref);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn firecracker_cgroup_v2_zram_placement_proactive_reclaim_and_host_memory_serde() {
+        let root = std::env::temp_dir().join(format!(
+            "mabox-fc-zram-cgroup-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let cgroup_root = root.join("cgroup");
+        std::fs::create_dir_all(&cgroup_root).expect("mkdir cgroup root");
+        let gib = 1024_u64 * 1024 * 1024;
+        let mib = 1024_u64 * 1024;
+
+        // 1. Active zram pool + AgentDensity attaches per-sandbox cgroup v2 with bounded limits.
+        let mut cfg = super::FirecrackerRuntimeConfig::new("/bin/true", "/tmp/rootfs.ext4", &root);
+        cfg.host_preset = crate::HostPreset::AgentDensity;
+        cfg.cgroup_v2_root = Some(cgroup_root.clone());
+        cfg.zram_pool_disksize_bytes = Some(16 * gib);
+        let mut rt = FirecrackerRuntime::new(cfg);
+
+        let sb = SandboxId::new("sb-fc-zram-1").expect("id");
+        let cg_dir = rt
+            .attach_firecracker_cgroup(&sb, 4242, 512)
+            .expect("must create and attach per-sandbox cgroup");
+        assert_eq!(
+            std::fs::read_to_string(cg_dir.join("memory.max"))
+                .expect("memory.max")
+                .trim(),
+            (512 * mib + crate::engine_kit::FIRECRACKER_CGROUP_VMM_OVERHEAD_BYTES).to_string()
+        );
+        assert_eq!(
+            std::fs::read_to_string(cg_dir.join("memory.high"))
+                .expect("memory.high")
+                .trim(),
+            crate::engine_kit::compute_cgroup_memory_high(512 * mib, 80)
+                .expect("high")
+                .to_string()
+        );
+        assert_eq!(
+            std::fs::read_to_string(cg_dir.join("memory.swap.max"))
+                .expect("memory.swap.max")
+                .trim(),
+            (384 * mib).to_string()
+        );
+        assert_eq!(
+            std::fs::read_to_string(cg_dir.join("cgroup.procs"))
+                .expect("cgroup.procs")
+                .trim(),
+            "4242"
+        );
+
+        // Proactive cgroup memory.reclaim writes bounded byte target directly to leaf cgroup.
+        std::fs::write(cg_dir.join("memory.reclaim"), "").expect("seed memory.reclaim");
+        assert!(crate::engine_kit::trigger_cgroup_v2_memory_reclaim(
+            &cg_dir,
+            64 * mib
+        ));
+        assert_eq!(
+            std::fs::read_to_string(cg_dir.join("memory.reclaim"))
+                .expect("read memory.reclaim")
+                .trim(),
+            (64 * mib).to_string()
+        );
+        // Non-existent sandbox returns false cleanly.
+        assert!(!rt.reclaim_sandbox_memory(&sb, 64 * mib));
+        // On real cgroupfs, rmdir removes an empty leaf cgroup directory; clean fake regular files first.
+        for name in [
+            "memory.max",
+            "memory.high",
+            "memory.swap.max",
+            "cgroup.procs",
+            "memory.reclaim",
+        ] {
+            let _ = std::fs::remove_file(cg_dir.join(name));
+        }
+        crate::engine_kit::remove_sandbox_cgroup_v2(&cg_dir);
+        assert!(!cg_dir.exists());
+
+        // 2. Host without zram (disksize == 0) degrades cleanly to no Firecracker cgroup attachment.
+        let mut no_zram_cfg =
+            super::FirecrackerRuntimeConfig::new("/bin/true", "/tmp/rootfs.ext4", &root);
+        no_zram_cfg.cgroup_v2_root = Some(cgroup_root.clone());
+        no_zram_cfg.zram_pool_disksize_bytes = Some(0);
+        let no_zram_rt = FirecrackerRuntime::new(no_zram_cfg);
+        assert!(
+            no_zram_rt
+                .attach_firecracker_cgroup(&sb, 4242, 512)
+                .is_none()
+        );
+
+        // 3. HostMemoryInfo backward-compatible serde round-trip with and without `zram`.
+        let legacy_json = r#"{"total_mib":16384,"available_mib":8192}"#;
+        let legacy_info: crate::HostMemoryInfo =
+            serde_json::from_str(legacy_json).expect("legacy HostMemoryInfo");
+        assert_eq!(legacy_info.total_mib, 16_384);
+        assert_eq!(legacy_info.used_pct(), 50);
+        assert!(legacy_info.zram.is_none());
+        assert!(!legacy_info.zram_active());
+
+        let with_zram = crate::HostMemoryInfo {
+            total_mib: 16_384,
+            available_mib: 8_192,
+            zram: Some(mabox_protocol::HostZramStatus {
+                active_devices: 1,
+                comp_algorithm: Some("zstd".to_owned()),
+                total_disksize_bytes: 8 * gib,
+                orig_data_bytes: 2 * gib,
+                compr_data_bytes: 512 * mib,
+                mem_used_total_bytes: 600 * mib,
+                compression_ratio_milli: 4_000,
+                headroom_bytes: 6 * gib,
+                swap_faults_total: 128,
+            }),
+        };
+        assert!(with_zram.zram_active());
+        assert_eq!(with_zram.zram_headroom_mib(), 6 * 1024);
+        assert_eq!(with_zram.zram_compression_ratio(), Some(4.0));
+        let encoded = serde_json::to_string(&with_zram).expect("serialize HostMemoryInfo");
+        let decoded: crate::HostMemoryInfo =
+            serde_json::from_str(&encoded).expect("deserialize HostMemoryInfo");
+        assert_eq!(decoded, with_zram);
 
         let _ = std::fs::remove_dir_all(&root);
     }

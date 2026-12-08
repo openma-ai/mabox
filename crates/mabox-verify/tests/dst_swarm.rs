@@ -21,13 +21,14 @@ use mabox_core::fsm::guest_vfs::{
     NodeSupervisorFsm, NodeSupervisorState,
 };
 use mabox_core::fsm::node::{
-    CompletedOpCacheFsm, CompletedOpCacheState, CompletedOpEvent, DormantLifecycleEvent,
-    DormantLifecycleFsm, DormantLifecycleState, GroupedResourcePoolEvent, GroupedResourcePoolFsm,
-    GroupedResourcePoolState, NetworkSlotPoolEvent, NetworkSlotPoolFsm, NetworkSlotPoolState,
-    PreemptionLatchEvent, PreemptionLatchFsm, PreemptionLatchState, PreemptionSeverity,
-    PureDormantBacking, RuntimeInstanceEvent, RuntimeInstanceLifecycleFsm, RuntimeInstancePhase,
-    TapSlotSecurityEvent, TapSlotSecurityFsm, TapSlotSecurityPhase, VzSlotCoordinatorFsm,
-    VzSlotEvent, VzSlotTableState,
+    CheckpointImageStatus, CompletedOpCacheFsm, CompletedOpCacheState, CompletedOpEvent,
+    DormantLifecycleEvent, DormantLifecycleFsm, DormantLifecycleState, EgressQuarantineMode,
+    GpuCheckpointEvent, GpuCheckpointFsm, GpuCheckpointPhase, GpuCheckpointState,
+    GroupedResourcePoolEvent, GroupedResourcePoolFsm, GroupedResourcePoolState,
+    NetworkSlotPoolEvent, NetworkSlotPoolFsm, NetworkSlotPoolState, PreemptionLatchEvent,
+    PreemptionLatchFsm, PreemptionLatchState, PreemptionSeverity, PureDormantBacking,
+    RuntimeInstanceEvent, RuntimeInstanceLifecycleFsm, RuntimeInstancePhase, TapSlotSecurityEvent,
+    TapSlotSecurityFsm, TapSlotSecurityPhase, VzSlotCoordinatorFsm, VzSlotEvent, VzSlotTableState,
 };
 use mabox_core::fsm::persistence::{
     CommitWaiterEvent, CommitWaiterFsm, CommitWaiterPhase, SchemaLedgerEvent, SchemaLedgerFsm,
@@ -274,6 +275,7 @@ fn run_swarm_seed(seed: u64, steps_per_seed: usize) {
     let mut ka_pool_state = TenantKeepAlivePoolState::<u8, u8>::new(2, 10);
     let mut mux_flow_state = MuxStreamFlowState::new(8, 16);
     let mut drain_barrier_state = DrainBarrierState::new();
+    let mut gpu_cp_state = GpuCheckpointState::new_running(1, false).expect("valid gpu state");
     // 15. Issue #90 HA PostgreSQL FSMs: AntiAffinityGroupFsm, PgPromotionFsm.
     let mut anti_affinity_state =
         AntiAffinityGroupState::new(AntiAffinityPolicy::hard_az("pg-dst"));
@@ -282,8 +284,8 @@ fn run_swarm_seed(seed: u64, steps_per_seed: usize) {
     let mut next_stream_id = 1_u32;
 
     for step in 0..steps_per_seed {
-        // Choose which FSM domain to step on this tick (weighted across all 39 FSMs).
-        match rng.usize_range(36) {
+        // Choose which FSM domain to step on this tick (weighted across all 40 FSMs).
+        match rng.usize_range(37) {
             0 => {
                 // SandboxFsm
                 let tenant = u8::try_from(1 + rng.usize_range(2)).unwrap_or(1);
@@ -1438,6 +1440,43 @@ fn run_swarm_seed(seed: u64, steps_per_seed: usize) {
                 }
             }
             34 => {
+                // GpuCheckpointFsm (#93)
+                let ev = match rng.usize_range(16) {
+                    0 => GpuCheckpointEvent::QuarantineEgress,
+                    1 => GpuCheckpointEvent::BeginPause,
+                    2 => GpuCheckpointEvent::FenceFailed,
+                    3 => GpuCheckpointEvent::CudaLockSucceeded,
+                    4 => GpuCheckpointEvent::CudaLockFailed,
+                    5 => GpuCheckpointEvent::CudaCheckpointSucceeded,
+                    6 => GpuCheckpointEvent::CudaCheckpointFailed,
+                    7 => GpuCheckpointEvent::ContainerCheckpointSucceeded,
+                    8 => GpuCheckpointEvent::ContainerCheckpointFailed,
+                    9 => GpuCheckpointEvent::GpuSlotsReleased,
+                    10 => GpuCheckpointEvent::BeginRestore {
+                        compat_ok: rng.bool_with_bit(swarm_mask, 4),
+                        gpu_slots_available: rng.bool_with_bit(swarm_mask, 5),
+                    },
+                    11 => GpuCheckpointEvent::RunscRestoreSucceeded,
+                    12 => GpuCheckpointEvent::RunscRestoreFailed,
+                    13 => GpuCheckpointEvent::CudaRestoreSucceeded,
+                    14 => GpuCheckpointEvent::CudaUnlockSucceeded,
+                    _ => GpuCheckpointEvent::Destroy,
+                };
+                drive_step::<GpuCheckpointFsm>(
+                    "GpuCheckpointFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut gpu_cp_state,
+                    &ev,
+                );
+                if gpu_cp_state.phase == GpuCheckpointPhase::Destroyed && rng.one_in(2) {
+                    let slots = u8::try_from(1 + rng.usize_range(2)).unwrap_or(1);
+                    gpu_cp_state = GpuCheckpointState::new_running(slots, false)
+                        .expect("reinit gpu checkpoint state");
+                }
+            }
+            35 => {
                 // AntiAffinityGroupFsm
                 let replicas = ["r1", "r2", "r3", "r4"];
                 let nodes: [(&str, Option<&str>, PlacementNodeRole); 5] = [
@@ -1608,5 +1647,16 @@ fn dst_swarm_negative_fault_injection_detects_corrupted_state() {
             stop_requested: false,
         }),
         Err("NonZeroServicePid")
+    );
+
+    assert!(
+        GpuCheckpointFsm::check_invariants(&GpuCheckpointState {
+            phase: GpuCheckpointPhase::PausedGpuReleased,
+            required_gpu_slots: 1,
+            held_gpu_slots: 1,
+            quarantine: EgressQuarantineMode::Open,
+            checkpoint_image: CheckpointImageStatus::Committed,
+        })
+        .is_err()
     );
 }

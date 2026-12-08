@@ -22,14 +22,17 @@ use mabox_control::{
 #[cfg(test)]
 use mabox_core::SandboxState;
 use mabox_core::{IsolationClass, RuntimeCapability, SandboxSpec};
-use mabox_node::engine_kit::EngineHostPresetConfig;
+use mabox_node::engine_kit::{
+    EngineHostPresetConfig, KsmGuardrailDecision, KsmGuardrailMode, enforce_host_ksm_guardrail,
+    probe_host_zram,
+};
 use mabox_node::{
     APPLE_MAX_CONCURRENT_MACOS_VMS, AppleVzRuntime, AppleVzRuntimeConfig, BalloonConfig,
     CloudRuntimePolicy, ContainerRuntime, ContainerRuntimeConfig, ControlTransport, CrunRuntime,
     CrunRuntimeConfig, DEFAULT_DRAIN_CONCURRENCY, DEFAULT_PEER_MAX_CONCURRENCY, DormantFsHandler,
     FirecrackerRuntime, FirecrackerRuntimeConfig, GVisorNetworkMode, GVisorPlatform, GVisorRuntime,
-    GVisorRuntimeConfig, GoldenBakeRequest, HostMemoryInfo, HostPreset, HugePagesConfig,
-    InMemoryRuntime, InMemoryRuntimeConfig, IsolateEngineKind, IsolateRuntime,
+    GVisorRuntimeConfig, GoldenBakeRequest, HostMemoryInfo, HostPreset, HostZramStatus,
+    HugePagesConfig, InMemoryRuntime, InMemoryRuntimeConfig, IsolateEngineKind, IsolateRuntime,
     IsolateRuntimeConfig, LinuxNamespaceConfig, LinuxNamespaceRuntime, LoopbackNode,
     MAX_DRAIN_CONCURRENCY, MacosVmSlotCoordinator, ManagedRuntime, NodeMetricsServerHandle,
     NodeShard, OvercommitConfig, PeerArtifactServerHandle, PeerCasChunkFetcher, PeerClientConfig,
@@ -455,7 +458,10 @@ impl ControlTransport for HttpControlTransport {
             gpu_model: request.gpu_model,
             gpu_vram_mib: request.gpu_vram_mib,
             cuda_driver_version: request.cuda_driver_version,
+            gpu_arch: request.gpu_arch,
+            cuda_checkpoint_available: request.cuda_checkpoint_available,
             trusted_tenant_scope: request.trusted_tenant_scope,
+            host_zram: request.host_zram,
         };
         let mut guard = self.poll_client.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || {
@@ -757,12 +763,13 @@ fn build_control_backend_runtime(
             let mut config =
                 runtime_config(firecracker_bin, kernel_image, state_dir.to_path_buf())?;
             let overcommit = config.overcommit;
+            let host_mem = detect_host_memory();
             let (initial_cpu, initial_memory_mib) = advertised_node_capacity(
                 overcommit,
                 physical_cpu,
                 explicit_capacity_cpu,
                 explicit_capacity_memory_mib,
-                detect_host_memory(),
+                host_mem.as_ref(),
                 0,
             );
             if config.overcommit.max_allocated_cpu == 0 && initial_cpu > 0 {
@@ -978,6 +985,9 @@ fn build_control_backend_runtime(
             if let Some(pct) = host_settings.cgroup_memory_high_pct {
                 cfg = cfg.with_cgroup_memory_high_pct(pct);
             }
+            if let Some(pct) = host_settings.cgroup_memory_swap_max_pct {
+                cfg = cfg.with_cgroup_memory_swap_max_pct(pct);
+            }
             if let Ok(vfs_mgr) =
                 SandboxVfsManager::new(state_dir.join("vfs"), OutboundEndpointPolicy::from_env())
             {
@@ -989,6 +999,30 @@ fn build_control_backend_runtime(
             if nvproxy_env {
                 cfg.nvproxy = true;
             }
+            let gvisor_gpu_arch = env::var("MABOX_GPU_ARCH")
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+                .or_else(|| host_report.gvisor.gpu_arch.clone());
+            let gvisor_cuda_driver = env::var("MABOX_CUDA_DRIVER_VERSION")
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+                .or_else(|| host_report.gvisor.cuda_driver_version.clone());
+            let gvisor_gpu_vram_mib = env::var("MABOX_GPU_VRAM_MIB")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(host_report.gvisor.gpu_vram_mib);
+            let gvisor_cuda_checkpoint_bin = env::var_os("MABOX_CUDA_CHECKPOINT_BIN")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| host_report.gvisor.cuda_checkpoint_binary.clone());
+            cfg.runsc_version.clone_from(&host_report.gvisor.version);
+            cfg.gpu_arch = gvisor_gpu_arch;
+            cfg.cuda_driver_version = gvisor_cuda_driver;
+            cfg.gpu_vram_mib = gvisor_gpu_vram_mib;
+            cfg.cuda_checkpoint_bin = gvisor_cuda_checkpoint_bin;
             if let Some(pause_bin) = env::var_os("MABOX_PAUSE_BIN").filter(|v| !v.is_empty()) {
                 cfg = cfg.with_pause_bin(PathBuf::from(pause_bin));
             }
@@ -1001,7 +1035,7 @@ fn build_control_backend_runtime(
             cfg.profiles = profiles.clone();
             if emit_banner {
                 eprintln!(
-                    "mabox-node-agent control transport ready runtime=gvisor preset={} platform={} network={} overlayfs={} pull_oci={} ro_rootfs={} nvproxy={} gpus={} cpu_ratio={} mem_ratio={} node_id={node_id} pool={node_pool} endpoint={control_endpoint} capacity_cpu={initial_cpu} capacity_memory_mib={detected_mem}",
+                    "mabox-node-agent control transport ready runtime=gvisor preset={} platform={} network={} overlayfs={} pull_oci={} ro_rootfs={} nvproxy={} gpus={} cuda_checkpoint={} cpu_ratio={} mem_ratio={} node_id={node_id} pool={node_pool} endpoint={control_endpoint} capacity_cpu={initial_cpu} capacity_memory_mib={detected_mem}",
                     host_settings.host_preset.as_str(),
                     platform.as_str(),
                     network_mode.as_str(),
@@ -1010,6 +1044,7 @@ fn build_control_backend_runtime(
                     cfg.read_only_rootfs,
                     cfg.nvproxy,
                     capacity_gpus,
+                    cfg.cuda_checkpoint_available(),
                     host_settings.overcommit.cpu_ratio,
                     host_settings.overcommit.memory_ratio,
                 );
@@ -1113,6 +1148,9 @@ fn build_control_backend_runtime(
             }
             if let Some(pct) = host_settings.cgroup_memory_high_pct {
                 cfg = cfg.with_cgroup_memory_high_pct(pct);
+            }
+            if let Some(pct) = host_settings.cgroup_memory_swap_max_pct {
+                cfg = cfg.with_cgroup_memory_swap_max_pct(pct);
             }
             if let Ok(vfs_mgr) =
                 SandboxVfsManager::new(state_dir.join("vfs"), OutboundEndpointPolicy::from_env())
@@ -1392,6 +1430,44 @@ fn serve_control(
         });
     let cloud_runtime_policy = CloudRuntimePolicy::from_env(allow_cloud_apple_vz)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    // Explicit anti-KSM security invariant (INV-SEC1 / MultiTenantIsolation.tla):
+    // warn loudly on single-tenant/dev nodes and fail closed on multi-tenant
+    // production hosts if `/sys/kernel/mm/ksm/run == 1`.
+    let local_dev_mode = env::var("MABOX_LOCAL_DEV").is_ok_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    });
+    let ksm_mode = if local_dev_mode || cloud_runtime_policy.trusted_tenant_scope.is_some() {
+        KsmGuardrailMode::SingleTenantDev
+    } else {
+        KsmGuardrailMode::MultiTenantStrict
+    };
+    let ksm_report = enforce_host_ksm_guardrail(ksm_mode)
+        .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
+    if ksm_report.decision == KsmGuardrailDecision::Warn {
+        tracing::warn!(
+            ksm_state = ?ksm_report.state,
+            ksm_run_path = %ksm_report.ksm_run_path.display(),
+            "host KSM is enabled on single-tenant/dev node; NEVER enable cross-tenant KSM in multi-tenant production (INV-SEC1)"
+        );
+        eprintln!(
+            "WARNING: host KSM state is {:?} at {} — cross-tenant KSM is forbidden in multi-tenant production (INV-SEC1 / MultiTenantIsolation.tla); disable via `echo 0 > /sys/kernel/mm/ksm/run` or `deploy/production/setup-zram.sh`",
+            ksm_report.state,
+            ksm_report.ksm_run_path.display()
+        );
+    }
+    if let Some(zram) = probe_host_zram() {
+        tracing::info!(
+            active_devices = zram.active_devices,
+            comp_algorithm = zram.comp_algorithm.as_deref().unwrap_or("unknown"),
+            disksize_mib = zram.total_disksize_mib(),
+            headroom_mib = zram.headroom_mib(),
+            compression_ratio = zram.compression_ratio(),
+            "probed active host zram compressed swap pool (per-cgroup isolation, KSM disabled)"
+        );
+    }
     let host_report = probe_host_runtime_report();
     let backend_kind = if node_role.is_cache_only() {
         RuntimeBackendKind::InMemory
@@ -1903,13 +1979,51 @@ fn serve_control(
     let gpu_vram_mib = env::var("MABOX_GPU_VRAM_MIB")
         .ok()
         .and_then(|value| value.trim().parse::<u32>().ok())
-        .unwrap_or(0);
+        .filter(|&v| v > 0)
+        .unwrap_or_else(|| {
+            if backend_kind == RuntimeBackendKind::GVisor {
+                host_report.gvisor.gpu_vram_mib
+            } else {
+                0
+            }
+        });
     let cuda_driver_version = env::var("MABOX_CUDA_DRIVER_VERSION")
         .ok()
         .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty());
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            if backend_kind == RuntimeBackendKind::GVisor {
+                host_report.gvisor.cuda_driver_version.clone()
+            } else {
+                None
+            }
+        });
+    let gpu_arch = env::var("MABOX_GPU_ARCH")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            if backend_kind == RuntimeBackendKind::GVisor {
+                host_report.gvisor.gpu_arch.clone()
+            } else {
+                None
+            }
+        })
+        .and_then(|raw| mabox_core::fsm::node::normalize_gpu_arch(&raw));
+    let cuda_checkpoint_bin_present = env::var_os("MABOX_CUDA_CHECKPOINT_BIN")
+        .is_some_and(|v| !v.is_empty())
+        || host_report.gvisor.cuda_checkpoint_binary.is_some();
+    let cuda_checkpoint_available = backend_kind == RuntimeBackendKind::GVisor
+        && capacity_gpus > 0
+        && cuda_checkpoint_bin_present
+        && gpu_arch.is_some()
+        && cuda_driver_version
+            .as_deref()
+            .and_then(mabox_core::fsm::node::NvidiaDriverVersion::parse)
+            .is_some_and(mabox_core::fsm::node::NvidiaDriverVersion::supports_cuda_checkpoint);
     let isolation_classes = vec![backend_kind.isolation_class()];
-    let capabilities = backend_kind.default_capabilities(capacity_gpus > 0);
+    let capabilities = backend_kind
+        .default_capabilities_with_gpu_checkpoint(capacity_gpus > 0, cuda_checkpoint_available);
     let trusted_tenant_scope = cloud_runtime_policy.trusted_tenant_scope;
     let checkpoint_on_shutdown =
         parse_bool_env_default(env::var("MABOX_SHUTDOWN_CHECKPOINT").ok().as_deref(), true);
@@ -1984,6 +2098,8 @@ fn serve_control(
         gpu_model,
         gpu_vram_mib,
         cuda_driver_version,
+        gpu_arch,
+        cuda_checkpoint_available,
         trusted_tenant_scope,
         dormant_handler: Some(dormant_handler),
         vfs_manager: host_vfs_manager,
@@ -2244,7 +2360,7 @@ fn advertised_node_capacity(
     physical_cpu: u32,
     explicit_cpu: Option<u32>,
     explicit_memory_mib: Option<u64>,
-    host_mem: Option<HostMemoryInfo>,
+    host_mem: Option<&HostMemoryInfo>,
     host_cpu_used_pct: u8,
 ) -> (u32, u64) {
     if let Some(mem) = host_mem
@@ -2255,12 +2371,12 @@ fn advertised_node_capacity(
     if overcommit.is_under_hard_cpu_pressure(host_cpu_used_pct) {
         return (0, 0);
     }
-    let effective_mem = explicit_memory_mib.map_or(host_mem, |total| {
-        Some(HostMemoryInfo {
-            total_mib: total,
-            available_mib: total,
-        })
+    let synthetic_mem = explicit_memory_mib.map(|total| HostMemoryInfo {
+        total_mib: total,
+        available_mib: total,
+        zram: None,
     });
+    let effective_mem = synthetic_mem.as_ref().or(host_mem);
     let (computed_cpu, computed_mem) = overcommit
         .effective_advertised_capacity(explicit_cpu.unwrap_or(physical_cpu), effective_mem);
     (
@@ -2416,7 +2532,13 @@ struct NodePollRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     cuda_driver_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    gpu_arch: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    cuda_checkpoint_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     trusted_tenant_scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host_zram: Option<HostZramStatus>,
 }
 
 #[derive(Serialize)]
@@ -3389,6 +3511,7 @@ struct ResolvedEngineHostSettings {
     pin_physical_cores: Option<bool>,
     net_prewarm_slots: Option<usize>,
     cgroup_memory_high_pct: Option<u8>,
+    cgroup_memory_swap_max_pct: Option<u8>,
     prefer_lazy_oci_vfs: bool,
 }
 
@@ -3404,6 +3527,7 @@ fn resolve_engine_host_settings_from_values(
     pin_physical_cores: Option<&str>,
     net_prewarm_slots: Option<&str>,
     cgroup_memory_high_pct: Option<&str>,
+    cgroup_memory_swap_max_pct: Option<&str>,
     lazy_oci_vfs: Option<&str>,
 ) -> ResolvedEngineHostSettings {
     let base = EngineHostPresetConfig::resolve(backend, host_preset);
@@ -3434,6 +3558,8 @@ fn resolve_engine_host_settings_from_values(
     let prewarm_override = net_prewarm_slots.and_then(|v| v.trim().parse::<usize>().ok());
     let mem_high_override =
         cgroup_memory_high_pct.and_then(|v| v.trim().parse::<u8>().ok().map(|p| p.min(99)));
+    let swap_max_override =
+        cgroup_memory_swap_max_pct.and_then(|v| v.trim().parse::<u8>().ok().map(|p| p.min(100)));
     let prefer_lazy_oci_vfs = lazy_oci_vfs.is_some_and(|raw| {
         matches!(
             raw.trim().to_ascii_lowercase().as_str(),
@@ -3446,6 +3572,7 @@ fn resolve_engine_host_settings_from_values(
         pin_physical_cores: pin_override,
         net_prewarm_slots: prewarm_override,
         cgroup_memory_high_pct: mem_high_override,
+        cgroup_memory_swap_max_pct: swap_max_override,
         prefer_lazy_oci_vfs,
     }
 }
@@ -3470,6 +3597,7 @@ fn resolve_engine_host_settings(
         env::var("MABOX_PIN_PHYSICAL_CORES").ok().as_deref(),
         env::var("MABOX_NET_PREWARM_SLOTS").ok().as_deref(),
         env::var("MABOX_CGROUP_MEMORY_HIGH_PCT").ok().as_deref(),
+        env::var("MABOX_CGROUP_MEMORY_SWAP_MAX_PCT").ok().as_deref(),
         env::var("MABOX_LAZY_OCI_VFS").ok().as_deref(),
     ))
 }
@@ -3509,6 +3637,9 @@ fn parse_overcommit_config(
     let balloon_reclaim_threshold_pct = balloon_reclaim_pct
         .and_then(|raw| raw.trim().parse::<u8>().ok())
         .map_or(default_balloon_pct, |pct| pct.min(99));
+    let fc_preset = EngineHostPresetConfig::resolve(RuntimeBackendKind::Firecracker, preset);
+    let mut idle_reclaim = fc_preset.idle_reclaim;
+    idle_reclaim.soft_host_mem_watermark_pct = balloon_reclaim_threshold_pct;
     OvercommitConfig {
         cpu_ratio,
         memory_ratio,
@@ -3518,6 +3649,8 @@ fn parse_overcommit_config(
         balloon_reclaim_threshold_pct,
         max_allocated_cpu: 0,
         max_allocated_memory_mib: 0,
+        host_preset: preset,
+        idle_reclaim,
     }
 }
 
@@ -3531,6 +3664,21 @@ fn runtime_config(
         HostPreset::from_env().map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
     let preset_defaults = preset.defaults();
     let mut config = FirecrackerRuntimeConfig::new(firecracker_bin, kernel_image, state_dir);
+    config.host_preset = preset;
+    config.cgroup_memory_high_pct = env::var("MABOX_CGROUP_MEMORY_HIGH_PCT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u8>().ok().map(|p| p.min(99)));
+    config.cgroup_memory_swap_max_pct = env::var("MABOX_CGROUP_MEMORY_SWAP_MAX_PCT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u8>().ok().map(|p| p.min(100)));
+    config.zram_overcommit_enabled =
+        env::var("MABOX_ZRAM_OVERCOMMIT").ok().and_then(|raw| {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" => Some(true),
+                "0" | "false" | "no" => Some(false),
+                _ => None,
+            }
+        });
     if let Ok(boot_args) = env::var("MABOX_BOOT_ARGS") {
         config.boot_args = boot_args;
     }
@@ -4339,6 +4487,7 @@ fn build_template_cli() -> Result<(), Box<dyn std::error::Error>> {
         steps,
         vcpu_count: vcpu,
         memory_mib,
+        gpu_count: 0,
         disk_size_mib,
         arch,
         pool: env::var("MABOX_NODE_POOL").unwrap_or_else(|_| "default".to_owned()),
@@ -4790,7 +4939,10 @@ MemAvailable:   12000000 kB
             gpu_model: None,
             gpu_vram_mib: 0,
             cuda_driver_version: None,
+            gpu_arch: None,
+            cuda_checkpoint_available: false,
             trusted_tenant_scope: None,
+            host_zram: None,
         };
         let short_json = serde_json::to_value(&short_poll).expect("short poll JSON");
         assert!(short_json.get("wait_ms").is_none());
@@ -4891,9 +5043,10 @@ MemAvailable:   12000000 kB
                 4,
                 None,
                 None,
-                Some(HostMemoryInfo {
+                Some(&HostMemoryInfo {
                     total_mib: 16_384,
-                    available_mib: 10_000
+                    available_mib: 10_000,
+                    zram: None,
                 }),
                 40,
             ),
@@ -4905,9 +5058,10 @@ MemAvailable:   12000000 kB
                 4,
                 None,
                 None,
-                Some(HostMemoryInfo {
+                Some(&HostMemoryInfo {
                     total_mib: 16_384,
-                    available_mib: 2_000
+                    available_mib: 2_000,
+                    zram: None,
                 }),
                 40,
             ),
@@ -4919,9 +5073,10 @@ MemAvailable:   12000000 kB
                 4,
                 None,
                 None,
-                Some(HostMemoryInfo {
+                Some(&HostMemoryInfo {
                     total_mib: 16_384,
-                    available_mib: 10_000
+                    available_mib: 10_000,
+                    zram: None,
                 }),
                 94,
             ),
@@ -5123,7 +5278,10 @@ MemAvailable:   12000000 kB
             gpu_model: None,
             gpu_vram_mib: 0,
             cuda_driver_version: None,
+            gpu_arch: None,
+            cuda_checkpoint_available: false,
             trusted_tenant_scope: None,
+            host_zram: None,
         };
         let encoded = serde_json::to_value(&req).expect("serialize poll");
         assert_eq!(encoded["supports_direct_exec"], true);
@@ -5185,10 +5343,12 @@ MemAvailable:   12000000 kB
             None,
             None,
             None,
+            None,
         );
         assert!((gv_density.overcommit.cpu_ratio - 3.0).abs() < f64::EPSILON);
         assert!((gv_density.overcommit.memory_ratio - 2.0).abs() < f64::EPSILON);
         assert!(gv_density.pin_physical_cores.is_none());
+        assert!(gv_density.cgroup_memory_swap_max_pct.is_none());
         assert!(!gv_density.prefer_lazy_oci_vfs);
 
         let crun_override = super::resolve_engine_host_settings_from_values(
@@ -5202,6 +5362,7 @@ MemAvailable:   12000000 kB
             Some("true"),
             Some("12"),
             Some("78"),
+            Some("60"),
             Some("true"),
         );
         assert!((crun_override.overcommit.cpu_ratio - 4.0).abs() < f64::EPSILON);
@@ -5212,6 +5373,7 @@ MemAvailable:   12000000 kB
         assert_eq!(crun_override.pin_physical_cores, Some(true));
         assert_eq!(crun_override.net_prewarm_slots, Some(12));
         assert_eq!(crun_override.cgroup_memory_high_pct, Some(78));
+        assert_eq!(crun_override.cgroup_memory_swap_max_pct, Some(60));
         assert!(crun_override.prefer_lazy_oci_vfs);
     }
 

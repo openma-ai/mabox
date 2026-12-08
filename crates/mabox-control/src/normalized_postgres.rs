@@ -1964,6 +1964,39 @@ impl NormalizedPostgresStore {
             .await
             .map_err(backend_err)?;
         let durable_unix_ms = (!report.local_only_peer_handoff).then_some(report.at_unix_ms);
+        let derived_gpu_compat = if persisted.policy.gpu_count > 0 {
+            tx.query_opt(
+                "SELECT capabilities, gpu_vram_mib, cuda_driver_version, gpu_arch, cuda_checkpoint_available \
+                 FROM mabox_nodes WHERE node_id = $1",
+                &[&report.node_id],
+            )
+            .await
+            .map_err(backend_err)?
+            .and_then(|nr| {
+                let caps = nr
+                    .try_get::<_, Json<Vec<crate::RuntimeCapability>>>(0)
+                    .ok()?
+                    .0;
+                let vram = u32::try_from(nr.try_get::<_, i32>(1).ok()?.max(0)).unwrap_or(0);
+                let drv: Option<String> = nr.try_get(2).ok()?;
+                let arch: Option<String> = nr.try_get(3).ok()?;
+                let cc_avail: bool = nr.try_get(4).ok()?;
+                if !cc_avail
+                    || !crate::normalize_runtime_capabilities(caps)
+                        .contains(&crate::RuntimeCapability::GpuMemoryCheckpoint)
+                {
+                    return None;
+                }
+                mabox_core::fsm::node::GpuCheckpointCompatSpec::from_raw(
+                    drv.as_deref()?,
+                    arch.as_deref()?,
+                    vram,
+                    persisted.policy.gpu_count,
+                )
+            })
+        } else {
+            None
+        };
         let cp_rec = CheckpointRecord {
             tenant: key.tenant.clone(),
             sandbox: report.checkpoint.source_sandbox.clone(),
@@ -1976,6 +2009,7 @@ impl NormalizedPostgresStore {
                 .compat_class_id
                 .clone()
                 .or_else(|| persisted.policy.required_compat_class.clone()),
+            gpu_compat: derived_gpu_compat,
             created_unix_ms: report.at_unix_ms,
             deleted_unix_ms: None,
             error: None,
@@ -2631,7 +2665,7 @@ impl NormalizedPostgresStore {
                         agent_version, supported_compat_classes, lifecycle_state, drain_reason, \
                         drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, isolation_classes, capabilities, \
                         capacity_cpu_millicores, capacity_gpus, gpu_model, gpu_vram_mib, \
-                        cuda_driver_version, trusted_tenant_scope, availability_zone, node_role \
+                        cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, availability_zone, node_role, host_zram \
                  FROM mabox_nodes ORDER BY insert_order ASC",
                 &[],
             )
@@ -2668,7 +2702,7 @@ impl NormalizedPostgresStore {
                         agent_version, supported_compat_classes, lifecycle_state, drain_reason, \
                         drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, isolation_classes, capabilities, \
                         capacity_cpu_millicores, capacity_gpus, gpu_model, gpu_vram_mib, \
-                        cuda_driver_version, trusted_tenant_scope, availability_zone, node_role \
+                        cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, availability_zone, node_role, host_zram \
                  FROM mabox_nodes \
                  WHERE pool = $1 AND node_role = 'cache_only' \
                  ORDER BY node_id ASC",
@@ -4114,6 +4148,7 @@ impl NormalizedPostgresStore {
                 node_id: Some(event.node_id.clone()),
                 storage_bytes: None,
                 compat_class_id: None,
+                gpu_compat: None,
                 created_unix_ms: event.at_unix_ms,
                 deleted_unix_ms: None,
                 error: None,
@@ -5091,7 +5126,7 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
                 agent_version, supported_compat_classes, lifecycle_state, drain_reason, \
                 drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, isolation_classes, capabilities, \
                 capacity_cpu_millicores, capacity_gpus, gpu_model, gpu_vram_mib, \
-                cuda_driver_version, trusted_tenant_scope, availability_zone, node_role \
+                cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, availability_zone, node_role, host_zram \
          FROM mabox_nodes ORDER BY insert_order ASC",
         decode_node,
     )
@@ -5631,8 +5666,10 @@ async fn apply_node_delta(
             u64_to_i64(node.capacity_cpu_millicores, "node.capacity_cpu_millicores")?;
         let capacity_gpus = i32::try_from(node.capacity_gpus).unwrap_or(i32::MAX);
         let gpu_vram_mib = i32::try_from(node.gpu_vram_mib).unwrap_or(i32::MAX);
+        let cuda_checkpoint_available = node.cuda_checkpoint_available;
         let availability_zone = crate::normalize_availability_zone(node.availability_zone.clone());
         let node_role = node.role.as_str();
+        let host_zram = node.host_zram.as_ref().map(Json);
         let insert_order = usize_to_i64(order, "node.insert_order")?;
         let stmt = tx
             .prepare_cached(
@@ -5643,9 +5680,9 @@ async fn apply_node_delta(
                      cached_artifacts, release_id, agent_version, supported_compat_classes, lifecycle_state, \
                      drain_reason, drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, \
                      isolation_classes, capabilities, capacity_cpu_millicores, capacity_gpus, \
-                     gpu_model, gpu_vram_mib, cuda_driver_version, trusted_tenant_scope, \
-                     availability_zone, node_role, insert_order\
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31) \
+                     gpu_model, gpu_vram_mib, cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, \
+                     availability_zone, node_role, host_zram, insert_order\
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34) \
                  ON CONFLICT (node_id) DO UPDATE SET \
                      last_heartbeat_unix_ms = EXCLUDED.last_heartbeat_unix_ms, \
                      capacity_cpu = EXCLUDED.capacity_cpu, \
@@ -5673,9 +5710,12 @@ async fn apply_node_delta(
                      gpu_model = EXCLUDED.gpu_model, \
                      gpu_vram_mib = EXCLUDED.gpu_vram_mib, \
                      cuda_driver_version = EXCLUDED.cuda_driver_version, \
+                     gpu_arch = EXCLUDED.gpu_arch, \
+                     cuda_checkpoint_available = EXCLUDED.cuda_checkpoint_available, \
                      trusted_tenant_scope = EXCLUDED.trusted_tenant_scope, \
                      availability_zone = EXCLUDED.availability_zone, \
                      node_role = EXCLUDED.node_role, \
+                     host_zram = EXCLUDED.host_zram, \
                      insert_order = EXCLUDED.insert_order",
             )
             .await
@@ -5710,9 +5750,12 @@ async fn apply_node_delta(
                 &node.gpu_model,
                 &gpu_vram_mib,
                 &node.cuda_driver_version,
+                &node.gpu_arch,
+                &cuda_checkpoint_available,
                 &node.trusted_tenant_scope,
                 &availability_zone,
                 &node_role,
+                &host_zram,
                 &insert_order,
             ],
         )
@@ -6051,15 +6094,22 @@ fn decode_node(row: &Row) -> Result<PersistedNode, StoreError> {
         gpu_vram_mib: u32::try_from(row.try_get::<_, i32>(25).map_err(backend_err)?.max(0))
             .unwrap_or(0),
         cuda_driver_version: row.try_get(26).map_err(backend_err)?,
-        trusted_tenant_scope: row.try_get(27).map_err(backend_err)?,
+        gpu_arch: row.try_get(27).map_err(backend_err)?,
+        cuda_checkpoint_available: row.try_get(28).map_err(backend_err)?,
+        trusted_tenant_scope: row.try_get(29).map_err(backend_err)?,
         availability_zone: crate::normalize_availability_zone(
-            row.try_get::<_, Option<String>>(28).ok().flatten(),
+            row.try_get::<_, Option<String>>(30).ok().flatten(),
         ),
         role: row
-            .try_get::<_, String>(29)
+            .try_get::<_, String>(31)
             .ok()
             .and_then(|raw| crate::NodeRole::parse(&raw).ok())
             .unwrap_or(crate::NodeRole::Compute),
+        host_zram: row
+            .try_get::<_, Option<Json<crate::HostZramStatus>>>(32)
+            .ok()
+            .flatten()
+            .map(|v| v.0),
     })
 }
 

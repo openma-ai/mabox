@@ -243,11 +243,13 @@ mutants() {
         --file crates/mabox-core/src/fsm/guest_vfs/bridge.rs \
         --file crates/mabox-core/src/fsm/guest_vfs/service_proc.rs \
         --file crates/mabox-core/src/fsm/node/dormant.rs \
+        --file crates/mabox-core/src/fsm/node/gpu_checkpoint.rs \
         --file crates/mabox-core/src/fsm/node/instance_lifecycle.rs \
         --file crates/mabox-core/src/fsm/node/preemption.rs \
         --file crates/mabox-core/src/fsm/node/resource_pool.rs \
         --file crates/mabox-core/src/fsm/node/vz_slots.rs \
         --file crates/mabox-core/src/fsm/node/worker.rs \
+        --file crates/mabox-core/src/fsm/node/zram.rs \
         --file crates/mabox-core/src/fsm/persistence/dcs_fencing.rs \
         --file crates/mabox-core/src/fsm/persistence/group_commit.rs \
         --file crates/mabox-core/src/fsm/persistence/schema_migration.rs \

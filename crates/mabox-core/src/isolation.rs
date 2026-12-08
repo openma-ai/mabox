@@ -198,6 +198,9 @@ pub enum RuntimeCapability {
     /// native kernel on L3 `MicroVM`, Sentry virtual FUSE on L2 gVisor, opt-in
     /// single-tenant `userns` on L1 `crun`; ADR-015).
     GuestFuse,
+    /// Live NVIDIA GPU VRAM & CUDA context checkpoint/restore via `cuda-checkpoint`
+    /// (NVIDIA driver R550+, L2 gVisor `--nvproxy` scale-to-zero; #93).
+    GpuMemoryCheckpoint,
 }
 
 impl RuntimeCapability {
@@ -215,6 +218,7 @@ impl RuntimeCapability {
             Self::GpuNvidia => "gpu_nvidia",
             Self::TapNetworking => "tap_networking",
             Self::GuestFuse => "guest_fuse",
+            Self::GpuMemoryCheckpoint => "gpu_memory_checkpoint",
         }
     }
 
@@ -235,6 +239,10 @@ impl RuntimeCapability {
             "gpu_nvidia" | "gpu-nvidia" | "nvidia" | "gpu" => Ok(Self::GpuNvidia),
             "tap_networking" | "tap-networking" | "tap" => Ok(Self::TapNetworking),
             "guest_fuse" | "guest-fuse" | "fuse" => Ok(Self::GuestFuse),
+            "gpu_memory_checkpoint"
+            | "gpu-memory-checkpoint"
+            | "cuda_checkpoint"
+            | "cuda-checkpoint" => Ok(Self::GpuMemoryCheckpoint),
             other => Err(format!("unsupported runtime capability {other:?}")),
         }
     }
@@ -659,6 +667,52 @@ mod tests {
         assert_eq!(
             req.resolve_matching_class(&[IsolationClass::DedicatedVm], &caps),
             None
+        );
+    }
+
+    #[test]
+    fn gpu_memory_checkpoint_capability_parsing_and_serde_roundtrip() {
+        assert_eq!(
+            RuntimeCapability::GpuMemoryCheckpoint.as_str(),
+            "gpu_memory_checkpoint"
+        );
+        for alias in [
+            "gpu_memory_checkpoint",
+            "gpu-memory-checkpoint",
+            "cuda_checkpoint",
+            "cuda-checkpoint",
+        ] {
+            assert_eq!(
+                RuntimeCapability::parse(alias).expect("parse alias"),
+                RuntimeCapability::GpuMemoryCheckpoint
+            );
+        }
+        assert!(!default_micro_vm_capabilities().contains(&RuntimeCapability::GpuMemoryCheckpoint));
+        let req = IsolationRequirement {
+            min_class: IsolationClass::UserKernel,
+            max_class: Some(IsolationClass::UserKernel),
+            upgrade_policy: IsolationUpgradePolicy::PinExact,
+            required_capabilities: vec![
+                RuntimeCapability::GpuNvidia,
+                RuntimeCapability::GpuMemoryCheckpoint,
+            ],
+        };
+        assert_eq!(
+            req.resolve_matching_class(
+                &[IsolationClass::UserKernel],
+                &[RuntimeCapability::GpuNvidia]
+            ),
+            None
+        );
+        assert_eq!(
+            req.resolve_matching_class(
+                &[IsolationClass::UserKernel],
+                &[
+                    RuntimeCapability::GpuNvidia,
+                    RuntimeCapability::GpuMemoryCheckpoint
+                ]
+            ),
+            Some(IsolationClass::UserKernel)
         );
     }
 }

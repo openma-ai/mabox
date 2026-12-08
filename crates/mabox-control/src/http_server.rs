@@ -332,6 +332,8 @@ struct CreateTemplateRequest {
     #[serde(default)]
     golden_tap_enabled: Option<bool>,
     #[serde(default)]
+    golden_gpu_compat: Option<mabox_core::fsm::node::GpuCheckpointCompatSpec>,
+    #[serde(default)]
     init_path: Option<String>,
     #[serde(default)]
     oci_metadata: Option<TemplateOciMetadata>,
@@ -1022,7 +1024,13 @@ struct NodePollRequest {
     #[serde(default)]
     cuda_driver_version: Option<String>,
     #[serde(default)]
+    gpu_arch: Option<String>,
+    #[serde(default)]
+    cuda_checkpoint_available: bool,
+    #[serde(default)]
     trusted_tenant_scope: Option<String>,
+    #[serde(default)]
+    host_zram: Option<crate::HostZramStatus>,
     #[serde(default)]
     reattach_mode: Option<String>,
     #[serde(default)]
@@ -1072,7 +1080,10 @@ impl NodePollRequest {
             gpu_model: self.gpu_model.clone(),
             gpu_vram_mib: self.gpu_vram_mib,
             cuda_driver_version: self.cuda_driver_version.clone(),
+            gpu_arch: self.gpu_arch.clone(),
+            cuda_checkpoint_available: self.cuda_checkpoint_available,
             trusted_tenant_scope: self.trusted_tenant_scope.clone(),
+            host_zram: self.host_zram.clone(),
         }
     }
 }
@@ -2794,7 +2805,10 @@ pub struct TypedNodePoll {
     pub gpu_model: Option<String>,
     pub gpu_vram_mib: u32,
     pub cuda_driver_version: Option<String>,
+    pub gpu_arch: Option<String>,
+    pub cuda_checkpoint_available: bool,
     pub trusted_tenant_scope: Option<String>,
+    pub host_zram: Option<crate::HostZramStatus>,
     pub reattach_mode: Option<String>,
     pub reattached_sandboxes: Vec<crate::ReattachedSandbox>,
     pub preserved_sandboxes: Vec<String>,
@@ -3121,7 +3135,10 @@ impl ControlServer {
             gpu_model: req.gpu_model,
             gpu_vram_mib: req.gpu_vram_mib,
             cuda_driver_version: req.cuda_driver_version,
+            gpu_arch: req.gpu_arch,
+            cuda_checkpoint_available: req.cuda_checkpoint_available,
             trusted_tenant_scope: req.trusted_tenant_scope,
+            host_zram: req.host_zram,
             reattach_mode: req.reattach_mode,
             reattached_sandboxes: req
                 .reattached_sandboxes
@@ -7274,6 +7291,7 @@ impl ControlServer {
             golden_vcpu_count: req.golden_vcpu_count,
             golden_memory_mib: req.golden_memory_mib,
             golden_tap_enabled: req.golden_tap_enabled,
+            golden_gpu_compat: req.golden_gpu_compat,
             init_path: req.init_path,
             oci_metadata: req.oci_metadata.unwrap_or_default(),
             cache_key: req.cache_key,
@@ -9393,6 +9411,7 @@ fn handle_schedule_on_state(
         min_cuda_driver: req.min_cuda_driver.as_deref(),
         isolation,
         required_compat_class: req.required_compat_class.as_deref(),
+        gpu_checkpoint_compat: None,
         cloud_policy: config.cloud_isolation_policy.as_ref(),
         anti_affinity: req.anti_affinity.as_ref(),
         exclude_sandbox: None,
@@ -9797,7 +9816,10 @@ fn persisted_node_to_metrics(node: &crate::PersistedNode) -> NodeHeartbeatMetric
         gpu_model: node.gpu_model.clone(),
         gpu_vram_mib: node.gpu_vram_mib,
         cuda_driver_version: node.cuda_driver_version.clone(),
+        gpu_arch: node.gpu_arch.clone(),
+        cuda_checkpoint_available: node.cuda_checkpoint_available,
         trusted_tenant_scope: node.trusted_tenant_scope.clone(),
+        host_zram: node.host_zram.clone(),
     }
 }
 
@@ -12222,6 +12244,17 @@ async fn command_repository_async(
                             required_compat_class: req_compat.to_owned(),
                         });
                     }
+                    if sb.policy.restore_mode != crate::RestoreMode::Disk
+                        && let Some(gpu_cp) = crate::resolve_checkpoint_gpu_compat(&state, sb, None)
+                        && let Err(mismatch) = mabox_core::fsm::node::evaluate_gpu_checkpoint_compat(
+                            &gpu_cp,
+                            &target_cap.gpu_compat_candidate(),
+                        )
+                    {
+                        return Err(ControlError::InvalidNodeState(format!(
+                            "node {explicit_node} failed GPU checkpoint compatibility check: {mismatch}"
+                        )));
+                    }
                     let eff_isolation = sb.policy.effective_isolation_requirement();
                     if target_cap
                         .supports_isolation_and_capabilities(
@@ -12531,6 +12564,21 @@ async fn command_repository_async(
                             node: explicit_node.as_str().to_owned(),
                             required_compat_class: req_compat.to_owned(),
                         });
+                    }
+                    if effective_restore_mode != crate::RestoreMode::Disk
+                        && let Some(gpu_cp) = crate::resolve_checkpoint_gpu_compat(
+                            &state,
+                            sb,
+                            checkpoint_id.as_deref(),
+                        )
+                        && let Err(mismatch) = mabox_core::fsm::node::evaluate_gpu_checkpoint_compat(
+                            &gpu_cp,
+                            &target_cap.gpu_compat_candidate(),
+                        )
+                    {
+                        return Err(ControlError::InvalidNodeState(format!(
+                            "node {explicit_node} failed GPU checkpoint compatibility check: {mismatch}"
+                        )));
                     }
                     let eff_isolation = check_policy.effective_isolation_requirement();
                     if target_cap
@@ -12974,7 +13022,10 @@ async fn record_builder_template_affinity_async(
         gpu_model: existing.gpu_model.clone(),
         gpu_vram_mib: existing.gpu_vram_mib,
         cuda_driver_version: existing.cuda_driver_version.clone(),
+        gpu_arch: existing.gpu_arch.clone(),
+        cuda_checkpoint_available: existing.cuda_checkpoint_available,
         trusted_tenant_scope: existing.trusted_tenant_scope.clone(),
+        host_zram: existing.host_zram.clone(),
     };
     let ts = existing
         .last_heartbeat_unix_ms

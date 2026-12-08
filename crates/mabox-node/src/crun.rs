@@ -539,6 +539,13 @@ pub struct CrunRuntimeConfig {
     /// Optional override for `cgroup v2` soft `memory.high` percentage (`0` disables;
     /// `None` inherits `host_preset`).
     pub cgroup_memory_high_pct: Option<u8>,
+    /// Optional override for `cgroup v2` bounded `memory.swap.max` percentage
+    /// of sandbox memory limit when host `zram` is active (`0` forbids swap;
+    /// `None` inherits `host_preset`).
+    pub cgroup_memory_swap_max_pct: Option<u8>,
+    /// Optional host `zram` pool capacity override in bytes (`None` auto-probes
+    /// `/proc/swaps` + `/sys/block/zram*` on Linux).
+    pub zram_pool_disksize_bytes: Option<u64>,
     /// When `true` and `vfs_manager` is attached, attempts lazy `mabox-vfs`
     /// `MountKind::OciImage` host-FUSE `lowerdir` before eager `mabox-oci` unpack.
     pub prefer_lazy_oci_vfs: bool,
@@ -579,6 +586,8 @@ impl CrunRuntimeConfig {
             net_prewarm_slots: None,
             pin_physical_cores: None,
             cgroup_memory_high_pct: None,
+            cgroup_memory_swap_max_pct: None,
+            zram_pool_disksize_bytes: None,
             prefer_lazy_oci_vfs: false,
             storage,
         }
@@ -744,6 +753,22 @@ impl CrunRuntimeConfig {
         self
     }
 
+    /// Overrides the `cgroup v2` `memory.swap.max` percentage when host `zram` is
+    /// active (`0` explicitly forbids swap).
+    #[must_use]
+    pub const fn with_cgroup_memory_swap_max_pct(mut self, pct: u8) -> Self {
+        self.cgroup_memory_swap_max_pct = Some(pct);
+        self
+    }
+
+    /// Overrides the detected host `zram` pool disksize in bytes (primarily for
+    /// deterministic cross-platform tests and explicit host budgeting).
+    #[must_use]
+    pub const fn with_zram_pool_disksize_bytes(mut self, bytes: u64) -> Self {
+        self.zram_pool_disksize_bytes = Some(bytes);
+        self
+    }
+
     /// Enables lazy `mabox-vfs` `MountKind::OciImage` `lowerdir` mounting when
     /// `vfs_manager` is configured (falls back transparently to eager `mabox-oci`).
     #[must_use]
@@ -844,6 +869,9 @@ pub struct CrunSpecOverrides {
     pub cpuset_mems: Option<String>,
     /// Optional `cgroup v2` soft memory high watermark (`linux.resources.unified["memory.high"]`).
     pub memory_high_bytes: Option<u64>,
+    /// Optional bounded `cgroup v2` `memory.swap.max` limit (`linux.resources.memory.swap`
+    /// and `linux.resources.unified["memory.swap.max"]`) when host `zram` is active.
+    pub memory_swap_max_bytes: Option<u64>,
 }
 
 /// Builds a hardened OCI Runtime Spec v1.0.2 `config.json` tailored for
@@ -1043,19 +1071,33 @@ pub fn build_crun_oci_spec_json_with_options(
         cpu_resources["mems"] = json!(mems);
     }
 
+    let mut memory_resources = json!({
+        "limit": mem_bytes
+    });
+    if let Some(swap_max_bytes) = overrides.memory_swap_max_bytes {
+        // OCI Runtime Spec defines `linux.resources.memory.swap` as total memory+swap.
+        memory_resources["swap"] = json!(mem_bytes.saturating_add(swap_max_bytes));
+    }
+
     let mut resources = json!({
         "cpu": cpu_resources,
-        "memory": {
-            "limit": mem_bytes
-        },
+        "memory": memory_resources,
         "pids": {
             "limit": cfg.pids_limit.max(32)
         }
     });
+    let mut unified = serde_json::Map::new();
     if let Some(high_bytes) = overrides.memory_high_bytes {
-        resources["unified"] = json!({
-            "memory.high": high_bytes.to_string()
-        });
+        unified.insert("memory.high".to_owned(), json!(high_bytes.to_string()));
+    }
+    if let Some(swap_max_bytes) = overrides.memory_swap_max_bytes {
+        unified.insert(
+            "memory.swap.max".to_owned(),
+            json!(swap_max_bytes.to_string()),
+        );
+    }
+    if !unified.is_empty() {
+        resources["unified"] = Value::Object(unified);
     }
 
     let mut linux = json!({
@@ -1294,6 +1336,7 @@ struct CrunSandboxEntry {
     /// Authoritative pure Sans-I/O execution & egress-fencing phase
     /// (`mabox_core::fsm::node::RuntimeInstanceLifecycleFsm`).
     lifecycle: mabox_core::fsm::node::RuntimeInstancePhase,
+    memory_mib: u64,
     started_unix_ms: u64,
     active_execs: Arc<Mutex<HashMap<String, CrunActiveExec>>>,
 }
@@ -1834,6 +1877,8 @@ impl CrunRuntime {
         platform_cfg.host_preset = config.host_preset;
         platform_cfg.pin_physical_cores = config.pin_physical_cores;
         platform_cfg.cgroup_memory_high_pct = config.cgroup_memory_high_pct;
+        platform_cfg.cgroup_memory_swap_max_pct = config.cgroup_memory_swap_max_pct;
+        platform_cfg.zram_pool_disksize_bytes = config.zram_pool_disksize_bytes;
 
         let pool_backend = match config.network_backend {
             CrunNetworkBackend::LinuxSystem => VethPoolBackend::LinuxSystem,
@@ -1899,6 +1944,47 @@ impl CrunRuntime {
             return false;
         };
         trigger_cgroup_v2_memory_reclaim(&cgroup_dir, reclaim_bytes)
+    }
+
+    /// Returns the configured memory limit in bytes for an active `crun` sandbox.
+    #[must_use]
+    pub fn sandbox_memory_limit_bytes(&self, id: &SandboxId) -> Option<u64> {
+        let guard = self
+            .sandboxes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard
+            .get(id.as_str())
+            .filter(|entry| entry.memory_mib > 0)
+            .map(|entry| entry.memory_mib.saturating_mul(1024 * 1024))
+    }
+
+    /// Proactively triggers bounded `cgroup v2` `memory.reclaim` (25% step)
+    /// across running `crun` sandboxes when host physical RAM crosses the soft
+    /// pressure watermark. Returns the number of sandboxes reclaimed.
+    pub fn reclaim_memory_under_pressure(&mut self) -> usize {
+        let targets: Vec<(SandboxId, u64)> = {
+            let guard = self
+                .sandboxes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard
+                .iter()
+                .filter(|(_, entry)| !entry.lifecycle.is_paused())
+                .filter_map(|(id, entry)| {
+                    let sb_id = SandboxId::new(id.clone()).ok()?;
+                    let mem_bytes = entry.memory_mib.max(64).saturating_mul(1024 * 1024);
+                    Some((sb_id, mem_bytes / 4))
+                })
+                .collect()
+        };
+        let mut reclaimed = 0_usize;
+        for (id, step_bytes) in targets {
+            if self.reclaim_memory(&id, step_bytes) {
+                reclaimed += 1;
+            }
+        }
+        reclaimed
     }
 
     /// Freezes all processes inside container `id` via Linux `cgroup v2`
@@ -2175,6 +2261,7 @@ impl CrunRuntime {
             golden_vcpu_count: None,
             golden_memory_mib: None,
             golden_tap_enabled: None,
+            golden_gpu_compat: None,
             init_path: None,
             oci_metadata,
             cache_key: Some(cache_key),
@@ -2336,6 +2423,7 @@ impl CrunRuntime {
                     proxy_handle: None,
                     pinned_cpus: None,
                     lifecycle,
+                    memory_mib: rec.memory_mib,
                     started_unix_ms: rec.started_unix_ms,
                     active_execs: Arc::new(Mutex::new(HashMap::new())),
                 },
@@ -3213,11 +3301,12 @@ impl CrunRuntime {
             }
         }
 
-        // Resolve SMT/NUMA CPU pinning + cgroup v2 soft memory.high via EnginePlatform.
+        // Resolve SMT/NUMA CPU pinning + cgroup v2 soft memory.high & zram swap cap via EnginePlatform.
         let cpu_millicores = effective_cpu_millicores(spec.vcpu_count, policy.cpu_millicores);
         let mem_bytes = u64::from(spec.memory_mib).saturating_mul(1024 * 1024);
         let pinned_cpus = self.platform.pin_cpus(cpu_millicores);
         let memory_high_bytes = self.platform.cgroup_memory_high_bytes(mem_bytes);
+        let memory_swap_max_bytes = self.platform.cgroup_memory_swap_max_bytes(mem_bytes);
 
         let overrides = CrunSpecOverrides {
             oci_metadata: resolved_img.oci_metadata,
@@ -3232,6 +3321,7 @@ impl CrunRuntime {
                 .as_ref()
                 .and_then(|p| p.cpuset_mems().map(str::to_owned)),
             memory_high_bytes,
+            memory_swap_max_bytes,
         };
 
         let oci_spec = build_crun_oci_spec_json_with_options(
@@ -3327,6 +3417,7 @@ impl CrunRuntime {
                     proxy_handle,
                     pinned_cpus,
                     lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
+                    memory_mib: u64::from(spec.memory_mib),
                     started_unix_ms,
                     active_execs: Arc::new(Mutex::new(HashMap::new())),
                 },
@@ -4430,6 +4521,7 @@ mod tests {
             harness: None,
             auto_prewarm: false,
             prewarm_replicas: None,
+            gpu_count: 0,
         };
         let outcome = rt
             .build_template("acme", "py-ci", 1, &tmpl_spec)
@@ -5066,6 +5158,112 @@ esac
         assert!(rt2.is_egress_fenced(&sb));
 
         rt2.destroy(&sb).expect("destroy");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oci_spec_wires_bounded_zram_memory_swap_max_and_degrades_cleanly_without_zram() {
+        let dir = unique_dir("crun-zram-swap-max");
+        let gib = 1024_u64 * 1024 * 1024;
+        let mib = 1024_u64 * 1024;
+        let spec_512 = SandboxSpec {
+            memory_mib: 512,
+            ..sample_spec()
+        };
+
+        // 1. Active host zram + AgentDensity preset (75% swap max, 80% memory.high).
+        let hd_cfg = CrunRuntimeConfig::new(dir.join("hd"), dir.join("base"))
+            .with_trusted_tenant_scope("acme")
+            .with_host_preset(HostPreset::AgentDensity)
+            .with_zram_pool_disksize_bytes(16 * gib);
+        let hd_rt = CrunRuntime::new(hd_cfg.clone()).expect("init hd crun");
+        let hd_mem = 512 * mib;
+        let hd_high = hd_rt.platform.cgroup_memory_high_bytes(hd_mem);
+        let hd_swap = hd_rt.platform.cgroup_memory_swap_max_bytes(hd_mem);
+        assert_eq!(hd_swap, Some(384 * mib));
+        let hd_spec = build_crun_oci_spec_json_with_options(
+            "sb-crun-zram-hd",
+            &spec_512,
+            &SandboxPolicy::default(),
+            &hd_cfg,
+            None,
+            &CrunSpecOverrides {
+                memory_high_bytes: hd_high,
+                memory_swap_max_bytes: hd_swap,
+                ..CrunSpecOverrides::default()
+            },
+        );
+        assert_eq!(hd_spec["linux"]["resources"]["memory"]["limit"], 512 * mib);
+        assert_eq!(
+            hd_spec["linux"]["resources"]["memory"]["swap"],
+            (512 + 384) * mib
+        );
+        assert_eq!(
+            hd_spec["linux"]["resources"]["unified"]["memory.swap.max"],
+            (384 * mib).to_string()
+        );
+        assert!(hd_spec["linux"]["resources"]["unified"]["memory.high"].is_string());
+
+        // 2. Runaway sandbox (8 GiB on 8 GiB zram pool) is capped at 25% of host pool (2 GiB).
+        let runaway_cfg = CrunRuntimeConfig::new(dir.join("runaway"), dir.join("base"))
+            .with_trusted_tenant_scope("acme")
+            .with_host_preset(HostPreset::AgentDensity)
+            .with_zram_pool_disksize_bytes(8 * gib);
+        let runaway_rt = CrunRuntime::new(runaway_cfg).expect("init runaway crun");
+        assert_eq!(
+            runaway_rt.platform.cgroup_memory_swap_max_bytes(8 * gib),
+            Some(2 * gib)
+        );
+
+        // 3. CiDedicated preset with active zram forces memory.swap.max = 0 (swap == limit).
+        let ci_cfg = CrunRuntimeConfig::new(dir.join("ci"), dir.join("base"))
+            .with_trusted_tenant_scope("acme")
+            .with_host_preset(HostPreset::CiDedicated)
+            .with_zram_pool_disksize_bytes(16 * gib);
+        let ci_rt = CrunRuntime::new(ci_cfg.clone()).expect("init ci crun");
+        let ci_swap = ci_rt.platform.cgroup_memory_swap_max_bytes(hd_mem);
+        assert_eq!(ci_swap, Some(0));
+        let ci_spec = build_crun_oci_spec_json_with_options(
+            "sb-crun-zram-ci",
+            &spec_512,
+            &SandboxPolicy::default(),
+            &ci_cfg,
+            None,
+            &CrunSpecOverrides {
+                memory_swap_max_bytes: ci_swap,
+                ..CrunSpecOverrides::default()
+            },
+        );
+        assert_eq!(ci_spec["linux"]["resources"]["memory"]["swap"], 512 * mib);
+        assert_eq!(
+            ci_spec["linux"]["resources"]["unified"]["memory.swap.max"],
+            "0"
+        );
+
+        // 4. Host without zram (disksize == 0) degrades cleanly: swap fields omitted.
+        let no_zram_cfg = CrunRuntimeConfig::new(dir.join("nozram"), dir.join("base"))
+            .with_trusted_tenant_scope("acme")
+            .with_host_preset(HostPreset::AgentDensity)
+            .with_zram_pool_disksize_bytes(0);
+        let no_zram_rt = CrunRuntime::new(no_zram_cfg.clone()).expect("init no-zram crun");
+        assert_eq!(
+            no_zram_rt.platform.cgroup_memory_swap_max_bytes(hd_mem),
+            None
+        );
+        let no_zram_spec = build_crun_oci_spec_json_with_options(
+            "sb-crun-nozram",
+            &spec_512,
+            &SandboxPolicy::default(),
+            &no_zram_cfg,
+            None,
+            &CrunSpecOverrides {
+                memory_swap_max_bytes: None,
+                ..CrunSpecOverrides::default()
+            },
+        );
+        assert!(no_zram_spec["linux"]["resources"]["memory"]["swap"].is_null());
+        assert!(no_zram_spec["linux"]["resources"]["unified"]["memory.swap.max"].is_null());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

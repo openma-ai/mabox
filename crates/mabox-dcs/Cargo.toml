@@ -1,0 +1,33 @@
+[package]
+name = "mabox-dcs"
+version = "0.1.0"
+description = "Lightweight etcd-replacement Distributed Configuration Store backed by SlateDB on OSS"
+readme = "../../README.md"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait = "0.1"
+bytes = "1"
+futures-util = "0.3"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["http1", "server", "tokio"] }
+mabox-core = { path = "../mabox-core", version = "0.1.0" }
+object_store = { version = "0.14.2", default-features = false, features = ["aws", "fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+slatedb = { version = "0.18.1", default-features = false, features = ["aws", "moka"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "registry", "std"] }
+url = "2"
+
+[dev-dependencies]
+hyper = { version = "1", features = ["client", "http1", "server"] }
+tempfile = "3"
+
+[lints]
+workspace = true

@@ -1,14 +1,14 @@
 # Mabox TLA+ Formal Verification Suite
 
-This directory contains **11 TLA+ formal specifications** (Leslie Lamport's Temporal Logic of Actions) exhaustively model-checked with **TLC v2.19** against every hidden and implicit state machine discovered across all 16 crates of `mabox`.
+This directory contains **12 TLA+ formal specifications** (Leslie Lamport's Temporal Logic of Actions) exhaustively model-checked with **TLC v2.19** against every hidden and implicit state machine discovered across all 17 crates of `mabox`.
 
 ## Running Verification
 
 ```bash
-# 1. Verify all 11 fixed specifications (expect 0 invariant / liveness / deadlock violations)
+# 1. Verify all 12 fixed specifications (expect 0 invariant / liveness / deadlock violations)
 TLA2TOOLS_JAR=/path/to/tla2tools.jar scripts/verify-tla.sh
 
-# 2. Reproduce pre-fix counterexamples on all 11 models
+# 2. Reproduce pre-fix counterexamples on all 12 models
 TLA2TOOLS_JAR=/path/to/tla2tools.jar scripts/verify-tla.sh --reproduce-bugs
 ```
 
@@ -29,6 +29,7 @@ Each specification exposes `CONSTANT Buggy` (`FALSE` in `<Model>.cfg`, `TRUE` in
 | 9 | [WorkspacePatchAndSync.tla](WorkspacePatchAndSync.tla) | `mabox-workspace` (`patch.rs`, `engine.rs`, `git.rs`), `mabox-oci` (`unpack.rs`, `registry.rs`) | `W1_NoPatchHiddenPathBypass`, `W2_SyncPublishConsistency`, `W3_HostDeltaPreserved`, `W4_FailedMergeRolledBack`, `W5_OciUnpackAndPinSafety` |
 | 10 | [StorageLsmIdemTransaction.tla](StorageLsmIdemTransaction.tla) | `mabox-control` (`lsm_store.rs`, `sqlite_store.rs`, `normalized_ops.rs`, `normalized_postgres.rs`) | `NoIdemSlotLivelock`, `MemoryDiskConsistency`, `AtomicForkSecretIsolation`, `NodeLifecycleDurable` |
 | 11 | [MultiTenantIsolation.tla](MultiTenantIsolation.tla) | Cross-cutting Goguen-Meseguer non-interference across Control Plane, Edge Proxy, Node Agent, and Storage | `MT1_ServiceReplicaTenantIsolation` .. `MT8_TenantScopedNodeArtifacts` |
+| 12 | [DcsSlateDbFencing.tla](DcsSlateDbFencing.tla) | `mabox-core` (`dcs_fencing.rs`), `mabox-dcs` (`coordinator.rs`, `store.rs`): Active-Standby OSS takeover, monotonic `local_lease_deadline`, `SlateDB` epoch fencing, & linearizable CAS | `NoFencingStorm`, `ZeroZombieStaleReads`, `ZeroZombieWrites`, `AtMostOneServingActive`, `ServingActiveMatchesLatestFence`, `WatchersNeverAheadOfDurableCommit`, `MonotonicFenceOrder` |
 
 ## Architecture Decision Records
 

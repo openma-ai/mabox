@@ -14,6 +14,7 @@ examine_globs = [
     "crates/mabox-core/src/fsm/node/resource_pool.rs",
     "crates/mabox-core/src/fsm/node/vz_slots.rs",
     "crates/mabox-core/src/fsm/node/worker.rs",
+    "crates/mabox-core/src/fsm/persistence/dcs_fencing.rs",
     "crates/mabox-core/src/fsm/persistence/group_commit.rs",
     "crates/mabox-core/src/fsm/persistence/schema_migration.rs",
     "crates/mabox-core/src/fsm/policy.rs",

@@ -4,6 +4,7 @@ members = [
     "crates/mabox-core",
     "crates/mabox-control",
     "crates/mabox-daemon",
+    "crates/mabox-dcs",
     "crates/mabox-firecracker",
     "crates/mabox-guest-agent",
     "crates/mabox-node",

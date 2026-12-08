@@ -6321,12 +6321,95 @@ exit 0
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    fn measure_simulated_lisafs_gofer_reads(
+        host_root: &Path,
+        paths: &[String],
+    ) -> (std::time::Duration, usize) {
+        use std::io::{BufRead, BufReader, Write as _};
+        use std::os::unix::net::UnixStream;
+        use std::time::Instant;
+
+        // Model the real Sentry <-> LISAFS IPC <-> Gofer <-> Host OS lifecycle per uncached file:
+        // 1) WALK+STAT (metadata), 2) OPEN, 3) READ, 4) CLOSE — 4 UDS round-trips per module.
+        let (mut client, server) = UnixStream::pair().expect("create gofer socketpair");
+        let root_for_server = host_root.to_path_buf();
+        let gofer_thread = std::thread::spawn(move || {
+            let mut writer = server.try_clone().expect("clone stream");
+            let mut lines = BufReader::new(server).lines();
+            let mut open_file: Option<fs::File> = None;
+            while let Some(Ok(line)) = lines.next() {
+                if line == "QUIT" {
+                    break;
+                }
+                if let Some(rel) = line.strip_prefix("WALK ") {
+                    let meta = fs::metadata(root_for_server.join(rel.trim_start_matches('/')))
+                        .expect("gofer host stat");
+                    writer.write_all(&meta.len().to_le_bytes()).expect("stat");
+                } else if let Some(rel) = line.strip_prefix("OPEN ") {
+                    let file = fs::File::open(root_for_server.join(rel.trim_start_matches('/')))
+                        .expect("gofer host open");
+                    open_file = Some(file);
+                    writer.write_all(&1_u32.to_le_bytes()).expect("open ack");
+                } else if line == "READ" {
+                    let mut payload = Vec::new();
+                    open_file
+                        .as_mut()
+                        .expect("file opened")
+                        .read_to_end(&mut payload)
+                        .expect("gofer host read");
+                    let len_hdr = u32::try_from(payload.len()).unwrap_or(0).to_le_bytes();
+                    writer.write_all(&len_hdr).expect("write len");
+                    writer.write_all(&payload).expect("write payload");
+                } else if line == "CLOSE" {
+                    open_file = None;
+                    writer.write_all(&[1_u8]).expect("close ack");
+                }
+                writer.flush().expect("flush");
+            }
+        });
+
+        let started = Instant::now();
+        let mut total_bytes = 0_usize;
+        for path in paths {
+            client
+                .write_all(format!("WALK {path}\n").as_bytes())
+                .expect("send walk");
+            client.flush().expect("flush walk");
+            let mut stat_buf = [0_u8; 8];
+            client.read_exact(&mut stat_buf).expect("read stat");
+
+            client
+                .write_all(format!("OPEN {path}\n").as_bytes())
+                .expect("send open");
+            client.flush().expect("flush open");
+            let mut fd_buf = [0_u8; 4];
+            client.read_exact(&mut fd_buf).expect("read open");
+
+            client.write_all(b"READ\n").expect("send read");
+            client.flush().expect("flush read");
+            let mut hdr = [0_u8; 4];
+            client.read_exact(&mut hdr).expect("read len");
+            let len = usize::try_from(u32::from_le_bytes(hdr)).unwrap_or(0);
+            let mut buf = vec![0_u8; len];
+            client.read_exact(&mut buf).expect("read body");
+            total_bytes += buf.len();
+
+            client.write_all(b"CLOSE\n").expect("send close");
+            client.flush().expect("flush close");
+            let mut ack = [0_u8; 1];
+            client.read_exact(&mut ack).expect("read close");
+        }
+        let elapsed = started.elapsed();
+        let _ = client.write_all(b"QUIT\n");
+        gofer_thread.join().expect("join gofer");
+        (elapsed, total_bytes)
+    }
+
     #[test]
     #[cfg(unix)]
     fn gvisor_erofs_direct_read_benchmark_beats_simulated_gofer_ipc_by_over_3x() {
         use mabox_oci::ErofsImageReader;
-        use std::io::{BufRead, BufReader, Write as _};
-        use std::os::unix::net::UnixStream;
         use std::time::Instant;
 
         let dir = temp_dir("erofs-vs-gofer-bench");
@@ -6364,41 +6447,8 @@ exit 0
         let erofs_elapsed = t_erofs_start.elapsed();
 
         // 2) Simulated Sentry <-> LISAFS IPC <-> Gofer <-> Host OS path over real Unix socketpair.
-        let (mut client, server) = UnixStream::pair().expect("create gofer socketpair");
-        let host_root = rootfs.clone();
-        let gofer_thread = std::thread::spawn(move || {
-            let mut writer = server.try_clone().expect("clone stream");
-            let mut lines = BufReader::new(server).lines();
-            while let Some(Ok(req_path)) = lines.next() {
-                if req_path == "__QUIT__" {
-                    break;
-                }
-                let host_file = host_root.join(req_path.trim_start_matches('/'));
-                let payload = fs::read(&host_file).expect("gofer host read");
-                let len_hdr = u32::try_from(payload.len()).unwrap_or(0).to_le_bytes();
-                writer.write_all(&len_hdr).expect("write len");
-                writer.write_all(&payload).expect("write payload");
-                writer.flush().expect("flush");
-            }
-        });
-
-        let t_gofer_start = Instant::now();
-        let mut gofer_total_bytes = 0_usize;
-        for path in &paths {
-            client
-                .write_all(format!("{path}\n").as_bytes())
-                .expect("send req");
-            client.flush().expect("flush req");
-            let mut hdr = [0_u8; 4];
-            client.read_exact(&mut hdr).expect("read len");
-            let len = usize::try_from(u32::from_le_bytes(hdr)).unwrap_or(0);
-            let mut buf = vec![0_u8; len];
-            client.read_exact(&mut buf).expect("read body");
-            gofer_total_bytes += buf.len();
-        }
-        let gofer_elapsed = t_gofer_start.elapsed();
-        let _ = client.write_all(b"__QUIT__\n");
-        gofer_thread.join().expect("join gofer");
+        let (gofer_elapsed, gofer_total_bytes) =
+            measure_simulated_lisafs_gofer_reads(&rootfs, &paths);
 
         assert_eq!(erofs_total_bytes, gofer_total_bytes);
         let erofs_ns = erofs_elapsed.as_nanos().max(1);

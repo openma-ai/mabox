@@ -93,6 +93,7 @@ impl ControlTransport for InProcessControlTransport {
                 recent_activity_sandboxes: request.recent_activity_sandboxes,
                 cached_artifacts: request.cached_artifacts,
                 peer_advertise_addr: request.peer_advertise_addr,
+                mesh_advertise_addr: request.mesh_advertise_addr,
                 release_id: request.release_id,
                 agent_version: request.agent_version,
                 supported_compat_classes: request.supported_compat_classes,
@@ -121,6 +122,7 @@ impl ControlTransport for InProcessControlTransport {
             exec_signals: out.exec_signals,
             data_rpcs: out.data_rpcs,
             artifact_prewarms: out.artifact_prewarms,
+            private_networks: out.private_networks,
         })
     }
 
@@ -518,6 +520,8 @@ impl PeerTestNode {
             cuda_driver_version: None,
             trusted_tenant_scope: None,
             dormant_handler: None,
+            mesh_advertise_addr: None,
+            private_mesh: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);

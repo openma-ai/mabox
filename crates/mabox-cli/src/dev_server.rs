@@ -35,6 +35,7 @@ use mabox_control::{
     NodeExecResult, OutputStream, ProfileCatalog, RuntimeCapability, TemplateBuildEvent,
     default_micro_vm_capabilities, normalize_runtime_capabilities,
 };
+use mabox_node::private_mesh::{MeshAutoWakeCallback, MeshAutoWakeRequest};
 use mabox_node::{
     AppleVzRuntime, AppleVzRuntimeConfig, ContainerRuntime, ContainerRuntimeConfig,
     ControlTransport, CrunRuntime, CrunRuntimeConfig, DEFAULT_DRAIN_CONCURRENCY,
@@ -42,10 +43,10 @@ use mabox_node::{
     GVisorNetworkMode, GVisorPlatform, GVisorRuntime, GVisorRuntimeConfig, InMemoryRuntime,
     InMemoryRuntimeConfig, IsolateEngineKind, IsolateRuntime, IsolateRuntimeConfig,
     LinuxNamespaceConfig, LinuxNamespaceRuntime, LoopbackNode, ManagedRuntime, NodeAgent,
-    NodeShard, OvercommitConfig, RuntimeBackendKind, RuntimeSelection, SandboxTelemetrySnapshot,
-    ShardedWorkerConfig, WorkerPollRequest, WorkerPollResponse, WslRuntime, WslRuntimeConfig,
-    compute_worker_advertised_capacity, detect_local_host_memory_info, probe_host_runtime_report,
-    run_sharded_worker,
+    NodePrivateMeshManager, NodeShard, OvercommitConfig, RuntimeBackendKind, RuntimeSelection,
+    SandboxTelemetrySnapshot, ShardedWorkerConfig, WorkerPollRequest, WorkerPollResponse,
+    WslRuntime, WslRuntimeConfig, compute_worker_advertised_capacity,
+    detect_local_host_memory_info, probe_host_runtime_report, run_sharded_worker,
 };
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
@@ -244,6 +245,7 @@ impl ControlTransport for DirectControlTransport {
                 recent_activity_sandboxes: request.recent_activity_sandboxes,
                 cached_artifacts: request.cached_artifacts,
                 peer_advertise_addr: request.peer_advertise_addr,
+                mesh_advertise_addr: request.mesh_advertise_addr,
                 release_id: request.release_id,
                 agent_version: request.agent_version,
                 supported_compat_classes: request.supported_compat_classes,
@@ -272,6 +274,7 @@ impl ControlTransport for DirectControlTransport {
             exec_signals: out.exec_signals,
             data_rpcs: out.data_rpcs,
             artifact_prewarms: out.artifact_prewarms,
+            private_networks: out.private_networks,
         })
     }
 
@@ -482,6 +485,7 @@ pub struct RunningDevServer {
     pub advertised_cpu: u32,
     pub advertised_memory_mib: u64,
     control_server: Arc<ControlServer>,
+    pub private_mesh: Option<Arc<NodePrivateMeshManager>>,
     pub console_enabled: bool,
     shutdown_tx: watch::Sender<bool>,
     http_task: tokio::task::JoinHandle<io::Result<()>>,
@@ -491,6 +495,9 @@ pub struct RunningDevServer {
 impl RunningDevServer {
     /// Signals graceful shutdown and waits for both HTTP and worker tasks to drain.
     pub async fn shutdown(self) {
+        if let Some(mesh) = &self.private_mesh {
+            mesh.shutdown();
+        }
         let _ = self.shutdown_tx.send(true);
         let _ = self.http_task.await;
         let _ = self.worker_task.await;
@@ -655,6 +662,34 @@ pub async fn start_dev_server(
         | RuntimeBackendKind::Crun
         | RuntimeBackendKind::Isolate => backend_kind.default_capabilities(false),
     };
+    let wake_server = Arc::clone(&server);
+    let auto_wake: MeshAutoWakeCallback = Arc::new(move |req: MeshAutoWakeRequest| {
+        let srv = Arc::clone(&wake_server);
+        Box::pin(async move {
+            let ep = srv
+                .wake_private_network_sandbox_typed(
+                    &req.tenant,
+                    &req.target_sandbox_id,
+                    &req.network_id,
+                    10_000,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            mabox_node::private_mesh::convert_endpoint_to_target(&ep).ok_or_else(|| {
+                format!(
+                    "auto-wake target {} returned invalid private mesh IP",
+                    req.target_sandbox_id
+                )
+            })
+        })
+    });
+    let private_mesh =
+        NodePrivateMeshManager::start_local_single_node(&options.node_id, Some(auto_wake))
+            .await
+            .ok()
+            .map(Arc::new);
+    let mesh_advertise_addr = private_mesh.as_ref().map(|m| m.advertise_addr().to_owned());
+
     let mut worker_config = ShardedWorkerConfig {
         node_id: options.node_id.clone(),
         pool: mabox_control::DEFAULT_POOL_ID.to_owned(),
@@ -705,6 +740,8 @@ pub async fn start_dev_server(
         cuda_driver_version: None,
         trusted_tenant_scope: None,
         dormant_handler: Some(Arc::new(DormantFsHandler::new())),
+        mesh_advertise_addr,
+        private_mesh: private_mesh.clone(),
     };
     let (advertised_cpu, advertised_memory_mib) =
         compute_worker_advertised_capacity(&worker_config, detect_local_host_memory_info());
@@ -802,6 +839,7 @@ pub async fn start_dev_server(
         advertised_cpu,
         advertised_memory_mib,
         control_server: server,
+        private_mesh,
         console_enabled,
         shutdown_tx,
         http_task,

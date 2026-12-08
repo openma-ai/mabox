@@ -178,6 +178,8 @@ impl CreateFlags {
                 blocked_hosts: self.blocked_hosts.clone(),
                 allow_private_ips: self.allow_private_ips,
                 mode: self.network_mode,
+                private_network_id: None,
+                private_dns_name: None,
             }
         } else {
             NetworkPolicy::default()

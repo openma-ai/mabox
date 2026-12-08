@@ -299,6 +299,7 @@ struct FjallDriver {
     ks_releases: Keyspace,
     ks_rollouts: Keyspace,
     ks_exchanges: Keyspace,
+    ks_private_networks: Keyspace,
     sync_tx: Option<UnboundedSender<Arc<SyncWaiter>>>,
     sync_thread: Option<JoinHandle<()>>,
 }
@@ -834,6 +835,48 @@ impl PersistenceBatchInner<'_> {
             }
         }
     }
+
+    fn put_private_network(
+        &mut self,
+        record: &crate::PrivateNetworkRecord,
+    ) -> Result<(), StoreError> {
+        match self {
+            Self::Fjall { driver, batch } => {
+                let key = exchange_storage_key(&record.tenant, &record.network_id);
+                batch.insert(&driver.ks_private_networks, key, encode_lsm_record(record)?);
+                Ok(())
+            }
+            Self::Sqlite { ops } => {
+                let payload_json =
+                    serde_json::to_string(record).map_err(StoreError::Serialization)?;
+                ops.push(SqliteOp::PutPrivateNetwork {
+                    tenant: record.tenant.clone(),
+                    network_id: record.network_id.clone(),
+                    environment: record.environment.clone(),
+                    updated_unix_ms: record.updated_at_unix_ms,
+                    payload_json,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    fn remove_private_network(&mut self, tenant: &str, network_id: &str) {
+        match self {
+            Self::Fjall { driver, batch } => {
+                batch.remove(
+                    &driver.ks_private_networks,
+                    exchange_storage_key(tenant, network_id),
+                );
+            }
+            Self::Sqlite { ops } => {
+                ops.push(SqliteOp::DeletePrivateNetwork {
+                    tenant: tenant.to_owned(),
+                    network_id: network_id.to_owned(),
+                });
+            }
+        }
+    }
 }
 
 fn exchange_storage_key(tenant: &str, exchange_id: &str) -> Vec<u8> {
@@ -870,6 +913,7 @@ struct LsmBackend {
     rollouts: LockFreeMap<String, Arc<crate::RolloutRecord>>,
     active_pool_rollouts: LockFreeMap<String, String>,
     exchanges: LockFreeMap<(String, String), Arc<crate::ExchangeRecord>>,
+    private_networks: LockFreeMap<(String, String), Arc<crate::PrivateNetworkRecord>>,
     external_audit_sink: LockFreeMap<u8, Arc<dyn crate::AuditStore>>,
 }
 
@@ -1164,6 +1208,9 @@ impl LsmStore {
         let ks_exchanges = db
             .keyspace("exchanges", KeyspaceCreateOptions::default)
             .map_err(lsm_err)?;
+        let ks_private_networks = db
+            .keyspace("private_networks", KeyspaceCreateOptions::default)
+            .map_err(lsm_err)?;
 
         let meta: LsmMeta = match ks_meta.get(META_KEY).map_err(lsm_err)? {
             Some(bytes) => decode_lsm_record(&bytes)?,
@@ -1408,6 +1455,19 @@ impl LsmStore {
                 );
             }
         }
+        let private_networks: LockFreeMap<(String, String), Arc<crate::PrivateNetworkRecord>> =
+            LockFreeMap::new();
+        {
+            let net_g = private_networks.pin();
+            for entry in ks_private_networks.iter() {
+                let (_key, val) = entry.into_inner().map_err(lsm_err)?;
+                let record: crate::PrivateNetworkRecord = decode_lsm_record(&val)?;
+                net_g.insert(
+                    (record.tenant.clone(), record.network_id.clone()),
+                    Arc::new(record),
+                );
+            }
+        }
 
         Ok(Self {
             inner: Arc::new(LsmBackend {
@@ -1429,6 +1489,7 @@ impl LsmStore {
                     ks_releases,
                     ks_rollouts,
                     ks_exchanges,
+                    ks_private_networks,
                     sync_tx,
                     sync_thread,
                 })),
@@ -1454,6 +1515,7 @@ impl LsmStore {
                 rollouts,
                 active_pool_rollouts,
                 exchanges,
+                private_networks,
                 external_audit_sink: LockFreeMap::new(),
             }),
         })
@@ -1542,6 +1604,17 @@ impl LsmStore {
             for record in loaded.exchanges {
                 ex_g.insert(
                     (record.tenant.clone(), record.exchange_id.clone()),
+                    Arc::new(record),
+                );
+            }
+        }
+        let private_networks: LockFreeMap<(String, String), Arc<crate::PrivateNetworkRecord>> =
+            LockFreeMap::new();
+        {
+            let net_g = private_networks.pin();
+            for record in loaded.private_networks {
+                net_g.insert(
+                    (record.tenant.clone(), record.network_id.clone()),
                     Arc::new(record),
                 );
             }
@@ -1656,6 +1729,7 @@ impl LsmStore {
                 rollouts,
                 active_pool_rollouts,
                 exchanges,
+                private_networks,
                 external_audit_sink: LockFreeMap::new(),
             }),
         })
@@ -1885,6 +1959,19 @@ impl LsmStore {
                 .then_with(|| a.exchange_id.cmp(&b.exchange_id))
         });
 
+        let mut private_networks: Vec<crate::PrivateNetworkRecord> = self
+            .inner
+            .private_networks
+            .pin()
+            .values()
+            .map(|entry| entry.as_ref().clone())
+            .collect();
+        private_networks.sort_by(|a, b| {
+            b.updated_at_unix_ms
+                .cmp(&a.updated_at_unix_ms)
+                .then_with(|| a.network_id.cmp(&b.network_id))
+        });
+
         Ok(ControlState {
             version: if version == 0 { STATE_VERSION } else { version },
             store_revision: self.inner.store_revision.load(Ordering::Acquire),
@@ -1905,6 +1992,7 @@ impl LsmStore {
             service_revisions: Vec::new(),
             service_replicas: Vec::new(),
             exchanges,
+            private_networks,
             next_sequence: self.inner.next_sequence.load(Ordering::Acquire),
         })
     }
@@ -2201,6 +2289,10 @@ impl LsmStore {
         let recent_activity = metrics.recent_activity_sandboxes;
         let cached_artifacts = crate::normalize_cached_artifacts(metrics.cached_artifacts);
         let peer_advertise_addr = crate::normalize_peer_advertise_addr(metrics.peer_advertise_addr);
+        let mesh_advertise_addr = crate::normalize_mesh_advertise_addr(metrics.mesh_advertise_addr);
+        let prev_mesh_addr = existing_arc
+            .as_ref()
+            .and_then(|e| e.item.mesh_advertise_addr.clone());
         let (
             prev_peer_addr,
             prev_release,
@@ -2255,6 +2347,7 @@ impl LsmStore {
                 active_ingress_sandboxes: metrics.active_ingress_sandboxes,
                 cached_artifacts,
                 peer_advertise_addr: peer_advertise_addr.or(prev_peer_addr),
+                mesh_advertise_addr: mesh_advertise_addr.or(prev_mesh_addr),
                 release_id: if metrics.release_id.is_empty() {
                     prev_release
                 } else {
@@ -2725,6 +2818,19 @@ impl LsmStore {
                 .is_err()
             {
                 return Err(ControlError::AlreadyExists(request.key.clone()));
+            }
+            if let Some(net_id) = policy.network.private_network_id.as_deref()
+                && !self
+                    .inner
+                    .private_networks
+                    .pin()
+                    .contains_key(&(request.key.tenant.clone(), net_id.to_owned()))
+            {
+                self.inner.sandbox_ids.pin().remove(&sandbox_name);
+                return Err(ControlError::PrivateNetworkNotFound {
+                    tenant: request.key.tenant.clone(),
+                    network_id: net_id.to_owned(),
+                });
             }
 
             let sandbox = PersistedSandbox::new(
@@ -4373,6 +4479,19 @@ impl LsmStore {
             {
                 self.inner.sandbox_ids.pin().remove(&child_name);
                 return Err(error);
+            }
+            if let Some(net_id) = child_record.policy.network.private_network_id.as_deref()
+                && !self
+                    .inner
+                    .private_networks
+                    .pin()
+                    .contains_key(&(child.tenant.clone(), net_id.to_owned()))
+            {
+                self.inner.sandbox_ids.pin().remove(&child_name);
+                return Err(ControlError::PrivateNetworkNotFound {
+                    tenant: child.tenant.clone(),
+                    network_id: net_id.to_owned(),
+                });
             }
             let spec = match child_record.spec.to_spec() {
                 Ok(spec) => spec,
@@ -6433,6 +6552,22 @@ impl LsmStore {
             }
         }
 
+        let net_g = self.inner.private_networks.pin();
+        let existing_nets: Vec<(String, String)> = net_g.keys().cloned().collect();
+        let mut next_nets = HashSet::with_capacity(state.private_networks.len());
+        for net in &state.private_networks {
+            let key = (net.tenant.clone(), net.network_id.clone());
+            next_nets.insert(key.clone());
+            batch.put_private_network(net)?;
+            net_g.insert(key, Arc::new(net.clone()));
+        }
+        for stale in existing_nets {
+            if !next_nets.contains(&stale) {
+                batch.remove_private_network(&stale.0, &stale.1);
+                net_g.remove(&stale);
+            }
+        }
+
         let max_len = [
             state.sandboxes.len(),
             state.operations.len(),
@@ -7820,6 +7955,195 @@ impl LsmStore {
             return Err(ControlError::Store(err));
         }
         Ok(Some(removed.as_ref().clone()))
+    }
+
+    /// Creates (or idempotently replays) a tenant-scoped `PrivateNetwork`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on invalid spec, overlapping CIDR, conflict, or storage error.
+    pub fn create_private_network(
+        &self,
+        request: &crate::CreatePrivateNetworkRequest,
+    ) -> Result<crate::PrivateNetworkRecord, ControlError> {
+        let net_g = self.inner.private_networks.pin();
+        let existing_all: Vec<crate::PrivateNetworkRecord> =
+            net_g.values().map(|v| v.as_ref().clone()).collect();
+        let (record, created_new) = crate::apply_create_private_network(&existing_all, request)?;
+        if created_new {
+            let key = (record.tenant.clone(), record.network_id.clone());
+            let mut batch = self.inner.new_batch();
+            batch.put_private_network(&record)?;
+            self.inner
+                .commit_batch_with_meta(batch)
+                .map_err(ControlError::Store)?;
+            net_g.insert(key, Arc::new(record.clone()));
+        }
+        Ok(record)
+    }
+
+    /// Looks up one `PrivateNetwork` by `(tenant, network_id)`.
+    #[must_use]
+    pub fn get_private_network(
+        &self,
+        tenant: &str,
+        network_id: &str,
+    ) -> Option<crate::PrivateNetworkRecord> {
+        self.inner
+            .private_networks
+            .pin()
+            .get(&(tenant.to_owned(), network_id.to_owned()))
+            .map(|entry| entry.as_ref().clone())
+    }
+
+    /// Lists `PrivateNetwork`s, optionally filtered by `tenant`, newest updated first.
+    #[must_use]
+    pub fn list_private_networks(&self, tenant: Option<&str>) -> Vec<crate::PrivateNetworkRecord> {
+        let mut out: Vec<crate::PrivateNetworkRecord> = self
+            .inner
+            .private_networks
+            .pin()
+            .values()
+            .filter(|entry| tenant.is_none_or(|t| entry.tenant == t))
+            .map(|entry| entry.as_ref().clone())
+            .collect();
+        out.sort_by(|a, b| {
+            b.updated_at_unix_ms
+                .cmp(&a.updated_at_unix_ms)
+                .then_with(|| a.network_id.cmp(&b.network_id))
+        });
+        out
+    }
+
+    /// Deletes a tenant-scoped `PrivateNetwork` when no active sandboxes remain attached.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] when live sandboxes are attached or store commit fails.
+    pub fn delete_private_network(
+        &self,
+        tenant: &str,
+        network_id: &str,
+    ) -> Result<Option<crate::PrivateNetworkRecord>, ControlError> {
+        let key = (tenant.to_owned(), network_id.to_owned());
+        let net_g = self.inner.private_networks.pin();
+        if !net_g.contains_key(&key) {
+            return Ok(None);
+        }
+        let sandboxes: Vec<PersistedSandbox> = self
+            .inner
+            .sandboxes
+            .pin()
+            .values()
+            .map(|e| e.item.clone())
+            .collect();
+        crate::ensure_private_network_deletable(tenant, network_id, &sandboxes, &[])?;
+        let Some(removed) = net_g.remove(&key).cloned() else {
+            return Ok(None);
+        };
+        let mut batch = self.inner.new_batch();
+        batch.remove_private_network(tenant, network_id);
+        if let Err(err) = self.inner.commit_batch_with_meta(batch) {
+            net_g.insert(key, removed);
+            return Err(ControlError::Store(err));
+        }
+        Ok(Some(removed.as_ref().clone()))
+    }
+
+    /// Clones a tenant-scoped `PrivateNetwork` into a fresh isolated `target_network_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::PrivateNetworkNotFound`], [`ControlError::InvalidSpec`],
+    /// [`ControlError::IdempotencyConflict`], or store error.
+    pub fn clone_private_network(
+        &self,
+        request: &crate::ClonePrivateNetworkRequest,
+    ) -> Result<crate::PrivateNetworkRecord, ControlError> {
+        let net_g = self.inner.private_networks.pin();
+        let existing_all: Vec<crate::PrivateNetworkRecord> =
+            net_g.values().map(|v| v.as_ref().clone()).collect();
+        let (record, created_new) = crate::apply_clone_private_network(&existing_all, request)?;
+        if created_new {
+            let key = (record.tenant.clone(), record.network_id.clone());
+            let mut batch = self.inner.new_batch();
+            batch.put_private_network(&record)?;
+            self.inner
+                .commit_batch_with_meta(batch)
+                .map_err(ControlError::Store)?;
+            net_g.insert(key, Arc::new(record.clone()));
+        }
+        Ok(record)
+    }
+
+    /// Projects live internal DNS and private IP endpoint bindings for `(tenant, network_id)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::PrivateNetworkNotFound`] when missing.
+    pub fn list_private_network_endpoints(
+        &self,
+        tenant: &str,
+        network_id: &str,
+    ) -> Result<Vec<crate::PrivateNetworkEndpoint>, ControlError> {
+        let Some(network) = self.get_private_network(tenant, network_id) else {
+            return Err(ControlError::PrivateNetworkNotFound {
+                tenant: tenant.to_owned(),
+                network_id: network_id.to_owned(),
+            });
+        };
+        let sandboxes: Vec<PersistedSandbox> = self
+            .inner
+            .sandboxes
+            .pin()
+            .values()
+            .map(|e| e.item.clone())
+            .collect();
+        let nodes: Vec<PersistedNode> = self
+            .inner
+            .nodes
+            .pin()
+            .values()
+            .map(|e| e.item.clone())
+            .collect();
+        Ok(crate::build_private_network_endpoints(
+            &network,
+            &sandboxes,
+            &[],
+            &[],
+            &[],
+            &nodes,
+        ))
+    }
+
+    /// Returns scoped [`crate::NodePrivateNetworkSync`] snapshots strictly for
+    /// networks active on `node_id`.
+    #[must_use]
+    pub fn node_private_network_syncs(&self, node_id: &str) -> Vec<crate::NodePrivateNetworkSync> {
+        let networks = self.list_private_networks(None);
+        let sandboxes: Vec<PersistedSandbox> = self
+            .inner
+            .sandboxes
+            .pin()
+            .values()
+            .map(|e| e.item.clone())
+            .collect();
+        let nodes: Vec<PersistedNode> = self
+            .inner
+            .nodes
+            .pin()
+            .values()
+            .map(|e| e.item.clone())
+            .collect();
+        crate::build_node_private_network_syncs(
+            node_id,
+            &networks,
+            &sandboxes,
+            &[],
+            &[],
+            &[],
+            &nodes,
+        )
     }
 }
 

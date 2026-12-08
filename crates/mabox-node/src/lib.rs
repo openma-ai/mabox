@@ -65,6 +65,7 @@ mod local;
 pub mod metrics;
 pub mod peer_server;
 pub mod preemption;
+pub mod private_mesh;
 mod runtime;
 pub mod storage_mounts;
 pub mod tap_network;
@@ -99,10 +100,15 @@ pub use preemption::{
     GcpMetadataPreemptionProbe, HttpWebhookPreemptionProbe, PreemptionNotice, PreemptionProbeChain,
     PreemptionProbeSource, PreemptionSeverity,
 };
+pub use private_mesh::{
+    NodePrivateMeshManager, convert_control_sync_to_mesh, to_pure_default_policy,
+    to_pure_endpoint_phase, to_pure_l4_rule,
+};
 pub use tap_network::{
     HOST_NFT_TABLE, NETNS_GUEST_IP, NETNS_GUEST_MAC, NETNS_TAP_GATEWAY_IP, NETNS_TAP_NAME,
-    TapAttachment, TapBackendKind, TapNetworkConfig, TapPoolConfig, TapSlotAllocator, TapSlotPool,
-    TapSlotPoolStats,
+    PrivateMeshTapSpec, TapAttachment, TapBackendKind, TapNetworkConfig, TapPoolConfig,
+    TapSlotAllocator, TapSlotPool, TapSlotPoolStats, evaluate_mesh_tap_egress_packet,
+    render_host_table_slot_ruleset_with_mesh,
 };
 pub use template_builder::TemplateBuildOutcome;
 

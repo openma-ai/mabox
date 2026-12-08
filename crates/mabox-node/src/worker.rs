@@ -105,6 +105,7 @@ pub struct WorkerPollRequest {
     pub recent_activity_sandboxes: Vec<String>,
     pub cached_artifacts: Vec<String>,
     pub peer_advertise_addr: Option<String>,
+    pub mesh_advertise_addr: Option<String>,
     pub now_unix_ms: u64,
     pub restarted: bool,
     pub wait_ms: Option<u64>,
@@ -137,6 +138,7 @@ pub struct WorkerPollResponse {
     pub exec_signals: Vec<NodeExecSignalDispatch>,
     pub data_rpcs: Vec<NodeDataRpcDispatch>,
     pub artifact_prewarms: Vec<mabox_control::NodeArtifactPrewarmDispatch>,
+    pub private_networks: Vec<mabox_control::NodePrivateNetworkSync>,
 }
 
 /// Default timeout waiting for a target peer node to eagerly materialize and
@@ -436,6 +438,12 @@ pub struct ShardedWorkerConfig {
     /// Optional node-wide zero-compute `Dormant` rootfs handler wired into
     /// `WorkerIngressRegistry` `MaboxMux (port 0)` and lifecycle transitions (ADR-014 §4).
     pub dormant_handler: Option<Arc<DormantFsHandler>>,
+    /// Reachable `host:port` of this worker's encrypted East-West private mesh
+    /// transport listener, advertised on heartbeats.
+    pub mesh_advertise_addr: Option<String>,
+    /// Optional host-side East-West private mesh manager synchronized on every
+    /// poll response and updated on sandbox start/pause/destroy transitions.
+    pub private_mesh: Option<Arc<crate::NodePrivateMeshManager>>,
 }
 
 #[derive(Clone, Debug)]
@@ -708,6 +716,7 @@ struct WorkerShared<T> {
     metrics: Option<Arc<NodeMetrics>>,
     dormant_handler: Option<Arc<DormantFsHandler>>,
     vfs_manager: Option<Arc<SandboxVfsManager>>,
+    private_mesh: Option<Arc<crate::NodePrivateMeshManager>>,
 }
 
 impl<T: Clone> Clone for WorkerShared<T> {
@@ -740,6 +749,7 @@ impl<T: Clone> Clone for WorkerShared<T> {
             metrics: self.metrics.clone(),
             dormant_handler: self.dormant_handler.clone(),
             vfs_manager: self.vfs_manager.clone(),
+            private_mesh: self.private_mesh.clone(),
         }
     }
 }
@@ -963,6 +973,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         metrics: config.metrics.clone(),
         dormant_handler: config.dormant_handler.clone(),
         vfs_manager,
+        private_mesh: config.private_mesh.clone(),
     };
 
     let node_pool = normalize_pool_id(&config.pool).to_owned();
@@ -1274,6 +1285,12 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             recent_activity_sandboxes,
             cached_artifacts: cached_artifacts.clone(),
             peer_advertise_addr: config.peer_advertise_addr.clone(),
+            mesh_advertise_addr: config.mesh_advertise_addr.clone().or_else(|| {
+                config
+                    .private_mesh
+                    .as_ref()
+                    .map(|m| m.advertise_addr().to_owned())
+            }),
             now_unix_ms: unix_now_ms(),
             restarted,
             wait_ms,
@@ -1548,6 +1565,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         &shared.active_fences,
         upload_manager.as_ref(),
         shared.layer_store.as_ref(),
+        shared.private_mesh.as_ref(),
         effective_drain_strategy,
         config
             .drain_handoff_timeout
@@ -1736,6 +1754,9 @@ fn dispatch_batch<T: ControlTransport>(
 ) -> usize {
     if let Some(hook) = &shared.on_edge_tunnel_addrs {
         hook(response.edge_tunnel_addrs);
+    }
+    if let Some(mesh) = &shared.private_mesh {
+        mesh.apply_control_sync(&response.private_networks);
     }
     let mut dispatched_new = 0_usize;
 
@@ -3231,6 +3252,7 @@ async fn execute_command_dispatch<T: ControlTransport>(
     let ingress_registry = ctx.ingress_registry.clone();
     let dormant_handler = ctx.dormant_handler.clone();
     let vfs_manager = ctx.vfs_manager.clone();
+    let private_mesh = ctx.private_mesh.clone();
     let dormant_start_ops = Arc::clone(&ctx.dormant_start_ops);
     let active_fences_for_task = Arc::clone(&ctx.active_fences);
     let tenant_for_dormant = tenant.clone();
@@ -3293,6 +3315,9 @@ async fn execute_command_dispatch<T: ControlTransport>(
                 }
                 if let Some(registry) = &ingress_registry {
                     registry.unregister(&sandbox_key);
+                }
+                if let Some(mesh) = &private_mesh {
+                    mesh.on_sandbox_stopped_immediate(&sandbox_key);
                 }
                 let dormant_dir = node
                     .agent()
@@ -3749,6 +3774,43 @@ async fn execute_command_dispatch<T: ControlTransport>(
                     registry.unregister(&dispatch.request.command.sandbox);
                 }
             }
+            if let Some(mesh) = &private_mesh {
+                if event.observed == SandboxStateWire::Running && event.error.is_none() {
+                    if let Some(net_id) = dispatch
+                        .request
+                        .spec
+                        .policy
+                        .network
+                        .private_network_id
+                        .as_deref()
+                    {
+                        let dns_label = dispatch
+                            .request
+                            .spec
+                            .policy
+                            .network
+                            .private_dns_name
+                            .as_deref()
+                            .unwrap_or(&sandbox_key);
+                        let ingress_target = SandboxId::new(sandbox_key.clone())
+                            .ok()
+                            .and_then(|id| node.agent().runtime().sandbox_ingress_target(&id));
+                        mesh.on_sandbox_running(
+                            &tenant_for_fence,
+                            net_id,
+                            &sandbox_key,
+                            dns_label,
+                            event.generation,
+                            event.fence_token,
+                            ingress_target,
+                        );
+                    }
+                } else if event.observed == SandboxStateWire::Paused && event.error.is_none() {
+                    mesh.on_sandbox_paused_immediate(&sandbox_key);
+                } else if event.observed == SandboxStateWire::Stopped && event.error.is_none() {
+                    mesh.on_sandbox_stopped_immediate(&sandbox_key);
+                }
+            }
             let sandbox_id = SandboxId::new(dispatch.request.command.sandbox.clone()).ok();
             let telemetry = sandbox_id
                 .as_ref()
@@ -4024,16 +4086,28 @@ async fn fence_all_shards_egress(
     shards: &Arc<Vec<NodeShard>>,
     skip_detached_ids: Option<&Arc<HashSet<String>>>,
 ) {
+    fence_all_shards_egress_with_mesh(shards, skip_detached_ids, None).await;
+}
+
+async fn fence_all_shards_egress_with_mesh(
+    shards: &Arc<Vec<NodeShard>>,
+    skip_detached_ids: Option<&Arc<HashSet<String>>>,
+    private_mesh: Option<&Arc<crate::NodePrivateMeshManager>>,
+) {
     let mut fence_handles = Vec::with_capacity(shards.len());
     for shard in shards.iter() {
         let shard = Arc::clone(shard);
         let skip = skip_detached_ids.cloned();
+        let mesh = private_mesh.cloned();
         fence_handles.push(tokio::spawn(async move {
             let mut owned = shard.lock_owned().await;
             let ids = owned.agent().active_sandbox_ids();
             for id in ids {
                 if !skip.as_ref().is_some_and(|s| s.contains(id.as_str())) {
                     let _ = owned.agent_mut().fence_egress(&id);
+                    if let Some(m) = &mesh {
+                        m.on_sandbox_paused_immediate(id.as_str());
+                    }
                 }
             }
         }));
@@ -4055,6 +4129,7 @@ async fn drain_all_shards_with_reporting<T: ControlTransport>(
     active_fences: &Arc<StdMutex<HashMap<String, ActiveSandboxFence>>>,
     upload_manager: Option<&CheckpointUploadManager>,
     layer_store: Option<&mabox_storage::LayerStore>,
+    private_mesh: Option<&Arc<crate::NodePrivateMeshManager>>,
     drain_strategy: mabox_control::DrainStrategy,
     drain_handoff_timeout: Duration,
     drain_concurrency: usize,
@@ -4071,11 +4146,12 @@ async fn drain_all_shards_with_reporting<T: ControlTransport>(
             .collect(),
     );
     let detached_ids: Arc<HashSet<String>> = Arc::new(detached_for_reattach.clone());
-    // Phase 0: Immediately fence outbound network egress for ALL non-detached
-    // active sandboxes across every shard in parallel BEFORE snapshotting or
-    // transferring any sandbox, preventing split-brain external side effects
-    // while sandboxes queue for evacuation.
-    fence_all_shards_egress(shards, Some(&detached_ids)).await;
+    // Phase 0: Immediately fence outbound network egress and active East-West
+    // private mesh flows for ALL non-detached active sandboxes across every
+    // shard in parallel BEFORE snapshotting or transferring any sandbox,
+    // preventing split-brain external or East-West side effects while sandboxes
+    // queue for evacuation.
+    fence_all_shards_egress_with_mesh(shards, Some(&detached_ids), private_mesh).await;
     let concurrency = effective_drain_concurrency(drain_concurrency);
     let semaphore = Arc::new(Semaphore::new(concurrency));
 
@@ -4872,6 +4948,8 @@ mod tests {
             cuda_driver_version: None,
             trusted_tenant_scope: None,
             dormant_handler: None,
+            mesh_advertise_addr: None,
+            private_mesh: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -5060,6 +5138,8 @@ mod tests {
             cuda_driver_version: None,
             trusted_tenant_scope: None,
             dormant_handler: None,
+            mesh_advertise_addr: None,
+            private_mesh: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -5199,6 +5279,8 @@ mod tests {
             cuda_driver_version: None,
             trusted_tenant_scope: None,
             dormant_handler: None,
+            mesh_advertise_addr: None,
+            private_mesh: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -5356,6 +5438,8 @@ mod tests {
             cuda_driver_version: None,
             trusted_tenant_scope: None,
             dormant_handler: None,
+            mesh_advertise_addr: None,
+            private_mesh: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -5609,6 +5693,8 @@ mod tests {
             cuda_driver_version: None,
             trusted_tenant_scope: None,
             dormant_handler: None,
+            mesh_advertise_addr: None,
+            private_mesh: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -5831,6 +5917,8 @@ mod tests {
             cuda_driver_version: None,
             trusted_tenant_scope: None,
             dormant_handler: None,
+            mesh_advertise_addr: None,
+            private_mesh: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -6118,6 +6206,8 @@ mod tests {
                 cuda_driver_version: None,
                 trusted_tenant_scope: None,
                 dormant_handler: None,
+                mesh_advertise_addr: None,
+                private_mesh: None,
             };
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let (ready_tx, ready_rx) = oneshot::channel();
@@ -6235,6 +6325,8 @@ mod tests {
                 cuda_driver_version: None,
                 trusted_tenant_scope: None,
                 dormant_handler: None,
+                mesh_advertise_addr: None,
+                private_mesh: None,
             };
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let (ready_tx, ready_rx) = oneshot::channel();
@@ -6395,6 +6487,8 @@ mod tests {
             cuda_driver_version: None,
             trusted_tenant_scope: None,
             dormant_handler: None,
+            mesh_advertise_addr: None,
+            private_mesh: None,
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -6583,6 +6677,8 @@ mod tests {
             cuda_driver_version: None,
             trusted_tenant_scope: None,
             dormant_handler: None,
+            mesh_advertise_addr: None,
+            private_mesh: None,
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -6964,6 +7060,8 @@ mod tests {
             cuda_driver_version: None,
             trusted_tenant_scope: None,
             dormant_handler: None,
+            mesh_advertise_addr: None,
+            private_mesh: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -7082,6 +7180,8 @@ mod tests {
             cuda_driver_version: None,
             trusted_tenant_scope: None,
             dormant_handler: None,
+            mesh_advertise_addr: None,
+            private_mesh: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -7221,6 +7321,8 @@ mod tests {
             cuda_driver_version: None,
             trusted_tenant_scope: None,
             dormant_handler: Some(Arc::clone(&dormant_handler)),
+            mesh_advertise_addr: None,
+            private_mesh: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);

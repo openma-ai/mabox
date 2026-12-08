@@ -222,6 +222,8 @@ pub(crate) async fn op_heartbeat(
     let cached_artifacts = Json(&normalized_cached);
     let peer_advertise_addr =
         crate::normalize_peer_advertise_addr(metrics.peer_advertise_addr).unwrap_or_default();
+    let mesh_advertise_addr =
+        crate::normalize_mesh_advertise_addr(metrics.mesh_advertise_addr).unwrap_or_default();
     let release_id = metrics.release_id.as_str();
     let agent_version = metrics.agent_version.as_str();
     let supported_compat = Json(&metrics.supported_compat_classes);
@@ -254,8 +256,8 @@ pub(crate) async fn op_heartbeat(
                      host_memory_used_pct, host_cpu_used_pct, preempting, pool, active_ingress_sandboxes, \
                      cached_artifacts, release_id, agent_version, supported_compat_classes, reattach_capable, peer_advertise_addr, \
                      isolation_classes, capabilities, capacity_cpu_millicores, capacity_gpus, \
-                     gpu_model, gpu_vram_mib, cuda_driver_version, trusted_tenant_scope, insert_order\
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, nextval('mabox_order_seq')) \
+                     gpu_model, gpu_vram_mib, cuda_driver_version, trusted_tenant_scope, mesh_advertise_addr, insert_order\
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, nextval('mabox_order_seq')) \
                  ON CONFLICT (node_id) DO UPDATE SET \
                      last_heartbeat_unix_ms = EXCLUDED.last_heartbeat_unix_ms, \
                      capacity_cpu = EXCLUDED.capacity_cpu, \
@@ -280,7 +282,8 @@ pub(crate) async fn op_heartbeat(
                      gpu_model = EXCLUDED.gpu_model, \
                      gpu_vram_mib = EXCLUDED.gpu_vram_mib, \
                      cuda_driver_version = EXCLUDED.cuda_driver_version, \
-                     trusted_tenant_scope = EXCLUDED.trusted_tenant_scope \
+                     trusted_tenant_scope = EXCLUDED.trusted_tenant_scope, \
+                     mesh_advertise_addr = CASE WHEN EXCLUDED.mesh_advertise_addr <> '' THEN EXCLUDED.mesh_advertise_addr ELSE mabox_nodes.mesh_advertise_addr END \
                  RETURNING 1\
              ) \
              SELECT nextval('mabox_revision_seq') FROM upserted",
@@ -316,6 +319,7 @@ pub(crate) async fn op_heartbeat(
                 &gpu_vram_mib,
                 &metrics.cuda_driver_version,
                 &metrics.trusted_tenant_scope,
+                &mesh_advertise_addr,
             ],
         )
         .await

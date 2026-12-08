@@ -32,14 +32,14 @@ use tokio_postgres::Client as PgClient;
 use crate::{StoreError, unix_now_ms};
 
 /// Latest schema version defined by this binary.
-pub const CURRENT_SCHEMA_VERSION: u32 = 5;
+pub const CURRENT_SCHEMA_VERSION: u32 = 6;
 /// Lowest database schema version this binary can safely operate against.
 pub const MIN_SUPPORTED_SCHEMA_VERSION: u32 = 1;
 /// Highest database schema version this binary can safely operate against.
 ///
 /// Starting this binary against a database whose highest applied version
 /// exceeds this constant fails closed to prevent silent schema corruption.
-pub const MAX_SUPPORTED_SCHEMA_VERSION: u32 = 5;
+pub const MAX_SUPPORTED_SCHEMA_VERSION: u32 = 6;
 
 /// Deterministic 64-bit PostgreSQL session advisory lock key (`"mabox_mi"`).
 pub const PG_MIGRATION_ADVISORY_LOCK_KEY: i64 = 0x6D61_626F_785F_6D69;
@@ -255,6 +255,31 @@ CREATE TABLE IF NOT EXISTS mabox_exchanges (\
 CREATE INDEX IF NOT EXISTS idx_mabox_exchanges_tenant_updated \
     ON mabox_exchanges (tenant, updated_unix_ms DESC);";
 
+const PG_V6_EXPAND_SQL: &str = "\
+ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS mesh_advertise_addr TEXT NOT NULL DEFAULT '';\
+CREATE TABLE IF NOT EXISTS mabox_private_networks (\
+    tenant_id TEXT NOT NULL,\
+    network_id TEXT NOT NULL,\
+    environment TEXT,\
+    updated_unix_ms BIGINT NOT NULL,\
+    payload JSONB COMPRESSION lz4 NOT NULL,\
+    PRIMARY KEY (tenant_id, network_id)\
+);\
+CREATE INDEX IF NOT EXISTS idx_mabox_private_networks_tenant_updated \
+    ON mabox_private_networks (tenant_id, updated_unix_ms DESC);";
+
+const SQLITE_V6_EXPAND_SQL: &str = "\
+CREATE TABLE IF NOT EXISTS mabox_private_networks (\
+    tenant TEXT NOT NULL,\
+    network_id TEXT NOT NULL,\
+    environment TEXT,\
+    updated_unix_ms INTEGER NOT NULL,\
+    payload_json TEXT NOT NULL,\
+    PRIMARY KEY (tenant, network_id)\
+);\
+CREATE INDEX IF NOT EXISTS idx_mabox_private_networks_tenant_updated \
+    ON mabox_private_networks (tenant, updated_unix_ms DESC);";
+
 const SQLITE_V4_EXPAND_SQL: &str = "\
 CREATE TABLE IF NOT EXISTS mabox_services (\
     tenant TEXT NOT NULL,\
@@ -333,6 +358,13 @@ pub fn migration_catalog(
             phase: MigrationPhase::Expand,
             pg_sql: PG_V5_EXPAND_SQL,
             sqlite_sql: SQLITE_V5_EXPAND_SQL,
+        },
+        SchemaMigration {
+            version: 6,
+            name: "private_networks_expand",
+            phase: MigrationPhase::Expand,
+            pg_sql: PG_V6_EXPAND_SQL,
+            sqlite_sql: SQLITE_V6_EXPAND_SQL,
         },
     ]
 }
@@ -769,19 +801,21 @@ mod tests {
 
         let before = check_sqlite_migrations(&conn, TEST_PG_V1, TEST_SQLITE_V1).expect("check");
         assert_eq!(before.current_version, 0);
-        assert_eq!(before.pending_versions, vec![1, 2, 3, 4, 5]);
+        assert_eq!(before.pending_versions, vec![1, 2, 3, 4, 5, 6]);
 
         let applied = apply_sqlite_migrations(&conn, TEST_PG_V1, TEST_SQLITE_V1, "0.1.0-test")
             .expect("apply");
         assert_eq!(applied.current_version, CURRENT_SCHEMA_VERSION);
         assert_eq!(applied.pending_versions, Vec::<u32>::new());
-        assert_eq!(applied.applied.len(), 5);
+        assert_eq!(applied.applied.len(), 6);
         assert_eq!(applied.applied[2].name, "abstract_isolation_tiers_expand");
         assert_eq!(applied.applied[2].phase, "expand");
         assert_eq!(applied.applied[3].name, "serverless_services_expand");
         assert_eq!(applied.applied[3].phase, "expand");
         assert_eq!(applied.applied[4].name, "artifact_exchanges_expand");
         assert_eq!(applied.applied[4].phase, "expand");
+        assert_eq!(applied.applied[5].name, "private_networks_expand");
+        assert_eq!(applied.applied[5].phase, "expand");
 
         // Idempotent re-apply succeeds and keeps identical ledger.
         let again = apply_sqlite_migrations(&conn, TEST_PG_V1, TEST_SQLITE_V1, "0.1.0-test")

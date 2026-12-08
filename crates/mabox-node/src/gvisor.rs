@@ -4752,6 +4752,8 @@ mod tests {
                 action: NetworkAction::Allow,
             }],
             mode: mabox_control::NetworkMode::Tap,
+            private_network_id: None,
+            private_dns_name: None,
         };
 
         let rules = render_gvisor_nftables_ruleset(&att, &policy).expect("render rules");

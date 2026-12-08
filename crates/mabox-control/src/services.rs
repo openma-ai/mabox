@@ -412,6 +412,11 @@ pub struct ServiceRecord {
     pub auth_mode: ServiceAuthMode,
     #[serde(default, skip_serializing_if = "IsolationRequirement::is_default")]
     pub default_isolation: IsolationRequirement,
+    /// Optional tenant-scoped private mesh network ID (`#87`). When set, this
+    /// service registers `<service_id>.<network>.internal` and `<service_id>.internal`
+    /// inside the private network's split-horizon DNS directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_network_id: Option<String>,
     #[serde(default = "default_route_version")]
     pub route_version: u64,
     pub created_unix_ms: u64,
@@ -1672,6 +1677,7 @@ mod tests {
             traffic: Vec::new(),
             auth_mode: ServiceAuthMode::Public,
             default_isolation: IsolationRequirement::default(),
+            private_network_id: None,
             route_version: 1,
             created_unix_ms: 1_000,
             updated_unix_ms: 1_000,

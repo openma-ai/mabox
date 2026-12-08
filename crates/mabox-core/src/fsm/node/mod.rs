@@ -7,6 +7,7 @@
 //! - [`dormant`]: Node-local dormant rootfs, wake strategy, exclusive waking barrier, and quiesce lifecycle (`DormantLifecycleFsm`).
 //! - [`instance_lifecycle`]: Unified live runtime sandbox instance execution & egress-fencing lifecycle across all 7 host runtimes (`RuntimeInstanceLifecycleFsm`).
 //! - [`preemption`]: Cloud-agnostic monotonic preemption latching & network poll-throttling (`PreemptionLatchFsm`).
+//! - [`zram`]: Per-cgroup `zram` swap-cap math, explicit anti-KSM multi-tenant guardrail (`INV-SEC1`), and idle-aware proactive reclaim (`IdleReclaimFsm`).
 
 pub mod dormant;
 pub mod instance_lifecycle;
@@ -14,6 +15,7 @@ pub mod preemption;
 pub mod resource_pool;
 pub mod vz_slots;
 pub mod worker;
+pub mod zram;
 
 pub use dormant::*;
 pub use instance_lifecycle::*;
@@ -21,3 +23,4 @@ pub use preemption::*;
 pub use resource_pool::*;
 pub use vz_slots::*;
 pub use worker::*;
+pub use zram::*;

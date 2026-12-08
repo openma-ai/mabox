@@ -1843,6 +1843,7 @@ fn overcommit_admission_balloon_reclaim_and_oom_guard_oracle() {
         balloon_reclaim_threshold_pct: 75,
         max_allocated_cpu: 4,
         max_allocated_memory_mib: 1024,
+        ..OvercommitConfig::default()
     };
     config.balloon = Some(BalloonConfig {
         amount_mib: 64,
@@ -1854,21 +1855,23 @@ fn overcommit_admission_balloon_reclaim_and_oom_guard_oracle() {
     let healthy_host = HostMemoryInfo {
         total_mib: 16_384,
         available_mib: 10_000,
+        zram: None,
     };
     assert_eq!(
         config
             .overcommit
-            .effective_advertised_capacity(4, Some(healthy_host)),
+            .effective_advertised_capacity(4, Some(&healthy_host)),
         (16, (16_384 - 512) * 2)
     );
     let pressured_host = HostMemoryInfo {
         total_mib: 16_384,
         available_mib: 2_000,
+        zram: None,
     };
     assert_eq!(
         config
             .overcommit
-            .effective_advertised_capacity(4, Some(pressured_host)),
+            .effective_advertised_capacity(4, Some(&pressured_host)),
         (0, 0)
     );
 
@@ -1899,7 +1902,7 @@ fn overcommit_admission_balloon_reclaim_and_oom_guard_oracle() {
         ..spec.clone()
     };
     let cpu_err = runtime
-        .check_overcommit_admission(Some(&too_many_cpus), Some(healthy_host))
+        .check_overcommit_admission(Some(&too_many_cpus), Some(&healthy_host))
         .expect_err("exceeding max_allocated_cpu must fail closed");
     assert!(matches!(
         cpu_err,
@@ -1912,9 +1915,10 @@ fn overcommit_admission_balloon_reclaim_and_oom_guard_oracle() {
     let soft_pressure = HostMemoryInfo {
         total_mib: 16_384,
         available_mib: 3_600,
+        zram: None,
     };
     runtime
-        .check_overcommit_admission(Some(&spec), Some(soft_pressure))
+        .check_overcommit_admission(Some(&spec), Some(&soft_pressure))
         .expect("soft pressure below hard watermark should trigger balloon reclaim and admit");
     fc_srv
         .join()
@@ -1933,7 +1937,7 @@ fn overcommit_admission_balloon_reclaim_and_oom_guard_oracle() {
     );
 
     let oom_err = runtime
-        .check_overcommit_admission(Some(&spec), Some(pressured_host))
+        .check_overcommit_admission(Some(&spec), Some(&pressured_host))
         .expect_err("hard physical RAM watermark must fail closed to protect host from OOM");
     assert!(matches!(
         oom_err,

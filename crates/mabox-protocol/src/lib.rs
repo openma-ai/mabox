@@ -98,6 +98,155 @@ pub const fn is_supported_version(version: u16) -> bool {
     supported_version_range().contains(version)
 }
 
+/// Host-level Linux `zram` compressed-RAM swap pool telemetry reported by
+/// worker heartbeats and exposed in `HostMemoryInfo` / Prometheus metrics.
+///
+/// `zram` compresses cold anonymous pages strictly per-page and per-cgroup
+/// with zero cross-tenant page deduplication, preserving `INV-SEC1`
+/// (`MultiTenantIsolation.tla`) unlike cross-tenant KSM (`MADV_MERGEABLE`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HostZramStatus {
+    /// Number of active `/dev/zram*` swap devices observed in `/proc/swaps`.
+    #[serde(default)]
+    pub active_devices: u32,
+    /// Active compression algorithm on the primary `zram` device (e.g. `"zstd"`, `"lz4"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comp_algorithm: Option<String>,
+    /// Total configured `zram` swap capacity across active devices (bytes).
+    #[serde(default)]
+    pub total_disksize_bytes: u64,
+    /// Uncompressed size of data currently stored in `zram` (`mm_stat` field 0, bytes).
+    #[serde(default)]
+    pub orig_data_bytes: u64,
+    /// Compressed size of data currently stored in `zram` (`mm_stat` field 1, bytes).
+    #[serde(default)]
+    pub compr_data_bytes: u64,
+    /// Total physical RAM consumed by the `zram` allocator including metadata
+    /// (`mm_stat` field 2, bytes).
+    #[serde(default)]
+    pub mem_used_total_bytes: u64,
+    /// Remaining uncompressed headroom available in the `zram` pool (bytes).
+    #[serde(default)]
+    pub headroom_bytes: u64,
+    /// Compression ratio scaled by 1000 (e.g. `3000` == `3.000x`; `0` when no
+    /// pages have been compressed yet).
+    #[serde(default)]
+    pub compression_ratio_milli: u32,
+    /// Cumulative `zram` swap-in fault counter across active `zram` devices
+    /// (sum of block `read_ios` or `/proc/vmstat` `pswpin` fallback).
+    #[serde(default)]
+    pub swap_faults_total: u64,
+}
+
+impl HostZramStatus {
+    /// Conservative default compression ratio assumed when `zram` is active and
+    /// empty (zero compressed pages yet) for estimating effective density headroom.
+    pub const DEFAULT_EMPTY_COMPRESSION_RATIO: f64 = 2.5;
+
+    /// Returns `true` when at least one active `/dev/zram*` swap device with
+    /// non-zero capacity is configured.
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        self.active_devices > 0 && self.total_disksize_bytes > 0
+    }
+
+    /// Computes exact integer milli-ratio (`orig * 1000 / compr`), returning
+    /// `0` when no compressed data is present.
+    #[must_use]
+    pub fn compute_compression_ratio_milli(orig_data_bytes: u64, compr_data_bytes: u64) -> u32 {
+        if orig_data_bytes == 0 || compr_data_bytes == 0 {
+            return 0;
+        }
+        let scaled =
+            u128::from(orig_data_bytes).saturating_mul(1000) / u128::from(compr_data_bytes);
+        u32::try_from(scaled.min(u128::from(u32::MAX))).unwrap_or(u32::MAX)
+    }
+
+    /// Returns the observed compression ratio (`orig / compr`, `0.0` when idle/empty).
+    #[must_use]
+    pub fn compression_ratio(&self) -> f64 {
+        if self.compression_ratio_milli > 0 {
+            f64::from(self.compression_ratio_milli) / 1000.0
+        } else if self.orig_data_bytes > 0 && self.compr_data_bytes > 0 {
+            f64::from(Self::compute_compression_ratio_milli(
+                self.orig_data_bytes,
+                self.compr_data_bytes,
+            )) / 1000.0
+        } else {
+            0.0
+        }
+    }
+
+    /// Remaining uncompressed `zram` pool headroom in MiB.
+    #[must_use]
+    pub const fn headroom_mib(&self) -> u64 {
+        self.headroom_bytes / (1024 * 1024)
+    }
+
+    /// Total configured `zram` disksize across active devices in MiB.
+    #[must_use]
+    pub const fn total_disksize_mib(&self) -> u64 {
+        self.total_disksize_bytes / (1024 * 1024)
+    }
+
+    /// Computes effective uncompressed memory headroom (bytes) combining
+    /// currently available physical RAM with bounded `zram` compressed swap
+    /// expansion. Degrades identically to `available_ram_bytes` when `zram` is
+    /// inactive.
+    #[must_use]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    pub fn effective_headroom_bytes(&self, available_ram_bytes: u64) -> u64 {
+        if !self.is_active() {
+            return available_ram_bytes;
+        }
+        let ratio = if self.orig_data_bytes > 0 && self.mem_used_total_bytes > 0 {
+            (self.orig_data_bytes as f64 / self.mem_used_total_bytes as f64).clamp(1.0, 8.0)
+        } else {
+            let observed = self.compression_ratio();
+            if observed >= 1.0 {
+                observed.clamp(1.0, 8.0)
+            } else {
+                Self::DEFAULT_EMPTY_COMPRESSION_RATIO
+            }
+        };
+        if ratio <= 1.0 {
+            return available_ram_bytes;
+        }
+        let max_logical_from_ram = (available_ram_bytes as f64 * ratio).floor() as u64;
+        let usable_logical = self.headroom_bytes.min(max_logical_from_ram);
+        let net_expansion = (usable_logical as f64 * (1.0 - (1.0 / ratio))).floor() as u64;
+        available_ram_bytes.saturating_add(net_expansion)
+    }
+
+    /// Computes the effective density multiplier relative to physical RAM
+    /// (`>= 1.0`; exactly `1.0` when `zram` is inactive).
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn effective_density_multiplier(
+        &self,
+        total_ram_bytes: u64,
+        available_ram_bytes: u64,
+    ) -> f64 {
+        if total_ram_bytes == 0 || !self.is_active() {
+            return 1.0;
+        }
+        let saved_now = self
+            .orig_data_bytes
+            .saturating_sub(self.mem_used_total_bytes);
+        let future_expansion = self
+            .effective_headroom_bytes(available_ram_bytes)
+            .saturating_sub(available_ram_bytes);
+        let effective_logical = total_ram_bytes
+            .saturating_add(saved_now)
+            .saturating_add(future_expansion);
+        effective_logical as f64 / total_ram_bytes as f64
+    }
+}
+
 /// Maximum encoded frame size accepted by either side of the channel.
 ///
 /// Sized at 4 MiB so up to 512 KiB of raw binary bytes encoded as JSON integer
@@ -1693,5 +1842,46 @@ mod tests {
         let decoded_empty =
             read_frame(&mut empty_wire.as_slice()).expect("decode empty configure_defaults");
         assert_eq!(decoded_empty, empty);
+    }
+
+    #[test]
+    fn host_zram_status_serde_defaults_and_density_headroom_math() {
+        use super::HostZramStatus;
+
+        // Backward compatibility: empty JSON object deserializes to inactive default.
+        let empty: HostZramStatus = serde_json::from_str("{}").expect("empty zram json");
+        assert!(!empty.is_active());
+        assert_eq!(empty.compression_ratio(), 0.0);
+        let gib = 1024_u64 * 1024 * 1024;
+        assert_eq!(empty.effective_headroom_bytes(8 * gib), 8 * gib);
+        assert!((empty.effective_density_multiplier(16 * gib, 8 * gib) - 1.0).abs() < 1e-9);
+
+        let active = HostZramStatus {
+            active_devices: 1,
+            comp_algorithm: Some("zstd".to_owned()),
+            total_disksize_bytes: 16 * gib,
+            orig_data_bytes: 6 * gib,
+            compr_data_bytes: 2 * gib,
+            mem_used_total_bytes: 2 * gib,
+            headroom_bytes: 10 * gib,
+            compression_ratio_milli: HostZramStatus::compute_compression_ratio_milli(
+                6 * gib,
+                2 * gib,
+            ),
+            swap_faults_total: 42,
+        };
+        assert!(active.is_active());
+        assert_eq!(active.compression_ratio_milli, 3000);
+        assert!((active.compression_ratio() - 3.0).abs() < 1e-6);
+        assert_eq!(active.headroom_mib(), 10 * 1024);
+        assert_eq!(active.total_disksize_mib(), 16 * 1024);
+        let eff_headroom = active.effective_headroom_bytes(8 * gib);
+        assert!(eff_headroom > 14 * gib);
+        let density = active.effective_density_multiplier(16 * gib, 8 * gib);
+        assert!(density > 1.6);
+
+        let wire = serde_json::to_string(&active).expect("encode zram");
+        let decoded: HostZramStatus = serde_json::from_str(&wire).expect("decode zram");
+        assert_eq!(decoded, active);
     }
 }

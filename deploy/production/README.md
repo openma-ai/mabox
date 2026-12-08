@@ -88,6 +88,25 @@ For dedicated CI / ARM64 workers, add `MABOX_HOST_PRESET=ci-dedicated` and `MABO
 For an L1 nested-KVM spillover node without local NVMe, add `MABOX_ALLOW_LOOP_XFS=true`.
 Optional Prometheus scraping config for `:9100` (control), `:9101` (edge), and `:9102` (workers) is provided in [`prometheus.yml`](prometheus.yml).
 
+### 2b. Optional Per-Cgroup `zram` Compressed Memory Overcommit (2x–3x Active Density)
+
+For high-density agent or interactive sandbox pools (`balanced` / `agent-density`), provision Linux `zram` compressed in-RAM swap before starting `mabox-node-agent`:
+
+```bash
+sudo MABOX_ZRAM_ALGO=zstd MABOX_ZRAM_SIZE_PCT=75 deploy/production/setup-zram.sh
+```
+
+Reference provisioning artifacts:
+- [`setup-zram.sh`](setup-zram.sh): configures `/dev/zram0` (`zstd` with automatic `lz4` fallback, 50%–100% of host RAM), sets `vm.swappiness=100` and `vm.page-cluster=0`, disables disk swap, installs [`mabox-zram.service`](mabox-zram.service), and persistently disables host KSM (`/sys/kernel/mm/ksm/run = 0`).
+- [`mabox-zram.service`](mabox-zram.service): boot-persistent systemd unit ordered `Before=mabox-node-agent.service`.
+- [`cloud-init-zram.yaml`](cloud-init-zram.yaml): turnkey `#cloud-config` snippet for AWS/GCP/bare-metal worker user-data.
+
+Once `/dev/zram*` is active, `mabox-node-agent` auto-detects the compressed pool with zero extra configuration:
+- Enforces bounded per-sandbox `cgroup v2` `memory.swap.max` alongside `memory.high` across L1 (`crun`), L2 (`gVisor`), and L3 (`Firecracker`), capped at 25% of the host `zram` pool per sandbox (and `0` on `ci-dedicated`).
+- Runs idle-aware proactive `memory.reclaim` on sandboxes idle for > 10 s without exec/ingress data flow, keeping TCP connections open and avoiding pause jitter.
+- Exports Prometheus gauges/counters on `:9102/metrics`: `mabox_node_zram_orig_data_bytes`, `mabox_node_zram_compr_data_bytes`, `mabox_node_zram_compression_ratio`, `mabox_node_zram_swap_faults_total`, and `mabox_node_zram_effective_density_headroom_{bytes,ratio}`.
+- **Security Invariant (No Cross-Tenant KSM)**: `mabox` never calls `MADV_MERGEABLE` and fails closed at startup in multi-tenant production if `/sys/kernel/mm/ksm/run == 1` (`INV-SEC1` / `MultiTenantIsolation.tla`). Hosts without `zram` degrade cleanly to uncompressed `memory.reclaim`.
+
 ### 3. Bootstrap External US Public Benchmark Client & Run All 6 Ecosystems
 
 On a separate US public VM (e.g. AWS `us-east-2` or GitHub Actions `ubuntu-24.04`):

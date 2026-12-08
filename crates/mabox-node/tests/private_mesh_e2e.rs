@@ -107,6 +107,7 @@ fn empty_poll(node_id: &str, mesh_advertise_addr: Option<&str>) -> TypedNodePoll
         trusted_tenant_scope: None,
         availability_zone: None,
         role: mabox_protocol::NodeRole::Compute,
+        host_zram: None,
     }
 }
 
@@ -373,6 +374,7 @@ impl ControlTransport for InProcessControlTransport {
                 trusted_tenant_scope: request.trusted_tenant_scope,
                 availability_zone: request.availability_zone,
                 role: request.role,
+                host_zram: request.host_zram,
             })
             .await
             .map_err(|e| e.to_string())?;

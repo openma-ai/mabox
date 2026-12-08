@@ -2634,7 +2634,7 @@ impl NormalizedPostgresStore {
                         agent_version, supported_compat_classes, lifecycle_state, drain_reason, \
                         drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, isolation_classes, capabilities, \
                         capacity_cpu_millicores, capacity_gpus, gpu_model, gpu_vram_mib, \
-                        cuda_driver_version, trusted_tenant_scope, availability_zone, node_role, mesh_advertise_addr \
+                        cuda_driver_version, trusted_tenant_scope, availability_zone, node_role, host_zram, mesh_advertise_addr \
                  FROM mabox_nodes ORDER BY insert_order ASC",
                 &[],
             )
@@ -2671,7 +2671,7 @@ impl NormalizedPostgresStore {
                         agent_version, supported_compat_classes, lifecycle_state, drain_reason, \
                         drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, isolation_classes, capabilities, \
                         capacity_cpu_millicores, capacity_gpus, gpu_model, gpu_vram_mib, \
-                        cuda_driver_version, trusted_tenant_scope, availability_zone, node_role, mesh_advertise_addr \
+                        cuda_driver_version, trusted_tenant_scope, availability_zone, node_role, host_zram, mesh_advertise_addr \
                  FROM mabox_nodes \
                  WHERE pool = $1 AND node_role = 'cache_only' \
                  ORDER BY node_id ASC",
@@ -5352,7 +5352,7 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
                 agent_version, supported_compat_classes, lifecycle_state, drain_reason, \
                 drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, isolation_classes, capabilities, \
                 capacity_cpu_millicores, capacity_gpus, gpu_model, gpu_vram_mib, \
-                cuda_driver_version, trusted_tenant_scope, availability_zone, node_role, mesh_advertise_addr \
+                cuda_driver_version, trusted_tenant_scope, availability_zone, node_role, host_zram, mesh_advertise_addr \
          FROM mabox_nodes ORDER BY insert_order ASC",
         decode_node,
     )
@@ -5906,6 +5906,7 @@ async fn apply_node_delta(
         let gpu_vram_mib = i32::try_from(node.gpu_vram_mib).unwrap_or(i32::MAX);
         let availability_zone = crate::normalize_availability_zone(node.availability_zone.clone());
         let node_role = node.role.as_str();
+        let host_zram = node.host_zram.as_ref().map(Json);
         let insert_order = usize_to_i64(order, "node.insert_order")?;
         let stmt = tx
             .prepare_cached(
@@ -5917,8 +5918,8 @@ async fn apply_node_delta(
                      drain_reason, drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, \
                      isolation_classes, capabilities, capacity_cpu_millicores, capacity_gpus, \
                      gpu_model, gpu_vram_mib, cuda_driver_version, trusted_tenant_scope, \
-                     availability_zone, node_role, mesh_advertise_addr, insert_order\
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32) \
+                     availability_zone, node_role, host_zram, mesh_advertise_addr, insert_order\
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33) \
                  ON CONFLICT (node_id) DO UPDATE SET \
                      last_heartbeat_unix_ms = EXCLUDED.last_heartbeat_unix_ms, \
                      capacity_cpu = EXCLUDED.capacity_cpu, \
@@ -5949,6 +5950,7 @@ async fn apply_node_delta(
                      trusted_tenant_scope = EXCLUDED.trusted_tenant_scope, \
                      availability_zone = EXCLUDED.availability_zone, \
                      node_role = EXCLUDED.node_role, \
+                     host_zram = EXCLUDED.host_zram, \
                      mesh_advertise_addr = EXCLUDED.mesh_advertise_addr, \
                      insert_order = EXCLUDED.insert_order",
             )
@@ -5987,6 +5989,7 @@ async fn apply_node_delta(
                 &node.trusted_tenant_scope,
                 &availability_zone,
                 &node_role,
+                &host_zram,
                 &mesh_advertise_addr,
                 &insert_order,
             ],
@@ -6309,7 +6312,7 @@ fn decode_node(row: &Row) -> Result<PersistedNode, StoreError> {
             row.try_get::<_, String>(19).ok(),
         ),
         mesh_advertise_addr: crate::normalize_mesh_advertise_addr(
-            row.try_get::<_, String>(30).ok(),
+            row.try_get::<_, String>(31).ok(),
         ),
         isolation_classes: row
             .try_get::<_, Json<Vec<crate::IsolationClass>>>(20)
@@ -6338,6 +6341,11 @@ fn decode_node(row: &Row) -> Result<PersistedNode, StoreError> {
             .ok()
             .and_then(|raw| crate::NodeRole::parse(&raw).ok())
             .unwrap_or(crate::NodeRole::Compute),
+        host_zram: row
+            .try_get::<_, Option<Json<crate::HostZramStatus>>>(30)
+            .ok()
+            .flatten()
+            .map(|v| v.0),
     })
 }
 

@@ -943,11 +943,13 @@ pub fn parse_macos_vm_stat(vm_stat_output: &str, total_mib: u64) -> Option<HostM
     Some(HostMemoryInfo {
         total_mib,
         available_mib,
+        zram: None,
     })
 }
 
 /// Detects total and currently available physical host memory across Linux
-/// (`/proc/meminfo`), macOS (`sysctl hw.memsize` + `vm_stat`), and Windows.
+/// (`/proc/meminfo` + active `/dev/zram*`), macOS (`sysctl hw.memsize` + `vm_stat`),
+/// and Windows.
 #[must_use]
 pub fn detect_local_host_memory_info() -> Option<HostMemoryInfo> {
     if let Some(info) = super::detect_host_memory() {
@@ -970,6 +972,7 @@ pub fn detect_local_host_memory_info() -> Option<HostMemoryInfo> {
     Some(HostMemoryInfo {
         total_mib,
         available_mib: total_mib,
+        zram: None,
     })
 }
 
@@ -1623,18 +1626,53 @@ impl ManagedRuntime {
         }
     }
 
-    /// Triggers progressive `virtio-balloon` memory reclaim when supported.
+    /// Triggers progressive `virtio-balloon` and/or `cgroup v2` `memory.reclaim`
+    /// across active sandboxes when host physical RAM crosses soft pressure.
     pub fn reclaim_memory_under_pressure(&mut self) -> usize {
         match self {
             Self::Firecracker(runtime) => runtime.reclaim_memory_under_pressure(),
             Self::AppleVz(runtime) => runtime.reclaim_memory_under_pressure(),
-            Self::GVisor(_)
-            | Self::Crun(_)
-            | Self::Isolate(_)
+            Self::GVisor(runtime) => runtime.reclaim_memory_under_pressure(),
+            Self::Crun(runtime) => runtime.reclaim_memory_under_pressure(),
+            Self::Isolate(_)
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::Container(_)
             | Self::InMemory(_) => 0,
+        }
+    }
+
+    /// Triggers bounded `cgroup v2` `memory.reclaim` toward `zram` on one
+    /// idle-but-connected sandbox across L1 (`crun`), L2 (`gVisor`), and L3
+    /// (`Firecracker`) without pausing the sandbox or dropping TCP connections.
+    pub fn reclaim_sandbox_memory(&mut self, id: &SandboxId, reclaim_bytes: u64) -> bool {
+        match self {
+            Self::Firecracker(runtime) => runtime.reclaim_sandbox_memory(id, reclaim_bytes),
+            Self::GVisor(runtime) => runtime.reclaim_memory(id, reclaim_bytes),
+            Self::Crun(runtime) => runtime.reclaim_memory(id, reclaim_bytes),
+            Self::AppleVz(_)
+            | Self::Isolate(_)
+            | Self::LinuxNamespace(_)
+            | Self::Wsl(_)
+            | Self::Container(_)
+            | Self::InMemory(_) => false,
+        }
+    }
+
+    /// Returns the configured memory limit in bytes for an active sandbox,
+    /// used to size gentle idle-aware proactive reclaim steps.
+    #[must_use]
+    pub fn sandbox_memory_limit_bytes(&self, id: &SandboxId) -> Option<u64> {
+        match self {
+            Self::Firecracker(runtime) => runtime.sandbox_memory_limit_bytes(id),
+            Self::GVisor(runtime) => runtime.sandbox_memory_limit_bytes(id),
+            Self::Crun(runtime) => runtime.sandbox_memory_limit_bytes(id),
+            Self::AppleVz(_)
+            | Self::Isolate(_)
+            | Self::LinuxNamespace(_)
+            | Self::Wsl(_)
+            | Self::Container(_)
+            | Self::InMemory(_) => None,
         }
     }
 

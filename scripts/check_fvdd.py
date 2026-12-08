@@ -323,6 +323,8 @@ def check_production_delegation(errors: list[str]) -> int:
         ("crates/mabox-control/src/networks.rs", "evaluate_mesh_dns_query"),
         ("crates/mabox-control/src/networks.rs", "is_valid_mesh_ipv6_ula_address"),
         ("crates/mabox-proxy/src/lib.rs", "mabox_core::fsm::policy::"),
+        ("crates/mabox-proxy/src/lib.rs", "evaluate_upstream_route_decision"),
+        ("crates/mabox-proxy/src/upstream.rs", "evaluate_upstream_route_decision"),
         ("crates/mabox-proxy/src/private_mesh.rs", "evaluate_mesh_dns_query"),
         ("crates/mabox-proxy/src/private_mesh.rs", "evaluate_mesh_flow"),
         ("crates/mabox-proxy/src/private_mesh.rs", "InFlightFetchFsm::transition"),

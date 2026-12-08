@@ -170,8 +170,7 @@ pub fn build_isolated_build_policy_for_host(
         blocked_hosts: Vec::new(),
         allow_private_ips: false,
         mode,
-        private_network_id: None,
-        private_dns_name: None,
+        ..NetworkPolicy::default()
     };
     SandboxPolicy {
         profile: None,

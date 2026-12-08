@@ -105,6 +105,8 @@ fn empty_poll(node_id: &str, mesh_advertise_addr: Option<&str>) -> TypedNodePoll
         gpu_vram_mib: 0,
         cuda_driver_version: None,
         trusted_tenant_scope: None,
+        availability_zone: None,
+        role: mabox_protocol::NodeRole::Compute,
     }
 }
 
@@ -369,6 +371,8 @@ impl ControlTransport for InProcessControlTransport {
                 gpu_vram_mib: request.gpu_vram_mib,
                 cuda_driver_version: request.cuda_driver_version,
                 trusted_tenant_scope: request.trusted_tenant_scope,
+                availability_zone: request.availability_zone,
+                role: request.role,
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -381,6 +385,7 @@ impl ControlTransport for InProcessControlTransport {
             exec_signals: out.exec_signals,
             data_rpcs: out.data_rpcs,
             artifact_prewarms: out.artifact_prewarms,
+            cache_nodes: out.cache_nodes,
             private_networks: out.private_networks,
         })
     }
@@ -2256,6 +2261,8 @@ async fn local_mabox_dev_parity_and_adr014_service_internal_dns() {
     let worker_cfg = ShardedWorkerConfig {
         node_id: "dev-node-1".to_owned(),
         pool: mabox_control::DEFAULT_POOL_ID.to_owned(),
+        availability_zone: None,
+        role: mabox_protocol::NodeRole::Compute,
         physical_cpu: 8,
         overcommit: OvercommitConfig::default(),
         explicit_cpu: Some(8),
@@ -2305,6 +2312,8 @@ async fn local_mabox_dev_parity_and_adr014_service_internal_dns() {
         dormant_handler: None,
         mesh_advertise_addr: Some(private_mesh.advertise_addr().to_owned()),
         private_mesh: Some(Arc::clone(&private_mesh)),
+        vfs_manager: None,
+        peer_client_config: None,
     };
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);

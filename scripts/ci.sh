@@ -235,6 +235,7 @@ mutants() {
         --no-config \
         -j 4 \
         --package mabox-core \
+        --file crates/mabox-core/src/fsm/checkpoint/exchange.rs \
         --file crates/mabox-core/src/fsm/checkpoint/lifecycle.rs \
         --file crates/mabox-core/src/fsm/checkpoint/peer_fetch.rs \
         --file crates/mabox-core/src/fsm/checkpoint/upload_queue.rs \

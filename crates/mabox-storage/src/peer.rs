@@ -599,6 +599,121 @@ impl PeerFallbackBackend {
         }
         Ok((head.status, buf))
     }
+    /// Attempts to fetch byte range `[offset, offset + length)` from same-pool
+    /// peers ONLY (never consulting the upstream remote store), verifying the
+    /// payload via `verify` before returning `Ok(Some(bytes))`.
+    ///
+    /// Returns `Ok(None)` when no peer hints are registered or every peer fails
+    /// / throttles, allowing callers (such as `mabox-vfs` 256 KiB chunk cache
+    /// read-through) to fall back to their own origin object store.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] on offset/length arithmetic overflow.
+    pub fn fetch_blob_range_peers_only(
+        &self,
+        digest: &Digest,
+        offset: u64,
+        length: u64,
+        verify: &mut dyn FnMut(&[u8]) -> Result<(), StorageError>,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        match self.try_peers_blob_range_verified(digest, offset, length, verify) {
+            Ok(Some(bytes)) => Ok(Some(bytes)),
+            Ok(None) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn try_peers_blob_range_verified(
+        &self,
+        digest: &Digest,
+        offset: u64,
+        length: u64,
+        verify: &mut dyn FnMut(&[u8]) -> Result<(), StorageError>,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        let (result, _last_err) =
+            self.try_peers_blob_range_verified_with_err(digest, offset, length, verify)?;
+        Ok(result)
+    }
+
+    fn try_peers_blob_range_verified_with_err(
+        &self,
+        digest: &Digest,
+        offset: u64,
+        length: u64,
+        verify: &mut dyn FnMut(&[u8]) -> Result<(), StorageError>,
+    ) -> Result<(Option<Vec<u8>>, Option<StorageError>), StorageError> {
+        if length == 0 {
+            verify(&[])?;
+            return Ok((Some(Vec::new()), None));
+        }
+        let end_inclusive = offset
+            .checked_add(length - 1)
+            .ok_or_else(|| StorageError::Backend("peer range offset overflow".into()))?;
+        let max_bytes = usize::try_from(length)
+            .map_err(|_| StorageError::Backend("peer range length exceeds usize".into()))?;
+        let range_header = format!("bytes={offset}-{end_inclusive}");
+        let path = format!("/v1/peer/blobs/{}", digest.as_str());
+        let peers = self.hints.peers_for_blob(digest);
+        let mut last_error: Option<StorageError> = None;
+
+        for peer in peers {
+            match self.http_get_bytes(&peer, &path, Some(&range_header), max_bytes, &[206, 200]) {
+                Ok((status, bytes)) => {
+                    if status == 200 && offset != 0 {
+                        self.stats
+                            .peer_error_failovers
+                            .fetch_add(1, Ordering::Relaxed);
+                        last_error = Some(StorageError::Backend(format!(
+                            "peer {peer} ignored Range header and returned HTTP 200 for non-zero offset {offset}"
+                        )));
+                        continue;
+                    }
+                    if bytes.len() != max_bytes {
+                        self.stats
+                            .peer_corrupt_failovers
+                            .fetch_add(1, Ordering::Relaxed);
+                        last_error = Some(StorageError::Backend(format!(
+                            "peer {peer} returned {} range bytes, expected {max_bytes}",
+                            bytes.len()
+                        )));
+                        continue;
+                    }
+                    if let Err(err) = verify(&bytes) {
+                        self.stats
+                            .peer_corrupt_failovers
+                            .fetch_add(1, Ordering::Relaxed);
+                        last_error = Some(err);
+                        continue;
+                    }
+                    self.stats.peer_range_hits.fetch_add(1, Ordering::Relaxed);
+                    self.stats
+                        .peer_bytes_fetched
+                        .fetch_add(length, Ordering::Relaxed);
+                    return Ok((Some(bytes), None));
+                }
+                Err(PeerAttemptError::Corrupt(err)) => {
+                    self.stats
+                        .peer_corrupt_failovers
+                        .fetch_add(1, Ordering::Relaxed);
+                    last_error = Some(err);
+                }
+                Err(PeerAttemptError::Throttled(err)) => {
+                    self.stats
+                        .peer_throttle_failovers
+                        .fetch_add(1, Ordering::Relaxed);
+                    last_error = Some(err);
+                }
+                Err(PeerAttemptError::Other(err)) => {
+                    self.stats
+                        .peer_error_failovers
+                        .fetch_add(1, Ordering::Relaxed);
+                    last_error = Some(err);
+                }
+            }
+        }
+        Ok((None, last_error))
+    }
 }
 
 impl ArtifactBackend for PeerFallbackBackend {
@@ -629,6 +744,20 @@ impl ArtifactBackend for PeerFallbackBackend {
             ));
         };
         remote.publish_verified_blob(digest, source, expected_bytes)
+    }
+
+    fn publish_raw_blob(
+        &self,
+        digest: &Digest,
+        source: &Path,
+        expected_bytes: u64,
+    ) -> Result<BlobRef, StorageError> {
+        let Some(remote) = &self.remote else {
+            return Err(StorageError::Backend(
+                "peer-only backend has no upstream remote store for publish_raw_blob".into(),
+            ));
+        };
+        remote.publish_raw_blob(digest, source, expected_bytes)
     }
 
     fn fetch_blob(&self, digest: &Digest, destination: &Path) -> Result<BlobRef, StorageError> {
@@ -711,74 +840,10 @@ impl ArtifactBackend for PeerFallbackBackend {
         length: u64,
         verify: &mut dyn FnMut(&[u8]) -> Result<(), StorageError>,
     ) -> Result<Vec<u8>, StorageError> {
-        if length == 0 {
-            verify(&[])?;
-            return Ok(Vec::new());
-        }
-        let end_inclusive = offset
-            .checked_add(length - 1)
-            .ok_or_else(|| StorageError::Backend("peer range offset overflow".into()))?;
-        let max_bytes = usize::try_from(length)
-            .map_err(|_| StorageError::Backend("peer range length exceeds usize".into()))?;
-        let range_header = format!("bytes={offset}-{end_inclusive}");
-        let path = format!("/v1/peer/blobs/{}", digest.as_str());
-        let peers = self.hints.peers_for_blob(digest);
-        let mut last_error: Option<StorageError> = None;
-
-        for peer in peers {
-            match self.http_get_bytes(&peer, &path, Some(&range_header), max_bytes, &[206, 200]) {
-                Ok((status, bytes)) => {
-                    if status == 200 && offset != 0 {
-                        self.stats
-                            .peer_error_failovers
-                            .fetch_add(1, Ordering::Relaxed);
-                        last_error = Some(StorageError::Backend(format!(
-                            "peer {peer} ignored Range header and returned HTTP 200 for non-zero offset {offset}"
-                        )));
-                        continue;
-                    }
-                    if bytes.len() != max_bytes {
-                        self.stats
-                            .peer_corrupt_failovers
-                            .fetch_add(1, Ordering::Relaxed);
-                        last_error = Some(StorageError::Backend(format!(
-                            "peer {peer} returned {} range bytes, expected {max_bytes}",
-                            bytes.len()
-                        )));
-                        continue;
-                    }
-                    if let Err(err) = verify(&bytes) {
-                        self.stats
-                            .peer_corrupt_failovers
-                            .fetch_add(1, Ordering::Relaxed);
-                        last_error = Some(err);
-                        continue;
-                    }
-                    self.stats.peer_range_hits.fetch_add(1, Ordering::Relaxed);
-                    self.stats
-                        .peer_bytes_fetched
-                        .fetch_add(length, Ordering::Relaxed);
-                    return Ok(bytes);
-                }
-                Err(PeerAttemptError::Corrupt(err)) => {
-                    self.stats
-                        .peer_corrupt_failovers
-                        .fetch_add(1, Ordering::Relaxed);
-                    last_error = Some(err);
-                }
-                Err(PeerAttemptError::Throttled(err)) => {
-                    self.stats
-                        .peer_throttle_failovers
-                        .fetch_add(1, Ordering::Relaxed);
-                    last_error = Some(err);
-                }
-                Err(PeerAttemptError::Other(err)) => {
-                    self.stats
-                        .peer_error_failovers
-                        .fetch_add(1, Ordering::Relaxed);
-                    last_error = Some(err);
-                }
-            }
+        let (peer_hit, last_error) =
+            self.try_peers_blob_range_verified_with_err(digest, offset, length, verify)?;
+        if let Some(bytes) = peer_hit {
+            return Ok(bytes);
         }
 
         if let Some(remote) = &self.remote

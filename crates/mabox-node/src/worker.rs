@@ -2501,6 +2501,28 @@ async fn execute_direct_exec_rpc<T: ControlTransport>(
     }
 }
 
+fn check_data_rpc_fence_not_stale(
+    active_fences: &StdMutex<HashMap<String, ActiveSandboxFence>>,
+    sandbox: &str,
+    incoming_fence: u64,
+) -> Result<(), String> {
+    if incoming_fence == 0 {
+        return Ok(());
+    }
+    let guard = active_fences
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(active) = guard.get(sandbox)
+        && active.fence_token > incoming_fence
+    {
+        return Err(format!(
+            "stale fence_token {incoming_fence} for sandbox {sandbox} (active fence_token is {})",
+            active.fence_token
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
 async fn execute_data_rpc_dispatch<T: ControlTransport>(
     ctx: WorkerShared<T>,
@@ -2687,6 +2709,58 @@ async fn execute_data_rpc_dispatch<T: ControlTransport>(
                     status: 501,
                     message: "host VFS manager is not initialized on this node".to_owned(),
                 },
+            };
+            let _ = ctx.transport.complete_data_rpc(rpc_id, result).await;
+            return;
+        }
+        SandboxDataRpcKind::UpdateEgressProxy {
+            network,
+            drain_active,
+            fence_token,
+        } => {
+            let result = if let Err(message) =
+                check_data_rpc_fence_not_stale(&ctx.active_fences, &dispatch.sandbox, fence_token)
+            {
+                DataRpcResultPayload::Error {
+                    status: 409,
+                    message,
+                }
+            } else {
+                let shard = Arc::clone(
+                    &ctx.shards[worker_shard_index(&dispatch.sandbox, ctx.shards.len())],
+                );
+                let update_res = {
+                    let mut guard = shard.lock().await;
+                    SandboxId::new(dispatch.sandbox.clone())
+                        .map_err(|e| (400_u16, e.to_string()))
+                        .and_then(|id| {
+                            guard
+                                .agent_mut()
+                                .runtime_mut()
+                                .update_egress_proxy_policy(&id, &network, drain_active)
+                                .map_err(|e| {
+                                    let msg = e.to_string();
+                                    let status = if msg.contains("not found") {
+                                        404
+                                    } else if msg.contains("no active host-side egress proxy") {
+                                        409
+                                    } else {
+                                        400
+                                    };
+                                    (status, msg)
+                                })
+                        })
+                };
+                match update_res {
+                    Ok((upstream_route_id, upstream_proxy_host)) => {
+                        DataRpcResultPayload::EgressProxyUpdated {
+                            upstream_route_id,
+                            upstream_proxy_host,
+                            drained_active: drain_active,
+                        }
+                    }
+                    Err((status, message)) => DataRpcResultPayload::Error { status, message },
+                }
             };
             let _ = ctx.transport.complete_data_rpc(rpc_id, result).await;
             return;
@@ -2905,7 +2979,8 @@ async fn execute_data_rpc_dispatch<T: ControlTransport>(
         | SandboxDataRpcKind::MountRollback { .. }
         | SandboxDataRpcKind::MountInvalidate { .. }
         | SandboxDataRpcKind::MountAttach { .. }
-        | SandboxDataRpcKind::MountDetach { .. } => unreachable!("handled above"),
+        | SandboxDataRpcKind::MountDetach { .. }
+        | SandboxDataRpcKind::UpdateEgressProxy { .. } => unreachable!("handled above"),
     };
 
     if let Err(error) = ctx.transport.complete_data_rpc(rpc_id, result).await {
@@ -7547,5 +7622,77 @@ mod tests {
         let _ = shutdown_tx.send(true);
         let _ = handle.await;
         let _ = std::fs::remove_dir_all(&dormant_tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn worker_update_egress_proxy_rpc_enforces_fence_and_updates_runtime_policy() {
+        use std::collections::HashMap;
+
+        use super::{ActiveSandboxFence, check_data_rpc_fence_not_stale};
+
+        let mut active_fences: HashMap<String, ActiveSandboxFence> = HashMap::new();
+        active_fences.insert(
+            "sb-rpc-1".to_owned(),
+            ActiveSandboxFence {
+                tenant: "acme".to_owned(),
+                generation: 2,
+                fence_token: 5,
+                compat_class_id: None,
+                checkpoint_on_shutdown: false,
+            },
+        );
+        let fence_lock = StdMutex::new(active_fences);
+        assert!(check_data_rpc_fence_not_stale(&fence_lock, "sb-rpc-1", 4).is_err());
+        assert!(check_data_rpc_fence_not_stale(&fence_lock, "sb-rpc-1", 5).is_ok());
+        assert!(check_data_rpc_fence_not_stale(&fence_lock, "sb-rpc-1", 6).is_ok());
+
+        let mut rt = ManagedRuntime::InMemory(Box::new(crate::InMemoryRuntime::new(
+            crate::InMemoryRuntimeConfig::default(),
+        )));
+        let sb_id = mabox_core::SandboxId::new("sb-rpc-1").unwrap();
+        let spec = mabox_core::SandboxSpec {
+            image_ref: "oci://example/browser:latest".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            hard_ttl: Some(Duration::from_secs(600)),
+            lease_ttl: Some(Duration::from_secs(300)),
+            renewal_window: Duration::from_secs(30),
+        };
+        crate::RuntimeControl::launch_with_policy(
+            &mut rt,
+            &sb_id,
+            &spec,
+            &SandboxPolicy::default(),
+        )
+        .expect("launch in-memory");
+
+        let net = mabox_control::NetworkPolicy {
+            upstream_proxy: Some(mabox_control::UpstreamProxyPolicy {
+                endpoint: "socks5h://pool2.vendor.example:1080".to_owned(),
+                route_id: Some("pool-2".to_owned()),
+                session_key: Some("sticky-2".to_owned()),
+                ..mabox_control::UpstreamProxyPolicy::default()
+            }),
+            ..mabox_control::NetworkPolicy::default()
+        };
+        let (route_id, proxy_host) = rt
+            .update_egress_proxy_policy(&sb_id, &net, true)
+            .expect("hot reload in-memory");
+        assert_eq!(route_id.as_deref(), Some("pool-2"));
+        assert_eq!(
+            proxy_host.as_deref(),
+            Some("socks5h://pool2.vendor.example:1080")
+        );
+        assert_eq!(
+            rt.sandbox_policy(&sb_id)
+                .unwrap()
+                .network
+                .upstream_proxy
+                .as_ref()
+                .unwrap()
+                .session_key
+                .as_deref(),
+            Some("sticky-2")
+        );
     }
 }

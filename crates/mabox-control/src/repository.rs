@@ -212,6 +212,15 @@ pub trait ControlRepository: Send + Sync + fmt::Debug {
         now_unix_ms: u64,
     ) -> RepoFuture<'a, Result<SandboxRecord, ControlError>>;
 
+    /// Durably updates a non-terminal sandbox's [`crate::NetworkPolicy`]
+    /// (including host-side upstream proxy configuration / session rotation).
+    fn update_sandbox_network_policy<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        network: &'a crate::NetworkPolicy,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<SandboxRecord, ControlError>>;
+
     /// Appends one durable audit event.
     #[allow(clippy::too_many_arguments)]
     fn record_audit<'a>(
@@ -832,6 +841,15 @@ impl ControlRepository for NormalizedPostgresStore {
         now_unix_ms: u64,
     ) -> RepoFuture<'a, Result<SandboxRecord, ControlError>> {
         Box::pin(self.renew_lease_async(key, expected_revision, extension_ms, now_unix_ms))
+    }
+
+    fn update_sandbox_network_policy<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        network: &'a crate::NetworkPolicy,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<SandboxRecord, ControlError>> {
+        Box::pin(self.update_sandbox_network_policy_async(key, network, now_unix_ms))
     }
 
     fn record_audit<'a>(
@@ -1675,6 +1693,24 @@ impl ControlRepository for LsmStore {
         let key = key.clone();
         Box::pin(run_embedded_write(false, move || {
             store.renew_lease(&key, expected_revision, extension_ms, now_unix_ms)
+        }))
+    }
+
+    fn update_sandbox_network_policy<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        network: &'a crate::NetworkPolicy,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<SandboxRecord, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            let result = self.update_sandbox_network_policy(key, network, now_unix_ms);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let key = key.clone();
+        let network = network.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.update_sandbox_network_policy(&key, &network, now_unix_ms)
         }))
     }
 
@@ -2850,6 +2886,24 @@ impl ControlRepository for SqliteStore {
         }))
     }
 
+    fn update_sandbox_network_policy<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        network: &'a crate::NetworkPolicy,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<SandboxRecord, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            let result = self.update_sandbox_network_policy(key, network, now_unix_ms);
+            return Box::pin(std::future::ready(result));
+        }
+        let store = self.clone();
+        let key = key.clone();
+        let network = network.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.update_sandbox_network_policy(&key, &network, now_unix_ms)
+        }))
+    }
+
     fn record_audit<'a>(
         &'a self,
         tenant: &'a str,
@@ -3835,6 +3889,12 @@ enum ActorRequest {
         u64,
         oneshot::Sender<Result<SandboxRecord, ControlError>>,
     ),
+    UpdateSandboxNetworkPolicy(
+        SandboxKey,
+        Box<crate::NetworkPolicy>,
+        u64,
+        oneshot::Sender<Result<SandboxRecord, ControlError>>,
+    ),
     RecordAudit {
         tenant: String,
         sandbox: String,
@@ -4299,6 +4359,9 @@ fn dispatch_actor_request<S: ControlStore>(plane: &mut ControlPlane<S>, req: Act
         }
         ActorRequest::RenewLease(key, rev, ext, now, reply) => {
             let _ = reply.send(plane.renew_lease(&key, rev, ext, now));
+        }
+        ActorRequest::UpdateSandboxNetworkPolicy(key, network, now, reply) => {
+            let _ = reply.send(plane.update_sandbox_network_policy(&key, &network, now));
         }
         ActorRequest::RecordAudit {
             tenant,
@@ -4785,6 +4848,19 @@ impl ControlRepository for ControlStoreRepository {
         let key = key.clone();
         Box::pin(self.call_ctrl(move |reply| {
             ActorRequest::RenewLease(key, expected_revision, extension_ms, now_unix_ms, reply)
+        }))
+    }
+
+    fn update_sandbox_network_policy<'a>(
+        &'a self,
+        key: &'a SandboxKey,
+        network: &'a crate::NetworkPolicy,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<SandboxRecord, ControlError>> {
+        let key = key.clone();
+        let network = Box::new(network.clone());
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::UpdateSandboxNetworkPolicy(key, network, now_unix_ms, reply)
         }))
     }
 

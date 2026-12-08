@@ -2995,6 +2995,21 @@ impl NormalizedPostgresStore {
             .await
     }
 
+    /// Async lock-free durable update of a sandbox's [`crate::NetworkPolicy`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on invalid policy, missing/terminal sandbox, or SQL error.
+    pub async fn update_sandbox_network_policy_async(
+        &self,
+        key: &SandboxKey,
+        network: &crate::NetworkPolicy,
+        now_unix_ms: u64,
+    ) -> Result<SandboxRecord, ControlError> {
+        let client = self.get_client().await?;
+        normalized_ops::op_update_sandbox_network_policy(&client, key, network, now_unix_ms).await
+    }
+
     /// Async lock-free `fork`.
     ///
     /// # Errors

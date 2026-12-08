@@ -2295,6 +2295,21 @@ impl SqliteStore {
             .renew_lease(key, expected_revision, extension_ms, now_unix_ms)
     }
 
+    /// Lock-free `update_sandbox_network_policy`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on invalid policy, missing/terminal sandbox, or SQLite failure.
+    pub fn update_sandbox_network_policy(
+        &self,
+        key: &SandboxKey,
+        network: &crate::NetworkPolicy,
+        now_unix_ms: u64,
+    ) -> Result<SandboxRecord, ControlError> {
+        self.inner
+            .update_sandbox_network_policy(key, network, now_unix_ms)
+    }
+
     /// Lock-free `heartbeat`.
     ///
     /// # Errors

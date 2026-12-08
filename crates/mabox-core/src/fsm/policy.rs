@@ -297,6 +297,86 @@ pub const fn evaluate_egress_decision(input: EgressPolicyInput) -> EgressVerdict
     }
 }
 
+/// Whether an upstream proxy is configured and applies to the current destination host.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamProxySelection {
+    /// No upstream proxy is configured.
+    None,
+    /// An upstream proxy is configured, but the destination matched `bypass_hosts`.
+    Bypassed,
+    /// The destination should chain through the configured upstream proxy.
+    Chained,
+}
+
+/// Operator policy for private/loopback upstream proxy endpoints.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrivateUpstreamAccess {
+    /// Fail-closed default: reject private, loopback, or reserved upstream proxy IPs.
+    Denied,
+    /// Explicitly opted in via operator allowlist (`MABOX_PROXY_ALLOWED_PRIVATE_UPSTREAMS`
+    /// or `allowed_private_upstreams`). Link-local / cloud metadata remains unconditionally denied.
+    ExplicitlyAllowed,
+}
+
+/// Inputs to the dual-layer upstream proxy routing & SSRF evaluator (`INV-SEC4`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+pub struct UpstreamRouteInput {
+    pub target: EgressPolicyInput,
+    pub selection: UpstreamProxySelection,
+    pub upstream_host_kind: EgressHostKind,
+    pub private_upstream_access: PrivateUpstreamAccess,
+}
+
+/// Deterministic dual-layer routing verdict (`INV-SEC4`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamRouteVerdict {
+    /// Route directly to the target host (no upstream proxy or matched `bypass_hosts`).
+    Direct,
+    /// Chain traffic through the configured upstream proxy.
+    ChainUpstream,
+    /// Target host/IP rejected by base egress or SSRF policy before touching the upstream proxy.
+    DenyTarget(EgressVerdict),
+    /// Configured upstream proxy endpoint itself failed SSRF validation (fail closed).
+    DenyUpstreamSsrf,
+}
+
+/// Authoritative pure dual-layer egress & upstream proxy routing evaluator (`INV-SEC4`).
+///
+/// Exact precedence:
+/// 1. Base target egress / fence / SSRF / blocklist check (`evaluate_egress_decision`).
+///    Any target denial dominates upstream routing so private/metadata targets are NEVER
+///    forwarded to an upstream proxy.
+/// 2. If `selection` is `None` or `Bypassed` -> `Direct`.
+/// 3. If `selection` is `Chained`, validate the upstream proxy endpoint itself:
+///    - `Invalid` or `LinkLocalOrMetadata` -> `DenyUpstreamSsrf` (UNCONDITIONALLY denied).
+///    - `PrivateOrLoopback` with `PrivateUpstreamAccess::Denied` -> `DenyUpstreamSsrf`.
+///    - Otherwise -> `ChainUpstream`.
+#[must_use]
+pub const fn evaluate_upstream_route_decision(input: UpstreamRouteInput) -> UpstreamRouteVerdict {
+    let target_verdict = evaluate_egress_decision(input.target);
+    if !target_verdict.is_allowed() {
+        return UpstreamRouteVerdict::DenyTarget(target_verdict);
+    }
+    match input.selection {
+        UpstreamProxySelection::None | UpstreamProxySelection::Bypassed => {
+            UpstreamRouteVerdict::Direct
+        }
+        UpstreamProxySelection::Chained => match input.upstream_host_kind {
+            EgressHostKind::Invalid | EgressHostKind::LinkLocalOrMetadata => {
+                UpstreamRouteVerdict::DenyUpstreamSsrf
+            }
+            EgressHostKind::PrivateOrLoopback => match input.private_upstream_access {
+                PrivateUpstreamAccess::Denied => UpstreamRouteVerdict::DenyUpstreamSsrf,
+                PrivateUpstreamAccess::ExplicitlyAllowed => UpstreamRouteVerdict::ChainUpstream,
+            },
+            EgressHostKind::Public => UpstreamRouteVerdict::ChainUpstream,
+        },
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 4. Pure Arbitrary-Depth Checkpoint DAG & Safe GC FSM (INV-S4, INV-L2)
 //    Mirrors `formal/lean/MaboxProofs/CheckpointDag.lean`
@@ -741,6 +821,97 @@ mod tests {
             }),
             EgressVerdict::DenyDefault
         );
+    }
+
+    #[test]
+    fn upstream_route_decision_exhaustively_enforces_dual_layer_ssrf() {
+        let host_kinds = [
+            EgressHostKind::Public,
+            EgressHostKind::PrivateOrLoopback,
+            EgressHostKind::LinkLocalOrMetadata,
+            EgressHostKind::Invalid,
+        ];
+        let selections = [
+            UpstreamProxySelection::None,
+            UpstreamProxySelection::Bypassed,
+            UpstreamProxySelection::Chained,
+        ];
+        let private_accesses = [
+            PrivateUpstreamAccess::Denied,
+            PrivateUpstreamAccess::ExplicitlyAllowed,
+        ];
+
+        for fenced in [false, true] {
+            for target_kind in host_kinds {
+                for allow_private_ips in [false, true] {
+                    for default_allow in [false, true] {
+                        for matched_blocklist in [false, true] {
+                            for matched_allowlist in [false, true] {
+                                let target = EgressPolicyInput {
+                                    egress_fenced: fenced,
+                                    host_kind: target_kind,
+                                    allow_private_ips,
+                                    default_allow,
+                                    matched_blocklist,
+                                    matched_allowlist,
+                                };
+                                let expected_target = evaluate_egress_decision(target);
+                                for selection in selections {
+                                    for upstream_host_kind in host_kinds {
+                                        for private_upstream_access in private_accesses {
+                                            let verdict = evaluate_upstream_route_decision(
+                                                UpstreamRouteInput {
+                                                    target,
+                                                    selection,
+                                                    upstream_host_kind,
+                                                    private_upstream_access,
+                                                },
+                                            );
+                                            if !expected_target.is_allowed() {
+                                                assert_eq!(
+                                                    verdict,
+                                                    UpstreamRouteVerdict::DenyTarget(
+                                                        expected_target
+                                                    ),
+                                                    "target denial must dominate upstream routing"
+                                                );
+                                            } else if selection != UpstreamProxySelection::Chained {
+                                                assert_eq!(verdict, UpstreamRouteVerdict::Direct);
+                                            } else if matches!(
+                                                upstream_host_kind,
+                                                EgressHostKind::Invalid
+                                                    | EgressHostKind::LinkLocalOrMetadata
+                                            ) {
+                                                assert_eq!(
+                                                    verdict,
+                                                    UpstreamRouteVerdict::DenyUpstreamSsrf,
+                                                    "invalid or link-local/metadata upstream must ALWAYS be denied"
+                                                );
+                                            } else if upstream_host_kind
+                                                == EgressHostKind::PrivateOrLoopback
+                                                && private_upstream_access
+                                                    == PrivateUpstreamAccess::Denied
+                                            {
+                                                assert_eq!(
+                                                    verdict,
+                                                    UpstreamRouteVerdict::DenyUpstreamSsrf,
+                                                    "unapproved private upstream must fail closed"
+                                                );
+                                            } else {
+                                                assert_eq!(
+                                                    verdict,
+                                                    UpstreamRouteVerdict::ChainUpstream
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -28,9 +28,8 @@ use mabox_firecracker::{
 };
 use mabox_protocol::{DirEntry, Frame, OutputStream, Payload, read_frame, write_frame};
 use mabox_proxy::{
-    AuditCallback, EgressProxyPolicy, EgressProxyServer, IngressForwarderHandle,
-    MULTIPLEXED_INGRESS_VSOCK_PORT, ProxyAuditEvent, ProxyDecision, ProxyError, ProxySecretBinding,
-    ProxyServerHandle, ProxyStatsSnapshot,
+    AuditCallback, EgressProxyServer, IngressForwarderHandle, MULTIPLEXED_INGRESS_VSOCK_PORT,
+    ProxyAuditEvent, ProxyDecision, ProxyError, ProxyServerHandle, ProxyStatsSnapshot,
 };
 use mabox_storage::{
     ArtifactBackend, BlobRef, CheckpointManifest, CheckpointUploadConfig, CheckpointUploadManager,
@@ -56,6 +55,7 @@ mod container;
 pub mod cpu_pinning;
 pub mod crun;
 pub mod dormant_fs;
+pub mod egress_proxy;
 pub mod engine_kit;
 pub mod exchange_vfs;
 mod gvisor;
@@ -3395,6 +3395,48 @@ impl FirecrackerRuntime {
         self.sandboxes.get(id).map(|record| &record.proxy_env)
     }
 
+    /// Hot-reloads the running sandbox's host-side `mabox-proxy` policy (including
+    /// upstream proxy slot / sticky session rotation) without restarting the VM.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError`] if the sandbox does not exist, does not
+    /// have an active host-side egress proxy, or secret resolution / validation fails.
+    pub fn update_egress_proxy_policy(
+        &mut self,
+        id: &SandboxId,
+        network: &mabox_control::NetworkPolicy,
+        drain_active: bool,
+    ) -> Result<(Option<String>, Option<String>), FirecrackerRuntimeError> {
+        let Some(record) = self.sandboxes.get(id) else {
+            return Err(FirecrackerRuntimeError::Policy(format!(
+                "sandbox {} not found on Firecracker runtime",
+                id.as_str()
+            )));
+        };
+        let Some(handle) = record.egress_proxy.as_ref() else {
+            return Err(FirecrackerRuntimeError::Policy(format!(
+                "sandbox {} has no active host-side egress proxy for live hot-reload",
+                id.as_str()
+            )));
+        };
+        let result = egress_proxy::hot_reload_proxy_handle(
+            id,
+            handle,
+            network,
+            drain_active,
+            |secret_ref, _label| {
+                self.resolve_secret_ref(secret_ref)
+                    .map_err(|e| e.to_string())
+            },
+        )
+        .map_err(FirecrackerRuntimeError::Policy)?;
+        if let Some(record) = self.sandboxes.get_mut(id) {
+            record.policy.network = network.clone();
+        }
+        Ok(result)
+    }
+
     /// Returns aggregate `(allocated_vcpu, allocated_memory_mib)` currently held
     /// by running microVMs on this node.
     #[must_use]
@@ -4975,9 +5017,7 @@ impl FirecrackerRuntime {
     }
 
     fn policy_uses_builtin_proxy(policy: &SandboxPolicy) -> bool {
-        !policy.secrets.is_empty()
-            || !policy.network.allowed_hosts.is_empty()
-            || !policy.network.blocked_hosts.is_empty()
+        egress_proxy::policy_uses_builtin_proxy(policy)
     }
 
     fn resolve_secret_ref(&self, secret_ref: &str) -> Result<String, FirecrackerRuntimeError> {
@@ -5058,43 +5098,18 @@ impl FirecrackerRuntime {
         proxy_env.insert("NO_PROXY".to_owned(), "localhost,127.0.0.1".to_owned());
         proxy_env.insert("no_proxy".to_owned(), "localhost,127.0.0.1".to_owned());
 
-        let mut proxy_secrets = Vec::with_capacity(policy.secrets.len());
-        for binding in &policy.secrets {
-            if binding.env_name.is_empty() || binding.placeholder.is_empty() {
-                return Err(FirecrackerRuntimeError::Policy(
-                    "secret binding requires non-empty env_name and placeholder".to_owned(),
-                ));
-            }
-            if binding.allowed_hosts.is_empty() {
-                return Err(FirecrackerRuntimeError::Policy(format!(
-                    "secret {} requires at least one allowed_host",
-                    binding.env_name
-                )));
-            }
-            let secret_value = self.resolve_secret_ref(&binding.secret_ref)?;
-            proxy_env.insert(binding.env_name.clone(), binding.placeholder.clone());
-            proxy_secrets.push(ProxySecretBinding {
-                env_name: binding.env_name.clone(),
-                placeholder: binding.placeholder.clone(),
-                allowed_hosts: binding.allowed_hosts.clone(),
-                secret_value,
-            });
-        }
-
-        let default_allow = policy.network.default_egress == mabox_control::NetworkAction::Allow
-            && policy.network.allowed_hosts.is_empty();
-        let proxy_policy = EgressProxyPolicy {
-            default_allow,
-            allowed_hosts: policy.network.allowed_hosts.clone(),
-            blocked_hosts: policy.network.blocked_hosts.clone(),
-            allow_private_ips: policy.network.allow_private_ips,
-            allow_plaintext_secret_injection: false,
-            mitm_all_allowed_https: false,
-            secrets: proxy_secrets,
-            extra_upstream_ca_pem: self.config.proxy_extra_upstream_ca_pem.clone(),
-            dns_overrides: self.config.proxy_dns_overrides.clone(),
-            ..EgressProxyPolicy::default()
-        };
+        let (proxy_policy, secret_placeholder_env) = egress_proxy::build_egress_proxy_policy(
+            id,
+            policy,
+            self.config.proxy_extra_upstream_ca_pem.clone(),
+            self.config.proxy_dns_overrides.clone(),
+            |secret_ref, _label| {
+                self.resolve_secret_ref(secret_ref)
+                    .map_err(|e| e.to_string())
+            },
+        )
+        .map_err(FirecrackerRuntimeError::Policy)?;
+        proxy_env.extend(secret_placeholder_env);
 
         let sandbox_name = id.as_str().to_owned();
         let emit_all_audit = std::env::var_os("MABOX_PROXY_AUDIT").is_some();
@@ -12330,6 +12345,86 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
             .expect("cas passthrough");
         assert_eq!(passthrough.image_ref, prepared.image_ref);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn firecracker_builtin_proxy_keeps_upstream_credentials_out_of_guest_env_and_policy_json() {
+        let base_tmp = if std::env::temp_dir().as_os_str().len() > 32
+            && std::path::Path::new("/tmp").is_dir()
+        {
+            std::path::PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = base_tmp.join(format!(
+            "mbx-up-{}-{}",
+            std::process::id(),
+            nanos % 1_000_000
+        ));
+        let sb_dir = root.join("sandboxes").join("sb-fc-up");
+        std::fs::create_dir_all(&sb_dir).expect("mkdir");
+        let rootfs = root.join("base.ext4");
+        std::fs::write(&rootfs, b"dummy").expect("write rootfs");
+
+        let mut cfg = super::FirecrackerRuntimeConfig::new("/bin/true", &rootfs, &root);
+        cfg.secret_overrides.insert(
+            "vault://up-pass".to_owned(),
+            "FC_HOST_ONLY_PROXY_PASS_999".to_owned(),
+        );
+        let rt = FirecrackerRuntime::new(cfg);
+
+        let policy = SandboxPolicy {
+            network: NetworkPolicy {
+                default_egress: NetworkAction::Allow,
+                upstream_proxy: Some(mabox_control::UpstreamProxyPolicy {
+                    endpoint: "socks5h://res.vendor.example:1080".to_owned(),
+                    route_id: Some("fc-res-us".to_owned()),
+                    username: Some("cust-{session_key}".to_owned()),
+                    password_secret_ref: Some("vault://up-pass".to_owned()),
+                    session_key: Some("fc-sticky-1".to_owned()),
+                    ..mabox_control::UpstreamProxyPolicy::default()
+                }),
+                ..NetworkPolicy::default()
+            },
+            ..SandboxPolicy::default()
+        };
+        let sb_id = SandboxId::new("sb-fc-up").unwrap();
+
+        FirecrackerRuntime::apply_policy_hooks(&sb_id, &sb_dir, &rootfs, &policy)
+            .expect("apply_policy_hooks must succeed without MABOX_NETWORK_HOOK");
+        let policy_json = std::fs::read_to_string(sb_dir.join("policy.json")).unwrap();
+        assert!(
+            !policy_json.contains("FC_HOST_ONLY_PROXY_PASS_999"),
+            "resolved proxy password MUST NEVER be written to policy.json"
+        );
+
+        let (mut proxy_opt, guest_env) = rt
+            .start_builtin_egress_proxy(&sb_id, &sb_dir, &policy)
+            .expect("start builtin proxy for upstream_proxy policy");
+        let proxy = proxy_opt.as_mut().expect("proxy must spawn");
+        assert_eq!(
+            proxy.upstream_route_info(),
+            Some((
+                Some("fc-res-us".to_owned()),
+                "socks5h://res.vendor.example:1080".to_owned()
+            ))
+        );
+        assert_eq!(
+            guest_env.get("HTTPS_PROXY").map(String::as_str),
+            Some(super::GUEST_PROXY_ENV_URL)
+        );
+        let env_dump = format!("{guest_env:?}");
+        assert!(!env_dump.contains("FC_HOST_ONLY_PROXY_PASS_999"));
+        assert!(!env_dump.contains("fc-sticky-1"));
+        assert!(!env_dump.contains("res.vendor.example"));
+
+        proxy.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

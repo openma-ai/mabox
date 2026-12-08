@@ -3045,12 +3045,13 @@ impl LsmStore {
             drop(idem_g);
             let idem_guard = IdemGuard::new(self, &idem_key, &slot);
 
-            let Some((target_pool, target_lifecycle, target_role)) =
+            let Some((target_pool, target_lifecycle, target_role, target_az)) =
                 self.inner.nodes.pin().get(&node.0).map(|entry| {
                     (
                         entry.item.pool_id().to_owned(),
                         entry.item.lifecycle_state,
                         entry.item.role,
+                        entry.item.availability_zone.clone(),
                     )
                 })
             else {
@@ -3071,6 +3072,80 @@ impl LsmStore {
                     node.0,
                     target_lifecycle.as_str()
                 )));
+            }
+
+            // Fail-closed hard anti-affinity enforcement across nodes & AZs (`INV-S14`).
+            let effective_anti_affinity = {
+                let sb_read = self.inner.sandboxes.pin();
+                sb_read.get(key).and_then(|current| {
+                    let mut policy = current.item.policy.clone();
+                    if let Some(opts) = restore_options
+                        && !opts.is_empty()
+                    {
+                        let mut spec = current.item.spec.clone();
+                        let _ = opts.validate_and_apply(&mut spec, &mut policy);
+                    }
+                    policy.anti_affinity
+                })
+            };
+            if let Some(aa) = effective_anti_affinity.as_ref()
+                && aa.enforcement == mabox_core::AntiAffinityEnforcement::Hard
+            {
+                let norm_key = aa.normalized_key();
+                let node_g = self.inner.nodes.pin();
+                let sb_read = self.inner.sandboxes.pin();
+                let mut peers = Vec::new();
+                for (peer_key, peer_entry) in &sb_read {
+                    if peer_key.tenant != key.tenant || peer_key.sandbox == key.sandbox {
+                        continue;
+                    }
+                    let peer = &peer_entry.item;
+                    if !matches!(
+                        peer.observed,
+                        SandboxStateWire::Creating
+                            | SandboxStateWire::Running
+                            | SandboxStateWire::Stopping
+                            | SandboxStateWire::Dormant
+                    ) {
+                        continue;
+                    }
+                    let Some(peer_node) = peer.assigned_node.as_deref() else {
+                        continue;
+                    };
+                    let matches_group = peer
+                        .policy
+                        .anti_affinity
+                        .as_ref()
+                        .is_some_and(|p| p.normalized_key() == norm_key);
+                    if !matches_group {
+                        continue;
+                    }
+                    let peer_az = node_g
+                        .get(peer_node)
+                        .and_then(|n| n.item.availability_zone.clone());
+                    peers.push(mabox_core::fsm::postgres_ha::PlacedPeer {
+                        node_id: peer_node.to_owned(),
+                        availability_zone: peer_az,
+                    });
+                }
+                if let mabox_core::fsm::postgres_ha::AntiAffinityDecision::Rejected(reason) =
+                    mabox_core::fsm::postgres_ha::evaluate_anti_affinity_candidate(
+                        aa,
+                        &node.0,
+                        target_az.as_deref(),
+                        crate::placement_role_from_node_role(target_role),
+                        &peers,
+                    )
+                {
+                    return Err(ControlError::InvalidNodeState(
+                        crate::format_anti_affinity_rejection(
+                            key.sandbox.as_str(),
+                            &node.0,
+                            aa,
+                            reason,
+                        ),
+                    ));
+                }
             }
 
             let sb_g = self.inner.sandboxes.pin();
@@ -5487,15 +5562,11 @@ impl LsmStore {
                     && sb.assigned_node.is_none()
             })
             .map(|sb| {
-                let pool = sb.pool_id().to_owned();
                 let preferred_artifacts = crate::sandbox_preferred_artifacts(&sb, None, None);
                 crate::PendingAssignmentCandidate {
                     tenant: sb.tenant,
                     sandbox: sb.sandbox,
-                    vcpu_count: sb.spec.vcpu_count,
-                    memory_mib: sb.spec.memory_mib,
                     revision: sb.revision,
-                    pool,
                     preferred_artifacts,
                 }
             })
@@ -5508,14 +5579,21 @@ impl LsmStore {
 
         for candidate in pending {
             let state = self.load_state()?;
-            let Some(target) = state.select_node_for_spec_with_affinity_in_pool(
-                u32::from(candidate.vcpu_count),
-                u64::from(candidate.memory_mib),
+            let Some(sb) = state
+                .sandboxes
+                .iter()
+                .find(|sb| sb.tenant == candidate.tenant && sb.sandbox == candidate.sandbox)
+            else {
+                continue;
+            };
+            let Ok(Some(target)) = state.select_node_for_sandbox_with_policy(
+                sb,
+                None,
                 now_unix_ms,
                 max_heartbeat_age_ms,
                 strategy,
-                Some(candidate.pool.as_str()),
                 &candidate.preferred_artifacts,
+                None,
             ) else {
                 continue;
             };

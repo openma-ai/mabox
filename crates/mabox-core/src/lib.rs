@@ -6,6 +6,7 @@ pub mod isolation;
 pub mod stdio;
 
 pub use cache::{SharedNvmeCacheBudget, hrw_chunk_score, hrw_score, rank_cache_nodes_hrw};
+pub use fsm::postgres_ha::{AntiAffinityEnforcement, AntiAffinityPolicy, TopologyDomain};
 pub use fsm::vfs::{NvmeCacheDomain, NvmeCachePoolState};
 pub use isolation::{
     IsolationClass, IsolationRequirement, IsolationUpgradePolicy, MAX_CPU_MILLICORES,

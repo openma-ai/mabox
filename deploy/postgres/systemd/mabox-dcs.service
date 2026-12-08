@@ -1,0 +1,29 @@
+[Unit]
+Description=Mabox Lightweight SlateDB-on-OSS DCS (Layer 1 — Zero PG/Control Dependency)
+Documentation=https://github.com/openma-ai/mabox
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mabox-dcs
+Group=mabox-dcs
+EnvironmentFile=/etc/mabox/mabox-dcs.env
+ExecStart=/opt/mabox/bin/mabox-dcs \
+  --listen ${MABOX_DCS_LISTEN} \
+  --node-id ${MABOX_DCS_NODE_ID} \
+  --advertise-url ${MABOX_DCS_ADVERTISE_URL} \
+  --backend ${MABOX_DCS_BACKEND} \
+  --endpoint ${MABOX_DCS_ENDPOINT} \
+  --bucket ${MABOX_DCS_BUCKET}
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/mabox-dcs
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,25 @@
+[Unit]
+Description=Mabox Self-Bootstrapped Control-Plane HA PostgreSQL via Patroni (Layer 2)
+Documentation=https://github.com/openma-ai/mabox
+# Strictly acyclic: starts independently of mabox-control and mabox-node-agent.
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=postgres
+Group=postgres
+Environment=PYTHONPATH=/opt/mabox/postgres
+EnvironmentFile=-/etc/mabox/control-pg.env
+ExecStart=/usr/local/bin/patroni /etc/mabox/patroni.yml
+ExecReload=/bin/kill -s HUP $MAINPID
+KillMode=process
+TimeoutSec=30
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+# Required for Linux `/dev/watchdog` hard fencing (owned by postgres via udev rule).
+DeviceAllow=/dev/watchdog rw
+
+[Install]
+WantedBy=multi-user.target

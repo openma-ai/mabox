@@ -229,6 +229,57 @@ class MaboxDCSError(DCSError):
     """Error raised when all `mabox-dcs` endpoints are unavailable or fail."""
 
 
+DEFAULT_LOOP_WAIT: float = 10.0
+DEFAULT_TTL: int = 30
+DEFAULT_RETRY_TIMEOUT: float = 10.0
+
+
+def _parse_lsn(raw: Union[int, str]) -> int:
+    """Convert a Patroni LSN (integer, decimal string, or PostgreSQL `X/Y` hex string) to int."""
+    if isinstance(raw, int):
+        return raw
+    text = str(raw).strip()
+    if "/" in text:
+        hi_hex, lo_hex = text.split("/", 1)
+        return (int(hi_hex, 16) << 32) | int(lo_hex, 16)
+    return int(text)
+
+
+def probe_failsafe_peers(
+    failsafe_members: Dict[str, str],
+    self_name: str,
+    leader_name: str,
+    timeout: float = 2.0,
+) -> Tuple[bool, List[str]]:
+    """Execute Patroni `failsafe_mode` peer reachability probes against all peer REST APIs.
+
+    Returns `(all_peers_reachable, unreachable_peer_names)`. A Primary stays online
+    during a DCS outage ONLY when every other member listed in `failsafe_members`
+    acknowledges `POST {api_url}/failsafe` with HTTP 200.
+    """
+    peers = [
+        (name, url.rstrip("/"))
+        for name, url in sorted(failsafe_members.items())
+        if name != self_name
+    ]
+    if not peers:
+        return True, []
+
+    unreachable: List[str] = []
+    payload = json.dumps({"name": leader_name}).encode("utf-8")
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    for peer_name, base_url in peers:
+        url = base_url if base_url.endswith("/failsafe") else f"{base_url}/failsafe"
+        req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=max(0.2, float(timeout))) as resp:
+                if int(resp.getcode()) != 200:
+                    unreachable.append(peer_name)
+        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError):
+            unreachable.append(peer_name)
+    return len(unreachable) == 0, unreachable
+
+
 def _normalize_endpoints(config: Dict[str, Any]) -> List[str]:
     """Extract normalized HTTP base URLs from Patroni DCS configuration."""
     raw = config.get("endpoints") or config.get("hosts")
@@ -260,12 +311,41 @@ class MaboxDCS(AbstractDCS):
     """Patroni `AbstractDCS` implementation targeting Active-Standby `mabox-dcs`."""
 
     def __init__(self, config: Dict[str, Any]) -> None:
-        super().__init__(config)
-        self._endpoints: List[str] = _normalize_endpoints(config)
+        normalized_cfg = dict(config)
+        normalized_cfg.setdefault("ttl", DEFAULT_TTL)
+        normalized_cfg.setdefault("loop_wait", DEFAULT_LOOP_WAIT)
+        normalized_cfg.setdefault("retry_timeout", DEFAULT_RETRY_TIMEOUT)
+        super().__init__(normalized_cfg)
+        self._endpoints: List[str] = _normalize_endpoints(normalized_cfg)
         self._active_idx: int = 0
-        self._request_timeout: float = float(config.get("request_timeout", 5.0))
+        self._request_timeout: float = float(normalized_cfg.get("request_timeout", 5.0))
         self._last_cluster_index: int = 0
-        self._cluster_id: str = urllib.parse.quote(str(config["scope"]), safe="")
+        self._cluster_id: str = urllib.parse.quote(str(normalized_cfg["scope"]), safe="")
+        self._last_published_failsafe: Optional[Tuple[int, str]] = None
+
+    @property
+    def loop_wait(self) -> float:
+        return float(getattr(self, "_loop_wait", DEFAULT_LOOP_WAIT))
+
+    def set_loop_wait(self, loop_wait: float) -> None:
+        self._loop_wait = max(1.0, float(loop_wait))
+
+    def reload_config(self, config: Dict[str, Any]) -> None:
+        """Apply Patroni dynamic DCS configuration updates (ttl, loop_wait, retry_timeout, endpoints)."""
+        if "ttl" in config:
+            self.set_ttl(int(config["ttl"]))
+        if "loop_wait" in config:
+            self.set_loop_wait(float(config["loop_wait"]))
+        if "retry_timeout" in config:
+            self.set_retry_timeout(float(config["retry_timeout"]))
+        if any(k in config for k in ("endpoints", "hosts", "host")):
+            new_endpoints = _normalize_endpoints(config)
+            if new_endpoints:
+                current_active = self.active_endpoint
+                self._endpoints = new_endpoints
+                self._active_idx = (
+                    new_endpoints.index(current_active) if current_active in new_endpoints else 0
+                )
 
     @property
     def endpoints(self) -> List[str]:
@@ -462,6 +542,7 @@ class MaboxDCS(AbstractDCS):
         return status in (200, 404)
 
     def attempt_to_acquire_leader(self, permanent: bool = False) -> bool:
+        self._last_published_failsafe = None
         if permanent:
             status, _ = self._request(
                 "PUT",
@@ -476,10 +557,40 @@ class MaboxDCS(AbstractDCS):
         )
         return status == 200 and bool(data.get("acquired", False))
 
+    def write_failsafe(self, value: str) -> bool:
+        """Persist Patroni `failsafe_mode` member REST API map to `mabox-dcs`."""
+        status, _ = self._request(
+            "PUT",
+            self._kv_path("failsafe"),
+            {"value": value, "owner": self.name},
+        )
+        if status == 200:
+            self._last_published_failsafe = None
+        return status == 200
+
+    def delete_failsafe(self) -> bool:
+        """Remove Patroni `failsafe` key when disabling failsafe mode or resetting cluster."""
+        self._last_published_failsafe = None
+        status, _ = self._request("DELETE", self._kv_path("failsafe"))
+        return status in (200, 404)
+
+    def write_status(self, value: str) -> bool:
+        """Persist Patroni cluster `status` JSON (`optime`, `slots`, `retain_slots`)."""
+        status, _ = self._request(
+            "PUT",
+            self._kv_path("status"),
+            {"value": value, "owner": self.name},
+        )
+        return status == 200
+
+    def write_leader_optime(self, last_lsn: Union[int, str]) -> bool:
+        """Publish primary WAL LSN (`optime`) for synchronous standby & `pg_rewind` safety."""
+        return self.write_status(json.dumps({"optime": _parse_lsn(last_lsn)}, sort_keys=True))
+
     def _update_leader(
         self,
         leader: Union[Leader, Cluster],
-        last_lsn: Optional[int],
+        last_lsn: Optional[Union[int, str]],
         slots: Optional[Dict[str, int]] = None,
         failsafe: Optional[Dict[str, str]] = None,
     ) -> bool:
@@ -496,45 +607,43 @@ class MaboxDCS(AbstractDCS):
 
         status, data = self._request("POST", self._cluster_path("/leader/renew"), body)
         if status != 200 or not data.get("renewed", False):
+            self._last_published_failsafe = None
             return False
+
+        new_leader_version = int((data.get("record") or {}).get("version", 0))
 
         if last_lsn is not None or slots is not None:
             status_payload: Dict[str, Any] = {}
             if last_lsn is not None:
-                status_payload["optime"] = int(last_lsn)
+                status_payload["optime"] = _parse_lsn(last_lsn)
             if slots is not None:
                 status_payload["slots"] = slots
-            self._request(
-                "PUT",
-                self._kv_path("status"),
-                {"value": json.dumps(status_payload, sort_keys=True), "owner": self.name},
-            )
+            self.write_status(json.dumps(status_payload, sort_keys=True))
         if failsafe is not None:
-            self._request(
-                "PUT",
-                self._kv_path("failsafe"),
-                {"value": json.dumps(failsafe, sort_keys=True), "owner": self.name},
-            )
+            encoded_failsafe = json.dumps(failsafe, sort_keys=True)
+            prev_ver = expected_version if expected_version is not None else -1
+            if self._last_published_failsafe != (int(prev_ver), encoded_failsafe):
+                if self.write_failsafe(encoded_failsafe):
+                    self._last_published_failsafe = (new_leader_version, encoded_failsafe)
+            else:
+                self._last_published_failsafe = (new_leader_version, encoded_failsafe)
         return True
 
     def update_leader(
         self,
         cluster: Cluster,
-        last_lsn: Optional[int],
+        last_lsn: Optional[Union[int, str]],
         slots: Optional[Dict[str, int]] = None,
         failsafe: Optional[Dict[str, str]] = None,
     ) -> bool:
         return self._update_leader(cluster, last_lsn, slots=slots, failsafe=failsafe)
 
     def delete_leader(
-        self, leader: Optional[Leader] = None, last_lsn: Optional[int] = None
+        self, leader: Optional[Leader] = None, last_lsn: Optional[Union[int, str]] = None
     ) -> bool:
+        self._last_published_failsafe = None
         if last_lsn is not None:
-            self._request(
-                "PUT",
-                self._kv_path("status"),
-                {"value": json.dumps({"optime": int(last_lsn)}), "owner": self.name},
-            )
+            self.write_leader_optime(last_lsn)
         body: Dict[str, Any] = {"owner": self.name}
         if leader is not None and getattr(leader, "index", None) is not None:
             body["expected_version"] = int(leader.index)
@@ -594,6 +703,7 @@ class MaboxDCS(AbstractDCS):
         return status == 200
 
     def delete_cluster(self) -> bool:
+        self._last_published_failsafe = None
         status, _ = self._request("DELETE", self._cluster_path())
         return status == 200
 

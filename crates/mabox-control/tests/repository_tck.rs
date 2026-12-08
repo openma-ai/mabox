@@ -15,17 +15,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mabox_control::{
-    CheckpointDeleteEvent, CheckpointRef, CheckpointStatus, ControlError, ControlRepository,
-    ControlStoreRepository, CreateRequest, DesiredState, DisruptionPolicy,
-    EmergencyCheckpointReport, ExecRequest, FileStore, GoldenSnapshotRef, IdempotencyKey, LsmStore,
-    MemoryStore, NetworkAction, NetworkPolicy, NodeCommandKind, NodeEvent, NodeExecResult,
-    NodeHeartbeatMetrics, NodeId, NodeLifecycleState, OperationKind, OperationPhase,
-    ReattachedSandbox, RebalanceConfig, RebalanceReason, ReleaseArtifacts, ReleaseCompatSpec,
-    ReleaseImages, ReleaseManifest, Role, RolloutPhase, RolloutStatus, RolloutStrategy, SandboxKey,
-    SandboxPolicy, SandboxStateWire, SchedulerStrategy, SloGuardrails, SqliteStore,
-    StartRolloutRequest, TemplateBuildEvent, TemplateOciMetadata, TemplateRecord, TemplateSpec,
-    TemplateStatus, VerifiedArtifactRef, generate_api_key, pause_rollout, promote_rollout,
-    resume_rollout, start_rollout,
+    CheckpointDeleteEvent, CheckpointRef, CheckpointStatus, CommitBarrierRequest, ControlError,
+    ControlRepository, ControlStoreRepository, CreateExchangeRequest, CreateRequest, DesiredState,
+    DisruptionPolicy, EmergencyCheckpointReport, ExchangeDurabilityMode, ExchangePackItem,
+    ExchangePackPartition, ExchangePartitionScheme, ExchangeRangeQuery, ExecRequest, FileStore,
+    GoldenSnapshotRef, IdempotencyKey, LsmStore, MemoryStore, NetworkAction, NetworkPolicy,
+    NodeCommandKind, NodeEvent, NodeExecResult, NodeHeartbeatMetrics, NodeId, NodeLifecycleState,
+    OperationKind, OperationPhase, ReattachedSandbox, RebalanceConfig, RebalanceReason,
+    ReleaseArtifacts, ReleaseCompatSpec, ReleaseImages, ReleaseManifest, Role, RolloutPhase,
+    RolloutStatus, RolloutStrategy, SandboxKey, SandboxPolicy, SandboxStateWire, SchedulerStrategy,
+    SealPackRequest, SloGuardrails, SqliteStore, StartRolloutRequest, TemplateBuildEvent,
+    TemplateOciMetadata, TemplateRecord, TemplateSpec, TemplateStatus, VerifiedArtifactRef,
+    generate_api_key, pause_rollout, promote_rollout, resume_rollout, start_rollout,
 };
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use serde_json::json;
@@ -1883,6 +1884,222 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
         NodeLifecycleState::Cordoned,
         "[{backend}] rollback must immediately cordon v_new"
     );
+
+    // 14. Tenant-scoped Coalesced Artifact Exchange Directory lifecycle,
+    // idempotency, monotonic writer fencing, live peer_hints, TTL expiry, and drop.
+    let ex_pack_digest = "1".repeat(64);
+    let ex_item0_sha = "2".repeat(64);
+    let ex_item1_sha = "3".repeat(64);
+    let ex_node = NodeId::new("tck-exchange-peer").expect("ex_node");
+    repo.heartbeat_with_metrics(
+        &ex_node,
+        NodeHeartbeatMetrics {
+            capacity_cpu: 8,
+            capacity_memory_mib: 8192,
+            cached_artifacts: vec![format!("cas:{ex_pack_digest}")],
+            peer_advertise_addr: Some("http://10.42.0.9:9201".to_owned()),
+            ..NodeHeartbeatMetrics::default()
+        },
+        20_000,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("[{backend}] exchange peer heartbeat: {e}"));
+
+    let create_ex = CreateExchangeRequest {
+        tenant: "tenant-tck".to_owned(),
+        exchange_id: "ex-tck-1".to_owned(),
+        pool: None,
+        durability: ExchangeDurabilityMode::Durable,
+        ttl_ms: Some(50_000),
+        partition_scheme: Some(ExchangePartitionScheme {
+            strategy: "hash".to_owned(),
+            partition_count: Some(4),
+            key_field: Some("bucket".to_owned()),
+        }),
+        initial_writer_fence: 1,
+        idempotency_key: Some("tck-ex-create-1".to_owned()),
+        now_unix_ms: 20_000,
+    };
+    let ex_created = repo
+        .create_exchange(&create_ex)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] create_exchange: {e}"));
+    assert_eq!(ex_created.writer_fence, 1);
+    assert_eq!(ex_created.expires_at_unix_ms, Some(70_000));
+
+    // Idempotent replay succeeds; conflicting payload fails with IdempotencyConflict.
+    let ex_replay = repo
+        .create_exchange(&create_ex)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] create_exchange replay: {e}"));
+    assert_eq!(ex_replay, ex_created);
+    let mut ex_conflict = create_ex.clone();
+    ex_conflict.durability = ExchangeDurabilityMode::Ephemeral;
+    assert!(
+        matches!(
+            repo.create_exchange(&ex_conflict).await,
+            Err(ControlError::IdempotencyConflict)
+        ),
+        "[{backend}] conflicting create_exchange must return IdempotencyConflict"
+    );
+
+    // Seal pack with fence=2; replay idempotently; reject stale fence=1.
+    let seal_req = SealPackRequest {
+        tenant: "tenant-tck".to_owned(),
+        exchange_id: "ex-tck-1".to_owned(),
+        pack_id: "pack-0001".to_owned(),
+        pack_digest: ex_pack_digest.clone(),
+        total_bytes: 300,
+        writer_fence: 2,
+        barrier_id: None,
+        idempotency_key: Some("tck-seal-1".to_owned()),
+        host_node_id: Some(ex_node.as_str().to_owned()),
+        partitions: vec![
+            ExchangePackPartition {
+                partition_key: "p0".to_owned(),
+                offset: 0,
+                len: 100,
+                item_count: 1,
+                partition_sha256: None,
+            },
+            ExchangePackPartition {
+                partition_key: "p1".to_owned(),
+                offset: 100,
+                len: 200,
+                item_count: 1,
+                partition_sha256: None,
+            },
+        ],
+        items: vec![
+            ExchangePackItem {
+                partition_key: "p0".to_owned(),
+                item_key: "sb-0/out.json".to_owned(),
+                offset: 0,
+                len: 100,
+                item_sha256: ex_item0_sha,
+                producer_sandbox: Some("sb-0".to_owned()),
+            },
+            ExchangePackItem {
+                partition_key: "p1".to_owned(),
+                item_key: "sb-1/out.json".to_owned(),
+                offset: 100,
+                len: 200,
+                item_sha256: ex_item1_sha,
+                producer_sandbox: Some("sb-1".to_owned()),
+            },
+        ],
+        now_unix_ms: 20_100,
+    };
+    let ex_sealed = repo
+        .seal_exchange_pack(&seal_req)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] seal_exchange_pack: {e}"));
+    assert_eq!(ex_sealed.packs.len(), 1);
+    assert_eq!(ex_sealed.writer_fence, 2);
+
+    // Idempotent seal replay.
+    let ex_sealed_replay = repo
+        .seal_exchange_pack(&seal_req)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] seal_exchange_pack replay: {e}"));
+    assert_eq!(ex_sealed_replay.packs.len(), 1);
+
+    // Stale fence fails closed with StaleFence.
+    let mut stale_seal = seal_req.clone();
+    "pack-stale".clone_into(&mut stale_seal.pack_id);
+    stale_seal.idempotency_key = Some("tck-seal-stale".to_owned());
+    stale_seal.writer_fence = 1;
+    assert!(
+        matches!(
+            repo.seal_exchange_pack(&stale_seal).await,
+            Err(ControlError::StaleFence {
+                expected_generation: 1,
+                expected_fence: 2
+            })
+        ),
+        "[{backend}] stale writer_fence must fail with StaleFence"
+    );
+
+    // Commit barrier advances fence and records barrier idempotently.
+    let barrier_req = CommitBarrierRequest {
+        tenant: "tenant-tck".to_owned(),
+        exchange_id: "ex-tck-1".to_owned(),
+        barrier_id: "barrier-1".to_owned(),
+        writer_fence: 3,
+        idempotency_key: Some("tck-barrier-1".to_owned()),
+        final_pack: None,
+        now_unix_ms: 20_200,
+    };
+    let ex_barrier = repo
+        .commit_exchange_barrier(&barrier_req)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] commit_exchange_barrier: {e}"));
+    assert_eq!(ex_barrier.writer_fence, 3);
+    assert_eq!(ex_barrier.committed_barriers, vec!["barrier-1".to_owned()]);
+
+    // Query ranges filtered by partition_key -> returns live peer_hints.
+    let p1_ranges = repo
+        .list_exchange_ranges(&ExchangeRangeQuery {
+            tenant: "tenant-tck".to_owned(),
+            exchange_id: "ex-tck-1".to_owned(),
+            partition_key: Some("p1".to_owned()),
+            item_key: None,
+            exclude_node_id: None,
+            now_unix_ms: 20_500,
+            max_heartbeat_age_ms: 30_000,
+        })
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] list_exchange_ranges: {e}"));
+    assert_eq!(p1_ranges.ranges.len(), 1);
+    assert_eq!(p1_ranges.ranges[0].item_key, "sb-1/out.json");
+    assert_eq!(p1_ranges.ranges[0].offset, 100);
+    assert_eq!(p1_ranges.ranges[0].len, 200);
+    assert_eq!(
+        p1_ranges.ranges[0].peer_hints,
+        vec!["http://10.42.0.9:9201".to_owned()]
+    );
+    assert_eq!(p1_ranges.partitions.len(), 1);
+    assert_eq!(p1_ranges.partitions[0].partition_key, "p1");
+
+    // Expired timestamp query fails closed with NotFound.
+    assert!(
+        matches!(
+            repo.list_exchange_ranges(&ExchangeRangeQuery {
+                tenant: "tenant-tck".to_owned(),
+                exchange_id: "ex-tck-1".to_owned(),
+                partition_key: None,
+                item_key: None,
+                exclude_node_id: None,
+                now_unix_ms: 75_000,
+                max_heartbeat_age_ms: 0,
+            })
+            .await,
+            Err(ControlError::ExchangeNotFound { .. })
+        ),
+        "[{backend}] expired exchange must return ExchangeNotFound on range query"
+    );
+
+    // Cross-tenant isolation: another tenant cannot see tenant-tck's exchange.
+    assert!(
+        repo.get_exchange("other-tenant", "ex-tck-1")
+            .await
+            .expect("cross-tenant get")
+            .is_none(),
+        "[{backend}] exchange lookup must be strictly tenant-scoped"
+    );
+
+    // Drop removes exchange cleanly.
+    let dropped = repo
+        .drop_exchange("tenant-tck", "ex-tck-1", 21_000)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] drop_exchange: {e}"));
+    assert!(dropped.is_some());
+    assert!(
+        repo.get_exchange("tenant-tck", "ex-tck-1")
+            .await
+            .expect("get dropped")
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -1932,6 +2149,7 @@ fn classify_control_error(err: &ControlError) -> &'static str {
         ControlError::InvalidIdentity(_) => "InvalidIdentity",
         ControlError::InvalidSpec(_) => "InvalidSpec",
         ControlError::NotFound(_) => "NotFound",
+        ControlError::ExchangeNotFound { .. } => "ExchangeNotFound",
         ControlError::AlreadyExists(_) => "AlreadyExists",
         ControlError::IdempotencyConflict => "IdempotencyConflict",
         ControlError::RevisionConflict { .. } => "RevisionConflict",

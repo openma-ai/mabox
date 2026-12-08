@@ -1527,17 +1527,29 @@ impl MaboxVfsEngine {
             } else {
                 let fetch_len = usize::try_from((attr.size - chunk_start).min(chunk_size))
                     .unwrap_or(self.cache.chunk_size_bytes());
-                let (fetched, meta) = self.backend.get_range(&full_key, chunk_start, fetch_len)?;
-                let store_key = if !meta.etag.is_empty() && meta.etag != etag {
-                    TenantChunkKey {
-                        etag: meta.etag,
-                        ..chunk_key
-                    }
+                let cas_digest_hint = self.backend.immutable_cas_digest(&full_key);
+                if let Some(peer_hit) = self.cache.try_fetch_peer_chunk(
+                    &chunk_key,
+                    chunk_start,
+                    fetch_len,
+                    cas_digest_hint.as_deref(),
+                    require_auth,
+                ) {
+                    peer_hit
                 } else {
-                    chunk_key
-                };
-                let _ = self.cache.put_chunk(&store_key, &fetched);
-                fetched
+                    let (fetched, meta) =
+                        self.backend.get_range(&full_key, chunk_start, fetch_len)?;
+                    let store_key = if !meta.etag.is_empty() && meta.etag != etag {
+                        TenantChunkKey {
+                            etag: meta.etag,
+                            ..chunk_key
+                        }
+                    } else {
+                        chunk_key
+                    };
+                    let _ = self.cache.put_chunk(&store_key, &fetched);
+                    fetched
+                }
             };
             let in_chunk_start = usize::try_from(cursor - chunk_start).unwrap_or(0);
             if in_chunk_start >= chunk_bytes.len() {

@@ -57,6 +57,14 @@ pub trait VfsObjectStore: Send + Sync {
         true
     }
 
+    /// Optional immutable SHA-256 CAS blob digest backing `key`, when known
+    /// (for example content-addressed pack blobs or immutable CAS objects).
+    /// Enables `mabox-vfs` 256 KiB chunk cache misses to consult same-pool
+    /// Peer CAS (`Local NVMe -> Same-Pool Peer NVMe -> OSS`).
+    fn immutable_cas_digest(&self, _key: &str) -> Option<String> {
+        None
+    }
+
     /// Verifies that the tenant's configured credentials can access this bucket/prefix.
     ///
     /// # Errors
@@ -191,6 +199,7 @@ struct StoredObject {
     data: Vec<u8>,
     etag: String,
     mtime_secs: u64,
+    cas_digest: Option<String>,
 }
 
 type MultipartPartsMap = BTreeMap<u32, (String, Vec<u8>)>;
@@ -242,6 +251,17 @@ impl InMemoryObjectStore {
 
     /// Seeds an object directly into the store without incrementing upload counters.
     pub fn seed_object(&self, key: impl Into<String>, data: impl Into<Vec<u8>>) -> ObjectMeta {
+        self.seed_object_with_cas_digest(key, data, None)
+    }
+
+    /// Seeds an immutable object tagged with an explicit SHA-256 CAS blob digest
+    /// so [`VfsObjectStore::immutable_cas_digest`] enables Peer CAS read-through.
+    pub fn seed_object_with_cas_digest(
+        &self,
+        key: impl Into<String>,
+        data: impl Into<Vec<u8>>,
+        cas_digest: Option<String>,
+    ) -> ObjectMeta {
         let key = key.into();
         let data = data.into();
         let etag = compute_etag(&data);
@@ -254,6 +274,7 @@ impl InMemoryObjectStore {
                 data,
                 etag: etag.clone(),
                 mtime_secs,
+                cas_digest,
             },
         );
         ObjectMeta {
@@ -339,6 +360,15 @@ impl VfsObjectStore for InMemoryObjectStore {
 
     fn bucket_name(&self) -> &str {
         &self.bucket
+    }
+
+    fn immutable_cas_digest(&self, key: &str) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .objects
+            .get(key)
+            .and_then(|obj| obj.cas_digest.clone())
     }
 
     fn verify_access(&self, _prefix: &str) -> Result<(), VfsError> {
@@ -502,6 +532,7 @@ impl VfsObjectStore for InMemoryObjectStore {
                 data: data.to_vec(),
                 etag: etag.clone(),
                 mtime_secs,
+                cas_digest: None,
             },
         );
         guard.stats.put_calls = guard.stats.put_calls.saturating_add(1);
@@ -595,6 +626,7 @@ impl VfsObjectStore for InMemoryObjectStore {
                 data: combined,
                 etag: etag.clone(),
                 mtime_secs,
+                cas_digest: None,
             },
         );
         guard.stats.multipart_completes = guard.stats.multipart_completes.saturating_add(1);
@@ -646,6 +678,7 @@ impl VfsObjectStore for InMemoryObjectStore {
                 data: src.data,
                 etag: etag.clone(),
                 mtime_secs,
+                cas_digest: src.cas_digest,
             },
         );
         guard.stats.copy_calls = guard.stats.copy_calls.saturating_add(1);

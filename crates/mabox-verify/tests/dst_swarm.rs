@@ -35,6 +35,11 @@ use mabox_core::fsm::persistence::{
     CommitWaiterEvent, CommitWaiterFsm, CommitWaiterPhase, SchemaLedgerEvent, SchemaLedgerFsm,
     SchemaLedgerState,
 };
+use mabox_core::fsm::postgres_ha::{
+    AntiAffinityGroupEvent, AntiAffinityGroupFsm, AntiAffinityGroupState, AntiAffinityPolicy,
+    PgPromotionEvent, PgPromotionFsm, PgPromotionPhase, PgPromotionState, PlacementNodeRole,
+    PromotionAbortReason,
+};
 use mabox_core::fsm::rollout::{
     AutoscalerLeaseEvent, AutoscalerLeaseFsm, AutoscalerLeaseState, PureNodeState, PureRolloutNode,
     PureTemplateStatus, RolloutClusterState, RolloutEvent, RolloutFsm, RolloutLifecycleStatus,
@@ -271,15 +276,19 @@ fn run_swarm_seed(seed: u64, steps_per_seed: usize) {
     let mut ka_pool_state = TenantKeepAlivePoolState::<u8, u8>::new(2, 10);
     let mut mux_flow_state = MuxStreamFlowState::new(8, 16);
     let mut drain_barrier_state = DrainBarrierState::new();
-    // 15. Issue #91 EROFS FSMs: ErofsDomainLeaseFsm + CachefilesDemandFsm.
+    // 15. Issue #90 HA PostgreSQL FSMs: AntiAffinityGroupFsm, PgPromotionFsm.
+    let mut anti_affinity_state =
+        AntiAffinityGroupState::new(AntiAffinityPolicy::hard_az("pg-dst"));
+    let mut pg_promo_state = PgPromotionState::new(1);
+    // 16. Issue #91 EROFS FSMs: ErofsDomainLeaseFsm + CachefilesDemandFsm.
     let mut erofs_lease_state = ErofsDomainLeaseState::idle();
     let mut cachefiles_state = CachefilesDemandState::detached();
 
     let mut next_stream_id = 1_u32;
 
     for step in 0..steps_per_seed {
-        // Choose which FSM domain to step on this tick (weighted across all 39 FSMs).
-        match rng.usize_range(36) {
+        // Choose which FSM domain to step on this tick (weighted across all 41 FSMs).
+        match rng.usize_range(38) {
             0 => {
                 // SandboxFsm
                 let tenant = u8::try_from(1 + rng.usize_range(2)).unwrap_or(1);
@@ -1407,7 +1416,110 @@ fn run_swarm_seed(seed: u64, steps_per_seed: usize) {
                     mux_flow_state = MuxStreamFlowState::new(8, 16);
                 }
             }
+            33 => {
+                // DrainBarrierFsm
+                let prev = drain_barrier_state;
+                let ev = match rng.usize_range(3) {
+                    0 => DrainBarrierEvent::Enter,
+                    1 => DrainBarrierEvent::Leave,
+                    _ => DrainBarrierEvent::BeginDrain,
+                };
+                drive_step::<DrainBarrierFsm>(
+                    "DrainBarrierFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut drain_barrier_state,
+                    &ev,
+                );
+                if prev.draining {
+                    assert!(
+                        drain_barrier_state.draining,
+                        "DrainBarrierFsm draining bit must be monotonic"
+                    );
+                    if drain_barrier_state.is_drained() && rng.one_in(3) {
+                        drain_barrier_state = DrainBarrierState::new();
+                    }
+                }
+            }
             34 => {
+                // AntiAffinityGroupFsm
+                let replicas = ["r1", "r2", "r3", "r4"];
+                let nodes: [(&str, Option<&str>, PlacementNodeRole); 5] = [
+                    ("n1", Some("az-a"), PlacementNodeRole::Compute),
+                    ("n2", Some("az-a"), PlacementNodeRole::Compute),
+                    ("n3", Some("az-b"), PlacementNodeRole::Compute),
+                    ("n4", Some("az-c"), PlacementNodeRole::Compute),
+                    ("c1", Some("az-c"), PlacementNodeRole::CacheOnly),
+                ];
+                let rep = replicas[rng.usize_range(replicas.len())];
+                let ev = if rng.one_in(3) {
+                    AntiAffinityGroupEvent::RemoveReplica {
+                        replica_id: rep.to_owned(),
+                    }
+                } else {
+                    let (nid, az, role) = nodes[rng.usize_range(nodes.len())];
+                    AntiAffinityGroupEvent::PlaceReplica {
+                        replica_id: rep.to_owned(),
+                        node_id: nid.to_owned(),
+                        availability_zone: az.map(str::to_owned),
+                        role,
+                    }
+                };
+                drive_step::<AntiAffinityGroupFsm>(
+                    "AntiAffinityGroupFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut anti_affinity_state,
+                    &ev,
+                );
+            }
+            35 => {
+                // PgPromotionFsm
+                let base_gen = pg_promo_state.base_route_generation;
+                let ev = match rng.usize_range(8) {
+                    0 => PgPromotionEvent::BeginPauseProxy,
+                    1 => PgPromotionEvent::ConfirmOldPrimaryFenced {
+                        final_lsn: if rng.one_in(5) { 0 } else { 100 },
+                    },
+                    2 => PgPromotionEvent::ConfirmReplicaCaughtUp {
+                        replayed_lsn: if rng.one_in(3) { 90 } else { 120 },
+                    },
+                    3 => PgPromotionEvent::ConfirmPromoted {
+                        new_route_generation: if rng.one_in(4) {
+                            base_gen
+                        } else {
+                            base_gen.saturating_add(1)
+                        },
+                    },
+                    4 => PgPromotionEvent::ConfirmProxyResumed {
+                        route_generation: base_gen.saturating_add(1),
+                    },
+                    5 => PgPromotionEvent::Rollback {
+                        reason: PromotionAbortReason::ReplicaCatchupTimeout,
+                    },
+                    _ => PgPromotionEvent::Rollback {
+                        reason: PromotionAbortReason::OperatorCancelled,
+                    },
+                };
+                drive_step::<PgPromotionFsm>(
+                    "PgPromotionFsm",
+                    seed,
+                    swarm_mask,
+                    step,
+                    &mut pg_promo_state,
+                    &ev,
+                );
+                if matches!(
+                    pg_promo_state.phase,
+                    PgPromotionPhase::Resumed { .. } | PgPromotionPhase::RolledBack { .. }
+                ) && rng.one_in(2)
+                {
+                    pg_promo_state = PgPromotionState::new(pg_promo_state.active_route_generation);
+                }
+            }
+            36 => {
                 // ErofsDomainLeaseFsm
                 let ev = match rng.usize_range(4) {
                     0 => ErofsDomainLeaseEvent::AcquireReuse,
@@ -1424,7 +1536,7 @@ fn run_swarm_seed(seed: u64, steps_per_seed: usize) {
                     &ev,
                 );
             }
-            35 => {
+            _ => {
                 // CachefilesDemandFsm
                 let obj_id = u32::try_from(1 + rng.usize_range(2)).unwrap_or(1);
                 let msg_id = u32::try_from(1 + rng.usize_range(6)).unwrap_or(1);
@@ -1466,32 +1578,6 @@ fn run_swarm_seed(seed: u64, steps_per_seed: usize) {
                 );
                 if cachefiles_state.phase == CachefilesDaemonPhase::Closed && rng.one_in(2) {
                     cachefiles_state = CachefilesDemandState::detached();
-                }
-            }
-            _ => {
-                // DrainBarrierFsm
-                let prev = drain_barrier_state;
-                let ev = match rng.usize_range(3) {
-                    0 => DrainBarrierEvent::Enter,
-                    1 => DrainBarrierEvent::Leave,
-                    _ => DrainBarrierEvent::BeginDrain,
-                };
-                drive_step::<DrainBarrierFsm>(
-                    "DrainBarrierFsm",
-                    seed,
-                    swarm_mask,
-                    step,
-                    &mut drain_barrier_state,
-                    &ev,
-                );
-                if prev.draining {
-                    assert!(
-                        drain_barrier_state.draining,
-                        "DrainBarrierFsm draining bit must be monotonic"
-                    );
-                    if drain_barrier_state.is_drained() && rng.one_in(3) {
-                        drain_barrier_state = DrainBarrierState::new();
-                    }
                 }
             }
         }

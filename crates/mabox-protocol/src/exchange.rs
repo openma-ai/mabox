@@ -216,6 +216,8 @@ pub struct ExchangeRangeQuery {
     pub item_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exclude_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub availability_zone: Option<String>,
     #[serde(default)]
     pub now_unix_ms: u64,
     #[serde(default)]

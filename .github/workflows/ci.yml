@@ -47,7 +47,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y shellcheck
-          shellcheck scripts/*.sh deploy/production/*.sh
+          shellcheck scripts/*.sh deploy/production/*.sh deploy/postgres/*.sh
       - name: Run FVDD PR implicit-state radar
         run: |
           if [[ "${{ github.event_name }}" == "pull_request" && -n "${{ github.event.pull_request.base.sha }}" ]]; then

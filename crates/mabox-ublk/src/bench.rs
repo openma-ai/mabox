@@ -139,6 +139,7 @@ pub fn run_ram_density_benchmark(
         },
         memory_chunk_index: None,
         memory_layers: Vec::new(),
+        working_set: None,
         created_at_unix_ms: 1_700_000_000_000,
         runtime_compat: None,
     };

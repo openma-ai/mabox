@@ -550,6 +550,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
             golden_snapshot: Some(GoldenSnapshotRef {
                 source_sandbox: "tmpl-build-py-tck".to_owned(),
                 checkpoint_id: "tmpl-py-tck-v1".to_owned(),
+                working_set: None,
             }),
             compat_class_id: Some("compat-fc110-c3-v1".to_owned()),
             golden_vcpu_count: Some(1),
@@ -1622,6 +1623,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
         GoldenSnapshotRef {
             source_sandbox: "tpl-ro-build".to_owned(),
             checkpoint_id: "golden-v1".to_owned(),
+            working_set: None,
         },
     );
     let ro_tpl = TemplateRecord {
@@ -1655,6 +1657,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
         golden_snapshot: Some(GoldenSnapshotRef {
             source_sandbox: "tpl-ro-build".to_owned(),
             checkpoint_id: "golden-v1".to_owned(),
+            working_set: None,
         }),
         golden_snapshots_by_compat: ro_tpl_map,
         golden_vcpu_count: Some(1),
@@ -1742,6 +1745,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
             golden_snapshot: Some(GoldenSnapshotRef {
                 source_sandbox: "tpl-ro-build-v2".to_owned(),
                 checkpoint_id: "golden-v2".to_owned(),
+                working_set: None,
             }),
             compat_class_id: Some("compat-fc111-v2".to_owned()),
             golden_vcpu_count: Some(1),
@@ -2061,6 +2065,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
             partition_key: Some("p1".to_owned()),
             item_key: None,
             exclude_node_id: None,
+            availability_zone: None,
             now_unix_ms: 20_500,
             max_heartbeat_age_ms: 30_000,
         })
@@ -2086,6 +2091,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
                 partition_key: None,
                 item_key: None,
                 exclude_node_id: None,
+                availability_zone: None,
                 now_unix_ms: 75_000,
                 max_heartbeat_age_ms: 0,
             })
@@ -2116,6 +2122,422 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
             .expect("get dropped")
             .is_none()
     );
+
+    // -----------------------------------------------------------------------
+    // 14. Issue #85: AZ-aware Peer CAS routing + Tier-2 CacheOnly role
+    // -----------------------------------------------------------------------
+    let az_compute_a = NodeId::new("node-az-a").expect("node id");
+    let az_compute_b = NodeId::new("node-az-b").expect("node id");
+    let az_cache_east_a = NodeId::new("cache-az-a1").expect("node id");
+    let az_cache_east_b = NodeId::new("cache-az-b1").expect("node id");
+    repo.heartbeat_with_metrics(
+        &az_compute_a,
+        NodeHeartbeatMetrics {
+            capacity_cpu: 8,
+            capacity_memory_mib: 8192,
+            pool: "az-pool".to_owned(),
+            availability_zone: Some("us-east-1a".to_owned()),
+            peer_advertise_addr: Some("http://10.85.1.10:9201".to_owned()),
+            ..NodeHeartbeatMetrics::default()
+        },
+        30_000,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("[{backend}] heartbeat az_compute_a: {e}"));
+    repo.heartbeat_with_metrics(
+        &az_compute_b,
+        NodeHeartbeatMetrics {
+            capacity_cpu: 8,
+            capacity_memory_mib: 8192,
+            pool: "az-pool".to_owned(),
+            availability_zone: Some("us-east-1b".to_owned()),
+            peer_advertise_addr: Some("http://10.85.2.10:9201".to_owned()),
+            ..NodeHeartbeatMetrics::default()
+        },
+        30_000,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("[{backend}] heartbeat az_compute_b: {e}"));
+    repo.heartbeat_with_metrics(
+        &az_cache_east_a,
+        NodeHeartbeatMetrics {
+            capacity_cpu: 64,
+            capacity_memory_mib: 65536,
+            pool: "az-pool".to_owned(),
+            availability_zone: Some("us-east-1a".to_owned()),
+            role: mabox_control::NodeRole::CacheOnly,
+            cached_artifacts: vec!["cas:should-be-stripped".to_owned()],
+            peer_advertise_addr: Some("http://10.85.1.200:9201".to_owned()),
+            ..NodeHeartbeatMetrics::default()
+        },
+        30_000,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("[{backend}] heartbeat az_cache_a1: {e}"));
+    repo.heartbeat_with_metrics(
+        &az_cache_east_b,
+        NodeHeartbeatMetrics {
+            capacity_cpu: 64,
+            capacity_memory_mib: 65536,
+            pool: "az-pool".to_owned(),
+            availability_zone: Some("us-east-1b".to_owned()),
+            role: mabox_control::NodeRole::CacheOnly,
+            peer_advertise_addr: Some("http://10.85.2.200:9201".to_owned()),
+            ..NodeHeartbeatMetrics::default()
+        },
+        30_000,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("[{backend}] heartbeat az_cache_b1: {e}"));
+
+    let state = repo
+        .load_state()
+        .await
+        .expect("load state after az heartbeats");
+    let cache_a_node = state
+        .nodes
+        .iter()
+        .find(|n| n.id == "cache-az-a1")
+        .unwrap_or_else(|| panic!("[{backend}] cache-az-a1 persisted"));
+    assert_eq!(cache_a_node.role, mabox_control::NodeRole::CacheOnly);
+    assert_eq!(
+        cache_a_node.availability_zone.as_deref(),
+        Some("us-east-1a")
+    );
+    assert_eq!(cache_a_node.capacity_cpu, 0);
+    assert!(
+        cache_a_node.cached_artifacts.is_empty(),
+        "[{backend}] CacheOnly node must not persist chunk/artifact keys in control plane"
+    );
+    let cache_a_cap = state
+        .node_capacities()
+        .into_iter()
+        .find(|n| n.id == "cache-az-a1")
+        .expect("cache cap");
+    assert!(
+        !cache_a_cap.schedulable,
+        "[{backend}] CacheOnly node must never be schedulable"
+    );
+
+    // Explicit sandbox assignment onto a CacheOnly node must fail closed.
+    let cache_assign_sb = SandboxKey {
+        tenant: "tenant-tck".to_owned(),
+        sandbox: SandboxId::new("sb-no-cache-place").expect("sb id"),
+    };
+    let created_for_cache_check = repo
+        .create_with_policy(
+            &CreateRequest {
+                key: cache_assign_sb.clone(),
+                spec: sample_spec(
+                    Some(Duration::from_secs(600)),
+                    Some(Duration::from_secs(120)),
+                ),
+                idempotency_key: IdempotencyKey::new("idem-create-cache-check").expect("idem"),
+                now_unix_ms: 30_000,
+            },
+            &SandboxPolicy {
+                pool: "az-pool".to_owned(),
+                ..SandboxPolicy::default()
+            },
+        )
+        .await
+        .expect("create sb for cache check");
+    let assign_cache_res = repo
+        .assign_node(
+            &cache_assign_sb,
+            &az_cache_east_a,
+            created_for_cache_check.sandbox.revision,
+            &IdempotencyKey::new("idem-assign-cache-only").expect("idem"),
+        )
+        .await;
+    assert!(
+        matches!(assign_cache_res, Err(ControlError::InvalidNodeState(_))),
+        "[{backend}] assigning sandbox to CacheOnly node must fail closed, got {assign_cache_res:?}"
+    );
+
+    // Same-AZ Tier-2 cache discovery returns only same-AZ healthy CacheOnly nodes.
+    let az_a_caches = repo
+        .list_healthy_cache_nodes("az-pool", Some("us-east-1a"), None, 30_500, 60_000)
+        .await
+        .expect("list az-a caches");
+    assert_eq!(az_a_caches.len(), 1);
+    assert_eq!(az_a_caches[0].node_id, "cache-az-a1");
+    assert_eq!(
+        az_a_caches[0].peer_advertise_addr,
+        "http://10.85.1.200:9201"
+    );
+    let az_none_caches = repo
+        .list_healthy_cache_nodes("az-pool", None, None, 30_500, 60_000)
+        .await
+        .expect("list az-none caches");
+    assert!(
+        az_none_caches.is_empty(),
+        "[{backend}] requester with AZ=None must fail closed against AZ-tagged cache nodes"
+    );
+
+    // Exchange peer_hints strictly stay same-AZ for Durable, allow cross-AZ for Ephemeral.
+    let durable_ex = repo
+        .create_exchange(&CreateExchangeRequest {
+            tenant: "tenant-tck".to_owned(),
+            exchange_id: "ex-az-durable".to_owned(),
+            pool: Some("az-pool".to_owned()),
+            durability: ExchangeDurabilityMode::Durable,
+            ttl_ms: Some(60_000),
+            partition_scheme: None,
+            initial_writer_fence: 1,
+            idempotency_key: Some("idem-ex-az-dur".to_owned()),
+            now_unix_ms: 30_100,
+        })
+        .await
+        .expect("create durable az exchange");
+    let _ = repo
+        .seal_exchange_pack(&SealPackRequest {
+            tenant: "tenant-tck".to_owned(),
+            exchange_id: durable_ex.exchange_id.clone(),
+            pack_id: "pack-az-1".to_owned(),
+            pack_digest: "b".repeat(64),
+            total_bytes: 128,
+            writer_fence: 2,
+            barrier_id: None,
+            idempotency_key: Some("idem-seal-az-dur".to_owned()),
+            host_node_id: Some("node-az-a".to_owned()),
+            partitions: vec![ExchangePackPartition {
+                partition_key: "p0".to_owned(),
+                offset: 0,
+                len: 128,
+                item_count: 1,
+                partition_sha256: None,
+            }],
+            items: vec![ExchangePackItem {
+                partition_key: "p0".to_owned(),
+                item_key: "out/1".to_owned(),
+                offset: 0,
+                len: 128,
+                item_sha256: "c".repeat(64),
+                producer_sandbox: Some("sb-prod".to_owned()),
+            }],
+            now_unix_ms: 30_200,
+        })
+        .await
+        .expect("seal durable az pack");
+    let same_az_dur = repo
+        .list_exchange_ranges(&ExchangeRangeQuery {
+            tenant: "tenant-tck".to_owned(),
+            exchange_id: "ex-az-durable".to_owned(),
+            partition_key: None,
+            item_key: None,
+            exclude_node_id: None,
+            availability_zone: Some("us-east-1a".to_owned()),
+            now_unix_ms: 30_500,
+            max_heartbeat_age_ms: 60_000,
+        })
+        .await
+        .expect("same-az durable ranges");
+    assert_eq!(
+        same_az_dur.ranges[0].peer_hints,
+        vec!["http://10.85.1.10:9201".to_owned()]
+    );
+    let cross_az_dur = repo
+        .list_exchange_ranges(&ExchangeRangeQuery {
+            tenant: "tenant-tck".to_owned(),
+            exchange_id: "ex-az-durable".to_owned(),
+            partition_key: None,
+            item_key: None,
+            exclude_node_id: Some("node-az-b".to_owned()),
+            availability_zone: None,
+            now_unix_ms: 30_500,
+            max_heartbeat_age_ms: 60_000,
+        })
+        .await
+        .expect("cross-az durable ranges");
+    assert!(
+        cross_az_dur.ranges[0].peer_hints.is_empty(),
+        "[{backend}] Durable exchange must never return cross-AZ peer_hints"
+    );
+
+    let ephem_ex = repo
+        .create_exchange(&CreateExchangeRequest {
+            tenant: "tenant-tck".to_owned(),
+            exchange_id: "ex-az-ephemeral".to_owned(),
+            pool: Some("az-pool".to_owned()),
+            durability: ExchangeDurabilityMode::Ephemeral,
+            ttl_ms: Some(60_000),
+            partition_scheme: None,
+            initial_writer_fence: 1,
+            idempotency_key: Some("idem-ex-az-eph".to_owned()),
+            now_unix_ms: 30_100,
+        })
+        .await
+        .expect("create ephemeral az exchange");
+    let _ = repo
+        .seal_exchange_pack(&SealPackRequest {
+            tenant: "tenant-tck".to_owned(),
+            exchange_id: ephem_ex.exchange_id.clone(),
+            pack_id: "pack-az-eph-1".to_owned(),
+            pack_digest: "d".repeat(64),
+            total_bytes: 128,
+            writer_fence: 2,
+            barrier_id: None,
+            idempotency_key: Some("idem-seal-az-eph".to_owned()),
+            host_node_id: Some("node-az-a".to_owned()),
+            partitions: vec![ExchangePackPartition {
+                partition_key: "p0".to_owned(),
+                offset: 0,
+                len: 128,
+                item_count: 1,
+                partition_sha256: None,
+            }],
+            items: vec![ExchangePackItem {
+                partition_key: "p0".to_owned(),
+                item_key: "out/1".to_owned(),
+                offset: 0,
+                len: 128,
+                item_sha256: "e".repeat(64),
+                producer_sandbox: Some("sb-prod".to_owned()),
+            }],
+            now_unix_ms: 30_200,
+        })
+        .await
+        .expect("seal ephemeral az pack");
+    let cross_az_eph = repo
+        .list_exchange_ranges(&ExchangeRangeQuery {
+            tenant: "tenant-tck".to_owned(),
+            exchange_id: "ex-az-ephemeral".to_owned(),
+            partition_key: None,
+            item_key: None,
+            exclude_node_id: Some("node-az-b".to_owned()),
+            availability_zone: None,
+            now_unix_ms: 30_500,
+            max_heartbeat_age_ms: 60_000,
+        })
+        .await
+        .expect("cross-az ephemeral ranges");
+    assert_eq!(
+        cross_az_eph.ranges[0].peer_hints,
+        vec!["http://10.85.1.10:9201".to_owned()],
+        "[{backend}] Ephemeral exchange must allow cross-AZ peer hint since remote OSS has no copy"
+    );
+
+    // -----------------------------------------------------------------------
+    // 15. Issue #90: Cross-AZ & Cross-Node Anti-Affinity Scheduling
+    // -----------------------------------------------------------------------
+    let ha_pool = "pg-ha-tck-pool";
+    let ha_nodes = [
+        ("ha-node-a", "us-east-1a", mabox_control::NodeRole::Compute),
+        ("ha-node-b", "us-east-1b", mabox_control::NodeRole::Compute),
+        ("ha-node-c", "us-east-1c", mabox_control::NodeRole::Compute),
+        (
+            "ha-cache-c",
+            "us-east-1c",
+            mabox_control::NodeRole::CacheOnly,
+        ),
+    ];
+    for (nid, az, role) in ha_nodes {
+        repo.heartbeat_with_metrics(
+            &NodeId::new(nid).expect("ha node id"),
+            NodeHeartbeatMetrics {
+                capacity_cpu: 8,
+                capacity_memory_mib: 8192,
+                pool: ha_pool.to_owned(),
+                availability_zone: Some(az.to_owned()),
+                role,
+                ..NodeHeartbeatMetrics::default()
+            },
+            31_000,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] heartbeat {nid}: {e}"));
+    }
+
+    let ha_policy = SandboxPolicy {
+        pool: ha_pool.to_owned(),
+        anti_affinity: Some(mabox_control::AntiAffinityPolicy::hard_az("pg-tck-ha")),
+        ..SandboxPolicy::default()
+    };
+    let mut ha_keys = Vec::new();
+    for idx in 1..=4 {
+        let sb_key = key("tenant-tck", &format!("pg-tck-r{idx}"));
+        let op = repo
+            .create_with_policy(
+                &CreateRequest {
+                    key: sb_key.clone(),
+                    spec: sample_spec(None, None),
+                    idempotency_key: idem(&format!("idem-ha-create-{idx}")),
+                    now_unix_ms: 31_100 + idx,
+                },
+                &ha_policy,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("[{backend}] create pg-tck-r{idx}: {e}"));
+        repo.queue_pending_assignment(&sb_key, op.sandbox.revision)
+            .await
+            .unwrap_or_else(|e| panic!("[{backend}] queue pg-tck-r{idx}: {e}"));
+        ha_keys.push(sb_key);
+    }
+
+    let claimed = repo
+        .claim_pending_assignments(SchedulerStrategy::DensePack, 31_200, 60_000)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] claim_pending_assignments HA: {e}"));
+    assert_eq!(
+        claimed.len(),
+        3,
+        "[{backend}] Hard cross-AZ anti-affinity must place exactly 3 replicas across 3 AZs and fail closed on the 4th"
+    );
+    let assigned_nodes: std::collections::BTreeSet<String> =
+        claimed.iter().map(|(n, _)| n.as_str().to_owned()).collect();
+    assert_eq!(
+        assigned_nodes,
+        ["ha-node-a", "ha-node-b", "ha-node-c"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        "[{backend}] 3 replicas must spread 1-per-AZ and never land on CacheOnly"
+    );
+
+    // 4th replica stays pending AND direct assign_node onto an occupied AZ fails closed!
+    let fourth = repo.get_public_sandbox(&ha_keys[3]).await.expect("get 4th");
+    assert!(
+        fourth.assigned_node.is_none(),
+        "[{backend}] 4th hard-AZ replica must remain unassigned"
+    );
+    let conflict = repo
+        .assign_node(
+            &ha_keys[3],
+            &NodeId::new("ha-node-a").expect("n"),
+            fourth.revision,
+            &idem("idem-ha-direct-conflict"),
+        )
+        .await;
+    assert!(
+        matches!(conflict, Err(ControlError::InvalidNodeState(_))),
+        "[{backend}] direct assign_node violating hard AZ anti-affinity must fail closed, got {conflict:?}"
+    );
+
+    // Distinct tenant with the exact same anti-affinity key must NOT be blocked (INV-SEC1).
+    let other_tenant_key = key("tenant-other", "pg-other-tck-r1");
+    let other_op = repo
+        .create_with_policy(
+            &CreateRequest {
+                key: other_tenant_key.clone(),
+                spec: sample_spec(None, None),
+                idempotency_key: idem("idem-ha-other-tenant"),
+                now_unix_ms: 31_300,
+            },
+            &ha_policy,
+        )
+        .await
+        .expect("create other tenant HA replica");
+    repo.assign_node(
+        &other_tenant_key,
+        &NodeId::new("ha-node-a").expect("n"),
+        other_op.sandbox.revision,
+        &idem("idem-ha-other-assign"),
+    )
+    .await
+    .unwrap_or_else(|e| {
+        panic!("[{backend}] distinct tenant with same anti-affinity key must not conflict: {e}")
+    });
 }
 
 #[tokio::test]

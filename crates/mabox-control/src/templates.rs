@@ -718,15 +718,18 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn golden_snapshot_for_launch_enforces_shape_tap_and_compat_class() {
         let mut by_compat = BTreeMap::new();
         let l0_ref = GoldenSnapshotRef {
             source_sandbox: "tmpl-dev-v1".to_owned(),
             checkpoint_id: "golden-l0".to_owned(),
+            working_set: None,
         };
         let l1_ref = GoldenSnapshotRef {
             source_sandbox: "tmpl-dev-v1".to_owned(),
             checkpoint_id: "golden-l1".to_owned(),
+            working_set: None,
         };
         by_compat.insert("fc-x86_64-l0".to_owned(), l0_ref.clone());
         by_compat.insert("fc-x86_64-l1".to_owned(), l1_ref.clone());

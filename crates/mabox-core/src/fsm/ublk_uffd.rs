@@ -361,6 +361,65 @@ impl PureStateMachine for UffdFaultFsm {
     }
 }
 
+/// Pure priority-preemption decision for `mabox-uffd`'s event loop when
+/// background working-set replay prefetch coexists with foreground demand faults
+/// (`DemandAlwaysPreemptsReplay`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum UffdReplayScheduleAction {
+    /// Foreground demand faults are queued: MUST service demand faults first.
+    ServiceDemandFault,
+    /// Zero demand faults queued and replay cursor has remaining work: attempt
+    /// one bounded non-blocking replay batch from local cache.
+    AdvanceReplayBatch,
+    /// Replay encountered an uncached page while background storage streaming is
+    /// still active: poll `uffd` with a short timeout so arriving demand faults
+    /// preempt immediately without busy-spinning.
+    WaitForCacheWarmup,
+    /// No replay work remains (or remaining chunks are unavailable after
+    /// background streaming completed): return to normal idle `poll(2)`.
+    IdlePoll,
+}
+
+/// State of the background working-set replay queue relative to the local chunk cache.
+///
+/// Encoding the queue state as an enum makes impossible combinations (such as
+/// waiting for cache warmup when no replay work remains) unrepresentable by
+/// construction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum UffdReplayQueueState {
+    /// No working-set replay ranges remain.
+    Exhausted,
+    /// Remaining replay work is ready to probe local cache and issue a bounded batch.
+    Ready,
+    /// The next replay range is not yet cached locally.
+    WaitingForCache {
+        /// Whether a background storage prefetch worker is still actively warming the cache.
+        prefetch_active: bool,
+    },
+}
+
+/// Evaluates the next `mabox-uffd` dispatcher action under strict demand-fault
+/// preemption (`DemandAlwaysPreemptsReplay`).
+#[must_use]
+pub const fn evaluate_uffd_replay_schedule(
+    has_pending_demand_fault: bool,
+    replay_state: UffdReplayQueueState,
+) -> UffdReplayScheduleAction {
+    if has_pending_demand_fault {
+        return UffdReplayScheduleAction::ServiceDemandFault;
+    }
+    match replay_state {
+        UffdReplayQueueState::Ready => UffdReplayScheduleAction::AdvanceReplayBatch,
+        UffdReplayQueueState::WaitingForCache {
+            prefetch_active: true,
+        } => UffdReplayScheduleAction::WaitForCacheWarmup,
+        UffdReplayQueueState::Exhausted
+        | UffdReplayQueueState::WaitingForCache {
+            prefetch_active: false,
+        } => UffdReplayScheduleAction::IdlePoll,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -698,6 +757,80 @@ mod tests {
         assert_eq!(
             UffdFaultFsm::check_invariants(&bad_io),
             Err("IoRetriesWithinBound")
+        );
+    }
+
+    #[test]
+    fn exhaustive_uffd_replay_schedule_strictly_preempts_for_demand_faults() {
+        let all_queue_states = [
+            UffdReplayQueueState::Exhausted,
+            UffdReplayQueueState::Ready,
+            UffdReplayQueueState::WaitingForCache {
+                prefetch_active: false,
+            },
+            UffdReplayQueueState::WaitingForCache {
+                prefetch_active: true,
+            },
+        ];
+        for has_demand in [false, true] {
+            for queue_state in all_queue_states {
+                let actual = evaluate_uffd_replay_schedule(has_demand, queue_state);
+                let expected = if has_demand {
+                    UffdReplayScheduleAction::ServiceDemandFault
+                } else {
+                    match queue_state {
+                        UffdReplayQueueState::Ready => UffdReplayScheduleAction::AdvanceReplayBatch,
+                        UffdReplayQueueState::WaitingForCache {
+                            prefetch_active: true,
+                        } => UffdReplayScheduleAction::WaitForCacheWarmup,
+                        UffdReplayQueueState::Exhausted
+                        | UffdReplayQueueState::WaitingForCache {
+                            prefetch_active: false,
+                        } => UffdReplayScheduleAction::IdlePoll,
+                    }
+                };
+                assert_eq!(actual, expected);
+            }
+        }
+        // Explicit spot checks for mutation coverage.
+        assert_eq!(
+            evaluate_uffd_replay_schedule(true, UffdReplayQueueState::Ready),
+            UffdReplayScheduleAction::ServiceDemandFault
+        );
+        assert_eq!(
+            evaluate_uffd_replay_schedule(
+                true,
+                UffdReplayQueueState::WaitingForCache {
+                    prefetch_active: true,
+                }
+            ),
+            UffdReplayScheduleAction::ServiceDemandFault
+        );
+        assert_eq!(
+            evaluate_uffd_replay_schedule(false, UffdReplayQueueState::Ready),
+            UffdReplayScheduleAction::AdvanceReplayBatch
+        );
+        assert_eq!(
+            evaluate_uffd_replay_schedule(
+                false,
+                UffdReplayQueueState::WaitingForCache {
+                    prefetch_active: true,
+                }
+            ),
+            UffdReplayScheduleAction::WaitForCacheWarmup
+        );
+        assert_eq!(
+            evaluate_uffd_replay_schedule(
+                false,
+                UffdReplayQueueState::WaitingForCache {
+                    prefetch_active: false,
+                }
+            ),
+            UffdReplayScheduleAction::IdlePoll
+        );
+        assert_eq!(
+            evaluate_uffd_replay_schedule(false, UffdReplayQueueState::Exhausted),
+            UffdReplayScheduleAction::IdlePoll
         );
     }
 }

@@ -11,6 +11,7 @@ pub mod ext4_reader;
 pub mod pack;
 pub mod peer;
 pub mod upload_queue;
+pub mod working_set;
 pub use compat::{
     DEFAULT_RETAINED_RUNTIME_SLOTS, RuntimeArtifactSlot, RuntimeCompatFingerprint,
     RuntimeSlotRegistry, compute_file_sha256, detect_host_virtualization_tier,
@@ -22,6 +23,7 @@ pub use dormant::{
     OCI_WHITEOUT_PREFIX, normalize_dormant_segments,
 };
 pub use ext4_reader::{Ext4DirEntry, Ext4Error, Ext4FileData, Ext4Reader, Ext4Stat};
+pub use mabox_core::{NvmeCacheDomain, SharedNvmeCacheBudget};
 pub use pack::{
     CoalescedPackSink, CoalescedPackSinkConfig, CoalescedPackSinkStats, DEFAULT_PACK_FLUSH_WINDOW,
     DEFAULT_PACK_MAX_BYTES, DEFAULT_PACK_MAX_ITEMS, DEFAULT_PACK_MAX_OPEN_EXCHANGES,
@@ -31,13 +33,19 @@ pub use pack::{
     read_partition_span_verified, validate_pack_manifest,
 };
 pub use peer::{
-    PeerClientConfig, PeerFallbackBackend, PeerHintDirectory, PeerTransferStatsSnapshot,
-    normalize_peer_url,
+    CacheNodeEndpoint, DEFAULT_PEER_SHARD_CHUNK_BYTES, PeerClientConfig, PeerFallbackBackend,
+    PeerHintDirectory, PeerTransferStatsSnapshot, normalize_peer_url,
 };
 pub use upload_queue::{
     CheckpointLocalCommit, CheckpointUploadConfig, CheckpointUploadManager,
     CheckpointUploadOutcome, DEFAULT_SNAPSHOT_UPLOAD_CONCURRENCY, MAX_SNAPSHOT_UPLOAD_CONCURRENCY,
     PendingRemoteUpload,
+};
+pub use working_set::{
+    CheckpointWorkingSet, DEFAULT_ROOTFS_WORKING_SET_MAX_BYTES, DEFAULT_WORKING_SET_MAX_BYTES,
+    WORKING_SET_SCHEMA_VERSION, WorkingSetChunkEntry, WorkingSetPackedBlob, WorkingSetProfile,
+    dedup_preserve_order_u32, dedup_preserve_order_u64, validate_working_set_profile,
+    validate_working_set_profile_standalone,
 };
 
 use std::cell::RefCell;
@@ -413,6 +421,10 @@ pub struct MemoryChunkIndex {
     pub chunked_blob: BlobRef,
     pub chunk_bytes: u32,
     pub chunks: Vec<SeekableMemoryChunk>,
+    /// Optional recorded working-set profile & contiguous packed CAS blob for
+    /// directed sequential replay prefetch on cross-node lazy restores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_set: Option<WorkingSetProfile>,
 }
 
 /// Schema version for sidecar [`RootfsChunkIndex`] objects stored under
@@ -450,6 +462,23 @@ pub struct RootfsChunkIndex {
     pub rootfs_digest: Digest,
     pub logical_bytes: u64,
     pub chunk_index: MemoryChunkIndex,
+    /// Optional recorded rootfs working-set profile & contiguous packed CAS
+    /// blob for directed sequential prefetch on cold-cache restores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_set: Option<WorkingSetProfile>,
+}
+
+impl RootfsChunkIndex {
+    /// Returns the effective rootfs [`WorkingSetProfile`], preferring the
+    /// top-level [`Self::working_set`] field and falling back to
+    /// [`MemoryChunkIndex::working_set`].
+    #[must_use]
+    pub fn effective_working_set(&self) -> Option<&WorkingSetProfile> {
+        self.working_set
+            .as_ref()
+            .or(self.chunk_index.working_set.as_ref())
+            .filter(|ws| !ws.is_empty())
+    }
 }
 
 /// Node-wide shared, thread-safe, fail-closed lazy reader for a remote chunked
@@ -458,11 +487,12 @@ pub struct RootfsChunkIndex {
 pub struct LazyChunkedRootfs {
     index: RootfsChunkIndex,
     lazy: Arc<LazyChunkedMemory>,
+    working_set_override: Option<WorkingSetProfile>,
 }
 
 impl PartialEq for LazyChunkedRootfs {
     fn eq(&self, other: &Self) -> bool {
-        self.index == other.index
+        self.index == other.index && self.working_set_override == other.working_set_override
     }
 }
 
@@ -499,6 +529,15 @@ impl LazyChunkedRootfs {
         &self.index
     }
 
+    /// Returns the active rootfs [`WorkingSetProfile`], if one is attached.
+    #[must_use]
+    pub fn working_set(&self) -> Option<&WorkingSetProfile> {
+        self.working_set_override
+            .as_ref()
+            .filter(|ws| !ws.is_empty())
+            .or_else(|| self.index.effective_working_set())
+    }
+
     /// Reads exact logical bytes at `offset` into `buf`, coalescing remote
     /// Range-GETs and verifying per-chunk SHA-256 fail-closed.
     ///
@@ -511,11 +550,49 @@ impl LazyChunkedRootfs {
         self.lazy.read_exact_at(buf, offset)
     }
 
-    /// Spawns parallel background Range-GET workers to warm the leading ext4
-    /// metadata chunks (superblock, group descriptors, inode table, root dir)
-    /// up to `budget_bytes` compressed wire bytes.
+    /// Spawns directed working-set sequential prefetch when a
+    /// [`WorkingSetProfile`] is attached; otherwise falls back to blind
+    /// offset-`0` leading ext4 metadata prefetch up to `budget_bytes`.
     pub fn prefetch_ext4_metadata(&self, budget_bytes: u64) {
-        self.lazy.spawn_eager_prefetch(budget_bytes);
+        if let Some(ws) = self.working_set() {
+            self.lazy.spawn_working_set_prefetch(ws, budget_bytes);
+        } else {
+            self.lazy.spawn_eager_prefetch(budget_bytes);
+        }
+    }
+
+    /// Triggers directed working-set sequential prefetch when a
+    /// [`WorkingSetProfile`] is attached, returning `true` if directed replay
+    /// was used or `false` if it fell back to blind offset-`0` prefetch.
+    #[must_use]
+    pub fn prefetch_working_set(&self, budget_bytes: u64) -> bool {
+        if let Some(ws) = self.working_set() {
+            self.lazy.spawn_working_set_prefetch(ws, budget_bytes);
+            true
+        } else {
+            self.lazy.spawn_eager_prefetch(budget_bytes);
+            false
+        }
+    }
+
+    /// Returns `true` if every chunk overlapping `[offset, offset + len)` is
+    /// already resident in the local sparse cache (or all-zero).
+    #[must_use]
+    pub fn is_range_cached(&self, offset: u64, len: usize) -> bool {
+        self.lazy.is_range_cached(offset, len)
+    }
+
+    /// Returns `true` while any background prefetch worker is actively streaming
+    /// chunks for this rootfs.
+    #[must_use]
+    pub fn is_prefetch_active(&self) -> bool {
+        self.lazy.is_prefetch_active()
+    }
+
+    /// Waits up to `timeout` for active background prefetch workers to finish.
+    #[must_use]
+    pub fn wait_for_prefetch_idle(&self, timeout: Duration) -> bool {
+        self.lazy.wait_for_prefetch_idle(timeout)
     }
 
     /// Returns lock-free Range-GET and local cache hit counters.
@@ -553,11 +630,44 @@ pub struct CheckpointManifest {
     /// before incremental snapshots remain readable.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub memory_layers: Vec<MemoryLayerRef>,
+    /// Optional checkpoint-level working-set prefetch profile (ordered hot
+    /// memory/rootfs chunk indices and packed contiguous CAS blobs) recorded
+    /// during Golden Snapshot publication (Issue #92).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_set: Option<CheckpointWorkingSet>,
     /// Optional runtime compatibility fingerprint (hypervisor/ABI/CPU template/
     /// kernel digest/guest protocol) for safe cross-release scheduling (ADR-012).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_compat: Option<RuntimeCompatFingerprint>,
     pub created_at_unix_ms: u64,
+}
+
+impl CheckpointManifest {
+    /// Returns the effective guest-memory [`WorkingSetProfile`] for this
+    /// checkpoint, checking [`Self::working_set`] first and falling back to
+    /// [`MemoryChunkIndex::working_set`].
+    #[must_use]
+    pub fn effective_memory_working_set(&self) -> Option<&WorkingSetProfile> {
+        self.working_set
+            .as_ref()
+            .and_then(|ws| ws.memory.as_ref())
+            .filter(|ws| !ws.is_empty())
+            .or_else(|| {
+                self.memory_chunk_index
+                    .as_ref()
+                    .and_then(|idx| idx.working_set.as_ref())
+                    .filter(|ws| !ws.is_empty())
+            })
+    }
+
+    /// Returns the checkpoint-level rootfs [`WorkingSetProfile`] override, if present.
+    #[must_use]
+    pub fn effective_rootfs_working_set(&self) -> Option<&WorkingSetProfile> {
+        self.working_set
+            .as_ref()
+            .and_then(|ws| ws.rootfs.as_ref())
+            .filter(|ws| !ws.is_empty())
+    }
 }
 
 /// Returns `(dirty_bytes, logical_bytes)` for a checkpoint's writable disk.
@@ -641,6 +751,9 @@ pub struct LazyMemoryStatsSnapshot {
     pub cache_hits: u64,
     pub zero_chunk_hits: u64,
     pub prefetch_chunks_loaded: u64,
+    pub demand_range_fetches: u64,
+    pub working_set_chunks_loaded: u64,
+    pub working_set_blob_fetches: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -712,6 +825,28 @@ impl Drop for ClaimGuard<'_> {
     }
 }
 
+struct PrefetchWorkerGuard {
+    mem: Arc<LazyChunkedMemory>,
+}
+
+impl Drop for PrefetchWorkerGuard {
+    fn drop(&mut self) {
+        if self
+            .mem
+            .active_prefetch_workers
+            .fetch_sub(1, Ordering::AcqRel)
+            == 1
+        {
+            let _guard = self
+                .mem
+                .prefetch_done_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.mem.prefetch_done_cv.notify_all();
+        }
+    }
+}
+
 struct LazyChunkedMemory {
     logical_bytes: u64,
     chunk_bytes: u32,
@@ -720,6 +855,11 @@ struct LazyChunkedMemory {
     chunk_states: Box<[AtomicU8]>,
     in_flight_lock: Mutex<()>,
     in_flight_cv: Condvar,
+    prefetch_done_lock: Mutex<()>,
+    prefetch_done_cv: Condvar,
+    active_prefetch_workers: AtomicUsize,
+    has_working_set: AtomicBool,
+    started_working_sets: Mutex<BTreeSet<String>>,
     cancel_prefetch: AtomicBool,
     remote: Arc<dyn ArtifactBackend>,
     prefetch_chunks: usize,
@@ -731,6 +871,9 @@ struct LazyChunkedMemory {
     cache_hits: AtomicU64,
     zero_chunk_hits: AtomicU64,
     prefetch_chunks_loaded: AtomicU64,
+    demand_range_fetches: AtomicU64,
+    working_set_chunks_loaded: AtomicU64,
+    working_set_blob_fetches: AtomicU64,
 }
 
 impl fmt::Debug for LazyChunkedMemory {
@@ -791,6 +934,11 @@ impl LazyChunkedMemory {
             chunk_states,
             in_flight_lock: Mutex::new(()),
             in_flight_cv: Condvar::new(),
+            prefetch_done_lock: Mutex::new(()),
+            prefetch_done_cv: Condvar::new(),
+            active_prefetch_workers: AtomicUsize::new(0),
+            has_working_set: AtomicBool::new(false),
+            started_working_sets: Mutex::new(BTreeSet::new()),
             cancel_prefetch: AtomicBool::new(false),
             remote,
             prefetch_chunks,
@@ -802,11 +950,115 @@ impl LazyChunkedMemory {
             cache_hits: AtomicU64::new(0),
             zero_chunk_hits: AtomicU64::new(0),
             prefetch_chunks_loaded: AtomicU64::new(0),
+            demand_range_fetches: AtomicU64::new(0),
+            working_set_chunks_loaded: AtomicU64::new(0),
+            working_set_blob_fetches: AtomicU64::new(0),
         })
     }
 
     fn cancel_background_prefetch(&self) {
         self.cancel_prefetch.store(true, Ordering::Release);
+    }
+
+    fn is_prefetch_active(&self) -> bool {
+        self.active_prefetch_workers.load(Ordering::Acquire) > 0
+    }
+
+    fn wait_for_prefetch_idle(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self
+            .prefetch_done_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while self.active_prefetch_workers.load(Ordering::Acquire) > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (next_guard, _) = self
+                .prefetch_done_cv
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = next_guard;
+        }
+        true
+    }
+
+    fn is_chunk_ready(&self, chunk_idx: usize) -> bool {
+        let Some(chunk) = self.chunks.get(chunk_idx) else {
+            return true;
+        };
+        chunk.blob_len == 0 || self.chunk_states[chunk_idx].load(Ordering::Acquire) == CHUNK_READY
+    }
+
+    fn is_range_cached(&self, offset: u64, len: usize) -> bool {
+        if len == 0 {
+            return true;
+        }
+        let Ok(len_u64) = u64::try_from(len) else {
+            return false;
+        };
+        let Some(end) = offset.checked_add(len_u64) else {
+            return false;
+        };
+        if end > self.logical_bytes {
+            return false;
+        }
+        let chunk_size = u64::from(self.chunk_bytes);
+        let Ok(first_chunk) = usize::try_from(offset / chunk_size) else {
+            return false;
+        };
+        let Ok(last_chunk) = usize::try_from((end - 1) / chunk_size) else {
+            return false;
+        };
+        (first_chunk..=last_chunk).all(|idx| self.is_chunk_ready(idx))
+    }
+
+    fn try_read_cached_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<bool, StorageError> {
+        if !self.is_range_cached(offset, buf.len()) {
+            return Ok(false);
+        }
+        if buf.is_empty() {
+            return Ok(true);
+        }
+        let chunk_size = u64::from(self.chunk_bytes);
+        let len = u64::try_from(buf.len())
+            .map_err(|_| StorageError::Backend("lazy memory read length overflow".into()))?;
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| StorageError::Backend("lazy memory read offset overflow".into()))?;
+        let mut cursor = offset;
+        let mut buf_pos = 0_usize;
+        while cursor < end {
+            let chunk_idx = usize::try_from(cursor / chunk_size)
+                .map_err(|_| StorageError::Backend("lazy memory chunk index overflow".into()))?;
+            let chunk = self.chunks.get(chunk_idx).ok_or_else(|| {
+                StorageError::Backend(format!("lazy memory chunk {chunk_idx} out of bounds"))
+            })?;
+            let chunk_raw_start = (chunk_idx as u64) * chunk_size;
+            let in_chunk_offset = usize::try_from(cursor - chunk_raw_start)
+                .map_err(|_| StorageError::Backend("lazy memory chunk offset overflow".into()))?;
+            let chunk_raw_len = usize::try_from(chunk.raw_len)
+                .map_err(|_| StorageError::Backend("lazy memory chunk length overflow".into()))?;
+            let take = chunk_raw_len
+                .saturating_sub(in_chunk_offset)
+                .min(buf.len() - buf_pos);
+            let dst = &mut buf[buf_pos..buf_pos + take];
+            if chunk.blob_len == 0 {
+                dst.fill(0);
+                self.zero_chunk_hits.fetch_add(1, Ordering::Relaxed);
+            } else {
+                if self.chunk_states[chunk_idx].load(Ordering::Acquire) != CHUNK_READY {
+                    return Ok(false);
+                }
+                self.read_cache_at(cursor, dst)?;
+                self.cache_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            cursor += take as u64;
+            buf_pos += take;
+        }
+        Ok(true)
     }
 
     fn notify_chunk_ready(&self) {
@@ -817,12 +1069,289 @@ impl LazyChunkedMemory {
         self.in_flight_cv.notify_all();
     }
 
+    /// Streams a recorded [`WorkingSetProfile`] into the local sparse chunk
+    /// cache in exact recorded first-access order.
+    ///
+    /// When [`WorkingSetProfile::packed_blob`] is present, downloads the
+    /// contiguous packed working-set CAS blob sequentially (single GET for
+    /// `<= 8 MiB`, or chunk-aligned sequential segments), verifying SHA-256
+    /// fail-closed before committing each chunk. Foreground demand faults are
+    /// NEVER blocked waiting on unrelated chunks in the background stream.
+    fn spawn_working_set_prefetch(
+        self: &Arc<Self>,
+        profile: &WorkingSetProfile,
+        budget_bytes: u64,
+    ) {
+        if budget_bytes == 0 || profile.is_empty() || self.cancel_prefetch.load(Ordering::Acquire) {
+            return;
+        }
+        if profile.chunk_bytes != self.chunk_bytes {
+            self.spawn_eager_prefetch(budget_bytes);
+            return;
+        }
+        let dedup_key = profile.packed_blob.as_ref().map_or_else(
+            || format!("indices:{}", profile.hot_chunk_indices.len()),
+            |packed| format!("packed:{}", packed.blob.digest),
+        );
+        {
+            let mut started = self
+                .started_working_sets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !started.insert(dedup_key) {
+                return;
+            }
+        }
+        self.has_working_set.store(true, Ordering::Release);
+        self.active_prefetch_workers.fetch_add(1, Ordering::AcqRel);
+        let worker_guard = PrefetchWorkerGuard {
+            mem: Arc::clone(self),
+        };
+        let profile = profile.clone();
+        if thread::Builder::new()
+            .name("mabox-ws-pre".to_owned())
+            .spawn(move || {
+                let guard = worker_guard;
+                let mem = &guard.mem;
+                let mut need_index_fallback = true;
+                if let Some(packed) = &profile.packed_blob
+                    && mem.stream_packed_working_set(packed, budget_bytes)
+                {
+                    need_index_fallback = false;
+                }
+                if need_index_fallback && !mem.cancel_prefetch.load(Ordering::Acquire) {
+                    mem.prefetch_ordered_chunk_indices(&profile.hot_chunk_indices, budget_bytes);
+                }
+            })
+            .is_err()
+        {
+            // Spawn failed; closure was dropped by spawn() on Err so PrefetchWorkerGuard::drop ran.
+        }
+    }
+
+    fn decode_working_set_segment(
+        &self,
+        packed: &WorkingSetPackedBlob,
+        segment: &working_set::WorkingSetStreamSegment,
+        wire_bytes: &[u8],
+    ) -> Result<Vec<(usize, Vec<u8>)>, StorageError> {
+        let wire_len = u64::try_from(wire_bytes.len())
+            .map_err(|_| StorageError::Backend("working set range length overflow".into()))?;
+        if wire_len != segment.blob_len {
+            return Err(StorageError::Backend(format!(
+                "working set range fetch returned {wire_len} bytes, expected {}",
+                segment.blob_len
+            )));
+        }
+        if segment.covers_full_blob {
+            let actual_blob_digest = Digest::from_bytes(wire_bytes);
+            if actual_blob_digest != packed.blob.digest {
+                return Err(StorageError::CorruptBlob {
+                    expected: packed.blob.digest.clone(),
+                    actual: actual_blob_digest,
+                });
+            }
+        }
+        let mut decompressor: Option<zstd::bulk::Decompressor<'static>> = None;
+        let mut decoded = Vec::with_capacity(segment.entry_indices.len());
+        for &entry_idx in &segment.entry_indices {
+            let entry = &packed.entries[entry_idx];
+            let ci = usize::try_from(entry.chunk_index)
+                .map_err(|_| StorageError::Backend("working set chunk index overflow".into()))?;
+            if ci >= self.chunks.len() {
+                return Err(StorageError::Backend(format!(
+                    "working set chunk index {ci} out of bounds"
+                )));
+            }
+            if let Some(expected_sha) = &self.chunks[ci].raw_sha256
+                && *expected_sha != entry.raw_sha256
+            {
+                return Err(StorageError::CorruptBlob {
+                    expected: expected_sha.clone(),
+                    actual: entry.raw_sha256.clone(),
+                });
+            }
+            let rel_start =
+                usize::try_from(entry.blob_offset - segment.blob_offset).map_err(|_| {
+                    StorageError::Backend("working set relative offset overflow".into())
+                })?;
+            let blob_len = usize::try_from(entry.blob_len)
+                .map_err(|_| StorageError::Backend("working set blob length overflow".into()))?;
+            let slice = wire_bytes
+                .get(rel_start..rel_start + blob_len)
+                .ok_or_else(|| {
+                    StorageError::Backend(format!(
+                        "working set segment missing slice for chunk {ci}"
+                    ))
+                })?;
+            let raw =
+                working_set::decode_and_verify_working_set_entry(entry, slice, &mut decompressor)?;
+            decoded.push((ci, raw));
+        }
+        Ok(decoded)
+    }
+
+    fn stream_packed_working_set(&self, packed: &WorkingSetPackedBlob, budget_bytes: u64) -> bool {
+        let segments = working_set::plan_working_set_stream_segments(packed, budget_bytes);
+        if segments.is_empty() {
+            return false;
+        }
+        let chunk_size = u64::from(self.chunk_bytes);
+        for segment in segments {
+            if self.cancel_prefetch.load(Ordering::Acquire) {
+                return true;
+            }
+            // Skip segment if every chunk inside it is already cached locally.
+            let any_unfetched = segment.entry_indices.iter().any(|&entry_idx| {
+                let Some(entry) = packed.entries.get(entry_idx) else {
+                    return false;
+                };
+                let Ok(ci) = usize::try_from(entry.chunk_index) else {
+                    return false;
+                };
+                ci < self.chunks.len()
+                    && self.chunks[ci].blob_len > 0
+                    && self.chunk_states[ci].load(Ordering::Acquire) == CHUNK_UNFETCHED
+            });
+            if !any_unfetched {
+                continue;
+            }
+            let mut decoded_batch: Vec<(usize, Vec<u8>)> =
+                Vec::with_capacity(segment.entry_indices.len());
+            let fetch_res = self.remote.fetch_blob_range_verified(
+                &packed.blob.digest,
+                segment.blob_offset,
+                segment.blob_len,
+                &mut |wire_bytes| {
+                    decoded_batch =
+                        self.decode_working_set_segment(packed, &segment, wire_bytes)?;
+                    Ok(())
+                },
+            );
+            if fetch_res.is_err() {
+                return false;
+            }
+            self.remote_range_fetches.fetch_add(1, Ordering::Relaxed);
+            self.working_set_blob_fetches
+                .fetch_add(1, Ordering::Relaxed);
+            self.remote_bytes_fetched
+                .fetch_add(segment.blob_len, Ordering::Relaxed);
+
+            // Commit each verified chunk in exact recorded first-access order
+            // without holding CHUNK_IN_FLIGHT across network I/O so foreground
+            // demand faults strictly preempt background streaming.
+            for (ci, raw) in decoded_batch {
+                if self.cancel_prefetch.load(Ordering::Acquire) {
+                    return true;
+                }
+                if self.chunk_states[ci]
+                    .compare_exchange(
+                        CHUNK_UNFETCHED,
+                        CHUNK_IN_FLIGHT,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_err()
+                {
+                    continue;
+                }
+                let claimed_one = [ci];
+                let mut claim_guard = ClaimGuard {
+                    states: &self.chunk_states,
+                    in_flight_lock: &self.in_flight_lock,
+                    in_flight_cv: &self.in_flight_cv,
+                    claimed: &claimed_one,
+                    committed_count: 0,
+                };
+                let chunk_raw_offset = (ci as u64) * chunk_size;
+                if self.write_cache_at(chunk_raw_offset, &raw).is_ok() {
+                    self.chunk_states[ci].store(CHUNK_READY, Ordering::Release);
+                    claim_guard.committed_count = 1;
+                    self.notify_chunk_ready();
+                    self.prefetch_chunks_loaded.fetch_add(1, Ordering::Relaxed);
+                    self.working_set_chunks_loaded
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        true
+    }
+
+    fn prefetch_ordered_chunk_indices(&self, hot_chunk_indices: &[u32], budget_bytes: u64) {
+        let mut total_bytes = 0_u64;
+        let mut cursor = 0_usize;
+        while cursor < hot_chunk_indices.len() && !self.cancel_prefetch.load(Ordering::Acquire) {
+            let mut claimed = Vec::new();
+            let mut batch_offset = 0_u64;
+            let mut prev_end = 0_u64;
+
+            while cursor < hot_chunk_indices.len() {
+                let Ok(idx) = usize::try_from(hot_chunk_indices[cursor]) else {
+                    cursor += 1;
+                    continue;
+                };
+                cursor += 1;
+                let Some(chunk) = self.chunks.get(idx) else {
+                    continue;
+                };
+                if chunk.blob_len == 0 {
+                    continue;
+                }
+                let len = u64::from(chunk.blob_len);
+                if total_bytes > 0 && total_bytes.saturating_add(len) > budget_bytes {
+                    cursor = hot_chunk_indices.len();
+                    break;
+                }
+                if !claimed.is_empty()
+                    && (chunk.blob_offset != prev_end
+                        || (prev_end - batch_offset).saturating_add(len)
+                            > EAGER_PREFETCH_STRIPE_BYTES)
+                {
+                    cursor -= 1;
+                    break;
+                }
+                if self.chunk_states[idx]
+                    .compare_exchange(
+                        CHUNK_UNFETCHED,
+                        CHUNK_IN_FLIGHT,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_err()
+                {
+                    if !claimed.is_empty() {
+                        break;
+                    }
+                    continue;
+                }
+                if claimed.is_empty() {
+                    batch_offset = chunk.blob_offset;
+                }
+                prev_end = chunk.blob_offset + len;
+                total_bytes = total_bytes.saturating_add(len);
+                claimed.push(idx);
+            }
+
+            if !claimed.is_empty() {
+                let batch_len = prev_end - batch_offset;
+                let count = claimed.len() as u64;
+                if self
+                    .fetch_and_commit_background_batch(&claimed, batch_offset, batch_len)
+                    .is_ok()
+                {
+                    self.working_set_chunks_loaded
+                        .fetch_add(count, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
     fn spawn_eager_prefetch(self: &Arc<Self>, budget_bytes: u64) {
         if budget_bytes == 0 || self.cancel_prefetch.load(Ordering::Acquire) {
             return;
         }
         // Partition non-zero chunks (up to `budget_bytes` compressed wire bytes)
-        // into contiguous ~2 MiB stripes so 4 parallel workers stream hot RAM
+        // into contiguous ~2 MiB stripes so parallel workers stream hot RAM
         // from GCS/S3 while Firecracker restores and boots.
         let mut stripes: Vec<Vec<usize>> = Vec::new();
         let mut current: Vec<usize> = Vec::new();
@@ -861,12 +1390,17 @@ impl LazyChunkedMemory {
         let stripes = Arc::new(stripes);
         let next_stripe = Arc::new(AtomicUsize::new(0));
         for worker_id in 0..worker_count {
-            let mem = Arc::clone(self);
+            self.active_prefetch_workers.fetch_add(1, Ordering::AcqRel);
+            let worker_guard = PrefetchWorkerGuard {
+                mem: Arc::clone(self),
+            };
             let stripes = Arc::clone(&stripes);
             let next_stripe = Arc::clone(&next_stripe);
             let _ = thread::Builder::new()
                 .name(format!("mabox-lazy-pre-{worker_id}"))
                 .spawn(move || {
+                    let guard = worker_guard;
+                    let mem = &guard.mem;
                     while !mem.cancel_prefetch.load(Ordering::Acquire) {
                         let stripe_idx = next_stripe.fetch_add(1, Ordering::AcqRel);
                         let Some(stripe) = stripes.get(stripe_idx) else {
@@ -988,6 +1522,9 @@ impl LazyChunkedMemory {
             cache_hits: self.cache_hits.load(Ordering::Relaxed),
             zero_chunk_hits: self.zero_chunk_hits.load(Ordering::Relaxed),
             prefetch_chunks_loaded: self.prefetch_chunks_loaded.load(Ordering::Relaxed),
+            demand_range_fetches: self.demand_range_fetches.load(Ordering::Relaxed),
+            working_set_chunks_loaded: self.working_set_chunks_loaded.load(Ordering::Relaxed),
+            working_set_blob_fetches: self.working_set_blob_fetches.load(Ordering::Relaxed),
         }
     }
 
@@ -1118,10 +1655,22 @@ impl LazyChunkedMemory {
             }
 
             let primary = &self.chunks[chunk_idx];
-            let mut claimed = Vec::with_capacity(1 + self.prefetch_chunks);
+            // When a directed working-set profile is active, avoid blind
+            // sequential look-ahead across cold neighboring chunks while the
+            // contiguous working-set stream is still warming the cache.
+            let lookahead_chunks = if self.has_working_set.load(Ordering::Acquire) {
+                if self.is_prefetch_active() {
+                    0
+                } else {
+                    self.prefetch_chunks.min(2)
+                }
+            } else {
+                self.prefetch_chunks
+            };
+            let mut claimed = Vec::with_capacity(1 + lookahead_chunks);
             claimed.push(chunk_idx);
             let mut prev_end = primary.blob_offset + u64::from(primary.blob_len);
-            for offset_idx in 1..=self.prefetch_chunks {
+            for offset_idx in 1..=lookahead_chunks {
                 let next_idx = chunk_idx + offset_idx;
                 let Some(next_chunk) = self.chunks.get(next_idx) else {
                     break;
@@ -1202,6 +1751,7 @@ impl LazyChunkedMemory {
             },
         )?;
         self.remote_range_fetches.fetch_add(1, Ordering::Relaxed);
+        self.demand_range_fetches.fetch_add(1, Ordering::Relaxed);
         self.remote_bytes_fetched
             .fetch_add(batch_len, Ordering::Relaxed);
 
@@ -1376,6 +1926,37 @@ impl BaseMemorySource {
             Self::LazyRemote(lazy) => lazy.read_exact_at(buf, offset),
         }
     }
+
+    fn is_range_cached(&self, offset: u64, len: usize) -> bool {
+        match self {
+            Self::Local(_) => true,
+            Self::LazyRemote(lazy) => lazy.is_range_cached(offset, len),
+        }
+    }
+
+    fn try_read_cached_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<bool, StorageError> {
+        match self {
+            Self::Local(file) => {
+                file.read_exact_at(buf, offset)?;
+                Ok(true)
+            }
+            Self::LazyRemote(lazy) => lazy.try_read_cached_exact_at(buf, offset),
+        }
+    }
+
+    fn is_prefetch_active(&self) -> bool {
+        match self {
+            Self::Local(_) => false,
+            Self::LazyRemote(lazy) => lazy.is_prefetch_active(),
+        }
+    }
+
+    fn wait_for_prefetch_idle(&self, timeout: Duration) -> bool {
+        match self {
+            Self::Local(_) => true,
+            Self::LazyRemote(lazy) => lazy.wait_for_prefetch_idle(timeout),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1399,6 +1980,7 @@ pub struct MemorySnapshotView {
     base_source: BaseMemorySource,
     layer_files: Arc<[SnapshotFile]>,
     extents: Arc<[MemoryExtent]>,
+    working_set: Option<WorkingSetProfile>,
 }
 
 impl MemorySnapshotView {
@@ -1425,6 +2007,156 @@ impl MemorySnapshotView {
     #[must_use]
     pub fn is_lazy_remote(&self) -> bool {
         matches!(self.base_source, BaseMemorySource::LazyRemote(_))
+    }
+
+    /// Returns the effective guest-memory [`WorkingSetProfile`] attached to this
+    /// checkpoint, if present.
+    #[must_use]
+    pub fn working_set(&self) -> Option<&WorkingSetProfile> {
+        self.working_set.as_ref()
+    }
+
+    /// Returns `true` if reading `[offset, offset + len)` can be satisfied
+    /// locally without blocking on a remote Range-GET.
+    #[must_use]
+    pub fn is_range_cached(&self, offset: u64, len: usize) -> bool {
+        let Ok(len_u64) = u64::try_from(len) else {
+            return false;
+        };
+        let Some(end) = offset.checked_add(len_u64) else {
+            return false;
+        };
+        if end > self.logical_bytes {
+            return false;
+        }
+        if len == 0 {
+            return true;
+        }
+        let mut idx = self
+            .extents
+            .partition_point(|extent| extent.logical_end <= offset);
+        let mut cursor = offset;
+        while cursor < end {
+            if let Some(extent) = self.extents.get(idx)
+                && extent.logical_start < end
+            {
+                if cursor < extent.logical_start {
+                    let gap_len = usize::try_from(extent.logical_start - cursor).unwrap_or(0);
+                    if !self.base_source.is_range_cached(cursor, gap_len) {
+                        return false;
+                    }
+                    cursor = extent.logical_start;
+                } else {
+                    let take_len = (extent.logical_end - cursor).min(end - cursor);
+                    cursor += take_len;
+                    if cursor == extent.logical_end {
+                        idx += 1;
+                    }
+                }
+            } else {
+                let rem = usize::try_from(end - cursor).unwrap_or(0);
+                return self.base_source.is_range_cached(cursor, rem);
+            }
+        }
+        true
+    }
+
+    /// Attempts a non-blocking read of `[offset, offset + buf.len())` from
+    /// locally cached chunks only. Returns `Ok(None)` immediately if any
+    /// required base chunk is not yet locally cached.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] on out-of-bounds offset or local file read I/O error.
+    pub fn try_read_cached_at(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<Option<MemoryReadKind>, StorageError> {
+        let len = u64::try_from(buf.len())
+            .map_err(|_| StorageError::Backend("memory read length overflow".into()))?;
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| StorageError::Backend("memory read offset overflow".into()))?;
+        if end > self.logical_bytes {
+            return Err(StorageError::Backend(format!(
+                "memory read [{offset}..{end}) exceeds logical memory length {}",
+                self.logical_bytes
+            )));
+        }
+        if buf.is_empty() {
+            return Ok(Some(MemoryReadKind::Zero));
+        }
+        if !self.is_range_cached(offset, buf.len()) {
+            return Ok(None);
+        }
+
+        let mut idx = self
+            .extents
+            .partition_point(|extent| extent.logical_end <= offset);
+        let mut cursor = offset;
+        let mut buf_pos = 0_usize;
+
+        while cursor < end {
+            if let Some(extent) = self.extents.get(idx)
+                && extent.logical_start < end
+            {
+                if cursor < extent.logical_start {
+                    let gap_len = extent.logical_start - cursor;
+                    let count = usize::try_from(gap_len).map_err(|_| {
+                        StorageError::Backend("memory read slice exceeds usize".into())
+                    })?;
+                    if !self
+                        .base_source
+                        .try_read_cached_exact_at(&mut buf[buf_pos..buf_pos + count], cursor)?
+                    {
+                        return Ok(None);
+                    }
+                    cursor += gap_len;
+                    buf_pos += count;
+                } else {
+                    let take_len = (extent.logical_end - cursor).min(end - cursor);
+                    let count = usize::try_from(take_len).map_err(|_| {
+                        StorageError::Backend("memory read slice exceeds usize".into())
+                    })?;
+                    let file_offset = extent.file_offset + (cursor - extent.logical_start);
+                    self.layer_files[extent.file_idx]
+                        .read_exact_at(&mut buf[buf_pos..buf_pos + count], file_offset)?;
+                    cursor += take_len;
+                    buf_pos += count;
+                    if cursor == extent.logical_end {
+                        idx += 1;
+                    }
+                }
+            } else {
+                if !self
+                    .base_source
+                    .try_read_cached_exact_at(&mut buf[buf_pos..], cursor)?
+                {
+                    return Ok(None);
+                }
+                break;
+            }
+        }
+
+        if is_all_zero(buf) {
+            Ok(Some(MemoryReadKind::Zero))
+        } else {
+            Ok(Some(MemoryReadKind::Data))
+        }
+    }
+
+    /// Returns `true` while background remote prefetch workers are actively
+    /// streaming chunks for this snapshot view.
+    #[must_use]
+    pub fn is_prefetch_active(&self) -> bool {
+        self.base_source.is_prefetch_active()
+    }
+
+    /// Waits up to `timeout` for background remote prefetch workers to finish.
+    #[must_use]
+    pub fn wait_for_prefetch_idle(&self, timeout: Duration) -> bool {
+        self.base_source.wait_for_prefetch_idle(timeout)
     }
 
     /// Returns a lock-free snapshot of lazy remote range-fetch telemetry.
@@ -4821,7 +5553,14 @@ impl<S: ObjectStore> ArtifactBackend for ObjectArtifactBackend<S> {
         let temporary = temporary_file("rootfs-chunk-index")?;
         let encoded = serde_json::to_vec(index).map_err(StorageError::Json)?;
         fs::write(&temporary, encoded).map_err(StorageError::Io)?;
-        let result = self.store.put_if_absent(&key, &temporary).map(|_| ());
+        // Monotonic sidecar enrichment: attaching a `working_set` replaces the
+        // bare sidecar via `put`, while a bare publish uses `put_if_absent` so
+        // it never clobbers an already-published `working_set`.
+        let result = if index.effective_working_set().is_some() {
+            self.store.put(&key, &temporary).map(|_| ())
+        } else {
+            self.store.put_if_absent(&key, &temporary).map(|_| ())
+        };
         let _ = fs::remove_file(temporary);
         result
     }
@@ -4895,7 +5634,11 @@ fn validate_rootfs_chunk_index(index: &RootfsChunkIndex) -> Result<(), StorageEr
             "rootfs chunk index logical_bytes must be non-zero".into(),
         ));
     }
-    validate_memory_chunk_index(&index.chunk_index, index.logical_bytes)
+    validate_memory_chunk_index(&index.chunk_index, index.logical_bytes)?;
+    if let Some(ws) = &index.working_set {
+        validate_working_set_profile(ws, &index.chunk_index)?;
+    }
+    Ok(())
 }
 
 fn blob_key(digest: &Digest) -> String {
@@ -4995,7 +5738,7 @@ pub struct LayerStore {
     rootfs_chunk_min_bytes: u64,
     memory_chunk_bytes: u32,
     remote_prefetch_chunks: usize,
-    remote_eager_prefetch_mib: usize,
+    remote_eager_prefetch_mib: Option<usize>,
     remote: Option<Arc<dyn ArtifactBackend>>,
     clone_backend: Arc<dyn WritableCloneBackend>,
     clone_stats: Arc<DiskCloneStats>,
@@ -5035,6 +5778,9 @@ pub struct LayerStore {
     /// the in-memory `FrequencySketch` is cold).
     template_protected_digests: Arc<Mutex<BTreeSet<Digest>>>,
     default_runtime_compat: Option<RuntimeCompatFingerprint>,
+    /// Optional unified host `NVMe` cache budget shared across `LayerStore` and
+    /// `mabox-vfs` (`TenantReadCache`) (Issue #85).
+    nvme_budget: Option<Arc<SharedNvmeCacheBudget>>,
 }
 
 /// Summary of a node-local template artifact pre-warm operation.
@@ -5161,7 +5907,7 @@ impl LayerStore {
             rootfs_chunk_min_bytes: DEFAULT_ROOTFS_CHUNK_MIN_BYTES,
             memory_chunk_bytes: DEFAULT_MEMORY_CHUNK_BYTES,
             remote_prefetch_chunks: DEFAULT_REMOTE_PREFETCH_CHUNKS,
-            remote_eager_prefetch_mib: 0,
+            remote_eager_prefetch_mib: None,
             remote: None,
             clone_backend: Arc::new(ReflinkWritableCloneBackend::with_cross_fs_cache_dir(
                 cross_fs_cache,
@@ -5180,6 +5926,7 @@ impl LayerStore {
             upload_pinned_digests: Arc::new(Mutex::new(BTreeMap::new())),
             template_protected_digests: Arc::new(Mutex::new(template_protected)),
             default_runtime_compat: None,
+            nvme_budget: None,
         }
     }
 
@@ -5230,7 +5977,7 @@ impl LayerStore {
             rootfs_chunk_min_bytes: DEFAULT_ROOTFS_CHUNK_MIN_BYTES,
             memory_chunk_bytes: DEFAULT_MEMORY_CHUNK_BYTES,
             remote_prefetch_chunks: DEFAULT_REMOTE_PREFETCH_CHUNKS,
-            remote_eager_prefetch_mib: 0,
+            remote_eager_prefetch_mib: None,
             remote: Some(remote),
             clone_backend: Arc::new(ReflinkWritableCloneBackend::with_cross_fs_cache_dir(
                 cross_fs_cache,
@@ -5249,7 +5996,32 @@ impl LayerStore {
             upload_pinned_digests: Arc::new(Mutex::new(BTreeMap::new())),
             template_protected_digests: Arc::new(Mutex::new(template_protected)),
             default_runtime_compat: None,
+            nvme_budget: None,
         }
+    }
+
+    /// Attaches a unified host `NVMe` cache budget shared across `LayerStore` and
+    /// `mabox-vfs` (`TenantReadCache`) so idle domains never strand `NVMe`
+    /// capacity while enforcing a single host-wide capacity ceiling (Issue #85).
+    #[must_use]
+    pub fn with_shared_nvme_budget(mut self, budget: Arc<SharedNvmeCacheBudget>) -> Self {
+        let mut reclaimer_store = self.clone();
+        reclaimer_store.nvme_budget = None;
+        budget.register_reclaimer(
+            NvmeCacheDomain::LayerStore,
+            Arc::new(move |reclaim_bytes| {
+                Some(reclaimer_store.evict_cache_bytes_for_budget(reclaim_bytes, &[]))
+            }),
+        );
+        budget.set_usage_only(NvmeCacheDomain::LayerStore, self.cached_nvme_bytes());
+        self.nvme_budget = Some(budget);
+        self
+    }
+
+    /// Returns the attached unified host `NVMe` cache budget, if configured.
+    #[must_use]
+    pub fn shared_nvme_budget(&self) -> Option<Arc<SharedNvmeCacheBudget>> {
+        self.nvme_budget.clone()
     }
 
     /// Configures a custom [`WritableCloneBackend`] for materializing private
@@ -5301,10 +6073,13 @@ impl LayerStore {
 
     /// Configures the compressed wire budget (in MiB) eagerly pre-warmed by
     /// parallel background Range-GET workers when opening a cold remote lazy
-    /// memory view. `0` disables background prefetch (pure on-demand).
+    /// memory view. `0` explicitly disables all background prefetch (pure
+    /// on-demand, including directed working-set replay). When unset, blind
+    /// offset-0 prefetch stays off while snapshots carrying a recorded
+    /// [`WorkingSetProfile`] automatically stream their bounded working set.
     #[must_use]
     pub fn with_remote_eager_prefetch_mib(mut self, mib: usize) -> Self {
-        self.remote_eager_prefetch_mib = mib;
+        self.remote_eager_prefetch_mib = Some(mib);
         self
     }
 
@@ -5460,6 +6235,7 @@ impl LayerStore {
             rootfs_digest: rootfs_digest.clone(),
             logical_bytes: base.bytes,
             chunk_index,
+            working_set: None,
         };
         remote.publish_rootfs_chunk_index(&rootfs_index)?;
         let encoded = serde_json::to_vec(&rootfs_index).map_err(StorageError::Json)?;
@@ -5488,6 +6264,23 @@ impl LayerStore {
         &self,
         rootfs_digest: &Digest,
     ) -> Result<Option<LazyChunkedRootfs>, StorageError> {
+        self.open_lazy_rootfs_with_working_set(rootfs_digest, None)
+    }
+
+    /// Opens a node-wide shared [`LazyChunkedRootfs`] for `rootfs_digest`,
+    /// applying an optional checkpoint-level [`WorkingSetProfile`] override (or
+    /// falling back to the [`RootfsChunkIndex`]'s attached working set, or
+    /// blind offset-`0` ext4 metadata prefetch when none is present).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if fetching or validating the chunk index,
+    /// validating the working set, or initializing the local sparse cache fails.
+    pub fn open_lazy_rootfs_with_working_set(
+        &self,
+        rootfs_digest: &Digest,
+        working_set_override: Option<&WorkingSetProfile>,
+    ) -> Result<Option<LazyChunkedRootfs>, StorageError> {
         let Some(remote) = &self.remote else {
             return Ok(None);
         };
@@ -5511,15 +6304,585 @@ impl LayerStore {
             let _ = write_atomic(&local_index_path, &encoded);
             fetched
         };
+        let validated_override = match working_set_override.filter(|ws| !ws.is_empty()) {
+            Some(ws) if validate_working_set_profile(ws, &index.chunk_index).is_ok() => {
+                Some(ws.clone())
+            }
+            _ => None,
+        };
+        let active_ws = validated_override
+            .as_ref()
+            .or_else(|| index.effective_working_set());
+        let eager_budget = active_ws.map_or(DEFAULT_ROOTFS_EAGER_PREFETCH_BYTES, |ws| {
+            DEFAULT_ROOTFS_EAGER_PREFETCH_BYTES.max(ws.packed_wire_bytes())
+        });
         let lazy = self.open_or_create_lazy_chunked_with_tuning(
             index.logical_bytes,
             &index.chunk_index,
             remote,
             self.remote_prefetch_chunks
                 .clamp(1, DEFAULT_ROOTFS_REMOTE_PREFETCH_CHUNKS),
-            DEFAULT_ROOTFS_EAGER_PREFETCH_BYTES,
+            eager_budget,
+            active_ws,
         )?;
-        Ok(Some(LazyChunkedRootfs { index, lazy }))
+        Ok(Some(LazyChunkedRootfs {
+            index,
+            lazy,
+            working_set_override: validated_override,
+        }))
+    }
+
+    /// Packs recorded hot chunk indices from an existing [`MemoryChunkIndex`]
+    /// into a single contiguous CAS blob (`WorkingSetPackedBlob`) in exact
+    /// first-access order without re-compressing already-encoded chunks.
+    ///
+    /// All-zero chunks (`blob_len == 0`) are skipped from the packed wire blob
+    /// (since zero chunks resolve locally at zero wire cost) while remaining
+    /// valid in `hot_chunk_indices`. The packed blob's SHA-256 is computed and
+    /// committed atomically to local CAS.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if `chunk_index` is invalid, its backing
+    /// `chunked_blob` cannot be verified/resolved, or staging/CAS I/O fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn pack_working_set_from_chunk_index(
+        &self,
+        chunk_index: &MemoryChunkIndex,
+        hot_chunk_indices: &[u32],
+        hot_page_offsets: &[u64],
+        max_working_set_bytes: u64,
+    ) -> Result<WorkingSetProfile, StorageError> {
+        self.ensure_layout()?;
+        let logical_bytes = chunk_index
+            .chunks
+            .iter()
+            .fold(0_u64, |acc, c| acc.saturating_add(u64::from(c.raw_len)));
+        validate_memory_chunk_index(chunk_index, logical_bytes)?;
+        let chunk_bytes = chunk_index.chunk_bytes;
+        let max_chunks = usize::try_from(max_working_set_bytes.div_ceil(u64::from(chunk_bytes)))
+            .unwrap_or(usize::MAX);
+        let max_pages = usize::try_from(max_working_set_bytes.div_ceil(4096)).unwrap_or(usize::MAX);
+
+        let ordered_chunks: Vec<u32> = dedup_preserve_order_u32(hot_chunk_indices, max_chunks)
+            .into_iter()
+            .filter(|&ci| usize::try_from(ci).is_ok_and(|idx| idx < chunk_index.chunks.len()))
+            .collect();
+        let ordered_pages: Vec<u64> = dedup_preserve_order_u64(hot_page_offsets, max_pages)
+            .into_iter()
+            .filter(|&off| off < logical_bytes)
+            .collect();
+
+        if ordered_chunks.is_empty() {
+            return Ok(WorkingSetProfile {
+                schema_version: WORKING_SET_SCHEMA_VERSION,
+                chunk_bytes,
+                hot_chunk_indices: Vec::new(),
+                hot_page_offsets: ordered_pages,
+                packed_blob: None,
+            });
+        }
+
+        let (verified_chunked, chunked_path) =
+            self.verify_and_resolve_unlocked(&chunk_index.chunked_blob.digest)?;
+        if verified_chunked.bytes != chunk_index.chunked_blob.bytes {
+            return Err(StorageError::Backend(format!(
+                "verified chunked blob size {} does not match chunk index size {}",
+                verified_chunked.bytes, chunk_index.chunked_blob.bytes
+            )));
+        }
+        let chunked_file = SnapshotFile::open(&chunked_path)?;
+        let temp_packed = self.temp_path("working-set-pack")?;
+
+        let packed_result = (|| -> Result<Option<WorkingSetPackedBlob>, StorageError> {
+            let mut output = File::create(&temp_packed).map_err(StorageError::Io)?;
+            let mut hasher = Sha256::new();
+            let mut blob_offset = 0_u64;
+            let mut total_raw_bytes = 0_u64;
+            let mut entries = Vec::with_capacity(ordered_chunks.len());
+            let mut scratch = Vec::new();
+
+            for &ci in &ordered_chunks {
+                let idx = usize::try_from(ci).map_err(|_| {
+                    StorageError::Backend("working set chunk index overflow".into())
+                })?;
+                let chunk = &chunk_index.chunks[idx];
+                if chunk.blob_len == 0 {
+                    continue;
+                }
+                let raw_sha256 = chunk.raw_sha256.clone().ok_or_else(|| {
+                    StorageError::Backend(format!("non-zero backing chunk {ci} missing raw_sha256"))
+                })?;
+                let blob_len_usize = usize::try_from(chunk.blob_len).map_err(|_| {
+                    StorageError::Backend("working set chunk blob_len overflow".into())
+                })?;
+                scratch.resize(blob_len_usize, 0);
+                chunked_file.read_exact_at(&mut scratch[..blob_len_usize], chunk.blob_offset)?;
+                output
+                    .write_all(&scratch[..blob_len_usize])
+                    .map_err(StorageError::Io)?;
+                hasher.update(&scratch[..blob_len_usize]);
+
+                entries.push(WorkingSetChunkEntry {
+                    chunk_index: ci,
+                    blob_offset,
+                    blob_len: chunk.blob_len,
+                    raw_len: chunk.raw_len,
+                    compressed: chunk.compressed,
+                    raw_sha256,
+                });
+                blob_offset = blob_offset
+                    .checked_add(u64::from(chunk.blob_len))
+                    .ok_or_else(|| {
+                        StorageError::Backend("working set packed blob offset overflow".into())
+                    })?;
+                total_raw_bytes = total_raw_bytes
+                    .checked_add(u64::from(chunk.raw_len))
+                    .ok_or_else(|| {
+                        StorageError::Backend("working set total_raw_bytes overflow".into())
+                    })?;
+            }
+
+            if entries.is_empty() {
+                drop(output);
+                let _ = fs::remove_file(&temp_packed);
+                return Ok(None);
+            }
+
+            output.flush().map_err(StorageError::Io)?;
+            if self.remote.is_none() {
+                output.sync_all().map_err(StorageError::Io)?;
+            }
+            drop(output);
+
+            let digest = Digest(hex_encode(&hasher.finalize()));
+            let object = self.object_path(&digest);
+            Self::commit_object(&temp_packed, &object)?;
+            self.promote_hot_without_eviction(&digest)?;
+            self.record_verified(&digest, &object, blob_offset);
+            Ok(Some(WorkingSetPackedBlob {
+                blob: BlobRef {
+                    digest,
+                    bytes: blob_offset,
+                },
+                total_raw_bytes,
+                entries,
+            }))
+        })();
+        if packed_result.is_err() {
+            let _ = fs::remove_file(&temp_packed);
+        }
+        let packed_blob = packed_result?;
+        let profile = WorkingSetProfile {
+            schema_version: WORKING_SET_SCHEMA_VERSION,
+            chunk_bytes,
+            hot_chunk_indices: ordered_chunks,
+            hot_page_offsets: ordered_pages,
+            packed_blob,
+        };
+        validate_working_set_profile(&profile, chunk_index)?;
+        Ok(profile)
+    }
+
+    /// Packs recorded hot chunks directly from a raw local memory or rootfs
+    /// image file into a contiguous zstd-compressed CAS blob
+    /// ([`WorkingSetPackedBlob`]) in exact first-access order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if `chunk_bytes == 0`, reading `raw_path`
+    /// fails, compression fails, or committing to CAS fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn pack_working_set_from_raw_file(
+        &self,
+        raw_path: &Path,
+        logical_bytes: u64,
+        chunk_bytes: u32,
+        hot_chunk_indices: &[u32],
+        hot_page_offsets: &[u64],
+        max_working_set_bytes: u64,
+    ) -> Result<WorkingSetProfile, StorageError> {
+        self.ensure_layout()?;
+        if chunk_bytes == 0 {
+            return Err(StorageError::Backend(
+                "working set chunk_bytes must be non-zero".into(),
+            ));
+        }
+        let chunk_size_u64 = u64::from(chunk_bytes);
+        let chunk_count = logical_bytes.div_ceil(chunk_size_u64);
+        let max_chunks =
+            usize::try_from(max_working_set_bytes.div_ceil(chunk_size_u64)).unwrap_or(usize::MAX);
+        let max_pages = usize::try_from(max_working_set_bytes.div_ceil(4096)).unwrap_or(usize::MAX);
+
+        let ordered_chunks: Vec<u32> = dedup_preserve_order_u32(hot_chunk_indices, max_chunks)
+            .into_iter()
+            .filter(|&ci| u64::from(ci) < chunk_count)
+            .collect();
+        let ordered_pages: Vec<u64> = dedup_preserve_order_u64(hot_page_offsets, max_pages)
+            .into_iter()
+            .filter(|&off| off < logical_bytes)
+            .collect();
+
+        if ordered_chunks.is_empty() {
+            return Ok(WorkingSetProfile {
+                schema_version: WORKING_SET_SCHEMA_VERSION,
+                chunk_bytes,
+                hot_chunk_indices: Vec::new(),
+                hot_page_offsets: ordered_pages,
+                packed_blob: None,
+            });
+        }
+
+        let level = self
+            .remote
+            .as_ref()
+            .map_or(DEFAULT_COMPRESSION_LEVEL, |remote| {
+                remote.precompressed_level()
+            });
+        let raw_file = SnapshotFile::open(raw_path)?;
+        let temp_packed = self.temp_path("working-set-raw-pack")?;
+
+        let packed_result = (|| -> Result<Option<WorkingSetPackedBlob>, StorageError> {
+            let mut output = File::create(&temp_packed).map_err(StorageError::Io)?;
+            let mut compressor = zstd::bulk::Compressor::new(level)
+                .map_err(|err| StorageError::Backend(err.to_string()))?;
+            let chunk_size = usize::try_from(chunk_bytes).map_err(|_| {
+                StorageError::Backend("working set chunk_bytes exceeds usize".into())
+            })?;
+            let mut buf = vec![0_u8; chunk_size];
+            let mut hasher = Sha256::new();
+            let mut blob_offset = 0_u64;
+            let mut total_raw_bytes = 0_u64;
+            let mut entries = Vec::with_capacity(ordered_chunks.len());
+
+            for &ci in &ordered_chunks {
+                let offset = u64::from(ci).checked_mul(chunk_size_u64).ok_or_else(|| {
+                    StorageError::Backend("working set chunk logical offset overflow".into())
+                })?;
+                if offset >= logical_bytes {
+                    continue;
+                }
+                let raw_len =
+                    u32::try_from((logical_bytes - offset).min(chunk_size_u64)).map_err(|_| {
+                        StorageError::Backend("working set chunk raw_len overflow".into())
+                    })?;
+                let raw_len_usize = usize::try_from(raw_len).map_err(|_| {
+                    StorageError::Backend("working set chunk raw_len overflow".into())
+                })?;
+                let slice = &mut buf[..raw_len_usize];
+                raw_file.read_exact_at(slice, offset)?;
+                let chunk = write_seekable_memory_chunk(
+                    slice,
+                    raw_len,
+                    &mut blob_offset,
+                    &mut compressor,
+                    &mut output,
+                    &mut hasher,
+                )?;
+                if chunk.blob_len == 0 {
+                    continue;
+                }
+                let raw_sha256 = chunk.raw_sha256.ok_or_else(|| {
+                    StorageError::Backend(
+                        "non-zero encoded working set chunk missing digest".into(),
+                    )
+                })?;
+                entries.push(WorkingSetChunkEntry {
+                    chunk_index: ci,
+                    blob_offset: chunk.blob_offset,
+                    blob_len: chunk.blob_len,
+                    raw_len: chunk.raw_len,
+                    compressed: chunk.compressed,
+                    raw_sha256,
+                });
+                total_raw_bytes =
+                    total_raw_bytes
+                        .checked_add(u64::from(raw_len))
+                        .ok_or_else(|| {
+                            StorageError::Backend("working set total_raw_bytes overflow".into())
+                        })?;
+            }
+
+            if entries.is_empty() {
+                drop(output);
+                let _ = fs::remove_file(&temp_packed);
+                return Ok(None);
+            }
+
+            output.flush().map_err(StorageError::Io)?;
+            if self.remote.is_none() {
+                output.sync_all().map_err(StorageError::Io)?;
+            }
+            drop(output);
+
+            let digest = Digest(hex_encode(&hasher.finalize()));
+            let object = self.object_path(&digest);
+            Self::commit_object(&temp_packed, &object)?;
+            self.promote_hot_without_eviction(&digest)?;
+            self.record_verified(&digest, &object, blob_offset);
+            Ok(Some(WorkingSetPackedBlob {
+                blob: BlobRef {
+                    digest,
+                    bytes: blob_offset,
+                },
+                total_raw_bytes,
+                entries,
+            }))
+        })();
+        if packed_result.is_err() {
+            let _ = fs::remove_file(&temp_packed);
+        }
+        let packed_blob = packed_result?;
+        let profile = WorkingSetProfile {
+            schema_version: WORKING_SET_SCHEMA_VERSION,
+            chunk_bytes,
+            hot_chunk_indices: ordered_chunks,
+            hot_page_offsets: ordered_pages,
+            packed_blob,
+        };
+        validate_working_set_profile_standalone(&profile, logical_bytes)?;
+        Ok(profile)
+    }
+
+    /// Packs recorded hot rootfs chunks for `rootfs_digest` into a contiguous
+    /// CAS blob, attaches the [`WorkingSetProfile`] onto the sidecar
+    /// [`RootfsChunkIndex`], and publishes both locally and to the remote
+    /// backend (if configured).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if no [`RootfsChunkIndex`] exists or cannot be
+    /// built, or if packing/publication fails.
+    pub fn pack_and_attach_rootfs_working_set(
+        &self,
+        rootfs_digest: &Digest,
+        hot_chunk_indices: &[u32],
+        max_rootfs_bytes: u64,
+    ) -> Result<RootfsChunkIndex, StorageError> {
+        self.ensure_layout()?;
+        let local_index_path = self.rootfs_chunk_index_path(rootfs_digest);
+        let mut rootfs_index = if let Ok(raw) = fs::read(&local_index_path)
+            && let Ok(cached) = serde_json::from_slice::<RootfsChunkIndex>(&raw)
+            && cached.rootfs_digest == *rootfs_digest
+            && validate_rootfs_chunk_index(&cached).is_ok()
+        {
+            cached
+        } else if let Some(remote) = &self.remote
+            && let Some(fetched) = remote.fetch_rootfs_chunk_index(rootfs_digest)?
+        {
+            validate_rootfs_chunk_index(&fetched)?;
+            fetched
+        } else if let Some(built) = self.build_and_publish_rootfs_chunk_index(rootfs_digest)? {
+            built
+        } else {
+            return Err(StorageError::Backend(format!(
+                "no RootfsChunkIndex available for rootfs {rootfs_digest}"
+            )));
+        };
+
+        let profile = self.pack_working_set_from_chunk_index(
+            &rootfs_index.chunk_index,
+            hot_chunk_indices,
+            &[],
+            max_rootfs_bytes,
+        )?;
+        if let Some(remote) = self.writable_remote()
+            && let Some(packed) = &profile.packed_blob
+        {
+            let packed_path = self.object_path(&packed.blob.digest);
+            remote.publish_raw_blob(&packed.blob.digest, &packed_path, packed.blob.bytes)?;
+        }
+        rootfs_index.working_set = (!profile.is_empty()).then_some(profile);
+        validate_rootfs_chunk_index(&rootfs_index)?;
+        let encoded = serde_json::to_vec(&rootfs_index).map_err(StorageError::Json)?;
+        write_atomic(&local_index_path, &encoded)?;
+        if let Some(remote) = self.writable_remote() {
+            remote.publish_rootfs_chunk_index(&rootfs_index)?;
+        }
+        Ok(rootfs_index)
+    }
+
+    /// Packs recorded guest-memory and/or rootfs working sets into contiguous
+    /// CAS blobs, attaches them to `CheckpointManifest` / `MemoryChunkIndex`
+    /// (and optionally the base rootfs sidecar [`RootfsChunkIndex`]), publishes
+    /// the raw working-set blobs and updated manifest to the remote backend,
+    /// and returns the updated [`CheckpointManifest`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if loading the checkpoint, packing chunks,
+    /// validating profiles, or publishing blobs/manifests fails.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn pack_and_attach_checkpoint_working_set(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+        memory_hot_chunks: &[u32],
+        memory_hot_pages: &[u64],
+        max_memory_bytes: u64,
+        rootfs_hot_chunks: &[u32],
+        rootfs_chunk_bytes: Option<u32>,
+        max_rootfs_bytes: u64,
+    ) -> Result<CheckpointManifest, StorageError> {
+        let mut manifest = self.load_checkpoint(sandbox_id, checkpoint_id)?;
+        let mut blobs_to_publish: Vec<BlobRef> = Vec::new();
+
+        if (!memory_hot_chunks.is_empty() || !memory_hot_pages.is_empty()) && max_memory_bytes > 0 {
+            if let Some(chunk_index) = manifest.memory_chunk_index.as_mut() {
+                let mut derived_chunks = memory_hot_chunks.to_vec();
+                if derived_chunks.is_empty() && chunk_index.chunk_bytes > 0 {
+                    let cb = u64::from(chunk_index.chunk_bytes);
+                    for &page_off in memory_hot_pages {
+                        if let Ok(ci) = u32::try_from(page_off / cb) {
+                            derived_chunks.push(ci);
+                        }
+                    }
+                }
+                let profile = self.pack_working_set_from_chunk_index(
+                    chunk_index,
+                    &derived_chunks,
+                    memory_hot_pages,
+                    max_memory_bytes,
+                )?;
+                if let Some(packed) = &profile.packed_blob {
+                    blobs_to_publish.push(packed.blob.clone());
+                }
+                chunk_index.working_set = (!profile.is_empty()).then_some(profile);
+            } else if self.object_path(&manifest.memory.digest).is_file() {
+                let cb = self.memory_chunk_bytes.max(1);
+                let mut derived_chunks = memory_hot_chunks.to_vec();
+                if derived_chunks.is_empty() {
+                    let cb_u64 = u64::from(cb);
+                    for &page_off in memory_hot_pages {
+                        if let Ok(ci) = u32::try_from(page_off / cb_u64) {
+                            derived_chunks.push(ci);
+                        }
+                    }
+                }
+                let raw_path = self.object_path(&manifest.memory.digest);
+                let profile = self.pack_working_set_from_raw_file(
+                    &raw_path,
+                    manifest.memory.bytes,
+                    cb,
+                    &derived_chunks,
+                    memory_hot_pages,
+                    max_memory_bytes,
+                )?;
+                if let Some(packed) = &profile.packed_blob {
+                    blobs_to_publish.push(packed.blob.clone());
+                }
+                if !profile.is_empty() {
+                    manifest
+                        .working_set
+                        .get_or_insert_with(CheckpointWorkingSet::default)
+                        .memory = Some(profile);
+                }
+            }
+        }
+
+        if !rootfs_hot_chunks.is_empty() && max_rootfs_bytes > 0 {
+            let rootfs_blob_ref = if manifest.writable_delta.is_some() {
+                manifest.base_layer.clone()
+            } else {
+                manifest.writable_layer.clone()
+            };
+            let local_index_path = self.rootfs_chunk_index_path(&rootfs_blob_ref.digest);
+            let existing_rootfs_idx = if let Ok(raw) = fs::read(&local_index_path)
+                && let Ok(cached) = serde_json::from_slice::<RootfsChunkIndex>(&raw)
+                && cached.rootfs_digest == rootfs_blob_ref.digest
+                && validate_rootfs_chunk_index(&cached).is_ok()
+            {
+                Some(cached)
+            } else if let Some(remote) = &self.remote {
+                remote
+                    .fetch_rootfs_chunk_index(&rootfs_blob_ref.digest)?
+                    .filter(|idx| validate_rootfs_chunk_index(idx).is_ok())
+            } else {
+                None
+            };
+
+            let rootfs_profile = if let Some(ref rootfs_idx) = existing_rootfs_idx {
+                let profile = self.pack_working_set_from_chunk_index(
+                    &rootfs_idx.chunk_index,
+                    rootfs_hot_chunks,
+                    &[],
+                    max_rootfs_bytes,
+                )?;
+                Some(profile)
+            } else if self.object_path(&rootfs_blob_ref.digest).is_file() {
+                let cb = rootfs_chunk_bytes.unwrap_or(self.memory_chunk_bytes).max(1);
+                let raw_path = self.object_path(&rootfs_blob_ref.digest);
+                let profile = self.pack_working_set_from_raw_file(
+                    &raw_path,
+                    rootfs_blob_ref.bytes,
+                    cb,
+                    rootfs_hot_chunks,
+                    &[],
+                    max_rootfs_bytes,
+                )?;
+                Some(profile)
+            } else {
+                None
+            };
+
+            if let Some(profile) = rootfs_profile
+                && !profile.is_empty()
+            {
+                if let Some(packed) = &profile.packed_blob {
+                    blobs_to_publish.push(packed.blob.clone());
+                }
+                // Also persist onto the sidecar RootfsChunkIndex when it has no
+                // working set yet so standalone `open_lazy_rootfs` benefits too.
+                if let Some(mut rootfs_idx) = existing_rootfs_idx
+                    && rootfs_idx.working_set.is_none()
+                    && validate_working_set_profile(&profile, &rootfs_idx.chunk_index).is_ok()
+                {
+                    if let Some(remote) = self.writable_remote()
+                        && let Some(packed) = &profile.packed_blob
+                    {
+                        let packed_path = self.object_path(&packed.blob.digest);
+                        remote.publish_raw_blob(
+                            &packed.blob.digest,
+                            &packed_path,
+                            packed.blob.bytes,
+                        )?;
+                    }
+                    rootfs_idx.working_set = Some(profile.clone());
+                    let encoded = serde_json::to_vec(&rootfs_idx).map_err(StorageError::Json)?;
+                    let _ = write_atomic(&local_index_path, &encoded);
+                    if let Some(remote) = self.writable_remote() {
+                        let _ = remote.publish_rootfs_chunk_index(&rootfs_idx);
+                    }
+                }
+                manifest
+                    .working_set
+                    .get_or_insert_with(CheckpointWorkingSet::default)
+                    .rootfs = Some(profile);
+            }
+        }
+
+        if manifest
+            .working_set
+            .as_ref()
+            .is_some_and(CheckpointWorkingSet::is_empty)
+        {
+            manifest.working_set = None;
+        }
+
+        let path = self.manifest_path(sandbox_id, checkpoint_id);
+        validate_manifest(&manifest, sandbox_id, checkpoint_id, &path)?;
+
+        if let Some(remote) = self.writable_remote() {
+            for blob in &blobs_to_publish {
+                let source = self.object_path(&blob.digest);
+                remote.publish_raw_blob(&blob.digest, &source, blob.bytes)?;
+            }
+            remote.publish_manifest(&manifest)?;
+        }
+
+        let encoded = serde_json::to_vec_pretty(&manifest).map_err(StorageError::Json)?;
+        write_atomic(&path, &encoded)?;
+        Ok(manifest)
     }
 
     /// Reads and verifies all packed extents from `delta` and invokes `apply`
@@ -5721,6 +7084,7 @@ impl LayerStore {
                 memory: memory.blob,
                 memory_chunk_index: None,
                 memory_layers: Vec::new(),
+                working_set: None,
                 runtime_compat: runtime_compat.or_else(|| self.default_runtime_compat.clone()),
                 created_at_unix_ms: unix_now_ms(),
             };
@@ -5782,6 +7146,81 @@ impl LayerStore {
         path.is_file().then_some(path)
     }
 
+    /// Returns the local `NVMe` cache path for a previously cached peer byte range
+    /// `[start, end_inclusive]` of CAS blob `digest` (Issue #85 Phase 1/2).
+    #[must_use]
+    pub fn local_peer_range_path(
+        &self,
+        digest: &Digest,
+        start: u64,
+        end_inclusive: u64,
+    ) -> Option<PathBuf> {
+        let path = self.peer_range_path(digest, start, end_inclusive);
+        path.is_file().then_some(path)
+    }
+
+    /// Returns whether this store's configured upstream remote backend supports
+    /// byte-range reads (`HTTP 206 Range` / S3 Range GET).
+    #[must_use]
+    pub fn remote_supports_range_fetch(&self) -> bool {
+        self.remote
+            .as_ref()
+            .is_some_and(|remote| remote.supports_range_fetch())
+    }
+
+    /// Fetches byte range `[start, start + length)` of immutable CAS blob
+    /// `digest` from the configured upstream remote backend, caches it
+    /// atomically under `<root>/cache/peer-ranges/`, and enforces the unified
+    /// host `NVMe` cache budget (used by Tier-2 `CacheOnly` nodes on HTTP 206
+    /// singleflight miss).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] when no remote backend is configured, range
+    /// arithmetic overflows, the upstream fetch fails, or local persistence fails.
+    pub fn fetch_and_cache_peer_range(
+        &self,
+        digest: &Digest,
+        start: u64,
+        length: u64,
+    ) -> Result<(Vec<u8>, PathBuf), StorageError> {
+        if length == 0 {
+            return Err(StorageError::Backend(
+                "peer range length must be non-zero".into(),
+            ));
+        }
+        let end_inclusive = start
+            .checked_add(length - 1)
+            .ok_or_else(|| StorageError::Backend("peer range offset overflow".into()))?;
+        let path = self.peer_range_path(digest, start, end_inclusive);
+        if path.is_file()
+            && let Ok(existing) = fs::read(&path)
+            && existing.len() as u64 == length
+        {
+            return Ok((existing, path));
+        }
+        let Some(remote) = &self.remote else {
+            return Err(StorageError::ObjectNotFound(blob_key(digest)));
+        };
+        let bytes = remote.fetch_blob_range(digest, start, length)?;
+        if bytes.is_empty() {
+            return Err(StorageError::ObjectNotFound(blob_key(digest)));
+        }
+        let actual_end = start
+            .checked_add((bytes.len() as u64).saturating_sub(1))
+            .ok_or_else(|| StorageError::Backend("peer range end overflow".into()))?;
+        let cache_path = self.peer_range_path(digest, start, actual_end);
+        self.ensure_layout()?;
+        write_atomic(&cache_path, &bytes)?;
+        if self.nvme_budget.is_some() {
+            self.sync_shared_nvme_budget(&[]);
+        } else {
+            let max_range_bytes = self.config.warm_cache_capacity_bytes;
+            let _ = self.trim_peer_range_cache(max_range_bytes);
+        }
+        Ok((bytes, cache_path))
+    }
+
     /// Reads the raw JSON bytes of a checkpoint manifest strictly from this
     /// node's local manifest directory (never hits peers/remote).
     ///
@@ -5800,6 +7239,30 @@ impl LayerStore {
             Ok(bytes) => Ok(Some(bytes)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(StorageError::Io(error)),
+        }
+    }
+
+    /// Loads checkpoint manifest JSON bytes from local storage or, on miss,
+    /// fetches and caches the manifest from the configured remote backend
+    /// (used by Tier-2 `CacheOnly` nodes with `allow_upstream_fetch = true`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] on invalid path components or backend/I/O error.
+    pub fn load_or_fetch_manifest_bytes(
+        &self,
+        sandbox_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        if let Some(bytes) = self.load_local_manifest_bytes(sandbox_id, checkpoint_id)? {
+            return Ok(Some(bytes));
+        }
+        match self.load_checkpoint(sandbox_id, checkpoint_id) {
+            Ok(_) => self.load_local_manifest_bytes(sandbox_id, checkpoint_id),
+            Err(StorageError::ManifestNotFound { .. } | StorageError::ObjectNotFound(_)) => {
+                Ok(None)
+            }
+            Err(error) => Err(error),
         }
     }
 
@@ -6811,6 +8274,7 @@ impl LayerStore {
             memory: params.parent_memory,
             memory_chunk_index: params.parent_memory_chunk_index,
             memory_layers: params.memory_layers,
+            working_set: None,
             runtime_compat: params.runtime_compat.cloned(),
             created_at_unix_ms: unix_now_ms(),
         };
@@ -6923,6 +8387,7 @@ impl LayerStore {
                 },
                 chunk_bytes,
                 chunks,
+                working_set: None,
             })
         })();
         if result.is_err() {
@@ -7390,6 +8855,16 @@ impl LayerStore {
                 template_digests.push(manifest.memory.digest.clone());
                 if let Some(chunk_idx) = &manifest.memory_chunk_index {
                     template_digests.push(chunk_idx.chunked_blob.digest.clone());
+                    if let Some(ws_digest) = chunk_idx
+                        .working_set
+                        .as_ref()
+                        .and_then(WorkingSetProfile::packed_blob_digest)
+                    {
+                        template_digests.push(ws_digest.clone());
+                    }
+                }
+                if let Some(ws) = &manifest.working_set {
+                    ws.collect_digests(&mut template_digests);
                 }
                 if !mem_was_local {
                     report.already_warm = false;
@@ -7770,6 +9245,7 @@ impl LayerStore {
                 memory: memory.blob,
                 memory_chunk_index: None,
                 memory_layers: Vec::new(),
+                working_set: None,
                 runtime_compat: runtime_compat.or_else(|| self.default_runtime_compat.clone()),
                 created_at_unix_ms: unix_now_ms(),
             };
@@ -8238,6 +9714,7 @@ impl LayerStore {
                 memory: memory.blob,
                 memory_chunk_index,
                 memory_layers: Vec::new(),
+                working_set: None,
                 runtime_compat: runtime_compat.or_else(|| self.default_runtime_compat.clone()),
                 created_at_unix_ms: unix_now_ms(),
             };
@@ -8528,6 +10005,8 @@ impl LayerStore {
             }
             memory_layers.push(imported_layer.layer);
 
+            let parent_memory_digest = parent.memory.digest.clone();
+            let parent_working_set = parent.working_set;
             let auto_compacted =
                 self.maybe_auto_compact_memory_layers_unlocked(AutoCompactMemoryParams {
                     sandbox_id,
@@ -8549,6 +10028,12 @@ impl LayerStore {
                 })?;
             temp_cleanup.track_all(auto_compacted.new_temp_precompressed);
 
+            let inherited_working_set = parent_working_set.and_then(|mut ws| {
+                if auto_compacted.memory.digest != parent_memory_digest {
+                    ws.memory = None;
+                }
+                (!ws.is_empty()).then_some(ws)
+            });
             let manifest = CheckpointManifest {
                 schema_version: MANIFEST_SCHEMA_VERSION,
                 sandbox_id: sandbox_id.to_owned(),
@@ -8560,6 +10045,7 @@ impl LayerStore {
                 memory: auto_compacted.memory,
                 memory_chunk_index: auto_compacted.memory_chunk_index,
                 memory_layers: auto_compacted.memory_layers,
+                working_set: inherited_working_set,
                 runtime_compat: inherited_compat,
                 created_at_unix_ms: unix_now_ms(),
             };
@@ -8736,6 +10222,23 @@ impl LayerStore {
                     precompression_attempted: false,
                     raw_transport: true,
                 });
+                if let Some(packed) = chunk_index
+                    .working_set
+                    .as_ref()
+                    .and_then(|ws| ws.packed_blob.as_ref())
+                {
+                    let ws_path = self.object_path(&packed.blob.digest);
+                    if ws_path.is_file() {
+                        blobs.push(BlobUpload {
+                            digest: packed.blob.digest.clone(),
+                            source: ws_path,
+                            bytes: packed.blob.bytes,
+                            precompressed_source: None,
+                            precompression_attempted: false,
+                            raw_transport: true,
+                        });
+                    }
+                }
             } else {
                 blobs.push(BlobUpload {
                     digest: manifest.memory.digest.clone(),
@@ -8778,6 +10281,26 @@ impl LayerStore {
                 }
             }
 
+            if let Some(ws) = &manifest.working_set {
+                for profile in [ws.memory.as_ref(), ws.rootfs.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(packed) = &profile.packed_blob {
+                        let ws_path = self.object_path(&packed.blob.digest);
+                        if ws_path.is_file() {
+                            blobs.push(BlobUpload {
+                                digest: packed.blob.digest.clone(),
+                                source: ws_path,
+                                bytes: packed.blob.bytes,
+                                precompressed_source: None,
+                                precompression_attempted: false,
+                                raw_transport: true,
+                            });
+                        }
+                    }
+                }
+            }
             let remote_started_at = Instant::now();
             remote.publish_checkpoint(&manifest, &blobs)?;
             emit_checkpoint_timing(
@@ -8956,6 +10479,7 @@ impl LayerStore {
             memory: memory.blob.clone(),
             memory_chunk_index,
             memory_layers: Vec::new(),
+            working_set: None,
             runtime_compat: runtime_compat.or_else(|| self.default_runtime_compat.clone()),
             created_at_unix_ms: unix_now_ms(),
         };
@@ -9255,6 +10779,8 @@ impl LayerStore {
             }
         }
         memory_layers.push(imported_layer.layer);
+        let parent_memory_digest = parent.memory.digest.clone();
+        let parent_working_set = parent.working_set;
         let auto_compacted =
             self.maybe_auto_compact_memory_layers_unlocked(AutoCompactMemoryParams {
                 sandbox_id,
@@ -9277,6 +10803,12 @@ impl LayerStore {
         let compacted_memory_precompressed = auto_compacted.compacted_base_precompressed;
         let layer_precompressed = auto_compacted.layer_precompressed;
 
+        let inherited_working_set = parent_working_set.and_then(|mut ws| {
+            if auto_compacted.memory.digest != parent_memory_digest {
+                ws.memory = None;
+            }
+            (!ws.is_empty()).then_some(ws)
+        });
         let manifest = CheckpointManifest {
             schema_version: MANIFEST_SCHEMA_VERSION,
             sandbox_id: sandbox_id.to_owned(),
@@ -9288,6 +10820,7 @@ impl LayerStore {
             memory: auto_compacted.memory,
             memory_chunk_index: auto_compacted.memory_chunk_index,
             memory_layers: auto_compacted.memory_layers,
+            working_set: inherited_working_set,
             runtime_compat: inherited_compat,
             created_at_unix_ms: unix_now_ms(),
         };
@@ -9341,6 +10874,23 @@ impl LayerStore {
                     precompression_attempted: false,
                     raw_transport: true,
                 });
+                if let Some(packed) = chunk_index
+                    .working_set
+                    .as_ref()
+                    .and_then(|ws| ws.packed_blob.as_ref())
+                {
+                    let ws_path = self.object_path(&packed.blob.digest);
+                    if ws_path.is_file() {
+                        blobs.push(BlobUpload {
+                            digest: packed.blob.digest.clone(),
+                            source: ws_path,
+                            bytes: packed.blob.bytes,
+                            precompressed_source: None,
+                            precompression_attempted: false,
+                            raw_transport: true,
+                        });
+                    }
+                }
             } else {
                 let (mem_precompressed_source, mem_precompression_attempted) =
                     compacted_memory_precompressed
@@ -9499,10 +11049,18 @@ impl LayerStore {
             None
         };
 
+        let mut updated_working_set = manifest.working_set.clone();
+        if let Some(ws) = updated_working_set.as_mut() {
+            ws.memory = None;
+            if ws.is_empty() {
+                updated_working_set = None;
+            }
+        }
         let updated_manifest = CheckpointManifest {
             memory: compacted.blob.clone(),
             memory_chunk_index: new_chunk_index,
             memory_layers: Vec::new(),
+            working_set: updated_working_set,
             ..manifest
         };
         if let Some(remote) = self.writable_remote() {
@@ -10018,19 +11576,45 @@ impl LayerStore {
         self.lazy_memory_cache.pin().len()
     }
 
+    fn effective_memory_prefetch_budget(&self, working_set: Option<&WorkingSetProfile>) -> u64 {
+        match self.remote_eager_prefetch_mib {
+            Some(0) => 0,
+            Some(mib) => (mib as u64).saturating_mul(1024 * 1024),
+            None => match working_set.filter(|ws| !ws.is_empty()) {
+                Some(ws) => {
+                    let estimated_bytes = ws.packed_blob.as_ref().map_or_else(
+                        || {
+                            u64::try_from(ws.hot_chunk_indices.len())
+                                .unwrap_or(u64::MAX)
+                                .saturating_mul(u64::from(ws.chunk_bytes))
+                        },
+                        |packed| packed.blob.bytes,
+                    );
+                    estimated_bytes.clamp(1, DEFAULT_WORKING_SET_MAX_BYTES)
+                }
+                None => 0,
+            },
+        }
+    }
+
     fn open_or_create_lazy_chunked(
         &self,
         logical_bytes: u64,
         chunk_index: &MemoryChunkIndex,
         remote: &Arc<dyn ArtifactBackend>,
+        working_set: Option<&WorkingSetProfile>,
     ) -> Result<Arc<LazyChunkedMemory>, StorageError> {
-        let eager_budget = (self.remote_eager_prefetch_mib as u64).saturating_mul(1024 * 1024);
+        let active_ws = working_set
+            .filter(|ws| !ws.is_empty())
+            .or_else(|| chunk_index.working_set.as_ref().filter(|ws| !ws.is_empty()));
+        let eager_budget = self.effective_memory_prefetch_budget(active_ws);
         self.open_or_create_lazy_chunked_with_tuning(
             logical_bytes,
             chunk_index,
             remote,
             self.remote_prefetch_chunks,
             eager_budget,
+            active_ws,
         )
     }
 
@@ -10041,13 +11625,33 @@ impl LayerStore {
         remote: &Arc<dyn ArtifactBackend>,
         prefetch_chunks: usize,
         eager_prefetch_bytes: u64,
+        working_set: Option<&WorkingSetProfile>,
     ) -> Result<Arc<LazyChunkedMemory>, StorageError> {
+        let active_ws = working_set
+            .filter(|ws| !ws.is_empty())
+            .or_else(|| chunk_index.working_set.as_ref().filter(|ws| !ws.is_empty()));
+        let trigger_prefetch = |mem: &Arc<LazyChunkedMemory>| {
+            if eager_prefetch_bytes == 0 {
+                return;
+            }
+            if let Some(ws) = active_ws {
+                mem.spawn_working_set_prefetch(ws, eager_prefetch_bytes);
+            } else {
+                mem.spawn_eager_prefetch(eager_prefetch_bytes);
+            }
+        };
+
         let key = &chunk_index.chunked_blob.digest;
         let guard = self.lazy_memory_cache.pin();
         if let Some(existing) = guard.get(key)
             && existing.matches(logical_bytes, chunk_index)
         {
             self.record_lazy_cache_access(key);
+            if let Some(ws) = active_ws
+                && eager_prefetch_bytes > 0
+            {
+                existing.spawn_working_set_prefetch(ws, eager_prefetch_bytes);
+            }
             return Ok(Arc::clone(existing));
         }
 
@@ -10062,22 +11666,24 @@ impl LayerStore {
         let selected = match guard.try_insert(key.clone(), Arc::clone(&candidate)) {
             Ok(_) => {
                 self.record_lazy_cache_access(key);
-                if eager_prefetch_bytes > 0 {
-                    candidate.spawn_eager_prefetch(eager_prefetch_bytes);
-                }
+                trigger_prefetch(&candidate);
                 candidate
             }
             Err(err) => {
                 if err.current.matches(logical_bytes, chunk_index) {
                     self.record_lazy_cache_access(key);
+                    if let Some(ws) = active_ws
+                        && eager_prefetch_bytes > 0
+                    {
+                        err.current
+                            .spawn_working_set_prefetch(ws, eager_prefetch_bytes);
+                    }
                     Arc::clone(err.current)
                 } else {
                     if let Some(prev) = guard.insert(key.clone(), Arc::clone(&candidate)) {
                         prev.cancel_background_prefetch();
                     }
-                    if eager_prefetch_bytes > 0 {
-                        candidate.spawn_eager_prefetch(eager_prefetch_bytes);
-                    }
+                    trigger_prefetch(&candidate);
                     self.record_lazy_cache_access(key);
                     candidate
                 }
@@ -10124,6 +11730,7 @@ impl LayerStore {
                             manifest.memory.bytes,
                             chunk_index,
                             remote,
+                            manifest.effective_memory_working_set(),
                         )?;
                         return Ok(BaseMemorySource::LazyRemote(lazy));
                     }
@@ -10135,8 +11742,12 @@ impl LayerStore {
             && remote.supports_range_fetch()
         {
             validate_memory_chunk_index(chunk_index, manifest.memory.bytes)?;
-            let lazy =
-                self.open_or_create_lazy_chunked(manifest.memory.bytes, chunk_index, remote)?;
+            let lazy = self.open_or_create_lazy_chunked(
+                manifest.memory.bytes,
+                chunk_index,
+                remote,
+                manifest.effective_memory_working_set(),
+            )?;
             return Ok(BaseMemorySource::LazyRemote(lazy));
         }
         let _ = self.ensure_manifest_memory_local_unlocked(manifest)?;
@@ -10180,6 +11791,7 @@ impl LayerStore {
             base_source,
             layer_files: layer_files.into(),
             extents: extents.into(),
+            working_set: manifest.effective_memory_working_set().cloned(),
         })
     }
 
@@ -10291,6 +11903,7 @@ impl LayerStore {
     ///
     /// Returns an error when the manifest, rootfs blob, or disk delta is
     /// missing or fails integrity verification.
+    #[allow(clippy::too_many_lines)]
     pub fn prepare_checkpoint_disk_only(
         &self,
         target_owner: &str,
@@ -10310,8 +11923,11 @@ impl LayerStore {
         };
         let rootfs_is_local = self.object_path(&rootfs_blob_ref.digest).is_file();
         let lazy_rootfs = if allow_lazy_rootfs && !rootfs_is_local {
-            self.open_lazy_rootfs(&rootfs_blob_ref.digest)?
-                .filter(|lazy| lazy.logical_bytes() == rootfs_blob_ref.bytes)
+            self.open_lazy_rootfs_with_working_set(
+                &rootfs_blob_ref.digest,
+                manifest.effective_rootfs_working_set(),
+            )?
+            .filter(|lazy| lazy.logical_bytes() == rootfs_blob_ref.bytes)
         } else {
             None
         };
@@ -10391,6 +12007,15 @@ impl LayerStore {
         pinned.push(rootfs_blob_ref.digest.clone());
         if let Some(lazy) = &lazy_rootfs {
             pinned.push(lazy.chunked_blob_digest().clone());
+            if let Some(ws_digest) = lazy
+                .working_set()
+                .and_then(WorkingSetProfile::packed_blob_digest)
+            {
+                pinned.push(ws_digest.clone());
+            }
+        }
+        if let Some(ws) = &manifest.working_set {
+            ws.collect_digests(&mut pinned);
         }
         self.pin_verified_unlocked(target_owner, &pinned)?;
         Ok(PreparedDiskRestore {
@@ -10549,8 +12174,11 @@ impl LayerStore {
         };
         let rootfs_is_local = self.object_path(&rootfs_blob_ref.digest).is_file();
         let lazy_rootfs = if allow_lazy_remote_rootfs && !rootfs_is_local {
-            self.open_lazy_rootfs(&rootfs_blob_ref.digest)?
-                .filter(|lazy| lazy.logical_bytes() == rootfs_blob_ref.bytes)
+            self.open_lazy_rootfs_with_working_set(
+                &rootfs_blob_ref.digest,
+                manifest.effective_rootfs_working_set(),
+            )?
+            .filter(|lazy| lazy.logical_bytes() == rootfs_blob_ref.bytes)
         } else {
             None
         };
@@ -10571,13 +12199,23 @@ impl LayerStore {
         let defer_writable_materialize = defer_rootfs || local_cow_base.is_some();
 
         // Kick off parallel background memory prefetch as soon as the manifest
-        // arrives so compressed memory stripes stream concurrently with
-        // `vm_state` / `writable_delta` fetches and Firecracker VM startup.
+        // arrives so compressed memory stripes (or directed working-set blobs)
+        // stream concurrently with `vm_state` / `writable_delta` fetches and
+        // Firecracker VM startup.
         if defer_base_memory
-            && self.remote_eager_prefetch_mib > 0
             && let (Some(chunk_index), Some(remote)) = (&manifest.memory_chunk_index, &self.remote)
         {
-            let _ = self.open_or_create_lazy_chunked(manifest.memory.bytes, chunk_index, remote);
+            let active_ws = manifest
+                .effective_memory_working_set()
+                .or_else(|| chunk_index.working_set.as_ref().filter(|ws| !ws.is_empty()));
+            if self.effective_memory_prefetch_budget(active_ws) > 0 {
+                let _ = self.open_or_create_lazy_chunked(
+                    manifest.memory.bytes,
+                    chunk_index,
+                    remote,
+                    active_ws,
+                );
+            }
         }
 
         // When `writable_delta` is absent, restore materializes the writable
@@ -10710,9 +12348,25 @@ impl LayerStore {
         pinned.push(manifest.memory.digest.clone());
         if let Some(chunk_index) = &manifest.memory_chunk_index {
             pinned.push(chunk_index.chunked_blob.digest.clone());
+            if let Some(ws_digest) = chunk_index
+                .working_set
+                .as_ref()
+                .and_then(WorkingSetProfile::packed_blob_digest)
+            {
+                pinned.push(ws_digest.clone());
+            }
+        }
+        if let Some(ws) = &manifest.working_set {
+            ws.collect_digests(&mut pinned);
         }
         if let Some(lazy) = &lazy_rootfs {
             pinned.push(lazy.chunked_blob_digest().clone());
+            if let Some(ws_digest) = lazy
+                .working_set()
+                .and_then(WorkingSetProfile::packed_blob_digest)
+            {
+                pinned.push(ws_digest.clone());
+            }
         }
         self.pin_verified_unlocked(target_owner, &pinned)?;
         let snapshot_object = self.object_path(&manifest.vm_state.digest);
@@ -11108,6 +12762,18 @@ impl LayerStore {
         let mut raw_digests = BTreeSet::new();
         if let Some(chunk_index) = &manifest.memory_chunk_index {
             raw_digests.insert(chunk_index.chunked_blob.digest.clone());
+            if let Some(ws_digest) = chunk_index
+                .working_set
+                .as_ref()
+                .and_then(WorkingSetProfile::packed_blob_digest)
+            {
+                raw_digests.insert(ws_digest.clone());
+            }
+        }
+        if let Some(ws) = &manifest.working_set {
+            let mut ws_digests = Vec::new();
+            ws.collect_digests(&mut ws_digests);
+            raw_digests.extend(ws_digests);
         }
         let local_rootfs_index =
             fs::read(self.rootfs_chunk_index_path(&manifest.base_layer.digest))
@@ -11716,7 +13382,13 @@ impl LayerStore {
         }
         for rootfs_index in remote.list_rootfs_chunk_indices()? {
             if live.contains(&rootfs_index.rootfs_digest) {
-                live.insert(rootfs_index.chunk_index.chunked_blob.digest);
+                live.insert(rootfs_index.chunk_index.chunked_blob.digest.clone());
+                if let Some(ws_digest) = rootfs_index
+                    .effective_working_set()
+                    .and_then(WorkingSetProfile::packed_blob_digest)
+                {
+                    live.insert(ws_digest.clone());
+                }
             }
         }
         live.extend(self.load_active_exchange_pin_digests(SystemTime::now()));
@@ -11741,6 +13413,7 @@ impl LayerStore {
             self.root.join("cache/hot"),
             self.root.join("cache/warm"),
             self.root.join("cache/lazy"),
+            self.root.join("cache/peer-ranges"),
             self.root.join("manifests"),
             self.root.join("rootfs-chunks"),
             self.root.join("pins"),
@@ -11775,6 +13448,204 @@ impl LayerStore {
             .join("cache")
             .join(tier.directory())
             .join(digest.as_str())
+    }
+
+    fn peer_range_path(&self, digest: &Digest, start: u64, end_inclusive: u64) -> PathBuf {
+        self.root
+            .join("cache/peer-ranges")
+            .join(&digest.0[..2])
+            .join(digest.as_str())
+            .join(format!("{start}-{end_inclusive}.range"))
+    }
+
+    fn collect_peer_range_files(&self) -> Vec<(PathBuf, u64, SystemTime)> {
+        let base = self.root.join("cache/peer-ranges");
+        let mut out = Vec::new();
+        let Ok(prefixes) = fs::read_dir(&base) else {
+            return out;
+        };
+        for prefix in prefixes.flatten() {
+            let Ok(digests) = fs::read_dir(prefix.path()) else {
+                continue;
+            };
+            for digest_dir in digests.flatten() {
+                let Ok(files) = fs::read_dir(digest_dir.path()) else {
+                    continue;
+                };
+                for file in files.flatten() {
+                    let path = file.path();
+                    if path.extension().and_then(|e| e.to_str()) != Some("range") {
+                        continue;
+                    }
+                    if let Ok(meta) = file.metadata()
+                        && meta.is_file()
+                    {
+                        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+                        out.push((path, meta.len(), modified));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn trim_peer_range_cache(&self, max_bytes: u64) -> u64 {
+        let mut files = self.collect_peer_range_files();
+        let mut total: u64 = files.iter().map(|(_, len, _)| *len).sum();
+        if total <= max_bytes {
+            return total;
+        }
+        files.sort_by_key(|(_, _, modified)| *modified);
+        for (path, len, _) in files {
+            if total <= max_bytes {
+                break;
+            }
+            if fs::remove_file(&path).is_ok() {
+                total = total.saturating_sub(len);
+            }
+        }
+        total
+    }
+
+    /// Returns total distinct cached `NVMe` bytes currently held by this
+    /// [`LayerStore`] across hot/warm CAS cache tiers (deduplicated by digest so
+    /// hardlinks are counted once) plus cached peer range slices.
+    #[must_use]
+    pub fn cached_nvme_bytes(&self) -> u64 {
+        let mut by_digest = BTreeMap::<Digest, u64>::new();
+        for tier in [CacheTier::Hot, CacheTier::Warm] {
+            if let Ok(entries) = cache_entries(&self.root.join("cache").join(tier.directory())) {
+                for entry in entries {
+                    by_digest
+                        .entry(entry.digest)
+                        .and_modify(|size| *size = (*size).max(entry.bytes))
+                        .or_insert(entry.bytes);
+                }
+            }
+        }
+        let cas_bytes: u64 = by_digest.values().copied().sum();
+        let range_bytes: u64 = self
+            .collect_peer_range_files()
+            .into_iter()
+            .map(|(_, len, _)| len)
+            .sum();
+        cas_bytes.saturating_add(range_bytes)
+    }
+
+    /// Evicts up to `target_free_bytes` of unpinned, non-`LocalOnly` cached `NVMe`
+    /// artifacts to satisfy a unified host `NVMe` cache budget reclaim request,
+    /// returning the authoritative post-eviction [`Self::cached_nvme_bytes`].
+    pub fn evict_cache_bytes_for_budget(
+        &self,
+        target_free_bytes: u64,
+        protected: &[&Digest],
+    ) -> u64 {
+        if target_free_bytes == 0 {
+            return self.cached_nvme_bytes();
+        }
+        let mut freed = 0_u64;
+
+        // 1. Evict oldest peer range slices first (always re-fetchable from remote).
+        let mut range_files = self.collect_peer_range_files();
+        range_files.sort_by_key(|(_, _, modified)| *modified);
+        for (path, len, _) in range_files {
+            if freed >= target_free_bytes {
+                break;
+            }
+            if fs::remove_file(&path).is_ok() {
+                freed = freed.saturating_add(len);
+            }
+        }
+
+        if freed < target_free_bytes {
+            let pinned = self.load_pinned_digests().unwrap_or_default();
+            let local_only_digests = self.load_local_only_manifest_digests();
+            let template_protected = self
+                .template_protected_digests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+
+            let mut candidates_map = BTreeMap::<Digest, (u64, u8, SystemTime)>::new();
+            for tier in [CacheTier::Warm, CacheTier::Hot] {
+                if let Ok(entries) = cache_entries(&self.root.join("cache").join(tier.directory()))
+                {
+                    for entry in entries {
+                        let freq = self.cache_frequency(&entry.digest);
+                        candidates_map
+                            .entry(entry.digest)
+                            .and_modify(|(bytes, f, m)| {
+                                *bytes = (*bytes).max(entry.bytes);
+                                *f = (*f).max(freq);
+                                *m = (*m).max(entry.modified);
+                            })
+                            .or_insert((entry.bytes, freq, entry.modified));
+                    }
+                }
+            }
+
+            let mut evictable: Vec<(Digest, u64, u8, SystemTime, bool)> = candidates_map
+                .into_iter()
+                .filter_map(|(digest, (bytes, freq, modified))| {
+                    let is_protected_or_pinned =
+                        protected.contains(&&digest) || pinned.contains(&digest);
+                    let is_local_only = local_only_digests.contains(&digest);
+                    if !mabox_core::fsm::checkpoint::can_evict_local_blob(
+                        self.has_remote(),
+                        is_local_only,
+                        is_protected_or_pinned,
+                    ) {
+                        return None;
+                    }
+                    Some((
+                        digest.clone(),
+                        bytes,
+                        freq,
+                        modified,
+                        template_protected.contains(&digest),
+                    ))
+                })
+                .collect();
+
+            // Evict cold non-template blobs before template-protected blobs,
+            // breaking ties by GDSF score and modification time.
+            evictable.sort_by(|left, right| {
+                left.4
+                    .cmp(&right.4)
+                    .then_with(|| {
+                        let left_score = u128::from(left.2) * u128::from(right.1.max(1));
+                        let right_score = u128::from(right.2) * u128::from(left.1.max(1));
+                        left_score.cmp(&right_score)
+                    })
+                    .then_with(|| left.3.cmp(&right.3))
+            });
+
+            for (digest, bytes, _, _, _) in evictable {
+                if freed >= target_free_bytes {
+                    break;
+                }
+                let _ = fs::remove_file(self.cache_path(CacheTier::Hot, &digest));
+                let _ = fs::remove_file(self.cache_path(CacheTier::Warm, &digest));
+                self.invalidate_verified(&digest);
+                let _ = fs::remove_file(self.object_path(&digest));
+                freed = freed.saturating_add(bytes);
+            }
+        }
+
+        self.cached_nvme_bytes()
+    }
+
+    fn sync_shared_nvme_budget(&self, protected: &[&Digest]) {
+        let Some(budget) = &self.nvme_budget else {
+            return;
+        };
+        let used = self.cached_nvme_bytes();
+        let effective_limit = budget.record_usage_and_reclaim(NvmeCacheDomain::LayerStore, used);
+        if used > effective_limit {
+            let new_used =
+                self.evict_cache_bytes_for_budget(used.saturating_sub(effective_limit), protected);
+            budget.set_usage_only(NvmeCacheDomain::LayerStore, new_used);
+        }
     }
 
     fn record_cache_access(&self, digest: &Digest) {
@@ -11876,12 +13747,17 @@ impl LayerStore {
             return Ok(());
         }
         self.promote_hot_without_eviction(digest)?;
-        self.enforce_cache_capacity(
-            CacheTier::Hot,
-            self.config.hot_cache_capacity_bytes,
-            true,
-            protected,
-        )
+        let hot_capacity =
+            self.nvme_budget
+                .as_ref()
+                .map_or(self.config.hot_cache_capacity_bytes, |budget| {
+                    self.config
+                        .hot_cache_capacity_bytes
+                        .min(budget.total_capacity_bytes())
+                });
+        self.enforce_cache_capacity(CacheTier::Hot, hot_capacity, true, protected)?;
+        self.sync_shared_nvme_budget(protected);
+        Ok(())
     }
 
     fn load_pinned_digests(&self) -> Result<BTreeSet<Digest>, StorageError> {
@@ -12030,12 +13906,13 @@ impl LayerStore {
             }
         }
         if demote_to_warm {
-            self.enforce_cache_capacity(
-                CacheTier::Warm,
-                self.config.warm_cache_capacity_bytes,
-                false,
-                protected,
-            )?;
+            let warm_capacity = self
+                .nvme_budget
+                .as_ref()
+                .map_or(self.config.warm_cache_capacity_bytes, |budget| {
+                    budget.total_capacity_bytes()
+                });
+            self.enforce_cache_capacity(CacheTier::Warm, warm_capacity, false, protected)?;
         }
         Ok(())
     }
@@ -12052,12 +13929,17 @@ impl LayerStore {
                 }
             }
         }
-        self.enforce_cache_capacity(
-            CacheTier::Hot,
-            self.config.hot_cache_capacity_bytes,
-            true,
-            &[],
-        )
+        let hot_capacity =
+            self.nvme_budget
+                .as_ref()
+                .map_or(self.config.hot_cache_capacity_bytes, |budget| {
+                    self.config
+                        .hot_cache_capacity_bytes
+                        .min(budget.total_capacity_bytes())
+                });
+        self.enforce_cache_capacity(CacheTier::Hot, hot_capacity, true, &[])?;
+        self.sync_shared_nvme_budget(&[]);
+        Ok(())
     }
 
     fn clean_lazy_cache(&self, refs: &RefIndex, cutoff: SystemTime) -> Result<(), StorageError> {
@@ -13363,6 +15245,9 @@ fn validate_memory_chunk_index(
             "memory chunk index raw length {total_raw} does not match base memory length {expected_logical_bytes}"
         )));
     }
+    if let Some(ws) = &index.working_set {
+        validate_working_set_profile(ws, index)?;
+    }
     Ok(())
 }
 
@@ -13383,6 +15268,16 @@ pub fn manifest_digests(manifest: &CheckpointManifest) -> Vec<Digest> {
     }
     if let Some(chunk_index) = &manifest.memory_chunk_index {
         digests.push(chunk_index.chunked_blob.digest.clone());
+        if let Some(ws_digest) = chunk_index
+            .working_set
+            .as_ref()
+            .and_then(WorkingSetProfile::packed_blob_digest)
+        {
+            digests.push(ws_digest.clone());
+        }
+    }
+    if let Some(ws) = &manifest.working_set {
+        ws.collect_digests(&mut digests);
     }
     for layer in &manifest.memory_layers {
         if let Some(packed) = &layer.packed_blob {
@@ -13415,6 +15310,25 @@ fn validate_manifest(
     if let Some(chunk_index) = &manifest.memory_chunk_index {
         validate_memory_chunk_index(chunk_index, manifest.memory.bytes)
             .map_err(|_| StorageError::InvalidManifest(path.to_owned()))?;
+    }
+    if let Some(ws) = &manifest.working_set {
+        if let Some(mem_ws) = &ws.memory {
+            let res = if let Some(chunk_index) = &manifest.memory_chunk_index {
+                validate_working_set_profile(mem_ws, chunk_index)
+            } else {
+                validate_working_set_profile_standalone(mem_ws, manifest.memory.bytes)
+            };
+            res.map_err(|_| StorageError::InvalidManifest(path.to_owned()))?;
+        }
+        if let Some(rootfs_ws) = &ws.rootfs {
+            let rootfs_bytes = if manifest.writable_delta.is_some() {
+                manifest.base_layer.bytes
+            } else {
+                manifest.writable_layer.bytes
+            };
+            validate_working_set_profile_standalone(rootfs_ws, rootfs_bytes)
+                .map_err(|_| StorageError::InvalidManifest(path.to_owned()))?;
+        }
     }
     for layer in &manifest.memory_layers {
         validate_memory_layer(layer, manifest.memory.bytes)
@@ -13916,6 +15830,7 @@ mod tests {
             memory: first,
             memory_chunk_index: None,
             memory_layers: Vec::new(),
+            working_set: None,
             runtime_compat: None,
             created_at_unix_ms: 1,
         };
@@ -13961,6 +15876,7 @@ mod tests {
             memory: second_blob,
             memory_chunk_index: None,
             memory_layers: Vec::new(),
+            working_set: None,
             runtime_compat: None,
             created_at_unix_ms: 2,
         };
@@ -14376,6 +16292,7 @@ mod tests {
             memory: blob,
             memory_chunk_index: None,
             memory_layers: Vec::new(),
+            working_set: None,
             runtime_compat: None,
             created_at_unix_ms: 1,
         };
@@ -20425,6 +22342,7 @@ mod tests {
             chunked_blob: blob.clone(),
             chunk_bytes,
             chunks,
+            working_set: None,
         };
         let mk_chunk = |blob_offset: u64,
                         blob_len: u32,
@@ -22522,6 +24440,7 @@ mod tests {
             memory: dummy.clone(),
             memory_chunk_index: None,
             memory_layers: Vec::new(),
+            working_set: None,
             runtime_compat: None,
             created_at_unix_ms: 1,
         };

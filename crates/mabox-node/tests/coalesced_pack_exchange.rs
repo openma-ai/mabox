@@ -543,6 +543,7 @@ async fn multi_node_coalesced_pack_exchange_peer_range_failover_and_vfs_integrat
             partition_key: None,
             item_key: None,
             exclude_node_id: Some("node-b".to_owned()),
+            availability_zone: None,
             now_unix_ms: now_ms + 30,
             max_heartbeat_age_ms: 60_000,
         })

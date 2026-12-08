@@ -891,6 +891,35 @@ impl InMemoryRuntime {
         }
     }
 
+    /// Hot-reloads the in-memory sandbox's stored [`mabox_control::NetworkPolicy`],
+    /// validating the policy and returning anonymized upstream proxy route metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InMemoryRuntimeError`] when `id` is absent or the policy is invalid.
+    pub fn update_egress_proxy_policy(
+        &mut self,
+        id: &SandboxId,
+        network: &mabox_control::NetworkPolicy,
+        _drain_active: bool,
+    ) -> Result<(Option<String>, Option<String>), InMemoryRuntimeError> {
+        mabox_control::validate_network_policy(network)
+            .map_err(|err| InMemoryRuntimeError::Fs(err.to_string()))?;
+        let Some(rec) = self.sandboxes.get_mut(id) else {
+            return Err(InMemoryRuntimeError::NotFound(id.clone()));
+        };
+        rec.policy.network = network.clone();
+        let route_id = network
+            .upstream_proxy
+            .as_ref()
+            .and_then(|u| u.route_id.clone());
+        let proxy_host = network
+            .upstream_proxy
+            .as_ref()
+            .and_then(mabox_control::UpstreamProxyPolicy::anonymized_endpoint);
+        Ok((route_id, proxy_host))
+    }
+
     /// Applies a `dormant_upper/` OCI-whiteout `tar` delta to a running in-memory sandbox.
     ///
     /// # Errors

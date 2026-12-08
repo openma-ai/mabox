@@ -255,7 +255,7 @@ pub enum ErofsBackingSource {
     /// [`LazyChunkedRootfs`] (`RootfsChunkIndex` + `#85` AZ-local peer cache)
     /// without downloading multi-GiB images up front.
     LazyChunked {
-        lazy: LazyChunkedRootfs,
+        lazy: Box<LazyChunkedRootfs>,
         sparse_path: PathBuf,
     },
 }
@@ -473,7 +473,10 @@ pub fn resolve_cas_erofs_backing(
             && has_erofs_superblock_magic(&block0)
         {
             let sparse_path = sparse_cache_dir.join(format!("{}.erofs", digest.as_str()));
-            return Ok(Some(ErofsBackingSource::LazyChunked { lazy, sparse_path }));
+            return Ok(Some(ErofsBackingSource::LazyChunked {
+                lazy: Box::new(lazy),
+                sparse_path,
+            }));
         }
         return Ok(None);
     }

@@ -2,12 +2,24 @@
 
 pub mod acp;
 pub mod exchange;
+pub mod peer;
+pub mod postgres_ha;
 
 pub use exchange::{
     CommitBarrierRequest, CreateExchangeRequest, DEFAULT_EXCHANGE_POOL, ExchangeDurabilityMode,
     ExchangePackItem, ExchangePackPartition, ExchangePackRecord, ExchangePartitionRangeEntry,
     ExchangePartitionScheme, ExchangeRangeEntry, ExchangeRangeQuery, ExchangeRangesResponse,
     ExchangeRecord, SealPackRequest,
+};
+pub use peer::{
+    CacheNodeInfo, NodeRole, availability_zones_compatible_for_peer_cache,
+    normalize_availability_zone,
+};
+pub use postgres_ha::{
+    DEFAULT_COW_FORK_AUTOPAUSE_IDLE_MS, DEFAULT_DURABLE_PG_REPLICAS,
+    DEFAULT_PATRONI_LOOP_WAIT_SECS, DEFAULT_PATRONI_TTL_SECS, DEFAULT_PROMOTION_MAX_REPLAY_POLLS,
+    PgBaselineRef, PgCompactorSpec, PgCowForkSpec, PgDurableClusterSpec, PgPitrTarget,
+    PgPromotionPlan, PgPromotionReceipt, PgWalArchiveConfig, validate_cas_sha256,
 };
 
 use std::collections::BTreeMap;

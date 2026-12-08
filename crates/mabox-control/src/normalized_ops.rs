@@ -209,7 +209,13 @@ pub(crate) async fn op_heartbeat(
     now_unix_ms: u64,
 ) -> Result<(), ControlError> {
     let heartbeat = u64_to_i64(now_unix_ms, "node.last_heartbeat_unix_ms")?;
-    let cpu = i64::from(metrics.capacity_cpu);
+    let role = metrics.role;
+    let is_cache_only = role.is_cache_only();
+    let cpu = i64::from(if is_cache_only {
+        0
+    } else {
+        metrics.capacity_cpu
+    });
     let mem = u64_to_i64(metrics.capacity_memory_mib, "node.capacity_memory_mib")?;
     let physical_cpu = i64::from(metrics.physical_cpu);
     let physical_mem = u64_to_i64(metrics.physical_memory_mib, "node.physical_memory_mib")?;
@@ -217,8 +223,14 @@ pub(crate) async fn op_heartbeat(
     let host_cpu_pct = i16::from(metrics.host_cpu_used_pct);
     let preempting = metrics.preempting;
     let pool = crate::normalize_pool_id(&metrics.pool);
+    let availability_zone = crate::normalize_availability_zone(metrics.availability_zone);
+    let node_role = role.as_str();
     let active_ingress = Json(&metrics.active_ingress_sandboxes);
-    let normalized_cached = crate::normalize_cached_artifacts(metrics.cached_artifacts);
+    let normalized_cached = if is_cache_only {
+        Vec::new()
+    } else {
+        crate::normalize_cached_artifacts(metrics.cached_artifacts)
+    };
     let cached_artifacts = Json(&normalized_cached);
     let peer_advertise_addr =
         crate::normalize_peer_advertise_addr(metrics.peer_advertise_addr).unwrap_or_default();
@@ -239,10 +251,19 @@ pub(crate) async fn op_heartbeat(
     let isolation_classes = Json(&normalized_isolation);
     let capabilities = Json(&normalized_caps);
     let capacity_cpu_millicores = u64_to_i64(
-        metrics.capacity_cpu_millicores,
+        if is_cache_only {
+            0
+        } else {
+            metrics.capacity_cpu_millicores
+        },
         "node.capacity_cpu_millicores",
     )?;
-    let capacity_gpus = i32::try_from(metrics.capacity_gpus).unwrap_or(i32::MAX);
+    let capacity_gpus = i32::try_from(if is_cache_only {
+        0
+    } else {
+        metrics.capacity_gpus
+    })
+    .unwrap_or(i32::MAX);
     let gpu_vram_mib = i32::try_from(metrics.gpu_vram_mib).unwrap_or(i32::MAX);
     let node_id = node.0.as_str();
     let stmt = client
@@ -254,8 +275,9 @@ pub(crate) async fn op_heartbeat(
                      host_memory_used_pct, host_cpu_used_pct, preempting, pool, active_ingress_sandboxes, \
                      cached_artifacts, release_id, agent_version, supported_compat_classes, reattach_capable, peer_advertise_addr, \
                      isolation_classes, capabilities, capacity_cpu_millicores, capacity_gpus, \
-                     gpu_model, gpu_vram_mib, cuda_driver_version, trusted_tenant_scope, insert_order\
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, nextval('mabox_order_seq')) \
+                     gpu_model, gpu_vram_mib, cuda_driver_version, trusted_tenant_scope, \
+                     availability_zone, node_role, insert_order\
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, nextval('mabox_order_seq')) \
                  ON CONFLICT (node_id) DO UPDATE SET \
                      last_heartbeat_unix_ms = EXCLUDED.last_heartbeat_unix_ms, \
                      capacity_cpu = EXCLUDED.capacity_cpu, \
@@ -280,7 +302,9 @@ pub(crate) async fn op_heartbeat(
                      gpu_model = EXCLUDED.gpu_model, \
                      gpu_vram_mib = EXCLUDED.gpu_vram_mib, \
                      cuda_driver_version = EXCLUDED.cuda_driver_version, \
-                     trusted_tenant_scope = EXCLUDED.trusted_tenant_scope \
+                     trusted_tenant_scope = EXCLUDED.trusted_tenant_scope, \
+                     availability_zone = COALESCE(EXCLUDED.availability_zone, mabox_nodes.availability_zone), \
+                     node_role = EXCLUDED.node_role \
                  RETURNING 1\
              ) \
              SELECT nextval('mabox_revision_seq') FROM upserted",
@@ -316,6 +340,8 @@ pub(crate) async fn op_heartbeat(
                 &gpu_vram_mib,
                 &metrics.cuda_driver_version,
                 &metrics.trusted_tenant_scope,
+                &availability_zone,
+                &node_role,
             ],
         )
         .await
@@ -346,6 +372,79 @@ pub(crate) async fn op_heartbeat(
             .map_err(backend_err)?;
     }
     Ok(())
+}
+
+pub(crate) async fn op_update_sandbox_network_policy(
+    client: &Client,
+    key: &SandboxKey,
+    network: &crate::NetworkPolicy,
+    now_unix_ms: u64,
+) -> Result<SandboxRecord, ControlError> {
+    crate::validate_network_policy(network)?;
+    let now_i64 = u64_to_i64(now_unix_ms, "last_activity_unix_ms")?;
+    let mut sandbox = fetch_sandbox(client, key)
+        .await?
+        .ok_or_else(|| ControlError::NotFound(key.clone()))?;
+    if matches!(
+        sandbox.observed,
+        SandboxStateWire::Stopped | SandboxStateWire::Failed
+    ) {
+        return Err(ControlError::InvalidNodeState(format!(
+            "cannot update network policy for terminal sandbox in state {:?}",
+            sandbox.observed
+        )));
+    }
+    let expected_i64 = u64_to_i64(sandbox.revision, "revision")?;
+    sandbox.policy.network = network.clone();
+    let tenant = key.tenant.as_str();
+    let sandbox_id = key.sandbox.as_str();
+    let sql = format!(
+        "WITH updated AS (\
+             UPDATE mabox_sandboxes \
+             SET policy = $4, \
+                 last_activity_unix_ms = $5::bigint, \
+                 revision = revision + 1 \
+             WHERE tenant_id = $1 \
+               AND sandbox_id = $2 \
+               AND revision = $3 \
+               AND observed NOT IN ('Stopped', 'Failed') \
+             RETURNING {SELECT_SANDBOX_COLS}\
+         ) \
+         SELECT {SELECT_SANDBOX_COLS}, nextval('mabox_revision_seq') FROM updated"
+    );
+    let stmt = client.prepare_cached(&sql).await.map_err(backend_err)?;
+    if let Some(row) = client
+        .query_opt(
+            &stmt,
+            &[
+                &tenant,
+                &sandbox_id,
+                &expected_i64,
+                &Json(&sandbox.policy),
+                &now_i64,
+            ],
+        )
+        .await
+        .map_err(backend_err)?
+    {
+        return decode_sandbox(&row, 0)?.to_public();
+    }
+    let latest = fetch_sandbox(client, key)
+        .await?
+        .ok_or_else(|| ControlError::NotFound(key.clone()))?;
+    if matches!(
+        latest.observed,
+        SandboxStateWire::Stopped | SandboxStateWire::Failed
+    ) {
+        return Err(ControlError::InvalidNodeState(format!(
+            "cannot update network policy for terminal sandbox in state {:?}",
+            latest.observed
+        )));
+    }
+    Err(ControlError::RevisionConflict {
+        expected: sandbox.revision,
+        actual: latest.revision,
+    })
 }
 
 #[allow(clippy::too_many_lines)]
@@ -794,6 +893,7 @@ pub(crate) async fn op_assign_node_with_checkpoint_and_overrides(
                        SELECT 1 FROM mabox_nodes \
                        WHERE node_id = $3 \
                          AND lifecycle_state NOT IN ('drained', 'retired') \
+                         AND node_role <> 'cache_only' \
                          AND (\
                              pool = COALESCE(NULLIF(BTRIM(policy->>'pool'), ''), 'default') \
                              OR (\
@@ -802,6 +902,36 @@ pub(crate) async fn op_assign_node_with_checkpoint_and_overrides(
                                      SELECT 1 \
                                      FROM jsonb_array_elements_text(policy->'fallback_pools') AS fp(val) \
                                      WHERE COALESCE(NULLIF(BTRIM(fp.val), ''), 'default') = mabox_nodes.pool\
+                                 )\
+                             )\
+                         ) \
+                         AND (\
+                             COALESCE($10, mabox_sandboxes.policy)->'anti_affinity' IS NULL \
+                             OR COALESCE($10, mabox_sandboxes.policy)->'anti_affinity' = 'null'::jsonb \
+                             OR COALESCE(COALESCE($10, mabox_sandboxes.policy)->'anti_affinity'->>'enforcement', 'hard') <> 'hard' \
+                             OR (\
+                                 (\
+                                     COALESCE(COALESCE($10, mabox_sandboxes.policy)->'anti_affinity'->>'topology_domain', 'availability_zone') <> 'availability_zone' \
+                                     OR NULLIF(BTRIM(LOWER(mabox_nodes.availability_zone)), '') IS NOT NULL\
+                                 ) \
+                                 AND NOT EXISTS (\
+                                     SELECT 1 \
+                                     FROM mabox_sandboxes peer \
+                                     LEFT JOIN mabox_nodes peer_node ON peer_node.node_id = peer.assigned_node \
+                                     WHERE peer.tenant_id = $1 \
+                                       AND peer.sandbox_id <> $2 \
+                                       AND peer.assigned_node IS NOT NULL \
+                                       AND peer.observed IN ('Creating', 'Running', 'Stopping', 'Dormant') \
+                                       AND NULLIF(BTRIM(peer.policy->'anti_affinity'->>'key'), '') \
+                                           = NULLIF(BTRIM(COALESCE($10, mabox_sandboxes.policy)->'anti_affinity'->>'key'), '') \
+                                       AND (\
+                                           peer.assigned_node = $3 \
+                                           OR (\
+                                               COALESCE(COALESCE($10, mabox_sandboxes.policy)->'anti_affinity'->>'topology_domain', 'availability_zone') = 'availability_zone' \
+                                               AND NULLIF(BTRIM(LOWER(peer_node.availability_zone)), '') \
+                                                   = NULLIF(BTRIM(LOWER(mabox_nodes.availability_zone)), '')\
+                                           )\
+                                       )\
                                  )\
                              )\
                          )\
@@ -950,7 +1080,9 @@ pub(crate) async fn op_assign_node_with_checkpoint_and_overrides(
         }
 
         let node_stmt = client
-            .prepare_cached("SELECT pool, lifecycle_state FROM mabox_nodes WHERE node_id = $1")
+            .prepare_cached(
+                "SELECT pool, lifecycle_state, node_role, availability_zone FROM mabox_nodes WHERE node_id = $1",
+            )
             .await
             .map_err(backend_err)?;
         let Some(node_row) = client
@@ -962,6 +1094,14 @@ pub(crate) async fn op_assign_node_with_checkpoint_and_overrides(
         };
         let node_pool: String = node_row.try_get(0).map_err(backend_err)?;
         let node_lifecycle: String = node_row.try_get(1).map_err(backend_err)?;
+        let node_role: String = node_row.try_get(2).map_err(backend_err)?;
+        let node_az: Option<String> = node_row.try_get(3).map_err(backend_err)?;
+        if node_role == "cache_only" {
+            return Err(ControlError::InvalidNodeState(format!(
+                "node {} has role cache_only and cannot accept sandbox assignments",
+                node.0
+            )));
+        }
         if node_lifecycle == "drained" || node_lifecycle == "retired" {
             return Err(ControlError::InvalidNodeState(format!(
                 "node {} is {node_lifecycle} and cannot accept sandbox assignments",
@@ -986,6 +1126,58 @@ pub(crate) async fn op_assign_node_with_checkpoint_and_overrides(
                 node.0,
                 crate::normalize_pool_id(&node_pool)
             )));
+        }
+        let effective_policy = override_policy.unwrap_or(&sandbox.policy);
+        if let Some(aa) = effective_policy.anti_affinity.as_ref()
+            && aa.enforcement == mabox_core::AntiAffinityEnforcement::Hard
+        {
+            let norm_key = aa.normalized_key();
+            let peer_stmt = client
+                .prepare_cached(
+                    "SELECT peer.assigned_node, peer_node.availability_zone \
+                     FROM mabox_sandboxes peer \
+                     LEFT JOIN mabox_nodes peer_node ON peer_node.node_id = peer.assigned_node \
+                     WHERE peer.tenant_id = $1 \
+                       AND peer.sandbox_id <> $2 \
+                       AND peer.assigned_node IS NOT NULL \
+                       AND peer.observed IN ('Creating', 'Running', 'Stopping', 'Dormant') \
+                       AND NULLIF(BTRIM(peer.policy->'anti_affinity'->>'key'), '') = $3",
+                )
+                .await
+                .map_err(backend_err)?;
+            let peer_rows = client
+                .query(&peer_stmt, &[&tenant, &sandbox_id, &norm_key])
+                .await
+                .map_err(backend_err)?;
+            let mut peers = Vec::with_capacity(peer_rows.len());
+            for row in peer_rows {
+                let peer_node_id: String = row.try_get(0).map_err(backend_err)?;
+                let peer_az: Option<String> = row.try_get(1).map_err(backend_err)?;
+                peers.push(mabox_core::fsm::postgres_ha::PlacedPeer {
+                    node_id: peer_node_id,
+                    availability_zone: peer_az,
+                });
+            }
+            let parsed_role =
+                crate::NodeRole::parse(&node_role).unwrap_or(crate::NodeRole::Compute);
+            if let mabox_core::fsm::postgres_ha::AntiAffinityDecision::Rejected(reason) =
+                mabox_core::fsm::postgres_ha::evaluate_anti_affinity_candidate(
+                    aa,
+                    &node.0,
+                    node_az.as_deref(),
+                    crate::placement_role_from_node_role(parsed_role),
+                    &peers,
+                )
+            {
+                return Err(ControlError::InvalidNodeState(
+                    crate::format_anti_affinity_rejection(
+                        key.sandbox.as_str(),
+                        &node.0,
+                        aa,
+                        reason,
+                    ),
+                ));
+            }
         }
         if sandbox.revision != expected_revision {
             return Err(ControlError::RevisionConflict {
@@ -2066,6 +2258,11 @@ pub(crate) async fn op_fork_from_checkpoint_with_options(
         } else {
             src_sb.policy.clone()
         };
+        child_policy.prepare_for_fork(
+            child.sandbox.as_str(),
+            src_sb.runtime_generation.saturating_add(1),
+            normalized_override.is_some(),
+        );
         if !options.is_empty() {
             options.validate_and_apply(&mut child_spec, &mut child_policy)?;
         }

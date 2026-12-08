@@ -2198,11 +2198,18 @@ impl LsmStore {
             .as_ref()
             .map_or_else(|| self.inner.alloc_order(), |existing| existing.order);
         let pool = crate::normalize_pool_id(&metrics.pool).to_owned();
+        let role = metrics.role;
         let recent_activity = metrics.recent_activity_sandboxes;
-        let cached_artifacts = crate::normalize_cached_artifacts(metrics.cached_artifacts);
+        let cached_artifacts = if role.is_cache_only() {
+            Vec::new()
+        } else {
+            crate::normalize_cached_artifacts(metrics.cached_artifacts)
+        };
         let peer_advertise_addr = crate::normalize_peer_advertise_addr(metrics.peer_advertise_addr);
+        let availability_zone = crate::normalize_availability_zone(metrics.availability_zone);
         let (
             prev_peer_addr,
+            prev_availability_zone,
             prev_release,
             prev_agent_ver,
             prev_compat,
@@ -2214,6 +2221,7 @@ impl LsmStore {
         ) = existing_arc.as_ref().map_or_else(
             || {
                 (
+                    None,
                     None,
                     String::new(),
                     String::new(),
@@ -2228,6 +2236,7 @@ impl LsmStore {
             |e| {
                 (
                     e.item.peer_advertise_addr.clone(),
+                    e.item.availability_zone.clone(),
                     e.item.release_id.clone(),
                     e.item.agent_version.clone(),
                     e.item.supported_compat_classes.clone(),
@@ -2239,12 +2248,27 @@ impl LsmStore {
                 )
             },
         );
+        let capacity_cpu = if role.is_cache_only() {
+            0
+        } else {
+            metrics.capacity_cpu
+        };
+        let capacity_cpu_millicores = if role.is_cache_only() {
+            0
+        } else {
+            metrics.capacity_cpu_millicores
+        };
+        let capacity_gpus = if role.is_cache_only() {
+            0
+        } else {
+            metrics.capacity_gpus
+        };
         let persisted = Arc::new(Ordered {
             order,
             item: PersistedNode {
                 id: node.0.clone(),
                 last_heartbeat_unix_ms: now_unix_ms,
-                capacity_cpu: metrics.capacity_cpu,
+                capacity_cpu,
                 capacity_memory_mib: metrics.capacity_memory_mib,
                 physical_cpu: metrics.physical_cpu,
                 physical_memory_mib: metrics.physical_memory_mib,
@@ -2252,6 +2276,8 @@ impl LsmStore {
                 host_cpu_used_pct: metrics.host_cpu_used_pct,
                 preempting: metrics.preempting,
                 pool,
+                availability_zone: availability_zone.or(prev_availability_zone),
+                role,
                 active_ingress_sandboxes: metrics.active_ingress_sandboxes,
                 cached_artifacts,
                 peer_advertise_addr: peer_advertise_addr.or(prev_peer_addr),
@@ -2284,8 +2310,8 @@ impl LsmStore {
                 } else {
                     crate::normalize_runtime_capabilities(metrics.capabilities)
                 },
-                capacity_cpu_millicores: metrics.capacity_cpu_millicores,
-                capacity_gpus: metrics.capacity_gpus,
+                capacity_cpu_millicores,
+                capacity_gpus,
                 gpu_model: metrics.gpu_model,
                 gpu_vram_mib: metrics.gpu_vram_mib,
                 cuda_driver_version: metrics.cuda_driver_version,
@@ -2886,6 +2912,63 @@ impl LsmStore {
         Ok(public)
     }
 
+    /// Lock-free durable update of a non-terminal sandbox's [`crate::NetworkPolicy`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on invalid policy, missing/terminal sandbox, or
+    /// persistence failure.
+    pub fn update_sandbox_network_policy(
+        &self,
+        key: &SandboxKey,
+        network: &crate::NetworkPolicy,
+        now_unix_ms: u64,
+    ) -> Result<SandboxRecord, ControlError> {
+        crate::validate_network_policy(network)?;
+        let sb_g = self.inner.sandboxes.pin();
+        let compute = sb_g.compute(key.clone(), |entry| match entry {
+            None => Operation::Abort(ControlError::NotFound(key.clone())),
+            Some((_, current)) => {
+                if matches!(
+                    current.item.observed,
+                    SandboxStateWire::Stopped | SandboxStateWire::Failed
+                ) {
+                    return Operation::Abort(ControlError::InvalidNodeState(format!(
+                        "cannot update network policy for terminal sandbox in state {:?}",
+                        current.item.observed
+                    )));
+                }
+                let mut updated = current.item.clone();
+                updated.policy.network = network.clone();
+                updated.last_activity_unix_ms = now_unix_ms;
+                updated.revision = updated.revision.saturating_add(1);
+                Operation::Insert(Arc::new(Ordered {
+                    order: current.order,
+                    item: updated,
+                }))
+            }
+        });
+
+        let (old_arc, new_arc) = match compute {
+            Compute::Updated { old, new } => (Arc::clone(old.1), Arc::clone(new.1)),
+            Compute::Aborted(error) => return Err(error),
+            Compute::Inserted(_, _) | Compute::Removed(_, _) => {
+                return Err(ControlError::NotFound(key.clone()));
+            }
+        };
+        drop(sb_g);
+
+        let public = new_arc.item.to_public()?;
+        let _ = self.inner.bump_store_revision();
+        let mut batch = self.inner.new_batch();
+        batch.put_sandbox(key, new_arc.as_ref())?;
+        if let Err(error) = self.inner.commit_batch(batch) {
+            self.revert_sandbox(key, &new_arc, &old_arc);
+            return Err(ControlError::Store(error));
+        }
+        Ok(public)
+    }
+
     /// Lock-free `assign_node`.
     ///
     /// # Errors
@@ -2962,15 +3045,24 @@ impl LsmStore {
             drop(idem_g);
             let idem_guard = IdemGuard::new(self, &idem_key, &slot);
 
-            let Some((target_pool, target_lifecycle)) = self
-                .inner
-                .nodes
-                .pin()
-                .get(&node.0)
-                .map(|entry| (entry.item.pool_id().to_owned(), entry.item.lifecycle_state))
+            let Some((target_pool, target_lifecycle, target_role, target_az)) =
+                self.inner.nodes.pin().get(&node.0).map(|entry| {
+                    (
+                        entry.item.pool_id().to_owned(),
+                        entry.item.lifecycle_state,
+                        entry.item.role,
+                        entry.item.availability_zone.clone(),
+                    )
+                })
             else {
                 return Err(ControlError::NodeNotFound(node.clone()));
             };
+            if target_role.is_cache_only() {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "node {} has role cache_only and cannot accept sandbox assignments",
+                    node.0
+                )));
+            }
             if matches!(
                 target_lifecycle,
                 crate::NodeLifecycleState::Drained | crate::NodeLifecycleState::Retired
@@ -2980,6 +3072,80 @@ impl LsmStore {
                     node.0,
                     target_lifecycle.as_str()
                 )));
+            }
+
+            // Fail-closed hard anti-affinity enforcement across nodes & AZs (`INV-S14`).
+            let effective_anti_affinity = {
+                let sb_read = self.inner.sandboxes.pin();
+                sb_read.get(key).and_then(|current| {
+                    let mut policy = current.item.policy.clone();
+                    if let Some(opts) = restore_options
+                        && !opts.is_empty()
+                    {
+                        let mut spec = current.item.spec.clone();
+                        let _ = opts.validate_and_apply(&mut spec, &mut policy);
+                    }
+                    policy.anti_affinity
+                })
+            };
+            if let Some(aa) = effective_anti_affinity.as_ref()
+                && aa.enforcement == mabox_core::AntiAffinityEnforcement::Hard
+            {
+                let norm_key = aa.normalized_key();
+                let node_g = self.inner.nodes.pin();
+                let sb_read = self.inner.sandboxes.pin();
+                let mut peers = Vec::new();
+                for (peer_key, peer_entry) in &sb_read {
+                    if peer_key.tenant != key.tenant || peer_key.sandbox == key.sandbox {
+                        continue;
+                    }
+                    let peer = &peer_entry.item;
+                    if !matches!(
+                        peer.observed,
+                        SandboxStateWire::Creating
+                            | SandboxStateWire::Running
+                            | SandboxStateWire::Stopping
+                            | SandboxStateWire::Dormant
+                    ) {
+                        continue;
+                    }
+                    let Some(peer_node) = peer.assigned_node.as_deref() else {
+                        continue;
+                    };
+                    let matches_group = peer
+                        .policy
+                        .anti_affinity
+                        .as_ref()
+                        .is_some_and(|p| p.normalized_key() == norm_key);
+                    if !matches_group {
+                        continue;
+                    }
+                    let peer_az = node_g
+                        .get(peer_node)
+                        .and_then(|n| n.item.availability_zone.clone());
+                    peers.push(mabox_core::fsm::postgres_ha::PlacedPeer {
+                        node_id: peer_node.to_owned(),
+                        availability_zone: peer_az,
+                    });
+                }
+                if let mabox_core::fsm::postgres_ha::AntiAffinityDecision::Rejected(reason) =
+                    mabox_core::fsm::postgres_ha::evaluate_anti_affinity_candidate(
+                        aa,
+                        &node.0,
+                        target_az.as_deref(),
+                        crate::placement_role_from_node_role(target_role),
+                        &peers,
+                    )
+                {
+                    return Err(ControlError::InvalidNodeState(
+                        crate::format_anti_affinity_rejection(
+                            key.sandbox.as_str(),
+                            &node.0,
+                            aa,
+                            reason,
+                        ),
+                    ));
+                }
             }
 
             let sb_g = self.inner.sandboxes.pin();
@@ -4367,6 +4533,11 @@ impl LsmStore {
                 }
                 child_record.policy = override_policy;
             }
+            child_record.policy.prepare_for_fork(
+                child.sandbox.as_str(),
+                child_record.runtime_generation,
+                normalized_override.is_some(),
+            );
             if !options.is_empty()
                 && let Err(error) =
                     options.validate_and_apply(&mut child_record.spec, &mut child_record.policy)
@@ -5391,15 +5562,11 @@ impl LsmStore {
                     && sb.assigned_node.is_none()
             })
             .map(|sb| {
-                let pool = sb.pool_id().to_owned();
                 let preferred_artifacts = crate::sandbox_preferred_artifacts(&sb, None, None);
                 crate::PendingAssignmentCandidate {
                     tenant: sb.tenant,
                     sandbox: sb.sandbox,
-                    vcpu_count: sb.spec.vcpu_count,
-                    memory_mib: sb.spec.memory_mib,
                     revision: sb.revision,
-                    pool,
                     preferred_artifacts,
                 }
             })
@@ -5412,14 +5579,21 @@ impl LsmStore {
 
         for candidate in pending {
             let state = self.load_state()?;
-            let Some(target) = state.select_node_for_spec_with_affinity_in_pool(
-                u32::from(candidate.vcpu_count),
-                u64::from(candidate.memory_mib),
+            let Some(sb) = state
+                .sandboxes
+                .iter()
+                .find(|sb| sb.tenant == candidate.tenant && sb.sandbox == candidate.sandbox)
+            else {
+                continue;
+            };
+            let Ok(Some(target)) = state.select_node_for_sandbox_with_policy(
+                sb,
+                None,
                 now_unix_ms,
                 max_heartbeat_age_ms,
                 strategy,
-                Some(candidate.pool.as_str()),
                 &candidate.preferred_artifacts,
+                None,
             ) else {
                 continue;
             };
@@ -7769,6 +7943,34 @@ impl LsmStore {
             return Err(ControlError::Store(err));
         }
         Ok(updated_arc.as_ref().clone())
+    }
+
+    /// Returns healthy same-pool, same-AZ Tier-2 `CacheOnly` nodes for worker
+    /// heartbeat discovery (Issue #85 Phase 2).
+    #[must_use]
+    pub fn list_healthy_cache_nodes(
+        &self,
+        pool: &str,
+        requester_az: Option<&str>,
+        exclude_node_id: Option<&str>,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+    ) -> Vec<crate::CacheNodeInfo> {
+        let nodes: Vec<PersistedNode> = self
+            .inner
+            .nodes
+            .pin()
+            .values()
+            .map(|ordered| ordered.item.clone())
+            .collect();
+        crate::collect_healthy_cache_nodes(
+            &nodes,
+            pool,
+            requester_az,
+            exclude_node_id,
+            now_unix_ms,
+            max_heartbeat_age_ms,
+        )
     }
 
     /// Queries item and partition ranges for an active exchange, attaching live

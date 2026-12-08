@@ -94,6 +94,8 @@ pub type NodeShard = Arc<AsyncMutex<LoopbackNode<ManagedRuntime>>>;
 pub struct WorkerPollRequest {
     pub node_id: String,
     pub pool: String,
+    pub availability_zone: Option<String>,
+    pub role: mabox_control::NodeRole,
     pub capacity_cpu: u32,
     pub capacity_memory_mib: u64,
     pub physical_cpu: u32,
@@ -137,6 +139,7 @@ pub struct WorkerPollResponse {
     pub exec_signals: Vec<NodeExecSignalDispatch>,
     pub data_rpcs: Vec<NodeDataRpcDispatch>,
     pub artifact_prewarms: Vec<mabox_control::NodeArtifactPrewarmDispatch>,
+    pub cache_nodes: Vec<mabox_control::CacheNodeInfo>,
 }
 
 /// Default timeout waiting for a target peer node to eagerly materialize and
@@ -332,6 +335,12 @@ pub trait ControlTransport: Clone + Send + Sync + 'static {
 pub struct ShardedWorkerConfig {
     pub node_id: String,
     pub pool: String,
+    /// Optional cloud availability zone advertised on heartbeats for AZ-aware
+    /// Peer CAS routing and Tier-2 cache discovery (Issue #85 Phase 0).
+    pub availability_zone: Option<String>,
+    /// Execution role of this node (`Compute` default, or `CacheOnly` Tier-2
+    /// shared cache node that never accepts sandbox placements, Issue #85 Phase 1).
+    pub role: mabox_control::NodeRole,
     pub physical_cpu: u32,
     pub overcommit: OvercommitConfig,
     pub explicit_cpu: Option<u32>,
@@ -436,6 +445,12 @@ pub struct ShardedWorkerConfig {
     /// Optional node-wide zero-compute `Dormant` rootfs handler wired into
     /// `WorkerIngressRegistry` `MaboxMux (port 0)` and lifecycle transitions (ADR-014 §4).
     pub dormant_handler: Option<Arc<DormantFsHandler>>,
+    /// Optional pre-wired host [`SandboxVfsManager`] (sharing the host's
+    /// [`mabox_storage::SharedNvmeCacheBudget`] and [`crate::PeerServerConfig::vfs_read_cache`]).
+    pub vfs_manager: Option<Arc<SandboxVfsManager>>,
+    /// Optional outbound Peer CAS client config (auth token / mTLS) for VFS
+    /// same-AZ peer chunk read-through.
+    pub peer_client_config: Option<mabox_storage::PeerClientConfig>,
 }
 
 #[derive(Clone, Debug)]
@@ -916,14 +931,41 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             (CachedArtifactScanner::default(), None, None)
         };
 
-    let vfs_root = artifact_scanner
-        .storage_root
-        .clone()
-        .unwrap_or_else(|| std::env::temp_dir().join(format!("mabox-vfs-{}", config.node_id)))
-        .join("vfs");
-    let vfs_manager = SandboxVfsManager::new(vfs_root, OutboundEndpointPolicy::from_env())
+    let vfs_manager = if let Some(existing) = config.vfs_manager.clone() {
+        Some(existing)
+    } else {
+        let vfs_root = artifact_scanner
+            .storage_root
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir().join(format!("mabox-vfs-{}", config.node_id)))
+            .join("vfs");
+        let created = if let Some(budget) = shared_layer_store
+            .as_ref()
+            .and_then(mabox_storage::LayerStore::shared_nvme_budget)
+        {
+            SandboxVfsManager::new_with_shared_nvme_budget(
+                vfs_root,
+                OutboundEndpointPolicy::from_env(),
+                budget,
+            )
+        } else {
+            SandboxVfsManager::new(vfs_root, OutboundEndpointPolicy::from_env())
+        }
         .map(Arc::new)
         .ok();
+        if let (Some(vfs), Some(hints)) = (&created, &config.peer_hints) {
+            let peer_backend = Arc::new(mabox_storage::PeerFallbackBackend::new(
+                None,
+                hints.clone(),
+                config.peer_client_config.clone().unwrap_or_default(),
+            ));
+            vfs.set_peer_chunk_fetcher(Some(Arc::new(crate::PeerCasChunkFetcher::new(
+                shared_layer_store.clone(),
+                peer_backend,
+            ))));
+        }
+        created
+    };
     if let (Some(handler), Some(vfs)) = (&config.dormant_handler, &vfs_manager) {
         handler.set_vfs_manager(Arc::clone(vfs));
     }
@@ -1140,8 +1182,10 @@ pub async fn run_sharded_worker<T: ControlTransport>(
                 compute_worker_physical_capacity(&config, host_mem);
         }
 
+        let is_cache_only = config.role.is_cache_only();
         let preempting = preempting_flag.load(std::sync::atomic::Ordering::Acquire);
-        let cordoned = preempting
+        let cordoned = is_cache_only
+            || preempting
             || config
                 .overcommit
                 .is_under_hard_cpu_pressure(host_cpu_used_pct);
@@ -1202,7 +1246,9 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             });
         }
 
-        if shared.cache_scan_dirty.swap(false, Ordering::AcqRel) {
+        if is_cache_only {
+            cached_artifacts.clear();
+        } else if shared.cache_scan_dirty.swap(false, Ordering::AcqRel) {
             let mut merged = if artifact_scanner.is_enabled() {
                 let scanner = artifact_scanner.clone();
                 tokio::task::spawn_blocking(move || scanner.scan())
@@ -1263,6 +1309,8 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         let poll_req = WorkerPollRequest {
             node_id: config.node_id.clone(),
             pool: node_pool.clone(),
+            availability_zone: config.availability_zone.clone(),
+            role: config.role,
             capacity_cpu: poll_cpu,
             capacity_memory_mib: poll_mem,
             physical_cpu: advertised_physical_cpu,
@@ -1736,6 +1784,17 @@ fn dispatch_batch<T: ControlTransport>(
 ) -> usize {
     if let Some(hook) = &shared.on_edge_tunnel_addrs {
         hook(response.edge_tunnel_addrs);
+    }
+    if let Some(hints) = &shared.peer_hints {
+        let endpoints: Vec<mabox_storage::CacheNodeEndpoint> = response
+            .cache_nodes
+            .iter()
+            .map(|node| mabox_storage::CacheNodeEndpoint {
+                node_id: node.node_id.clone(),
+                peer_url: node.peer_advertise_addr.clone(),
+            })
+            .collect();
+        hints.set_cache_nodes(&endpoints);
     }
     let mut dispatched_new = 0_usize;
 
@@ -2444,6 +2503,28 @@ async fn execute_direct_exec_rpc<T: ControlTransport>(
     }
 }
 
+fn check_data_rpc_fence_not_stale(
+    active_fences: &StdMutex<HashMap<String, ActiveSandboxFence>>,
+    sandbox: &str,
+    incoming_fence: u64,
+) -> Result<(), String> {
+    if incoming_fence == 0 {
+        return Ok(());
+    }
+    let guard = active_fences
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(active) = guard.get(sandbox)
+        && active.fence_token > incoming_fence
+    {
+        return Err(format!(
+            "stale fence_token {incoming_fence} for sandbox {sandbox} (active fence_token is {})",
+            active.fence_token
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
 async fn execute_data_rpc_dispatch<T: ControlTransport>(
     ctx: WorkerShared<T>,
@@ -2630,6 +2711,58 @@ async fn execute_data_rpc_dispatch<T: ControlTransport>(
                     status: 501,
                     message: "host VFS manager is not initialized on this node".to_owned(),
                 },
+            };
+            let _ = ctx.transport.complete_data_rpc(rpc_id, result).await;
+            return;
+        }
+        SandboxDataRpcKind::UpdateEgressProxy {
+            network,
+            drain_active,
+            fence_token,
+        } => {
+            let result = if let Err(message) =
+                check_data_rpc_fence_not_stale(&ctx.active_fences, &dispatch.sandbox, fence_token)
+            {
+                DataRpcResultPayload::Error {
+                    status: 409,
+                    message,
+                }
+            } else {
+                let shard = Arc::clone(
+                    &ctx.shards[worker_shard_index(&dispatch.sandbox, ctx.shards.len())],
+                );
+                let update_res = {
+                    let mut guard = shard.lock().await;
+                    SandboxId::new(dispatch.sandbox.clone())
+                        .map_err(|e| (400_u16, e.to_string()))
+                        .and_then(|id| {
+                            guard
+                                .agent_mut()
+                                .runtime_mut()
+                                .update_egress_proxy_policy(&id, &network, drain_active)
+                                .map_err(|e| {
+                                    let msg = e.to_string();
+                                    let status = if msg.contains("not found") {
+                                        404
+                                    } else if msg.contains("no active host-side egress proxy") {
+                                        409
+                                    } else {
+                                        400
+                                    };
+                                    (status, msg)
+                                })
+                        })
+                };
+                match update_res {
+                    Ok((upstream_route_id, upstream_proxy_host)) => {
+                        DataRpcResultPayload::EgressProxyUpdated {
+                            upstream_route_id,
+                            upstream_proxy_host,
+                            drained_active: drain_active,
+                        }
+                    }
+                    Err((status, message)) => DataRpcResultPayload::Error { status, message },
+                }
             };
             let _ = ctx.transport.complete_data_rpc(rpc_id, result).await;
             return;
@@ -2848,7 +2981,8 @@ async fn execute_data_rpc_dispatch<T: ControlTransport>(
         | SandboxDataRpcKind::MountRollback { .. }
         | SandboxDataRpcKind::MountInvalidate { .. }
         | SandboxDataRpcKind::MountAttach { .. }
-        | SandboxDataRpcKind::MountDetach { .. } => unreachable!("handled above"),
+        | SandboxDataRpcKind::MountDetach { .. }
+        | SandboxDataRpcKind::UpdateEgressProxy { .. } => unreachable!("handled above"),
     };
 
     if let Err(error) = ctx.transport.complete_data_rpc(rpc_id, result).await {
@@ -4833,6 +4967,8 @@ mod tests {
         let config = ShardedWorkerConfig {
             node_id: "test-node".to_owned(),
             pool: DEFAULT_POOL_ID.to_owned(),
+            availability_zone: None,
+            role: mabox_control::NodeRole::Compute,
             physical_cpu: 4,
             overcommit: OvercommitConfig::default(),
             explicit_cpu: Some(16),
@@ -4880,6 +5016,8 @@ mod tests {
             cuda_driver_version: None,
             trusted_tenant_scope: None,
             dormant_handler: None,
+            vfs_manager: None,
+            peer_client_config: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -5021,6 +5159,8 @@ mod tests {
         let config = ShardedWorkerConfig {
             node_id: "builder-node-1".to_owned(),
             pool: DEFAULT_POOL_ID.to_owned(),
+            availability_zone: None,
+            role: mabox_control::NodeRole::Compute,
             physical_cpu: 4,
             overcommit: OvercommitConfig::default(),
             explicit_cpu: Some(8),
@@ -5068,6 +5208,8 @@ mod tests {
             cuda_driver_version: None,
             trusted_tenant_scope: None,
             dormant_handler: None,
+            vfs_manager: None,
+            peer_client_config: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -5160,6 +5302,8 @@ mod tests {
         let config = ShardedWorkerConfig {
             node_id: "gc-node-1".to_owned(),
             pool: DEFAULT_POOL_ID.to_owned(),
+            availability_zone: None,
+            role: mabox_control::NodeRole::Compute,
             physical_cpu: 4,
             overcommit: OvercommitConfig::default(),
             explicit_cpu: Some(8),
@@ -5207,6 +5351,8 @@ mod tests {
             cuda_driver_version: None,
             trusted_tenant_scope: None,
             dormant_handler: None,
+            vfs_manager: None,
+            peer_client_config: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -5317,6 +5463,8 @@ mod tests {
         let config = ShardedWorkerConfig {
             node_id: "track-a-node".to_owned(),
             pool: DEFAULT_POOL_ID.to_owned(),
+            availability_zone: None,
+            role: mabox_control::NodeRole::Compute,
             physical_cpu: 4,
             overcommit: OvercommitConfig::default(),
             explicit_cpu: Some(8),
@@ -5364,6 +5512,8 @@ mod tests {
             cuda_driver_version: None,
             trusted_tenant_scope: None,
             dormant_handler: None,
+            vfs_manager: None,
+            peer_client_config: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -5570,6 +5720,8 @@ mod tests {
         let config = ShardedWorkerConfig {
             node_id: "direct-exec-node".to_owned(),
             pool: DEFAULT_POOL_ID.to_owned(),
+            availability_zone: None,
+            role: mabox_control::NodeRole::Compute,
             physical_cpu: 4,
             overcommit: OvercommitConfig::default(),
             explicit_cpu: Some(8),
@@ -5617,6 +5769,8 @@ mod tests {
             cuda_driver_version: None,
             trusted_tenant_scope: None,
             dormant_handler: None,
+            vfs_manager: None,
+            peer_client_config: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -5792,6 +5946,8 @@ mod tests {
         let config = ShardedWorkerConfig {
             node_id: "spot-drain-node".to_owned(),
             pool: DEFAULT_POOL_ID.to_owned(),
+            availability_zone: None,
+            role: mabox_control::NodeRole::Compute,
             physical_cpu: 16,
             overcommit: OvercommitConfig::default(),
             explicit_cpu: Some(32),
@@ -5839,6 +5995,8 @@ mod tests {
             cuda_driver_version: None,
             trusted_tenant_scope: None,
             dormant_handler: None,
+            vfs_manager: None,
+            peer_client_config: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -6079,6 +6237,8 @@ mod tests {
             let config = ShardedWorkerConfig {
                 node_id: "node-no-cp".to_owned(),
                 pool: DEFAULT_POOL_ID.to_owned(),
+                availability_zone: None,
+                role: mabox_control::NodeRole::Compute,
                 physical_cpu: 8,
                 overcommit: OvercommitConfig::default(),
                 explicit_cpu: Some(8),
@@ -6126,6 +6286,8 @@ mod tests {
                 cuda_driver_version: None,
                 trusted_tenant_scope: None,
                 dormant_handler: None,
+                vfs_manager: None,
+                peer_client_config: None,
             };
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let (ready_tx, ready_rx) = oneshot::channel();
@@ -6196,6 +6358,8 @@ mod tests {
             let config = ShardedWorkerConfig {
                 node_id: "node-mixed-cp".to_owned(),
                 pool: DEFAULT_POOL_ID.to_owned(),
+                availability_zone: None,
+                role: mabox_control::NodeRole::Compute,
                 physical_cpu: 8,
                 overcommit: OvercommitConfig::default(),
                 explicit_cpu: Some(8),
@@ -6243,6 +6407,8 @@ mod tests {
                 cuda_driver_version: None,
                 trusted_tenant_scope: None,
                 dormant_handler: None,
+                vfs_manager: None,
+                peer_client_config: None,
             };
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let (ready_tx, ready_rx) = oneshot::channel();
@@ -6356,6 +6522,8 @@ mod tests {
         let config = ShardedWorkerConfig {
             node_id: "node-rl-1".to_owned(),
             pool: DEFAULT_POOL_ID.to_owned(),
+            availability_zone: None,
+            role: mabox_control::NodeRole::Compute,
             physical_cpu: 8,
             overcommit: OvercommitConfig::default(),
             explicit_cpu: Some(8),
@@ -6403,6 +6571,8 @@ mod tests {
             cuda_driver_version: None,
             trusted_tenant_scope: None,
             dormant_handler: None,
+            vfs_manager: None,
+            peer_client_config: None,
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -6544,6 +6714,8 @@ mod tests {
         let config = ShardedWorkerConfig {
             node_id: "node-peer-1".to_owned(),
             pool: DEFAULT_POOL_ID.to_owned(),
+            availability_zone: None,
+            role: mabox_control::NodeRole::Compute,
             physical_cpu: 4,
             overcommit: OvercommitConfig::default(),
             explicit_cpu: Some(4),
@@ -6591,6 +6763,8 @@ mod tests {
             cuda_driver_version: None,
             trusted_tenant_scope: None,
             dormant_handler: None,
+            vfs_manager: None,
+            peer_client_config: None,
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -6925,6 +7099,8 @@ mod tests {
         let config = ShardedWorkerConfig {
             node_id: "node-reattach-1".to_owned(),
             pool: DEFAULT_POOL_ID.to_owned(),
+            availability_zone: None,
+            role: mabox_control::NodeRole::Compute,
             physical_cpu: 4,
             overcommit: OvercommitConfig::default(),
             explicit_cpu: Some(4),
@@ -6972,6 +7148,8 @@ mod tests {
             cuda_driver_version: None,
             trusted_tenant_scope: None,
             dormant_handler: None,
+            vfs_manager: None,
+            peer_client_config: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -7043,6 +7221,8 @@ mod tests {
         let config = ShardedWorkerConfig {
             node_id: "node-gc-1".to_owned(),
             pool: DEFAULT_POOL_ID.to_owned(),
+            availability_zone: None,
+            role: mabox_control::NodeRole::Compute,
             physical_cpu: 4,
             overcommit: OvercommitConfig::default(),
             explicit_cpu: Some(4),
@@ -7090,6 +7270,8 @@ mod tests {
             cuda_driver_version: None,
             trusted_tenant_scope: None,
             dormant_handler: None,
+            vfs_manager: None,
+            peer_client_config: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -7182,6 +7364,8 @@ mod tests {
         let config = ShardedWorkerConfig {
             node_id: "node-dorm-wake".to_owned(),
             pool: DEFAULT_POOL_ID.to_owned(),
+            availability_zone: None,
+            role: mabox_control::NodeRole::Compute,
             physical_cpu: 4,
             overcommit: OvercommitConfig::default(),
             explicit_cpu: Some(4),
@@ -7229,6 +7413,8 @@ mod tests {
             cuda_driver_version: None,
             trusted_tenant_scope: None,
             dormant_handler: Some(Arc::clone(&dormant_handler)),
+            vfs_manager: None,
+            peer_client_config: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -7444,5 +7630,77 @@ mod tests {
         let _ = shutdown_tx.send(true);
         let _ = handle.await;
         let _ = std::fs::remove_dir_all(&dormant_tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn worker_update_egress_proxy_rpc_enforces_fence_and_updates_runtime_policy() {
+        use std::collections::HashMap;
+
+        use super::{ActiveSandboxFence, check_data_rpc_fence_not_stale};
+
+        let mut active_fences: HashMap<String, ActiveSandboxFence> = HashMap::new();
+        active_fences.insert(
+            "sb-rpc-1".to_owned(),
+            ActiveSandboxFence {
+                tenant: "acme".to_owned(),
+                generation: 2,
+                fence_token: 5,
+                compat_class_id: None,
+                checkpoint_on_shutdown: false,
+            },
+        );
+        let fence_lock = StdMutex::new(active_fences);
+        assert!(check_data_rpc_fence_not_stale(&fence_lock, "sb-rpc-1", 4).is_err());
+        assert!(check_data_rpc_fence_not_stale(&fence_lock, "sb-rpc-1", 5).is_ok());
+        assert!(check_data_rpc_fence_not_stale(&fence_lock, "sb-rpc-1", 6).is_ok());
+
+        let mut rt = ManagedRuntime::InMemory(Box::new(crate::InMemoryRuntime::new(
+            crate::InMemoryRuntimeConfig::default(),
+        )));
+        let sb_id = mabox_core::SandboxId::new("sb-rpc-1").unwrap();
+        let spec = mabox_core::SandboxSpec {
+            image_ref: "oci://example/browser:latest".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            hard_ttl: Some(Duration::from_secs(600)),
+            lease_ttl: Some(Duration::from_secs(300)),
+            renewal_window: Duration::from_secs(30),
+        };
+        crate::RuntimeControl::launch_with_policy(
+            &mut rt,
+            &sb_id,
+            &spec,
+            &SandboxPolicy::default(),
+        )
+        .expect("launch in-memory");
+
+        let net = mabox_control::NetworkPolicy {
+            upstream_proxy: Some(mabox_control::UpstreamProxyPolicy {
+                endpoint: "socks5h://pool2.vendor.example:1080".to_owned(),
+                route_id: Some("pool-2".to_owned()),
+                session_key: Some("sticky-2".to_owned()),
+                ..mabox_control::UpstreamProxyPolicy::default()
+            }),
+            ..mabox_control::NetworkPolicy::default()
+        };
+        let (route_id, proxy_host) = rt
+            .update_egress_proxy_policy(&sb_id, &net, true)
+            .expect("hot reload in-memory");
+        assert_eq!(route_id.as_deref(), Some("pool-2"));
+        assert_eq!(
+            proxy_host.as_deref(),
+            Some("socks5h://pool2.vendor.example:1080")
+        );
+        assert_eq!(
+            rt.sandbox_policy(&sb_id)
+                .unwrap()
+                .network
+                .upstream_proxy
+                .as_ref()
+                .unwrap()
+                .session_key
+                .as_deref(),
+            Some("sticky-2")
+        );
     }
 }

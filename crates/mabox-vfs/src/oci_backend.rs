@@ -785,6 +785,22 @@ impl VfsObjectStore for OciVfsBackend {
         Ok(())
     }
 
+    fn immutable_cas_digest(&self, key: &str) -> Option<String> {
+        let rel = key.trim_matches('/');
+        if let OciTreeBacking::LazyEstargz { files, .. } = &self.backing {
+            let entry = files.get(rel)?;
+            let hex = entry
+                .etag
+                .strip_prefix("sha256:")
+                .unwrap_or(entry.etag.as_str())
+                .trim();
+            if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Some(hex.to_ascii_lowercase());
+            }
+        }
+        None
+    }
+
     fn head_object(&self, key: &str) -> Result<Option<ObjectMeta>, VfsError> {
         let rel = key.trim_matches('/');
         if rel.is_empty() {

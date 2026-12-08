@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use mabox_control::{
     GoldenSnapshotRef, NetworkAction, NetworkPolicy, SandboxPolicy, TemplateBuildStep,
-    TemplateOciMetadata, TemplateSpec,
+    TemplateOciMetadata, TemplateSpec, WorkingSetRef,
 };
 use mabox_core::SandboxId;
 use mabox_core::fsm::node::GpuCheckpointCompatSpec;
@@ -21,11 +21,209 @@ use mabox_oci::{
     BuiltOciRootfs, Ext4PackOptions, GUEST_INIT_PATH, OciBuildRequest, OciImageConfig, OciPlatform,
     RegistryAuth, base64_decode, build_rootfs_from_oci, compute_step_cache_key,
 };
+use mabox_storage::{
+    CheckpointManifest, DEFAULT_ROOTFS_WORKING_SET_MAX_BYTES, DEFAULT_WORKING_SET_MAX_BYTES,
+    LayerStore, WorkingSetProfile,
+};
 
 use crate::{CheckpointRef, ExecRequest, RuntimeControl};
 
 const BUILD_READY_TIMEOUT: Duration = Duration::from_secs(45);
 const DEFAULT_STEP_TIMEOUT_MS: u64 = 600_000;
+const DEFAULT_WORKING_SET_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Configuration for optional post-build working-set access capture during
+/// Golden Snapshot publication (Issue #92).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkingSetCaptureConfig {
+    /// Maximum logical guest-memory working-set bytes captured during probe restore (default: 64 MiB).
+    pub max_memory_bytes: u64,
+    /// Maximum logical rootfs working-set bytes captured during probe restore (default: 16 MiB).
+    pub max_rootfs_bytes: u64,
+    /// Optional shell probe command executed during the probe restore window.
+    /// When `None`, defaults to the template's last `ReadyCmd` (or guest-agent readiness).
+    pub probe_cmd: Option<String>,
+    /// Maximum duration allowed for probe restore readiness and probe command execution.
+    pub probe_timeout: Duration,
+}
+
+impl Default for WorkingSetCaptureConfig {
+    fn default() -> Self {
+        Self {
+            max_memory_bytes: DEFAULT_WORKING_SET_MAX_BYTES,
+            max_rootfs_bytes: DEFAULT_ROOTFS_WORKING_SET_MAX_BYTES,
+            probe_cmd: None,
+            probe_timeout: DEFAULT_WORKING_SET_PROBE_TIMEOUT,
+        }
+    }
+}
+
+/// Summary produced after capturing, packing, and attaching working-set
+/// prefetch profiles onto a Golden Snapshot checkpoint.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct WorkingSetCaptureReport {
+    pub memory_hot_chunks: usize,
+    pub memory_hot_pages: usize,
+    pub memory_packed_bytes: u64,
+    pub rootfs_hot_chunks: usize,
+    pub rootfs_packed_bytes: u64,
+    pub working_set_ref: Option<WorkingSetRef>,
+}
+
+/// Extracts the last `ReadyCmd` command from template build steps for use as
+/// the post-build working-set capture probe command.
+#[must_use]
+pub fn extract_probe_cmd_from_steps(steps: &[TemplateBuildStep]) -> Option<String> {
+    steps.iter().rev().find_map(|step| match step {
+        TemplateBuildStep::ReadyCmd { cmd, .. } if !cmd.trim().is_empty() => Some(cmd.clone()),
+        _ => None,
+    })
+}
+
+/// Builds a lightweight control-plane [`WorkingSetRef`] summary from a
+/// [`CheckpointManifest`]'s effective memory and rootfs working-set profiles.
+#[must_use]
+pub fn build_working_set_ref(manifest: &CheckpointManifest) -> Option<WorkingSetRef> {
+    let mem = manifest.effective_memory_working_set();
+    let rootfs = manifest.effective_rootfs_working_set();
+    if mem.is_none() && rootfs.is_none() {
+        return None;
+    }
+    let reference = WorkingSetRef {
+        memory_blob_digest: mem
+            .and_then(WorkingSetProfile::packed_blob_digest)
+            .map(|d| d.as_str().to_owned()),
+        memory_blob_bytes: mem.map_or(0, WorkingSetProfile::packed_wire_bytes),
+        memory_hot_chunks: mem.map_or(0, |ws| {
+            u32::try_from(ws.hot_chunk_count()).unwrap_or(u32::MAX)
+        }),
+        rootfs_blob_digest: rootfs
+            .and_then(WorkingSetProfile::packed_blob_digest)
+            .map(|d| d.as_str().to_owned()),
+        rootfs_blob_bytes: rootfs.map_or(0, WorkingSetProfile::packed_wire_bytes),
+        rootfs_hot_chunks: rootfs.map_or(0, |ws| {
+            u32::try_from(ws.hot_chunk_count()).unwrap_or(u32::MAX)
+        }),
+    };
+    (!reference.is_empty()).then_some(reference)
+}
+
+/// Runs the post-build working-set capture probe window inside an ephemeral
+/// probe-restored sandbox: waits for guest-agent responsiveness and executes an
+/// optional `probe_cmd` (e.g., the template's `ReadyCmd`).
+///
+/// # Errors
+///
+/// Returns a descriptive error string if the probe sandbox fails readiness or
+/// the probe command exits non-zero.
+pub fn run_working_set_probe_on_runtime<R>(
+    runtime: &mut R,
+    sandbox_id: &SandboxId,
+    probe_cmd: Option<&str>,
+    oci_metadata: &TemplateOciMetadata,
+    next_req_id: &mut u64,
+    timeout: Duration,
+    logs: &mut Vec<String>,
+) -> Result<(), String>
+where
+    R: RuntimeControl,
+    R::Error: std::fmt::Display,
+{
+    wait_for_build_sandbox_ready(runtime, sandbox_id, next_req_id, timeout)?;
+    if let Some(cmd) = probe_cmd.map(str::trim).filter(|c| !c.is_empty()) {
+        let req_id = *next_req_id;
+        *next_req_id = next_req_id.saturating_add(1);
+        let timeout_ms = u64::try_from(timeout.as_millis())
+            .unwrap_or(15_000)
+            .clamp(500, 300_000);
+        let exec_req = ExecRequest {
+            request_id: req_id,
+            program: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), cmd.to_owned()],
+            cwd: oci_metadata.working_dir.clone(),
+            env: oci_metadata.env.clone(),
+            timeout_ms: Some(timeout_ms),
+        };
+        let res = runtime
+            .exec(sandbox_id, &exec_req)
+            .map_err(|err| format!("working-set probe `{cmd}` failed: {err}"))?;
+        if res.exit_code != 0 {
+            return Err(format!(
+                "working-set probe `{cmd}` exited {}: {}",
+                res.exit_code,
+                String::from_utf8_lossy(&res.stderr).trim()
+            ));
+        }
+        logs.push(format!("working-set probe `{cmd}` -> ok"));
+    }
+    Ok(())
+}
+
+/// Packs captured UFFD memory and/or ublk rootfs working-set traces into
+/// contiguous CAS blobs, attaches them to the Golden Snapshot manifest (and
+/// remote backend if configured), marks them template-protected, and returns
+/// the updated manifest + [`WorkingSetCaptureReport`].
+///
+/// # Errors
+///
+/// Returns a descriptive error string if packing, SHA-256 verification, or
+/// manifest publication fails.
+pub fn pack_and_attach_golden_working_set(
+    storage: &LayerStore,
+    source_sandbox: &str,
+    checkpoint_id: &str,
+    memory_trace: Option<&mabox_uffd::WorkingSetTrace>,
+    rootfs_trace: Option<&mabox_ublk::RootfsWorkingSetTrace>,
+    max_memory_bytes: u64,
+    max_rootfs_bytes: u64,
+) -> Result<(CheckpointManifest, WorkingSetCaptureReport), String> {
+    let mem_chunks = memory_trace.map_or(&[][..], |t| t.chunk_indices.as_slice());
+    let mem_pages = memory_trace.map_or(&[][..], |t| t.page_offsets.as_slice());
+    let rootfs_chunks = rootfs_trace.map_or(&[][..], |t| t.chunk_indices.as_slice());
+    let rootfs_chunk_bytes = rootfs_trace.map(|t| t.chunk_bytes);
+
+    let updated = storage
+        .pack_and_attach_checkpoint_working_set(
+            source_sandbox,
+            checkpoint_id,
+            mem_chunks,
+            mem_pages,
+            max_memory_bytes,
+            rootfs_chunks,
+            rootfs_chunk_bytes,
+            max_rootfs_bytes,
+        )
+        .map_err(|err| format!("pack working set for {source_sandbox}/{checkpoint_id}: {err}"))?;
+
+    let mut protected = Vec::new();
+    if let Some(digest) = updated
+        .effective_memory_working_set()
+        .and_then(WorkingSetProfile::packed_blob_digest)
+    {
+        protected.push(digest.clone());
+    }
+    if let Some(digest) = updated
+        .effective_rootfs_working_set()
+        .and_then(WorkingSetProfile::packed_blob_digest)
+    {
+        protected.push(digest.clone());
+    }
+    if !protected.is_empty() {
+        storage.mark_template_protected(&protected);
+    }
+
+    let mem_ws = updated.effective_memory_working_set();
+    let rootfs_ws = updated.effective_rootfs_working_set();
+    let report = WorkingSetCaptureReport {
+        memory_hot_chunks: mem_ws.map_or(0, WorkingSetProfile::hot_chunk_count),
+        memory_hot_pages: mem_ws.map_or(0, |ws| ws.hot_page_offsets.len()),
+        memory_packed_bytes: mem_ws.map_or(0, WorkingSetProfile::packed_wire_bytes),
+        rootfs_hot_chunks: rootfs_ws.map_or(0, WorkingSetProfile::hot_chunk_count),
+        rootfs_packed_bytes: rootfs_ws.map_or(0, WorkingSetProfile::packed_wire_bytes),
+        working_set_ref: build_working_set_ref(&updated),
+    };
+    Ok((updated, report))
+}
 
 /// Successful output produced by building a dynamic template on a worker node.
 #[derive(Clone, Debug, Default)]
@@ -172,6 +370,7 @@ pub fn build_isolated_build_policy_for_host(
         blocked_hosts: Vec::new(),
         allow_private_ips: false,
         mode,
+        ..NetworkPolicy::default()
     };
     SandboxPolicy {
         profile: None,
@@ -529,6 +728,7 @@ where
     Ok(GoldenSnapshotRef {
         source_sandbox: sandbox_id.as_str().to_owned(),
         checkpoint_id: checkpoint_id.to_owned(),
+        working_set: None,
     })
 }
 
@@ -622,5 +822,215 @@ mod tests {
         let k3 = compute_template_cache_key("sha256:def", &steps);
         assert_eq!(k1, k2);
         assert_ne!(k1, k3);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn golden_working_set_capture_pack_attach_and_serde_backward_compat() {
+        use std::fs;
+        use std::sync::Arc;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        use mabox_control::{GoldenSnapshotRef, TemplateOciMetadata};
+        use mabox_core::SandboxId;
+        use mabox_storage::{
+            ArtifactBackend, CompressedObjectStore, FilesystemObjectStore, LayerStore,
+            LayerStoreConfig, ObjectArtifactBackend,
+        };
+
+        use crate::{InMemoryRuntime, InMemoryRuntimeConfig, RuntimeControl};
+
+        // 1) Legacy GoldenSnapshotRef JSON without `working_set` deserializes cleanly.
+        let legacy_json = r#"{"source_sandbox":"tmpl-py-v1","checkpoint_id":"golden-v1"}"#;
+        let legacy_ref: GoldenSnapshotRef =
+            serde_json::from_str(legacy_json).expect("legacy golden ref parses");
+        assert_eq!(legacy_ref.working_set, None);
+        let re_encoded = serde_json::to_string(&legacy_ref).expect("serialize");
+        assert!(!re_encoded.contains("working_set"));
+
+        // 2) `extract_probe_cmd_from_steps` picks the last ReadyCmd.
+        let steps = vec![
+            TemplateBuildStep::Run {
+                cmd: "pip install fastapi".to_owned(),
+                cwd: None,
+                env: std::collections::BTreeMap::new(),
+            },
+            TemplateBuildStep::ReadyCmd {
+                cmd: "curl -sf http://127.0.0.1:8000/health".to_owned(),
+                timeout_ms: Some(5_000),
+            },
+        ];
+        assert_eq!(
+            super::extract_probe_cmd_from_steps(&steps).as_deref(),
+            Some("curl -sf http://127.0.0.1:8000/health")
+        );
+
+        // 3) `run_working_set_probe_on_runtime` executes readiness + probe_cmd cleanly.
+        let mut rt = InMemoryRuntime::new(InMemoryRuntimeConfig::default());
+        let sb = SandboxId::new("probe-test").expect("id");
+        let spec = mabox_core::SandboxSpec {
+            image_ref: "python:3.12".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 256,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        rt.launch(&sb, &spec).expect("launch");
+        let mut next_req = 1_u64;
+        let mut logs = Vec::new();
+        super::run_working_set_probe_on_runtime(
+            &mut rt,
+            &sb,
+            Some("true"),
+            &TemplateOciMetadata::default(),
+            &mut next_req,
+            Duration::from_secs(5),
+            &mut logs,
+        )
+        .expect("probe ok");
+        assert!(logs.iter().any(|l| l.contains("working-set probe `true`")));
+
+        // 4) Pack & attach real recorded UFFD + ublk traces onto a Golden Snapshot
+        //    and verify cold-node replay prefetch + GoldenSnapshotRef WorkingSetRef roundtrip.
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root =
+            std::env::temp_dir().join(format!("mabox-tmpl-ws-{}-{stamp}", std::process::id()));
+        fs::create_dir_all(&root).expect("mkdir");
+        let remote =
+            CompressedObjectStore::with_defaults(FilesystemObjectStore::new(root.join("remote")));
+        let backend: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(remote));
+
+        let node1 = LayerStore::with_backend(
+            root.join("node1"),
+            LayerStoreConfig::default(),
+            Arc::clone(&backend),
+        )
+        .with_chunked_lazy_memory(true)
+        .with_chunked_lazy_rootfs(true)
+        .with_rootfs_chunk_min_bytes(256 * 1024);
+
+        let mut rootfs_bytes = vec![0_u8; 2 * 1024 * 1024]; // 8 x 256 KiB
+        let mut mem_bytes = vec![0_u8; 4 * 1024 * 1024]; // 16 x 256 KiB
+        for c in 0..8_usize {
+            rootfs_bytes[c * 256 * 1024..c * 256 * 1024 + 4096]
+                .fill(u8::try_from(0x30 + c).expect("u8"));
+        }
+        for c in 0..16_usize {
+            mem_bytes[c * 256 * 1024..c * 256 * 1024 + 4096]
+                .fill(u8::try_from(0x60 + c).expect("u8"));
+        }
+        let base_path = root.join("base.ext4");
+        let writable_path = root.join("writable.ext4");
+        let vmstate_path = root.join("vmstate");
+        let mem_path = root.join("mem.raw");
+        fs::write(&base_path, &rootfs_bytes).expect("write base");
+        fs::write(&writable_path, &rootfs_bytes).expect("write writable");
+        fs::write(&vmstate_path, b"golden-vmstate").expect("write vmstate");
+        fs::write(&mem_path, &mem_bytes).expect("write mem");
+
+        let base_blob = node1.put_file(&base_path).expect("put base");
+        node1
+            .build_and_publish_rootfs_chunk_index(&base_blob.digest)
+            .expect("publish rootfs index");
+        node1
+            .commit_checkpoint(
+                "tmpl-py-v1",
+                "golden-v1",
+                &base_blob.digest,
+                &writable_path,
+                &vmstate_path,
+                &mem_path,
+            )
+            .expect("commit golden checkpoint");
+
+        let mem_trace = mabox_uffd::WorkingSetTrace {
+            chunk_bytes: 256 * 1024,
+            page_size: 4096,
+            page_offsets: vec![13 * 256 * 1024, 5 * 256 * 1024, 15 * 256 * 1024],
+            chunk_indices: vec![13, 5, 15],
+            total_faults_observed: 3,
+            budget_reached: false,
+        };
+        let rootfs_trace = mabox_ublk::RootfsWorkingSetTrace {
+            chunk_bytes: 256 * 1024,
+            chunk_indices: vec![6, 3],
+            total_reads_observed: 2,
+            budget_reached: false,
+        };
+
+        let (updated_manifest, report) = super::pack_and_attach_golden_working_set(
+            &node1,
+            "tmpl-py-v1",
+            "golden-v1",
+            Some(&mem_trace),
+            Some(&rootfs_trace),
+            64 * 1024 * 1024,
+            16 * 1024 * 1024,
+        )
+        .expect("pack and attach golden working set");
+
+        assert_eq!(report.memory_hot_chunks, 3);
+        assert_eq!(report.memory_hot_pages, 3);
+        assert!(report.memory_packed_bytes > 0);
+        assert_eq!(report.rootfs_hot_chunks, 2);
+        assert!(report.rootfs_packed_bytes > 0);
+
+        let ws_ref = report.working_set_ref.expect("WorkingSetRef populated");
+        assert_eq!(ws_ref.memory_hot_chunks, 3);
+        assert_eq!(ws_ref.rootfs_hot_chunks, 2);
+        assert!(ws_ref.memory_blob_digest.is_some());
+        assert!(ws_ref.rootfs_blob_digest.is_some());
+
+        let golden_ref = GoldenSnapshotRef {
+            source_sandbox: "tmpl-py-v1".to_owned(),
+            checkpoint_id: "golden-v1".to_owned(),
+            working_set: Some(ws_ref),
+        };
+        let rt_json = serde_json::to_string(&golden_ref).expect("serialize golden ref");
+        let parsed_ref: GoldenSnapshotRef =
+            serde_json::from_str(&rt_json).expect("deserialize golden ref");
+        assert_eq!(parsed_ref, golden_ref);
+
+        // Cold Node 2 restores lazily and hits 0 demand misses on all recorded hot memory & rootfs chunks!
+        let node2 = LayerStore::with_backend(
+            root.join("node2"),
+            LayerStoreConfig::default(),
+            Arc::clone(&backend),
+        );
+        let prep2 = node2
+            .prepare_checkpoint_for_lazy_restore("sb-cold", "tmpl-py-v1", "golden-v1", true, true)
+            .expect("prepare cold restore");
+        assert_eq!(
+            prep2.manifest.effective_memory_working_set(),
+            updated_manifest.effective_memory_working_set()
+        );
+        let view2 = node2
+            .open_memory_snapshot_view(&prep2.manifest)
+            .expect("open view2");
+        assert!(view2.wait_for_prefetch_idle(Duration::from_secs(5)));
+        for &ci in &[13_u64, 5, 15] {
+            let mut buf = vec![0_u8; 4096];
+            view2
+                .read_at(ci * 256 * 1024, &mut buf)
+                .expect("hot mem read");
+            assert_eq!(buf, vec![u8::try_from(0x60 + ci).expect("u8"); 4096]);
+        }
+        assert_eq!(view2.lazy_stats().demand_range_fetches, 0);
+
+        let lazy_rootfs2 = prep2.lazy_rootfs.expect("lazy rootfs2");
+        assert!(lazy_rootfs2.wait_for_prefetch_idle(Duration::from_secs(5)));
+        for &ci in &[6_u64, 3] {
+            let mut buf = vec![0_u8; 4096];
+            lazy_rootfs2
+                .read_exact_at(ci * 256 * 1024, &mut buf)
+                .expect("hot rootfs read");
+            assert_eq!(buf, vec![u8::try_from(0x30 + ci).expect("u8"); 4096]);
+        }
+        assert_eq!(lazy_rootfs2.stats().demand_range_fetches, 0);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

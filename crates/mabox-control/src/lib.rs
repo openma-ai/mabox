@@ -16,11 +16,12 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use mabox_core::{
-    IsolationClass, IsolationRequirement, IsolationUpgradePolicy, MAX_CPU_MILLICORES,
-    MIN_CPU_MILLICORES, NvmeCacheDomain, NvmeCachePoolState, RuntimeCapability,
-    SharedNvmeCacheBudget, default_micro_vm_capabilities, driver_version_satisfies,
-    effective_cpu_millicores, fsm, hrw_chunk_score, hrw_score, normalize_isolation_classes,
-    normalize_runtime_capabilities, parse_allowed_cloud_isolation_classes, rank_cache_nodes_hrw,
+    AntiAffinityEnforcement, AntiAffinityPolicy, IsolationClass, IsolationRequirement,
+    IsolationUpgradePolicy, MAX_CPU_MILLICORES, MIN_CPU_MILLICORES, NvmeCacheDomain,
+    NvmeCachePoolState, RuntimeCapability, SharedNvmeCacheBudget, TopologyDomain,
+    default_micro_vm_capabilities, driver_version_satisfies, effective_cpu_millicores, fsm,
+    hrw_chunk_score, hrw_score, normalize_isolation_classes, normalize_runtime_capabilities,
+    parse_allowed_cloud_isolation_classes, rank_cache_nodes_hrw,
 };
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use serde::{Deserialize, Serialize};
@@ -41,6 +42,7 @@ pub mod migrations;
 mod normalized_ops;
 mod normalized_postgres;
 pub mod observability;
+pub mod postgres_ha;
 pub mod prewarm;
 pub mod quotas;
 pub mod releases;
@@ -89,8 +91,9 @@ pub use live_relay::{
 };
 pub use lsm_store::{LsmDurability, LsmStore};
 pub use mabox_protocol::{
-    CacheNodeInfo, DirEntry, ExecSignal, NodeRole, OutputStream,
-    availability_zones_compatible_for_peer_cache, normalize_availability_zone,
+    CacheNodeInfo, DirEntry, ExecSignal, NodeRole, OutputStream, PgBaselineRef, PgCompactorSpec,
+    PgCowForkSpec, PgDurableClusterSpec, PgPitrTarget, PgPromotionPlan, PgPromotionReceipt,
+    PgWalArchiveConfig, availability_zones_compatible_for_peer_cache, normalize_availability_zone,
 };
 pub use migrations::{
     AppliedMigration, CURRENT_SCHEMA_VERSION, MAX_SUPPORTED_SCHEMA_VERSION,
@@ -915,6 +918,9 @@ impl RestoreOptions {
             if merged.disk_size_mib.is_none() {
                 merged.disk_size_mib = policy.disk_size_mib;
             }
+            if merged.anti_affinity.is_none() {
+                merged.anti_affinity.clone_from(&policy.anti_affinity);
+            }
             // Carry over template_env entries while stripping unchanged defaults
             // belonging solely to the previous resolved harness so upgrades refresh cleanly.
             if !policy.template_env.is_empty() {
@@ -1335,6 +1341,11 @@ pub struct SandboxPolicy {
     /// physical capacity bounds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub affinity_key: Option<String>,
+    /// Optional cross-node or cross-AZ anti-affinity placement policy preventing
+    /// HA database replicas or multi-replica services from co-locating in the
+    /// same failure domain (Issue #90).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anti_affinity: Option<AntiAffinityPolicy>,
     /// Optional user-defined metadata labels for filtering via
     /// `GET /v1/sandboxes?label=key=value` (max 32 labels).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1434,6 +1445,8 @@ pub struct SchedulingRequirements<'a> {
     pub required_compat_class: Option<&'a str>,
     pub gpu_checkpoint_compat: Option<&'a mabox_core::fsm::node::GpuCheckpointCompatSpec>,
     pub cloud_policy: Option<&'a CloudIsolationPolicy>,
+    pub anti_affinity: Option<&'a AntiAffinityPolicy>,
+    pub exclude_sandbox: Option<&'a str>,
 }
 
 impl<'a> SchedulingRequirements<'a> {
@@ -1454,6 +1467,8 @@ impl<'a> SchedulingRequirements<'a> {
             required_compat_class: sandbox.policy.required_compat_class.as_deref(),
             gpu_checkpoint_compat: None,
             cloud_policy,
+            anti_affinity: sandbox.policy.anti_affinity.as_ref(),
+            exclude_sandbox: Some(sandbox.sandbox.as_str()),
         }
     }
 }
@@ -1606,6 +1621,7 @@ impl Default for SandboxPolicy {
             lazy_compute: false,
             dormant_idle_ms: None,
             affinity_key: None,
+            anti_affinity: None,
             labels: BTreeMap::new(),
         }
     }
@@ -1797,6 +1813,11 @@ impl SandboxPolicy {
                 ));
             }
         }
+        if let Some(anti_affinity) = &self.anti_affinity {
+            anti_affinity
+                .validate()
+                .map_err(ControlError::InvalidSpec)?;
+        }
         if let Some(golden) = &self.template_snapshot
             && (golden.source_sandbox.trim().is_empty()
                 || golden.checkpoint_id.trim().is_empty()
@@ -1890,15 +1911,7 @@ impl SandboxPolicy {
                 "autopause idle_ttl_ms must be greater than zero".into(),
             ));
         }
-        for rule in &self.network.rules {
-            validate_network_rule(rule)?;
-        }
-        for host in &self.network.allowed_hosts {
-            validate_host_pattern("network.allowed_hosts", host)?;
-        }
-        for host in &self.network.blocked_hosts {
-            validate_host_pattern("network.blocked_hosts", host)?;
-        }
+        validate_network_policy(&self.network)?;
         validate_secret_bindings(&self.secrets)?;
         validate_mount_specs(&self.mounts)?;
         for vault in &self.vaults {
@@ -1914,6 +1927,38 @@ impl SandboxPolicy {
             }
         }
         Ok(())
+    }
+
+    /// Ensures forked children receive isolated sticky upstream-proxy sessions
+    /// when inheriting a parent's [`NetworkPolicy::upstream_proxy`] without an
+    /// explicit caller `policy_override`.
+    ///
+    /// - When the parent used an explicit `session_key`, the child automatically
+    ///   receives a distinct, deterministic child-scoped session key so concurrent
+    ///   `fork N` browsers never collide on the parent's sticky residential IP.
+    /// - When the parent omitted `session_key` (defaulting to `{sandbox_id}`), the
+    ///   child inherits `None` and automatically interpolates its own `child_sandbox`
+    ///   ID at runtime.
+    /// - `pause`/`resume` never calls this helper, preserving the sandbox's sticky
+    ///   session key across pause/resume transitions.
+    pub fn prepare_for_fork(
+        &mut self,
+        child_sandbox: &str,
+        child_generation: u64,
+        has_policy_override: bool,
+    ) {
+        if has_policy_override {
+            return;
+        }
+        if let Some(upstream) = self.network.upstream_proxy.as_mut()
+            && let Some(parent_key) = upstream.session_key.as_deref()
+        {
+            upstream.session_key = Some(derive_fork_session_key(
+                parent_key,
+                child_sandbox,
+                child_generation,
+            ));
+        }
     }
 
     /// Returns the effective [`IsolationRequirement`] including implicit
@@ -2190,6 +2235,427 @@ const fn is_default_network_mode(mode: &NetworkMode) -> bool {
     matches!(mode, NetworkMode::Airgapped)
 }
 
+/// Durable host-side upstream proxy chaining intent stored inside [`NetworkPolicy`].
+///
+/// Credentials (`username_secret_ref`, `password_secret_ref`,
+/// `extra_header_secret_refs`, `client_key_secret_ref`) are stored strictly as
+/// secret references (`env://...`, `file://...`, or node secret overrides) and
+/// resolved only inside host-side `mabox-proxy` — never injected into guest
+/// environments, guest config files, VM checkpoints, or audit logs.
+#[derive(Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct UpstreamProxyPolicy {
+    /// Upstream proxy endpoint (`http://host:port`, `https://host:port`, or
+    /// `socks5h://host:port`). Embedded `user:pass@` userinfo is forbidden.
+    pub endpoint: String,
+    /// Optional logical route identifier recorded in audit telemetry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_id: Option<String>,
+    /// Optional non-secret username template supporting `{sandbox_id}` and
+    /// `{session_key}` interpolation (for example `cust-res-session-{session_key}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// Optional host secret reference resolving the upstream proxy username template.
+    /// When set, takes precedence over `username`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username_secret_ref: Option<String>,
+    /// Optional host secret reference resolving the upstream proxy password.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_secret_ref: Option<String>,
+    /// Optional non-secret extra HTTP headers sent only to `http://`/`https://`
+    /// upstream proxies (values support `{sandbox_id}` and `{session_key}`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_headers: BTreeMap<String, String>,
+    /// Optional host secret references for sensitive HTTP headers sent only to
+    /// `http://`/`https://` upstream proxies (for example `Proxy-Authorization`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_header_secret_refs: BTreeMap<String, String>,
+    /// Optional sticky session key interpolated into `{session_key}`. When omitted,
+    /// defaults to the sandbox's ID. Preserved across `pause`/`resume` and
+    /// automatically isolated per child on `fork`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_key: Option<String>,
+    /// Destination host patterns (`example.com`, `*.internal.corp`, IPs) that
+    /// bypass the upstream proxy and dial directly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bypass_hosts: Vec<String>,
+    /// Optional extra root CA PEM bundle for verifying `https://` upstream proxy certs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_ca_pem: Option<String>,
+    /// Optional mTLS client certificate chain PEM for `https://` upstream proxies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_cert_pem: Option<String>,
+    /// Optional host secret reference resolving the mTLS client private key PEM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_key_secret_ref: Option<String>,
+    /// Explicit operator allowlist of private/loopback upstream proxy hosts,
+    /// `*.domain` wildcards, IP literals, or CIDRs (`10.0.0.0/8`, `127.0.0.1/32`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_private_upstreams: Vec<String>,
+}
+
+impl UpstreamProxyPolicy {
+    /// Returns the effective sticky session key for `sandbox_id` (`session_key`
+    /// when configured and non-empty, otherwise `sandbox_id`).
+    #[must_use]
+    pub fn effective_session_key<'a>(&'a self, sandbox_id: &'a str) -> &'a str {
+        self.session_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(sandbox_id)
+    }
+
+    /// Returns a credential-free `scheme://host:port` string when `endpoint` is valid.
+    #[must_use]
+    pub fn anonymized_endpoint(&self) -> Option<String> {
+        anonymize_upstream_proxy_endpoint(&self.endpoint)
+    }
+}
+
+impl fmt::Debug for UpstreamProxyPolicy {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let safe_endpoint = self
+            .anonymized_endpoint()
+            .unwrap_or_else(|| "[INVALID_ENDPOINT]".to_owned());
+        let header_names: Vec<&str> = self.extra_headers.keys().map(String::as_str).collect();
+        let secret_header_names: Vec<&str> = self
+            .extra_header_secret_refs
+            .keys()
+            .map(String::as_str)
+            .collect();
+        formatter
+            .debug_struct("UpstreamProxyPolicy")
+            .field("endpoint", &safe_endpoint)
+            .field("route_id", &self.route_id)
+            .field("has_username", &self.username.is_some())
+            .field("username_secret_ref", &self.username_secret_ref)
+            .field("password_secret_ref", &self.password_secret_ref)
+            .field("extra_header_names", &header_names)
+            .field("extra_header_secret_ref_names", &secret_header_names)
+            .field(
+                "session_key",
+                &self.session_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("bypass_hosts", &self.bypass_hosts)
+            .field("has_extra_ca_pem", &self.extra_ca_pem.is_some())
+            .field("has_client_cert_pem", &self.client_cert_pem.is_some())
+            .field("client_key_secret_ref", &self.client_key_secret_ref)
+            .field("allowed_private_upstreams", &self.allowed_private_upstreams)
+            .finish()
+    }
+}
+
+/// Derives a deterministic, fork-isolated sticky session key for `child_sandbox`
+/// that is guaranteed distinct from `parent_key` and uses only `[A-Za-z0-9_-]`.
+#[must_use]
+pub fn derive_fork_session_key(
+    parent_key: &str,
+    child_sandbox: &str,
+    child_generation: u64,
+) -> String {
+    let mut material = Vec::with_capacity(parent_key.len() + child_sandbox.len() + 24);
+    material.extend_from_slice(b"mabox-fork-session-v1\0");
+    material.extend_from_slice(parent_key.as_bytes());
+    material.push(0);
+    material.extend_from_slice(child_sandbox.as_bytes());
+    material.push(0);
+    material.extend_from_slice(&child_generation.to_be_bytes());
+    let digest = openssl::sha::sha256(&material);
+    let hex_suffix = format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    );
+
+    let sanitized: String = child_sandbox
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .take(32)
+        .collect();
+    let prefix = if sanitized.is_empty() {
+        "fork".to_owned()
+    } else {
+        sanitized
+    };
+    let mut candidate = format!("{prefix}-g{child_generation}-{hex_suffix}");
+    if candidate == parent_key {
+        candidate.push_str("-f");
+    }
+    candidate
+}
+
+/// Parses and returns a credential-free `scheme://host:port` representation of an
+/// upstream proxy endpoint, rejecting embedded `user:pass@` credentials, paths, or
+/// malformed authorities.
+#[must_use]
+pub fn anonymize_upstream_proxy_endpoint(raw: &str) -> Option<String> {
+    parse_upstream_endpoint_parts(raw)
+        .ok()
+        .map(|(scheme, host, port)| {
+            if host.contains(':') {
+                format!("{scheme}://[{host}]:{port}")
+            } else {
+                format!("{scheme}://{host}:{port}")
+            }
+        })
+}
+
+fn parse_upstream_endpoint_parts(raw: &str) -> Result<(&'static str, String, u16), ControlError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err(ControlError::InvalidSpec(
+            "network.upstream_proxy.endpoint must be non-empty and free of whitespace/control characters"
+                .to_owned(),
+        ));
+    }
+    let (scheme, default_port, rest) = if trimmed.len() >= 7
+        && trimmed[..7].eq_ignore_ascii_case("http://")
+    {
+        ("http", 80_u16, &trimmed[7..])
+    } else if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        ("https", 443_u16, &trimmed[8..])
+    } else if trimmed.len() >= 10 && trimmed[..10].eq_ignore_ascii_case("socks5h://") {
+        ("socks5h", 1080_u16, &trimmed[10..])
+    } else if trimmed.len() >= 9 && trimmed[..9].eq_ignore_ascii_case("socks5://") {
+        ("socks5h", 1080_u16, &trimmed[9..])
+    } else {
+        return Err(ControlError::InvalidSpec(
+            "network.upstream_proxy.endpoint must use http://, https://, socks5h://, or socks5:// scheme"
+                .to_owned(),
+        ));
+    };
+
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    if authority.contains('@') {
+        return Err(ControlError::InvalidSpec(
+            "network.upstream_proxy.endpoint must not embed credentials (user:pass@); use username/password_secret_ref"
+                .to_owned(),
+        ));
+    }
+    if authority.is_empty() || authority.contains(['/', '?', '#']) {
+        return Err(ControlError::InvalidSpec(
+            "network.upstream_proxy.endpoint must contain only host[:port] without path, query, or fragment"
+                .to_owned(),
+        ));
+    }
+
+    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
+        let Some(close) = inner.find(']') else {
+            return Err(ControlError::InvalidSpec(
+                "network.upstream_proxy.endpoint has unclosed IPv6 bracket".to_owned(),
+            ));
+        };
+        let ipv6: std::net::Ipv6Addr = inner[..close].parse().map_err(|_| {
+            ControlError::InvalidSpec(
+                "network.upstream_proxy.endpoint has invalid IPv6 address".to_owned(),
+            )
+        })?;
+        let tail = &inner[close + 1..];
+        let port = if tail.is_empty() {
+            default_port
+        } else if let Some(p_str) = tail.strip_prefix(':') {
+            parse_nonzero_upstream_port(p_str)?
+        } else {
+            return Err(ControlError::InvalidSpec(
+                "network.upstream_proxy.endpoint has invalid IPv6 port suffix".to_owned(),
+            ));
+        };
+        (ipv6.to_string(), port)
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        if h.is_empty() || h.contains(':') {
+            return Err(ControlError::InvalidSpec(
+                "network.upstream_proxy.endpoint has invalid host:port authority".to_owned(),
+            ));
+        }
+        (h.to_ascii_lowercase(), parse_nonzero_upstream_port(p_str)?)
+    } else {
+        (authority.to_ascii_lowercase(), default_port)
+    };
+
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return Err(ControlError::InvalidSpec(
+            "network.upstream_proxy.endpoint has invalid host".to_owned(),
+        ));
+    }
+    Ok((scheme, host, port))
+}
+
+fn parse_nonzero_upstream_port(raw: &str) -> Result<u16, ControlError> {
+    let port: u16 = raw.parse().map_err(|_| {
+        ControlError::InvalidSpec(format!(
+            "network.upstream_proxy.endpoint has invalid port {raw:?}"
+        ))
+    })?;
+    if port == 0 {
+        return Err(ControlError::InvalidSpec(
+            "network.upstream_proxy.endpoint port must be non-zero".to_owned(),
+        ));
+    }
+    Ok(port)
+}
+
+fn has_control_chars(value: &str) -> bool {
+    value
+        .bytes()
+        .any(|b| b == b'\r' || b == b'\n' || b == 0 || (b < 0x20 && b != b'\t') || b == 0x7f)
+}
+
+fn validate_upstream_header_name(field: &str, name: &str) -> Result<(), ControlError> {
+    if name.is_empty()
+        || !name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+    {
+        return Err(ControlError::InvalidSpec(format!(
+            "{field} contains invalid HTTP header name {name:?}"
+        )));
+    }
+    if name.eq_ignore_ascii_case("host")
+        || name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+        || name.eq_ignore_ascii_case("connection")
+    {
+        return Err(ControlError::InvalidSpec(format!(
+            "{field} may not override HTTP framing header {name:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates an [`UpstreamProxyPolicy`] before persisting or dispatching it.
+///
+/// # Errors
+///
+/// Returns [`ControlError::InvalidSpec`] on malformed endpoints, embedded
+/// credentials, invalid headers/secret refs, or unpaired mTLS credentials.
+pub fn validate_upstream_proxy_policy(upstream: &UpstreamProxyPolicy) -> Result<(), ControlError> {
+    let _ = parse_upstream_endpoint_parts(&upstream.endpoint)?;
+
+    if let Some(route_id) = &upstream.route_id
+        && (route_id.trim().is_empty() || route_id.len() > 128 || has_control_chars(route_id))
+    {
+        return Err(ControlError::InvalidSpec(
+            "network.upstream_proxy.route_id must be 1..=128 bytes without control characters"
+                .to_owned(),
+        ));
+    }
+    if let Some(username) = &upstream.username
+        && has_control_chars(username)
+    {
+        return Err(ControlError::InvalidSpec(
+            "network.upstream_proxy.username contains forbidden control characters".to_owned(),
+        ));
+    }
+    if let Some(session_key) = &upstream.session_key
+        && (session_key.trim().is_empty()
+            || session_key.len() > 128
+            || has_control_chars(session_key))
+    {
+        return Err(ControlError::InvalidSpec(
+            "network.upstream_proxy.session_key must be 1..=128 bytes without control characters"
+                .to_owned(),
+        ));
+    }
+    for (field, opt_ref) in [
+        ("username_secret_ref", &upstream.username_secret_ref),
+        ("password_secret_ref", &upstream.password_secret_ref),
+        ("client_key_secret_ref", &upstream.client_key_secret_ref),
+    ] {
+        if let Some(secret_ref) = opt_ref
+            && (secret_ref.trim().is_empty() || has_control_chars(secret_ref))
+        {
+            return Err(ControlError::InvalidSpec(format!(
+                "network.upstream_proxy.{field} must be non-empty and free of control characters"
+            )));
+        }
+    }
+    for (name, value) in &upstream.extra_headers {
+        validate_upstream_header_name("network.upstream_proxy.extra_headers", name)?;
+        if has_control_chars(value) {
+            return Err(ControlError::InvalidSpec(format!(
+                "network.upstream_proxy.extra_headers[{name:?}] contains forbidden control characters"
+            )));
+        }
+    }
+    for (name, secret_ref) in &upstream.extra_header_secret_refs {
+        validate_upstream_header_name("network.upstream_proxy.extra_header_secret_refs", name)?;
+        if secret_ref.trim().is_empty() || has_control_chars(secret_ref) {
+            return Err(ControlError::InvalidSpec(format!(
+                "network.upstream_proxy.extra_header_secret_refs[{name:?}] must be non-empty"
+            )));
+        }
+    }
+    for host in &upstream.bypass_hosts {
+        validate_host_pattern("network.upstream_proxy.bypass_hosts", host)?;
+    }
+    if upstream.client_cert_pem.is_some() != upstream.client_key_secret_ref.is_some() {
+        return Err(ControlError::InvalidSpec(
+            "network.upstream_proxy.client_cert_pem and client_key_secret_ref must both be set for mTLS"
+                .to_owned(),
+        ));
+    }
+    for entry in &upstream.allowed_private_upstreams {
+        if entry.trim().is_empty()
+            || entry
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        {
+            return Err(ControlError::InvalidSpec(format!(
+                "network.upstream_proxy.allowed_private_upstreams contains invalid entry {entry:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validates a complete [`NetworkPolicy`] (L3 rules, host allowlist/blocklist,
+/// and optional host-side upstream proxy config).
+///
+/// # Errors
+///
+/// Returns [`ControlError::InvalidSpec`] when any field is invalid.
+pub fn validate_network_policy(network: &NetworkPolicy) -> Result<(), ControlError> {
+    for rule in &network.rules {
+        validate_network_rule(rule)?;
+    }
+    for host in &network.allowed_hosts {
+        validate_host_pattern("network.allowed_hosts", host)?;
+    }
+    for host in &network.blocked_hosts {
+        validate_host_pattern("network.blocked_hosts", host)?;
+    }
+    if let Some(upstream) = &network.upstream_proxy {
+        validate_upstream_proxy_policy(upstream)?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct NetworkPolicy {
     pub default_ingress: NetworkAction,
@@ -2204,6 +2670,8 @@ pub struct NetworkPolicy {
     pub allow_private_ips: bool,
     #[serde(default, skip_serializing_if = "is_default_network_mode")]
     pub mode: NetworkMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_proxy: Option<UpstreamProxyPolicy>,
 }
 
 impl NetworkPolicy {
@@ -2226,6 +2694,7 @@ impl Default for NetworkPolicy {
             blocked_hosts: Vec::new(),
             allow_private_ips: false,
             mode: NetworkMode::Airgapped,
+            upstream_proxy: None,
         }
     }
 }
@@ -2317,12 +2786,75 @@ pub struct MountSpec {
     pub virtual_fs: Option<VirtualFsMountConfig>,
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_working_set_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_working_set_u32(value: &u32) -> bool {
+    *value == 0
+}
+
+/// Lightweight summary reference to pre-recorded working-set prefetch blobs
+/// attached to a Golden Snapshot's checkpoint manifest (Issue #92).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WorkingSetRef {
+    /// Content-addressed SHA-256 digest of the contiguous packed memory
+    /// working-set CAS blob, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_blob_digest: Option<String>,
+    /// Encoded wire size in bytes of the packed memory working-set blob.
+    #[serde(default, skip_serializing_if = "is_zero_working_set_u64")]
+    pub memory_blob_bytes: u64,
+    /// Number of hot memory chunks captured in the working-set profile.
+    #[serde(default, skip_serializing_if = "is_zero_working_set_u32")]
+    pub memory_hot_chunks: u32,
+    /// Content-addressed SHA-256 digest of the contiguous packed rootfs
+    /// working-set CAS blob, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rootfs_blob_digest: Option<String>,
+    /// Encoded wire size in bytes of the packed rootfs working-set blob.
+    #[serde(default, skip_serializing_if = "is_zero_working_set_u64")]
+    pub rootfs_blob_bytes: u64,
+    /// Number of hot rootfs chunks captured in the working-set profile.
+    #[serde(default, skip_serializing_if = "is_zero_working_set_u32")]
+    pub rootfs_hot_chunks: u32,
+}
+
+impl WorkingSetRef {
+    /// Returns `true` when neither memory nor rootfs working-set metadata is present.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.memory_blob_digest.is_none()
+            && self.memory_hot_chunks == 0
+            && self.rootfs_blob_digest.is_none()
+            && self.rootfs_hot_chunks == 0
+    }
+}
+
 /// Checkpoint reference identifying a pre-warmed Golden Snapshot template
 /// stored in the node/remote CAS for sub-50ms clone launches.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct GoldenSnapshotRef {
     pub source_sandbox: String,
     pub checkpoint_id: String,
+    /// Optional summary reference to pre-recorded working-set prefetch blobs
+    /// stored alongside this Golden Snapshot's checkpoint manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_set: Option<WorkingSetRef>,
+}
+
+impl GoldenSnapshotRef {
+    /// Creates a [`GoldenSnapshotRef`] with no working-set summary attached.
+    #[must_use]
+    pub fn new(source_sandbox: impl Into<String>, checkpoint_id: impl Into<String>) -> Self {
+        Self {
+            source_sandbox: source_sandbox.into(),
+            checkpoint_id: checkpoint_id.into(),
+            working_set: None,
+        }
+    }
 }
 
 const fn default_profile_vcpu() -> u8 {
@@ -5261,10 +5793,7 @@ pub fn sandbox_preferred_artifacts(
 pub(crate) struct PendingAssignmentCandidate {
     pub(crate) tenant: String,
     pub(crate) sandbox: String,
-    pub(crate) vcpu_count: u8,
-    pub(crate) memory_mib: u32,
     pub(crate) revision: u64,
-    pub(crate) pool: String,
     pub(crate) preferred_artifacts: Vec<String>,
 }
 
@@ -5644,7 +6173,7 @@ pub struct NodeCapacityView {
 impl NodeCapacityView {
     /// Projects this worker node onto the pure Sans-I/O
     /// [`mabox_core::fsm::node::GpuNodeCompatCandidate`] for fail-closed GPU
-    /// checkpoint restore/fork compatibility validation (`INV-S14`).
+    /// checkpoint restore/fork compatibility validation (`INV-S15`).
     #[must_use]
     pub fn gpu_compat_candidate(&self) -> mabox_core::fsm::node::GpuNodeCompatCandidate {
         let has_gpu_memory_checkpoint_cap = self
@@ -6129,6 +6658,8 @@ impl ControlState {
             required_compat_class,
             gpu_checkpoint_compat: None,
             cloud_policy: None,
+            anti_affinity: None,
+            exclude_sandbox: None,
         };
         self.select_node_for_requirements(
             &req,
@@ -6140,15 +6671,69 @@ impl ControlState {
         )
     }
 
+    /// Collects active peer placements in the same `(tenant, anti_affinity_key)`
+    /// group, optionally excluding `exclude_sandbox` itself.
+    #[must_use]
+    pub(crate) fn active_anti_affinity_peers(
+        &self,
+        tenant: &str,
+        anti_affinity_key: &str,
+        exclude_sandbox: Option<&str>,
+    ) -> Vec<mabox_core::fsm::postgres_ha::PlacedPeer> {
+        let normalized_key = anti_affinity_key.trim();
+        let node_az_by_id: HashMap<&str, Option<&str>> = self
+            .nodes
+            .iter()
+            .map(|n| (n.id.as_str(), n.availability_zone.as_deref()))
+            .collect();
+        self.sandboxes
+            .iter()
+            .filter_map(|sb| {
+                if sb.tenant != tenant {
+                    return None;
+                }
+                if exclude_sandbox == Some(sb.sandbox.as_str()) {
+                    return None;
+                }
+                if !matches!(
+                    sb.observed,
+                    SandboxStateWire::Creating
+                        | SandboxStateWire::Running
+                        | SandboxStateWire::Stopping
+                        | SandboxStateWire::Dormant
+                ) {
+                    return None;
+                }
+                let node_id = sb.assigned_node.as_deref()?;
+                let peer_key = sb
+                    .policy
+                    .anti_affinity
+                    .as_ref()
+                    .map(AntiAffinityPolicy::normalized_key)?;
+                if peer_key != normalized_key {
+                    return None;
+                }
+                let az = node_az_by_id
+                    .get(node_id)
+                    .and_then(|opt| opt.map(str::to_owned));
+                Some(mabox_core::fsm::postgres_ha::PlacedPeer {
+                    node_id: node_id.to_owned(),
+                    availability_zone: az,
+                })
+            })
+            .collect()
+    }
+
     /// Selects the optimal schedulable fresh node satisfying full ADR-014
     /// [`SchedulingRequirements`] (fail-closed isolation floor/ceiling,
     /// orthogonal runtime capabilities, sub-core CPU millicores, GPU slots/model/driver,
-    /// hard `Container` tenant gate, and cloud isolation policy) with CHBL soft
-    /// cache affinity.
+    /// hard `Container` tenant gate, cloud isolation policy, and cross-node /
+    /// cross-AZ anti-affinity) with CHBL soft cache affinity.
     ///
     /// When multiple isolation classes satisfy an `AutoUpgrade` workload, prefers
     /// the lowest valid class first (cost-optimal while respecting the security
-    /// floor), then applies comfort-zone, cache-affinity, CHBL, and strategy tie-breaks.
+    /// floor), then enforces anti-affinity spread, comfort-zone, cache-affinity,
+    /// CHBL, and strategy tie-breaks.
     #[must_use]
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn select_node_for_requirements(
@@ -6162,6 +6747,9 @@ impl ControlState {
     ) -> Option<NodeCapacityView> {
         let target_pool = pool.map(normalize_pool_id);
         let need_millicores = u64::from(req.cpu_millicores);
+        let existing_peers = req.anti_affinity.map(|aa| {
+            self.active_anti_affinity_peers(req.tenant, aa.normalized_key(), req.exclude_sandbox)
+        });
         let candidates = self.node_capacities().into_iter().filter_map(|node| {
             if !node.schedulable {
                 return None;
@@ -6176,8 +6764,27 @@ impl ControlState {
             {
                 return None;
             }
+            let spread_penalty =
+                if let (Some(aa), Some(peers)) = (req.anti_affinity, existing_peers.as_deref()) {
+                    match mabox_core::fsm::postgres_ha::evaluate_anti_affinity_candidate(
+                        aa,
+                        &node.id,
+                        node.availability_zone.as_deref(),
+                        placement_role_from_node_role(node.role),
+                        peers,
+                    ) {
+                        mabox_core::fsm::postgres_ha::AntiAffinityDecision::Eligible {
+                            spread_penalty,
+                        } => spread_penalty,
+                        mabox_core::fsm::postgres_ha::AntiAffinityDecision::Rejected(_) => {
+                            return None;
+                        }
+                    }
+                } else {
+                    mabox_core::fsm::postgres_ha::AntiAffinityPenalty::default()
+                };
             let matched_class = node.match_isolation_and_resources(req)?;
-            Some((node, matched_class))
+            Some((node, matched_class, spread_penalty))
         });
         let fits_comfort = |node: &NodeCapacityView| -> bool {
             let physical_millicores = u64::from(node.physical_cpu).saturating_mul(1_000);
@@ -6211,8 +6818,8 @@ impl ControlState {
             node.host_memory_used_pct < 75 && node.host_cpu_used_pct < 75
         };
         let chosen = match strategy {
-            SchedulerStrategy::LeastLoaded => {
-                candidates.max_by(|(left, left_class), (right, right_class)| {
+            SchedulerStrategy::LeastLoaded => candidates.max_by(
+                |(left, left_class, left_penalty), (right, right_class, right_penalty)| {
                     let left_comfort = fits_comfort(left);
                     let right_comfort = fits_comfort(right);
                     let left_affinity = affinity_rank(left);
@@ -6223,6 +6830,7 @@ impl ControlState {
                     let right_hrw = chbl_score(right);
                     right_class
                         .cmp(left_class)
+                        .then_with(|| right_penalty.cmp(left_penalty))
                         .then_with(|| left_comfort.cmp(&right_comfort))
                         .then_with(|| {
                             if left_comfort {
@@ -6259,10 +6867,10 @@ impl ControlState {
                                 .cmp(&right.available_cpu_millicores)
                         })
                         .then_with(|| right.id.cmp(&left.id))
-                })
-            }
-            SchedulerStrategy::MostLoaded => {
-                candidates.max_by(|(left, left_class), (right, right_class)| {
+                },
+            ),
+            SchedulerStrategy::MostLoaded => candidates.max_by(
+                |(left, left_class, left_penalty), (right, right_class, right_penalty)| {
                     let left_comfort = fits_comfort(left);
                     let right_comfort = fits_comfort(right);
                     let left_affinity = affinity_rank(left);
@@ -6275,6 +6883,7 @@ impl ControlState {
                     let right_active = right.active_sandboxes > 0;
                     right_class
                         .cmp(left_class)
+                        .then_with(|| right_penalty.cmp(left_penalty))
                         .then_with(|| left_comfort.cmp(&right_comfort))
                         .then_with(|| {
                             if left_comfort {
@@ -6316,10 +6925,10 @@ impl ControlState {
                             }
                         })
                         .then_with(|| right.id.cmp(&left.id))
-                })
-            }
-            SchedulerStrategy::DensePack => {
-                candidates.max_by(|(left, left_class), (right, right_class)| {
+                },
+            ),
+            SchedulerStrategy::DensePack => candidates.max_by(
+                |(left, left_class, left_penalty), (right, right_class, right_penalty)| {
                     let left_cool = is_cool(left);
                     let right_cool = is_cool(right);
                     let left_affinity = affinity_rank(left);
@@ -6330,6 +6939,7 @@ impl ControlState {
                     let right_active = right.active_sandboxes > 0;
                     right_class
                         .cmp(left_class)
+                        .then_with(|| right_penalty.cmp(left_penalty))
                         .then_with(|| left_cool.cmp(&right_cool))
                         .then_with(|| {
                             if left_cool {
@@ -6382,10 +6992,10 @@ impl ControlState {
                             }
                         })
                         .then_with(|| right.id.cmp(&left.id))
-                })
-            }
+                },
+            ),
         };
-        chosen.map(|(node, _)| node)
+        chosen.map(|(node, _, _)| node)
     }
 
     /// Selects a schedulable fresh node able to fit `(vcpu_count, memory_mib)` using
@@ -6409,6 +7019,45 @@ impl ControlState {
             }
         }
         updated
+    }
+}
+
+/// Projects a protocol [`NodeRole`] into the pure FVDD anti-affinity node role.
+#[must_use]
+pub(crate) const fn placement_role_from_node_role(
+    role: NodeRole,
+) -> mabox_core::fsm::postgres_ha::PlacementNodeRole {
+    match role {
+        NodeRole::Compute => mabox_core::fsm::postgres_ha::PlacementNodeRole::Compute,
+        NodeRole::CacheOnly => mabox_core::fsm::postgres_ha::PlacementNodeRole::CacheOnly,
+    }
+}
+
+/// Formats a consistent fail-closed error message when a `Hard` anti-affinity
+/// constraint rejects placing `sandbox` onto `node_id`.
+#[must_use]
+pub(crate) fn format_anti_affinity_rejection(
+    sandbox: &str,
+    node_id: &str,
+    policy: &AntiAffinityPolicy,
+    reason: mabox_core::fsm::postgres_ha::AntiAffinityRejection,
+) -> String {
+    let key = policy.normalized_key();
+    match reason {
+        mabox_core::fsm::postgres_ha::AntiAffinityRejection::CacheOnlyNode => format!(
+            "node {node_id} has role cache_only and cannot accept sandbox {sandbox} (anti-affinity group {key:?})"
+        ),
+        mabox_core::fsm::postgres_ha::AntiAffinityRejection::SameNodeConflict => format!(
+            "hard anti-affinity rejected: sandbox {sandbox} conflicts with an active peer in group {key:?} on node {node_id}"
+        ),
+        mabox_core::fsm::postgres_ha::AntiAffinityRejection::SameAvailabilityZoneConflict => {
+            format!(
+                "hard anti-affinity rejected: sandbox {sandbox} conflicts with an active peer in group {key:?} in node {node_id}'s availability zone"
+            )
+        }
+        mabox_core::fsm::postgres_ha::AntiAffinityRejection::MissingAvailabilityZone => format!(
+            "hard anti-affinity rejected: sandbox {sandbox} (group {key:?}) requires availability_zone metadata on node {node_id}"
+        ),
     }
 }
 
@@ -7180,6 +7829,13 @@ impl ControlState {
                     ));
                 }
                 CheckpointRemoteState::Uploading { owner_node_id } => {
+                    let aa_peers = req.anti_affinity.map(|aa| {
+                        self.active_anti_affinity_peers(
+                            req.tenant,
+                            aa.normalized_key(),
+                            req.exclude_sandbox,
+                        )
+                    });
                     let owner = self.node_capacities().into_iter().find(|node| {
                         node.id == owner_node_id
                             && node.schedulable
@@ -7187,6 +7843,18 @@ impl ControlState {
                                 || now_unix_ms.saturating_sub(node.last_heartbeat_unix_ms)
                                     <= max_heartbeat_age_ms)
                             && node.match_isolation_and_resources(&req).is_some()
+                            && req.anti_affinity.is_none_or(|aa| {
+                                matches!(
+                                    mabox_core::fsm::postgres_ha::evaluate_anti_affinity_candidate(
+                                        aa,
+                                        &node.id,
+                                        node.availability_zone.as_deref(),
+                                        placement_role_from_node_role(node.role),
+                                        aa_peers.as_deref().unwrap_or(&[]),
+                                    ),
+                                    mabox_core::fsm::postgres_ha::AntiAffinityDecision::Eligible { .. }
+                                )
+                            })
                     });
                     return match owner {
                         Some(node) => Ok(Some(node)),
@@ -7197,6 +7865,13 @@ impl ControlState {
                     };
                 }
                 CheckpointRemoteState::LocalOnly { owner_node_id } => {
+                    let aa_peers = req.anti_affinity.map(|aa| {
+                        self.active_anti_affinity_peers(
+                            req.tenant,
+                            aa.normalized_key(),
+                            req.exclude_sandbox,
+                        )
+                    });
                     let owner = self.node_capacities().into_iter().find(|node| {
                         node.id == owner_node_id
                             && node.schedulable
@@ -7204,6 +7879,18 @@ impl ControlState {
                                 || now_unix_ms.saturating_sub(node.last_heartbeat_unix_ms)
                                     <= max_heartbeat_age_ms)
                             && node.match_isolation_and_resources(&req).is_some()
+                            && req.anti_affinity.is_none_or(|aa| {
+                                matches!(
+                                    mabox_core::fsm::postgres_ha::evaluate_anti_affinity_candidate(
+                                        aa,
+                                        &node.id,
+                                        node.availability_zone.as_deref(),
+                                        placement_role_from_node_role(node.role),
+                                        aa_peers.as_deref().unwrap_or(&[]),
+                                    ),
+                                    mabox_core::fsm::postgres_ha::AntiAffinityDecision::Eligible { .. }
+                                )
+                            })
                     });
                     if let Some(node) = owner {
                         return Ok(Some(node));
@@ -10592,11 +11279,18 @@ impl<S: ControlStore> ControlPlane<S> {
                     kind: command_kind,
                 });
             }
-            let (target_pool, target_lifecycle, target_role) = state
+            let (target_pool, target_lifecycle, target_role, target_az) = state
                 .nodes
                 .iter()
                 .find(|entry| entry.id == node.0)
-                .map(|entry| (entry.pool_id().to_owned(), entry.lifecycle_state, entry.role))
+                .map(|entry| {
+                    (
+                        entry.pool_id().to_owned(),
+                        entry.lifecycle_state,
+                        entry.role,
+                        entry.availability_zone.clone(),
+                    )
+                })
                 .ok_or_else(|| ControlError::NodeNotFound(node.clone()))?;
             if target_role.is_cache_only() {
                 return Err(ControlError::InvalidNodeState(format!(
@@ -10633,6 +11327,28 @@ impl<S: ControlStore> ControlPlane<S> {
                     "cross-pool assignment rejected: sandbox {} requires pool {sandbox_pool}, node {} belongs to pool {target_pool}",
                     key.sandbox, node.0
                 )));
+            }
+            if let Some(aa) = state.sandboxes[sandbox_index].policy.anti_affinity.as_ref()
+                && aa.enforcement == AntiAffinityEnforcement::Hard
+            {
+                let peers = state.active_anti_affinity_peers(
+                    &key.tenant,
+                    aa.normalized_key(),
+                    Some(key.sandbox.as_str()),
+                );
+                if let mabox_core::fsm::postgres_ha::AntiAffinityDecision::Rejected(reason) =
+                    mabox_core::fsm::postgres_ha::evaluate_anti_affinity_candidate(
+                        aa,
+                        &node.0,
+                        target_az.as_deref(),
+                        placement_role_from_node_role(target_role),
+                        &peers,
+                    )
+                {
+                    return Err(ControlError::InvalidNodeState(
+                        format_anti_affinity_rejection(key.sandbox.as_str(), &node.0, aa, reason),
+                    ));
+                }
             }
             if state.sandboxes[sandbox_index].revision != expected_revision {
                 return Err(ControlError::RevisionConflict {
@@ -10815,11 +11531,18 @@ impl<S: ControlStore> ControlPlane<S> {
                     kind: command_kind,
                 });
             }
-            let (target_pool, target_lifecycle, target_role) = state
+            let (target_pool, target_lifecycle, target_role, target_az) = state
                 .nodes
                 .iter()
                 .find(|entry| entry.id == node.0)
-                .map(|entry| (entry.pool_id().to_owned(), entry.lifecycle_state, entry.role))
+                .map(|entry| {
+                    (
+                        entry.pool_id().to_owned(),
+                        entry.lifecycle_state,
+                        entry.role,
+                        entry.availability_zone.clone(),
+                    )
+                })
                 .ok_or_else(|| ControlError::NodeNotFound(node.clone()))?;
             if target_role.is_cache_only() {
                 return Err(ControlError::InvalidNodeState(format!(
@@ -10874,6 +11597,28 @@ impl<S: ControlStore> ControlPlane<S> {
             let mut next_policy = state.sandboxes[sandbox_index].policy.clone();
             if !options.is_empty() {
                 options.validate_and_apply(&mut next_spec, &mut next_policy)?;
+            }
+            if let Some(aa) = next_policy.anti_affinity.as_ref()
+                && aa.enforcement == AntiAffinityEnforcement::Hard
+            {
+                let peers = state.active_anti_affinity_peers(
+                    &key.tenant,
+                    aa.normalized_key(),
+                    Some(key.sandbox.as_str()),
+                );
+                if let mabox_core::fsm::postgres_ha::AntiAffinityDecision::Rejected(reason) =
+                    mabox_core::fsm::postgres_ha::evaluate_anti_affinity_candidate(
+                        aa,
+                        &node.0,
+                        target_az.as_deref(),
+                        placement_role_from_node_role(target_role),
+                        &peers,
+                    )
+                {
+                    return Err(ControlError::InvalidNodeState(
+                        format_anti_affinity_rejection(key.sandbox.as_str(), &node.0, aa, reason),
+                    ));
+                }
             }
             let (generation, fence_token, command_kind) = {
                 let sandbox = &mut state.sandboxes[sandbox_index];
@@ -11380,6 +12125,38 @@ impl<S: ControlStore> ControlPlane<S> {
         })
     }
 
+    /// Durably updates a non-terminal sandbox's [`NetworkPolicy`] (including
+    /// host-side upstream proxy configuration / sticky session key rotation).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if the network policy is invalid, the sandbox is
+    /// missing or terminal, or persistence fails.
+    pub fn update_sandbox_network_policy(
+        &mut self,
+        key: &SandboxKey,
+        network: &NetworkPolicy,
+        now_unix_ms: u64,
+    ) -> Result<SandboxRecord, ControlError> {
+        validate_network_policy(network)?;
+        self.mutate(|state| {
+            let sandbox = find_sandbox_mut(state, key)?;
+            if matches!(
+                sandbox.observed,
+                SandboxStateWire::Stopped | SandboxStateWire::Failed
+            ) {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "cannot update network policy for terminal sandbox in state {:?}",
+                    sandbox.observed
+                )));
+            }
+            sandbox.policy.network = network.clone();
+            sandbox.last_activity_unix_ms = now_unix_ms;
+            sandbox.revision = sandbox.revision.saturating_add(1);
+            sandbox.to_public()
+        })
+    }
+
     /// Creates a metadata-only child from a checkpoint. The artifact reference
     /// is shared and the child gets an independent runtime generation.
     ///
@@ -11582,6 +12359,11 @@ impl<S: ControlStore> ControlPlane<S> {
                 }
                 child_record.policy = override_policy;
             }
+            child_record.policy.prepare_for_fork(
+                child.sandbox.as_str(),
+                child_record.runtime_generation,
+                normalized_override.is_some(),
+            );
             if !options.is_empty() {
                 options.validate_and_apply(&mut child_record.spec, &mut child_record.policy)?;
             }
@@ -13405,15 +14187,11 @@ impl<S: ControlStore> ControlPlane<S> {
                     && sb.assigned_node.is_none()
             })
             .map(|sb| {
-                let pool = sb.pool_id().to_owned();
                 let preferred_artifacts = sandbox_preferred_artifacts(&sb, None, None);
                 PendingAssignmentCandidate {
                     tenant: sb.tenant,
                     sandbox: sb.sandbox,
-                    vcpu_count: sb.spec.vcpu_count,
-                    memory_mib: sb.spec.memory_mib,
                     revision: sb.revision,
-                    pool,
                     preferred_artifacts,
                 }
             })
@@ -13426,14 +14204,21 @@ impl<S: ControlStore> ControlPlane<S> {
 
         for candidate in pending {
             let state = self.state()?;
-            let Some(target) = state.select_node_for_spec_with_affinity_in_pool(
-                u32::from(candidate.vcpu_count),
-                u64::from(candidate.memory_mib),
+            let Some(sb) = state
+                .sandboxes
+                .iter()
+                .find(|sb| sb.tenant == candidate.tenant && sb.sandbox == candidate.sandbox)
+            else {
+                continue;
+            };
+            let Ok(Some(target)) = state.select_node_for_sandbox_with_policy(
+                sb,
+                None,
                 now_unix_ms,
                 max_heartbeat_age_ms,
                 strategy,
-                Some(candidate.pool.as_str()),
                 &candidate.preferred_artifacts,
+                None,
             ) else {
                 continue;
             };
@@ -17572,6 +18357,8 @@ mod tests {
             required_compat_class: None,
             gpu_checkpoint_compat: None,
             cloud_policy: Some(&cloud_all),
+            anti_affinity: None,
+            exclude_sandbox: None,
         };
         let picked = state
             .select_node_for_requirements(
@@ -17621,6 +18408,8 @@ mod tests {
             required_compat_class: None,
             gpu_checkpoint_compat: None,
             cloud_policy: Some(&cloud_all),
+            anti_affinity: None,
+            exclude_sandbox: None,
         };
         let picked_low = state
             .select_node_for_requirements(
@@ -17795,6 +18584,8 @@ mod tests {
             required_compat_class: None,
             gpu_checkpoint_compat: None,
             cloud_policy: Some(&allow_container_untrusted),
+            anti_affinity: None,
+            exclude_sandbox: None,
         };
         assert_eq!(
             state
@@ -18057,6 +18848,8 @@ mod tests {
             required_compat_class: None,
             gpu_checkpoint_compat: None,
             cloud_policy: Some(&cloud_policy),
+            anti_affinity: None,
+            exclude_sandbox: None,
         };
         let picked_sub = state_after
             .select_node_for_requirements(
@@ -18083,6 +18876,8 @@ mod tests {
             required_compat_class: None,
             gpu_checkpoint_compat: None,
             cloud_policy: Some(&default_cloud),
+            anti_affinity: None,
+            exclude_sandbox: None,
         };
         let picked_legacy = state_after
             .select_node_for_requirements(

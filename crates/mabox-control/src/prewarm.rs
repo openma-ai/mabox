@@ -583,6 +583,7 @@ mod tests {
             golden_snapshot: Some(GoldenSnapshotRef {
                 source_sandbox: "tmpl-dev-std-v1".to_owned(),
                 checkpoint_id: "golden-v1".to_owned(),
+                working_set: None,
             }),
             golden_snapshots_by_compat: std::collections::BTreeMap::new(),
             golden_vcpu_count: Some(2),

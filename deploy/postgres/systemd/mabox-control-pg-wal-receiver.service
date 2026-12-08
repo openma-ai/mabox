@@ -1,0 +1,30 @@
+[Unit]
+Description=Mabox 3rd-AZ Synchronous WAL Receiver Witness (pg_receivewal --synchronous)
+Documentation=https://github.com/openma-ai/mabox
+# Cost-optimized 3-AZ RPO=0 topology: 1 Primary + 1 Standby + 1 lightweight
+# synchronous WAL receiver so losing 1 AZ preserves RPO=0 without write stalls.
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=postgres
+Group=postgres
+EnvironmentFile=/etc/mabox/control-pg-wal-receiver.env
+ExecStartPre=/usr/bin/install -d -m 0700 -o postgres -g postgres ${PG_WAL_RECEIVER_DIR}
+ExecStart=/usr/lib/postgresql/17/bin/pg_receivewal \
+  --directory=${PG_WAL_RECEIVER_DIR} \
+  --slot=${PG_WAL_RECEIVER_SLOT} \
+  --create-slot \
+  --if-not-exists \
+  --synchronous \
+  --dbname=${PG_WAL_RECEIVER_CONNINFO} \
+  --status-interval=5
+Restart=always
+RestartSec=2
+LimitNOFILE=16384
+NoNewPrivileges=true
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

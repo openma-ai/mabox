@@ -379,6 +379,79 @@ pub(crate) async fn op_heartbeat(
     Ok(())
 }
 
+pub(crate) async fn op_update_sandbox_network_policy(
+    client: &Client,
+    key: &SandboxKey,
+    network: &crate::NetworkPolicy,
+    now_unix_ms: u64,
+) -> Result<SandboxRecord, ControlError> {
+    crate::validate_network_policy(network)?;
+    let now_i64 = u64_to_i64(now_unix_ms, "last_activity_unix_ms")?;
+    let mut sandbox = fetch_sandbox(client, key)
+        .await?
+        .ok_or_else(|| ControlError::NotFound(key.clone()))?;
+    if matches!(
+        sandbox.observed,
+        SandboxStateWire::Stopped | SandboxStateWire::Failed
+    ) {
+        return Err(ControlError::InvalidNodeState(format!(
+            "cannot update network policy for terminal sandbox in state {:?}",
+            sandbox.observed
+        )));
+    }
+    let expected_i64 = u64_to_i64(sandbox.revision, "revision")?;
+    sandbox.policy.network = network.clone();
+    let tenant = key.tenant.as_str();
+    let sandbox_id = key.sandbox.as_str();
+    let sql = format!(
+        "WITH updated AS (\
+             UPDATE mabox_sandboxes \
+             SET policy = $4, \
+                 last_activity_unix_ms = $5::bigint, \
+                 revision = revision + 1 \
+             WHERE tenant_id = $1 \
+               AND sandbox_id = $2 \
+               AND revision = $3 \
+               AND observed NOT IN ('Stopped', 'Failed') \
+             RETURNING {SELECT_SANDBOX_COLS}\
+         ) \
+         SELECT {SELECT_SANDBOX_COLS}, nextval('mabox_revision_seq') FROM updated"
+    );
+    let stmt = client.prepare_cached(&sql).await.map_err(backend_err)?;
+    if let Some(row) = client
+        .query_opt(
+            &stmt,
+            &[
+                &tenant,
+                &sandbox_id,
+                &expected_i64,
+                &Json(&sandbox.policy),
+                &now_i64,
+            ],
+        )
+        .await
+        .map_err(backend_err)?
+    {
+        return decode_sandbox(&row, 0)?.to_public();
+    }
+    let latest = fetch_sandbox(client, key)
+        .await?
+        .ok_or_else(|| ControlError::NotFound(key.clone()))?;
+    if matches!(
+        latest.observed,
+        SandboxStateWire::Stopped | SandboxStateWire::Failed
+    ) {
+        return Err(ControlError::InvalidNodeState(format!(
+            "cannot update network policy for terminal sandbox in state {:?}",
+            latest.observed
+        )));
+    }
+    Err(ControlError::RevisionConflict {
+        expected: sandbox.revision,
+        actual: latest.revision,
+    })
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn op_renew_lease(
     client: &Client,
@@ -836,6 +909,36 @@ pub(crate) async fn op_assign_node_with_checkpoint_and_overrides(
                                      WHERE COALESCE(NULLIF(BTRIM(fp.val), ''), 'default') = mabox_nodes.pool\
                                  )\
                              )\
+                         ) \
+                         AND (\
+                             COALESCE($10, mabox_sandboxes.policy)->'anti_affinity' IS NULL \
+                             OR COALESCE($10, mabox_sandboxes.policy)->'anti_affinity' = 'null'::jsonb \
+                             OR COALESCE(COALESCE($10, mabox_sandboxes.policy)->'anti_affinity'->>'enforcement', 'hard') <> 'hard' \
+                             OR (\
+                                 (\
+                                     COALESCE(COALESCE($10, mabox_sandboxes.policy)->'anti_affinity'->>'topology_domain', 'availability_zone') <> 'availability_zone' \
+                                     OR NULLIF(BTRIM(LOWER(mabox_nodes.availability_zone)), '') IS NOT NULL\
+                                 ) \
+                                 AND NOT EXISTS (\
+                                     SELECT 1 \
+                                     FROM mabox_sandboxes peer \
+                                     LEFT JOIN mabox_nodes peer_node ON peer_node.node_id = peer.assigned_node \
+                                     WHERE peer.tenant_id = $1 \
+                                       AND peer.sandbox_id <> $2 \
+                                       AND peer.assigned_node IS NOT NULL \
+                                       AND peer.observed IN ('Creating', 'Running', 'Stopping', 'Dormant') \
+                                       AND NULLIF(BTRIM(peer.policy->'anti_affinity'->>'key'), '') \
+                                           = NULLIF(BTRIM(COALESCE($10, mabox_sandboxes.policy)->'anti_affinity'->>'key'), '') \
+                                       AND (\
+                                           peer.assigned_node = $3 \
+                                           OR (\
+                                               COALESCE(COALESCE($10, mabox_sandboxes.policy)->'anti_affinity'->>'topology_domain', 'availability_zone') = 'availability_zone' \
+                                               AND NULLIF(BTRIM(LOWER(peer_node.availability_zone)), '') \
+                                                   = NULLIF(BTRIM(LOWER(mabox_nodes.availability_zone)), '')\
+                                           )\
+                                       )\
+                                 )\
+                             )\
                          )\
                    ) \
                    AND NOT EXISTS (\
@@ -983,7 +1086,7 @@ pub(crate) async fn op_assign_node_with_checkpoint_and_overrides(
 
         let node_stmt = client
             .prepare_cached(
-                "SELECT pool, lifecycle_state, node_role FROM mabox_nodes WHERE node_id = $1",
+                "SELECT pool, lifecycle_state, node_role, availability_zone FROM mabox_nodes WHERE node_id = $1",
             )
             .await
             .map_err(backend_err)?;
@@ -997,6 +1100,7 @@ pub(crate) async fn op_assign_node_with_checkpoint_and_overrides(
         let node_pool: String = node_row.try_get(0).map_err(backend_err)?;
         let node_lifecycle: String = node_row.try_get(1).map_err(backend_err)?;
         let node_role: String = node_row.try_get(2).map_err(backend_err)?;
+        let node_az: Option<String> = node_row.try_get(3).map_err(backend_err)?;
         if node_role == "cache_only" {
             return Err(ControlError::InvalidNodeState(format!(
                 "node {} has role cache_only and cannot accept sandbox assignments",
@@ -1027,6 +1131,58 @@ pub(crate) async fn op_assign_node_with_checkpoint_and_overrides(
                 node.0,
                 crate::normalize_pool_id(&node_pool)
             )));
+        }
+        let effective_policy = override_policy.unwrap_or(&sandbox.policy);
+        if let Some(aa) = effective_policy.anti_affinity.as_ref()
+            && aa.enforcement == mabox_core::AntiAffinityEnforcement::Hard
+        {
+            let norm_key = aa.normalized_key();
+            let peer_stmt = client
+                .prepare_cached(
+                    "SELECT peer.assigned_node, peer_node.availability_zone \
+                     FROM mabox_sandboxes peer \
+                     LEFT JOIN mabox_nodes peer_node ON peer_node.node_id = peer.assigned_node \
+                     WHERE peer.tenant_id = $1 \
+                       AND peer.sandbox_id <> $2 \
+                       AND peer.assigned_node IS NOT NULL \
+                       AND peer.observed IN ('Creating', 'Running', 'Stopping', 'Dormant') \
+                       AND NULLIF(BTRIM(peer.policy->'anti_affinity'->>'key'), '') = $3",
+                )
+                .await
+                .map_err(backend_err)?;
+            let peer_rows = client
+                .query(&peer_stmt, &[&tenant, &sandbox_id, &norm_key])
+                .await
+                .map_err(backend_err)?;
+            let mut peers = Vec::with_capacity(peer_rows.len());
+            for row in peer_rows {
+                let peer_node_id: String = row.try_get(0).map_err(backend_err)?;
+                let peer_az: Option<String> = row.try_get(1).map_err(backend_err)?;
+                peers.push(mabox_core::fsm::postgres_ha::PlacedPeer {
+                    node_id: peer_node_id,
+                    availability_zone: peer_az,
+                });
+            }
+            let parsed_role =
+                crate::NodeRole::parse(&node_role).unwrap_or(crate::NodeRole::Compute);
+            if let mabox_core::fsm::postgres_ha::AntiAffinityDecision::Rejected(reason) =
+                mabox_core::fsm::postgres_ha::evaluate_anti_affinity_candidate(
+                    aa,
+                    &node.0,
+                    node_az.as_deref(),
+                    crate::placement_role_from_node_role(parsed_role),
+                    &peers,
+                )
+            {
+                return Err(ControlError::InvalidNodeState(
+                    crate::format_anti_affinity_rejection(
+                        key.sandbox.as_str(),
+                        &node.0,
+                        aa,
+                        reason,
+                    ),
+                ));
+            }
         }
         if sandbox.revision != expected_revision {
             return Err(ControlError::RevisionConflict {
@@ -2148,6 +2304,11 @@ pub(crate) async fn op_fork_from_checkpoint_with_options(
         } else {
             src_sb.policy.clone()
         };
+        child_policy.prepare_for_fork(
+            child.sandbox.as_str(),
+            src_sb.runtime_generation.saturating_add(1),
+            normalized_override.is_some(),
+        );
         if !options.is_empty() {
             options.validate_and_apply(&mut child_spec, &mut child_policy)?;
         }

@@ -1,6 +1,6 @@
 //! Pure Sans-I/O GPU VRAM Checkpoint Lifecycle, Fail-Safe Rollback, and
 //! Compatibility Matching FSM (`crates/mabox-node/src/gvisor.rs`,
-//! `crates/mabox-control/src/lib.rs`, `INV-S14`, Issue #93, ADR-012).
+//! `crates/mabox-control/src/lib.rs`, `INV-S15`, Issue #93, ADR-012).
 //!
 //! Models the exact 2-phase pause/checkpoint/scale-to-zero and restore/wake
 //! lifecycle for L2 gVisor `--nvproxy` GPU sandboxes using NVIDIA
@@ -312,7 +312,7 @@ impl std::error::Error for GpuCompatMismatch {}
 
 /// Pure, fail-closed GPU checkpoint compatibility evaluator shared by both
 /// `mabox-control` scheduler placement and `mabox-node` `GVisorRuntime::restore`
-/// (`ADR-012` / `INV-S14`).
+/// (`ADR-012` / `INV-S15`).
 ///
 /// # Errors
 ///
@@ -647,7 +647,7 @@ impl fmt::Display for GpuCheckpointError {
 impl std::error::Error for GpuCheckpointError {}
 
 /// Pure Sans-I/O 2-phase GPU VRAM checkpoint, fail-safe rollback, and
-/// scale-to-zero lifecycle FSM (`INV-S14`).
+/// scale-to-zero lifecycle FSM (`INV-S15`).
 pub struct GpuCheckpointFsm;
 
 impl PureStateMachine for GpuCheckpointFsm {
@@ -811,31 +811,31 @@ impl PureStateMachine for GpuCheckpointFsm {
 
     fn check_invariants(state: &Self::State) -> Result<(), &'static str> {
         if state.required_gpu_slots == 0 {
-            return Err("INV-S14: GPU sandbox must require at least 1 GPU slot");
+            return Err("INV-S15: GPU sandbox must require at least 1 GPU slot");
         }
         if state.held_gpu_slots > state.required_gpu_slots {
-            return Err("INV-S14: held_gpu_slots must never exceed required_gpu_slots");
+            return Err("INV-S15: held_gpu_slots must never exceed required_gpu_slots");
         }
         match state.phase {
             GpuCheckpointPhase::PausedGpuReleased => {
                 if state.held_gpu_slots != 0 {
-                    return Err("INV-S14: Zero GPU hold while Paused violated");
+                    return Err("INV-S15: Zero GPU hold while Paused violated");
                 }
                 if state.checkpoint_image != CheckpointImageStatus::Committed {
-                    return Err("INV-S14: PausedGpuReleased requires a committed checkpoint");
+                    return Err("INV-S15: PausedGpuReleased requires a committed checkpoint");
                 }
             }
             GpuCheckpointPhase::Destroyed => {
                 if state.held_gpu_slots != 0 {
-                    return Err("INV-S14: Destroyed GPU sandbox must hold zero GPU slots");
+                    return Err("INV-S15: Destroyed GPU sandbox must hold zero GPU slots");
                 }
             }
             GpuCheckpointPhase::Running => {
                 if state.held_gpu_slots != state.required_gpu_slots {
-                    return Err("INV-S14: Running GPU sandbox must hold its required GPU slots");
+                    return Err("INV-S15: Running GPU sandbox must hold its required GPU slots");
                 }
                 if state.is_cuda_locked() {
-                    return Err("INV-S14: Running sandbox must never have a locked CUDA context");
+                    return Err("INV-S15: Running sandbox must never have a locked CUDA context");
                 }
             }
             GpuCheckpointPhase::Fenced
@@ -847,12 +847,12 @@ impl PureStateMachine for GpuCheckpointFsm {
             | GpuCheckpointPhase::RestoringCudaRestored => {
                 if state.held_gpu_slots != state.required_gpu_slots {
                     return Err(
-                        "INV-S14: Transitioning GPU sandbox must hold exact required GPU slots",
+                        "INV-S15: Transitioning GPU sandbox must hold exact required GPU slots",
                     );
                 }
                 if !state.is_egress_fenced() {
                     return Err(
-                        "INV-S14: Mid-checkpoint or restoring GPU sandbox must keep egress fenced",
+                        "INV-S15: Mid-checkpoint or restoring GPU sandbox must keep egress fenced",
                     );
                 }
             }
@@ -907,7 +907,7 @@ mod tests {
                 let initial = GpuCheckpointState::new_running(slots, pre_quarantined)
                     .expect("valid initial state");
                 let report = bfs_verify::<GpuCheckpointFsm, _>(initial, |_| all_events(), 4_096)
-                    .expect("all reachable GPU checkpoint states must preserve INV-S14");
+                    .expect("all reachable GPU checkpoint states must preserve INV-S15");
                 assert!(!report.truncated);
                 assert!(
                     report.states_explored >= 10,

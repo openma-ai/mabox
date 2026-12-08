@@ -2316,6 +2316,7 @@ impl LsmStore {
                 gpu_vram_mib: metrics.gpu_vram_mib,
                 cuda_driver_version: metrics.cuda_driver_version,
                 trusted_tenant_scope: metrics.trusted_tenant_scope,
+                host_zram: metrics.host_zram,
             },
         });
         let _ = self.inner.bump_store_revision();

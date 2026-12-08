@@ -8,6 +8,7 @@
 //! - [`instance_lifecycle`]: Unified live runtime sandbox instance execution & egress-fencing lifecycle across all 7 host runtimes (`RuntimeInstanceLifecycleFsm`).
 //! - [`preemption`]: Cloud-agnostic monotonic preemption latching & network poll-throttling (`PreemptionLatchFsm`).
 //! - [`erofs`]: EROFS rootfs auto-promotion policy, shared kernel EROFS domain leases (`ErofsDomainLeaseFsm`), and Linux `/dev/cachefiles` on-demand protocol (`CachefilesDemandFsm`).
+//! - [`zram`]: Per-cgroup `zram` swap-cap math, explicit anti-KSM multi-tenant guardrail (`INV-SEC1`), and idle-aware proactive reclaim (`IdleReclaimFsm`).
 
 pub mod dormant;
 pub mod erofs;
@@ -16,6 +17,7 @@ pub mod preemption;
 pub mod resource_pool;
 pub mod vz_slots;
 pub mod worker;
+pub mod zram;
 
 pub use dormant::*;
 pub use erofs::*;
@@ -24,3 +26,4 @@ pub use preemption::*;
 pub use resource_pool::*;
 pub use vz_slots::*;
 pub use worker::*;
+pub use zram::*;

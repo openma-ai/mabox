@@ -641,6 +641,7 @@ mod tests {
             gpu_vram_mib: 0,
             cuda_driver_version: None,
             trusted_tenant_scope: None,
+            host_zram: None,
             lifecycle_state: crate::NodeLifecycleState::Active,
             drain_deadline_unix_ms: None,
             drain_reason: None,

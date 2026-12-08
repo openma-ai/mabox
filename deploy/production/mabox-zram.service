@@ -1,0 +1,15 @@
+[Unit]
+Description=Mabox Per-Cgroup zram Compressed Swap & Anti-KSM Guard
+Documentation=https://github.com/openma-ai/mabox
+DefaultDependencies=no
+After=local-fs.target
+Before=mabox-node-agent.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=-/etc/mabox/zram.env
+ExecStart=/usr/local/bin/mabox-setup-zram.sh --apply-only
+
+[Install]
+WantedBy=multi-user.target

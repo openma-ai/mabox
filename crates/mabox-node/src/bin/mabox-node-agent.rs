@@ -22,14 +22,17 @@ use mabox_control::{
 #[cfg(test)]
 use mabox_core::SandboxState;
 use mabox_core::{IsolationClass, RuntimeCapability, SandboxSpec};
-use mabox_node::engine_kit::EngineHostPresetConfig;
+use mabox_node::engine_kit::{
+    EngineHostPresetConfig, KsmGuardrailDecision, KsmGuardrailMode, enforce_host_ksm_guardrail,
+    probe_host_zram,
+};
 use mabox_node::{
     APPLE_MAX_CONCURRENT_MACOS_VMS, AppleVzRuntime, AppleVzRuntimeConfig, BalloonConfig,
     CloudRuntimePolicy, ContainerRuntime, ContainerRuntimeConfig, ControlTransport, CrunRuntime,
     CrunRuntimeConfig, DEFAULT_DRAIN_CONCURRENCY, DEFAULT_PEER_MAX_CONCURRENCY, DormantFsHandler,
     FirecrackerRuntime, FirecrackerRuntimeConfig, GVisorNetworkMode, GVisorPlatform, GVisorRuntime,
-    GVisorRuntimeConfig, GoldenBakeRequest, HostMemoryInfo, HostPreset, HugePagesConfig,
-    InMemoryRuntime, InMemoryRuntimeConfig, IsolateEngineKind, IsolateRuntime,
+    GVisorRuntimeConfig, GoldenBakeRequest, HostMemoryInfo, HostPreset, HostZramStatus,
+    HugePagesConfig, InMemoryRuntime, InMemoryRuntimeConfig, IsolateEngineKind, IsolateRuntime,
     IsolateRuntimeConfig, LinuxNamespaceConfig, LinuxNamespaceRuntime, LoopbackNode,
     MAX_DRAIN_CONCURRENCY, MacosVmSlotCoordinator, ManagedRuntime, NodeMetricsServerHandle,
     NodeShard, OvercommitConfig, PeerArtifactServerHandle, PeerClientConfig, PeerFallbackBackend,
@@ -403,6 +406,7 @@ impl ControlTransport for HttpControlTransport {
             gpu_vram_mib: request.gpu_vram_mib,
             cuda_driver_version: request.cuda_driver_version,
             trusted_tenant_scope: request.trusted_tenant_scope,
+            host_zram: request.host_zram,
         };
         let mut guard = self.poll_client.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || {
@@ -703,12 +707,13 @@ fn build_control_backend_runtime(
             let mut config =
                 runtime_config(firecracker_bin, kernel_image, state_dir.to_path_buf())?;
             let overcommit = config.overcommit;
+            let host_mem = detect_host_memory();
             let (initial_cpu, initial_memory_mib) = advertised_node_capacity(
                 overcommit,
                 physical_cpu,
                 explicit_capacity_cpu,
                 explicit_capacity_memory_mib,
-                detect_host_memory(),
+                host_mem.as_ref(),
                 0,
             );
             if config.overcommit.max_allocated_cpu == 0 && initial_cpu > 0 {
@@ -924,6 +929,9 @@ fn build_control_backend_runtime(
             if let Some(pct) = host_settings.cgroup_memory_high_pct {
                 cfg = cfg.with_cgroup_memory_high_pct(pct);
             }
+            if let Some(pct) = host_settings.cgroup_memory_swap_max_pct {
+                cfg = cfg.with_cgroup_memory_swap_max_pct(pct);
+            }
             if let Ok(vfs_mgr) =
                 SandboxVfsManager::new(state_dir.join("vfs"), OutboundEndpointPolicy::from_env())
             {
@@ -1059,6 +1067,9 @@ fn build_control_backend_runtime(
             }
             if let Some(pct) = host_settings.cgroup_memory_high_pct {
                 cfg = cfg.with_cgroup_memory_high_pct(pct);
+            }
+            if let Some(pct) = host_settings.cgroup_memory_swap_max_pct {
+                cfg = cfg.with_cgroup_memory_swap_max_pct(pct);
             }
             if let Ok(vfs_mgr) =
                 SandboxVfsManager::new(state_dir.join("vfs"), OutboundEndpointPolicy::from_env())
@@ -1298,6 +1309,44 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         });
     let cloud_runtime_policy = CloudRuntimePolicy::from_env(allow_cloud_apple_vz)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    // Explicit anti-KSM security invariant (INV-SEC1 / MultiTenantIsolation.tla):
+    // warn loudly on single-tenant/dev nodes and fail closed on multi-tenant
+    // production hosts if `/sys/kernel/mm/ksm/run == 1`.
+    let local_dev_mode = env::var("MABOX_LOCAL_DEV").is_ok_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    });
+    let ksm_mode = if local_dev_mode || cloud_runtime_policy.trusted_tenant_scope.is_some() {
+        KsmGuardrailMode::SingleTenantDev
+    } else {
+        KsmGuardrailMode::MultiTenantStrict
+    };
+    let ksm_report = enforce_host_ksm_guardrail(ksm_mode)
+        .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
+    if ksm_report.decision == KsmGuardrailDecision::Warn {
+        tracing::warn!(
+            ksm_state = ?ksm_report.state,
+            ksm_run_path = %ksm_report.ksm_run_path.display(),
+            "host KSM is enabled on single-tenant/dev node; NEVER enable cross-tenant KSM in multi-tenant production (INV-SEC1)"
+        );
+        eprintln!(
+            "WARNING: host KSM state is {:?} at {} — cross-tenant KSM is forbidden in multi-tenant production (INV-SEC1 / MultiTenantIsolation.tla); disable via `echo 0 > /sys/kernel/mm/ksm/run` or `deploy/production/setup-zram.sh`",
+            ksm_report.state,
+            ksm_report.ksm_run_path.display()
+        );
+    }
+    if let Some(zram) = probe_host_zram() {
+        tracing::info!(
+            active_devices = zram.active_devices,
+            comp_algorithm = zram.comp_algorithm.as_deref().unwrap_or("unknown"),
+            disksize_mib = zram.total_disksize_mib(),
+            headroom_mib = zram.headroom_mib(),
+            compression_ratio = zram.compression_ratio(),
+            "probed active host zram compressed swap pool (per-cgroup isolation, KSM disabled)"
+        );
+    }
     let host_report = probe_host_runtime_report();
     let backend_kind = requested_runtime
         .resolve_for_node_with_policy(&host_report, cloud_only, &cloud_runtime_policy)
@@ -2069,7 +2118,7 @@ fn advertised_node_capacity(
     physical_cpu: u32,
     explicit_cpu: Option<u32>,
     explicit_memory_mib: Option<u64>,
-    host_mem: Option<HostMemoryInfo>,
+    host_mem: Option<&HostMemoryInfo>,
     host_cpu_used_pct: u8,
 ) -> (u32, u64) {
     if let Some(mem) = host_mem
@@ -2080,12 +2129,12 @@ fn advertised_node_capacity(
     if overcommit.is_under_hard_cpu_pressure(host_cpu_used_pct) {
         return (0, 0);
     }
-    let effective_mem = explicit_memory_mib.map_or(host_mem, |total| {
-        Some(HostMemoryInfo {
-            total_mib: total,
-            available_mib: total,
-        })
+    let synthetic_mem = explicit_memory_mib.map(|total| HostMemoryInfo {
+        total_mib: total,
+        available_mib: total,
+        zram: None,
     });
+    let effective_mem = synthetic_mem.as_ref().or(host_mem);
     let (computed_cpu, computed_mem) = overcommit
         .effective_advertised_capacity(explicit_cpu.unwrap_or(physical_cpu), effective_mem);
     (
@@ -2236,6 +2285,8 @@ struct NodePollRequest {
     cuda_driver_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     trusted_tenant_scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host_zram: Option<HostZramStatus>,
 }
 
 #[derive(Serialize)]
@@ -3208,6 +3259,7 @@ struct ResolvedEngineHostSettings {
     pin_physical_cores: Option<bool>,
     net_prewarm_slots: Option<usize>,
     cgroup_memory_high_pct: Option<u8>,
+    cgroup_memory_swap_max_pct: Option<u8>,
     prefer_lazy_oci_vfs: bool,
 }
 
@@ -3223,6 +3275,7 @@ fn resolve_engine_host_settings_from_values(
     pin_physical_cores: Option<&str>,
     net_prewarm_slots: Option<&str>,
     cgroup_memory_high_pct: Option<&str>,
+    cgroup_memory_swap_max_pct: Option<&str>,
     lazy_oci_vfs: Option<&str>,
 ) -> ResolvedEngineHostSettings {
     let base = EngineHostPresetConfig::resolve(backend, host_preset);
@@ -3253,6 +3306,8 @@ fn resolve_engine_host_settings_from_values(
     let prewarm_override = net_prewarm_slots.and_then(|v| v.trim().parse::<usize>().ok());
     let mem_high_override =
         cgroup_memory_high_pct.and_then(|v| v.trim().parse::<u8>().ok().map(|p| p.min(99)));
+    let swap_max_override =
+        cgroup_memory_swap_max_pct.and_then(|v| v.trim().parse::<u8>().ok().map(|p| p.min(100)));
     let prefer_lazy_oci_vfs = lazy_oci_vfs.is_some_and(|raw| {
         matches!(
             raw.trim().to_ascii_lowercase().as_str(),
@@ -3265,6 +3320,7 @@ fn resolve_engine_host_settings_from_values(
         pin_physical_cores: pin_override,
         net_prewarm_slots: prewarm_override,
         cgroup_memory_high_pct: mem_high_override,
+        cgroup_memory_swap_max_pct: swap_max_override,
         prefer_lazy_oci_vfs,
     }
 }
@@ -3289,6 +3345,7 @@ fn resolve_engine_host_settings(
         env::var("MABOX_PIN_PHYSICAL_CORES").ok().as_deref(),
         env::var("MABOX_NET_PREWARM_SLOTS").ok().as_deref(),
         env::var("MABOX_CGROUP_MEMORY_HIGH_PCT").ok().as_deref(),
+        env::var("MABOX_CGROUP_MEMORY_SWAP_MAX_PCT").ok().as_deref(),
         env::var("MABOX_LAZY_OCI_VFS").ok().as_deref(),
     ))
 }
@@ -3328,6 +3385,9 @@ fn parse_overcommit_config(
     let balloon_reclaim_threshold_pct = balloon_reclaim_pct
         .and_then(|raw| raw.trim().parse::<u8>().ok())
         .map_or(default_balloon_pct, |pct| pct.min(99));
+    let fc_preset = EngineHostPresetConfig::resolve(RuntimeBackendKind::Firecracker, preset);
+    let mut idle_reclaim = fc_preset.idle_reclaim;
+    idle_reclaim.soft_host_mem_watermark_pct = balloon_reclaim_threshold_pct;
     OvercommitConfig {
         cpu_ratio,
         memory_ratio,
@@ -3337,6 +3397,8 @@ fn parse_overcommit_config(
         balloon_reclaim_threshold_pct,
         max_allocated_cpu: 0,
         max_allocated_memory_mib: 0,
+        host_preset: preset,
+        idle_reclaim,
     }
 }
 
@@ -3350,6 +3412,21 @@ fn runtime_config(
         HostPreset::from_env().map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
     let preset_defaults = preset.defaults();
     let mut config = FirecrackerRuntimeConfig::new(firecracker_bin, kernel_image, state_dir);
+    config.host_preset = preset;
+    config.cgroup_memory_high_pct = env::var("MABOX_CGROUP_MEMORY_HIGH_PCT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u8>().ok().map(|p| p.min(99)));
+    config.cgroup_memory_swap_max_pct = env::var("MABOX_CGROUP_MEMORY_SWAP_MAX_PCT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u8>().ok().map(|p| p.min(100)));
+    config.zram_overcommit_enabled =
+        env::var("MABOX_ZRAM_OVERCOMMIT").ok().and_then(|raw| {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" => Some(true),
+                "0" | "false" | "no" => Some(false),
+                _ => None,
+            }
+        });
     if let Ok(boot_args) = env::var("MABOX_BOOT_ARGS") {
         config.boot_args = boot_args;
     }
@@ -4594,6 +4671,7 @@ MemAvailable:   12000000 kB
             gpu_vram_mib: 0,
             cuda_driver_version: None,
             trusted_tenant_scope: None,
+            host_zram: None,
         };
         let short_json = serde_json::to_value(&short_poll).expect("short poll JSON");
         assert!(short_json.get("wait_ms").is_none());
@@ -4694,9 +4772,10 @@ MemAvailable:   12000000 kB
                 4,
                 None,
                 None,
-                Some(HostMemoryInfo {
+                Some(&HostMemoryInfo {
                     total_mib: 16_384,
-                    available_mib: 10_000
+                    available_mib: 10_000,
+                    zram: None,
                 }),
                 40,
             ),
@@ -4708,9 +4787,10 @@ MemAvailable:   12000000 kB
                 4,
                 None,
                 None,
-                Some(HostMemoryInfo {
+                Some(&HostMemoryInfo {
                     total_mib: 16_384,
-                    available_mib: 2_000
+                    available_mib: 2_000,
+                    zram: None,
                 }),
                 40,
             ),
@@ -4722,9 +4802,10 @@ MemAvailable:   12000000 kB
                 4,
                 None,
                 None,
-                Some(HostMemoryInfo {
+                Some(&HostMemoryInfo {
                     total_mib: 16_384,
-                    available_mib: 10_000
+                    available_mib: 10_000,
+                    zram: None,
                 }),
                 94,
             ),
@@ -4925,6 +5006,7 @@ MemAvailable:   12000000 kB
             gpu_vram_mib: 0,
             cuda_driver_version: None,
             trusted_tenant_scope: None,
+            host_zram: None,
         };
         let encoded = serde_json::to_value(&req).expect("serialize poll");
         assert_eq!(encoded["supports_direct_exec"], true);
@@ -4986,10 +5068,12 @@ MemAvailable:   12000000 kB
             None,
             None,
             None,
+            None,
         );
         assert!((gv_density.overcommit.cpu_ratio - 3.0).abs() < f64::EPSILON);
         assert!((gv_density.overcommit.memory_ratio - 2.0).abs() < f64::EPSILON);
         assert!(gv_density.pin_physical_cores.is_none());
+        assert!(gv_density.cgroup_memory_swap_max_pct.is_none());
         assert!(!gv_density.prefer_lazy_oci_vfs);
 
         let crun_override = super::resolve_engine_host_settings_from_values(
@@ -5003,6 +5087,7 @@ MemAvailable:   12000000 kB
             Some("true"),
             Some("12"),
             Some("78"),
+            Some("60"),
             Some("true"),
         );
         assert!((crun_override.overcommit.cpu_ratio - 4.0).abs() < f64::EPSILON);
@@ -5013,6 +5098,7 @@ MemAvailable:   12000000 kB
         assert_eq!(crun_override.pin_physical_cores, Some(true));
         assert_eq!(crun_override.net_prewarm_slots, Some(12));
         assert_eq!(crun_override.cgroup_memory_high_pct, Some(78));
+        assert_eq!(crun_override.cgroup_memory_swap_max_pct, Some(60));
         assert!(crun_override.prefer_lazy_oci_vfs);
     }
 }

@@ -32,14 +32,14 @@ use tokio_postgres::Client as PgClient;
 use crate::{StoreError, unix_now_ms};
 
 /// Latest schema version defined by this binary.
-pub const CURRENT_SCHEMA_VERSION: u32 = 4;
+pub const CURRENT_SCHEMA_VERSION: u32 = 5;
 /// Lowest database schema version this binary can safely operate against.
 pub const MIN_SUPPORTED_SCHEMA_VERSION: u32 = 1;
 /// Highest database schema version this binary can safely operate against.
 ///
 /// Starting this binary against a database whose highest applied version
 /// exceeds this constant fails closed to prevent silent schema corruption.
-pub const MAX_SUPPORTED_SCHEMA_VERSION: u32 = 4;
+pub const MAX_SUPPORTED_SCHEMA_VERSION: u32 = 5;
 
 /// Deterministic 64-bit PostgreSQL session advisory lock key (`"mabox_mi"`).
 pub const PG_MIGRATION_ADVISORY_LOCK_KEY: i64 = 0x6D61_626F_785F_6D69;
@@ -266,6 +266,13 @@ CREATE TABLE IF NOT EXISTS mabox_service_replicas (\
 CREATE INDEX IF NOT EXISTS idx_mabox_service_replicas_rev \
     ON mabox_service_replicas (tenant, service_id, revision_id);";
 
+const PG_V5_EXPAND_SQL: &str = "\
+ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS host_zram JSONB;";
+
+const SQLITE_V5_EXPAND_SQL: &str = "\
+CREATE INDEX IF NOT EXISTS idx_mabox_nodes_capacity_mem \
+    ON mabox_nodes (capacity_memory_mib DESC);";
+
 /// Returns the ordered catalog of all embedded Expand-Contract schema migrations.
 #[must_use]
 pub fn migration_catalog(
@@ -300,6 +307,13 @@ pub fn migration_catalog(
             phase: MigrationPhase::Expand,
             pg_sql: PG_V4_EXPAND_SQL,
             sqlite_sql: SQLITE_V4_EXPAND_SQL,
+        },
+        SchemaMigration {
+            version: 5,
+            name: "host_zram_telemetry_expand",
+            phase: MigrationPhase::Expand,
+            pg_sql: PG_V5_EXPAND_SQL,
+            sqlite_sql: SQLITE_V5_EXPAND_SQL,
         },
     ]
 }
@@ -736,17 +750,19 @@ mod tests {
 
         let before = check_sqlite_migrations(&conn, TEST_PG_V1, TEST_SQLITE_V1).expect("check");
         assert_eq!(before.current_version, 0);
-        assert_eq!(before.pending_versions, vec![1, 2, 3, 4]);
+        assert_eq!(before.pending_versions, vec![1, 2, 3, 4, 5]);
 
         let applied = apply_sqlite_migrations(&conn, TEST_PG_V1, TEST_SQLITE_V1, "0.1.0-test")
             .expect("apply");
         assert_eq!(applied.current_version, CURRENT_SCHEMA_VERSION);
         assert_eq!(applied.pending_versions, Vec::<u32>::new());
-        assert_eq!(applied.applied.len(), 4);
+        assert_eq!(applied.applied.len(), 5);
         assert_eq!(applied.applied[2].name, "abstract_isolation_tiers_expand");
         assert_eq!(applied.applied[2].phase, "expand");
         assert_eq!(applied.applied[3].name, "serverless_services_expand");
         assert_eq!(applied.applied[3].phase, "expand");
+        assert_eq!(applied.applied[4].name, "host_zram_telemetry_expand");
+        assert_eq!(applied.applied[4].phase, "expand");
 
         // Idempotent re-apply succeeds and keeps identical ledger.
         let again = apply_sqlite_migrations(&conn, TEST_PG_V1, TEST_SQLITE_V1, "0.1.0-test")

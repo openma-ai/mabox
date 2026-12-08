@@ -501,6 +501,13 @@ pub struct GVisorRuntimeConfig {
     /// Optional override for `cgroup v2` soft `memory.high` percentage (`0` disables;
     /// `None` inherits `host_preset`).
     pub cgroup_memory_high_pct: Option<u8>,
+    /// Optional override for `cgroup v2` bounded `memory.swap.max` percentage
+    /// of sandbox memory limit when host `zram` is active (`0` forbids swap;
+    /// `None` inherits `host_preset`).
+    pub cgroup_memory_swap_max_pct: Option<u8>,
+    /// Optional host `zram` pool capacity override in bytes (`None` auto-probes
+    /// `/proc/swaps` + `/sys/block/zram*` on Linux).
+    pub zram_pool_disksize_bytes: Option<u64>,
     /// When `true` and `vfs_manager` is attached, attempts lazy `mabox-vfs`
     /// `MountKind::OciImage` host-FUSE `lowerdir` before eager `mabox-oci` unpack.
     pub prefer_lazy_oci_vfs: bool,
@@ -551,6 +558,8 @@ impl GVisorRuntimeConfig {
             net_prewarm_slots: None,
             pin_physical_cores: None,
             cgroup_memory_high_pct: None,
+            cgroup_memory_swap_max_pct: None,
+            zram_pool_disksize_bytes: None,
             prefer_lazy_oci_vfs: false,
             storage: None,
         }
@@ -698,6 +707,22 @@ impl GVisorRuntimeConfig {
     #[must_use]
     pub const fn with_cgroup_memory_high_pct(mut self, pct: u8) -> Self {
         self.cgroup_memory_high_pct = Some(pct);
+        self
+    }
+
+    /// Overrides the `cgroup v2` `memory.swap.max` percentage when host `zram` is
+    /// active (`0` explicitly forbids swap).
+    #[must_use]
+    pub const fn with_cgroup_memory_swap_max_pct(mut self, pct: u8) -> Self {
+        self.cgroup_memory_swap_max_pct = Some(pct);
+        self
+    }
+
+    /// Overrides the detected host `zram` pool disksize in bytes (primarily for
+    /// deterministic cross-platform tests and explicit host budgeting).
+    #[must_use]
+    pub const fn with_zram_pool_disksize_bytes(mut self, bytes: u64) -> Self {
+        self.zram_pool_disksize_bytes = Some(bytes);
         self
     }
 
@@ -925,6 +950,9 @@ pub struct GVisorSpecOverrides {
     pub cpuset_mems: Option<String>,
     /// Optional `cgroup v2` soft memory high watermark (`linux.resources.unified["memory.high"]`).
     pub memory_high_bytes: Option<u64>,
+    /// Optional bounded `cgroup v2` `memory.swap.max` limit (`linux.resources.memory.swap`
+    /// and `linux.resources.unified["memory.swap.max"]`) when host `zram` is active.
+    pub memory_swap_max_bytes: Option<u64>,
 }
 
 /// Generates a hardened OCI Runtime Spec v1.0.2 `config.json` document enforcing
@@ -1129,19 +1157,31 @@ pub fn build_gvisor_oci_spec_json_with_options(
     if let Some(mems) = &overrides.cpuset_mems {
         cpu_resources["mems"] = json!(mems);
     }
+    let mut memory_resources = json!({
+        "limit": memory_limit_bytes
+    });
+    if let Some(swap_max_bytes) = overrides.memory_swap_max_bytes {
+        memory_resources["swap"] = json!(memory_limit_bytes.saturating_add(swap_max_bytes));
+    }
     let mut resources = json!({
         "cpu": cpu_resources,
-        "memory": {
-            "limit": memory_limit_bytes
-        },
+        "memory": memory_resources,
         "pids": {
             "limit": pids_limit.max(16)
         }
     });
+    let mut unified = serde_json::Map::new();
     if let Some(high_bytes) = overrides.memory_high_bytes {
-        resources["unified"] = json!({
-            "memory.high": high_bytes.to_string()
-        });
+        unified.insert("memory.high".to_owned(), json!(high_bytes.to_string()));
+    }
+    if let Some(swap_max_bytes) = overrides.memory_swap_max_bytes {
+        unified.insert(
+            "memory.swap.max".to_owned(),
+            json!(swap_max_bytes.to_string()),
+        );
+    }
+    if !unified.is_empty() {
+        resources["unified"] = Value::Object(unified);
     }
 
     let mut linux = json!({
@@ -2034,6 +2074,8 @@ impl GVisorRuntime {
         platform_cfg.host_preset = config.host_preset;
         platform_cfg.pin_physical_cores = config.pin_physical_cores;
         platform_cfg.cgroup_memory_high_pct = config.cgroup_memory_high_pct;
+        platform_cfg.cgroup_memory_swap_max_pct = config.cgroup_memory_swap_max_pct;
+        platform_cfg.zram_pool_disksize_bytes = config.zram_pool_disksize_bytes;
         let pool_backend = match config.network_backend {
             GVisorNetworkBackend::LinuxSystem => VethPoolBackend::LinuxSystem,
             GVisorNetworkBackend::DryRun => VethPoolBackend::DryRun,
@@ -2116,6 +2158,37 @@ impl GVisorRuntime {
             return false;
         };
         trigger_cgroup_v2_memory_reclaim(&cgroup_dir, reclaim_bytes)
+    }
+
+    /// Returns the configured memory limit in bytes for an active gVisor sandbox.
+    #[must_use]
+    pub fn sandbox_memory_limit_bytes(&self, id: &SandboxId) -> Option<u64> {
+        self.sandboxes
+            .get(id)
+            .filter(|rec| rec.memory_mib > 0)
+            .map(|rec| rec.memory_mib.saturating_mul(1024 * 1024))
+    }
+
+    /// Proactively triggers bounded `cgroup v2` `memory.reclaim` (25% step)
+    /// across running gVisor sandboxes when host physical RAM crosses the soft
+    /// pressure watermark. Returns the number of sandboxes reclaimed.
+    pub fn reclaim_memory_under_pressure(&mut self) -> usize {
+        let targets: Vec<(SandboxId, u64)> = self
+            .sandboxes
+            .iter()
+            .filter(|(_, rec)| !rec.lifecycle.is_paused())
+            .map(|(id, rec)| {
+                let mem_bytes = rec.memory_mib.max(64).saturating_mul(1024 * 1024);
+                (id.clone(), mem_bytes / 4)
+            })
+            .collect();
+        let mut reclaimed = 0_usize;
+        for (id, step_bytes) in targets {
+            if self.reclaim_memory(&id, step_bytes) {
+                reclaimed += 1;
+            }
+        }
+        reclaimed
     }
 
     /// Freezes all processes inside gVisor sandbox `id` via Linux `cgroup v2`
@@ -3296,6 +3369,7 @@ impl GVisorRuntime {
         let mem_bytes = u64::from(spec.memory_mib).saturating_mul(1024 * 1024);
         let pinned_cpus = self.platform.pin_cpus(cpu_millicores);
         let memory_high_bytes = self.platform.cgroup_memory_high_bytes(mem_bytes);
+        let memory_swap_max_bytes = self.platform.cgroup_memory_swap_max_bytes(mem_bytes);
 
         let overrides = GVisorSpecOverrides {
             oci_metadata: resolved_img.oci_metadata,
@@ -3312,6 +3386,7 @@ impl GVisorRuntime {
                 .as_ref()
                 .and_then(|p| p.cpuset_mems().map(str::to_owned)),
             memory_high_bytes,
+            memory_swap_max_bytes,
         };
 
         let spec_json = build_gvisor_oci_spec_json_with_options(
@@ -3961,9 +4036,11 @@ impl RuntimeControl for GVisorRuntime {
         let pinned_cpus = self
             .platform
             .pin_cpus(u32::try_from(cpu_millicores).unwrap_or(1000));
-        let memory_high_bytes = self
+        let reserved_mem_bytes = reserved_mem.saturating_mul(1024 * 1024);
+        let memory_high_bytes = self.platform.cgroup_memory_high_bytes(reserved_mem_bytes);
+        let memory_swap_max_bytes = self
             .platform
-            .cgroup_memory_high_bytes(reserved_mem.saturating_mul(1024 * 1024));
+            .cgroup_memory_swap_max_bytes(reserved_mem_bytes);
         let oci_metadata = load_oci_metadata_from_rootfs(&rootfs_dir).unwrap_or_default();
         let overrides = GVisorSpecOverrides {
             oci_metadata,
@@ -3980,6 +4057,7 @@ impl RuntimeControl for GVisorRuntime {
                 .as_ref()
                 .and_then(|p| p.cpuset_mems().map(str::to_owned)),
             memory_high_bytes,
+            memory_swap_max_bytes,
         };
         let spec_json = build_gvisor_oci_spec_json_with_options(
             id.as_str(),
@@ -5535,6 +5613,98 @@ esac
         assert!(rt2.is_egress_fenced(&sb));
 
         rt2.destroy(&sb).expect("destroy");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gvisor_oci_spec_wires_bounded_zram_memory_swap_max_and_omits_without_zram() {
+        let dir = temp_dir("mabox-gvisor-zram-swap");
+        let gib = 1024_u64 * 1024 * 1024;
+        let mib = 1024_u64 * 1024;
+        let spec = SandboxSpec {
+            image_ref: "python:3.12".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 512,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+
+        // 1. AgentDensity with 16 GiB zram pool -> 75% of 512 MiB = 384 MiB swap max.
+        let hd_cfg = GVisorRuntimeConfig::new("/usr/bin/runsc", &dir, dir.join("hd-state"))
+            .with_host_preset(HostPreset::AgentDensity)
+            .with_zram_pool_disksize_bytes(16 * gib);
+        let hd_rt = GVisorRuntime::new(hd_cfg);
+        let hd_swap = hd_rt.platform.cgroup_memory_swap_max_bytes(512 * mib);
+        let hd_high = hd_rt.platform.cgroup_memory_high_bytes(512 * mib);
+        assert_eq!(hd_swap, Some(384 * mib));
+        let hd_doc = build_gvisor_oci_spec_json_with_options(
+            "sb-gv-zram-hd",
+            &spec,
+            &SandboxPolicy::default(),
+            &[],
+            GVisorNetworkMode::None,
+            256,
+            &GVisorSpecOverrides {
+                memory_high_bytes: hd_high,
+                memory_swap_max_bytes: hd_swap,
+                ..GVisorSpecOverrides::default()
+            },
+        );
+        assert_eq!(hd_doc["linux"]["resources"]["memory"]["limit"], 512 * mib);
+        assert_eq!(
+            hd_doc["linux"]["resources"]["memory"]["swap"],
+            (512 + 384) * mib
+        );
+        assert_eq!(
+            hd_doc["linux"]["resources"]["unified"]["memory.swap.max"],
+            (384 * mib).to_string()
+        );
+        assert!(hd_doc["linux"]["resources"]["unified"]["memory.high"].is_string());
+
+        // 2. Runaway sandbox cannot consume >25% of shared zram pool.
+        let small_pool_cfg =
+            GVisorRuntimeConfig::new("/usr/bin/runsc", &dir, dir.join("small-state"))
+                .with_host_preset(HostPreset::AgentDensity)
+                .with_zram_pool_disksize_bytes(4 * gib);
+        let small_pool_rt = GVisorRuntime::new(small_pool_cfg);
+        assert_eq!(
+            small_pool_rt.platform.cgroup_memory_swap_max_bytes(4 * gib),
+            Some(gib)
+        );
+
+        // 3. CiDedicated forces memory.swap.max = 0 when zram exists.
+        let ci_cfg = GVisorRuntimeConfig::new("/usr/bin/runsc", &dir, dir.join("ci-state"))
+            .with_host_preset(HostPreset::CiDedicated)
+            .with_zram_pool_disksize_bytes(16 * gib);
+        let ci_rt = GVisorRuntime::new(ci_cfg);
+        assert_eq!(
+            ci_rt.platform.cgroup_memory_swap_max_bytes(512 * mib),
+            Some(0)
+        );
+
+        // 4. Host without zram omits memory.swap and memory.swap.max cleanly.
+        let no_zram_cfg =
+            GVisorRuntimeConfig::new("/usr/bin/runsc", &dir, dir.join("nozram-state"))
+                .with_host_preset(HostPreset::AgentDensity)
+                .with_zram_pool_disksize_bytes(0);
+        let no_zram_rt = GVisorRuntime::new(no_zram_cfg);
+        assert_eq!(
+            no_zram_rt.platform.cgroup_memory_swap_max_bytes(512 * mib),
+            None
+        );
+        let no_zram_doc = build_gvisor_oci_spec_json_with_options(
+            "sb-gv-nozram",
+            &spec,
+            &SandboxPolicy::default(),
+            &[],
+            GVisorNetworkMode::None,
+            256,
+            &GVisorSpecOverrides::default(),
+        );
+        assert!(no_zram_doc["linux"]["resources"]["memory"]["swap"].is_null());
+        assert!(no_zram_doc["linux"]["resources"]["unified"]["memory.swap.max"].is_null());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

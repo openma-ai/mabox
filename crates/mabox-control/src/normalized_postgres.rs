@@ -4708,7 +4708,7 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
                 agent_version, supported_compat_classes, lifecycle_state, drain_reason, \
                 drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, isolation_classes, capabilities, \
                 capacity_cpu_millicores, capacity_gpus, gpu_model, gpu_vram_mib, \
-                cuda_driver_version, trusted_tenant_scope \
+                cuda_driver_version, trusted_tenant_scope, host_zram \
          FROM mabox_nodes ORDER BY insert_order ASC",
         decode_node,
     )
@@ -5237,6 +5237,7 @@ async fn apply_node_delta(
             u64_to_i64(node.capacity_cpu_millicores, "node.capacity_cpu_millicores")?;
         let capacity_gpus = i32::try_from(node.capacity_gpus).unwrap_or(i32::MAX);
         let gpu_vram_mib = i32::try_from(node.gpu_vram_mib).unwrap_or(i32::MAX);
+        let host_zram = node.host_zram.as_ref().map(Json);
         let insert_order = usize_to_i64(order, "node.insert_order")?;
         let stmt = tx
             .prepare_cached(
@@ -5247,8 +5248,8 @@ async fn apply_node_delta(
                      cached_artifacts, release_id, agent_version, supported_compat_classes, lifecycle_state, \
                      drain_reason, drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, \
                      isolation_classes, capabilities, capacity_cpu_millicores, capacity_gpus, \
-                     gpu_model, gpu_vram_mib, cuda_driver_version, trusted_tenant_scope, insert_order\
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29) \
+                     gpu_model, gpu_vram_mib, cuda_driver_version, trusted_tenant_scope, host_zram, insert_order\
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30) \
                  ON CONFLICT (node_id) DO UPDATE SET \
                      last_heartbeat_unix_ms = EXCLUDED.last_heartbeat_unix_ms, \
                      capacity_cpu = EXCLUDED.capacity_cpu, \
@@ -5277,6 +5278,7 @@ async fn apply_node_delta(
                      gpu_vram_mib = EXCLUDED.gpu_vram_mib, \
                      cuda_driver_version = EXCLUDED.cuda_driver_version, \
                      trusted_tenant_scope = EXCLUDED.trusted_tenant_scope, \
+                     host_zram = EXCLUDED.host_zram, \
                      insert_order = EXCLUDED.insert_order",
             )
             .await
@@ -5312,6 +5314,7 @@ async fn apply_node_delta(
                 &gpu_vram_mib,
                 &node.cuda_driver_version,
                 &node.trusted_tenant_scope,
+                &host_zram,
                 &insert_order,
             ],
         )
@@ -5651,6 +5654,10 @@ fn decode_node(row: &Row) -> Result<PersistedNode, StoreError> {
             .unwrap_or(0),
         cuda_driver_version: row.try_get(26).map_err(backend_err)?,
         trusted_tenant_scope: row.try_get(27).map_err(backend_err)?,
+        host_zram: row
+            .try_get::<_, Option<Json<crate::HostZramStatus>>>(28)
+            .map_err(backend_err)?
+            .map(|v| v.0),
     })
 }
 

@@ -83,6 +83,7 @@ impl ControlTransport for InProcessTransport {
                 physical_memory_mib: request.physical_memory_mib,
                 host_memory_used_pct: request.host_memory_used_pct,
                 host_cpu_used_pct: request.host_cpu_used_pct,
+                host_zram: request.host_zram,
                 preempting: request.preempting,
                 pool: request.pool,
                 active_ingress_sandboxes: request.active_ingress_sandboxes,

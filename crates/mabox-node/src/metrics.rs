@@ -4,11 +4,13 @@ use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use mabox_control::observability::{LatencyHistogram, PROMETHEUS_CONTENT_TYPE, escape_prom_label};
+
+use crate::{HostMemoryInfo, HostPreset};
 
 /// Lock-free worker telemetry counters and latency histograms for `mabox-node-agent`.
 pub struct NodeMetrics {
@@ -24,6 +26,16 @@ pub struct NodeMetrics {
     reattach_failed_total: AtomicU64,
     active_sandboxes: AtomicU64,
     host_memory_used_pct: AtomicU64,
+    host_preset_code: AtomicU8,
+    zram_orig_data_bytes: AtomicU64,
+    zram_compr_data_bytes: AtomicU64,
+    zram_mem_used_total_bytes: AtomicU64,
+    zram_disksize_bytes: AtomicU64,
+    zram_compression_ratio_milli: AtomicU64,
+    zram_swap_faults_total: AtomicU64,
+    zram_effective_density_headroom_bytes: AtomicU64,
+    zram_effective_density_headroom_milli: AtomicU64,
+    zram_idle_reclaims_total: AtomicU64,
 }
 
 impl Default for NodeMetrics {
@@ -49,6 +61,16 @@ impl NodeMetrics {
             reattach_failed_total: AtomicU64::new(0),
             active_sandboxes: AtomicU64::new(0),
             host_memory_used_pct: AtomicU64::new(0),
+            host_preset_code: AtomicU8::new(0),
+            zram_orig_data_bytes: AtomicU64::new(0),
+            zram_compr_data_bytes: AtomicU64::new(0),
+            zram_mem_used_total_bytes: AtomicU64::new(0),
+            zram_disksize_bytes: AtomicU64::new(0),
+            zram_compression_ratio_milli: AtomicU64::new(0),
+            zram_swap_faults_total: AtomicU64::new(0),
+            zram_effective_density_headroom_bytes: AtomicU64::new(0),
+            zram_effective_density_headroom_milli: AtomicU64::new(1000),
+            zram_idle_reclaims_total: AtomicU64::new(0),
         }
     }
 
@@ -93,6 +115,83 @@ impl NodeMetrics {
     pub fn set_host_memory_used_pct(&self, pct: u8) {
         self.host_memory_used_pct
             .store(u64::from(pct), Ordering::Relaxed);
+    }
+
+    /// Updates lock-free host `zram` compression, swap-fault, and per-preset
+    /// effective density headroom gauges from the latest [`HostMemoryInfo`].
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    pub fn set_zram_telemetry(&self, host_mem: Option<&HostMemoryInfo>, preset: HostPreset) {
+        let preset_code = match preset {
+            HostPreset::Balanced => 0_u8,
+            HostPreset::AgentDensity => 1_u8,
+            HostPreset::CiDedicated => 2_u8,
+        };
+        self.host_preset_code.store(preset_code, Ordering::Relaxed);
+
+        let Some(mem) = host_mem else {
+            self.zram_orig_data_bytes.store(0, Ordering::Relaxed);
+            self.zram_compr_data_bytes.store(0, Ordering::Relaxed);
+            self.zram_mem_used_total_bytes.store(0, Ordering::Relaxed);
+            self.zram_disksize_bytes.store(0, Ordering::Relaxed);
+            self.zram_compression_ratio_milli
+                .store(0, Ordering::Relaxed);
+            self.zram_effective_density_headroom_bytes
+                .store(0, Ordering::Relaxed);
+            self.zram_effective_density_headroom_milli
+                .store(1000, Ordering::Relaxed);
+            return;
+        };
+
+        let eff_headroom_bytes = mem.effective_headroom_bytes();
+        let eff_density_milli =
+            (mem.effective_density_multiplier().max(1.0) * 1000.0).round() as u64;
+        self.zram_effective_density_headroom_bytes
+            .store(eff_headroom_bytes, Ordering::Relaxed);
+        self.zram_effective_density_headroom_milli
+            .store(eff_density_milli, Ordering::Relaxed);
+
+        if let Some(zram) = &mem.zram {
+            self.zram_orig_data_bytes
+                .store(zram.orig_data_bytes, Ordering::Relaxed);
+            self.zram_compr_data_bytes
+                .store(zram.compr_data_bytes, Ordering::Relaxed);
+            self.zram_mem_used_total_bytes
+                .store(zram.mem_used_total_bytes, Ordering::Relaxed);
+            self.zram_disksize_bytes
+                .store(zram.total_disksize_bytes, Ordering::Relaxed);
+            self.zram_compression_ratio_milli
+                .store(u64::from(zram.compression_ratio_milli), Ordering::Relaxed);
+            // Monotonic counter update so swap_faults_total never regresses.
+            self.zram_swap_faults_total
+                .fetch_max(zram.swap_faults_total, Ordering::Relaxed);
+        } else {
+            self.zram_orig_data_bytes.store(0, Ordering::Relaxed);
+            self.zram_compr_data_bytes.store(0, Ordering::Relaxed);
+            self.zram_mem_used_total_bytes.store(0, Ordering::Relaxed);
+            self.zram_disksize_bytes.store(0, Ordering::Relaxed);
+            self.zram_compression_ratio_milli
+                .store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Increments the counter of idle-aware proactive `zram` reclaim operations.
+    pub fn inc_zram_idle_reclaims(&self, count: u64) {
+        if count > 0 {
+            self.zram_idle_reclaims_total
+                .fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    fn host_preset_label(&self) -> &'static str {
+        match self.host_preset_code.load(Ordering::Relaxed) {
+            1 => "agent-density",
+            2 => "ci-dedicated",
+            _ => "balanced",
+        }
     }
 
     /// Renders all worker metrics in Prometheus `0.0.4` text exposition format.
@@ -221,6 +320,119 @@ impl NodeMetrics {
             out,
             "mabox_node_host_memory_used_percent{{{labels}}} {}",
             self.host_memory_used_pct.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_node_zram_orig_data_bytes Uncompressed bytes currently stored in host zram compressed swap."
+        );
+        let _ = writeln!(out, "# TYPE mabox_node_zram_orig_data_bytes gauge");
+        let _ = writeln!(
+            out,
+            "mabox_node_zram_orig_data_bytes{{{labels}}} {}",
+            self.zram_orig_data_bytes.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_node_zram_compr_data_bytes Compressed bytes currently stored in host zram compressed swap."
+        );
+        let _ = writeln!(out, "# TYPE mabox_node_zram_compr_data_bytes gauge");
+        let _ = writeln!(
+            out,
+            "mabox_node_zram_compr_data_bytes{{{labels}}} {}",
+            self.zram_compr_data_bytes.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_node_zram_mem_used_total_bytes Physical host RAM bytes consumed by zram allocator including metadata."
+        );
+        let _ = writeln!(out, "# TYPE mabox_node_zram_mem_used_total_bytes gauge");
+        let _ = writeln!(
+            out,
+            "mabox_node_zram_mem_used_total_bytes{{{labels}}} {}",
+            self.zram_mem_used_total_bytes.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_node_zram_disksize_bytes Total configured host zram swap capacity in bytes."
+        );
+        let _ = writeln!(out, "# TYPE mabox_node_zram_disksize_bytes gauge");
+        let _ = writeln!(
+            out,
+            "mabox_node_zram_disksize_bytes{{{labels}}} {}",
+            self.zram_disksize_bytes.load(Ordering::Relaxed)
+        );
+
+        #[allow(clippy::cast_precision_loss)]
+        let compression_ratio =
+            self.zram_compression_ratio_milli.load(Ordering::Relaxed) as f64 / 1000.0;
+        let _ = writeln!(
+            out,
+            "# HELP mabox_node_zram_compression_ratio Observed host zram compression ratio (orig_data_bytes / compr_data_bytes)."
+        );
+        let _ = writeln!(out, "# TYPE mabox_node_zram_compression_ratio gauge");
+        let _ = writeln!(
+            out,
+            "mabox_node_zram_compression_ratio{{{labels}}} {compression_ratio:.3}"
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_node_zram_swap_faults_total Cumulative zram swap-in decompression fault operations."
+        );
+        let _ = writeln!(out, "# TYPE mabox_node_zram_swap_faults_total counter");
+        let _ = writeln!(
+            out,
+            "mabox_node_zram_swap_faults_total{{{labels}}} {}",
+            self.zram_swap_faults_total.load(Ordering::Relaxed)
+        );
+
+        let preset_labels = format!("{labels},preset=\"{}\"", self.host_preset_label());
+        let _ = writeln!(
+            out,
+            "# HELP mabox_node_zram_effective_density_headroom_bytes Effective uncompressed memory headroom combining available RAM and bounded zram capacity."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE mabox_node_zram_effective_density_headroom_bytes gauge"
+        );
+        let _ = writeln!(
+            out,
+            "mabox_node_zram_effective_density_headroom_bytes{{{preset_labels}}} {}",
+            self.zram_effective_density_headroom_bytes
+                .load(Ordering::Relaxed)
+        );
+
+        #[allow(clippy::cast_precision_loss)]
+        let density_ratio = self
+            .zram_effective_density_headroom_milli
+            .load(Ordering::Relaxed) as f64
+            / 1000.0;
+        let _ = writeln!(
+            out,
+            "# HELP mabox_node_zram_effective_density_headroom_ratio Effective active memory density multiplier relative to physical RAM for the active host preset."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE mabox_node_zram_effective_density_headroom_ratio gauge"
+        );
+        let _ = writeln!(
+            out,
+            "mabox_node_zram_effective_density_headroom_ratio{{{preset_labels}}} {density_ratio:.3}"
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mabox_node_zram_idle_reclaims_total Total idle-aware proactive cgroup v2 memory.reclaim operations triggered toward zram."
+        );
+        let _ = writeln!(out, "# TYPE mabox_node_zram_idle_reclaims_total counter");
+        let _ = writeln!(
+            out,
+            "mabox_node_zram_idle_reclaims_total{{{labels}}} {}",
+            self.zram_idle_reclaims_total.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(
@@ -385,6 +597,26 @@ mod tests {
         metrics.record_reattach(2, 1);
         metrics.set_active_sandboxes(4);
         metrics.set_host_memory_used_pct(55);
+        let gib = 1024_u64 * 1024 * 1024;
+        metrics.set_zram_telemetry(
+            Some(&crate::HostMemoryInfo {
+                total_mib: 16_384,
+                available_mib: 8_192,
+                zram: Some(crate::HostZramStatus {
+                    active_devices: 1,
+                    comp_algorithm: Some("zstd".to_owned()),
+                    total_disksize_bytes: 16 * gib,
+                    orig_data_bytes: 3 * gib,
+                    compr_data_bytes: gib,
+                    mem_used_total_bytes: gib,
+                    headroom_bytes: 13 * gib,
+                    compression_ratio_milli: 3000,
+                    swap_faults_total: 128,
+                }),
+            }),
+            crate::HostPreset::AgentDensity,
+        );
+        metrics.inc_zram_idle_reclaims(3);
 
         let handle = start_node_metrics_server(
             "127.0.0.1:0".parse().expect("addr"),
@@ -410,6 +642,29 @@ mod tests {
             )
         );
         assert!(raw.contains("mabox_node_active_sandboxes{node=\"kvm-1\",pool=\"us-west\"} 4"));
+        assert!(raw.contains(
+            "mabox_node_zram_orig_data_bytes{node=\"kvm-1\",pool=\"us-west\"} 3221225472"
+        ));
+        assert!(raw.contains(
+            "mabox_node_zram_compr_data_bytes{node=\"kvm-1\",pool=\"us-west\"} 1073741824"
+        ));
+        assert!(
+            raw.contains(
+                "mabox_node_zram_compression_ratio{node=\"kvm-1\",pool=\"us-west\"} 3.000"
+            )
+        );
+        assert!(
+            raw.contains("mabox_node_zram_swap_faults_total{node=\"kvm-1\",pool=\"us-west\"} 128")
+        );
+        assert!(raw.contains(
+            "mabox_node_zram_effective_density_headroom_bytes{node=\"kvm-1\",pool=\"us-west\",preset=\"agent-density\"}"
+        ));
+        assert!(raw.contains(
+            "mabox_node_zram_effective_density_headroom_ratio{node=\"kvm-1\",pool=\"us-west\",preset=\"agent-density\"}"
+        ));
+        assert!(
+            raw.contains("mabox_node_zram_idle_reclaims_total{node=\"kvm-1\",pool=\"us-west\"} 3")
+        );
 
         let mut health_sock = TcpStream::connect(handle.local_addr()).expect("connect healthz");
         health_sock

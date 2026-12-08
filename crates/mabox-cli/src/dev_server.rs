@@ -193,6 +193,7 @@ impl DevServerOptions {
             balloon_reclaim_threshold_pct: self.balloon_reclaim_pct,
             max_allocated_cpu: 0,
             max_allocated_memory_mib: 0,
+            ..OvercommitConfig::default()
         }
     }
 }
@@ -260,6 +261,7 @@ impl ControlTransport for DirectControlTransport {
                 gpu_vram_mib: request.gpu_vram_mib,
                 cuda_driver_version: request.cuda_driver_version,
                 trusted_tenant_scope: request.trusted_tenant_scope,
+                host_zram: request.host_zram,
             })
             .await
             .map_err(|error| error.to_string())?;
@@ -706,8 +708,10 @@ pub async fn start_dev_server(
         trusted_tenant_scope: None,
         dormant_handler: Some(Arc::new(DormantFsHandler::new())),
     };
-    let (advertised_cpu, advertised_memory_mib) =
-        compute_worker_advertised_capacity(&worker_config, detect_local_host_memory_info());
+    let (advertised_cpu, advertised_memory_mib) = compute_worker_advertised_capacity(
+        &worker_config,
+        detect_local_host_memory_info().as_ref(),
+    );
 
     let (first_runtime, container_engine_name) = build_managed_runtime(
         backend_kind,

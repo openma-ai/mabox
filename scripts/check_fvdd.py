@@ -378,6 +378,9 @@ def check_production_delegation(errors: list[str]) -> int:
             "should_destroy_paused_sandbox_for_local_checkpoint_delete",
         ),
         ("crates/mabox-node/src/worker.rs", "evaluate_drain_sandbox_action"),
+        ("crates/mabox-node/src/worker.rs", "IdleReclaimState"),
+        ("crates/mabox-node/src/engine_kit/resources.rs", "evaluate_ksm_guardrail"),
+        ("crates/mabox-node/src/engine_kit/resources.rs", "compute_sandbox_swap_max_bytes"),
     )
     for rel_path, token in expected_refs:
         full = ROOT / rel_path

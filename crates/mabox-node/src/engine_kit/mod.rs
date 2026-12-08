@@ -53,9 +53,21 @@ pub use oci_rootfs::{
 };
 pub use reattach::{DetachedSandboxLedger, DetachedSandboxRecord, ReattachScanResult};
 pub use resources::{
-    EngineCpuPinPool, EngineHostPresetConfig, PinnedEngineCpus, apply_cgroup_v2_memory_high,
-    compute_cgroup_memory_high, read_cgroup_v2_frozen, set_cgroup_v2_frozen,
-    trigger_cgroup_v2_memory_reclaim,
+    DEFAULT_IDLE_RECLAIM_COOLDOWN_MS, DEFAULT_IDLE_RECLAIM_MAX_TOTAL_PCT,
+    DEFAULT_IDLE_RECLAIM_MIN_STEP_BYTES, DEFAULT_IDLE_RECLAIM_STEP_PCT,
+    DEFAULT_IDLE_RECLAIM_THRESHOLD_MS, DEFAULT_ZRAM_MAX_SANDBOX_POOL_SHARE_PCT, EngineCpuPinPool,
+    EngineHostPresetConfig, FIRECRACKER_CGROUP_VMM_OVERHEAD_BYTES, FirecrackerCgroupV2Limits,
+    IdleReclaimEffect, IdleReclaimEvent, IdleReclaimFsm, IdleReclaimPhase, IdleReclaimPolicy,
+    IdleReclaimState, IdleReclaimTriggerReason, KsmGuardrailDecision, KsmGuardrailMode,
+    KsmGuardrailReport, KsmHostState, KsmSecurityError, PinnedEngineCpus, ZramMmStat,
+    apply_cgroup_v2_memory_high, apply_cgroup_v2_memory_max, apply_cgroup_v2_memory_swap_max,
+    attach_pid_to_sandbox_cgroup_v2, compute_cgroup_memory_high, compute_cgroup_memory_swap_max,
+    compute_sandbox_swap_max_bytes, enforce_host_ksm_guardrail, enforce_host_ksm_guardrail_at,
+    evaluate_ksm_guardrail, parse_block_stat_read_ios, parse_ksm_run_value,
+    parse_proc_swaps_zram_devices, parse_proc_vmstat_pswpin, parse_zram_comp_algorithm,
+    parse_zram_mm_stat, probe_host_ksm_state, probe_host_zram, probe_host_zram_from_roots,
+    probe_ksm_state_at, read_cgroup_v2_frozen, remove_sandbox_cgroup_v2, sanitize_cgroup_leaf_name,
+    set_cgroup_v2_frozen, trigger_cgroup_v2_memory_reclaim,
 };
 
 use crate::{HostPreset, RuntimeBackendKind};
@@ -82,6 +94,12 @@ pub struct EnginePlatformConfig {
     /// Optional override for `cgroup v2` soft memory high-watermark percentage
     /// (`None` inherits `host_preset`).
     pub cgroup_memory_high_pct: Option<u8>,
+    /// Optional override for `cgroup v2` `memory.swap.max` percentage of a
+    /// sandbox's memory limit when host `zram` is active (`None` inherits `host_preset`).
+    pub cgroup_memory_swap_max_pct: Option<u8>,
+    /// Optional host `zram` pool capacity override in bytes (`None` auto-probes
+    /// `/proc/swaps` + `/sys/block/zram*` on Linux).
+    pub zram_pool_disksize_bytes: Option<u64>,
 }
 
 impl EnginePlatformConfig {
@@ -103,6 +121,8 @@ impl EnginePlatformConfig {
             host_preset: HostPreset::Balanced,
             pin_physical_cores: None,
             cgroup_memory_high_pct: None,
+            cgroup_memory_swap_max_pct: None,
+            zram_pool_disksize_bytes: None,
         }
     }
 }
@@ -119,6 +139,8 @@ pub struct EnginePlatform {
     async_cas: AsyncCasWriteback,
     cpu_pins: Option<EngineCpuPinPool>,
     preset: EngineHostPresetConfig,
+    zram_pool_disksize_bytes: u64,
+    explicit_swap_max_override: bool,
 }
 
 impl EnginePlatform {
@@ -134,6 +156,13 @@ impl EnginePlatform {
         if let Some(pct) = config.cgroup_memory_high_pct {
             preset.cgroup_memory_high_pct = if pct == 0 { 0 } else { pct.clamp(10, 99) };
         }
+        let explicit_swap_max_override = config.cgroup_memory_swap_max_pct.is_some();
+        if let Some(pct) = config.cgroup_memory_swap_max_pct {
+            preset.cgroup_memory_swap_max_pct = pct.min(100);
+        }
+        let zram_pool_disksize_bytes = config
+            .zram_pool_disksize_bytes
+            .unwrap_or_else(|| probe_host_zram().map_or(0, |z| z.total_disksize_bytes));
 
         let net_pool = config.net_pool.map(|cfg| Arc::new(VethSlotPool::new(cfg)));
         let reattach_ledger = DetachedSandboxLedger::new(&config.work_dir);
@@ -151,6 +180,8 @@ impl EnginePlatform {
             async_cas,
             cpu_pins,
             preset,
+            zram_pool_disksize_bytes,
+            explicit_swap_max_override,
         }
     }
 
@@ -289,6 +320,29 @@ impl EnginePlatform {
     #[must_use]
     pub fn cgroup_memory_high_bytes(&self, memory_limit_bytes: u64) -> Option<u64> {
         compute_cgroup_memory_high(memory_limit_bytes, self.preset.cgroup_memory_high_pct)
+    }
+
+    /// Computes bounded per-sandbox `cgroup v2` `memory.swap.max` in bytes
+    /// when host `zram` is active (or `Some(0)` if operator explicitly forced
+    /// `cgroup_memory_swap_max_pct = Some(0)`). Returns `None` on hosts
+    /// without `zram` so uncompressed behavior remains unchanged.
+    #[must_use]
+    pub fn cgroup_memory_swap_max_bytes(&self, memory_limit_bytes: u64) -> Option<u64> {
+        if let Some(bounded) = compute_cgroup_memory_swap_max(
+            memory_limit_bytes,
+            self.preset.cgroup_memory_swap_max_pct,
+            self.zram_pool_disksize_bytes,
+        ) {
+            return Some(bounded);
+        }
+        (self.explicit_swap_max_override && self.preset.cgroup_memory_swap_max_pct == 0)
+            .then_some(0)
+    }
+
+    /// Returns the detected or overridden host `zram` pool disksize in bytes.
+    #[must_use]
+    pub const fn zram_pool_disksize_bytes(&self) -> u64 {
+        self.zram_pool_disksize_bytes
     }
 
     /// Persists a Track A detached sandbox record atomically.

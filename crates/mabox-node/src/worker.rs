@@ -33,8 +33,9 @@ use mabox_control::{
 };
 use mabox_core::fsm::FenceStamp;
 use mabox_core::fsm::node::{
-    CompletedOpCacheState, WorkerActiveFenceDecision, WorkerDrainMode, WorkerDrainSandboxAction,
-    WorkerPollActivity, WorkerPollUrgency, WorkerSandboxDrainPhase, evaluate_adaptive_poll_wait_ms,
+    CompletedOpCacheState, IdleReclaimPolicy, IdleReclaimState, IdleReclaimTriggerReason,
+    WorkerActiveFenceDecision, WorkerDrainMode, WorkerDrainSandboxAction, WorkerPollActivity,
+    WorkerPollUrgency, WorkerSandboxDrainPhase, evaluate_adaptive_poll_wait_ms,
     evaluate_drain_sandbox_action, evaluate_worker_active_fence, evaluate_worker_poll_capacity,
     should_destroy_paused_sandbox_for_local_checkpoint_delete,
     should_prepare_worker_upgrade_on_shutdown,
@@ -49,9 +50,9 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, oneshot, watch};
 
 use super::{
     CheckpointRef, DormantFsHandler, DormantLocalState, DormantWakePlan, HostMemoryInfo,
-    LoopbackNode, ManagedRuntime, NodeMetrics, OvercommitConfig, PreparedLoopbackExec,
-    ReattachReport, RuntimeControl, SandboxTelemetrySnapshot, UpgradeDrainReport, WakeStrategy,
-    detect_local_host_memory_info,
+    HostZramStatus, LoopbackNode, ManagedRuntime, NodeMetrics, OvercommitConfig,
+    PreparedLoopbackExec, ReattachReport, RuntimeControl, SandboxTelemetrySnapshot,
+    UpgradeDrainReport, WakeStrategy, detect_local_host_memory_info,
 };
 
 /// Default consistent-hash shard count for OS-backed runtimes (`Firecracker`,
@@ -124,6 +125,7 @@ pub struct WorkerPollRequest {
     pub gpu_vram_mib: u32,
     pub cuda_driver_version: Option<String>,
     pub trusted_tenant_scope: Option<String>,
+    pub host_zram: Option<HostZramStatus>,
 }
 
 /// Typed poll response returned by a [`ControlTransport`].
@@ -469,6 +471,95 @@ impl fmt::Debug for ShardedWorkerConfig {
 
 const MAX_COMPLETED_COMMAND_OPS: usize = 4_096;
 const MAX_SANDBOX_TENANT_ENTRIES: usize = 8_192;
+const DEFAULT_IDLE_RECLAIM_FALLBACK_MEM_BYTES: u64 = 512 * 1024 * 1024;
+
+fn observe_sandbox_idle_activity(
+    states: &StdMutex<HashMap<String, IdleReclaimState>>,
+    policy: IdleReclaimPolicy,
+    sandbox_name: &str,
+    memory_limit_bytes: Option<u64>,
+    now_ms: u64,
+) {
+    if !policy.is_enabled() {
+        return;
+    }
+    let Ok(mut guard) = states.lock() else {
+        return;
+    };
+    if let Some(state) = guard.get_mut(sandbox_name) {
+        if let Some(limit) = memory_limit_bytes.filter(|&b| b > 0)
+            && state.memory_limit_bytes != limit
+        {
+            *state = IdleReclaimState::new(limit, policy.max_total_pct, now_ms);
+            return;
+        }
+        state.observe_activity(now_ms);
+    } else {
+        let limit = memory_limit_bytes
+            .filter(|&b| b > 0)
+            .unwrap_or(DEFAULT_IDLE_RECLAIM_FALLBACK_MEM_BYTES);
+        guard.insert(
+            sandbox_name.to_owned(),
+            IdleReclaimState::new(limit, policy.max_total_pct, now_ms),
+        );
+    }
+}
+
+fn remove_sandbox_idle_state(
+    states: &StdMutex<HashMap<String, IdleReclaimState>>,
+    sandbox_name: &str,
+) {
+    if let Ok(mut guard) = states.lock() {
+        guard.remove(sandbox_name);
+    }
+}
+
+/// Evaluates [`IdleReclaimState`] across active sandboxes and returns bounded
+/// `(sandbox_id, reclaim_bytes, reason)` candidates whose aggregate reclaim
+/// fits strictly inside remaining `zram_headroom_bytes`.
+#[must_use]
+pub fn plan_idle_zram_reclaims(
+    states: &StdMutex<HashMap<String, IdleReclaimState>>,
+    active_sandboxes: &HashSet<String>,
+    policy: IdleReclaimPolicy,
+    now_ms: u64,
+    host_mem_used_pct: u8,
+    zram_headroom_bytes: u64,
+) -> Vec<(String, u64, IdleReclaimTriggerReason)> {
+    if !policy.is_enabled() || zram_headroom_bytes == 0 || active_sandboxes.is_empty() {
+        return Vec::new();
+    }
+    let Ok(mut guard) = states.lock() else {
+        return Vec::new();
+    };
+    guard.retain(|sb, _| active_sandboxes.contains(sb));
+    for sb in active_sandboxes {
+        guard.entry(sb.clone()).or_insert_with(|| {
+            IdleReclaimState::new(
+                DEFAULT_IDLE_RECLAIM_FALLBACK_MEM_BYTES,
+                policy.max_total_pct,
+                now_ms,
+            )
+        });
+    }
+    let mut remaining_headroom = zram_headroom_bytes;
+    let mut planned = Vec::new();
+    let mut names: Vec<String> = guard.keys().cloned().collect();
+    names.sort();
+    for sb in names {
+        if remaining_headroom == 0 {
+            break;
+        }
+        if let Some(state) = guard.get_mut(&sb)
+            && let Some((bytes, reason)) =
+                state.evaluate_tick(policy, now_ms, host_mem_used_pct, remaining_headroom)
+        {
+            remaining_headroom = remaining_headroom.saturating_sub(bytes);
+            planned.push((sb, bytes, reason));
+        }
+    }
+    planned
+}
 
 #[must_use]
 fn compute_effective_poll_capacities(
@@ -703,6 +794,8 @@ struct WorkerShared<T> {
     ingress_registry: Option<Arc<WorkerIngressRegistry>>,
     on_edge_tunnel_addrs: Option<Arc<dyn Fn(Vec<String>) + Send + Sync>>,
     active_fences: Arc<StdMutex<HashMap<String, ActiveSandboxFence>>>,
+    idle_reclaim_states: Arc<StdMutex<HashMap<String, IdleReclaimState>>>,
+    idle_reclaim_policy: IdleReclaimPolicy,
     warmed_affinity_keys: Arc<StdMutex<HashSet<String>>>,
     peer_hints: Option<mabox_storage::PeerHintDirectory>,
     metrics: Option<Arc<NodeMetrics>>,
@@ -735,6 +828,8 @@ impl<T: Clone> Clone for WorkerShared<T> {
             ingress_registry: self.ingress_registry.clone(),
             on_edge_tunnel_addrs: self.on_edge_tunnel_addrs.clone(),
             active_fences: Arc::clone(&self.active_fences),
+            idle_reclaim_states: Arc::clone(&self.idle_reclaim_states),
+            idle_reclaim_policy: self.idle_reclaim_policy,
             warmed_affinity_keys: Arc::clone(&self.warmed_affinity_keys),
             peer_hints: self.peer_hints.clone(),
             metrics: self.metrics.clone(),
@@ -749,7 +844,7 @@ impl<T: Clone> Clone for WorkerShared<T> {
 #[must_use]
 pub fn compute_worker_advertised_capacity(
     config: &ShardedWorkerConfig,
-    host_mem: Option<HostMemoryInfo>,
+    host_mem: Option<&HostMemoryInfo>,
 ) -> (u32, u64) {
     if let Some(mem) = host_mem
         && config.overcommit.is_under_hard_memory_pressure(mem)
@@ -759,14 +854,12 @@ pub fn compute_worker_advertised_capacity(
 
     if config.scale_explicit_with_overcommit {
         let explicit_or_fallback = config.explicit_memory_mib.or(config.fallback_memory_mib);
-        let effective_mem = explicit_or_fallback.map_or(host_mem, |total| {
-            // Real physical host memory pressure was already checked against `host_mem`
-            // above; avoid synthesizing a falsely inflated used% when `explicit > host_total`.
-            Some(HostMemoryInfo {
-                total_mib: total,
-                available_mib: total,
-            })
+        let synthetic_mem = explicit_or_fallback.map(|total| HostMemoryInfo {
+            total_mib: total,
+            available_mib: total,
+            zram: None,
         });
+        let effective_mem = synthetic_mem.as_ref().or(host_mem);
         let (computed_cpu, computed_mem) = config.overcommit.effective_advertised_capacity(
             config.explicit_cpu.unwrap_or(config.physical_cpu),
             effective_mem,
@@ -812,7 +905,7 @@ pub fn compute_worker_advertised_capacity(
 #[must_use]
 pub fn compute_worker_physical_capacity(
     config: &ShardedWorkerConfig,
-    host_mem: Option<HostMemoryInfo>,
+    host_mem: Option<&HostMemoryInfo>,
 ) -> (u32, u64) {
     let base_cpu = config.explicit_cpu.unwrap_or(config.physical_cpu);
     let base_mem = if let Some(explicit) = config.explicit_memory_mib {
@@ -958,6 +1051,8 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         ingress_registry: config.ingress_registry.clone(),
         on_edge_tunnel_addrs: config.on_edge_tunnel_addrs.clone(),
         active_fences: Arc::new(StdMutex::new(initial_active_fences)),
+        idle_reclaim_states: Arc::new(StdMutex::new(HashMap::new())),
+        idle_reclaim_policy: config.overcommit.idle_reclaim,
         warmed_affinity_keys: Arc::new(StdMutex::new(HashSet::new())),
         peer_hints: config.peer_hints.clone(),
         metrics: config.metrics.clone(),
@@ -1100,12 +1195,18 @@ pub async fn run_sharded_worker<T: ControlTransport>(
 
     let initial_mem = detect_local_host_memory_info();
     let mut host_memory_used_pct = initial_mem.as_ref().map_or(0, HostMemoryInfo::used_pct);
+    let mut latest_host_zram: Option<HostZramStatus> =
+        initial_mem.as_ref().and_then(|m| m.zram.clone());
+    if let Some(metrics) = &shared.metrics {
+        metrics.set_host_memory_used_pct(host_memory_used_pct);
+        metrics.set_zram_telemetry(initial_mem.as_ref(), config.overcommit.host_preset);
+    }
     let mut prev_cpu_sample = crate::detect_host_cpu_sample();
     let mut host_cpu_used_pct: u8 = 0;
     let (mut capacity_cpu, mut capacity_memory_mib) =
-        compute_worker_advertised_capacity(&config, initial_mem);
+        compute_worker_advertised_capacity(&config, initial_mem.as_ref());
     let (mut advertised_physical_cpu, mut advertised_physical_memory_mib) =
-        compute_worker_physical_capacity(&config, initial_mem);
+        compute_worker_physical_capacity(&config, initial_mem.as_ref());
     let mut cached_artifacts: Vec<String> = Vec::new();
 
     loop {
@@ -1118,6 +1219,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             shared.cache_scan_dirty.store(true, Ordering::Release);
             let host_mem = detect_local_host_memory_info();
             host_memory_used_pct = host_mem.as_ref().map_or(0, HostMemoryInfo::used_pct);
+            latest_host_zram = host_mem.as_ref().and_then(|m| m.zram.clone());
             if let Some(current_cpu) = crate::detect_host_cpu_sample() {
                 if let Some(prev_cpu) = prev_cpu_sample
                     && let Some(used_pct) = current_cpu.used_pct_since(prev_cpu)
@@ -1128,16 +1230,41 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             }
             if let Some(metrics) = &shared.metrics {
                 metrics.set_host_memory_used_pct(host_memory_used_pct);
+                metrics.set_zram_telemetry(host_mem.as_ref(), config.overcommit.host_preset);
             }
-            if let Some(mem) = host_mem
+            if let Some(mem) = host_mem.as_ref()
                 && config.overcommit.is_under_balloon_pressure(mem)
             {
                 reclaim_across_shards(&shared.shards, config.log_prefix).await;
             }
+            let zram_headroom_bytes = latest_host_zram
+                .as_ref()
+                .filter(|z| z.is_active())
+                .map_or(0, |z| z.headroom_bytes);
+            if zram_headroom_bytes > 0 && shared.idle_reclaim_policy.is_enabled() {
+                let active_names = snapshot_active_sandbox_names(&shared.active_fences);
+                let planned = plan_idle_zram_reclaims(
+                    &shared.idle_reclaim_states,
+                    &active_names,
+                    shared.idle_reclaim_policy,
+                    unix_now_ms(),
+                    host_memory_used_pct,
+                    zram_headroom_bytes,
+                );
+                if !planned.is_empty() {
+                    let _ = reclaim_idle_sandboxes_across_shards(
+                        &shared.shards,
+                        planned,
+                        shared.metrics.as_ref(),
+                        config.log_prefix,
+                    )
+                    .await;
+                }
+            }
             (capacity_cpu, capacity_memory_mib) =
-                compute_worker_advertised_capacity(&config, host_mem);
+                compute_worker_advertised_capacity(&config, host_mem.as_ref());
             (advertised_physical_cpu, advertised_physical_memory_mib) =
-                compute_worker_physical_capacity(&config, host_mem);
+                compute_worker_physical_capacity(&config, host_mem.as_ref());
         }
 
         let preempting = preempting_flag.load(std::sync::atomic::Ordering::Acquire);
@@ -1260,6 +1387,18 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             last_active_at.map(|ts| ts.elapsed()),
         );
         let sent_recent_activity = recent_activity_sandboxes.clone();
+        if !recent_activity_sandboxes.is_empty() {
+            let now_ms = unix_now_ms();
+            for sb in &recent_activity_sandboxes {
+                observe_sandbox_idle_activity(
+                    &shared.idle_reclaim_states,
+                    shared.idle_reclaim_policy,
+                    sb,
+                    None,
+                    now_ms,
+                );
+            }
+        }
         let poll_req = WorkerPollRequest {
             node_id: config.node_id.clone(),
             pool: node_pool.clone(),
@@ -1305,6 +1444,7 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             gpu_vram_mib: config.gpu_vram_mib,
             cuda_driver_version: config.cuda_driver_version.clone(),
             trusted_tenant_scope: config.trusted_tenant_scope.clone(),
+            host_zram: latest_host_zram.clone(),
         };
 
         let poll_result = if let Some(notify) = &node_notify {
@@ -2447,6 +2587,13 @@ async fn execute_data_rpc_dispatch<T: ControlTransport>(
     ctx: WorkerShared<T>,
     dispatch: NodeDataRpcDispatch,
 ) {
+    observe_sandbox_idle_activity(
+        &ctx.idle_reclaim_states,
+        ctx.idle_reclaim_policy,
+        &dispatch.sandbox,
+        None,
+        unix_now_ms(),
+    );
     let rpc_id = dispatch.rpc_id.clone();
     if let SandboxDataRpcKind::Exec {
         operation_id,
@@ -3237,7 +3384,7 @@ async fn execute_command_dispatch<T: ControlTransport>(
     let tenant_for_fence = tenant.clone();
     let compat_for_fence = required_compat_class;
 
-    let (event, telemetry, checkpoint_upload_pending, checkpoint_local_only, restore_outcome) =
+    let lifecycle_out =
         tokio::task::spawn_blocking(move || {
             let mut node = owned_guard;
             let sandbox_key = dispatch.request.command.sandbox.clone();
@@ -3779,6 +3926,9 @@ async fn execute_command_dispatch<T: ControlTransport>(
         // Update `active_fences` BEFORE releasing the shard lock (`node`) so
         // concurrent lifecycle commands on the same sandbox can never reorder
         // fence updates, drop a live VM, or resurrect a stale fence.
+        let sandbox_mem_bytes = SandboxId::new(sandbox_key.clone())
+            .ok()
+            .and_then(|sb_id| node.agent().runtime().sandbox_memory_limit_bytes(&sb_id));
         if let Ok(mut fences) = active_fences_for_task.lock() {
             update_active_fence(
                 &mut fences,
@@ -3790,18 +3940,36 @@ async fn execute_command_dispatch<T: ControlTransport>(
             );
         }
         drop(node);
-        result
+        (result, sandbox_mem_bytes)
     })
     .await
     .unwrap_or_else(|err| {
         (
-            failed_event(&command, format!("worker task failed: {err}")),
-            SandboxTelemetrySnapshot::default(),
-            false,
-            false,
+            (
+                failed_event(&command, format!("worker task failed: {err}")),
+                SandboxTelemetrySnapshot::default(),
+                false,
+                false,
+                None,
+            ),
             None,
         )
     });
+    let (
+        (event, telemetry, checkpoint_upload_pending, checkpoint_local_only, restore_outcome),
+        sandbox_mem_bytes,
+    ) = lifecycle_out;
+    if event.observed == SandboxStateWire::Running {
+        observe_sandbox_idle_activity(
+            &ctx.idle_reclaim_states,
+            ctx.idle_reclaim_policy,
+            &command.sandbox,
+            sandbox_mem_bytes,
+            unix_now_ms(),
+        );
+    } else {
+        remove_sandbox_idle_state(&ctx.idle_reclaim_states, &command.sandbox);
+    }
     drop(permit);
 
     if let Some(metrics) = &ctx.metrics {
@@ -3874,6 +4042,13 @@ async fn execute_exec_dispatch<T: ControlTransport>(
     let exec_started = Instant::now();
     let tenant = dispatch.tenant.clone();
     let sandbox_name = dispatch.request.sandbox.clone();
+    observe_sandbox_idle_activity(
+        &ctx.idle_reclaim_states,
+        ctx.idle_reclaim_policy,
+        &sandbox_name,
+        None,
+        unix_now_ms(),
+    );
     let shard = Arc::clone(&ctx.shards[worker_shard_index(&sandbox_name, ctx.shards.len())]);
     let permit = ctx.exec_sem.clone().acquire_owned().await.ok();
 
@@ -4004,7 +4179,75 @@ pub async fn reclaim_across_shards(shards: &Arc<Vec<NodeShard>>, log_prefix: &st
         tracing::info!(
             component = log_prefix,
             reclaimed_vms = total_reclaimed,
-            "virtio-balloon reclaimed memory"
+            "proactive memory pressure reclaim completed"
+        );
+    }
+    total_reclaimed
+}
+
+fn snapshot_active_sandbox_names(
+    active_fences: &StdMutex<HashMap<String, ActiveSandboxFence>>,
+) -> HashSet<String> {
+    active_fences
+        .lock()
+        .map_or_default(|guard| guard.keys().cloned().collect())
+}
+
+/// Triggers gentle bounded `cgroup v2` `memory.reclaim` toward `zram` on
+/// idle-but-connected sandboxes across non-busy shards without pausing them
+/// or dropping active TCP connections.
+pub async fn reclaim_idle_sandboxes_across_shards(
+    shards: &Arc<Vec<NodeShard>>,
+    candidates: Vec<(String, u64, IdleReclaimTriggerReason)>,
+    metrics: Option<&Arc<NodeMetrics>>,
+    log_prefix: &str,
+) -> usize {
+    if shards.is_empty() || candidates.is_empty() {
+        return 0;
+    }
+    let mut total_reclaimed = 0_usize;
+    for (sandbox_name, requested_bytes, reason) in candidates {
+        let Ok(sb_id) = SandboxId::new(sandbox_name.clone()) else {
+            continue;
+        };
+        let shard = Arc::clone(&shards[worker_shard_index(&sandbox_name, shards.len())]);
+        if let Ok(mut guard) = shard.try_lock_owned() {
+            let reclaimed = tokio::task::spawn_blocking(move || {
+                let capped = guard
+                    .agent()
+                    .runtime()
+                    .sandbox_memory_limit_bytes(&sb_id)
+                    .map_or(requested_bytes, |limit| requested_bytes.min(limit / 2));
+                if capped == 0 {
+                    return false;
+                }
+                guard
+                    .agent_mut()
+                    .runtime_mut()
+                    .reclaim_sandbox_memory(&sb_id, capped)
+            })
+            .await
+            .unwrap_or(false);
+            if reclaimed {
+                total_reclaimed += 1;
+                tracing::debug!(
+                    component = log_prefix,
+                    sandbox = %sandbox_name,
+                    reclaim_bytes = requested_bytes,
+                    reason = ?reason,
+                    "triggered idle-aware proactive zram memory reclaim"
+                );
+            }
+        }
+    }
+    if total_reclaimed > 0 {
+        if let Some(m) = metrics {
+            m.inc_zram_idle_reclaims(u64::try_from(total_reclaimed).unwrap_or(0));
+        }
+        tracing::info!(
+            component = log_prefix,
+            reclaimed_sandboxes = total_reclaimed,
+            "idle-aware proactive zram reclaim completed"
         );
     }
     total_reclaimed
@@ -7436,5 +7679,102 @@ mod tests {
         let _ = shutdown_tx.send(true);
         let _ = handle.await;
         let _ = std::fs::remove_dir_all(&dormant_tmp_dir);
+    }
+
+    #[test]
+    fn idle_aware_zram_reclaim_plans_bounded_steps_respects_activity_and_caps_by_headroom() {
+        use mabox_core::fsm::node::zram::{
+            IdleReclaimPhase, IdleReclaimPolicy, IdleReclaimState, IdleReclaimTriggerReason,
+        };
+        use std::collections::{HashMap, HashSet};
+
+        let mib = 1024_u64 * 1024;
+        let policy = IdleReclaimPolicy::default(); // 10s idle, 30s cooldown, 75% watermark, 25% step, 50% max
+        let states = StdMutex::new(HashMap::new());
+        {
+            let mut guard = states.lock().expect("lock states");
+            guard.insert(
+                "sb-a".to_owned(),
+                IdleReclaimState::new(512 * mib, policy.max_total_pct, 1_000),
+            );
+            guard.insert(
+                "sb-b".to_owned(),
+                IdleReclaimState::new(512 * mib, policy.max_total_pct, 1_000),
+            );
+            guard.insert(
+                "sb-active".to_owned(),
+                IdleReclaimState::new(512 * mib, policy.max_total_pct, 1_000),
+            );
+        }
+        let active: HashSet<String> = ["sb-a", "sb-b", "sb-active"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+
+        // 1. Before 10s idle threshold & below 75% host RAM watermark -> no reclaim.
+        assert_eq!(
+            super::plan_idle_zram_reclaims(&states, &active, policy, 6_000, 50, 2 * 1024 * mib),
+            Vec::new()
+        );
+
+        // 2. Refresh activity on sb-active at t=9_000; at t=11_500 sb-a & sb-b are idle >10s,
+        //    while sb-active is only 2.5s idle and must NOT be reclaimed!
+        {
+            let mut guard = states.lock().expect("lock states");
+            guard
+                .get_mut("sb-active")
+                .expect("sb-active")
+                .observe_activity(9_000);
+        }
+        // Cap aggregate zram headroom to 180 MiB: step for 512 MiB is 25% = 128 MiB,
+        // so sb-a gets 128 MiB and sb-b is bounded by remaining headroom (52 MiB).
+        let headroom = 180 * mib;
+        let plan = super::plan_idle_zram_reclaims(&states, &active, policy, 11_500, 50, headroom);
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].0, "sb-a");
+        assert_eq!(plan[0].1, 128 * mib);
+        assert_eq!(plan[0].2, IdleReclaimTriggerReason::IdleConnected);
+        assert_eq!(plan[1].0, "sb-b");
+        assert_eq!(plan[1].1, 52 * mib);
+        assert_eq!(plan[1].2, IdleReclaimTriggerReason::IdleConnected);
+        let total_planned: u64 = plan.iter().map(|(_, bytes, _)| *bytes).sum();
+        assert!(
+            total_planned <= headroom,
+            "aggregate reclaim {total_planned} must not exceed zram headroom {headroom}"
+        );
+        assert_eq!(total_planned, headroom);
+        assert!(
+            !plan.iter().any(|(sb, _, _)| sb == "sb-active"),
+            "recently active sandbox must not be reclaimed"
+        );
+
+        // 3. Cooldown prevents immediate repeat reclaim on sb-a and sb-b at t=12_000.
+        assert_eq!(
+            super::plan_idle_zram_reclaims(&states, &active, policy, 12_000, 50, 2 * 1024 * mib),
+            Vec::new()
+        );
+
+        // 4. Crossing host RAM soft watermark (82% >= 75%) reclaims sb-active even before 10s idle.
+        let wm_plan =
+            super::plan_idle_zram_reclaims(&states, &active, policy, 12_500, 82, 2 * 1024 * mib);
+        assert_eq!(wm_plan.len(), 1);
+        assert_eq!(wm_plan[0].0, "sb-active");
+        assert_eq!(wm_plan[0].2, IdleReclaimTriggerReason::HostSoftWatermark);
+
+        // 5. New activity on sb-a resets phase back to Active and clears reclaimed total.
+        {
+            let mut guard = states.lock().expect("lock states");
+            let sb_a = guard.get_mut("sb-a").expect("sb-a");
+            assert_eq!(sb_a.phase, IdleReclaimPhase::Reclaimed);
+            sb_a.observe_activity(13_000);
+            assert_eq!(sb_a.phase, IdleReclaimPhase::Active);
+            assert_eq!(sb_a.cumulative_reclaimed_bytes, 0);
+        }
+
+        // 6. Zero zram headroom -> no proactive reclaim.
+        assert_eq!(
+            super::plan_idle_zram_reclaims(&states, &active, policy, 40_000, 90, 0),
+            Vec::new()
+        );
     }
 }

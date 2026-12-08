@@ -8,6 +8,7 @@
 //! - [`instance_lifecycle`]: Unified live runtime sandbox instance execution & egress-fencing lifecycle across all 7 host runtimes (`RuntimeInstanceLifecycleFsm`).
 //! - [`preemption`]: Cloud-agnostic monotonic preemption latching & network poll-throttling (`PreemptionLatchFsm`).
 //! - [`gpu_checkpoint`]: L2 gVisor `--nvproxy` NVIDIA `cuda-checkpoint` 2-phase pause/rollback/scale-to-zero & GPU compatibility matching (`GpuCheckpointFsm`, `evaluate_gpu_checkpoint_compat`).
+//! - [`zram`]: Per-cgroup `zram` swap-cap math, explicit anti-KSM multi-tenant guardrail (`INV-SEC1`), and idle-aware proactive reclaim (`IdleReclaimFsm`).
 
 pub mod dormant;
 pub mod gpu_checkpoint;
@@ -16,6 +17,7 @@ pub mod preemption;
 pub mod resource_pool;
 pub mod vz_slots;
 pub mod worker;
+pub mod zram;
 
 pub use dormant::*;
 pub use gpu_checkpoint::*;
@@ -24,3 +26,4 @@ pub use preemption::*;
 pub use resource_pool::*;
 pub use vz_slots::*;
 pub use worker::*;
+pub use zram::*;

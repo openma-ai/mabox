@@ -1019,6 +1019,8 @@ struct NodePollRequest {
     #[serde(default)]
     trusted_tenant_scope: Option<String>,
     #[serde(default)]
+    host_zram: Option<crate::HostZramStatus>,
+    #[serde(default)]
     reattach_mode: Option<String>,
     #[serde(default)]
     reattached_sandboxes: Vec<ReattachedSandboxWire>,
@@ -1070,6 +1072,7 @@ impl NodePollRequest {
             gpu_arch: self.gpu_arch.clone(),
             cuda_checkpoint_available: self.cuda_checkpoint_available,
             trusted_tenant_scope: self.trusted_tenant_scope.clone(),
+            host_zram: self.host_zram.clone(),
         }
     }
 }
@@ -2794,6 +2797,7 @@ pub struct TypedNodePoll {
     pub gpu_arch: Option<String>,
     pub cuda_checkpoint_available: bool,
     pub trusted_tenant_scope: Option<String>,
+    pub host_zram: Option<crate::HostZramStatus>,
     pub reattach_mode: Option<String>,
     pub reattached_sandboxes: Vec<crate::ReattachedSandbox>,
     pub preserved_sandboxes: Vec<String>,
@@ -3123,6 +3127,7 @@ impl ControlServer {
             gpu_arch: req.gpu_arch,
             cuda_checkpoint_available: req.cuda_checkpoint_available,
             trusted_tenant_scope: req.trusted_tenant_scope,
+            host_zram: req.host_zram,
             reattach_mode: req.reattach_mode,
             reattached_sandboxes: req
                 .reattached_sandboxes
@@ -9696,6 +9701,7 @@ fn persisted_node_to_metrics(node: &crate::PersistedNode) -> NodeHeartbeatMetric
         gpu_arch: node.gpu_arch.clone(),
         cuda_checkpoint_available: node.cuda_checkpoint_available,
         trusted_tenant_scope: node.trusted_tenant_scope.clone(),
+        host_zram: node.host_zram.clone(),
     }
 }
 
@@ -12843,6 +12849,7 @@ async fn record_builder_template_affinity_async(
         gpu_arch: existing.gpu_arch.clone(),
         cuda_checkpoint_available: existing.cuda_checkpoint_available,
         trusted_tenant_scope: existing.trusted_tenant_scope.clone(),
+        host_zram: existing.host_zram.clone(),
     };
     let ts = existing
         .last_heartbeat_unix_ms

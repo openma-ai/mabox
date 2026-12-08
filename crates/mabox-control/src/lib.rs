@@ -91,9 +91,10 @@ pub use live_relay::{
 };
 pub use lsm_store::{LsmDurability, LsmStore};
 pub use mabox_protocol::{
-    CacheNodeInfo, DirEntry, ExecSignal, NodeRole, OutputStream, PgBaselineRef, PgCompactorSpec,
-    PgCowForkSpec, PgDurableClusterSpec, PgPitrTarget, PgPromotionPlan, PgPromotionReceipt,
-    PgWalArchiveConfig, availability_zones_compatible_for_peer_cache, normalize_availability_zone,
+    CacheNodeInfo, DirEntry, ExecSignal, HostZramStatus, NodeRole, OutputStream, PgBaselineRef,
+    PgCompactorSpec, PgCowForkSpec, PgDurableClusterSpec, PgPitrTarget, PgPromotionPlan,
+    PgPromotionReceipt, PgWalArchiveConfig, availability_zones_compatible_for_peer_cache,
+    normalize_availability_zone,
 };
 pub use migrations::{
     AppliedMigration, CURRENT_SCHEMA_VERSION, MAX_SUPPORTED_SCHEMA_VERSION,
@@ -5239,6 +5240,7 @@ impl ControlStore for MemoryStore {
             existing.gpu_arch = metrics.gpu_arch;
             existing.cuda_checkpoint_available = metrics.cuda_checkpoint_available;
             existing.trusted_tenant_scope = metrics.trusted_tenant_scope;
+            existing.host_zram = metrics.host_zram;
         } else {
             let index = self.state.nodes.len();
             self.state.nodes.push(PersistedNode {
@@ -5282,6 +5284,7 @@ impl ControlStore for MemoryStore {
                 gpu_arch: metrics.gpu_arch,
                 cuda_checkpoint_available: metrics.cuda_checkpoint_available,
                 trusted_tenant_scope: metrics.trusted_tenant_scope,
+                host_zram: metrics.host_zram,
             });
             self.indexes.node_by_id.insert(node.0.clone(), index);
         }
@@ -5889,6 +5892,9 @@ pub struct NodeHeartbeatMetrics {
     /// for that tenant without exposing shared host kernels cross-tenant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trusted_tenant_scope: Option<String>,
+    /// Optional host-level Linux `zram` compressed-RAM swap pool telemetry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_zram: Option<HostZramStatus>,
 }
 
 impl Default for NodeHeartbeatMetrics {
@@ -5922,6 +5928,7 @@ impl Default for NodeHeartbeatMetrics {
             gpu_arch: None,
             cuda_checkpoint_available: false,
             trusted_tenant_scope: None,
+            host_zram: None,
         }
     }
 }
@@ -5988,6 +5995,8 @@ pub struct PersistedNode {
     pub cuda_checkpoint_available: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trusted_tenant_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_zram: Option<HostZramStatus>,
 }
 
 impl PersistedNode {
@@ -6168,6 +6177,9 @@ pub struct NodeCapacityView {
     pub cuda_checkpoint_available: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trusted_tenant_scope: Option<String>,
+    /// Optional host-level Linux `zram` compressed-RAM swap telemetry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_zram: Option<HostZramStatus>,
 }
 
 impl NodeCapacityView {
@@ -6528,6 +6540,7 @@ impl ControlState {
                     gpu_arch: node.gpu_arch.clone(),
                     cuda_checkpoint_available: node.cuda_checkpoint_available,
                     trusted_tenant_scope: node.trusted_tenant_scope.clone(),
+                    host_zram: node.host_zram.clone(),
                 }
             })
             .collect()
@@ -10397,6 +10410,7 @@ impl<S: ControlStore> ControlPlane<S> {
                 existing
                     .trusted_tenant_scope
                     .clone_from(&metrics.trusted_tenant_scope);
+                existing.host_zram.clone_from(&metrics.host_zram);
             } else {
                 state.nodes.push(PersistedNode {
                     id: node.0.clone(),
@@ -10439,6 +10453,7 @@ impl<S: ControlStore> ControlPlane<S> {
                     gpu_arch: metrics.gpu_arch.clone(),
                     cuda_checkpoint_available: metrics.cuda_checkpoint_available,
                     trusted_tenant_scope: metrics.trusted_tenant_scope.clone(),
+                    host_zram: metrics.host_zram.clone(),
                 });
             }
             if !metrics.recent_activity_sandboxes.is_empty() {
@@ -20492,5 +20507,62 @@ mod tests {
             .expect("select ok")
             .expect("must select compatible sm_89 peer");
         assert_eq!(selected.id, "n-l4-peer");
+    }
+
+    #[test]
+    fn node_heartbeat_persists_host_zram_telemetry_and_deserializes_legacy_payloads() {
+        let mut plane = ControlPlane::new(MemoryStore::default());
+        let gib = 1024_u64 * 1024 * 1024;
+        let zram = mabox_protocol::HostZramStatus {
+            active_devices: 1,
+            comp_algorithm: Some("zstd".to_owned()),
+            total_disksize_bytes: 16 * gib,
+            orig_data_bytes: 4 * gib,
+            compr_data_bytes: gib,
+            mem_used_total_bytes: gib + 128 * 1024 * 1024,
+            compression_ratio_milli: 4_000,
+            headroom_bytes: 12 * gib,
+            swap_faults_total: 42,
+        };
+        plane
+            .heartbeat_with_metrics(
+                NodeId::new("node-zram-1").expect("node"),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 16,
+                    capacity_memory_mib: 32_768,
+                    physical_cpu: 16,
+                    physical_memory_mib: 32_768,
+                    host_memory_used_pct: 45,
+                    host_cpu_used_pct: 20,
+                    host_zram: Some(zram.clone()),
+                    ..NodeHeartbeatMetrics::default()
+                },
+                1_000,
+            )
+            .expect("heartbeat with zram");
+
+        let views = plane.store.state.node_capacities();
+        let view = views
+            .iter()
+            .find(|v| v.id == "node-zram-1")
+            .expect("node capacity view");
+        assert_eq!(view.host_zram, Some(zram.clone()));
+
+        let persisted = plane
+            .store
+            .state
+            .nodes
+            .iter()
+            .find(|n| n.id == "node-zram-1")
+            .expect("persisted node")
+            .clone();
+        assert_eq!(persisted.host_zram, Some(zram));
+
+        // Backward compatibility: legacy PersistedNode JSON without `host_zram` deserializes cleanly.
+        let mut node_json = serde_json::to_value(&persisted).expect("serialize PersistedNode");
+        node_json.as_object_mut().expect("obj").remove("host_zram");
+        let legacy_node: PersistedNode =
+            serde_json::from_value(node_json).expect("deserialize legacy PersistedNode");
+        assert!(legacy_node.host_zram.is_none());
     }
 }

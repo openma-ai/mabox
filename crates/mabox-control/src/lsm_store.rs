@@ -2318,6 +2318,7 @@ impl LsmStore {
                 gpu_arch: metrics.gpu_arch,
                 cuda_checkpoint_available: metrics.cuda_checkpoint_available,
                 trusted_tenant_scope: metrics.trusted_tenant_scope,
+                host_zram: metrics.host_zram,
             },
         });
         let _ = self.inner.bump_store_revision();

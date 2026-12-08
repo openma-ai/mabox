@@ -1,13 +1,375 @@
-//! Shared SMT/NUMA CPU pinning, `cgroup v2` soft overcommit (`memory.high` +
-//! `memory.reclaim`), and zero-config semantic [`HostPreset`] profiles
-//! (migrating ADR-013 PR B & `cpu_pinning.rs` to every non-KVM engine).
+//! Shared SMT/NUMA CPU pinning, `cgroup v2` soft overcommit (`memory.high`,
+//! `memory.swap.max`, `memory.reclaim`), host `zram` capability probing,
+//! explicit anti-KSM multi-tenant security guardrail (`INV-SEC1`), and
+//! zero-config semantic [`HostPreset`] profiles.
 
+use std::fmt;
 use std::fs;
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+
+pub use mabox_core::fsm::node::{
+    DEFAULT_IDLE_RECLAIM_COOLDOWN_MS, DEFAULT_IDLE_RECLAIM_MAX_TOTAL_PCT,
+    DEFAULT_IDLE_RECLAIM_MIN_STEP_BYTES, DEFAULT_IDLE_RECLAIM_STEP_PCT,
+    DEFAULT_IDLE_RECLAIM_THRESHOLD_MS, DEFAULT_ZRAM_MAX_SANDBOX_POOL_SHARE_PCT, IdleReclaimEffect,
+    IdleReclaimEvent, IdleReclaimFsm, IdleReclaimPhase, IdleReclaimPolicy, IdleReclaimState,
+    IdleReclaimTriggerReason, KsmGuardrailDecision, KsmGuardrailMode, KsmHostState,
+    compute_sandbox_swap_max_bytes, evaluate_ksm_guardrail, parse_ksm_run_value,
+};
+use mabox_protocol::HostZramStatus;
 
 use crate::cpu_pinning::{CpuPinLease, HostCpuTopology, PhysicalCoreAllocator};
 use crate::{HostPreset, OvercommitConfig, RuntimeBackendKind};
+
+/// Extra host memory overhead added above guest RAM for L3 Firecracker
+/// `cgroup v2` `memory.max` so the VMM binary, seccomp filters, and virtio
+/// queues never false-OOM while guest anonymous pages compress into `zram`.
+pub const FIRECRACKER_CGROUP_VMM_OVERHEAD_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Parsed fields from Linux `/sys/block/zram*/mm_stat`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ZramMmStat {
+    /// Uncompressed size of data stored in this `zram` device (bytes).
+    pub orig_data_bytes: u64,
+    /// Compressed size of data stored in this `zram` device (bytes).
+    pub compr_data_bytes: u64,
+    /// Total physical RAM consumed by the `zram` allocator including metadata (bytes).
+    pub mem_used_total_bytes: u64,
+    /// Optional memory limit configured on the `zram` device (`0` = unlimited, bytes).
+    pub mem_limit_bytes: u64,
+    /// High-water mark of physical RAM consumed by this `zram` device (bytes).
+    pub mem_used_max_bytes: u64,
+    /// Count of same-element-filled pages stored (Linux 4.12+, pages).
+    pub same_pages: u64,
+    /// Count of incompressible pages stored (Linux 5.1+, pages).
+    pub huge_pages: u64,
+}
+
+/// Parses active `/dev/zram*` device names (e.g. `["zram0", "zram1"]`) from
+/// Linux `/proc/swaps`.
+#[must_use]
+pub fn parse_proc_swaps_zram_devices(proc_swaps: &str) -> Vec<String> {
+    let mut devices = Vec::new();
+    for line in proc_swaps.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("Filename") {
+            continue;
+        }
+        let Some(first_col) = trimmed.split_whitespace().next() else {
+            continue;
+        };
+        if let Some(suffix) = first_col.strip_prefix("/dev/zram")
+            && !suffix.is_empty()
+            && suffix.bytes().all(|b| b.is_ascii_digit())
+        {
+            let name = format!("zram{suffix}");
+            if !devices.contains(&name) {
+                devices.push(name);
+            }
+        }
+    }
+    devices
+}
+
+/// Parses the active compression algorithm from `/sys/block/zram*/comp_algorithm`
+/// (e.g. `"lzo lzo-rle lz4 lz4hc [zstd]"` -> `Some("zstd")`).
+#[must_use]
+pub fn parse_zram_comp_algorithm(raw: &str) -> Option<String> {
+    for token in raw.split_whitespace() {
+        if let Some(inner) = token.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            let trimmed = inner.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    let mut tokens = raw.split_whitespace();
+    let single = tokens.next()?;
+    if tokens.next().is_none() && !single.is_empty() {
+        Some(single.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Parses Linux `/sys/block/zram*/mm_stat`.
+///
+/// Requires at least the first three standard fields (`orig_data_size`,
+/// `compr_data_size`, `mem_used_total`) and extracts optional trailing fields
+/// when present.
+#[must_use]
+pub fn parse_zram_mm_stat(raw: &str) -> Option<ZramMmStat> {
+    let mut fields = raw.split_whitespace();
+    let orig_data_bytes = fields.next()?.parse::<u64>().ok()?;
+    let compr_data_bytes = fields.next()?.parse::<u64>().ok()?;
+    let mem_used_total_bytes = fields.next()?.parse::<u64>().ok()?;
+    let mem_limit_bytes = fields
+        .next()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let mem_used_max_bytes = fields
+        .next()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let same_pages = fields
+        .next()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let _pages_compacted = fields.next();
+    let huge_pages = fields
+        .next()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    Some(ZramMmStat {
+        orig_data_bytes,
+        compr_data_bytes,
+        mem_used_total_bytes,
+        mem_limit_bytes,
+        mem_used_max_bytes,
+        same_pages,
+        huge_pages,
+    })
+}
+
+/// Parses column 0 (`read_ios`, i.e. swap-in decompression operations) from
+/// `/sys/block/zram*/stat`.
+#[must_use]
+pub fn parse_block_stat_read_ios(raw: &str) -> Option<u64> {
+    raw.split_whitespace().next()?.parse::<u64>().ok()
+}
+
+/// Parses `pswpin <count>` (global swap-in pages) from `/proc/vmstat`.
+#[must_use]
+pub fn parse_proc_vmstat_pswpin(raw: &str) -> Option<u64> {
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        if parts.next() == Some("pswpin") {
+            return parts.next()?.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+/// Probes active host `zram` swap devices and compression telemetry under
+/// injectable `proc_root` (`/proc`) and `sys_root` (`/sys`) directories.
+///
+/// Returns `None` when no active `/dev/zram*` swap devices exist or total
+/// configured `disksize` is `0`.
+#[must_use]
+pub fn probe_host_zram_from_roots(proc_root: &Path, sys_root: &Path) -> Option<HostZramStatus> {
+    let swaps_raw = fs::read_to_string(proc_root.join("swaps")).ok()?;
+    let devices = parse_proc_swaps_zram_devices(&swaps_raw);
+    if devices.is_empty() {
+        return None;
+    }
+
+    let mut active_devices: u32 = 0;
+    let mut primary_algo: Option<String> = None;
+    let mut total_disksize_bytes: u64 = 0;
+    let mut orig_data_bytes: u64 = 0;
+    let mut compr_data_bytes: u64 = 0;
+    let mut mem_used_total_bytes: u64 = 0;
+    let mut swap_faults_from_block_stat: u64 = 0;
+    let mut saw_block_stat = false;
+
+    for dev in &devices {
+        let block_dir = sys_root.join("block").join(dev);
+        let disksize = fs::read_to_string(block_dir.join("disksize"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        if disksize == 0 {
+            continue;
+        }
+        active_devices = active_devices.saturating_add(1);
+        total_disksize_bytes = total_disksize_bytes.saturating_add(disksize);
+
+        if primary_algo.is_none() {
+            primary_algo = fs::read_to_string(block_dir.join("comp_algorithm"))
+                .ok()
+                .and_then(|raw| parse_zram_comp_algorithm(&raw));
+        }
+        if let Some(mm) = fs::read_to_string(block_dir.join("mm_stat"))
+            .ok()
+            .and_then(|raw| parse_zram_mm_stat(&raw))
+        {
+            orig_data_bytes = orig_data_bytes.saturating_add(mm.orig_data_bytes);
+            compr_data_bytes = compr_data_bytes.saturating_add(mm.compr_data_bytes);
+            mem_used_total_bytes = mem_used_total_bytes.saturating_add(mm.mem_used_total_bytes);
+        }
+        if let Some(read_ios) = fs::read_to_string(block_dir.join("stat"))
+            .ok()
+            .and_then(|raw| parse_block_stat_read_ios(&raw))
+        {
+            saw_block_stat = true;
+            swap_faults_from_block_stat = swap_faults_from_block_stat.saturating_add(read_ios);
+        }
+    }
+
+    if active_devices == 0 || total_disksize_bytes == 0 {
+        return None;
+    }
+
+    let swap_faults_total = if saw_block_stat {
+        swap_faults_from_block_stat
+    } else {
+        fs::read_to_string(proc_root.join("vmstat"))
+            .ok()
+            .and_then(|raw| parse_proc_vmstat_pswpin(&raw))
+            .unwrap_or(0)
+    };
+    let headroom_bytes = total_disksize_bytes.saturating_sub(orig_data_bytes);
+    let compression_ratio_milli =
+        HostZramStatus::compute_compression_ratio_milli(orig_data_bytes, compr_data_bytes);
+
+    Some(HostZramStatus {
+        active_devices,
+        comp_algorithm: primary_algo,
+        total_disksize_bytes,
+        orig_data_bytes,
+        compr_data_bytes,
+        mem_used_total_bytes,
+        headroom_bytes,
+        compression_ratio_milli,
+        swap_faults_total,
+    })
+}
+
+/// Probes live host `zram` swap availability and compression telemetry on Linux
+/// (returns `None` on non-Linux hosts or hosts without active `/dev/zram*` swap).
+#[must_use]
+pub fn probe_host_zram() -> Option<HostZramStatus> {
+    #[cfg(target_os = "linux")]
+    {
+        probe_host_zram_from_roots(Path::new("/proc"), Path::new("/sys"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Result of enforcing the explicit anti-KSM host guardrail (`INV-SEC1`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KsmGuardrailReport {
+    pub state: KsmHostState,
+    pub decision: KsmGuardrailDecision,
+    pub ksm_run_path: PathBuf,
+}
+
+/// Fail-closed security error raised when multi-tenant production startup
+/// detects active or unrecognized host KSM (`/sys/kernel/mm/ksm/run`).
+///
+/// Cross-tenant KSM (`MADV_MERGEABLE` / `ksm/run == 1`) introduces copy-on-write
+/// timing side channels across guest boundaries, violating
+/// `MultiTenantIsolation.tla` (`INV-SEC1`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KsmSecurityError {
+    pub state: KsmHostState,
+    pub ksm_run_path: PathBuf,
+    pub message: String,
+}
+
+impl fmt::Display for KsmSecurityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for KsmSecurityError {}
+
+/// Probes `<sys_root>/kernel/mm/ksm/run` for host KSM status (testable across
+/// macOS, Linux, and Windows with temporary sysfs fixtures).
+#[must_use]
+pub fn probe_ksm_state_at(sys_root: &Path) -> KsmHostState {
+    let path = sys_root.join("kernel/mm/ksm/run");
+    match fs::read_to_string(&path) {
+        Ok(raw) => parse_ksm_run_value(&raw),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => KsmHostState::Unavailable,
+        Err(_) => KsmHostState::Unknown,
+    }
+}
+
+/// Probes `/sys/kernel/mm/ksm/run` on Linux (`KsmHostState::Unavailable` on
+/// non-Linux platforms).
+#[must_use]
+pub fn probe_host_ksm_state() -> KsmHostState {
+    #[cfg(target_os = "linux")]
+    {
+        probe_ksm_state_at(Path::new("/sys"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        KsmHostState::Unavailable
+    }
+}
+
+/// Enforces the explicit anti-KSM security invariant (`INV-SEC1`,
+/// `MultiTenantIsolation.tla`) against an injectable `sys_root`.
+///
+/// - **NEVER** enables `MADV_MERGEABLE`.
+/// - Returns `Ok(report)` with `KsmGuardrailDecision::Allow` when KSM is
+///   unavailable, disabled (`0`), or unmerging (`2`).
+/// - Returns `Ok(report)` with `KsmGuardrailDecision::Warn` in
+///   [`KsmGuardrailMode::SingleTenantDev`] when KSM is enabled (`1`) or unknown.
+/// - Returns `Err(KsmSecurityError)` (failing closed) in
+///   [`KsmGuardrailMode::MultiTenantStrict`] when KSM is enabled (`1`) or unknown.
+///
+/// # Errors
+///
+/// Returns [`KsmSecurityError`] when host KSM violates multi-tenant isolation.
+pub fn enforce_host_ksm_guardrail_at(
+    sys_root: &Path,
+    mode: KsmGuardrailMode,
+) -> Result<KsmGuardrailReport, KsmSecurityError> {
+    let ksm_run_path = sys_root.join("kernel/mm/ksm/run");
+    let state = probe_ksm_state_at(sys_root);
+    let decision = evaluate_ksm_guardrail(state, mode);
+    match decision {
+        KsmGuardrailDecision::Allow | KsmGuardrailDecision::Warn => Ok(KsmGuardrailReport {
+            state,
+            decision,
+            ksm_run_path,
+        }),
+        KsmGuardrailDecision::DenyCrossTenantKsm => Err(KsmSecurityError {
+            state,
+            ksm_run_path: ksm_run_path.clone(),
+            message: format!(
+                "refusing multi-tenant startup: host KSM state is {state:?} at {} — \
+                 cross-tenant KSM (MADV_MERGEABLE / ksm/run=1) introduces CoW timing side \
+                 channels violating MultiTenantIsolation.tla (INV-SEC1). Disable host KSM \
+                 (`echo 0 > /sys/kernel/mm/ksm/run` or run `deploy/production/setup-zram.sh`) \
+                 and use per-cgroup zram compressed swap instead.",
+                ksm_run_path.display()
+            ),
+        }),
+    }
+}
+
+/// Enforces the explicit anti-KSM security invariant against the live host
+/// sysfs (`/sys/kernel/mm/ksm/run` on Linux; safe no-op on non-Linux hosts).
+///
+/// # Errors
+///
+/// Returns [`KsmSecurityError`] in multi-tenant strict mode when host KSM is enabled.
+pub fn enforce_host_ksm_guardrail(
+    mode: KsmGuardrailMode,
+) -> Result<KsmGuardrailReport, KsmSecurityError> {
+    #[cfg(target_os = "linux")]
+    {
+        enforce_host_ksm_guardrail_at(Path::new("/sys"), mode)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = mode;
+        Ok(KsmGuardrailReport {
+            state: KsmHostState::Unavailable,
+            decision: KsmGuardrailDecision::Allow,
+            ksm_run_path: PathBuf::from("/sys/kernel/mm/ksm/run"),
+        })
+    }
+}
 
 /// Active CPU pin lease plus OCI `cgroup v2` `cpuset.cpus` / `cpuset.mems` strings.
 #[derive(Debug)]
@@ -118,8 +480,14 @@ pub struct EngineHostPresetConfig {
     pub overcommit: OvercommitConfig,
     /// Soft `cgroup v2` `memory.high` watermark as a percentage of `memory.max`
     /// (`0` disables `memory.high`; e.g. `85` nudges the kernel to reclaim cold
-    /// page cache under memory pressure — Linux native replacement for `virtio-balloon`).
+    /// page cache / anonymous pages under memory pressure).
     pub cgroup_memory_high_pct: u8,
+    /// Bounded `cgroup v2` `memory.swap.max` percentage of a sandbox's memory
+    /// limit when host `zram` is active (`0` forbids swap; further capped to
+    /// `DEFAULT_ZRAM_MAX_SANDBOX_POOL_SHARE_PCT` of the shared host `zram` pool).
+    pub cgroup_memory_swap_max_pct: u8,
+    /// Idle-aware proactive anonymous reclaim policy targeting `zram`.
+    pub idle_reclaim: IdleReclaimPolicy,
     /// When `true`, automatically pins sandboxes to dedicated SMT/NUMA physical cores.
     pub pin_physical_cores: bool,
     /// Recommended number of pre-warmed `(netns, veth)` network slots.
@@ -132,6 +500,18 @@ impl EngineHostPresetConfig {
     #[allow(clippy::too_many_lines)]
     pub fn resolve(backend: RuntimeBackendKind, preset: HostPreset) -> Self {
         let base = preset.defaults();
+        let balanced_idle = IdleReclaimPolicy {
+            soft_host_mem_watermark_pct: base.balloon_reclaim_threshold_pct,
+            ..IdleReclaimPolicy::default()
+        };
+        let density_idle = IdleReclaimPolicy {
+            idle_threshold_ms: DEFAULT_IDLE_RECLAIM_THRESHOLD_MS,
+            reclaim_cooldown_ms: 20_000,
+            step_pct: 25,
+            max_total_pct: 60,
+            soft_host_mem_watermark_pct: base.balloon_reclaim_threshold_pct,
+            min_step_bytes: DEFAULT_IDLE_RECLAIM_MIN_STEP_BYTES,
+        };
         match backend {
             RuntimeBackendKind::Crun
             | RuntimeBackendKind::LinuxNamespace
@@ -144,9 +524,13 @@ impl EngineHostPresetConfig {
                         max_host_memory_utilization_pct: base.max_host_memory_utilization_pct,
                         max_host_cpu_utilization_pct: 0,
                         balloon_reclaim_threshold_pct: base.balloon_reclaim_threshold_pct,
+                        host_preset: preset,
+                        idle_reclaim: balanced_idle,
                         ..OvercommitConfig::default()
                     },
                     cgroup_memory_high_pct: 85,
+                    cgroup_memory_swap_max_pct: 50,
+                    idle_reclaim: balanced_idle,
                     pin_physical_cores: false,
                     net_prewarm_slots: 4,
                 },
@@ -158,9 +542,13 @@ impl EngineHostPresetConfig {
                         max_host_memory_utilization_pct: base.max_host_memory_utilization_pct,
                         max_host_cpu_utilization_pct: 0,
                         balloon_reclaim_threshold_pct: base.balloon_reclaim_threshold_pct,
+                        host_preset: preset,
+                        idle_reclaim: density_idle,
                         ..OvercommitConfig::default()
                     },
                     cgroup_memory_high_pct: 80,
+                    cgroup_memory_swap_max_pct: 75,
+                    idle_reclaim: density_idle,
                     pin_physical_cores: false,
                     net_prewarm_slots: 8,
                 },
@@ -172,9 +560,13 @@ impl EngineHostPresetConfig {
                         max_host_memory_utilization_pct: 90,
                         max_host_cpu_utilization_pct: 0,
                         balloon_reclaim_threshold_pct: 0,
+                        host_preset: preset,
+                        idle_reclaim: IdleReclaimPolicy::disabled(),
                         ..OvercommitConfig::default()
                     },
                     cgroup_memory_high_pct: 0,
+                    cgroup_memory_swap_max_pct: 0,
+                    idle_reclaim: IdleReclaimPolicy::disabled(),
                     pin_physical_cores: true,
                     net_prewarm_slots: 4,
                 },
@@ -188,9 +580,13 @@ impl EngineHostPresetConfig {
                         max_host_memory_utilization_pct: base.max_host_memory_utilization_pct,
                         max_host_cpu_utilization_pct: 0,
                         balloon_reclaim_threshold_pct: base.balloon_reclaim_threshold_pct,
+                        host_preset: preset,
+                        idle_reclaim: balanced_idle,
                         ..OvercommitConfig::default()
                     },
                     cgroup_memory_high_pct: 85,
+                    cgroup_memory_swap_max_pct: 50,
+                    idle_reclaim: balanced_idle,
                     pin_physical_cores: false,
                     net_prewarm_slots: 4,
                 },
@@ -202,9 +598,13 @@ impl EngineHostPresetConfig {
                         max_host_memory_utilization_pct: base.max_host_memory_utilization_pct,
                         max_host_cpu_utilization_pct: 0,
                         balloon_reclaim_threshold_pct: base.balloon_reclaim_threshold_pct,
+                        host_preset: preset,
+                        idle_reclaim: density_idle,
                         ..OvercommitConfig::default()
                     },
                     cgroup_memory_high_pct: 80,
+                    cgroup_memory_swap_max_pct: 75,
+                    idle_reclaim: density_idle,
                     pin_physical_cores: false,
                     net_prewarm_slots: 8,
                 },
@@ -216,11 +616,71 @@ impl EngineHostPresetConfig {
                         max_host_memory_utilization_pct: 90,
                         max_host_cpu_utilization_pct: 0,
                         balloon_reclaim_threshold_pct: 0,
+                        host_preset: preset,
+                        idle_reclaim: IdleReclaimPolicy::disabled(),
                         ..OvercommitConfig::default()
                     },
                     cgroup_memory_high_pct: 0,
+                    cgroup_memory_swap_max_pct: 0,
+                    idle_reclaim: IdleReclaimPolicy::disabled(),
                     pin_physical_cores: true,
                     net_prewarm_slots: 4,
+                },
+            },
+            RuntimeBackendKind::Firecracker => match preset {
+                HostPreset::Balanced => Self {
+                    overcommit: OvercommitConfig {
+                        cpu_ratio: base.cpu_overcommit_ratio,
+                        memory_ratio: base.memory_overcommit_ratio,
+                        host_memory_reserve_mib: 512,
+                        max_host_memory_utilization_pct: base.max_host_memory_utilization_pct,
+                        max_host_cpu_utilization_pct: 0,
+                        balloon_reclaim_threshold_pct: base.balloon_reclaim_threshold_pct,
+                        host_preset: preset,
+                        idle_reclaim: balanced_idle,
+                        ..OvercommitConfig::default()
+                    },
+                    cgroup_memory_high_pct: 85,
+                    cgroup_memory_swap_max_pct: 50,
+                    idle_reclaim: balanced_idle,
+                    pin_physical_cores: base.pin_physical_cores,
+                    net_prewarm_slots: 0,
+                },
+                HostPreset::AgentDensity => Self {
+                    overcommit: OvercommitConfig {
+                        cpu_ratio: base.cpu_overcommit_ratio,
+                        memory_ratio: base.memory_overcommit_ratio,
+                        host_memory_reserve_mib: 512,
+                        max_host_memory_utilization_pct: base.max_host_memory_utilization_pct,
+                        max_host_cpu_utilization_pct: 0,
+                        balloon_reclaim_threshold_pct: base.balloon_reclaim_threshold_pct,
+                        host_preset: preset,
+                        idle_reclaim: density_idle,
+                        ..OvercommitConfig::default()
+                    },
+                    cgroup_memory_high_pct: 80,
+                    cgroup_memory_swap_max_pct: 75,
+                    idle_reclaim: density_idle,
+                    pin_physical_cores: base.pin_physical_cores,
+                    net_prewarm_slots: 0,
+                },
+                HostPreset::CiDedicated => Self {
+                    overcommit: OvercommitConfig {
+                        cpu_ratio: base.cpu_overcommit_ratio,
+                        memory_ratio: base.memory_overcommit_ratio,
+                        host_memory_reserve_mib: 512,
+                        max_host_memory_utilization_pct: base.max_host_memory_utilization_pct,
+                        max_host_cpu_utilization_pct: 0,
+                        balloon_reclaim_threshold_pct: base.balloon_reclaim_threshold_pct,
+                        host_preset: preset,
+                        idle_reclaim: IdleReclaimPolicy::disabled(),
+                        ..OvercommitConfig::default()
+                    },
+                    cgroup_memory_high_pct: 0,
+                    cgroup_memory_swap_max_pct: 0,
+                    idle_reclaim: IdleReclaimPolicy::disabled(),
+                    pin_physical_cores: base.pin_physical_cores,
+                    net_prewarm_slots: 0,
                 },
             },
             RuntimeBackendKind::Isolate => match preset {
@@ -232,9 +692,13 @@ impl EngineHostPresetConfig {
                         max_host_memory_utilization_pct: 85,
                         max_host_cpu_utilization_pct: 0,
                         balloon_reclaim_threshold_pct: 0,
+                        host_preset: preset,
+                        idle_reclaim: IdleReclaimPolicy::disabled(),
                         ..OvercommitConfig::default()
                     },
                     cgroup_memory_high_pct: 0,
+                    cgroup_memory_swap_max_pct: 0,
+                    idle_reclaim: IdleReclaimPolicy::disabled(),
                     pin_physical_cores: false,
                     net_prewarm_slots: 0,
                 },
@@ -246,9 +710,13 @@ impl EngineHostPresetConfig {
                         max_host_memory_utilization_pct: 85,
                         max_host_cpu_utilization_pct: 0,
                         balloon_reclaim_threshold_pct: 0,
+                        host_preset: preset,
+                        idle_reclaim: IdleReclaimPolicy::disabled(),
                         ..OvercommitConfig::default()
                     },
                     cgroup_memory_high_pct: 0,
+                    cgroup_memory_swap_max_pct: 0,
+                    idle_reclaim: IdleReclaimPolicy::disabled(),
                     pin_physical_cores: false,
                     net_prewarm_slots: 0,
                 },
@@ -260,9 +728,13 @@ impl EngineHostPresetConfig {
                         max_host_memory_utilization_pct: 90,
                         max_host_cpu_utilization_pct: 0,
                         balloon_reclaim_threshold_pct: 0,
+                        host_preset: preset,
+                        idle_reclaim: IdleReclaimPolicy::disabled(),
                         ..OvercommitConfig::default()
                     },
                     cgroup_memory_high_pct: 0,
+                    cgroup_memory_swap_max_pct: 0,
+                    idle_reclaim: IdleReclaimPolicy::disabled(),
                     pin_physical_cores: true,
                     net_prewarm_slots: 0,
                 },
@@ -275,9 +747,13 @@ impl EngineHostPresetConfig {
                     max_host_memory_utilization_pct: base.max_host_memory_utilization_pct,
                     max_host_cpu_utilization_pct: 0,
                     balloon_reclaim_threshold_pct: base.balloon_reclaim_threshold_pct,
+                    host_preset: preset,
+                    idle_reclaim: IdleReclaimPolicy::disabled(),
                     ..OvercommitConfig::default()
                 },
                 cgroup_memory_high_pct: 0,
+                cgroup_memory_swap_max_pct: 0,
+                idle_reclaim: IdleReclaimPolicy::disabled(),
                 pin_physical_cores: base.pin_physical_cores,
                 net_prewarm_slots: 0,
             },
@@ -296,6 +772,41 @@ pub fn compute_cgroup_memory_high(memory_max_bytes: u64, high_pct: u8) -> Option
     Some(high.max(32 * 1024 * 1024))
 }
 
+/// Computes bounded per-sandbox `cgroup v2` `memory.swap.max` in bytes when
+/// host `zram` is active (`zram_pool_disksize_bytes > 0`).
+///
+/// Returns `None` on hosts without `zram` so non-`zram` hosts degrade cleanly
+/// to existing uncompressed `memory.reclaim` behavior. Returns `Some(0)` when
+/// `zram` is active on the host and `swap_max_pct == 0` (e.g. `CiDedicated`)
+/// so latency-sensitive dedicated sandboxes never swap into `zram`.
+#[must_use]
+pub fn compute_cgroup_memory_swap_max(
+    memory_max_bytes: u64,
+    swap_max_pct: u8,
+    zram_pool_disksize_bytes: u64,
+) -> Option<u64> {
+    if zram_pool_disksize_bytes == 0 {
+        return None;
+    }
+    Some(compute_sandbox_swap_max_bytes(
+        memory_max_bytes,
+        swap_max_pct,
+        zram_pool_disksize_bytes,
+        DEFAULT_ZRAM_MAX_SANDBOX_POOL_SHARE_PCT,
+    ))
+}
+
+/// Applies Linux `cgroup v2` `memory.max` hard limit. Best-effort no-op on
+/// non-Linux hosts or when cgroup v2 controls are unavailable.
+#[must_use]
+pub fn apply_cgroup_v2_memory_max(cgroup_dir: &Path, memory_max_bytes: u64) -> bool {
+    let target = cgroup_dir.join("memory.max");
+    if !target.exists() {
+        return false;
+    }
+    fs::write(&target, memory_max_bytes.to_string()).is_ok()
+}
+
 /// Applies Linux `cgroup v2` `memory.high` and/or triggers proactive cold-page
 /// reclaim via Linux 6.1+ `memory.reclaim` (container-native equivalent of
 /// Firecracker's `virtio-balloon`). Best-effort no-op on non-Linux hosts or
@@ -307,6 +818,17 @@ pub fn apply_cgroup_v2_memory_high(cgroup_dir: &Path, memory_high_bytes: u64) ->
         return false;
     }
     fs::write(&target, memory_high_bytes.to_string()).is_ok()
+}
+
+/// Applies Linux `cgroup v2` `memory.swap.max` bounded compressed-swap ceiling.
+/// Best-effort no-op on non-Linux hosts or when cgroup v2 swap accounting is unavailable.
+#[must_use]
+pub fn apply_cgroup_v2_memory_swap_max(cgroup_dir: &Path, swap_max_bytes: u64) -> bool {
+    let target = cgroup_dir.join("memory.swap.max");
+    if !target.exists() {
+        return false;
+    }
+    fs::write(&target, swap_max_bytes.to_string()).is_ok()
 }
 
 /// Triggers proactive Linux 6.1+ `cgroup v2` `memory.reclaim` for `reclaim_bytes`
@@ -347,15 +869,102 @@ pub fn read_cgroup_v2_frozen(cgroup_dir: &Path) -> Option<bool> {
     }
 }
 
+/// Memory limits applied to an L3 Firecracker per-sandbox `cgroup v2` leaf.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FirecrackerCgroupV2Limits {
+    pub memory_max_bytes: u64,
+    pub memory_high_bytes: Option<u64>,
+    pub memory_swap_max_bytes: Option<u64>,
+}
+
+/// Sanitizes an arbitrary sandbox ID into a safe single-component cgroup leaf
+/// directory name (`sb-<sanitized>`) with zero path-traversal risk (`INV-SEC6`).
+#[must_use]
+pub fn sanitize_cgroup_leaf_name(sandbox_id: &str) -> String {
+    let mut out = String::from("sb-");
+    for ch in sandbox_id.chars().take(120) {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.len() == 3 {
+        out.push_str("unnamed");
+    }
+    out
+}
+
+/// Places a Firecracker VMM process `pid` into a dedicated per-sandbox
+/// `cgroup v2` directory `<cgroup_root>/mabox.slice/sb-<sanitized_id>` and
+/// applies `memory.max`, `memory.high`, and `memory.swap.max`.
+///
+/// # Errors
+///
+/// Returns an [`io::Error`] if creating the sandbox cgroup directory or writing
+/// `cgroup.procs` fails (callers treat cgroup placement as best-effort on
+/// unprivileged or non-cgroup-v2 hosts).
+pub fn attach_pid_to_sandbox_cgroup_v2(
+    cgroup_root: &Path,
+    sandbox_id: &str,
+    pid: u32,
+    limits: FirecrackerCgroupV2Limits,
+) -> io::Result<PathBuf> {
+    let slice_dir = cgroup_root.join("mabox.slice");
+    fs::create_dir_all(&slice_dir)?;
+    // Enable the memory controller along the parent slice (best-effort; already
+    // enabled on standard systemd hosts or absent in temp-dir test fixtures).
+    let root_subtree = cgroup_root.join("cgroup.subtree_control");
+    if root_subtree.exists() {
+        let _ = fs::write(&root_subtree, "+memory");
+    }
+    let slice_subtree = slice_dir.join("cgroup.subtree_control");
+    if slice_subtree.exists() {
+        let _ = fs::write(&slice_subtree, "+memory");
+    }
+
+    let leaf_dir = slice_dir.join(sanitize_cgroup_leaf_name(sandbox_id));
+    fs::create_dir_all(&leaf_dir)?;
+
+    if limits.memory_max_bytes > 0 {
+        let _ = fs::write(
+            leaf_dir.join("memory.max"),
+            limits.memory_max_bytes.to_string(),
+        );
+    }
+    if let Some(high) = limits.memory_high_bytes {
+        let _ = fs::write(leaf_dir.join("memory.high"), high.to_string());
+    }
+    if let Some(swap_max) = limits.memory_swap_max_bytes {
+        let _ = fs::write(leaf_dir.join("memory.swap.max"), swap_max.to_string());
+    }
+    fs::write(leaf_dir.join("cgroup.procs"), pid.to_string())?;
+    Ok(leaf_dir)
+}
+
+/// Best-effort cleanup of an empty per-sandbox `cgroup v2` leaf directory after
+/// the sandbox process has exited.
+pub fn remove_sandbox_cgroup_v2(cgroup_dir: &Path) {
+    let _ = fs::remove_dir(cgroup_dir);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("mabox-res-{tag}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
     #[test]
     fn cpu_pin_pool_formats_cpuset_and_numa_mems_and_releases_on_drop() {
-        // Synthetic 2-socket, 4-physical-core topology:
-        // NUMA 0: core 0 (cpus 0,4), core 1 (cpus 1,5)
-        // NUMA 1: core 2 (cpus 2,6), core 3 (cpus 3,7)
         let topo = HostCpuTopology::from_entries(&[
             (0, 0, 0),
             (4, 0, 0),
@@ -380,51 +989,268 @@ mod tests {
     }
 
     #[test]
-    fn engine_host_preset_resolves_pareto_defaults_across_l0_l1_l2() {
+    fn engine_host_preset_resolves_pareto_defaults_across_l0_l1_l2_l3() {
         let crun_ci =
             EngineHostPresetConfig::resolve(RuntimeBackendKind::Crun, HostPreset::CiDedicated);
         assert!(crun_ci.pin_physical_cores);
         assert!((crun_ci.overcommit.cpu_ratio - 1.0).abs() < f64::EPSILON);
         assert_eq!(crun_ci.cgroup_memory_high_pct, 0);
+        assert_eq!(crun_ci.cgroup_memory_swap_max_pct, 0);
+        assert!(!crun_ci.idle_reclaim.is_enabled());
 
         let gv_density =
             EngineHostPresetConfig::resolve(RuntimeBackendKind::GVisor, HostPreset::AgentDensity);
         assert!(!gv_density.pin_physical_cores);
         assert!((gv_density.overcommit.cpu_ratio - 3.0).abs() < f64::EPSILON);
         assert_eq!(gv_density.cgroup_memory_high_pct, 80);
+        assert_eq!(gv_density.cgroup_memory_swap_max_pct, 75);
+        assert!(gv_density.idle_reclaim.is_enabled());
         assert_eq!(gv_density.net_prewarm_slots, 8);
+
+        let fc_balanced =
+            EngineHostPresetConfig::resolve(RuntimeBackendKind::Firecracker, HostPreset::Balanced);
+        assert_eq!(fc_balanced.cgroup_memory_high_pct, 85);
+        assert_eq!(fc_balanced.cgroup_memory_swap_max_pct, 50);
+        assert!(fc_balanced.idle_reclaim.is_enabled());
+
+        let fc_density = EngineHostPresetConfig::resolve(
+            RuntimeBackendKind::Firecracker,
+            HostPreset::AgentDensity,
+        );
+        assert_eq!(fc_density.cgroup_memory_high_pct, 80);
+        assert_eq!(fc_density.cgroup_memory_swap_max_pct, 75);
+
+        let fc_ci = EngineHostPresetConfig::resolve(
+            RuntimeBackendKind::Firecracker,
+            HostPreset::CiDedicated,
+        );
+        assert_eq!(fc_ci.cgroup_memory_high_pct, 0);
+        assert_eq!(fc_ci.cgroup_memory_swap_max_pct, 0);
+        assert!(!fc_ci.idle_reclaim.is_enabled());
 
         let iso_density =
             EngineHostPresetConfig::resolve(RuntimeBackendKind::Isolate, HostPreset::AgentDensity);
         assert!((iso_density.overcommit.cpu_ratio - 8.0).abs() < f64::EPSILON);
+        assert_eq!(iso_density.cgroup_memory_swap_max_pct, 0);
         assert_eq!(iso_density.net_prewarm_slots, 0);
 
+        let gib = 1024_u64 * 1024 * 1024;
+        assert_eq!(compute_cgroup_memory_high(gib, 85), Some((gib * 85) / 100));
+        assert_eq!(compute_cgroup_memory_high(gib, 0), None);
+        // Without host zram, swap max degrades cleanly to None.
+        assert_eq!(compute_cgroup_memory_swap_max(gib, 75, 0), None);
+        // With 16 GiB host zram, 1 GiB sandbox gets 75% (768 MiB), bounded by 25% of pool (4 GiB).
         assert_eq!(
-            compute_cgroup_memory_high(1024 * 1024 * 1024, 85),
-            Some((1024 * 1024 * 1024_u64 * 85) / 100)
+            compute_cgroup_memory_swap_max(gib, 75, 16 * gib),
+            Some((gib * 75) / 100)
         );
-        assert_eq!(compute_cgroup_memory_high(1024 * 1024 * 1024, 0), None);
+        // Runaway 16 GiB sandbox on 16 GiB zram is capped at 25% of pool (4 GiB).
+        assert_eq!(
+            compute_cgroup_memory_swap_max(16 * gib, 75, 16 * gib),
+            Some(4 * gib)
+        );
+        // CiDedicated with host zram explicitly enforces 0 swap.
+        assert_eq!(compute_cgroup_memory_swap_max(gib, 0, 16 * gib), Some(0));
     }
 
     #[test]
-    fn cgroup_v2_freezer_toggles_and_fails_closed_when_absent() {
-        let dir = std::env::temp_dir().join(format!(
-            "mabox-cg-freeze-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock")
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).expect("mkdir");
+    fn zram_sysfs_and_proc_probe_parses_devices_mm_stat_and_faults() {
+        let root = unique_temp_dir("zram-probe");
+        let proc_root = root.join("proc");
+        let sys_root = root.join("sys");
+        fs::create_dir_all(&proc_root).expect("proc");
+        fs::create_dir_all(sys_root.join("block/zram0")).expect("zram0");
+        fs::create_dir_all(sys_root.join("block/zram1")).expect("zram1");
+
+        // No zram entries in /proc/swaps -> None (clean degradation).
+        fs::write(
+            proc_root.join("swaps"),
+            "Filename\t\tType\t\tSize\t\tUsed\t\tPriority\n\
+             /dev/nvme0n1p2 partition 4194300 0 -2\n",
+        )
+        .expect("swaps without zram");
+        assert_eq!(probe_host_zram_from_roots(&proc_root, &sys_root), None);
+
+        // Two active zram devices with zstd and lz4, mm_stat, and block read_ios.
+        fs::write(
+            proc_root.join("swaps"),
+            "Filename\t\tType\t\tSize\t\tUsed\t\tPriority\n\
+             /dev/zram0 partition 8388608 1048576 100\n\
+             /dev/zram1 partition 8388608 524288 100\n\
+             /dev/zram../evil partition 1024 0 100\n",
+        )
+        .expect("swaps with zram");
+        let eight_gib = 8_u64 * 1024 * 1024 * 1024;
+        fs::write(
+            sys_root.join("block/zram0/disksize"),
+            format!("{eight_gib}\n"),
+        )
+        .unwrap();
+        fs::write(
+            sys_root.join("block/zram0/comp_algorithm"),
+            "lzo lzo-rle lz4 lz4hc [zstd]\n",
+        )
+        .unwrap();
+        fs::write(
+            sys_root.join("block/zram0/mm_stat"),
+            "3221225472 1073741824 1140850688 0 1200000000 1024 12 3 0\n",
+        )
+        .unwrap();
+        fs::write(
+            sys_root.join("block/zram0/stat"),
+            "  1200 0 9600 4 500 0 4000 2 0 6 6\n",
+        )
+        .unwrap();
+
+        fs::write(
+            sys_root.join("block/zram1/disksize"),
+            format!("{eight_gib}\n"),
+        )
+        .unwrap();
+        fs::write(sys_root.join("block/zram1/comp_algorithm"), "[lz4] zstd\n").unwrap();
+        fs::write(
+            sys_root.join("block/zram1/mm_stat"),
+            "1073741824 357913941 380000000 0 400000000\n",
+        )
+        .unwrap();
+        fs::write(
+            sys_root.join("block/zram1/stat"),
+            "  300 0 2400 1 100 0 800 1 0 2 2\n",
+        )
+        .unwrap();
+
+        let status = probe_host_zram_from_roots(&proc_root, &sys_root).expect("active zram");
+        assert!(status.is_active());
+        assert_eq!(status.active_devices, 2);
+        assert_eq!(status.comp_algorithm.as_deref(), Some("zstd"));
+        assert_eq!(status.total_disksize_bytes, 2 * eight_gib);
+        assert_eq!(status.orig_data_bytes, 3_221_225_472 + 1_073_741_824);
+        assert_eq!(status.compr_data_bytes, 1_073_741_824 + 357_913_941);
+        assert_eq!(status.mem_used_total_bytes, 1_140_850_688 + 380_000_000);
+        assert_eq!(
+            status.headroom_bytes,
+            (2 * eight_gib) - (3_221_225_472 + 1_073_741_824)
+        );
+        assert!((status.compression_ratio() - 3.0).abs() < 0.01);
+        assert_eq!(status.swap_faults_total, 1500);
+
+        // Fallback to /proc/vmstat pswpin when block stat files are absent.
+        fs::remove_file(sys_root.join("block/zram0/stat")).unwrap();
+        fs::remove_file(sys_root.join("block/zram1/stat")).unwrap();
+        fs::write(
+            proc_root.join("vmstat"),
+            "nr_free_pages 1000\npswpin 7777\npswpout 9999\n",
+        )
+        .unwrap();
+        let fallback = probe_host_zram_from_roots(&proc_root, &sys_root).expect("vmstat fallback");
+        assert_eq!(fallback.swap_faults_total, 7777);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn anti_ksm_guardrail_warns_in_single_tenant_and_fails_closed_in_multi_tenant() {
+        let root = unique_temp_dir("ksm-guard");
+        // Missing /sys/kernel/mm/ksm/run -> Allow in both modes.
+        let missing = enforce_host_ksm_guardrail_at(&root, KsmGuardrailMode::MultiTenantStrict)
+            .expect("missing ksm/run is safe");
+        assert_eq!(missing.state, KsmHostState::Unavailable);
+        assert_eq!(missing.decision, KsmGuardrailDecision::Allow);
+
+        let ksm_dir = root.join("kernel/mm/ksm");
+        fs::create_dir_all(&ksm_dir).expect("mkdir ksm");
+        let run_file = ksm_dir.join("run");
+
+        // run == 0 -> Allow.
+        fs::write(&run_file, "0\n").unwrap();
+        let disabled = enforce_host_ksm_guardrail_at(&root, KsmGuardrailMode::MultiTenantStrict)
+            .expect("ksm=0 allowed");
+        assert_eq!(disabled.state, KsmHostState::Disabled);
+        assert_eq!(disabled.decision, KsmGuardrailDecision::Allow);
+
+        // run == 2 (unmerging) -> Allow.
+        fs::write(&run_file, "2\n").unwrap();
+        let unmerging = enforce_host_ksm_guardrail_at(&root, KsmGuardrailMode::MultiTenantStrict)
+            .expect("ksm=2 allowed");
+        assert_eq!(unmerging.state, KsmHostState::Unmerging);
+        assert_eq!(unmerging.decision, KsmGuardrailDecision::Allow);
+
+        // run == 1 -> Warn in SingleTenantDev, FAIL CLOSED in MultiTenantStrict!
+        fs::write(&run_file, "1\n").unwrap();
+        let dev_warn = enforce_host_ksm_guardrail_at(&root, KsmGuardrailMode::SingleTenantDev)
+            .expect("single-tenant/dev warns without blocking");
+        assert_eq!(dev_warn.state, KsmHostState::Enabled);
+        assert_eq!(dev_warn.decision, KsmGuardrailDecision::Warn);
+
+        let strict_err = enforce_host_ksm_guardrail_at(&root, KsmGuardrailMode::MultiTenantStrict)
+            .expect_err("multi-tenant production MUST fail closed when host KSM is enabled");
+        assert_eq!(strict_err.state, KsmHostState::Enabled);
+        assert!(strict_err.message.contains("MultiTenantIsolation.tla"));
+        assert!(strict_err.message.contains("MADV_MERGEABLE"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cgroup_v2_freezer_swap_max_and_firecracker_cgroup_placement_work() {
+        let dir = unique_temp_dir("cg-v2");
         assert!(!set_cgroup_v2_frozen(&dir, true));
         assert_eq!(read_cgroup_v2_frozen(&dir), None);
+        assert!(!apply_cgroup_v2_memory_swap_max(&dir, 128 * 1024 * 1024));
+        assert!(!apply_cgroup_v2_memory_max(&dir, 512 * 1024 * 1024));
 
         fs::write(dir.join("cgroup.freeze"), "0\n").expect("init freeze file");
+        fs::write(dir.join("memory.swap.max"), "max\n").expect("init swap max");
+        fs::write(dir.join("memory.max"), "max\n").expect("init mem max");
         assert_eq!(read_cgroup_v2_frozen(&dir), Some(false));
         assert!(set_cgroup_v2_frozen(&dir, true));
         assert_eq!(read_cgroup_v2_frozen(&dir), Some(true));
         assert!(set_cgroup_v2_frozen(&dir, false));
         assert_eq!(read_cgroup_v2_frozen(&dir), Some(false));
+        assert!(apply_cgroup_v2_memory_swap_max(&dir, 268_435_456));
+        assert_eq!(
+            fs::read_to_string(dir.join("memory.swap.max")).unwrap(),
+            "268435456"
+        );
+        assert!(apply_cgroup_v2_memory_max(&dir, 536_870_912));
+        assert_eq!(
+            fs::read_to_string(dir.join("memory.max")).unwrap(),
+            "536870912"
+        );
+
+        // Firecracker per-sandbox cgroup placement & traversal sanitization.
+        let cg_root = dir.join("cgroup-root");
+        fs::create_dir_all(&cg_root).unwrap();
+        let leaf = attach_pid_to_sandbox_cgroup_v2(
+            &cg_root,
+            "../evil/sb-42",
+            12345,
+            FirecrackerCgroupV2Limits {
+                memory_max_bytes: 576 * 1024 * 1024,
+                memory_high_bytes: Some(410 * 1024 * 1024),
+                memory_swap_max_bytes: Some(256 * 1024 * 1024),
+            },
+        )
+        .expect("attach pid to sandbox cgroup");
+        assert!(leaf.starts_with(cg_root.join("mabox.slice")));
+        assert_eq!(
+            fs::read_to_string(leaf.join("cgroup.procs")).unwrap(),
+            "12345"
+        );
+        assert_eq!(
+            fs::read_to_string(leaf.join("memory.high")).unwrap(),
+            (410_u64 * 1024 * 1024).to_string()
+        );
+        assert_eq!(
+            fs::read_to_string(leaf.join("memory.swap.max")).unwrap(),
+            (256_u64 * 1024 * 1024).to_string()
+        );
+        fs::write(leaf.join("memory.reclaim"), "").unwrap();
+        assert!(trigger_cgroup_v2_memory_reclaim(&leaf, 64 * 1024 * 1024));
+        assert_eq!(
+            fs::read_to_string(leaf.join("memory.reclaim")).unwrap(),
+            (64_u64 * 1024 * 1024).to_string()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

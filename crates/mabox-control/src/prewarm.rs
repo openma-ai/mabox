@@ -643,6 +643,7 @@ mod tests {
             gpu_arch: None,
             cuda_checkpoint_available: false,
             trusted_tenant_scope: None,
+            host_zram: None,
             lifecycle_state: crate::NodeLifecycleState::Active,
             drain_deadline_unix_ms: None,
             drain_reason: None,

@@ -266,6 +266,7 @@ pub(crate) async fn op_heartbeat(
     .unwrap_or(i32::MAX);
     let gpu_vram_mib = i32::try_from(metrics.gpu_vram_mib).unwrap_or(i32::MAX);
     let cuda_checkpoint_available = metrics.cuda_checkpoint_available;
+    let host_zram = metrics.host_zram.as_ref().map(Json);
     let node_id = node.0.as_str();
     let stmt = client
         .prepare_cached(
@@ -277,8 +278,8 @@ pub(crate) async fn op_heartbeat(
                      cached_artifacts, release_id, agent_version, supported_compat_classes, reattach_capable, peer_advertise_addr, \
                      isolation_classes, capabilities, capacity_cpu_millicores, capacity_gpus, \
                      gpu_model, gpu_vram_mib, cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, \
-                     availability_zone, node_role, insert_order\
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, nextval('mabox_order_seq')) \
+                     availability_zone, node_role, host_zram, insert_order\
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, nextval('mabox_order_seq')) \
                  ON CONFLICT (node_id) DO UPDATE SET \
                      last_heartbeat_unix_ms = EXCLUDED.last_heartbeat_unix_ms, \
                      capacity_cpu = EXCLUDED.capacity_cpu, \
@@ -307,7 +308,8 @@ pub(crate) async fn op_heartbeat(
                      cuda_checkpoint_available = EXCLUDED.cuda_checkpoint_available, \
                      trusted_tenant_scope = EXCLUDED.trusted_tenant_scope, \
                      availability_zone = COALESCE(EXCLUDED.availability_zone, mabox_nodes.availability_zone), \
-                     node_role = EXCLUDED.node_role \
+                     node_role = EXCLUDED.node_role, \
+                     host_zram = EXCLUDED.host_zram \
                  RETURNING 1\
              ) \
              SELECT nextval('mabox_revision_seq') FROM upserted",
@@ -347,6 +349,7 @@ pub(crate) async fn op_heartbeat(
                 &metrics.trusted_tenant_scope,
                 &availability_zone,
                 &node_role,
+                &host_zram,
             ],
         )
         .await

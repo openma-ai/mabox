@@ -1,0 +1,40 @@
+#cloud-config
+# Reference cloud-init snippet for Mabox Linux worker nodes enabling per-cgroup
+# zram compressed memory overcommit (zstd/lz4, zero disk swap) while explicitly
+# forbidding cross-tenant KSM (INV-SEC1 / MultiTenantIsolation.tla).
+
+write_files:
+  - path: /etc/sysctl.d/98-mabox-zram.conf
+    permissions: "0644"
+    content: |
+      # Optimize Linux VM reclaim for in-RAM zram compressed swap:
+      # - vm.swappiness=100: compress cold anonymous pages alongside page cache reclaim
+      # - vm.page-cluster=0: single-page decompression with zero read-ahead jitter
+      vm.swappiness = 100
+      vm.page-cluster = 0
+      vm.watermark_boost_factor = 0
+      vm.watermark_scale_factor = 125
+
+  - path: /etc/tmpfiles.d/mabox-disable-ksm.conf
+    permissions: "0644"
+    content: |
+      # Mabox security invariant (INV-SEC1 / MultiTenantIsolation.tla):
+      # Cross-tenant KSM (MADV_MERGEABLE / ksm/run=1) is explicitly forbidden.
+      w /sys/kernel/mm/ksm/run - - - - 0
+
+  - path: /etc/mabox/zram.env
+    permissions: "0644"
+    content: |
+      MABOX_ZRAM_ALGO="zstd"
+      MABOX_ZRAM_SIZE_PCT="75"
+      MABOX_ZRAM_SWAP_PRIORITY="100"
+      MABOX_DISABLE_DISK_SWAP="true"
+
+runcmd:
+  - [bash, -lc, 'if [ -w /sys/kernel/mm/ksm/run ]; then echo 0 > /sys/kernel/mm/ksm/run; fi']
+  - [bash, -lc, 'for d in $(awk "NR>1 && \$1 !~ /^\/dev\/zram[0-9]+$/ {print \$1}" /proc/swaps); do swapoff "$d" || true; done']
+  - [bash, -lc, 'modprobe zram num_devices=1 && echo 1 > /sys/block/zram0/reset']
+  - [bash, -lc, 'algo=zstd; grep -qw zstd /sys/block/zram0/comp_algorithm || algo=lz4; echo "$algo" > /sys/block/zram0/comp_algorithm']
+  - [bash, -lc, 'kb=$(awk "/^MemTotal:/ {print \$2; exit}" /proc/meminfo); bytes=$(( (kb * 1024 * 75 / 100) / 4096 * 4096 )); echo "$bytes" > /sys/block/zram0/disksize']
+  - [bash, -lc, 'mkswap --label mabox-zram /dev/zram0 && swapon --priority 100 /dev/zram0']
+  - [sysctl, -p, /etc/sysctl.d/98-mabox-zram.conf]

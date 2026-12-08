@@ -546,6 +546,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
             golden_snapshot: Some(GoldenSnapshotRef {
                 source_sandbox: "tmpl-build-py-tck".to_owned(),
                 checkpoint_id: "tmpl-py-tck-v1".to_owned(),
+                working_set: None,
             }),
             compat_class_id: Some("compat-fc110-c3-v1".to_owned()),
             golden_vcpu_count: Some(1),
@@ -1610,6 +1611,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
         GoldenSnapshotRef {
             source_sandbox: "tpl-ro-build".to_owned(),
             checkpoint_id: "golden-v1".to_owned(),
+            working_set: None,
         },
     );
     let ro_tpl = TemplateRecord {
@@ -1641,6 +1643,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
         golden_snapshot: Some(GoldenSnapshotRef {
             source_sandbox: "tpl-ro-build".to_owned(),
             checkpoint_id: "golden-v1".to_owned(),
+            working_set: None,
         }),
         golden_snapshots_by_compat: ro_tpl_map,
         golden_vcpu_count: Some(1),
@@ -1726,6 +1729,7 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
             golden_snapshot: Some(GoldenSnapshotRef {
                 source_sandbox: "tpl-ro-build-v2".to_owned(),
                 checkpoint_id: "golden-v2".to_owned(),
+                working_set: None,
             }),
             compat_class_id: Some("compat-fc111-v2".to_owned()),
             golden_vcpu_count: Some(1),

@@ -2111,6 +2111,7 @@ struct UffdEventDispatcher {
 
 #[cfg(any(target_os = "linux", test))]
 impl UffdEventDispatcher {
+    #[cfg(test)]
     fn new(region_count: usize) -> Self {
         Self::with_replay(region_count, None)
     }

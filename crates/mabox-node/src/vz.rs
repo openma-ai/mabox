@@ -2110,6 +2110,7 @@ impl AppleVzRuntime {
                     Ok(GoldenSnapshotRef {
                         source_sandbox: bake_sandbox_name.clone(),
                         checkpoint_id: checkpoint_id.clone(),
+                        working_set: None,
                     })
                 })();
                 let destroy_res = self.destroy(&bake_id);

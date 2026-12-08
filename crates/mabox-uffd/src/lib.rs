@@ -13,14 +13,15 @@
 //!   receives Firecracker's `SCM_RIGHTS` descriptor and region JSON, and resolves
 //!   page faults in a non-blocking `poll(2)` loop with zero locks.
 
+use std::collections::HashSet;
 #[cfg(any(target_os = "linux", test))]
 use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -28,11 +29,21 @@ use std::time::Duration;
 use mabox_core::fsm::PureStateMachine;
 use mabox_core::fsm::ublk_uffd::{PartialOpOutcome, evaluate_partial_op_pages};
 #[cfg(any(target_os = "linux", test))]
-use mabox_core::fsm::ublk_uffd::{UffdFaultEffect, UffdFaultEvent, UffdFaultFsm, UffdFaultState};
+use mabox_core::fsm::ublk_uffd::{
+    UffdFaultEffect, UffdFaultEvent, UffdFaultFsm, UffdFaultState, UffdReplayQueueState,
+    UffdReplayScheduleAction, evaluate_uffd_replay_schedule,
+};
 use serde::{Deserialize, Serialize};
 
 /// Default guest memory page size in bytes (4 KiB).
 pub const DEFAULT_PAGE_SIZE: usize = 4096;
+
+/// Default logical chunk granularity (256 KiB) used by [`WorkingSetRecorder`]
+/// matching `mabox-storage`'s `DEFAULT_MEMORY_CHUNK_BYTES`.
+pub const DEFAULT_WORKING_SET_CHUNK_BYTES: u32 = 256 * 1024;
+
+/// Default maximum logical working-set bytes captured by [`WorkingSetRecorder`] (64 MiB).
+pub const DEFAULT_WORKING_SET_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Default number of contiguous pages resolved per fault batch (16 x 4 KiB = 64 KiB).
 pub const DEFAULT_PREFETCH_PAGES: usize = 16;
@@ -389,6 +400,32 @@ impl UffdRegionMap {
         })
     }
 
+    /// Resolves a backing-file logical byte offset into its guest memory region
+    /// and aligned host virtual address coordinates (used by directed
+    /// working-set replay prefetch).
+    #[must_use]
+    pub fn resolve_logical_offset(&self, logical_offset: u64) -> Option<ResolvedFault> {
+        for (region_index, region) in self.regions.iter().enumerate() {
+            let size_u64 = u64::try_from(region.size).ok()?;
+            let region_logical_end = region.offset.checked_add(size_u64)?;
+            if logical_offset >= region.offset && logical_offset < region_logical_end {
+                let page_size_u64 = u64::try_from(region.page_size).ok()?;
+                let relative = logical_offset - region.offset;
+                let aligned_relative = relative & !(page_size_u64 - 1);
+                let page_index = usize::try_from(aligned_relative / page_size_u64).ok()?;
+                return Some(ResolvedFault {
+                    region_index,
+                    page_index,
+                    page_size: region.page_size,
+                    aligned_host_addr: region.base_host_virt_addr + aligned_relative,
+                    logical_offset: region.offset + aligned_relative,
+                    region_pages: region.page_count,
+                });
+            }
+        }
+        None
+    }
+
     /// Returns the validated regions sorted by ascending `base_host_virt_addr`.
     #[must_use]
     pub fn regions(&self) -> &[GuestRegion] {
@@ -437,6 +474,318 @@ pub trait PageSource: Send + Sync + 'static {
     ///
     /// Returns an [`io::Error`] if the underlying storage read fails.
     fn read_range(&self, offset: u64, buf: &mut [u8]) -> io::Result<PageContent>;
+
+    /// Non-blocking hint reporting whether `[offset, offset + len)` is already
+    /// locally resident and can be read without blocking on remote I/O.
+    ///
+    /// Local files and in-memory sources return `true` by default; lazy remote
+    /// sources override this so background working-set replay never blocks the
+    /// UFFD fault dispatcher on uncached WAN ranges.
+    fn is_range_cached(&self, _offset: u64, _len: usize) -> bool {
+        true
+    }
+
+    /// Non-blocking read used by background working-set replay prefetch.
+    ///
+    /// Returns `Ok(None)` immediately when `[offset, offset + buf.len())` is
+    /// not yet locally cached, or `Ok(Some(content))` when populated locally.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`io::Error`] if reading locally cached bytes fails.
+    fn try_read_cached_range(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> io::Result<Option<PageContent>> {
+        if self.is_range_cached(offset, buf.len()) {
+            self.read_range(offset, buf).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Returns `true` while an external background storage prefetcher is
+    /// actively streaming remote chunks into local cache.
+    fn is_prefetch_active(&self) -> bool {
+        false
+    }
+}
+
+/// Snapshot of unique accessed memory pages and chunks captured by a
+/// [`WorkingSetRecorder`] in exact first-access order.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WorkingSetTrace {
+    /// Logical chunk granularity in bytes (typically 256 KiB).
+    pub chunk_bytes: u32,
+    /// Guest page size in bytes (typically 4 KiB).
+    pub page_size: u32,
+    /// Unique page-aligned logical byte offsets in exact first-access order.
+    pub page_offsets: Vec<u64>,
+    /// Unique logical chunk indices (`page_offset / chunk_bytes`) in exact
+    /// first-access order.
+    pub chunk_indices: Vec<u32>,
+    /// Total demand faults observed while recording was active.
+    pub total_faults_observed: u64,
+    /// `true` when the recorder reached its configured page/chunk budget cap.
+    pub budget_reached: bool,
+}
+
+#[derive(Default)]
+struct WorkingSetRecorderInner {
+    seen_pages: HashSet<u64>,
+    page_offsets: Vec<u64>,
+    seen_chunks: HashSet<u32>,
+    chunk_indices: Vec<u32>,
+    total_faults_observed: u64,
+}
+
+/// Bounded-budget, first-access-ordered working-set trace recorder attached
+/// optionally during Golden Snapshot probe restores (Issue #92).
+///
+/// Normal runtime restores pass `None`, incurring zero allocation, zero locks,
+/// and zero atomic overhead. When attached, calling [`Self::stop`] flips a
+/// single atomic flag so post-window faults immediately skip recording.
+pub struct WorkingSetRecorder {
+    chunk_bytes: u32,
+    page_size: u32,
+    max_pages: usize,
+    max_chunks: usize,
+    stopped: AtomicBool,
+    budget_reached: AtomicBool,
+    inner: Mutex<WorkingSetRecorderInner>,
+}
+
+impl fmt::Debug for WorkingSetRecorder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkingSetRecorder")
+            .field("chunk_bytes", &self.chunk_bytes)
+            .field("page_size", &self.page_size)
+            .field("max_pages", &self.max_pages)
+            .field("max_chunks", &self.max_chunks)
+            .field("active", &self.is_active())
+            .field("budget_reached", &self.is_budget_reached())
+            .finish_non_exhaustive()
+    }
+}
+
+impl WorkingSetRecorder {
+    /// Creates a new working-set recorder bounded to `max_working_set_bytes`
+    /// with 4 KiB page granularity and `chunk_bytes` logical chunk granularity.
+    #[must_use]
+    pub fn new(max_working_set_bytes: u64, chunk_bytes: u32) -> Self {
+        let page_size = u32::try_from(DEFAULT_PAGE_SIZE).unwrap_or(4096);
+        Self::with_page_size(max_working_set_bytes, chunk_bytes, page_size)
+    }
+
+    /// Creates a new working-set recorder with explicit `page_size` and
+    /// `chunk_bytes` granularities bounded to `max_working_set_bytes`.
+    #[must_use]
+    pub fn with_page_size(max_working_set_bytes: u64, chunk_bytes: u32, page_size: u32) -> Self {
+        let page_size = page_size.max(1);
+        let chunk_bytes = chunk_bytes.max(page_size);
+        let max_pages =
+            usize::try_from(max_working_set_bytes.div_ceil(u64::from(page_size))).unwrap_or(0);
+        let max_chunks =
+            usize::try_from(max_working_set_bytes.div_ceil(u64::from(chunk_bytes))).unwrap_or(0);
+        let initially_full = max_pages == 0 && max_chunks == 0;
+        Self {
+            chunk_bytes,
+            page_size,
+            max_pages,
+            max_chunks,
+            stopped: AtomicBool::new(false),
+            budget_reached: AtomicBool::new(initially_full),
+            inner: Mutex::new(WorkingSetRecorderInner::default()),
+        }
+    }
+
+    /// Records one accessed guest logical byte offset in exact first-access order.
+    #[inline]
+    pub fn record_page(&self, logical_offset: u64) {
+        if self.stopped.load(Ordering::Acquire) || self.budget_reached.load(Ordering::Acquire) {
+            return;
+        }
+        let page_size_u64 = u64::from(self.page_size);
+        let aligned_page = (logical_offset / page_size_u64) * page_size_u64;
+        let chunk_idx = u32::try_from(aligned_page / u64::from(self.chunk_bytes)).ok();
+
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.total_faults_observed = inner.total_faults_observed.saturating_add(1);
+        if inner.page_offsets.len() < self.max_pages && inner.seen_pages.insert(aligned_page) {
+            inner.page_offsets.push(aligned_page);
+        }
+        if let Some(ci) = chunk_idx
+            && inner.chunk_indices.len() < self.max_chunks
+            && inner.seen_chunks.insert(ci)
+        {
+            inner.chunk_indices.push(ci);
+        }
+        if inner.page_offsets.len() >= self.max_pages
+            && inner.chunk_indices.len() >= self.max_chunks
+        {
+            self.budget_reached.store(true, Ordering::Release);
+        }
+    }
+
+    /// Stops recording further accesses immediately.
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` while the recorder has not been stopped.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        !self.stopped.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` once both page and chunk budgets are exhausted.
+    #[must_use]
+    pub fn is_budget_reached(&self) -> bool {
+        self.budget_reached.load(Ordering::Acquire)
+    }
+
+    /// Returns the logical chunk granularity in bytes.
+    #[must_use]
+    pub const fn chunk_bytes(&self) -> u32 {
+        self.chunk_bytes
+    }
+
+    /// Captures a point-in-time [`WorkingSetTrace`] preserving exact first-access order.
+    #[must_use]
+    pub fn snapshot(&self) -> WorkingSetTrace {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        WorkingSetTrace {
+            chunk_bytes: self.chunk_bytes,
+            page_size: self.page_size,
+            page_offsets: inner.page_offsets.clone(),
+            chunk_indices: inner.chunk_indices.clone(),
+            total_faults_observed: inner.total_faults_observed,
+            budget_reached: self.budget_reached.load(Ordering::Acquire),
+        }
+    }
+}
+
+/// One contiguous logical byte range scheduled for proactive `UFFDIO_COPY` /
+/// `UFFDIO_ZEROPAGE` replay in recorded first-access order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WorkingSetReplayRange {
+    pub logical_offset: u64,
+    pub byte_len: usize,
+}
+
+/// Ordered proactive replay plan fed into [`UffdMemoryServer::spawn_with_options`].
+///
+/// Demand faults ALWAYS preempt replay batches with zero deadlocks and zero
+/// duplicate-copy races.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkingSetReplayPlan {
+    /// Ordered logical byte ranges to populate proactively.
+    pub ranges: Vec<WorkingSetReplayRange>,
+    /// Maximum contiguous pages populated per replay ioctl batch (clamped to
+    /// `1..=MAX_PREFETCH_PAGES`) so foreground demand faults preempt promptly.
+    pub max_batch_pages: usize,
+}
+
+impl WorkingSetReplayPlan {
+    /// Builds a replay plan from recorded `hot_chunk_indices` and optional
+    /// `hot_page_offsets` in exact first-access order.
+    ///
+    /// Fine-grained `hot_page_offsets` (coalescing adjacent consecutive pages
+    /// while preserving exact order) are scheduled first so the earliest guest
+    /// touches are mapped immediately, followed by full chunk ranges for all
+    /// `hot_chunk_indices` (already-mapped pages are skipped in O(1) via
+    /// [`RegionBitmap`]).
+    #[must_use]
+    pub fn from_chunks_and_pages(
+        chunk_bytes: u32,
+        hot_chunk_indices: &[u32],
+        hot_page_offsets: &[u64],
+        page_size: usize,
+    ) -> Self {
+        let page_size = page_size.max(DEFAULT_PAGE_SIZE);
+        let page_size_u64 = u64::try_from(page_size).unwrap_or(4096);
+        let mut ranges = Vec::new();
+
+        // 1. Coalesce consecutive recorded hot pages while preserving exact order.
+        let mut cur_start: Option<u64> = None;
+        let mut cur_len = 0_usize;
+        for &raw_off in hot_page_offsets {
+            let aligned = (raw_off / page_size_u64) * page_size_u64;
+            match cur_start {
+                Some(start)
+                    if start.checked_add(u64::try_from(cur_len).unwrap_or(u64::MAX))
+                        == Some(aligned) =>
+                {
+                    cur_len = cur_len.saturating_add(page_size);
+                }
+                Some(start) => {
+                    ranges.push(WorkingSetReplayRange {
+                        logical_offset: start,
+                        byte_len: cur_len,
+                    });
+                    cur_start = Some(aligned);
+                    cur_len = page_size;
+                }
+                None => {
+                    cur_start = Some(aligned);
+                    cur_len = page_size;
+                }
+            }
+        }
+        if let Some(start) = cur_start
+            && cur_len > 0
+        {
+            ranges.push(WorkingSetReplayRange {
+                logical_offset: start,
+                byte_len: cur_len,
+            });
+        }
+
+        // 2. Append hot chunk ranges in recorded first-access order.
+        if chunk_bytes > 0
+            && let Ok(chunk_len) = usize::try_from(chunk_bytes)
+        {
+            let chunk_size_u64 = u64::from(chunk_bytes);
+            for &ci in hot_chunk_indices {
+                if let Some(logical_offset) = u64::from(ci).checked_mul(chunk_size_u64) {
+                    ranges.push(WorkingSetReplayRange {
+                        logical_offset,
+                        byte_len: chunk_len,
+                    });
+                }
+            }
+        }
+
+        Self {
+            ranges,
+            max_batch_pages: DEFAULT_PREFETCH_PAGES,
+        }
+    }
+
+    /// Returns `true` if no ranges are scheduled for proactive replay.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+}
+
+/// Optional working-set record/replay hooks passed to
+/// [`UffdMemoryServer::spawn_with_options`].
+///
+/// Leaving both fields `None` (the default) incurs zero runtime overhead.
+#[derive(Clone, Debug, Default)]
+pub struct UffdWorkingSetOptions {
+    /// Optional probe-time access trace recorder (`None` on normal restores).
+    pub recorder: Option<Arc<WorkingSetRecorder>>,
+    /// Optional proactive replay plan derived from a persisted `WorkingSetProfile`.
+    pub replay_plan: Option<WorkingSetReplayPlan>,
 }
 
 /// Lock-free per-region page population bitmap backed by atomic 64-bit words.
@@ -842,6 +1191,12 @@ pub struct UffdStats {
     pub pages_zeroed: AtomicU64,
     /// Additional pages proactively populated beyond the single faulting page.
     pub prefetch_pages: AtomicU64,
+    /// Pages proactively copied by directed working-set replay prefetch.
+    pub replay_pages_copied: AtomicU64,
+    /// Pages proactively zero-mapped by directed working-set replay prefetch.
+    pub replay_pages_zeroed: AtomicU64,
+    /// Number of times foreground demand faults preempted active working-set replay.
+    pub replay_preemptions: AtomicU64,
     /// Total `UFFD_EVENT_REMOVE` events processed.
     pub remove_events: AtomicU64,
     /// Total faults where the faulting page was already mapped and woken.
@@ -857,6 +1212,9 @@ pub struct UffdStatsSnapshot {
     pub pages_copied: u64,
     pub pages_zeroed: u64,
     pub prefetch_pages: u64,
+    pub replay_pages_copied: u64,
+    pub replay_pages_zeroed: u64,
+    pub replay_preemptions: u64,
     pub remove_events: u64,
     pub already_mapped: u64,
     pub errors: u64,
@@ -877,6 +1235,9 @@ impl UffdStats {
             pages_copied: self.pages_copied.load(Ordering::Relaxed),
             pages_zeroed: self.pages_zeroed.load(Ordering::Relaxed),
             prefetch_pages: self.prefetch_pages.load(Ordering::Relaxed),
+            replay_pages_copied: self.replay_pages_copied.load(Ordering::Relaxed),
+            replay_pages_zeroed: self.replay_pages_zeroed.load(Ordering::Relaxed),
+            replay_preemptions: self.replay_preemptions.load(Ordering::Relaxed),
             remove_events: self.remove_events.load(Ordering::Relaxed),
             already_mapped: self.already_mapped.load(Ordering::Relaxed),
             errors: self.errors.load(Ordering::Relaxed),
@@ -915,6 +1276,39 @@ pub fn resolve_fault_with_ops<O: UffdOps>(
         removed_bitmaps: None,
         source,
         stats,
+        recorder: None,
+        max_batch_pages,
+        scratch: &mut scratch,
+    };
+    resolve_fault_in_context(&mut ctx, ops, fault_addr)
+}
+
+/// Resolves one guest page fault while recording the faulted logical offset
+/// into `recorder` (when `Some`) in exact first-access order.
+///
+/// # Errors
+///
+/// Same error conditions as [`resolve_fault_with_ops`].
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_fault_with_recorder_ops<O: UffdOps>(
+    region_map: &UffdRegionMap,
+    bitmaps: &[RegionBitmap],
+    removed_bitmaps: Option<&[RegionBitmap]>,
+    source: &dyn PageSource,
+    ops: &mut O,
+    stats: &UffdStats,
+    recorder: Option<&WorkingSetRecorder>,
+    fault_addr: u64,
+    max_batch_pages: usize,
+) -> Result<FaultResolution, UffdError> {
+    let mut scratch = Vec::new();
+    let mut ctx = FaultContext {
+        region_map,
+        bitmaps,
+        removed_bitmaps,
+        source,
+        stats,
+        recorder,
         max_batch_pages,
         scratch: &mut scratch,
     };
@@ -949,6 +1343,7 @@ pub fn resolve_fault_with_removed_ops<O: UffdOps>(
         removed_bitmaps: Some(removed_bitmaps),
         source,
         stats,
+        recorder: None,
         max_batch_pages,
         scratch: &mut scratch,
     };
@@ -961,6 +1356,7 @@ struct FaultContext<'a> {
     removed_bitmaps: Option<&'a [RegionBitmap]>,
     source: &'a dyn PageSource,
     stats: &'a UffdStats,
+    recorder: Option<&'a WorkingSetRecorder>,
     max_batch_pages: usize,
     scratch: &'a mut Vec<u8>,
 }
@@ -1003,6 +1399,13 @@ fn resolve_fault_attempt<O: UffdOps>(
             ctx.stats,
             plan.fault,
         );
+    }
+
+    // Fast-path `None` check: zero overhead on normal runtime restores.
+    if let Some(recorder) = ctx.recorder
+        && !plan.beyond_source
+    {
+        recorder.record_page(plan.fault.logical_offset);
     }
 
     if let Some(removed) = ctx
@@ -1308,8 +1711,353 @@ enum DispatchStep {
     /// control event readable yet; caller should yield or briefly `poll` `uffd`
     /// and invoke [`UffdEventDispatcher::step`] again.
     WaitForEvents,
+    /// Background working-set replay encountered an uncached range while
+    /// storage streaming is still active; caller should briefly `poll` `uffd`
+    /// (waking immediately on any demand fault) before retrying replay.
+    WaitForCache,
     /// Guest exited, all guest regions were unmapped, or `uffd` hit EOF/error.
     Exit,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReplayBatchOutcome {
+    Progressed,
+    WaitingForCache,
+    RetryPendingEvents,
+    Completed,
+    Exit,
+}
+
+#[cfg(any(target_os = "linux", test))]
+struct WorkingSetReplayCursor {
+    ranges: Vec<WorkingSetReplayRange>,
+    range_idx: usize,
+    in_range_offset: usize,
+    max_batch_pages: usize,
+    waiting_for_cache: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl WorkingSetReplayCursor {
+    fn new(plan: WorkingSetReplayPlan) -> Self {
+        Self {
+            ranges: plan.ranges,
+            range_idx: 0,
+            in_range_offset: 0,
+            max_batch_pages: plan.max_batch_pages.clamp(1, MAX_PREFETCH_PAGES),
+            waiting_for_cache: false,
+        }
+    }
+
+    fn has_remaining(&self) -> bool {
+        self.range_idx < self.ranges.len()
+    }
+
+    fn is_waiting_for_cache(&self) -> bool {
+        self.waiting_for_cache
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn clear_waiting_for_cache(&mut self) {
+        self.waiting_for_cache = false;
+    }
+
+    fn advance_bytes(&mut self, bytes: usize) {
+        if let Some(range) = self.ranges.get(self.range_idx) {
+            let next = self.in_range_offset.saturating_add(bytes);
+            if next >= range.byte_len {
+                self.range_idx += 1;
+                self.in_range_offset = 0;
+            } else {
+                self.in_range_offset = next;
+            }
+        }
+    }
+
+    fn advance_range(&mut self) {
+        self.range_idx += 1;
+        self.in_range_offset = 0;
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn step_one_batch<O: UffdOps>(
+        &mut self,
+        ctx: &mut FaultContext<'_>,
+        ops: &mut O,
+    ) -> ReplayBatchOutcome {
+        self.waiting_for_cache = false;
+        let source_logical_bytes = ctx.source.logical_bytes();
+
+        while let Some(&range) = self.ranges.get(self.range_idx) {
+            if self.in_range_offset >= range.byte_len {
+                self.advance_range();
+                continue;
+            }
+            let remaining_in_range = range.byte_len - self.in_range_offset;
+            let Some(cur_logical_offset) = range
+                .logical_offset
+                .checked_add(u64::try_from(self.in_range_offset).unwrap_or(u64::MAX))
+            else {
+                self.advance_range();
+                continue;
+            };
+            if cur_logical_offset >= source_logical_bytes {
+                self.advance_range();
+                continue;
+            }
+            let Some(fault) = ctx.region_map.resolve_logical_offset(cur_logical_offset) else {
+                self.advance_range();
+                continue;
+            };
+            let Some(bitmap) = ctx.bitmaps.get(fault.region_index) else {
+                self.advance_range();
+                continue;
+            };
+            let page_size = fault.page_size;
+            if bitmap.is_set(fault.page_index) {
+                self.advance_bytes(page_size);
+                continue;
+            }
+            if let Some(removed) = ctx
+                .removed_bitmaps
+                .and_then(|bitmaps| bitmaps.get(fault.region_index))
+                && removed.is_set(fault.page_index)
+            {
+                // Never resurrect pages discarded by `UFFD_EVENT_REMOVE`.
+                self.advance_bytes(page_size);
+                continue;
+            }
+
+            let range_pages = remaining_in_range.div_ceil(page_size).max(1);
+            let remaining_in_region = fault.region_pages.saturating_sub(fault.page_index);
+            let page_size_u64 = u64::try_from(page_size).unwrap_or(u64::MAX);
+            let remaining_source = source_logical_bytes.saturating_sub(fault.logical_offset);
+            let full_source_pages =
+                usize::try_from(remaining_source / page_size_u64).unwrap_or(usize::MAX);
+            let (source_cap, partial_source_bytes) = if full_source_pages >= 1 {
+                (full_source_pages, None)
+            } else {
+                let partial = usize::try_from(remaining_source).unwrap_or(page_size);
+                (1, Some(partial))
+            };
+
+            let cap = self
+                .max_batch_pages
+                .min(range_pages)
+                .min(remaining_in_region)
+                .min(source_cap);
+            let mut page_count = bitmap.count_contiguous_unpopulated(fault.page_index, cap);
+            if page_count == 0 {
+                self.advance_bytes(page_size);
+                continue;
+            }
+            if let Some(removed) = ctx
+                .removed_bitmaps
+                .and_then(|bitmaps| bitmaps.get(fault.region_index))
+            {
+                let mut clean_run = 0_usize;
+                while clean_run < page_count && !removed.is_set(fault.page_index + clean_run) {
+                    clean_run += 1;
+                }
+                page_count = clean_run;
+                if page_count == 0 {
+                    self.advance_bytes(page_size);
+                    continue;
+                }
+            }
+
+            let Some(total_bytes) = page_count.checked_mul(page_size) else {
+                self.advance_range();
+                continue;
+            };
+            let read_result = if let Some(partial_len) = partial_source_bytes {
+                ctx.scratch.clear();
+                ctx.scratch.resize(page_size, 0);
+                ctx.source
+                    .try_read_cached_range(fault.logical_offset, &mut ctx.scratch[..partial_len])
+            } else {
+                ctx.scratch.resize(total_bytes, 0);
+                ctx.source
+                    .try_read_cached_range(fault.logical_offset, &mut ctx.scratch[..total_bytes])
+            };
+
+            let content = match read_result {
+                Ok(Some(content)) => content,
+                Ok(None) => {
+                    if ctx.source.is_prefetch_active() {
+                        self.waiting_for_cache = true;
+                        return ReplayBatchOutcome::WaitingForCache;
+                    }
+                    // Storage prefetcher is not active (completed/disabled); skip
+                    // uncached bytes so replay finishes cleanly without stalling.
+                    self.advance_bytes(total_bytes);
+                    continue;
+                }
+                Err(_) => {
+                    ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
+                    self.advance_bytes(total_bytes);
+                    return ReplayBatchOutcome::Progressed;
+                }
+            };
+
+            match content {
+                PageContent::Zero => match ops.zero_pages(fault.aligned_host_addr, total_bytes) {
+                    Ok(()) => {
+                        record_replay_zero(bitmap, ctx.stats, fault.page_index, page_count);
+                        self.advance_bytes(total_bytes);
+                        return ReplayBatchOutcome::Progressed;
+                    }
+                    Err(UffdOpError::Partial { bytes }) => {
+                        match evaluate_partial_op_pages(bytes, page_size, page_count) {
+                            PartialOpOutcome::MarkPages(n) => {
+                                record_replay_zero(bitmap, ctx.stats, fault.page_index, n);
+                                self.advance_bytes(n.saturating_mul(page_size));
+                                return ReplayBatchOutcome::Progressed;
+                            }
+                            PartialOpOutcome::RetryPendingEvents => {
+                                return ReplayBatchOutcome::RetryPendingEvents;
+                            }
+                        }
+                    }
+                    Err(UffdOpError::AlreadyMapped) => {
+                        if page_count > 1 {
+                            match ops.zero_pages(fault.aligned_host_addr, page_size) {
+                                Ok(()) => {
+                                    record_replay_zero(bitmap, ctx.stats, fault.page_index, 1);
+                                    self.advance_bytes(page_size);
+                                    return ReplayBatchOutcome::Progressed;
+                                }
+                                Err(UffdOpError::Partial { bytes }) if bytes >= page_size => {
+                                    record_replay_zero(bitmap, ctx.stats, fault.page_index, 1);
+                                    self.advance_bytes(page_size);
+                                    return ReplayBatchOutcome::Progressed;
+                                }
+                                Err(UffdOpError::AlreadyMapped) => {
+                                    bitmap.set_range(fault.page_index, 1);
+                                    self.advance_bytes(page_size);
+                                    return ReplayBatchOutcome::Progressed;
+                                }
+                                Err(
+                                    UffdOpError::RetryPendingEvents | UffdOpError::Partial { .. },
+                                ) => return ReplayBatchOutcome::RetryPendingEvents,
+                                Err(UffdOpError::ProcessExited) => {
+                                    return ReplayBatchOutcome::Exit;
+                                }
+                                Err(UffdOpError::Io(_)) => {
+                                    ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
+                                    self.advance_bytes(page_size);
+                                    return ReplayBatchOutcome::Progressed;
+                                }
+                            }
+                        }
+                        bitmap.set_range(fault.page_index, 1);
+                        self.advance_bytes(page_size);
+                        return ReplayBatchOutcome::Progressed;
+                    }
+                    Err(UffdOpError::RetryPendingEvents) => {
+                        return ReplayBatchOutcome::RetryPendingEvents;
+                    }
+                    Err(UffdOpError::ProcessExited) => return ReplayBatchOutcome::Exit,
+                    Err(UffdOpError::Io(_)) => {
+                        ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
+                        self.advance_bytes(total_bytes);
+                        return ReplayBatchOutcome::Progressed;
+                    }
+                },
+                PageContent::Data => {
+                    match ops.copy_pages(fault.aligned_host_addr, &ctx.scratch[..total_bytes]) {
+                        Ok(()) => {
+                            record_replay_copy(bitmap, ctx.stats, fault.page_index, page_count);
+                            self.advance_bytes(total_bytes);
+                            return ReplayBatchOutcome::Progressed;
+                        }
+                        Err(UffdOpError::Partial { bytes }) => {
+                            match evaluate_partial_op_pages(bytes, page_size, page_count) {
+                                PartialOpOutcome::MarkPages(n) => {
+                                    record_replay_copy(bitmap, ctx.stats, fault.page_index, n);
+                                    self.advance_bytes(n.saturating_mul(page_size));
+                                    return ReplayBatchOutcome::Progressed;
+                                }
+                                PartialOpOutcome::RetryPendingEvents => {
+                                    return ReplayBatchOutcome::RetryPendingEvents;
+                                }
+                            }
+                        }
+                        Err(UffdOpError::AlreadyMapped) => {
+                            if page_count > 1 {
+                                match ops
+                                    .copy_pages(fault.aligned_host_addr, &ctx.scratch[..page_size])
+                                {
+                                    Ok(()) => {
+                                        record_replay_copy(bitmap, ctx.stats, fault.page_index, 1);
+                                        self.advance_bytes(page_size);
+                                        return ReplayBatchOutcome::Progressed;
+                                    }
+                                    Err(UffdOpError::Partial { bytes }) if bytes >= page_size => {
+                                        record_replay_copy(bitmap, ctx.stats, fault.page_index, 1);
+                                        self.advance_bytes(page_size);
+                                        return ReplayBatchOutcome::Progressed;
+                                    }
+                                    Err(UffdOpError::AlreadyMapped) => {
+                                        bitmap.set_range(fault.page_index, 1);
+                                        self.advance_bytes(page_size);
+                                        return ReplayBatchOutcome::Progressed;
+                                    }
+                                    Err(
+                                        UffdOpError::RetryPendingEvents
+                                        | UffdOpError::Partial { .. },
+                                    ) => return ReplayBatchOutcome::RetryPendingEvents,
+                                    Err(UffdOpError::ProcessExited) => {
+                                        return ReplayBatchOutcome::Exit;
+                                    }
+                                    Err(UffdOpError::Io(_)) => {
+                                        ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
+                                        self.advance_bytes(page_size);
+                                        return ReplayBatchOutcome::Progressed;
+                                    }
+                                }
+                            }
+                            bitmap.set_range(fault.page_index, 1);
+                            self.advance_bytes(page_size);
+                            return ReplayBatchOutcome::Progressed;
+                        }
+                        Err(UffdOpError::RetryPendingEvents) => {
+                            return ReplayBatchOutcome::RetryPendingEvents;
+                        }
+                        Err(UffdOpError::ProcessExited) => return ReplayBatchOutcome::Exit,
+                        Err(UffdOpError::Io(_)) => {
+                            ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
+                            self.advance_bytes(total_bytes);
+                            return ReplayBatchOutcome::Progressed;
+                        }
+                    }
+                }
+            }
+        }
+
+        ReplayBatchOutcome::Completed
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn record_replay_zero(bitmap: &RegionBitmap, stats: &UffdStats, start_page: usize, pages: usize) {
+    bitmap.set_range(start_page, pages);
+    let pages_u64 = u64::try_from(pages).unwrap_or(u64::MAX);
+    stats.pages_zeroed.fetch_add(pages_u64, Ordering::Relaxed);
+    stats
+        .replay_pages_zeroed
+        .fetch_add(pages_u64, Ordering::Relaxed);
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn record_replay_copy(bitmap: &RegionBitmap, stats: &UffdStats, start_page: usize, pages: usize) {
+    bitmap.set_range(start_page, pages);
+    let pages_u64 = u64::try_from(pages).unwrap_or(u64::MAX);
+    stats.pages_copied.fetch_add(pages_u64, Ordering::Relaxed);
+    stats
+        .replay_pages_copied
+        .fetch_add(pages_u64, Ordering::Relaxed);
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1351,26 +2099,57 @@ fn apply_control_event(msg: UffdMsg, ctx: &FaultContext<'_>, region_unmapped: &m
 }
 
 /// Event-loop dispatcher that drains `UFFD_EVENT_REMOVE` / `UFFD_EVENT_UNMAP`
-/// ahead of pending page faults and defers/retries faults that hit kernel
-/// `EAGAIN` (`mmap_changing > 0`).
+/// ahead of pending page faults, defers/retries faults that hit kernel
+/// `EAGAIN` (`mmap_changing > 0`), and optionally drives background working-set
+/// replay prefetch strictly preempted by foreground demand faults.
 #[cfg(any(target_os = "linux", test))]
 struct UffdEventDispatcher {
     region_unmapped: Vec<bool>,
     pending_faults: VecDeque<PendingFault>,
+    replay: Option<WorkingSetReplayCursor>,
 }
 
 #[cfg(any(target_os = "linux", test))]
 impl UffdEventDispatcher {
     fn new(region_count: usize) -> Self {
+        Self::with_replay(region_count, None)
+    }
+
+    fn with_replay(region_count: usize, replay_plan: Option<WorkingSetReplayPlan>) -> Self {
+        let replay = replay_plan
+            .filter(|plan| !plan.is_empty())
+            .map(WorkingSetReplayCursor::new);
         Self {
             region_unmapped: vec![false; region_count],
             pending_faults: VecDeque::new(),
+            replay,
         }
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn has_pending_faults(&self) -> bool {
         !self.pending_faults.is_empty()
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn has_remaining_replay(&self) -> bool {
+        self.replay
+            .as_ref()
+            .is_some_and(WorkingSetReplayCursor::has_remaining)
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn replay_waiting_for_cache(&self) -> bool {
+        self.replay
+            .as_ref()
+            .is_some_and(WorkingSetReplayCursor::is_waiting_for_cache)
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn clear_replay_cache_wait(&mut self) {
+        if let Some(replay) = self.replay.as_mut() {
+            replay.clear_waiting_for_cache();
+        }
     }
 
     #[cfg(test)]
@@ -1429,6 +2208,7 @@ impl UffdEventDispatcher {
         DrainOutcome::Drained { control_events }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn step<R, O>(
         &mut self,
         mut read_msg: R,
@@ -1447,60 +2227,142 @@ impl UffdEventDispatcher {
             return DispatchStep::Exit;
         }
 
+        let mut replay_was_active = false;
+
         while !shutdown.load(Ordering::Acquire) {
-            let Some(mut fault) = self.pending_faults.pop_front() else {
-                match self.drain_available(&mut read_msg, ctx, shutdown) {
-                    DrainOutcome::Exit => return DispatchStep::Exit,
-                    DrainOutcome::Drained { .. } if !self.pending_faults.is_empty() => continue,
-                    DrainOutcome::Drained { .. } => return DispatchStep::Continue,
+            let replay_state = if !self.has_remaining_replay() {
+                UffdReplayQueueState::Exhausted
+            } else if self.replay_waiting_for_cache() {
+                UffdReplayQueueState::WaitingForCache {
+                    prefetch_active: ctx.source.is_prefetch_active(),
                 }
+            } else {
+                UffdReplayQueueState::Ready
             };
+            let action =
+                evaluate_uffd_replay_schedule(!self.pending_faults.is_empty(), replay_state);
 
-            let event = match resolve_fault_in_context(ctx, ops, fault.addr) {
-                Ok(_) => UffdFaultEvent::Resolved,
-                Err(UffdError::ProcessExited) => UffdFaultEvent::ProcessExited,
-                Err(UffdError::RetryPendingEvents) => {
-                    let control_events_drained =
-                        match self.drain_available(&mut read_msg, ctx, shutdown) {
-                            DrainOutcome::Exit => return DispatchStep::Exit,
-                            DrainOutcome::Drained { control_events } => control_events,
-                        };
-                    UffdFaultEvent::RetryPendingEvents {
-                        control_events_drained,
+            match action {
+                UffdReplayScheduleAction::ServiceDemandFault => {
+                    if replay_was_active {
+                        ctx.stats.replay_preemptions.fetch_add(1, Ordering::Relaxed);
+                        replay_was_active = false;
                     }
-                }
-                Err(UffdError::Io(ref err)) => UffdFaultEvent::IoError {
-                    transient: is_transient_io_error(err),
-                },
-                Err(_) => UffdFaultEvent::UnrecoverableError,
-            };
+                    let Some(mut fault) = self.pending_faults.pop_front() else {
+                        continue;
+                    };
 
-            let Ok(outcome) = UffdFaultFsm::step(&fault.fsm, &event) else {
-                return DispatchStep::Exit;
-            };
-            mabox_core::invariant!(
-                UffdFaultFsm::check_invariants(&outcome.state).is_ok(),
-                "uffd fault FSM violated retry/abort invariants"
-            );
-            fault.fsm = outcome.state;
-            for effect in outcome.effects {
-                match effect {
-                    UffdFaultEffect::CompleteFault => {}
-                    UffdFaultEffect::RequeueFrontAndContinue => {
-                        self.pending_faults.push_front(fault);
+                    let event = match resolve_fault_in_context(ctx, ops, fault.addr) {
+                        Ok(_) => UffdFaultEvent::Resolved,
+                        Err(UffdError::ProcessExited) => UffdFaultEvent::ProcessExited,
+                        Err(UffdError::RetryPendingEvents) => {
+                            let control_events_drained =
+                                match self.drain_available(&mut read_msg, ctx, shutdown) {
+                                    DrainOutcome::Exit => return DispatchStep::Exit,
+                                    DrainOutcome::Drained { control_events } => control_events,
+                                };
+                            UffdFaultEvent::RetryPendingEvents {
+                                control_events_drained,
+                            }
+                        }
+                        Err(UffdError::Io(ref err)) => UffdFaultEvent::IoError {
+                            transient: is_transient_io_error(err),
+                        },
+                        Err(_) => UffdFaultEvent::UnrecoverableError,
+                    };
+
+                    let Ok(outcome) = UffdFaultFsm::step(&fault.fsm, &event) else {
+                        return DispatchStep::Exit;
+                    };
+                    mabox_core::invariant!(
+                        UffdFaultFsm::check_invariants(&outcome.state).is_ok(),
+                        "uffd fault FSM violated retry/abort invariants"
+                    );
+                    fault.fsm = outcome.state;
+                    for effect in outcome.effects {
+                        match effect {
+                            UffdFaultEffect::CompleteFault => {}
+                            UffdFaultEffect::RequeueFrontAndContinue => {
+                                self.pending_faults.push_front(fault);
+                            }
+                            UffdFaultEffect::RequeueFrontAndWait => {
+                                self.pending_faults.push_front(fault);
+                                return DispatchStep::WaitForEvents;
+                            }
+                            UffdFaultEffect::RecordExhaustedAndExit => {
+                                ctx.stats.faults_total.fetch_add(1, Ordering::Relaxed);
+                                ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
+                                // Fail fast and close the UFFD descriptor rather than silently
+                                // dropping the fault and wedging the guest vCPU forever.
+                                return DispatchStep::Exit;
+                            }
+                            UffdFaultEffect::ExitDispatcher => return DispatchStep::Exit,
+                        }
                     }
-                    UffdFaultEffect::RequeueFrontAndWait => {
-                        self.pending_faults.push_front(fault);
-                        return DispatchStep::WaitForEvents;
-                    }
-                    UffdFaultEffect::RecordExhaustedAndExit => {
-                        ctx.stats.faults_total.fetch_add(1, Ordering::Relaxed);
-                        ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
-                        // Fail fast and close the UFFD descriptor rather than silently
-                        // dropping the fault and wedging the guest vCPU forever.
+
+                    // Drain newly arrived demand faults or control events after
+                    // every resolved fault so demand faults keep strict priority.
+                    if matches!(
+                        self.drain_available(&mut read_msg, ctx, shutdown),
+                        DrainOutcome::Exit
+                    ) {
                         return DispatchStep::Exit;
                     }
-                    UffdFaultEffect::ExitDispatcher => return DispatchStep::Exit,
+                }
+                UffdReplayScheduleAction::AdvanceReplayBatch => {
+                    // Always re-drain right before touching a replay batch so
+                    // any just-arrived demand fault preempts immediately.
+                    if matches!(
+                        self.drain_available(&mut read_msg, ctx, shutdown),
+                        DrainOutcome::Exit
+                    ) {
+                        return DispatchStep::Exit;
+                    }
+                    if !self.pending_faults.is_empty() {
+                        replay_was_active = true;
+                        continue;
+                    }
+                    let Some(replay) = self.replay.as_mut() else {
+                        return DispatchStep::Continue;
+                    };
+                    replay_was_active = true;
+                    match replay.step_one_batch(ctx, ops) {
+                        ReplayBatchOutcome::Progressed => {
+                            if matches!(
+                                self.drain_available(&mut read_msg, ctx, shutdown),
+                                DrainOutcome::Exit
+                            ) {
+                                return DispatchStep::Exit;
+                            }
+                        }
+                        ReplayBatchOutcome::WaitingForCache => {
+                            return DispatchStep::WaitForCache;
+                        }
+                        ReplayBatchOutcome::RetryPendingEvents => {
+                            match self.drain_available(&mut read_msg, ctx, shutdown) {
+                                DrainOutcome::Exit => return DispatchStep::Exit,
+                                DrainOutcome::Drained { control_events } if control_events > 0 => {}
+                                DrainOutcome::Drained { .. } => {
+                                    return DispatchStep::WaitForEvents;
+                                }
+                            }
+                        }
+                        ReplayBatchOutcome::Completed => {
+                            self.replay = None;
+                            replay_was_active = false;
+                        }
+                        ReplayBatchOutcome::Exit => return DispatchStep::Exit,
+                    }
+                }
+                UffdReplayScheduleAction::WaitForCacheWarmup => {
+                    return DispatchStep::WaitForCache;
+                }
+                UffdReplayScheduleAction::IdlePoll => {
+                    match self.drain_available(&mut read_msg, ctx, shutdown) {
+                        DrainOutcome::Exit => return DispatchStep::Exit,
+                        DrainOutcome::Drained { .. } if !self.pending_faults.is_empty() => {}
+                        DrainOutcome::Drained { .. } => return DispatchStep::Continue,
+                    }
                 }
             }
         }
@@ -1640,13 +2502,35 @@ impl UffdMemoryServer {
         source: Arc<dyn PageSource>,
         config: UffdServerConfig,
     ) -> Result<UffdServerHandle, UffdError> {
+        Self::spawn_with_options(
+            socket_path,
+            source,
+            config,
+            UffdWorkingSetOptions::default(),
+        )
+    }
+
+    /// Binds `socket_path` and spawns the background `mabox-uffd` fault-handler
+    /// thread with optional working-set access recording and/or directed
+    /// working-set proactive replay prefetch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UffdError::UnsupportedPlatform`] on non-Linux targets, or
+    /// [`UffdError::Io`] on Linux if socket cleanup, binding, or thread spawn fails.
+    pub fn spawn_with_options(
+        socket_path: impl Into<PathBuf>,
+        source: Arc<dyn PageSource>,
+        config: UffdServerConfig,
+        working_set: UffdWorkingSetOptions,
+    ) -> Result<UffdServerHandle, UffdError> {
         #[cfg(target_os = "linux")]
         {
-            linux::spawn_server(socket_path.into(), source, config)
+            linux::spawn_server(socket_path.into(), source, config, working_set)
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (socket_path.into(), source, config);
+            let _ = (socket_path.into(), source, config, working_set);
             Err(UffdError::UnsupportedPlatform)
         }
     }
@@ -1778,8 +2662,8 @@ mod linux {
     use super::{
         DispatchStep, FaultContext, PageSource, RegionBitmap, UFFDIO_COPY_RAW, UFFDIO_WAKE_RAW,
         UFFDIO_ZEROPAGE_RAW, UffdError, UffdEventDispatcher, UffdMsg, UffdOpError, UffdOps,
-        UffdReadStatus, UffdRegionMap, UffdServerConfig, UffdServerHandle, UffdStats, UffdioCopy,
-        UffdioRange, UffdioZeropage,
+        UffdReadStatus, UffdRegionMap, UffdServerConfig, UffdServerHandle, UffdStats,
+        UffdWorkingSetOptions, UffdioCopy, UffdioRange, UffdioZeropage, WorkingSetReplayPlan,
     };
 
     const HANDSHAKE_BUFFER_BYTES: usize = 64 * 1024;
@@ -2083,6 +2967,7 @@ mod linux {
         socket_path: PathBuf,
         source: Arc<dyn PageSource>,
         config: UffdServerConfig,
+        working_set: UffdWorkingSetOptions,
     ) -> Result<UffdServerHandle, UffdError> {
         match std::fs::remove_file(&socket_path) {
             Ok(()) => {}
@@ -2110,6 +2995,7 @@ mod linux {
                     &thread_socket_path,
                     source.as_ref(),
                     config,
+                    working_set,
                     &thread_stats,
                     &thread_shutdown,
                 );
@@ -2136,6 +3022,7 @@ mod linux {
         socket_path: &Path,
         source: &dyn PageSource,
         config: UffdServerConfig,
+        working_set: UffdWorkingSetOptions,
         stats: &UffdStats,
         shutdown: &AtomicBool,
     ) {
@@ -2176,23 +3063,42 @@ mod linux {
             removed_bitmaps: Some(&removed_bitmaps),
             source,
             stats,
+            recorder: working_set.recorder.as_deref(),
             max_batch_pages: config.clamped_prefetch_pages(),
             scratch: &mut scratch,
         };
         let poll_timeout = PollTimeout::try_from(step).unwrap_or(PollTimeout::MAX);
-        run_event_loop(uffd_fd.as_fd(), &mut ctx, poll_timeout, shutdown);
+        run_event_loop(
+            uffd_fd.as_fd(),
+            &mut ctx,
+            working_set.replay_plan,
+            poll_timeout,
+            shutdown,
+        );
     }
 
     fn run_event_loop(
         uffd_fd: BorrowedFd<'_>,
         ctx: &mut FaultContext<'_>,
+        replay_plan: Option<WorkingSetReplayPlan>,
         poll_timeout: PollTimeout,
         shutdown: &AtomicBool,
     ) {
-        let mut dispatcher = UffdEventDispatcher::new(ctx.region_map.len());
+        let mut dispatcher = UffdEventDispatcher::with_replay(ctx.region_map.len(), replay_plan);
         let mut ops = LinuxUffdOps { fd: uffd_fd };
         let retry_poll_timeout =
             PollTimeout::try_from(EAGAIN_RETRY_POLL_INTERVAL).unwrap_or(PollTimeout::MAX);
+
+        // Kick off initial replay work immediately when a replay plan is present
+        // rather than waiting a full idle `poll_timeout` before mapping cached hot pages.
+        if dispatcher.has_remaining_replay()
+            && matches!(
+                dispatcher.step(|| read_uffd_msg(uffd_fd), ctx, &mut ops, shutdown),
+                DispatchStep::Exit
+            )
+        {
+            return;
+        }
 
         while !shutdown.load(Ordering::Acquire) {
             if dispatcher.has_pending_faults() {
@@ -2217,13 +3123,20 @@ mod linux {
                     }
                 }
                 match dispatcher.step(|| read_uffd_msg(uffd_fd), ctx, &mut ops, shutdown) {
-                    DispatchStep::Continue | DispatchStep::WaitForEvents => continue,
+                    DispatchStep::Continue
+                    | DispatchStep::WaitForEvents
+                    | DispatchStep::WaitForCache => continue,
                     DispatchStep::Exit => break,
                 }
             }
 
+            let active_poll_timeout = if dispatcher.has_remaining_replay() {
+                retry_poll_timeout
+            } else {
+                poll_timeout
+            };
             let mut pollfds = [PollFd::new(uffd_fd, PollFlags::POLLIN)];
-            let ready = match poll(&mut pollfds, poll_timeout) {
+            let ready = match poll(&mut pollfds, active_poll_timeout) {
                 Ok(n) => n,
                 Err(Errno::EINTR) => continue,
                 Err(_) => {
@@ -2232,17 +3145,27 @@ mod linux {
                 }
             };
             if ready == 0 {
+                if dispatcher.has_remaining_replay() {
+                    dispatcher.clear_replay_cache_wait();
+                    if matches!(
+                        dispatcher.step(|| read_uffd_msg(uffd_fd), ctx, &mut ops, shutdown),
+                        DispatchStep::Exit
+                    ) {
+                        break;
+                    }
+                }
                 continue;
             }
 
             let revents = pollfds[0].revents().unwrap_or(PollFlags::empty());
-            if revents.contains(PollFlags::POLLIN)
-                && matches!(
+            if revents.contains(PollFlags::POLLIN) {
+                dispatcher.clear_replay_cache_wait();
+                if matches!(
                     dispatcher.step(|| read_uffd_msg(uffd_fd), ctx, &mut ops, shutdown),
                     DispatchStep::Exit
-                )
-            {
-                break;
+                ) {
+                    break;
+                }
             }
 
             if revents.intersects(PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL) {
@@ -3189,6 +4112,7 @@ mod tests {
             removed_bitmaps: Some(&removed_bitmaps),
             source: &source,
             stats: &stats,
+            recorder: None,
             max_batch_pages: 16,
             scratch: &mut scratch,
         };
@@ -3290,6 +4214,7 @@ mod tests {
             removed_bitmaps: Some(&removed_bitmaps),
             source: &source,
             stats: &stats,
+            recorder: None,
             max_batch_pages: 8,
             scratch: &mut scratch,
         };
@@ -3509,6 +4434,7 @@ mod tests {
             removed_bitmaps: Some(&removed_bitmaps),
             source: &source,
             stats: &stats,
+            recorder: None,
             max_batch_pages: 16,
             scratch: &mut scratch,
         };
@@ -3602,6 +4528,7 @@ mod tests {
             removed_bitmaps: Some(&removed_bitmaps),
             source: &source,
             stats: &stats,
+            recorder: None,
             max_batch_pages: 8,
             scratch: &mut scratch,
         };
@@ -3681,6 +4608,7 @@ mod tests {
             removed_bitmaps: Some(&removed_bitmaps),
             source: &source,
             stats: &stats,
+            recorder: None,
             max_batch_pages: 8,
             scratch: &mut scratch,
         };
@@ -3747,6 +4675,7 @@ mod tests {
             removed_bitmaps: Some(&removed_bitmaps),
             source: &source,
             stats: &stats,
+            recorder: None,
             max_batch_pages: 8,
             scratch: &mut scratch,
         };
@@ -3815,6 +4744,7 @@ mod tests {
             removed_bitmaps: Some(&removed_bitmaps),
             source: &source,
             stats: &stats,
+            recorder: None,
             max_batch_pages: 4,
             scratch: &mut scratch,
         };
@@ -3959,6 +4889,7 @@ mod tests {
             removed_bitmaps: Some(&removed_bitmaps),
             source: &source,
             stats: &stats,
+            recorder: None,
             max_batch_pages: 4,
             scratch: &mut scratch,
         };
@@ -4049,6 +4980,7 @@ mod tests {
             removed_bitmaps: None,
             source: &source,
             stats: &stats,
+            recorder: None,
             max_batch_pages: 1,
             scratch: &mut scratch,
         };
@@ -4091,6 +5023,7 @@ mod tests {
             removed_bitmaps: None,
             source: &perm_source,
             stats: &stats2,
+            recorder: None,
             max_batch_pages: 1,
             scratch: &mut scratch2,
         };
@@ -4123,5 +5056,552 @@ mod tests {
             one_gib_mapping.effective_page_size_bytes(),
             1024 * 1024 * 1024
         );
+    }
+
+    struct VecPageSource(Vec<u8>);
+
+    impl VecPageSource {
+        fn new(data: Vec<u8>) -> Self {
+            Self(data)
+        }
+    }
+
+    impl PageSource for VecPageSource {
+        fn logical_bytes(&self) -> u64 {
+            self.0.len() as u64
+        }
+
+        fn read_range(&self, offset: u64, buf: &mut [u8]) -> io::Result<PageContent> {
+            let start = usize::try_from(offset).expect("usize");
+            let slice = &self.0[start..start + buf.len()];
+            buf.copy_from_slice(slice);
+            if slice.iter().all(|&b| b == 0) {
+                Ok(PageContent::Zero)
+            } else {
+                Ok(PageContent::Data)
+            }
+        }
+    }
+
+    #[test]
+    fn working_set_recorder_tracks_first_access_order_deduplicates_and_enforces_budget() {
+        const BASE: u64 = 0x7f00_0000_0000;
+        let page = DEFAULT_PAGE_SIZE;
+        let chunk_bytes: u32 = 256 * 1024; // 64 pages per chunk
+        let total_pages = 64 * 10; // 10 chunks = 2.5 MiB
+        let mut backing = vec![0_u8; total_pages * page];
+        for p in 0..total_pages {
+            backing[p * page] = u8::try_from((p % 251) + 1).expect("u8");
+        }
+        let source = VecPageSource::new(backing);
+        let map = UffdRegionMap::new(vec![GuestRegionUffdMapping {
+            base_host_virt_addr: BASE,
+            size: total_pages * page,
+            offset: 0,
+            page_size: Some(page),
+        }])
+        .expect("region map");
+
+        // 1) Disabled mode (`recorder = None`) resolves normally with zero recording state.
+        let bitmaps_disabled = RegionBitmap::for_regions(&map);
+        let stats_disabled = UffdStats::new();
+        let mut ops_disabled = MockUffdOps::default();
+        let res = super::resolve_fault_with_recorder_ops(
+            &map,
+            &bitmaps_disabled,
+            None,
+            &source,
+            &mut ops_disabled,
+            &stats_disabled,
+            None,
+            BASE + (5 * 64 + 3) * page as u64 + 123,
+            1,
+        )
+        .expect("disabled resolve ok");
+        assert!(matches!(res, FaultResolution::Copied { pages: 1, .. }));
+
+        // 2) Enabled mode records unique 4 KiB pages + 256 KiB chunks in exact first-access order.
+        // Budget = 512 KiB -> max 2 chunks (2 * 256 KiB), max 128 pages (128 * 4 KiB).
+        let recorder = super::WorkingSetRecorder::new(512 * 1024, chunk_bytes);
+        let bitmaps = RegionBitmap::for_regions(&map);
+        let stats = UffdStats::new();
+        let mut ops = MockUffdOps::default();
+
+        // Access order: chunk 7 (page 2), chunk 2 (page 0), chunk 7 again (page 5),
+        // chunk 2 again (duplicate page 0), chunk 9 (exceeds 2-chunk budget!).
+        let fault_pages = [
+            (7 * 64 + 2) * page as u64 + 77, // chunk 7, page 450 (unaligned -> aligned down)
+            (2 * 64) * page as u64,          // chunk 2, page 128
+            (7 * 64 + 5) * page as u64,      // chunk 7 (dedup), page 453
+            (2 * 64) * page as u64,          // already populated -> wake, not recorded again
+            (9 * 64 + 1) * page as u64, // chunk 9 (over 2-chunk budget!), page 577 (within 128-page cap)
+        ];
+        for addr_rel in fault_pages {
+            super::resolve_fault_with_recorder_ops(
+                &map,
+                &bitmaps,
+                None,
+                &source,
+                &mut ops,
+                &stats,
+                Some(&recorder),
+                BASE + addr_rel,
+                1,
+            )
+            .expect("resolve fault ok");
+        }
+
+        let trace = recorder.snapshot();
+        assert_eq!(trace.chunk_bytes, chunk_bytes);
+        assert_eq!(trace.page_size, 4096);
+        assert_eq!(
+            trace.chunk_indices,
+            vec![7, 2],
+            "chunks must be deduplicated in exact first-access order and capped at budget"
+        );
+        assert_eq!(
+            trace.page_offsets,
+            vec![
+                (7 * 64 + 2) * page as u64,
+                (2 * 64) * page as u64,
+                (7 * 64 + 5) * page as u64,
+                (9 * 64 + 1) * page as u64,
+            ]
+        );
+
+        // 3) Stopping the recorder immediately skips subsequent faults.
+        recorder.stop();
+        assert!(!recorder.is_active());
+        super::resolve_fault_with_recorder_ops(
+            &map,
+            &bitmaps,
+            None,
+            &source,
+            &mut ops,
+            &stats,
+            Some(&recorder),
+            BASE + (3 * 64) * page as u64,
+            1,
+        )
+        .expect("post-stop resolve ok");
+        assert_eq!(recorder.snapshot().page_offsets, trace.page_offsets);
+        assert_eq!(recorder.snapshot().chunk_indices, trace.chunk_indices);
+
+        // 4) Strict page+chunk budget cap sets `budget_reached` and stops recording.
+        let tight = super::WorkingSetRecorder::new(4096, 4096);
+        tight.record_page(8192);
+        assert!(tight.is_budget_reached());
+        tight.record_page(16_384);
+        let tight_trace = tight.snapshot();
+        assert_eq!(tight_trace.page_offsets, vec![8192]);
+        assert_eq!(tight_trace.chunk_indices, vec![2]);
+        assert!(tight_trace.budget_reached);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::items_after_statements)]
+    fn working_set_replay_preempted_strictly_by_demand_faults_zero_deadlock_or_duplicate_copy() {
+        const BASE_A: u64 = 0x7f10_0000_0000;
+        const BASE_B: u64 = 0x7f20_0000_0000;
+        let page = DEFAULT_PAGE_SIZE;
+        let total_pages = 64;
+        let mut backing = vec![0_u8; total_pages * page];
+        for p in 0..total_pages {
+            // Make every 4th page all-zero and others uniquely tagged non-zero.
+            if p % 4 != 0 {
+                backing[p * page..p * page + 4]
+                    .copy_from_slice(&u32::try_from(p + 1000).expect("u32").to_le_bytes());
+            }
+        }
+        let source = VecPageSource::new(backing);
+        let map = UffdRegionMap::new(vec![
+            GuestRegionUffdMapping {
+                base_host_virt_addr: BASE_A,
+                size: 32 * page,
+                offset: 0,
+                page_size: Some(page),
+            },
+            GuestRegionUffdMapping {
+                base_host_virt_addr: BASE_B,
+                size: 32 * page,
+                offset: (32 * page) as u64,
+                page_size: Some(page),
+            },
+        ])
+        .expect("region map");
+        let bitmaps = RegionBitmap::for_regions(&map);
+        let removed_bitmaps = RegionBitmap::for_regions(&map);
+        let stats = UffdStats::new();
+
+        // Schedule scattered pages across both regions with batch size 2 so
+        // injected demand faults, EAGAIN, Partial, and REMOVE interleave mid-replay.
+        let hot_pages: Vec<u64> = vec![
+            (50 * page) as u64,
+            (51 * page) as u64,
+            (10 * page) as u64,
+            (11 * page) as u64,
+            (12 * page) as u64,
+            (13 * page) as u64,
+            (40 * page) as u64,
+            (41 * page) as u64,
+            (5 * page) as u64,
+            (6 * page) as u64,
+        ];
+        let mut plan = super::WorkingSetReplayPlan::from_chunks_and_pages(0, &[], &hot_pages, page);
+        plan.max_batch_pages = 2;
+
+        // Track every copied/zeroed host VA and panic on any duplicate copy without an intervening REMOVE!
+        struct StrictPreemptionOps {
+            mapped: std::collections::HashSet<u64>,
+            event_order: Vec<(&'static str, u64)>,
+            copy_calls: usize,
+            inject_partial_once: bool,
+            inject_eagain_once: bool,
+            queue: Rc<RefCell<VecDeque<UffdReadStatus>>>,
+        }
+
+        impl UffdOps for StrictPreemptionOps {
+            fn copy_pages(&mut self, dst: u64, data: &[u8]) -> Result<(), UffdOpError> {
+                self.copy_calls += 1;
+                if self.copy_calls == 1 {
+                    // Right after the first replay batch starts, inject a high-priority
+                    // foreground demand fault on page 25 (region 0) AND page 11 (in replay plan)
+                    // PLUS a REMOVE on page 41 (discarding it before replay reaches it!).
+                    let mut q = self.queue.borrow_mut();
+                    q.push_back(UffdReadStatus::Message(UffdMsg {
+                        event: UFFD_EVENT_REMOVE,
+                        arg: [
+                            BASE_B + (9 * DEFAULT_PAGE_SIZE) as u64,  // page 41
+                            BASE_B + (10 * DEFAULT_PAGE_SIZE) as u64, // excl
+                            0,
+                        ],
+                        ..UffdMsg::default()
+                    }));
+                    q.push_back(UffdReadStatus::Message(UffdMsg {
+                        event: UFFD_EVENT_PAGEFAULT,
+                        arg: [0, BASE_A + (25 * DEFAULT_PAGE_SIZE) as u64, 0],
+                        ..UffdMsg::default()
+                    }));
+                    q.push_back(UffdReadStatus::Message(UffdMsg {
+                        event: UFFD_EVENT_PAGEFAULT,
+                        arg: [0, BASE_A + (11 * DEFAULT_PAGE_SIZE) as u64, 0],
+                        ..UffdMsg::default()
+                    }));
+                }
+                if self.inject_partial_once && data.len() >= 2 * DEFAULT_PAGE_SIZE {
+                    self.inject_partial_once = false;
+                    assert!(
+                        self.mapped.insert(dst),
+                        "duplicate copy on partial page 0x{dst:x}"
+                    );
+                    self.event_order.push(("copy-partial", dst));
+                    return Err(UffdOpError::Partial {
+                        bytes: DEFAULT_PAGE_SIZE,
+                    });
+                }
+                if self.inject_eagain_once {
+                    self.inject_eagain_once = false;
+                    return Err(UffdOpError::RetryPendingEvents);
+                }
+                let pages = data.len() / DEFAULT_PAGE_SIZE;
+                for i in 0..pages {
+                    let addr = dst + (i * DEFAULT_PAGE_SIZE) as u64;
+                    assert!(
+                        self.mapped.insert(addr),
+                        "duplicate UFFDIO_COPY detected at 0x{addr:x}"
+                    );
+                    self.event_order.push(("copy", addr));
+                }
+                Ok(())
+            }
+
+            fn zero_pages(&mut self, dst: u64, len: usize) -> Result<(), UffdOpError> {
+                let pages = len / DEFAULT_PAGE_SIZE;
+                for i in 0..pages {
+                    let addr = dst + (i * DEFAULT_PAGE_SIZE) as u64;
+                    assert!(
+                        self.mapped.insert(addr),
+                        "duplicate UFFDIO_ZEROPAGE detected at 0x{addr:x}"
+                    );
+                    self.event_order.push(("zero", addr));
+                }
+                Ok(())
+            }
+
+            fn wake_pages(&mut self, dst: u64, _len: usize) -> Result<(), UffdOpError> {
+                self.event_order.push(("wake", dst));
+                Ok(())
+            }
+        }
+
+        let queue = Rc::new(RefCell::new(VecDeque::new()));
+        let mut ops = StrictPreemptionOps {
+            mapped: std::collections::HashSet::new(),
+            event_order: Vec::new(),
+            copy_calls: 0,
+            inject_partial_once: true,
+            inject_eagain_once: true,
+            queue: Rc::clone(&queue),
+        };
+        let mut scratch = Vec::new();
+        let mut ctx = FaultContext {
+            region_map: &map,
+            bitmaps: &bitmaps,
+            removed_bitmaps: Some(&removed_bitmaps),
+            source: &source,
+            stats: &stats,
+            recorder: None,
+            max_batch_pages: 1,
+            scratch: &mut scratch,
+        };
+        let shutdown = AtomicBool::new(false);
+        let mut dispatcher = UffdEventDispatcher::with_replay(map.len(), Some(plan));
+
+        let mut steps = 0;
+        loop {
+            steps += 1;
+            assert!(
+                steps < 50,
+                "dispatcher must converge cleanly with zero livelock"
+            );
+            let step = dispatcher.step(
+                || {
+                    Ok(queue
+                        .borrow_mut()
+                        .pop_front()
+                        .unwrap_or(UffdReadStatus::WouldBlock))
+                },
+                &mut ctx,
+                &mut ops,
+                &shutdown,
+            );
+            assert_ne!(step, DispatchStep::Exit);
+            if !dispatcher.has_remaining_replay() && !dispatcher.has_pending_faults() {
+                break;
+            }
+        }
+
+        let snap = stats.snapshot();
+        assert!(
+            snap.replay_preemptions >= 1,
+            "foreground demand faults must preempt active replay: {snap:?}"
+        );
+        assert_eq!(snap.errors, 0);
+        assert_eq!(snap.remove_events, 1);
+
+        // Verify foreground demand fault on page 25 was serviced BEFORE later replay pages (page 5/6)!
+        let pos_demand_25 = ops
+            .event_order
+            .iter()
+            .position(|&(_, addr)| addr == BASE_A + (25 * page) as u64)
+            .expect("demand fault page 25 must be mapped");
+        let pos_replay_5 = ops
+            .event_order
+            .iter()
+            .position(|&(_, addr)| addr == BASE_A + (5 * page) as u64)
+            .expect("replay page 5 must be mapped");
+        assert!(
+            pos_demand_25 < pos_replay_5,
+            "demand fault on page 25 must preempt remaining replay pages (demand={pos_demand_25}, replay={pos_replay_5})"
+        );
+
+        // Verify removed page 41 was NEVER copied from stale snapshot bytes by replay!
+        let removed_page_41_addr = BASE_B + (9 * page) as u64;
+        assert!(
+            !ops.mapped.contains(&removed_page_41_addr),
+            "replay must never resurrect page 41 after UFFD_EVENT_REMOVE"
+        );
+        assert!(removed_bitmaps[1].is_set(9));
+
+        // Every other hot page in the replay plan + demand fault page 25 is populated!
+        assert!(bitmaps[0].is_set(25));
+        assert!(bitmaps[0].is_set(11));
+        assert!(bitmaps[0].is_set(5));
+        assert!(bitmaps[1].is_set(18)); // page 50
+        assert!(bitmaps[1].is_set(19)); // page 51
+        assert!(bitmaps[1].is_set(8)); // page 40
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::items_after_statements)]
+    fn working_set_replay_concurrent_cache_warmup_and_demand_preemption_multithreaded() {
+        use std::sync::Arc as StdArc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const BASE: u64 = 0x7f30_0000_0000;
+        let page = DEFAULT_PAGE_SIZE;
+        let total_pages = 32;
+
+        // Progressive cache source: a background streamer warms pages 0..16 over
+        // time while foreground demand faults read uncached pages directly.
+        struct ProgressiveCachedSource {
+            data: Vec<u8>,
+            cached_pages: Vec<AtomicBool>,
+            prefetch_active: AtomicBool,
+            demand_reads: AtomicUsize,
+        }
+
+        impl PageSource for ProgressiveCachedSource {
+            fn logical_bytes(&self) -> u64 {
+                self.data.len() as u64
+            }
+
+            fn read_range(&self, offset: u64, buf: &mut [u8]) -> io::Result<PageContent> {
+                self.demand_reads.fetch_add(1, Ordering::Relaxed);
+                let start = usize::try_from(offset).expect("usize");
+                buf.copy_from_slice(&self.data[start..start + buf.len()]);
+                let first_page = start / DEFAULT_PAGE_SIZE;
+                let count = buf.len() / DEFAULT_PAGE_SIZE;
+                for cached in self.cached_pages.iter().skip(first_page).take(count) {
+                    cached.store(true, Ordering::Release);
+                }
+                Ok(PageContent::Data)
+            }
+
+            fn is_range_cached(&self, offset: u64, len: usize) -> bool {
+                let start = usize::try_from(offset).expect("usize");
+                let first_page = start / DEFAULT_PAGE_SIZE;
+                let count = len.div_ceil(DEFAULT_PAGE_SIZE);
+                (first_page..first_page + count)
+                    .all(|p| self.cached_pages[p].load(Ordering::Acquire))
+            }
+
+            fn try_read_cached_range(
+                &self,
+                offset: u64,
+                buf: &mut [u8],
+            ) -> io::Result<Option<PageContent>> {
+                if !self.is_range_cached(offset, buf.len()) {
+                    return Ok(None);
+                }
+                let start = usize::try_from(offset).expect("usize");
+                buf.copy_from_slice(&self.data[start..start + buf.len()]);
+                Ok(Some(PageContent::Data))
+            }
+
+            fn is_prefetch_active(&self) -> bool {
+                self.prefetch_active.load(Ordering::Acquire)
+            }
+        }
+
+        let mut raw = vec![0x5A_u8; total_pages * page];
+        for p in 0..total_pages {
+            raw[p * page] = u8::try_from((p % 251) + 1).expect("u8");
+        }
+        let source = StdArc::new(ProgressiveCachedSource {
+            data: raw,
+            cached_pages: (0..total_pages).map(|_| AtomicBool::new(false)).collect(),
+            prefetch_active: AtomicBool::new(true),
+            demand_reads: AtomicUsize::new(0),
+        });
+
+        // Replay plan covers scattered pages [20, 4, 28, 12] (none cached initially!).
+        let replay_pages = vec![
+            (20 * page) as u64,
+            (4 * page) as u64,
+            (28 * page) as u64,
+            (12 * page) as u64,
+        ];
+        let mut plan =
+            super::WorkingSetReplayPlan::from_chunks_and_pages(0, &[], &replay_pages, page);
+        plan.max_batch_pages = 1;
+
+        let map = UffdRegionMap::new(vec![GuestRegionUffdMapping {
+            base_host_virt_addr: BASE,
+            size: total_pages * page,
+            offset: 0,
+            page_size: Some(page),
+        }])
+        .expect("map");
+        let bitmaps = RegionBitmap::for_regions(&map);
+        let removed_bitmaps = RegionBitmap::for_regions(&map);
+        let stats = UffdStats::new();
+        let shutdown = AtomicBool::new(false);
+
+        let shared_queue = StdArc::new(std::sync::Mutex::new(VecDeque::<UffdReadStatus>::new()));
+        let bg_source = StdArc::clone(&source);
+        let bg_queue = StdArc::clone(&shared_queue);
+
+        // Background thread simulates WAN working-set streamer warming pages in
+        // recorded order while concurrently injecting a demand fault on uncached page 2!
+        let bg = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(2));
+            // Inject demand fault on page 2 while replay is waiting on uncached page 20!
+            bg_queue
+                .lock()
+                .expect("lock")
+                .push_back(UffdReadStatus::Message(UffdMsg {
+                    event: UFFD_EVENT_PAGEFAULT,
+                    arg: [0, BASE + (2 * page) as u64, 0],
+                    ..UffdMsg::default()
+                }));
+            std::thread::sleep(Duration::from_millis(2));
+            for &p in &[20_usize, 4, 28, 12] {
+                bg_source.cached_pages[p].store(true, Ordering::Release);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            bg_source.prefetch_active.store(false, Ordering::Release);
+        });
+
+        let mut ops = MockUffdOps::default();
+        let mut scratch = Vec::new();
+        let mut ctx = FaultContext {
+            region_map: &map,
+            bitmaps: &bitmaps,
+            removed_bitmaps: Some(&removed_bitmaps),
+            source: source.as_ref(),
+            stats: &stats,
+            recorder: None,
+            max_batch_pages: 1,
+            scratch: &mut scratch,
+        };
+        let mut dispatcher = UffdEventDispatcher::with_replay(map.len(), Some(plan));
+        let mut saw_wait_for_cache = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+
+        while dispatcher.has_remaining_replay() || dispatcher.has_pending_faults() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "concurrent replay + demand preemption timed out"
+            );
+            dispatcher.clear_replay_cache_wait();
+            let step = dispatcher.step(
+                || {
+                    Ok(shared_queue
+                        .lock()
+                        .expect("lock")
+                        .pop_front()
+                        .unwrap_or(UffdReadStatus::WouldBlock))
+                },
+                &mut ctx,
+                &mut ops,
+                &shutdown,
+            );
+            assert_ne!(step, DispatchStep::Exit);
+            if step == DispatchStep::WaitForCache {
+                saw_wait_for_cache = true;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        bg.join().expect("bg thread ok");
+
+        assert!(
+            saw_wait_for_cache,
+            "replay must yield WaitForCache while WAN streamer warms chunks"
+        );
+        // Demand fault on page 2 must have resolved FIRST, before replay pages arrived!
+        assert!(bitmaps[0].is_set(2));
+        for &p in &[20_usize, 4, 28, 12] {
+            assert!(bitmaps[0].is_set(p), "replay page {p} must be populated");
+        }
+        // Zero duplicate copies across all 5 mapped pages (1 demand + 4 replay)!
+        let unique_addrs: std::collections::HashSet<u64> =
+            ops.copies.iter().map(|(addr, _)| *addr).collect();
+        assert_eq!(unique_addrs.len(), 5);
+        assert_eq!(ops.copies.len(), 5, "zero duplicate UFFDIO_COPY calls");
+        assert_eq!(ops.copies[0].0, BASE + (2 * page) as u64);
+        let snap = stats.snapshot();
+        assert_eq!(snap.replay_pages_copied, 4);
+        assert_eq!(snap.errors, 0);
     }
 }

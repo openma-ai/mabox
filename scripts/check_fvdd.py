@@ -344,6 +344,7 @@ def check_production_delegation(errors: list[str]) -> int:
         ("crates/mabox-ublk/src/linux_ublk.rs", "UblkDeviceLifecycle"),
         ("crates/mabox-uffd/src/lib.rs", "UffdFaultFsm::step"),
         ("crates/mabox-uffd/src/lib.rs", "evaluate_partial_op_pages"),
+        ("crates/mabox-uffd/src/lib.rs", "evaluate_uffd_replay_schedule"),
         ("crates/mabox-workspace/src/patch.rs", "PatchHunkFsm::transition"),
         ("crates/mabox-workspace/src/engine.rs", "resolve_worktree_rollback_target"),
         ("crates/mabox-workspace/src/engine.rs", "evaluate_merge_apply_outcome"),

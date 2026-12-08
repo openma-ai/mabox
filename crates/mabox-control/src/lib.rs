@@ -2309,12 +2309,75 @@ pub struct MountSpec {
     pub virtual_fs: Option<VirtualFsMountConfig>,
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_working_set_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_working_set_u32(value: &u32) -> bool {
+    *value == 0
+}
+
+/// Lightweight summary reference to pre-recorded working-set prefetch blobs
+/// attached to a Golden Snapshot's checkpoint manifest (Issue #92).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WorkingSetRef {
+    /// Content-addressed SHA-256 digest of the contiguous packed memory
+    /// working-set CAS blob, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_blob_digest: Option<String>,
+    /// Encoded wire size in bytes of the packed memory working-set blob.
+    #[serde(default, skip_serializing_if = "is_zero_working_set_u64")]
+    pub memory_blob_bytes: u64,
+    /// Number of hot memory chunks captured in the working-set profile.
+    #[serde(default, skip_serializing_if = "is_zero_working_set_u32")]
+    pub memory_hot_chunks: u32,
+    /// Content-addressed SHA-256 digest of the contiguous packed rootfs
+    /// working-set CAS blob, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rootfs_blob_digest: Option<String>,
+    /// Encoded wire size in bytes of the packed rootfs working-set blob.
+    #[serde(default, skip_serializing_if = "is_zero_working_set_u64")]
+    pub rootfs_blob_bytes: u64,
+    /// Number of hot rootfs chunks captured in the working-set profile.
+    #[serde(default, skip_serializing_if = "is_zero_working_set_u32")]
+    pub rootfs_hot_chunks: u32,
+}
+
+impl WorkingSetRef {
+    /// Returns `true` when neither memory nor rootfs working-set metadata is present.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.memory_blob_digest.is_none()
+            && self.memory_hot_chunks == 0
+            && self.rootfs_blob_digest.is_none()
+            && self.rootfs_hot_chunks == 0
+    }
+}
+
 /// Checkpoint reference identifying a pre-warmed Golden Snapshot template
 /// stored in the node/remote CAS for sub-50ms clone launches.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct GoldenSnapshotRef {
     pub source_sandbox: String,
     pub checkpoint_id: String,
+    /// Optional summary reference to pre-recorded working-set prefetch blobs
+    /// stored alongside this Golden Snapshot's checkpoint manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_set: Option<WorkingSetRef>,
+}
+
+impl GoldenSnapshotRef {
+    /// Creates a [`GoldenSnapshotRef`] with no working-set summary attached.
+    #[must_use]
+    pub fn new(source_sandbox: impl Into<String>, checkpoint_id: impl Into<String>) -> Self {
+        Self {
+            source_sandbox: source_sandbox.into(),
+            checkpoint_id: checkpoint_id.into(),
+            working_set: None,
+        }
+    }
 }
 
 const fn default_profile_vcpu() -> u8 {

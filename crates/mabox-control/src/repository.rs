@@ -610,6 +610,51 @@ pub trait ControlRepository: Send + Sync + fmt::Debug {
         &'a self,
         rollout: &'a crate::RolloutRecord,
     ) -> RepoFuture<'a, Result<crate::RolloutRecord, ControlError>>;
+
+    /// Creates (or idempotently replays) a tenant-scoped artifact exchange (Issue #84).
+    fn create_exchange<'a>(
+        &'a self,
+        request: &'a crate::CreateExchangeRequest,
+    ) -> RepoFuture<'a, Result<crate::ExchangeRecord, ControlError>>;
+
+    /// Looks up one exchange record by `(tenant, exchange_id)`.
+    fn get_exchange<'a>(
+        &'a self,
+        tenant: &'a str,
+        exchange_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::ExchangeRecord>, ControlError>>;
+
+    /// Lists exchanges, optionally filtered by `tenant`.
+    fn list_exchanges<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<crate::ExchangeRecord>, ControlError>>;
+
+    /// Registers one sealed CAS Pack Blob on an exchange with idempotency and fence checks.
+    fn seal_exchange_pack<'a>(
+        &'a self,
+        request: &'a crate::SealPackRequest,
+    ) -> RepoFuture<'a, Result<crate::ExchangeRecord, ControlError>>;
+
+    /// Commits a fenced exchange barrier (optionally sealing a final pack).
+    fn commit_exchange_barrier<'a>(
+        &'a self,
+        request: &'a crate::CommitBarrierRequest,
+    ) -> RepoFuture<'a, Result<crate::ExchangeRecord, ControlError>>;
+
+    /// Lists filtered pack item and partition ranges annotated with live `peer_hints`.
+    fn list_exchange_ranges<'a>(
+        &'a self,
+        query: &'a crate::ExchangeRangeQuery,
+    ) -> RepoFuture<'a, Result<crate::ExchangeRangesResponse, ControlError>>;
+
+    /// Drops an exchange by `(tenant, exchange_id)`.
+    fn drop_exchange<'a>(
+        &'a self,
+        tenant: &'a str,
+        exchange_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Option<crate::ExchangeRecord>, ControlError>>;
 }
 
 // ---------------------------------------------------------------------------
@@ -1261,6 +1306,58 @@ impl ControlRepository for NormalizedPostgresStore {
         rollout: &'a crate::RolloutRecord,
     ) -> RepoFuture<'a, Result<crate::RolloutRecord, ControlError>> {
         Box::pin(self.update_rollout_async(rollout))
+    }
+
+    fn create_exchange<'a>(
+        &'a self,
+        request: &'a crate::CreateExchangeRequest,
+    ) -> RepoFuture<'a, Result<crate::ExchangeRecord, ControlError>> {
+        Box::pin(self.create_exchange_async(request))
+    }
+
+    fn get_exchange<'a>(
+        &'a self,
+        tenant: &'a str,
+        exchange_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::ExchangeRecord>, ControlError>> {
+        Box::pin(self.get_exchange_async(tenant, exchange_id))
+    }
+
+    fn list_exchanges<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<crate::ExchangeRecord>, ControlError>> {
+        Box::pin(self.list_exchanges_async(tenant))
+    }
+
+    fn seal_exchange_pack<'a>(
+        &'a self,
+        request: &'a crate::SealPackRequest,
+    ) -> RepoFuture<'a, Result<crate::ExchangeRecord, ControlError>> {
+        Box::pin(self.seal_exchange_pack_async(request))
+    }
+
+    fn commit_exchange_barrier<'a>(
+        &'a self,
+        request: &'a crate::CommitBarrierRequest,
+    ) -> RepoFuture<'a, Result<crate::ExchangeRecord, ControlError>> {
+        Box::pin(self.commit_exchange_barrier_async(request))
+    }
+
+    fn list_exchange_ranges<'a>(
+        &'a self,
+        query: &'a crate::ExchangeRangeQuery,
+    ) -> RepoFuture<'a, Result<crate::ExchangeRangesResponse, ControlError>> {
+        Box::pin(self.list_exchange_ranges_async(query))
+    }
+
+    fn drop_exchange<'a>(
+        &'a self,
+        tenant: &'a str,
+        exchange_id: &'a str,
+        _now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Option<crate::ExchangeRecord>, ControlError>> {
+        Box::pin(self.drop_exchange_async(tenant, exchange_id))
     }
 }
 
@@ -2376,6 +2473,93 @@ impl ControlRepository for LsmStore {
             store.update_rollout(&rollout)
         }))
     }
+
+    fn create_exchange<'a>(
+        &'a self,
+        request: &'a crate::CreateExchangeRequest,
+    ) -> RepoFuture<'a, Result<crate::ExchangeRecord, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.create_exchange(request)));
+        }
+        let store = self.clone();
+        let request = request.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.create_exchange(&request)
+        }))
+    }
+
+    fn get_exchange<'a>(
+        &'a self,
+        tenant: &'a str,
+        exchange_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::ExchangeRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(
+            self.get_exchange(tenant, exchange_id)
+        )))
+    }
+
+    fn list_exchanges<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<crate::ExchangeRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.list_exchanges(tenant))))
+    }
+
+    fn seal_exchange_pack<'a>(
+        &'a self,
+        request: &'a crate::SealPackRequest,
+    ) -> RepoFuture<'a, Result<crate::ExchangeRecord, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.seal_exchange_pack(request)));
+        }
+        let store = self.clone();
+        let request = request.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.seal_exchange_pack(&request)
+        }))
+    }
+
+    fn commit_exchange_barrier<'a>(
+        &'a self,
+        request: &'a crate::CommitBarrierRequest,
+    ) -> RepoFuture<'a, Result<crate::ExchangeRecord, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.commit_exchange_barrier(request)));
+        }
+        let store = self.clone();
+        let request = request.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.commit_exchange_barrier(&request)
+        }))
+    }
+
+    fn list_exchange_ranges<'a>(
+        &'a self,
+        query: &'a crate::ExchangeRangeQuery,
+    ) -> RepoFuture<'a, Result<crate::ExchangeRangesResponse, ControlError>> {
+        Box::pin(std::future::ready(self.list_exchange_ranges(query)))
+    }
+
+    fn drop_exchange<'a>(
+        &'a self,
+        tenant: &'a str,
+        exchange_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Option<crate::ExchangeRecord>, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.drop_exchange(
+                tenant,
+                exchange_id,
+                now_unix_ms,
+            )));
+        }
+        let store = self.clone();
+        let tenant = tenant.to_owned();
+        let exchange_id = exchange_id.to_owned();
+        Box::pin(run_embedded_write(false, move || {
+            store.drop_exchange(&tenant, &exchange_id, now_unix_ms)
+        }))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3462,6 +3646,93 @@ impl ControlRepository for SqliteStore {
             store.update_rollout(&rollout)
         }))
     }
+
+    fn create_exchange<'a>(
+        &'a self,
+        request: &'a crate::CreateExchangeRequest,
+    ) -> RepoFuture<'a, Result<crate::ExchangeRecord, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.create_exchange(request)));
+        }
+        let store = self.clone();
+        let request = request.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.create_exchange(&request)
+        }))
+    }
+
+    fn get_exchange<'a>(
+        &'a self,
+        tenant: &'a str,
+        exchange_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::ExchangeRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(
+            self.get_exchange(tenant, exchange_id)
+        )))
+    }
+
+    fn list_exchanges<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<crate::ExchangeRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.list_exchanges(tenant))))
+    }
+
+    fn seal_exchange_pack<'a>(
+        &'a self,
+        request: &'a crate::SealPackRequest,
+    ) -> RepoFuture<'a, Result<crate::ExchangeRecord, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.seal_exchange_pack(request)));
+        }
+        let store = self.clone();
+        let request = request.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.seal_exchange_pack(&request)
+        }))
+    }
+
+    fn commit_exchange_barrier<'a>(
+        &'a self,
+        request: &'a crate::CommitBarrierRequest,
+    ) -> RepoFuture<'a, Result<crate::ExchangeRecord, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.commit_exchange_barrier(request)));
+        }
+        let store = self.clone();
+        let request = request.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.commit_exchange_barrier(&request)
+        }))
+    }
+
+    fn list_exchange_ranges<'a>(
+        &'a self,
+        query: &'a crate::ExchangeRangeQuery,
+    ) -> RepoFuture<'a, Result<crate::ExchangeRangesResponse, ControlError>> {
+        Box::pin(std::future::ready(self.list_exchange_ranges(query)))
+    }
+
+    fn drop_exchange<'a>(
+        &'a self,
+        tenant: &'a str,
+        exchange_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Option<crate::ExchangeRecord>, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.drop_exchange(
+                tenant,
+                exchange_id,
+                now_unix_ms,
+            )));
+        }
+        let store = self.clone();
+        let tenant = tenant.to_owned();
+        let exchange_id = exchange_id.to_owned();
+        Box::pin(run_embedded_write(false, move || {
+            store.drop_exchange(&tenant, &exchange_id, now_unix_ms)
+        }))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3795,6 +4066,37 @@ enum ActorRequest {
     UpdateRollout(
         Box<crate::RolloutRecord>,
         oneshot::Sender<Result<crate::RolloutRecord, ControlError>>,
+    ),
+    CreateExchange(
+        Box<crate::CreateExchangeRequest>,
+        oneshot::Sender<Result<crate::ExchangeRecord, ControlError>>,
+    ),
+    GetExchange(
+        String,
+        String,
+        oneshot::Sender<Result<Option<crate::ExchangeRecord>, ControlError>>,
+    ),
+    ListExchanges(
+        Option<String>,
+        oneshot::Sender<Result<Vec<crate::ExchangeRecord>, ControlError>>,
+    ),
+    SealExchangePack(
+        Box<crate::SealPackRequest>,
+        oneshot::Sender<Result<crate::ExchangeRecord, ControlError>>,
+    ),
+    CommitExchangeBarrier(
+        Box<crate::CommitBarrierRequest>,
+        oneshot::Sender<Result<crate::ExchangeRecord, ControlError>>,
+    ),
+    ListExchangeRanges(
+        Box<crate::ExchangeRangeQuery>,
+        oneshot::Sender<Result<crate::ExchangeRangesResponse, ControlError>>,
+    ),
+    DropExchange(
+        String,
+        String,
+        u64,
+        oneshot::Sender<Result<Option<crate::ExchangeRecord>, ControlError>>,
     ),
 }
 
@@ -4217,6 +4519,27 @@ fn dispatch_actor_request<S: ControlStore>(plane: &mut ControlPlane<S>, req: Act
         }
         ActorRequest::UpdateRollout(rollout, reply) => {
             let _ = reply.send(plane.update_rollout(&rollout));
+        }
+        ActorRequest::CreateExchange(request, reply) => {
+            let _ = reply.send(plane.create_exchange(&request));
+        }
+        ActorRequest::GetExchange(tenant, exchange_id, reply) => {
+            let _ = reply.send(plane.get_exchange(&tenant, &exchange_id));
+        }
+        ActorRequest::ListExchanges(tenant, reply) => {
+            let _ = reply.send(plane.list_exchanges(tenant.as_deref()));
+        }
+        ActorRequest::SealExchangePack(request, reply) => {
+            let _ = reply.send(plane.seal_exchange_pack(&request));
+        }
+        ActorRequest::CommitExchangeBarrier(request, reply) => {
+            let _ = reply.send(plane.commit_exchange_barrier(&request));
+        }
+        ActorRequest::ListExchangeRanges(query, reply) => {
+            let _ = reply.send(plane.list_exchange_ranges(&query));
+        }
+        ActorRequest::DropExchange(tenant, exchange_id, now_unix_ms, reply) => {
+            let _ = reply.send(plane.drop_exchange(&tenant, &exchange_id, now_unix_ms));
         }
     }
 }
@@ -5046,5 +5369,68 @@ impl ControlRepository for ControlStoreRepository {
     ) -> RepoFuture<'a, Result<crate::RolloutRecord, ControlError>> {
         let rollout = Box::new(rollout.clone());
         Box::pin(self.call_ctrl(move |reply| ActorRequest::UpdateRollout(rollout, reply)))
+    }
+
+    fn create_exchange<'a>(
+        &'a self,
+        request: &'a crate::CreateExchangeRequest,
+    ) -> RepoFuture<'a, Result<crate::ExchangeRecord, ControlError>> {
+        let request = Box::new(request.clone());
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::CreateExchange(request, reply)))
+    }
+
+    fn get_exchange<'a>(
+        &'a self,
+        tenant: &'a str,
+        exchange_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::ExchangeRecord>, ControlError>> {
+        let tenant = tenant.to_owned();
+        let exchange_id = exchange_id.to_owned();
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::GetExchange(tenant, exchange_id, reply)))
+    }
+
+    fn list_exchanges<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<crate::ExchangeRecord>, ControlError>> {
+        let tenant = tenant.map(ToOwned::to_owned);
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::ListExchanges(tenant, reply)))
+    }
+
+    fn seal_exchange_pack<'a>(
+        &'a self,
+        request: &'a crate::SealPackRequest,
+    ) -> RepoFuture<'a, Result<crate::ExchangeRecord, ControlError>> {
+        let request = Box::new(request.clone());
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::SealExchangePack(request, reply)))
+    }
+
+    fn commit_exchange_barrier<'a>(
+        &'a self,
+        request: &'a crate::CommitBarrierRequest,
+    ) -> RepoFuture<'a, Result<crate::ExchangeRecord, ControlError>> {
+        let request = Box::new(request.clone());
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::CommitExchangeBarrier(request, reply)))
+    }
+
+    fn list_exchange_ranges<'a>(
+        &'a self,
+        query: &'a crate::ExchangeRangeQuery,
+    ) -> RepoFuture<'a, Result<crate::ExchangeRangesResponse, ControlError>> {
+        let query = Box::new(query.clone());
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::ListExchangeRanges(query, reply)))
+    }
+
+    fn drop_exchange<'a>(
+        &'a self,
+        tenant: &'a str,
+        exchange_id: &'a str,
+        now_unix_ms: u64,
+    ) -> RepoFuture<'a, Result<Option<crate::ExchangeRecord>, ControlError>> {
+        let tenant = tenant.to_owned();
+        let exchange_id = exchange_id.to_owned();
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::DropExchange(tenant, exchange_id, now_unix_ms, reply)
+        }))
     }
 }

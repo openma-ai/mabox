@@ -10,6 +10,71 @@ checkpoint restore, pause/resume that preserves guest memory, metadata-only fork
 lease renewal windows, and autopause reconciliation. The single-node deployment
 uses the same API boundaries as the cloud deployment.
 
+## Quickstart
+
+### 1. Install `mabox`
+
+**Prebuilt CLI binary** ([`scripts/install.sh`](scripts/install.sh) downloads `mabox-<tag>-<target>.tar.gz` from [GitHub Releases](https://github.com/openma-ai/mabox/releases/latest) for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, and `aarch64-unknown-linux-gnu`, and verifies its `.sha256` checksum):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/openma-ai/mabox/main/scripts/install.sh | sh
+```
+
+To pin a release tag or custom install directory:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/openma-ai/mabox/main/scripts/install.sh \
+  | MABOX_VERSION=v0.1.0 MABOX_INSTALL_DIR=/usr/local/bin sh
+```
+
+**Or build from source** (requires Rust 1.100; works on macOS, Linux, and Windows):
+
+```bash
+git clone https://github.com/openma-ai/mabox.git
+cd mabox
+cargo install --path crates/mabox-cli --locked
+# Or run without installing:
+# cargo run -p mabox-cli --bin mabox --locked -- --help
+```
+
+### 2. Check host readiness and start the local dev server
+
+`mabox dev` starts a single-process local server on `http://127.0.0.1:8080` running the same HTTP API and `ControlPlane`/`NodeAgent` state machine as cloud deployments (embedded SQLite + LocalFS CoW, auto-selecting `firecracker`, `apple-vz`, `linux-ns`, `wsl`, or `container`).
+
+```bash
+# Check which local isolation backend is ready on your machine
+mabox doctor
+
+# First-time setup for native Apple VZ / Linux namespace artifacts (~/.mabox/artifacts);
+# skip if Docker/Podman or KVM Firecracker artifacts are already ready.
+# From a git checkout:
+mabox init
+# Or from a prebuilt guest artifacts bundle (aarch64 or x86_64):
+# mabox init --url https://github.com/openma-ai/mabox/releases/latest/download/mabox-guest-artifacts-linux-aarch64.tar.gz
+
+# Start the local dev server (keep running in this terminal)
+mabox dev
+```
+
+### 3. Run a sandbox end to end
+
+In a second terminal:
+
+```bash
+# Run a one-off ephemeral sandbox (auto-destroyed on exit)
+mabox run -- echo "hello from mabox"
+
+# Create a persistent sandbox, execute a command, pause/resume, and clean up
+mabox create --id demo
+mabox exec demo -- uname -a
+mabox pause demo --checkpoint cp-1
+mabox resume demo
+mabox ps
+mabox rm demo
+```
+
+See the [Local Development Guide](docs/local-dev.md) for shadow mounts, secret injection, interactive `mabox shell`, port forwarding, and OCI templates, or connect with the zero-dependency [TypeScript SDK](sdk/ts/README.md) and [Python SDK](sdk/python/README.md).
+
 ## Project status
 
 The project is in the cloud semantic MVP phase. Performance tuning and specialized

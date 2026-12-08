@@ -57,6 +57,7 @@ pub mod crun;
 pub mod dormant_fs;
 pub mod egress_proxy;
 pub mod engine_kit;
+pub mod exchange_vfs;
 mod gvisor;
 pub mod isolate;
 mod linux_ns;
@@ -82,6 +83,10 @@ pub use crun::{
 pub use dormant_fs::{
     DormantFsHandler, DormantHandlerError, DormantLocalState, DormantSandboxSnapshot,
     DormantWakePlan, WakeStrategy,
+};
+pub use exchange_vfs::{
+    HostCoalescedSinkTarget, PeerCasChunkFetcher, PeerPackRangeReader,
+    pack_manifest_to_seal_request,
 };
 pub use metrics::{NodeMetrics, NodeMetricsServerHandle, start_node_metrics_server};
 pub use peer_server::{

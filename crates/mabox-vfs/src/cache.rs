@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use mabox_control::fsm::vfs::{TenantChunkLruState, TenantScopeAuthTable, is_metadata_cache_fresh};
@@ -147,12 +147,48 @@ impl CacheState {
     }
 }
 
+/// Optional host-side peer CAS chunk fetcher consulted by [`crate::MaboxVfsEngine`]
+/// on a local `NVMe` 256 KiB chunk cache miss for immutable objects
+/// (`Local NVMe -> Same-Pool Peer NVMe -> OSS`, Issue #84).
+///
+/// Implementations MUST treat `chunk_key` as strictly tenant-scoped and MUST
+/// return `Ok(None)` when no peer hint or immutable CAS digest mapping exists
+/// so the engine falls back transparently to the origin [`crate::VfsObjectStore`].
+pub trait PeerChunkFetcher: Send + Sync + std::fmt::Debug {
+    /// Attempts to fetch `fetch_len` bytes starting at `chunk_start` for an
+    /// immutable object chunk from a same-pool peer node.
+    ///
+    /// Returning `Ok(None)` or `Err(_)` causes [`crate::MaboxVfsEngine`] to
+    /// fall back transparently to the origin object store.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VfsError`] on transport, timeout, throttle, or integrity mismatch.
+    fn fetch_immutable_chunk(
+        &self,
+        chunk_key: &TenantChunkKey,
+        chunk_start: u64,
+        fetch_len: usize,
+        cas_digest_hint: Option<&str>,
+    ) -> Result<Option<Vec<u8>>, VfsError>;
+}
+
+/// Telemetry counters for peer chunk read-through on [`TenantReadCache`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PeerCacheStatsSnapshot {
+    pub peer_chunk_hits: u64,
+    pub peer_chunk_fallbacks: u64,
+}
+
 /// Shared host-side `NVMe` chunk + metadata + negative-dentry cache with strict
 /// per-tenant isolation and mandatory authorization gating.
 #[derive(Debug)]
 pub struct TenantReadCache {
     config: VfsCacheConfig,
     state: Mutex<CacheState>,
+    peer_fetcher: Mutex<Option<Arc<dyn PeerChunkFetcher>>>,
+    peer_chunk_hits: AtomicU64,
+    peer_chunk_fallbacks: AtomicU64,
 }
 
 impl TenantReadCache {
@@ -167,7 +203,37 @@ impl TenantReadCache {
         Ok(Self {
             config,
             state: Mutex::new(CacheState::new(max_disk_bytes)),
+            peer_fetcher: Mutex::new(None),
+            peer_chunk_hits: AtomicU64::new(0),
+            peer_chunk_fallbacks: AtomicU64::new(0),
         })
+    }
+
+    /// Attaches or clears an optional host-side [`PeerChunkFetcher`] consulted
+    /// on local `NVMe` 256 KiB chunk misses for immutable objects.
+    pub fn set_peer_fetcher(&self, fetcher: Option<Arc<dyn PeerChunkFetcher>>) {
+        *self
+            .peer_fetcher
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = fetcher;
+    }
+
+    /// Returns the currently attached [`PeerChunkFetcher`], if any.
+    #[must_use]
+    pub fn peer_fetcher(&self) -> Option<Arc<dyn PeerChunkFetcher>> {
+        self.peer_fetcher
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Returns peer chunk read-through telemetry counters.
+    #[must_use]
+    pub fn peer_stats(&self) -> PeerCacheStatsSnapshot {
+        PeerCacheStatsSnapshot {
+            peer_chunk_hits: self.peer_chunk_hits.load(Ordering::Relaxed),
+            peer_chunk_fallbacks: self.peer_chunk_fallbacks.load(Ordering::Relaxed),
+        }
     }
 
     /// Configured chunk size in bytes (default `256 KiB`).
@@ -303,6 +369,51 @@ impl TenantReadCache {
     pub fn get_chunk(&self, key: &TenantChunkKey, require_auth: bool) -> Option<Vec<u8>> {
         let path = self.chunk_path_if_authorized(key, require_auth)?;
         fs::read(&path).ok()
+    }
+
+    /// Attempts to satisfy a local `NVMe` 256 KiB chunk cache miss from the
+    /// attached same-pool [`PeerChunkFetcher`] before falling back to origin OSS.
+    ///
+    /// Enforces the exact same fail-closed tenant authorization gate (`INV-SEC1`)
+    /// as [`Self::get_chunk`]: unauthorized tenants never consult the peer tier.
+    /// On a verified peer hit, writes the chunk into local `NVMe` cache so
+    /// subsequent reads hit local storage directly.
+    #[must_use]
+    pub fn try_fetch_peer_chunk(
+        &self,
+        key: &TenantChunkKey,
+        chunk_start: u64,
+        fetch_len: usize,
+        cas_digest_hint: Option<&str>,
+        require_auth: bool,
+    ) -> Option<Vec<u8>> {
+        if fetch_len == 0 {
+            return None;
+        }
+        if require_auth
+            && !self.is_prefix_scope_authorized(
+                &key.tenant_id,
+                &key.endpoint_hash,
+                &key.bucket,
+                &key.object_key,
+            )
+        {
+            return None;
+        }
+        if cas_digest_hint.is_none() && key.etag.is_empty() {
+            return None;
+        }
+        let fetcher = self.peer_fetcher()?;
+        if let Ok(Some(bytes)) =
+            fetcher.fetch_immutable_chunk(key, chunk_start, fetch_len, cas_digest_hint)
+        {
+            self.peer_chunk_hits.fetch_add(1, Ordering::Relaxed);
+            let _ = self.put_chunk(key, &bytes);
+            Some(bytes)
+        } else {
+            self.peer_chunk_fallbacks.fetch_add(1, Ordering::Relaxed);
+            None
+        }
     }
 
     /// Returns the local `NVMe` file path of a cached chunk if authorized and present

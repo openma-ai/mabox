@@ -2365,6 +2365,300 @@ impl NormalizedPostgresStore {
         Ok(rollout.clone())
     }
 
+    /// Creates (or idempotently replays) a tenant-scoped artifact exchange in PostgreSQL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation failure, idempotency conflict, or DB error.
+    pub async fn create_exchange_async(
+        &self,
+        request: &crate::CreateExchangeRequest,
+    ) -> Result<crate::ExchangeRecord, ControlError> {
+        let mut client = self.get_client().await?;
+        let tx = client.transaction().await.map_err(backend_err)?;
+        let existing = tx
+            .query_opt(
+                "SELECT payload FROM mabox_exchanges WHERE tenant_id = $1 AND exchange_id = $2 FOR UPDATE",
+                &[&request.tenant, &request.exchange_id],
+            )
+            .await
+            .map_err(backend_err)?
+            .map(|row| -> Result<crate::ExchangeRecord, StoreError> {
+                let payload: Json<crate::ExchangeRecord> = row.try_get(0).map_err(backend_err)?;
+                Ok(payload.0)
+            })
+            .transpose()?;
+        let (record, created_new) = crate::apply_create_exchange(existing.as_ref(), request)?;
+        if created_new {
+            let expires_i64 = record
+                .expires_at_unix_ms
+                .map(|v| u64_to_i64(v, "exchange.expires_at_unix_ms"))
+                .transpose()?;
+            let updated_i64 = u64_to_i64(record.updated_at_unix_ms, "exchange.updated_at_unix_ms")?;
+            let durability = record.durability.as_str();
+            let payload = Json(&record);
+            let _ = tx
+                .execute(
+                    "INSERT INTO mabox_exchanges \
+                     (tenant_id, exchange_id, pool, durability, expires_at_unix_ms, updated_unix_ms, payload) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7) \
+                     ON CONFLICT (tenant_id, exchange_id) DO UPDATE SET \
+                       pool = EXCLUDED.pool, \
+                       durability = EXCLUDED.durability, \
+                       expires_at_unix_ms = EXCLUDED.expires_at_unix_ms, \
+                       updated_unix_ms = EXCLUDED.updated_unix_ms, \
+                       payload = EXCLUDED.payload",
+                    &[
+                        &record.tenant,
+                        &record.exchange_id,
+                        &record.pool,
+                        &durability,
+                        &expires_i64,
+                        &updated_i64,
+                        &payload,
+                    ],
+                )
+                .await
+                .map_err(backend_err)?;
+        }
+        tx.commit().await.map_err(backend_err)?;
+        Ok(record)
+    }
+
+    /// Looks up one exchange record by `(tenant, exchange_id)` in PostgreSQL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on DB error.
+    pub async fn get_exchange_async(
+        &self,
+        tenant: &str,
+        exchange_id: &str,
+    ) -> Result<Option<crate::ExchangeRecord>, ControlError> {
+        let client = self.get_client().await?;
+        let row = client
+            .query_opt(
+                "SELECT payload FROM mabox_exchanges WHERE tenant_id = $1 AND exchange_id = $2",
+                &[&tenant, &exchange_id],
+            )
+            .await
+            .map_err(backend_err)?;
+        match row {
+            Some(r) => {
+                let payload: Json<crate::ExchangeRecord> = r.try_get(0).map_err(backend_err)?;
+                Ok(Some(payload.0))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Lists exchange records in PostgreSQL, optionally filtered by `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on DB error.
+    pub async fn list_exchanges_async(
+        &self,
+        tenant: Option<&str>,
+    ) -> Result<Vec<crate::ExchangeRecord>, ControlError> {
+        let client = self.get_client().await?;
+        let rows = if let Some(t) = tenant {
+            client
+                .query(
+                    "SELECT payload FROM mabox_exchanges WHERE tenant_id = $1 \
+                     ORDER BY updated_unix_ms DESC, exchange_id ASC",
+                    &[&t],
+                )
+                .await
+                .map_err(backend_err)?
+        } else {
+            client
+                .query(
+                    "SELECT payload FROM mabox_exchanges \
+                     ORDER BY updated_unix_ms DESC, exchange_id ASC",
+                    &[],
+                )
+                .await
+                .map_err(backend_err)?
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let payload: Json<crate::ExchangeRecord> = row.try_get(0).map_err(backend_err)?;
+            out.push(payload.0);
+        }
+        Ok(out)
+    }
+
+    /// Registers one sealed CAS Pack Blob on an exchange in PostgreSQL with
+    /// transactional row-level locking, idempotency, and monotonic fencing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing/expired exchange, stale fence, conflict, or DB error.
+    pub async fn seal_exchange_pack_async(
+        &self,
+        request: &crate::SealPackRequest,
+    ) -> Result<crate::ExchangeRecord, ControlError> {
+        let mut client = self.get_client().await?;
+        let tx = client.transaction().await.map_err(backend_err)?;
+        let Some(row) = tx
+            .query_opt(
+                "SELECT payload FROM mabox_exchanges WHERE tenant_id = $1 AND exchange_id = $2 FOR UPDATE",
+                &[&request.tenant, &request.exchange_id],
+            )
+            .await
+            .map_err(backend_err)?
+        else {
+            return Err(ControlError::ExchangeNotFound {
+                tenant: request.tenant.clone(),
+                exchange_id: request.exchange_id.clone(),
+            });
+        };
+        let existing: Json<crate::ExchangeRecord> = row.try_get(0).map_err(backend_err)?;
+        let (updated, mutated) = crate::apply_seal_pack(&existing.0, request)?;
+        if mutated {
+            let updated_i64 =
+                u64_to_i64(updated.updated_at_unix_ms, "exchange.updated_at_unix_ms")?;
+            let payload = Json(&updated);
+            let _ = tx
+                .execute(
+                    "UPDATE mabox_exchanges SET updated_unix_ms = $3, payload = $4 \
+                     WHERE tenant_id = $1 AND exchange_id = $2",
+                    &[
+                        &updated.tenant,
+                        &updated.exchange_id,
+                        &updated_i64,
+                        &payload,
+                    ],
+                )
+                .await
+                .map_err(backend_err)?;
+        }
+        tx.commit().await.map_err(backend_err)?;
+        Ok(updated)
+    }
+
+    /// Commits a fenced exchange barrier in PostgreSQL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing/expired exchange, stale fence, conflict, or DB error.
+    pub async fn commit_exchange_barrier_async(
+        &self,
+        request: &crate::CommitBarrierRequest,
+    ) -> Result<crate::ExchangeRecord, ControlError> {
+        let mut client = self.get_client().await?;
+        let tx = client.transaction().await.map_err(backend_err)?;
+        let Some(row) = tx
+            .query_opt(
+                "SELECT payload FROM mabox_exchanges WHERE tenant_id = $1 AND exchange_id = $2 FOR UPDATE",
+                &[&request.tenant, &request.exchange_id],
+            )
+            .await
+            .map_err(backend_err)?
+        else {
+            return Err(ControlError::ExchangeNotFound {
+                tenant: request.tenant.clone(),
+                exchange_id: request.exchange_id.clone(),
+            });
+        };
+        let existing: Json<crate::ExchangeRecord> = row.try_get(0).map_err(backend_err)?;
+        let (updated, mutated) = crate::apply_commit_barrier(&existing.0, request)?;
+        if mutated {
+            let updated_i64 =
+                u64_to_i64(updated.updated_at_unix_ms, "exchange.updated_at_unix_ms")?;
+            let payload = Json(&updated);
+            let _ = tx
+                .execute(
+                    "UPDATE mabox_exchanges SET updated_unix_ms = $3, payload = $4 \
+                     WHERE tenant_id = $1 AND exchange_id = $2",
+                    &[
+                        &updated.tenant,
+                        &updated.exchange_id,
+                        &updated_i64,
+                        &payload,
+                    ],
+                )
+                .await
+                .map_err(backend_err)?;
+        }
+        tx.commit().await.map_err(backend_err)?;
+        Ok(updated)
+    }
+
+    /// Queries filtered exchange ranges in PostgreSQL, annotating each pack with
+    /// live `peer_hints` from `mabox_nodes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::NotFound`] when missing or expired, or DB error.
+    pub async fn list_exchange_ranges_async(
+        &self,
+        query: &crate::ExchangeRangeQuery,
+    ) -> Result<crate::ExchangeRangesResponse, ControlError> {
+        let client = self.get_client().await?;
+        let Some(row) = client
+            .query_opt(
+                "SELECT payload FROM mabox_exchanges WHERE tenant_id = $1 AND exchange_id = $2",
+                &[&query.tenant, &query.exchange_id],
+            )
+            .await
+            .map_err(backend_err)?
+        else {
+            return Err(ControlError::ExchangeNotFound {
+                tenant: query.tenant.clone(),
+                exchange_id: query.exchange_id.clone(),
+            });
+        };
+        let exchange: Json<crate::ExchangeRecord> = row.try_get(0).map_err(backend_err)?;
+        let node_rows = client
+            .query(
+                "SELECT node_id, last_heartbeat_unix_ms, capacity_cpu, capacity_memory_mib, \
+                        physical_cpu, physical_memory_mib, host_memory_used_pct, host_cpu_used_pct, \
+                        preempting, pool, active_ingress_sandboxes, cached_artifacts, release_id, \
+                        agent_version, supported_compat_classes, lifecycle_state, drain_reason, \
+                        drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, isolation_classes, capabilities, \
+                        capacity_cpu_millicores, capacity_gpus, gpu_model, gpu_vram_mib, \
+                        cuda_driver_version, trusted_tenant_scope \
+                 FROM mabox_nodes ORDER BY insert_order ASC",
+                &[],
+            )
+            .await
+            .map_err(backend_err)?;
+        let mut nodes = Vec::with_capacity(node_rows.len());
+        for nr in &node_rows {
+            nodes.push(decode_node(nr)?);
+        }
+        crate::build_exchange_ranges_response(&exchange.0, &nodes, query)
+    }
+
+    /// Drops an exchange by `(tenant, exchange_id)` in PostgreSQL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on DB error.
+    pub async fn drop_exchange_async(
+        &self,
+        tenant: &str,
+        exchange_id: &str,
+    ) -> Result<Option<crate::ExchangeRecord>, ControlError> {
+        let client = self.get_client().await?;
+        let row = client
+            .query_opt(
+                "DELETE FROM mabox_exchanges WHERE tenant_id = $1 AND exchange_id = $2 RETURNING payload",
+                &[&tenant, &exchange_id],
+            )
+            .await
+            .map_err(backend_err)?;
+        match row {
+            Some(r) => {
+                let payload: Json<crate::ExchangeRecord> = r.try_get(0).map_err(backend_err)?;
+                Ok(Some(payload.0))
+            }
+            None => Ok(None),
+        }
+    }
+
     /// Durably marks an unassigned `Creating` sandbox as queued for automatic
     /// placement once worker capacity arrives.
     ///
@@ -4824,6 +5118,16 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
     )
     .await?;
 
+    let exchanges = query_all(
+        tx,
+        "SELECT payload FROM mabox_exchanges ORDER BY updated_unix_ms DESC, exchange_id ASC",
+        |row| {
+            let payload: Json<crate::ExchangeRecord> = row.try_get(0).map_err(backend_err)?;
+            Ok(payload.0)
+        },
+    )
+    .await?;
+
     Ok(ControlState {
         version,
         store_revision: meta_rev.max(rev_seq),
@@ -4843,6 +5147,7 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
         services: Vec::new(),
         service_revisions: Vec::new(),
         service_replicas: Vec::new(),
+        exchanges,
         next_sequence: meta_seq.max(ctrl_seq),
     })
 }

@@ -8,6 +8,7 @@
 pub mod compat;
 pub mod dormant;
 pub mod ext4_reader;
+pub mod pack;
 pub mod peer;
 pub mod upload_queue;
 pub use compat::{
@@ -21,6 +22,14 @@ pub use dormant::{
     OCI_WHITEOUT_PREFIX, normalize_dormant_segments,
 };
 pub use ext4_reader::{Ext4DirEntry, Ext4Error, Ext4FileData, Ext4Reader, Ext4Stat};
+pub use pack::{
+    CoalescedPackSink, CoalescedPackSinkConfig, CoalescedPackSinkStats, DEFAULT_PACK_FLUSH_WINDOW,
+    DEFAULT_PACK_MAX_BYTES, DEFAULT_PACK_MAX_ITEMS, DEFAULT_PACK_MAX_OPEN_EXCHANGES,
+    DEFAULT_PACK_MAX_TOTAL_STAGED_BYTES, ExchangeSinkOptions, PACK_MANIFEST_SCHEMA_VERSION,
+    PackDurabilityMode, PackIndex, PackItemEntry, PackManifest, PackPartitionSpan, SealedPack,
+    StageItemOutcome, read_pack_item_verified, read_pack_partition_verified,
+    read_partition_span_verified, validate_pack_manifest,
+};
 pub use peer::{
     PeerClientConfig, PeerFallbackBackend, PeerHintDirectory, PeerTransferStatsSnapshot,
     normalize_peer_url,
@@ -4963,6 +4972,14 @@ struct MigrationPinLease {
     digests: Vec<Digest>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct ExchangePinLease {
+    pin_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_unix_ms: Option<u64>,
+    digests: Vec<Digest>,
+}
+
 /// Content-addressed immutable blobs with hot and warm local cache tiers.
 #[derive(Clone, Debug)]
 pub struct LayerStore {
@@ -5731,6 +5748,7 @@ impl LayerStore {
                     blobs,
                     estimated_bytes,
                     needs_memory_chunk_index: self.chunked_lazy_memory,
+                    raw_blob_digest: None,
                     enqueued_at_unix_ms: unix_now_ms(),
                 };
                 self.write_pending_remote_upload(&pending)?;
@@ -6028,6 +6046,40 @@ impl LayerStore {
         remote.publish_verified_blob(digest, &object, meta.len())?;
         self.promote_hot_with_protected(digest, &[])?;
         Ok(true)
+    }
+
+    /// Publishes an already-committed local CAS blob directly under its raw key
+    /// (bypassing outer transport compression) so HTTP `206 Range` reads on
+    /// remote OSS address exact byte offsets (used by coalesced Pack Blobs).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::BlobNotFound`] if the blob is not present locally,
+    /// or an I/O / remote backend error if upload fails.
+    pub fn publish_local_raw_blob_remote(&self, digest: &Digest) -> Result<bool, StorageError> {
+        let Some(remote) = self.writable_remote() else {
+            return Ok(false);
+        };
+        let object = self.object_path(digest);
+        let meta = fs::metadata(&object).map_err(|err| {
+            if err.kind() == io::ErrorKind::NotFound {
+                StorageError::BlobNotFound(digest.clone())
+            } else {
+                StorageError::Io(err)
+            }
+        })?;
+        remote.publish_raw_blob(digest, &object, meta.len())?;
+        self.promote_hot_with_protected(digest, &[])?;
+        Ok(true)
+    }
+
+    pub(crate) fn is_blob_remote_durable(&self, digest: &Digest) -> bool {
+        match self.writable_remote() {
+            Some(remote) => remote
+                .list_blobs()
+                .is_ok_and(|blobs| blobs.iter().any(|b| &b.digest == digest)),
+            None => self.object_path(digest).is_file(),
+        }
     }
 
     fn put_file_unlocked(&self, source: &Path) -> Result<BlobRef, StorageError> {
@@ -7745,6 +7797,7 @@ impl LayerStore {
                     blobs,
                     estimated_bytes,
                     needs_memory_chunk_index: self.chunked_lazy_memory,
+                    raw_blob_digest: None,
                     enqueued_at_unix_ms: unix_now_ms(),
                 };
                 self.write_pending_remote_upload(&pending)?;
@@ -8221,6 +8274,7 @@ impl LayerStore {
                     blobs,
                     estimated_bytes,
                     needs_memory_chunk_index: self.chunked_lazy_memory,
+                    raw_blob_digest: None,
                     enqueued_at_unix_ms: unix_now_ms(),
                 };
                 self.write_pending_remote_upload(&pending)?;
@@ -8543,6 +8597,7 @@ impl LayerStore {
                     blobs,
                     estimated_bytes,
                     needs_memory_chunk_index: needs_chunk_index,
+                    raw_blob_digest: None,
                     enqueued_at_unix_ms: unix_now_ms(),
                 };
                 self.write_pending_remote_upload(&pending)?;
@@ -11222,6 +11277,156 @@ impl LayerStore {
         Ok(swept)
     }
 
+    fn exchange_pins_dir(&self) -> PathBuf {
+        self.root.join("exchange_pins")
+    }
+
+    fn exchange_pin_path(&self, pin_id: &str) -> PathBuf {
+        let mut hasher = Sha256::new();
+        hasher.update(pin_id.as_bytes());
+        let sum = hex_encode(&hasher.finalize());
+        self.exchange_pins_dir().join(format!("{sum}.json"))
+    }
+
+    /// Creates or appends a reference-derived GC pin protecting coalesced
+    /// exchange pack blobs until `unpin_exchange_pack` or optional `expires_unix_ms`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if `pin_id` is empty or persisting the lease fails.
+    pub fn pin_exchange_pack(
+        &self,
+        pin_id: &str,
+        digests: &[Digest],
+        expires_unix_ms: Option<u64>,
+    ) -> Result<(), StorageError> {
+        if pin_id.trim().is_empty() {
+            return Err(StorageError::InvalidPathComponent(pin_id.to_owned()));
+        }
+        let _pin_guard = self
+            .pin_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        fs::create_dir_all(self.exchange_pins_dir()).map_err(StorageError::Io)?;
+        let path = self.exchange_pin_path(pin_id);
+        let mut merged: BTreeSet<Digest> = match fs::read(&path) {
+            Ok(raw) => serde_json::from_slice::<ExchangePinLease>(&raw)
+                .map_or_default(|existing| existing.digests.into_iter().collect()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => BTreeSet::new(),
+            Err(error) => return Err(StorageError::Io(error)),
+        };
+        merged.extend(digests.iter().cloned());
+        let lease = ExchangePinLease {
+            pin_id: pin_id.to_owned(),
+            expires_unix_ms,
+            digests: merged.into_iter().collect(),
+        };
+        let encoded = serde_json::to_vec(&lease).map_err(StorageError::Json)?;
+        write_atomic_ephemeral(&path, &encoded)
+    }
+
+    /// Releases all GC pins held by exchange `pin_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if `pin_id` is empty or removing the pin file fails.
+    pub fn unpin_exchange_pack(&self, pin_id: &str) -> Result<(), StorageError> {
+        if pin_id.trim().is_empty() {
+            return Err(StorageError::InvalidPathComponent(pin_id.to_owned()));
+        }
+        let _pin_guard = self
+            .pin_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match fs::remove_file(self.exchange_pin_path(pin_id)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(StorageError::Io(error)),
+        }
+    }
+
+    /// Returns the number of active (non-expired) exchange pack pin leases at `now`.
+    #[must_use]
+    pub fn active_exchange_pin_count(&self, now: SystemTime) -> usize {
+        let now_ms = now
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let Ok(entries) = fs::read_dir(self.exchange_pins_dir()) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .filter_map(|entry| fs::read(entry.path()).ok())
+            .filter_map(|raw| serde_json::from_slice::<ExchangePinLease>(&raw).ok())
+            .filter(|lease| lease.expires_unix_ms.is_none_or(|exp| exp > now_ms))
+            .count()
+    }
+
+    /// Sweeps expired exchange pack pin leases at `now` so `gc()` reclaims
+    /// unreferenced `Ephemeral` pack blobs cleanly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Io`] on unexpected filesystem errors.
+    pub fn sweep_expired_exchange_pins(&self, now: SystemTime) -> Result<usize, StorageError> {
+        let _pin_guard = self
+            .pin_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = self.exchange_pins_dir();
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(StorageError::Io(error)),
+        };
+        let now_ms = now
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let mut swept = 0_usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(raw) = fs::read(&path) else {
+                continue;
+            };
+            let Ok(lease) = serde_json::from_slice::<ExchangePinLease>(&raw) else {
+                let _ = fs::remove_file(&path);
+                swept += 1;
+                continue;
+            };
+            if lease.expires_unix_ms.is_some_and(|exp| exp <= now_ms) {
+                let _ = fs::remove_file(&path);
+                swept += 1;
+            }
+        }
+        Ok(swept)
+    }
+
+    fn load_active_exchange_pin_digests(&self, now: SystemTime) -> BTreeSet<Digest> {
+        let now_ms = now
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let mut pinned = BTreeSet::new();
+        let Ok(entries) = fs::read_dir(self.exchange_pins_dir()) else {
+            return pinned;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(raw) = fs::read(&path)
+                && let Ok(lease) = serde_json::from_slice::<ExchangePinLease>(&raw)
+                && lease.expires_unix_ms.is_none_or(|exp| exp > now_ms)
+            {
+                pinned.extend(lease.digests);
+            }
+        }
+        pinned
+    }
+
     /// Removes a manifest while retaining blobs referenced elsewhere.
     ///
     /// # Errors
@@ -11397,11 +11602,12 @@ impl LayerStore {
         self.ensure_layout()?;
         let _guard = GcGuard::try_acquire(&self.gc_active, &self.root, self.config.gc_grace)?;
         let _ = self.sweep_expired_migration_pins(now)?;
+        let _ = self.sweep_expired_exchange_pins(now)?;
         self.rebuild_refs_unlocked()?;
         let refs: RefIndex =
             serde_json::from_slice(&fs::read(self.refs_path()).map_err(StorageError::Io)?)
                 .map_err(StorageError::Json)?;
-        let pinned = self.load_pinned_digests()?;
+        let pinned = self.load_pinned_digests_at(now)?;
         let template_protected = self
             .template_protected_digests
             .lock()
@@ -11513,6 +11719,7 @@ impl LayerStore {
                 live.insert(rootfs_index.chunk_index.chunked_blob.digest);
             }
         }
+        live.extend(self.load_active_exchange_pin_digests(SystemTime::now()));
         for blob in remote.list_blobs()? {
             report.scanned_blobs += 1;
             if live.contains(&blob.digest) {
@@ -11678,6 +11885,10 @@ impl LayerStore {
     }
 
     fn load_pinned_digests(&self) -> Result<BTreeSet<Digest>, StorageError> {
+        self.load_pinned_digests_at(SystemTime::now())
+    }
+
+    fn load_pinned_digests_at(&self, now: SystemTime) -> Result<BTreeSet<Digest>, StorageError> {
         let mut pinned = BTreeSet::new();
         for path in self.pin_paths()? {
             let bytes = match fs::read(&path) {
@@ -11701,10 +11912,10 @@ impl LayerStore {
                 pinned.extend(pending.blobs);
             }
         }
+        let now_ms = now
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         if let Ok(entries) = fs::read_dir(self.migration_pins_dir()) {
-            let now_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -11718,6 +11929,7 @@ impl LayerStore {
                 }
             }
         }
+        pinned.extend(self.load_active_exchange_pin_digests(now));
         Ok(pinned)
     }
 
@@ -12162,7 +12374,30 @@ pub fn scan_cached_affinity_keys(storage_root: &Path, max_entries: usize) -> Vec
         return Vec::new();
     }
 
-    let (mut cp_entries, manifest_base_digests) = scan_local_checkpoint_affinity(storage_root);
+    let (mut cp_entries, mut manifest_base_digests) = scan_local_checkpoint_affinity(storage_root);
+    // Include active pinned exchange pack blobs as priority CAS affinity keys
+    // so even small packs (< 1 MiB) are advertised via heartbeat `cached_artifacts`.
+    if let Ok(entries) = fs::read_dir(storage_root.join("exchange_pins")) {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(raw) = fs::read(&path)
+                && let Ok(lease) = serde_json::from_slice::<ExchangePinLease>(&raw)
+                && lease.expires_unix_ms.is_none_or(|exp| exp > now_ms)
+            {
+                for digest in lease.digests {
+                    if object_exists_under(storage_root, &digest) {
+                        manifest_base_digests.insert(digest.0);
+                    }
+                }
+            }
+        }
+    }
     let mut cas_entries = scan_local_cas_affinity(storage_root, &manifest_base_digests);
 
     cp_entries.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));

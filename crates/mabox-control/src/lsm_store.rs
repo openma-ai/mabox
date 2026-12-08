@@ -298,6 +298,7 @@ struct FjallDriver {
     ks_api_keys: Keyspace,
     ks_releases: Keyspace,
     ks_rollouts: Keyspace,
+    ks_exchanges: Keyspace,
     sync_tx: Option<UnboundedSender<Arc<SyncWaiter>>>,
     sync_thread: Option<JoinHandle<()>>,
 }
@@ -794,6 +795,53 @@ impl PersistenceBatchInner<'_> {
             }
         }
     }
+
+    fn put_exchange(&mut self, record: &crate::ExchangeRecord) -> Result<(), StoreError> {
+        match self {
+            Self::Fjall { driver, batch } => {
+                let key = exchange_storage_key(&record.tenant, &record.exchange_id);
+                batch.insert(&driver.ks_exchanges, key, encode_lsm_record(record)?);
+                Ok(())
+            }
+            Self::Sqlite { ops } => {
+                let payload_json =
+                    serde_json::to_string(record).map_err(StoreError::Serialization)?;
+                ops.push(SqliteOp::PutExchange {
+                    tenant: record.tenant.clone(),
+                    exchange_id: record.exchange_id.clone(),
+                    pool: record.pool.clone(),
+                    updated_unix_ms: record.updated_at_unix_ms,
+                    payload_json,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    fn remove_exchange(&mut self, tenant: &str, exchange_id: &str) {
+        match self {
+            Self::Fjall { driver, batch } => {
+                batch.remove(
+                    &driver.ks_exchanges,
+                    exchange_storage_key(tenant, exchange_id),
+                );
+            }
+            Self::Sqlite { ops } => {
+                ops.push(SqliteOp::DeleteExchange {
+                    tenant: tenant.to_owned(),
+                    exchange_id: exchange_id.to_owned(),
+                });
+            }
+        }
+    }
+}
+
+fn exchange_storage_key(tenant: &str, exchange_id: &str) -> Vec<u8> {
+    let mut key = Vec::with_capacity(tenant.len() + exchange_id.len() + 1);
+    key.extend_from_slice(tenant.as_bytes());
+    key.push(0);
+    key.extend_from_slice(exchange_id.as_bytes());
+    key
 }
 
 struct LsmBackend {
@@ -821,6 +869,7 @@ struct LsmBackend {
     releases: LockFreeMap<String, Arc<crate::ReleaseManifest>>,
     rollouts: LockFreeMap<String, Arc<crate::RolloutRecord>>,
     active_pool_rollouts: LockFreeMap<String, String>,
+    exchanges: LockFreeMap<(String, String), Arc<crate::ExchangeRecord>>,
     external_audit_sink: LockFreeMap<u8, Arc<dyn crate::AuditStore>>,
 }
 
@@ -1112,6 +1161,9 @@ impl LsmStore {
         let ks_rollouts = db
             .keyspace("rollouts", KeyspaceCreateOptions::default)
             .map_err(lsm_err)?;
+        let ks_exchanges = db
+            .keyspace("exchanges", KeyspaceCreateOptions::default)
+            .map_err(lsm_err)?;
 
         let meta: LsmMeta = match ks_meta.get(META_KEY).map_err(lsm_err)? {
             Some(bytes) => decode_lsm_record(&bytes)?,
@@ -1343,6 +1395,20 @@ impl LsmStore {
             }
         }
 
+        let exchanges: LockFreeMap<(String, String), Arc<crate::ExchangeRecord>> =
+            LockFreeMap::new();
+        {
+            let ex_g = exchanges.pin();
+            for entry in ks_exchanges.iter() {
+                let (_key, val) = entry.into_inner().map_err(lsm_err)?;
+                let record: crate::ExchangeRecord = decode_lsm_record(&val)?;
+                ex_g.insert(
+                    (record.tenant.clone(), record.exchange_id.clone()),
+                    Arc::new(record),
+                );
+            }
+        }
+
         Ok(Self {
             inner: Arc::new(LsmBackend {
                 path,
@@ -1362,6 +1428,7 @@ impl LsmStore {
                     ks_api_keys,
                     ks_releases,
                     ks_rollouts,
+                    ks_exchanges,
                     sync_tx,
                     sync_thread,
                 })),
@@ -1386,6 +1453,7 @@ impl LsmStore {
                 releases,
                 rollouts,
                 active_pool_rollouts,
+                exchanges,
                 external_audit_sink: LockFreeMap::new(),
             }),
         })
@@ -1465,6 +1533,17 @@ impl LsmStore {
                     );
                 }
                 ro_g.insert(record.rollout_id.clone(), Arc::new(record));
+            }
+        }
+        let exchanges: LockFreeMap<(String, String), Arc<crate::ExchangeRecord>> =
+            LockFreeMap::new();
+        {
+            let ex_g = exchanges.pin();
+            for record in loaded.exchanges {
+                ex_g.insert(
+                    (record.tenant.clone(), record.exchange_id.clone()),
+                    Arc::new(record),
+                );
             }
         }
 
@@ -1576,6 +1655,7 @@ impl LsmStore {
                 releases,
                 rollouts,
                 active_pool_rollouts,
+                exchanges,
                 external_audit_sink: LockFreeMap::new(),
             }),
         })
@@ -1792,6 +1872,19 @@ impl LsmStore {
                 .then_with(|| a.rollout_id.cmp(&b.rollout_id))
         });
 
+        let mut exchanges: Vec<crate::ExchangeRecord> = self
+            .inner
+            .exchanges
+            .pin()
+            .values()
+            .map(|entry| entry.as_ref().clone())
+            .collect();
+        exchanges.sort_by(|a, b| {
+            b.updated_at_unix_ms
+                .cmp(&a.updated_at_unix_ms)
+                .then_with(|| a.exchange_id.cmp(&b.exchange_id))
+        });
+
         Ok(ControlState {
             version: if version == 0 { STATE_VERSION } else { version },
             store_revision: self.inner.store_revision.load(Ordering::Acquire),
@@ -1811,6 +1904,7 @@ impl LsmStore {
             services: Vec::new(),
             service_revisions: Vec::new(),
             service_replicas: Vec::new(),
+            exchanges,
             next_sequence: self.inner.next_sequence.load(Ordering::Acquire),
         })
     }
@@ -6385,6 +6479,22 @@ impl LsmStore {
             }
         }
 
+        let ex_g = self.inner.exchanges.pin();
+        let existing_exchanges: Vec<(String, String)> = ex_g.keys().cloned().collect();
+        let mut next_exchanges = HashSet::with_capacity(state.exchanges.len());
+        for ex in &state.exchanges {
+            let key = (ex.tenant.clone(), ex.exchange_id.clone());
+            next_exchanges.insert(key.clone());
+            batch.put_exchange(ex)?;
+            ex_g.insert(key, Arc::new(ex.clone()));
+        }
+        for stale in existing_exchanges {
+            if !next_exchanges.contains(&stale) {
+                batch.remove_exchange(&stale.0, &stale.1);
+                ex_g.remove(&stale);
+            }
+        }
+
         let max_len = [
             state.sandboxes.len(),
             state.operations.len(),
@@ -7480,6 +7590,298 @@ impl LsmStore {
         }
         self.inner.cache_audit_event(audit_order, audit);
         Ok(rollout.clone())
+    }
+
+    /// Creates (or idempotently replays) a tenant-scoped artifact exchange.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation failure, idempotency conflict, or commit error.
+    pub fn create_exchange(
+        &self,
+        request: &crate::CreateExchangeRequest,
+    ) -> Result<crate::ExchangeRecord, ControlError> {
+        let key = (
+            request.tenant.trim().to_owned(),
+            request.exchange_id.clone(),
+        );
+        let ex_g = self.inner.exchanges.pin();
+        let mut abort_err: Option<ControlError> = None;
+        let mut created_new = false;
+        let mut replay_rec: Option<crate::ExchangeRecord> = None;
+        let outcome = ex_g.compute(key.clone(), |entry| {
+            let existing = entry.map(|(_, cur)| cur.as_ref());
+            match crate::apply_create_exchange(existing, request) {
+                Ok((record, is_new)) => {
+                    if is_new {
+                        created_new = true;
+                        Operation::Insert(Arc::new(record))
+                    } else {
+                        replay_rec = Some(record);
+                        Operation::Abort(())
+                    }
+                }
+                Err(err) => {
+                    abort_err = Some(err);
+                    Operation::Abort(())
+                }
+            }
+        });
+        if let Some(err) = abort_err {
+            return Err(err);
+        }
+        if !created_new && let Some(rec) = replay_rec {
+            return Ok(rec);
+        }
+        let (prev_opt, next_arc) = match outcome {
+            Compute::Inserted(_, new) => (None, Arc::clone(new)),
+            Compute::Updated {
+                old: (_, prev),
+                new: (_, new),
+            } => (Some(Arc::clone(prev)), Arc::clone(new)),
+            _ => {
+                return Err(ControlError::InvalidSpec(
+                    "exchange create state transition failed".into(),
+                ));
+            }
+        };
+        let mut batch = self.inner.new_batch();
+        let persist_result = (|| -> Result<(), StoreError> {
+            batch.put_exchange(next_arc.as_ref())?;
+            self.inner.commit_batch_with_meta(batch)
+        })();
+        if let Err(err) = persist_result {
+            let _ = ex_g.compute(key, |entry| {
+                if entry.is_some_and(|(_, cur)| Arc::ptr_eq(cur, &next_arc)) {
+                    match &prev_opt {
+                        Some(prev) => Operation::Insert(Arc::clone(prev)),
+                        None => Operation::Remove,
+                    }
+                } else {
+                    Operation::Abort(())
+                }
+            });
+            return Err(ControlError::Store(err));
+        }
+        Ok(next_arc.as_ref().clone())
+    }
+
+    /// Looks up one exchange record by `(tenant, exchange_id)`.
+    #[must_use]
+    pub fn get_exchange(&self, tenant: &str, exchange_id: &str) -> Option<crate::ExchangeRecord> {
+        self.inner
+            .exchanges
+            .pin()
+            .get(&(tenant.to_owned(), exchange_id.to_owned()))
+            .map(|r| r.as_ref().clone())
+    }
+
+    /// Lists exchange records, optionally filtered by `tenant`, newest updated first.
+    #[must_use]
+    pub fn list_exchanges(&self, tenant: Option<&str>) -> Vec<crate::ExchangeRecord> {
+        let mut out: Vec<crate::ExchangeRecord> = self
+            .inner
+            .exchanges
+            .pin()
+            .values()
+            .filter(|r| tenant.is_none_or(|t| r.tenant == t))
+            .map(|r| r.as_ref().clone())
+            .collect();
+        out.sort_by(|a, b| {
+            b.updated_at_unix_ms
+                .cmp(&a.updated_at_unix_ms)
+                .then_with(|| a.exchange_id.cmp(&b.exchange_id))
+        });
+        out
+    }
+
+    /// Registers one sealed CAS Pack Blob on `(request.tenant, request.exchange_id)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing/expired exchange, stale fence, or conflict.
+    pub fn seal_exchange_pack(
+        &self,
+        request: &crate::SealPackRequest,
+    ) -> Result<crate::ExchangeRecord, ControlError> {
+        let key = (request.tenant.clone(), request.exchange_id.clone());
+        let ex_g = self.inner.exchanges.pin();
+        let mut abort_err: Option<ControlError> = None;
+        let mut replay_rec: Option<crate::ExchangeRecord> = None;
+        let outcome = ex_g.compute(key.clone(), |entry| {
+            let Some((_, existing)) = entry else {
+                abort_err = Some(ControlError::ExchangeNotFound {
+                    tenant: request.tenant.clone(),
+                    exchange_id: request.exchange_id.clone(),
+                });
+                return Operation::Abort(());
+            };
+            match crate::apply_seal_pack(existing.as_ref(), request) {
+                Ok((updated, true)) => Operation::Insert(Arc::new(updated)),
+                Ok((existing_copy, false)) => {
+                    replay_rec = Some(existing_copy);
+                    Operation::Abort(())
+                }
+                Err(err) => {
+                    abort_err = Some(err);
+                    Operation::Abort(())
+                }
+            }
+        });
+        if let Some(err) = abort_err {
+            return Err(err);
+        }
+        if let Some(rec) = replay_rec {
+            return Ok(rec);
+        }
+        let Compute::Updated {
+            old: (_, prev),
+            new: (_, updated),
+        } = outcome
+        else {
+            return Err(ControlError::ExchangeNotFound {
+                tenant: request.tenant.clone(),
+                exchange_id: request.exchange_id.clone(),
+            });
+        };
+        let prev_arc = Arc::clone(prev);
+        let updated_arc = Arc::clone(updated);
+        let mut batch = self.inner.new_batch();
+        let persist_result = (|| -> Result<(), StoreError> {
+            batch.put_exchange(updated_arc.as_ref())?;
+            self.inner.commit_batch_with_meta(batch)
+        })();
+        if let Err(err) = persist_result {
+            let _ = ex_g.compute(key, |entry| {
+                if entry.is_some_and(|(_, cur)| Arc::ptr_eq(cur, &updated_arc)) {
+                    Operation::Insert(Arc::clone(&prev_arc))
+                } else {
+                    Operation::Abort(())
+                }
+            });
+            return Err(ControlError::Store(err));
+        }
+        Ok(updated_arc.as_ref().clone())
+    }
+
+    /// Commits a fenced exchange barrier (optionally registering `final_pack`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing/expired exchange, stale fence, or conflict.
+    pub fn commit_exchange_barrier(
+        &self,
+        request: &crate::CommitBarrierRequest,
+    ) -> Result<crate::ExchangeRecord, ControlError> {
+        let key = (request.tenant.clone(), request.exchange_id.clone());
+        let ex_g = self.inner.exchanges.pin();
+        let mut abort_err: Option<ControlError> = None;
+        let mut replay_rec: Option<crate::ExchangeRecord> = None;
+        let outcome = ex_g.compute(key.clone(), |entry| {
+            let Some((_, existing)) = entry else {
+                abort_err = Some(ControlError::ExchangeNotFound {
+                    tenant: request.tenant.clone(),
+                    exchange_id: request.exchange_id.clone(),
+                });
+                return Operation::Abort(());
+            };
+            match crate::apply_commit_barrier(existing.as_ref(), request) {
+                Ok((updated, true)) => Operation::Insert(Arc::new(updated)),
+                Ok((existing_copy, false)) => {
+                    replay_rec = Some(existing_copy);
+                    Operation::Abort(())
+                }
+                Err(err) => {
+                    abort_err = Some(err);
+                    Operation::Abort(())
+                }
+            }
+        });
+        if let Some(err) = abort_err {
+            return Err(err);
+        }
+        if let Some(rec) = replay_rec {
+            return Ok(rec);
+        }
+        let Compute::Updated {
+            old: (_, prev),
+            new: (_, updated),
+        } = outcome
+        else {
+            return Err(ControlError::ExchangeNotFound {
+                tenant: request.tenant.clone(),
+                exchange_id: request.exchange_id.clone(),
+            });
+        };
+        let prev_arc = Arc::clone(prev);
+        let updated_arc = Arc::clone(updated);
+        let mut batch = self.inner.new_batch();
+        let persist_result = (|| -> Result<(), StoreError> {
+            batch.put_exchange(updated_arc.as_ref())?;
+            self.inner.commit_batch_with_meta(batch)
+        })();
+        if let Err(err) = persist_result {
+            let _ = ex_g.compute(key, |entry| {
+                if entry.is_some_and(|(_, cur)| Arc::ptr_eq(cur, &updated_arc)) {
+                    Operation::Insert(Arc::clone(&prev_arc))
+                } else {
+                    Operation::Abort(())
+                }
+            });
+            return Err(ControlError::Store(err));
+        }
+        Ok(updated_arc.as_ref().clone())
+    }
+
+    /// Queries item and partition ranges for an active exchange, attaching live
+    /// intra-cluster `peer_hints` from node heartbeats.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::NotFound`] if the exchange is missing or expired.
+    pub fn list_exchange_ranges(
+        &self,
+        query: &crate::ExchangeRangeQuery,
+    ) -> Result<crate::ExchangeRangesResponse, ControlError> {
+        let Some(exchange) = self.get_exchange(&query.tenant, &query.exchange_id) else {
+            return Err(ControlError::ExchangeNotFound {
+                tenant: query.tenant.clone(),
+                exchange_id: query.exchange_id.clone(),
+            });
+        };
+        let nodes: Vec<PersistedNode> = self
+            .inner
+            .nodes
+            .pin()
+            .values()
+            .map(|ordered| ordered.item.clone())
+            .collect();
+        crate::build_exchange_ranges_response(&exchange, &nodes, query)
+    }
+
+    /// Drops an exchange by `(tenant, exchange_id)` and returns the removed record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on persistence commit error.
+    pub fn drop_exchange(
+        &self,
+        tenant: &str,
+        exchange_id: &str,
+        _now_unix_ms: u64,
+    ) -> Result<Option<crate::ExchangeRecord>, ControlError> {
+        let key = (tenant.to_owned(), exchange_id.to_owned());
+        let ex_g = self.inner.exchanges.pin();
+        let Some(removed) = ex_g.remove(&key).cloned() else {
+            return Ok(None);
+        };
+        let mut batch = self.inner.new_batch();
+        batch.remove_exchange(tenant, exchange_id);
+        if let Err(err) = self.inner.commit_batch_with_meta(batch) {
+            ex_g.insert(key, removed);
+            return Err(ControlError::Store(err));
+        }
+        Ok(Some(removed.as_ref().clone()))
     }
 }
 

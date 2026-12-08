@@ -29,6 +29,7 @@ pub mod audit_store;
 pub mod auth;
 pub mod autoscaler;
 pub mod checkpoints;
+pub mod exchanges;
 pub mod harness;
 pub mod http_client;
 pub mod http_server;
@@ -65,6 +66,14 @@ pub use checkpoints::{
     CheckpointRemoteState, CheckpointStatus, NodeCheckpointDeleteDispatch,
     check_checkpoint_delete_safety, check_checkpoint_delete_safety_for_tenant,
     resolve_checkpoint_remote_state, resolve_sandbox_checkpoint_in_state, validate_checkpoint_id,
+};
+pub use exchanges::{
+    CommitBarrierRequest, CreateExchangeRequest, DEFAULT_EXCHANGE_POOL, ExchangeDurabilityMode,
+    ExchangePackItem, ExchangePackPartition, ExchangePackRecord, ExchangePartitionRangeEntry,
+    ExchangePartitionScheme, ExchangeRangeEntry, ExchangeRangeQuery, ExchangeRangesResponse,
+    ExchangeRecord, SealPackRequest, active_exchange_pack_digests, apply_commit_barrier,
+    apply_create_exchange, apply_seal_pack, build_exchange_ranges_response, normalize_hex_sha256,
+    resolve_pack_peer_hints, validate_exchange_id, validate_pack_or_barrier_id,
 };
 pub use harness::{
     DEFAULT_HARNESS_BIN_REL_PATH, DEFAULT_HARNESS_MOUNT_PATH, HarnessCatalog, HarnessManifest,
@@ -5306,6 +5315,8 @@ pub struct ControlState {
     pub service_revisions: Vec<ServiceRevision>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub service_replicas: Vec<ServiceReplica>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exchanges: Vec<ExchangeRecord>,
     next_sequence: u64,
 }
 
@@ -9264,6 +9275,10 @@ pub enum ControlError {
     InvalidSpec(String),
     AlreadyExists(SandboxKey),
     NotFound(SandboxKey),
+    ExchangeNotFound {
+        tenant: String,
+        exchange_id: String,
+    },
     NodeNotFound(NodeId),
     IdempotencyConflict,
     RevisionConflict {
@@ -9293,6 +9308,10 @@ impl fmt::Display for ControlError {
             }
             Self::AlreadyExists(key) => write!(formatter, "sandbox {} already exists", key.sandbox),
             Self::NotFound(key) => write!(formatter, "sandbox {} was not found", key.sandbox),
+            Self::ExchangeNotFound {
+                tenant,
+                exchange_id,
+            } => write!(formatter, "exchange {tenant}/{exchange_id} was not found"),
             Self::NodeNotFound(node) => write!(formatter, "node {node} was not found"),
             Self::IdempotencyConflict => {
                 formatter.write_str("idempotency key was reused with different input")
@@ -13174,6 +13193,199 @@ impl<S: ControlStore> ControlPlane<S> {
             Ok(())
         })?;
         Ok(rollout.clone())
+    }
+
+    /// Creates (or idempotently replays) a tenant-scoped artifact exchange.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation failure, idempotency conflict, or store failure.
+    pub fn create_exchange(
+        &mut self,
+        request: &CreateExchangeRequest,
+    ) -> Result<ExchangeRecord, ControlError> {
+        let mut out: Option<ExchangeRecord> = None;
+        self.mutate(|state| {
+            let existing = state
+                .exchanges
+                .iter()
+                .find(|ex| ex.tenant == request.tenant && ex.exchange_id == request.exchange_id);
+            let (record, created_new) = apply_create_exchange(existing, request)?;
+            if created_new {
+                if let Some(slot) = state
+                    .exchanges
+                    .iter_mut()
+                    .find(|ex| ex.tenant == record.tenant && ex.exchange_id == record.exchange_id)
+                {
+                    *slot = record.clone();
+                } else {
+                    state.exchanges.push(record.clone());
+                }
+            }
+            out = Some(record);
+            Ok(())
+        })?;
+        out.ok_or_else(|| ControlError::InvalidSpec("exchange create produced no record".into()))
+    }
+
+    /// Fetches one tenant-scoped exchange by `(tenant, exchange_id)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if state cannot be loaded.
+    pub fn get_exchange(
+        &self,
+        tenant: &str,
+        exchange_id: &str,
+    ) -> Result<Option<ExchangeRecord>, ControlError> {
+        let state = self.state()?;
+        Ok(state
+            .exchanges
+            .into_iter()
+            .find(|ex| ex.tenant == tenant && ex.exchange_id == exchange_id))
+    }
+
+    /// Lists exchanges, optionally filtered by `tenant`, newest updated first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if state cannot be loaded.
+    pub fn list_exchanges(
+        &self,
+        tenant: Option<&str>,
+    ) -> Result<Vec<ExchangeRecord>, ControlError> {
+        let mut out: Vec<ExchangeRecord> = self
+            .state()?
+            .exchanges
+            .into_iter()
+            .filter(|ex| tenant.is_none_or(|t| ex.tenant == t))
+            .collect();
+        out.sort_by(|a, b| {
+            b.updated_at_unix_ms
+                .cmp(&a.updated_at_unix_ms)
+                .then_with(|| a.exchange_id.cmp(&b.exchange_id))
+        });
+        Ok(out)
+    }
+
+    /// Registers one sealed CAS Pack Blob on `(req.tenant, req.exchange_id)` with
+    /// idempotency and monotonic `writer_fence` enforcement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing/expired exchange, stale fence,
+    /// idempotency conflict, or invalid pack range metadata.
+    pub fn seal_exchange_pack(
+        &mut self,
+        request: &SealPackRequest,
+    ) -> Result<ExchangeRecord, ControlError> {
+        let mut out: Option<ExchangeRecord> = None;
+        self.mutate(|state| {
+            let Some(slot) = state
+                .exchanges
+                .iter_mut()
+                .find(|ex| ex.tenant == request.tenant && ex.exchange_id == request.exchange_id)
+            else {
+                return Err(ControlError::ExchangeNotFound {
+                    tenant: request.tenant.clone(),
+                    exchange_id: request.exchange_id.clone(),
+                });
+            };
+            let (updated, mutated) = apply_seal_pack(slot, request)?;
+            if mutated {
+                *slot = updated.clone();
+            }
+            out = Some(updated);
+            Ok(())
+        })?;
+        out.ok_or_else(|| ControlError::ExchangeNotFound {
+            tenant: request.tenant.clone(),
+            exchange_id: request.exchange_id.clone(),
+        })
+    }
+
+    /// Commits a fenced exchange barrier (optionally registering `final_pack`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing/expired exchange, stale fence,
+    /// idempotency conflict, or invalid pack metadata.
+    pub fn commit_exchange_barrier(
+        &mut self,
+        request: &CommitBarrierRequest,
+    ) -> Result<ExchangeRecord, ControlError> {
+        let mut out: Option<ExchangeRecord> = None;
+        self.mutate(|state| {
+            let Some(slot) = state
+                .exchanges
+                .iter_mut()
+                .find(|ex| ex.tenant == request.tenant && ex.exchange_id == request.exchange_id)
+            else {
+                return Err(ControlError::ExchangeNotFound {
+                    tenant: request.tenant.clone(),
+                    exchange_id: request.exchange_id.clone(),
+                });
+            };
+            let (updated, mutated) = apply_commit_barrier(slot, request)?;
+            if mutated {
+                *slot = updated.clone();
+            }
+            out = Some(updated);
+            Ok(())
+        })?;
+        out.ok_or_else(|| ControlError::ExchangeNotFound {
+            tenant: request.tenant.clone(),
+            exchange_id: request.exchange_id.clone(),
+        })
+    }
+
+    /// Queries item and partition ranges for an active exchange, attaching live
+    /// intra-cluster `peer_hints` from healthy worker heartbeats.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::ExchangeNotFound`] if the exchange is missing or expired.
+    pub fn list_exchange_ranges(
+        &self,
+        query: &ExchangeRangeQuery,
+    ) -> Result<ExchangeRangesResponse, ControlError> {
+        let state = self.state()?;
+        let Some(exchange) = state
+            .exchanges
+            .iter()
+            .find(|ex| ex.tenant == query.tenant && ex.exchange_id == query.exchange_id)
+        else {
+            return Err(ControlError::ExchangeNotFound {
+                tenant: query.tenant.clone(),
+                exchange_id: query.exchange_id.clone(),
+            });
+        };
+        build_exchange_ranges_response(exchange, &state.nodes, query)
+    }
+
+    /// Drops `(tenant, exchange_id)` and returns the removed record when present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on store failure.
+    pub fn drop_exchange(
+        &mut self,
+        tenant: &str,
+        exchange_id: &str,
+        _now_unix_ms: u64,
+    ) -> Result<Option<ExchangeRecord>, ControlError> {
+        let mut removed: Option<ExchangeRecord> = None;
+        self.mutate(|state| {
+            if let Some(pos) = state
+                .exchanges
+                .iter()
+                .position(|ex| ex.tenant == tenant && ex.exchange_id == exchange_id)
+            {
+                removed = Some(state.exchanges.remove(pos));
+            }
+            Ok(())
+        })?;
+        Ok(removed)
     }
 
     /// Marks an unassigned `Creating` sandbox as durably queued for automatic

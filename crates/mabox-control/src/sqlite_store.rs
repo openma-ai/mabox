@@ -384,6 +384,17 @@ pub(crate) enum SqliteOp {
     DeleteRollout {
         rollout_id: String,
     },
+    PutExchange {
+        tenant: String,
+        exchange_id: String,
+        pool: String,
+        updated_unix_ms: u64,
+        payload_json: String,
+    },
+    DeleteExchange {
+        tenant: String,
+        exchange_id: String,
+    },
 }
 
 struct CommitWaiter {
@@ -463,6 +474,7 @@ pub(crate) struct LoadedSqliteState {
     pub api_keys: Vec<ApiKeyRecord>,
     pub releases: Vec<crate::ReleaseManifest>,
     pub rollouts: Vec<crate::RolloutRecord>,
+    pub exchanges: Vec<crate::ExchangeRecord>,
 }
 
 pub(crate) struct SqliteDriver {
@@ -864,6 +876,21 @@ fn load_initial_state(conn: &Connection) -> Result<LoadedSqliteState, StoreError
         items
     };
 
+    let exchanges = {
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM mabox_exchanges ORDER BY updated_unix_ms DESC, exchange_id ASC")
+            .map_err(sqlite_err)?;
+        let mut rows = stmt.query([]).map_err(sqlite_err)?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next().map_err(sqlite_err)? {
+            let payload: String = row.get(0).map_err(sqlite_err)?;
+            let record: crate::ExchangeRecord =
+                serde_json::from_str(&payload).map_err(StoreError::Serialization)?;
+            items.push(record);
+        }
+        items
+    };
+
     Ok(LoadedSqliteState {
         meta,
         sandboxes,
@@ -879,6 +906,7 @@ fn load_initial_state(conn: &Connection) -> Result<LoadedSqliteState, StoreError
         api_keys,
         releases,
         rollouts,
+        exchanges,
     })
 }
 
@@ -909,6 +937,8 @@ struct PreparedStatements<'conn> {
     del_release: rusqlite::Statement<'conn>,
     put_rollout: rusqlite::Statement<'conn>,
     del_rollout: rusqlite::Statement<'conn>,
+    put_exchange: rusqlite::Statement<'conn>,
+    del_exchange: rusqlite::Statement<'conn>,
 }
 
 impl<'conn> PreparedStatements<'conn> {
@@ -1068,6 +1098,16 @@ impl<'conn> PreparedStatements<'conn> {
                    payload_json = excluded.payload_json",
             )?,
             del_rollout: conn.prepare("DELETE FROM mabox_rollouts WHERE rollout_id = ?1")?,
+            put_exchange: conn.prepare(
+                "INSERT INTO mabox_exchanges (tenant, exchange_id, pool, updated_unix_ms, payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(tenant, exchange_id) DO UPDATE SET
+                   pool = excluded.pool,
+                   updated_unix_ms = excluded.updated_unix_ms,
+                   payload_json = excluded.payload_json",
+            )?,
+            del_exchange: conn
+                .prepare("DELETE FROM mabox_exchanges WHERE tenant = ?1 AND exchange_id = ?2")?,
         })
     }
 
@@ -1322,6 +1362,27 @@ impl<'conn> PreparedStatements<'conn> {
             }
             SqliteOp::DeleteRollout { rollout_id } => {
                 self.del_rollout.execute(params![rollout_id])?;
+            }
+            SqliteOp::PutExchange {
+                tenant,
+                exchange_id,
+                pool,
+                updated_unix_ms,
+                payload_json,
+            } => {
+                self.put_exchange.execute(params![
+                    tenant,
+                    exchange_id,
+                    pool,
+                    u64_to_sql(*updated_unix_ms),
+                    payload_json
+                ])?;
+            }
+            SqliteOp::DeleteExchange {
+                tenant,
+                exchange_id,
+            } => {
+                self.del_exchange.execute(params![tenant, exchange_id])?;
             }
         }
         Ok(())
@@ -2026,6 +2087,80 @@ impl SqliteStore {
         rollout: &crate::RolloutRecord,
     ) -> Result<crate::RolloutRecord, ControlError> {
         self.inner.update_rollout(rollout)
+    }
+
+    /// Creates (or idempotently replays) a tenant-scoped artifact exchange in SQLite.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on invalid spec, idempotency conflict, or SQLite failure.
+    pub fn create_exchange(
+        &self,
+        request: &crate::CreateExchangeRequest,
+    ) -> Result<crate::ExchangeRecord, ControlError> {
+        self.inner.create_exchange(request)
+    }
+
+    /// Fetches one exchange by `(tenant, exchange_id)`.
+    #[must_use]
+    pub fn get_exchange(&self, tenant: &str, exchange_id: &str) -> Option<crate::ExchangeRecord> {
+        self.inner.get_exchange(tenant, exchange_id)
+    }
+
+    /// Lists exchanges, optionally filtered by `tenant`.
+    #[must_use]
+    pub fn list_exchanges(&self, tenant: Option<&str>) -> Vec<crate::ExchangeRecord> {
+        self.inner.list_exchanges(tenant)
+    }
+
+    /// Registers a sealed CAS pack blob on an active exchange in SQLite.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing/expired exchange, stale fence, or conflict.
+    pub fn seal_exchange_pack(
+        &self,
+        request: &crate::SealPackRequest,
+    ) -> Result<crate::ExchangeRecord, ControlError> {
+        self.inner.seal_exchange_pack(request)
+    }
+
+    /// Commits a fenced exchange barrier in SQLite.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing/expired exchange, stale fence, or conflict.
+    pub fn commit_exchange_barrier(
+        &self,
+        request: &crate::CommitBarrierRequest,
+    ) -> Result<crate::ExchangeRecord, ControlError> {
+        self.inner.commit_exchange_barrier(request)
+    }
+
+    /// Queries item and partition ranges with live `peer_hints` from SQLite node heartbeats.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::NotFound`] when missing or expired.
+    pub fn list_exchange_ranges(
+        &self,
+        query: &crate::ExchangeRangeQuery,
+    ) -> Result<crate::ExchangeRangesResponse, ControlError> {
+        self.inner.list_exchange_ranges(query)
+    }
+
+    /// Drops an exchange by `(tenant, exchange_id)` in SQLite.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on SQLite commit failure.
+    pub fn drop_exchange(
+        &self,
+        tenant: &str,
+        exchange_id: &str,
+        now_unix_ms: u64,
+    ) -> Result<Option<crate::ExchangeRecord>, ControlError> {
+        self.inner.drop_exchange(tenant, exchange_id, now_unix_ms)
     }
 
     /// Creates a new scoped API key record (hash-only) in SQLite.

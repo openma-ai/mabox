@@ -161,6 +161,8 @@ struct PollView<'a> {
     data_rpcs: Vec<NodeDataRpcDispatch>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     artifact_prewarms: Vec<crate::NodeArtifactPrewarmDispatch>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    cache_nodes: Vec<crate::CacheNodeInfo>,
 }
 
 /// Typed result of an in-process node poll (`ControlServer::poll_node_all_typed`).
@@ -173,6 +175,7 @@ pub struct TypedPollOutcome {
     pub exec_signals: Vec<NodeExecSignalDispatch>,
     pub data_rpcs: Vec<NodeDataRpcDispatch>,
     pub artifact_prewarms: Vec<crate::NodeArtifactPrewarmDispatch>,
+    pub cache_nodes: Vec<crate::CacheNodeInfo>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -983,6 +986,10 @@ struct NodePollRequest {
     #[serde(default)]
     pool: String,
     #[serde(default)]
+    availability_zone: Option<String>,
+    #[serde(default)]
+    role: crate::NodeRole,
+    #[serde(default)]
     active_ingress_sandboxes: Vec<String>,
     #[serde(default)]
     recent_activity_sandboxes: Vec<String>,
@@ -1026,8 +1033,9 @@ struct NodePollRequest {
 
 impl NodePollRequest {
     fn metrics(&self) -> NodeHeartbeatMetrics {
+        let is_cache_only = self.role.is_cache_only();
         NodeHeartbeatMetrics {
-            capacity_cpu: self.capacity_cpu,
+            capacity_cpu: if is_cache_only { 0 } else { self.capacity_cpu },
             capacity_memory_mib: self.capacity_memory_mib,
             physical_cpu: self.physical_cpu,
             physical_memory_mib: self.physical_memory_mib,
@@ -1035,9 +1043,15 @@ impl NodePollRequest {
             host_cpu_used_pct: self.host_cpu_used_pct,
             preempting: self.preempting,
             pool: crate::normalize_pool_id(&self.pool).to_owned(),
+            availability_zone: crate::normalize_availability_zone(self.availability_zone.clone()),
+            role: self.role,
             active_ingress_sandboxes: self.active_ingress_sandboxes.clone(),
             recent_activity_sandboxes: self.recent_activity_sandboxes.clone(),
-            cached_artifacts: crate::normalize_cached_artifacts(self.cached_artifacts.clone()),
+            cached_artifacts: if is_cache_only {
+                Vec::new()
+            } else {
+                crate::normalize_cached_artifacts(self.cached_artifacts.clone())
+            },
             peer_advertise_addr: crate::normalize_peer_advertise_addr(
                 self.peer_advertise_addr.clone(),
             ),
@@ -1047,8 +1061,12 @@ impl NodePollRequest {
             reattach_capable: self.reattach_capable,
             isolation_classes: self.isolation_classes.clone(),
             capabilities: self.capabilities.clone(),
-            capacity_cpu_millicores: self.capacity_cpu_millicores,
-            capacity_gpus: self.capacity_gpus,
+            capacity_cpu_millicores: if is_cache_only {
+                0
+            } else {
+                self.capacity_cpu_millicores
+            },
+            capacity_gpus: if is_cache_only { 0 } else { self.capacity_gpus },
             gpu_model: self.gpu_model.clone(),
             gpu_vram_mib: self.gpu_vram_mib,
             cuda_driver_version: self.cuda_driver_version.clone(),
@@ -1381,6 +1399,7 @@ struct ServerRuntime {
     direct_activity: LockFreeMap<String, Arc<std::sync::Mutex<HashSet<String>>>>,
     services: crate::ServiceRegistryHub,
     restore_outcomes: LockFreeMap<(String, String), crate::RestoreOutcome>,
+    cache_nodes_cache: LockFreeMap<(String, Option<String>), Vec<crate::CacheNodeInfo>>,
     metrics: Arc<ControlMetrics>,
 }
 
@@ -1419,6 +1438,7 @@ impl Default for ServerRuntime {
             direct_activity: LockFreeMap::new(),
             services: crate::ServiceRegistryHub::new(),
             restore_outcomes: LockFreeMap::new(),
+            cache_nodes_cache: LockFreeMap::new(),
             metrics: Arc::new(ControlMetrics::new()),
         }
     }
@@ -1607,6 +1627,47 @@ impl ServerRuntime {
         self.heartbeat_cache
             .pin()
             .insert(node_id.to_owned(), (now_unix_ms, metrics.clone()));
+    }
+
+    fn cached_availability_zone(&self, node_id: &str) -> Option<String> {
+        self.heartbeat_cache
+            .pin()
+            .get(node_id)
+            .and_then(|(_, metrics)| metrics.availability_zone.clone())
+    }
+
+    fn cache_healthy_cache_nodes(
+        &self,
+        pool: &str,
+        requester_az: Option<&str>,
+        nodes: &[crate::CacheNodeInfo],
+    ) {
+        self.cache_nodes_cache.pin().insert(
+            (pool.to_owned(), requester_az.map(ToOwned::to_owned)),
+            nodes.to_vec(),
+        );
+    }
+
+    fn cached_cache_nodes(
+        &self,
+        pool: &str,
+        requester_az: Option<&str>,
+        exclude_node_id: &str,
+    ) -> Vec<crate::CacheNodeInfo> {
+        self.cache_nodes_cache
+            .pin()
+            .get(&(pool.to_owned(), requester_az.map(ToOwned::to_owned)))
+            .map_or_default(|nodes| {
+                nodes
+                    .iter()
+                    .filter(|n| n.node_id != exclude_node_id)
+                    .cloned()
+                    .collect()
+            })
+    }
+
+    fn invalidate_cache_nodes_cache(&self) {
+        self.cache_nodes_cache.pin().clear();
     }
 
     fn node_notifier(&self, node_id: &str) -> Arc<Notify> {
@@ -2714,6 +2775,8 @@ pub struct TypedNodePoll {
     pub host_cpu_used_pct: u8,
     pub preempting: bool,
     pub pool: String,
+    pub availability_zone: Option<String>,
+    pub role: crate::NodeRole,
     pub active_ingress_sandboxes: Vec<String>,
     pub recent_activity_sandboxes: Vec<String>,
     pub cached_artifacts: Vec<String>,
@@ -3039,6 +3102,8 @@ impl ControlServer {
             host_cpu_used_pct: req.host_cpu_used_pct,
             preempting: req.preempting,
             pool: req.pool,
+            availability_zone: req.availability_zone,
+            role: req.role,
             active_ingress_sandboxes: req.active_ingress_sandboxes,
             recent_activity_sandboxes: req.recent_activity_sandboxes,
             cached_artifacts: req.cached_artifacts,
@@ -5067,7 +5132,8 @@ impl ControlServer {
                     | DataRpcResultPayload::MountRollback(_)
                     | DataRpcResultPayload::MountInvalidate(_)
                     | DataRpcResultPayload::MountAttach { .. }
-                    | DataRpcResultPayload::MountDetach { .. },
+                    | DataRpcResultPayload::MountDetach { .. }
+                    | DataRpcResultPayload::EgressProxyUpdated { .. },
                 )) => {
                     return HttpResponse::error(
                         502,
@@ -5306,6 +5372,236 @@ impl ControlServer {
                 )
             }
         }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn handle_sandbox_network_update_async(
+        &self,
+        method: &str,
+        sandbox_id: &str,
+        tail: &str,
+        query: Option<&str>,
+        body: &[u8],
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        #[derive(Deserialize)]
+        struct NetworkPatchBody {
+            #[serde(default)]
+            network: Option<NetworkPolicy>,
+            #[serde(default, deserialize_with = "deserialize_nullable_patch")]
+            upstream_proxy: NullablePatch<crate::UpstreamProxyPolicy>,
+            #[serde(default)]
+            drain_active: bool,
+        }
+
+        #[derive(Deserialize)]
+        struct UpstreamProxyPutBody {
+            #[serde(default)]
+            upstream_proxy: Option<crate::UpstreamProxyPolicy>,
+            #[serde(default)]
+            drain_active: bool,
+        }
+
+        #[derive(Serialize)]
+        struct NetworkPolicyUpdateResponse<'a> {
+            sandbox: RecordView<'a>,
+            live_reloaded: bool,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            upstream_route_id: Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            upstream_proxy_host: Option<String>,
+            drained_active: bool,
+        }
+
+        let tenant = match principal.resolve_tenant(parse_query_string(query, "tenant").as_deref())
+        {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        let sb_id = match SandboxId::new(sandbox_id.to_owned()) {
+            Ok(id) => id,
+            Err(err) => return HttpResponse::error(400, format!("invalid sandbox id: {err}")),
+        };
+        let key = match SandboxKey::new(tenant.clone(), sb_id) {
+            Ok(k) => k,
+            Err(err) => return error_response(err),
+        };
+
+        let existing = match self.repo.get_public_sandbox(&key).await {
+            Ok(record) => record,
+            Err(err) => return error_response(err),
+        };
+
+        let (updated_network, drain_active) = match (method, tail) {
+            ("PATCH" | "PUT", "") => {
+                let patch: NetworkPatchBody = match serde_json::from_slice(body) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        return HttpResponse::error(
+                            400,
+                            format!("invalid network policy update body: {err}"),
+                        );
+                    }
+                };
+                if patch.network.is_none()
+                    && matches!(patch.upstream_proxy, NullablePatch::Unchanged)
+                {
+                    return HttpResponse::error(
+                        400,
+                        "request body must specify `network` and/or `upstream_proxy`",
+                    );
+                }
+                let mut next = patch
+                    .network
+                    .unwrap_or_else(|| existing.policy.network.clone());
+                match patch.upstream_proxy {
+                    NullablePatch::Unchanged => {}
+                    NullablePatch::Clear => next.upstream_proxy = None,
+                    NullablePatch::Set(value) => next.upstream_proxy = Some(value),
+                }
+                (next, patch.drain_active)
+            }
+            ("PUT" | "PATCH", "/upstream-proxy") => {
+                let put: UpstreamProxyPutBody = match serde_json::from_slice(body) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        return HttpResponse::error(
+                            400,
+                            format!("invalid upstream_proxy update body: {err}"),
+                        );
+                    }
+                };
+                let mut next = existing.policy.network.clone();
+                next.upstream_proxy = put.upstream_proxy;
+                (next, put.drain_active)
+            }
+            ("DELETE", "/upstream-proxy") => {
+                let drain = parse_query_bool(query, "drain_active").unwrap_or(false);
+                let mut next = existing.policy.network.clone();
+                next.upstream_proxy = None;
+                (next, drain)
+            }
+            _ => {
+                return HttpResponse::error(
+                    405,
+                    "use PATCH /v1/sandboxes/{id}/network or PUT/DELETE /v1/sandboxes/{id}/network/upstream-proxy",
+                );
+            }
+        };
+
+        if let Err(err) = crate::validate_network_policy(&updated_network) {
+            return error_response(err);
+        }
+
+        let now_ms = unix_now_ms();
+        let updated_sandbox = match self
+            .repo
+            .update_sandbox_network_policy(&key, &updated_network, now_ms)
+            .await
+        {
+            Ok(record) => record,
+            Err(err) => return error_response(err),
+        };
+
+        let expected_route_id = updated_network
+            .upstream_proxy
+            .as_ref()
+            .and_then(|u| u.route_id.clone());
+        let expected_proxy_host = updated_network
+            .upstream_proxy
+            .as_ref()
+            .and_then(crate::UpstreamProxyPolicy::anonymized_endpoint);
+
+        // Audit only anonymized route metadata — NEVER credentials or raw session keys.
+        let audit_details = serde_json::json!({
+            "drain_active": drain_active,
+            "upstream_route_id": expected_route_id,
+            "upstream_proxy_host": expected_proxy_host,
+        });
+        let _ = self
+            .repo
+            .record_audit(
+                &tenant,
+                sandbox_id,
+                "sandbox.network_policy.updated",
+                &principal.subject,
+                now_ms,
+                None,
+                &audit_details,
+            )
+            .await;
+
+        let mut live_reloaded = false;
+        let mut upstream_route_id = expected_route_id;
+        let mut upstream_proxy_host = expected_proxy_host;
+        let mut drained_active = false;
+
+        if updated_sandbox.observed == mabox_core::SandboxState::Running
+            && let Some(node_id) = updated_sandbox.assigned_node.as_ref()
+        {
+            let wait_ms = parse_wait_ms_opt(query)
+                .unwrap_or(DEFAULT_DATA_RPC_TIMEOUT_MS)
+                .clamp(1_000, 120_000);
+            let kind = SandboxDataRpcKind::UpdateEgressProxy {
+                network: Box::new(updated_network),
+                drain_active,
+                fence_token: updated_sandbox.fence_token,
+            };
+            self.runtime.metrics.inc_data_rpc();
+            let pending = self.runtime.data_rpcs.enqueue(
+                node_id.as_str(),
+                tenant,
+                sandbox_id.to_owned(),
+                kind,
+                None,
+            );
+            self.runtime
+                .record_direct_activity(node_id.as_str(), sandbox_id);
+            self.runtime.notify_node_data_rpc(node_id.as_str());
+
+            match tokio::time::timeout(Duration::from_millis(wait_ms), pending.result_rx).await {
+                Ok(Ok(DataRpcResultPayload::EgressProxyUpdated {
+                    upstream_route_id: r_id,
+                    upstream_proxy_host: r_host,
+                    drained_active: r_drained,
+                })) => {
+                    live_reloaded = true;
+                    upstream_route_id = r_id;
+                    upstream_proxy_host = r_host;
+                    drained_active = r_drained;
+                }
+                Ok(Ok(DataRpcResultPayload::Error { status, message })) => {
+                    return HttpResponse::error(if status == 0 { 400 } else { status }, message);
+                }
+                Ok(Ok(_)) => {
+                    return HttpResponse::error(
+                        502,
+                        "unexpected payload returned for egress proxy hot-reload RPC",
+                    );
+                }
+                Ok(Err(_)) | Err(_) => {
+                    self.runtime.data_rpcs.cleanup(&pending.rpc_id);
+                    return HttpResponse::error(
+                        504,
+                        format!(
+                            "timed out waiting for worker {} to hot-reload egress proxy policy",
+                            node_id.as_str()
+                        ),
+                    );
+                }
+            }
+        }
+
+        HttpResponse::json(
+            200,
+            NetworkPolicyUpdateResponse {
+                sandbox: RecordView::from_record(&updated_sandbox),
+                live_reloaded,
+                upstream_route_id,
+                upstream_proxy_host,
+                drained_active,
+            },
+        )
     }
 
     async fn handle_worker_data_rpc_route_async(
@@ -6334,6 +6630,18 @@ impl ControlServer {
         {
             return self
                 .handle_sandbox_mount_rpc_async(method, sandbox_id, tail, query, body, &principal)
+                .await;
+        }
+        if let Some(rest) = route_path.strip_prefix("/v1/sandboxes/")
+            && let Some((sandbox_id, tail)) = rest.split_once("/network")
+            && !sandbox_id.is_empty()
+            && !sandbox_id.contains('/')
+            && (tail.is_empty() || tail == "/upstream-proxy")
+        {
+            return self
+                .handle_sandbox_network_update_async(
+                    method, sandbox_id, tail, query, body, &principal,
+                )
                 .await;
         }
         if let Some(rest) = route_path.strip_prefix("/v1/sandboxes/")
@@ -7661,6 +7969,7 @@ impl ControlServer {
             partition_key: parse_query_string(query, "partition_key"),
             item_key: parse_query_string(query, "item_key"),
             exclude_node_id: parse_query_string(query, "exclude_node_id"),
+            availability_zone: parse_query_string(query, "availability_zone"),
             now_unix_ms,
             max_heartbeat_age_ms,
         };
@@ -9147,7 +9456,7 @@ async fn handle_nodes_batch_prewarm(
         let mut golden_snapshot: Option<crate::GoldenSnapshotRef> = None;
         let mut resolved_template_id = String::new();
         let mut affinity_keys: Vec<String> = Vec::new();
-        let mut peer_hints: Vec<String> = Vec::new();
+        let peer_hints: Vec<String> = Vec::new();
 
         if let Some(raw_affinity) = item.affinity_key.as_deref() {
             let Some(formatted) = crate::format_task_affinity_key(raw_affinity) else {
@@ -9180,6 +9489,7 @@ async fn handle_nodes_batch_prewarm(
             }
         }
 
+        let mut cas_peer_artifact_key: Option<String> = None;
         if let Some(raw_image) = item
             .image_ref
             .as_deref()
@@ -9192,13 +9502,7 @@ async fn handle_nodes_batch_prewarm(
                 if !affinity_keys.contains(&cas_key) {
                     affinity_keys.push(cas_key.clone());
                 }
-                peer_hints = state.healthy_peer_addrs_for_artifact(
-                    &cas_key,
-                    &pool,
-                    None,
-                    now_ms,
-                    max_heartbeat_age_ms,
-                );
+                cas_peer_artifact_key = Some(cas_key);
             } else if raw_image.starts_with('/') {
                 let path = Path::new(raw_image);
                 let has_traversal = raw_image == "/"
@@ -9266,6 +9570,23 @@ async fn handle_nodes_batch_prewarm(
         let include_memory = item.include_memory.unwrap_or(true);
         let mut dispatched_nodes = Vec::new();
         for node_id in &plan.cold_target_nodes {
+            let target_peer_hints = cas_peer_artifact_key.as_deref().map_or_else(
+                || peer_hints.clone(),
+                |cas_key| {
+                    let target_az = nodes
+                        .iter()
+                        .find(|n| n.id == *node_id)
+                        .and_then(|n| n.availability_zone.as_deref());
+                    state.healthy_peer_addrs_for_artifact_in_az(
+                        cas_key,
+                        &pool,
+                        target_az,
+                        Some(node_id.as_str()),
+                        now_ms,
+                        max_heartbeat_age_ms,
+                    )
+                },
+            );
             let dispatch = crate::NodeArtifactPrewarmDispatch {
                 tenant: tenant.clone(),
                 template_id: resolved_template_id.clone(),
@@ -9274,7 +9595,7 @@ async fn handle_nodes_batch_prewarm(
                 oci_image_ref: oci_image_ref.clone(),
                 affinity_key: Some(primary_key.clone()),
                 golden_snapshot: golden_snapshot.clone(),
-                peer_hints: peer_hints.clone(),
+                peer_hints: target_peer_hints,
                 include_memory,
                 reason: "batch_prewarm".to_owned(),
             };
@@ -9447,6 +9768,8 @@ fn persisted_node_to_metrics(node: &crate::PersistedNode) -> NodeHeartbeatMetric
         host_cpu_used_pct: node.host_cpu_used_pct,
         preempting: node.preempting,
         pool: node.pool.clone(),
+        availability_zone: node.availability_zone.clone(),
+        role: node.role,
         active_ingress_sandboxes: node.active_ingress_sandboxes.clone(),
         recent_activity_sandboxes: Vec::new(),
         cached_artifacts: node.cached_artifacts.clone(),
@@ -10271,6 +10594,25 @@ fn parse_query_bool(query: Option<&str>, name: &str) -> Option<bool> {
         "0" | "false" | "no" => Some(false),
         _ => None,
     })
+}
+
+#[derive(Default)]
+enum NullablePatch<T> {
+    #[default]
+    Unchanged,
+    Clear,
+    Set(T),
+}
+
+fn deserialize_nullable_patch<'de, T, D>(deserializer: D) -> Result<NullablePatch<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    match Option::<T>::deserialize(deserializer)? {
+        Some(value) => Ok(NullablePatch::Set(value)),
+        None => Ok(NullablePatch::Clear),
+    }
 }
 
 fn encode_exec_stream_event(event: ExecStreamEvent<'_>) -> Bytes {
@@ -11362,6 +11704,7 @@ async fn dispatch_repository_async(
                                 exec_signals: out.exec_signals,
                                 data_rpcs: out.data_rpcs,
                                 artifact_prewarms: out.artifact_prewarms,
+                                cache_nodes: out.cache_nodes,
                             },
                         )
                     }
@@ -11779,6 +12122,11 @@ async fn command_repository_async(
                         .into_iter()
                         .find(|n| n.id == explicit_node.as_str())
                 {
+                    if target_cap.role.is_cache_only() {
+                        return Err(ControlError::InvalidNodeState(format!(
+                            "node {explicit_node} has role cache_only and cannot accept assignment"
+                        )));
+                    }
                     if matches!(
                         target_cap.lifecycle_state,
                         crate::NodeLifecycleState::Cordoned
@@ -12082,6 +12430,11 @@ async fn command_repository_async(
                         || restore_options.effective_restore_mode(&sb.policy),
                         |p| p.restore_mode,
                     );
+                    if target_cap.role.is_cache_only() {
+                        return Err(ControlError::InvalidNodeState(format!(
+                            "node {explicit_node} has role cache_only and cannot accept restore"
+                        )));
+                    }
                     if matches!(
                         target_cap.lifecycle_state,
                         crate::NodeLifecycleState::Cordoned
@@ -12592,6 +12945,8 @@ async fn record_builder_template_affinity_async(
         host_cpu_used_pct: existing.host_cpu_used_pct,
         preempting: existing.preempting,
         pool: existing.pool.clone(),
+        availability_zone: existing.availability_zone.clone(),
+        role: existing.role,
         active_ingress_sandboxes: existing.active_ingress_sandboxes.clone(),
         recent_activity_sandboxes: Vec::new(),
         cached_artifacts: normalized,
@@ -12801,6 +13156,30 @@ async fn attach_peer_hints_to_commands(
     }
 }
 
+async fn resolve_cache_nodes_for_poll(
+    repo: &dyn ControlRepository,
+    runtime: &ServerRuntime,
+    pool: &str,
+    requester_az: Option<&str>,
+    exclude_node_id: &str,
+    now_unix_ms: u64,
+) -> Vec<crate::CacheNodeInfo> {
+    let max_age_ms = if now_unix_ms > 0 { 60_000 } else { 0 };
+    match repo
+        .list_healthy_cache_nodes(pool, requester_az, None, now_unix_ms, max_age_ms)
+        .await
+    {
+        Ok(all_same_az) => {
+            runtime.cache_healthy_cache_nodes(pool, requester_az, &all_same_az);
+            all_same_az
+                .into_iter()
+                .filter(|n| n.node_id != exclude_node_id)
+                .collect()
+        }
+        Err(_) => runtime.cached_cache_nodes(pool, requester_az, exclude_node_id),
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 async fn poll_repository_async(
     repo: &dyn ControlRepository,
@@ -12809,10 +13188,17 @@ async fn poll_repository_async(
     req: NodePollRequest,
 ) -> Result<TypedPollOutcome, ControlError> {
     let mut metrics = req.metrics();
+    let is_cache_only = metrics.role.is_cache_only();
     let is_preempting = metrics.preempting;
-    let should_claim =
-        metrics.capacity_cpu > 0 && metrics.capacity_memory_mib > 0 && !is_preempting;
+    let should_claim = !is_cache_only
+        && metrics.capacity_cpu > 0
+        && metrics.capacity_memory_mib > 0
+        && !is_preempting;
     let node = NodeId::new(req.node_id)?;
+    let requester_az = metrics
+        .availability_zone
+        .clone()
+        .or_else(|| runtime.cached_availability_zone(node.as_str()));
     runtime.record_local_node_poll(node.as_str(), req.supports_direct_exec);
     // Reconcile any prior node crash/restart BEFORE claiming newly queued sandboxes
     // so a freshly booted worker (`restarted: true`) never marks its just-claimed
@@ -12892,6 +13278,9 @@ async fn poll_repository_async(
             .await?;
         runtime.clear_direct_activity(node.as_str(), &direct_active);
         runtime.record_persisted_heartbeat(node.as_str(), &cached_metrics, req.now_unix_ms);
+        if is_cache_only {
+            runtime.invalidate_cache_nodes_cache();
+        }
         if !cached_metrics.cached_artifacts.is_empty() {
             runtime.prewarm_notify.notify_waiters();
         }
@@ -12927,15 +13316,27 @@ async fn poll_repository_async(
         let (mut commands, execs) = repo.pending_dispatches(&node).await?;
         attach_peer_hints_to_commands(repo, config, node.as_str(), &mut commands, req.now_unix_ms)
             .await;
-        let template_builds = repo
-            .claim_pending_template_builds(node.as_str(), &pool, 1, req.now_unix_ms)
-            .await?;
+        let template_builds = if is_cache_only {
+            Vec::new()
+        } else {
+            repo.claim_pending_template_builds(node.as_str(), &pool, 1, req.now_unix_ms)
+                .await?
+        };
         let mut checkpoint_deletes = repo.pending_checkpoint_deletes(&pool, 8).await?;
         checkpoint_deletes.extend(
             runtime
                 .local_checkpoint_cleanups
                 .drain_for_node(node.as_str()),
         );
+        let cache_nodes = resolve_cache_nodes_for_poll(
+            repo,
+            runtime,
+            &pool,
+            requester_az.as_deref(),
+            node.as_str(),
+            req.now_unix_ms,
+        )
+        .await;
         runtime.record_db_poll_completed(node.as_str());
         let exec_signals = runtime.exec_signals.drain_for_node(node.as_str());
         let data_rpcs = runtime.data_rpcs.drain_for_node(node.as_str());
@@ -12948,6 +13349,7 @@ async fn poll_repository_async(
             exec_signals,
             data_rpcs,
             artifact_prewarms,
+            cache_nodes,
         });
     }
     let notify = runtime.node_notifier(node.as_str());
@@ -12975,12 +13377,15 @@ async fn poll_repository_async(
             || !artifact_prewarms.is_empty()
             || !checkpoint_deletes.is_empty()
         {
+            let cache_nodes =
+                runtime.cached_cache_nodes(&pool, requester_az.as_deref(), node.as_str());
             runtime.metrics.inc_zero_db_poll_wakeup();
             return Ok(TypedPollOutcome {
                 checkpoint_deletes,
                 exec_signals,
                 data_rpcs,
                 artifact_prewarms,
+                cache_nodes,
                 ..TypedPollOutcome::default()
             });
         }
@@ -12990,15 +13395,27 @@ async fn poll_repository_async(
         let (mut commands, execs) = repo.pending_dispatches(&node).await?;
         attach_peer_hints_to_commands(repo, config, node.as_str(), &mut commands, req.now_unix_ms)
             .await;
-        let template_builds = repo
-            .claim_pending_template_builds(node.as_str(), &pool, 1, req.now_unix_ms)
-            .await?;
+        let template_builds = if is_cache_only {
+            Vec::new()
+        } else {
+            repo.claim_pending_template_builds(node.as_str(), &pool, 1, req.now_unix_ms)
+                .await?
+        };
         let mut checkpoint_deletes = repo.pending_checkpoint_deletes(&pool, 8).await?;
         checkpoint_deletes.extend(
             runtime
                 .local_checkpoint_cleanups
                 .drain_for_node(node.as_str()),
         );
+        let cache_nodes = resolve_cache_nodes_for_poll(
+            repo,
+            runtime,
+            &pool,
+            requester_az.as_deref(),
+            node.as_str(),
+            req.now_unix_ms,
+        )
+        .await;
         runtime.record_db_poll_completed(node.as_str());
         let exec_signals = runtime.exec_signals.drain_for_node(node.as_str());
         let data_rpcs = runtime.data_rpcs.drain_for_node(node.as_str());
@@ -13019,6 +13436,7 @@ async fn poll_repository_async(
                 exec_signals,
                 data_rpcs,
                 artifact_prewarms,
+                cache_nodes,
             });
         }
     }
@@ -13038,12 +13456,15 @@ async fn poll_repository_async(
             || !artifact_prewarms.is_empty()
             || !checkpoint_deletes.is_empty()
         {
+            let cache_nodes =
+                runtime.cached_cache_nodes(&pool, requester_az.as_deref(), node.as_str());
             runtime.metrics.inc_zero_db_poll_wakeup();
             return Ok(TypedPollOutcome {
                 checkpoint_deletes,
                 exec_signals,
                 data_rpcs,
                 artifact_prewarms,
+                cache_nodes,
                 ..TypedPollOutcome::default()
             });
         }
@@ -13056,15 +13477,27 @@ async fn poll_repository_async(
         req.now_unix_ms
     };
     attach_peer_hints_to_commands(repo, config, node.as_str(), &mut commands, wake_now).await;
-    let template_builds = repo
-        .claim_pending_template_builds(node.as_str(), &pool, 1, unix_now_ms())
-        .await?;
+    let template_builds = if is_cache_only {
+        Vec::new()
+    } else {
+        repo.claim_pending_template_builds(node.as_str(), &pool, 1, unix_now_ms())
+            .await?
+    };
     let mut checkpoint_deletes = repo.pending_checkpoint_deletes(&pool, 8).await?;
     checkpoint_deletes.extend(
         runtime
             .local_checkpoint_cleanups
             .drain_for_node(node.as_str()),
     );
+    let cache_nodes = resolve_cache_nodes_for_poll(
+        repo,
+        runtime,
+        &pool,
+        requester_az.as_deref(),
+        node.as_str(),
+        wake_now,
+    )
+    .await;
     runtime.record_db_poll_completed(node.as_str());
     let exec_signals = runtime.exec_signals.drain_for_node(node.as_str());
     let data_rpcs = runtime.data_rpcs.drain_for_node(node.as_str());
@@ -13077,6 +13510,7 @@ async fn poll_repository_async(
         exec_signals,
         data_rpcs,
         artifact_prewarms,
+        cache_nodes,
     })
 }
 
@@ -23979,6 +24413,232 @@ mod tests {
             .dispatch_async("DELETE", "/v1/harnesses/codex@0.48.0", None, b"")
             .await;
         assert_eq!(del_missing.status, 404);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::too_many_lines)]
+    async fn sandbox_network_upstream_proxy_update_persists_live_reloads_and_redacts_audit() {
+        use std::time::Duration;
+
+        use crate::{
+            ControlRepository, ControlStoreRepository, DataRpcResultPayload, SandboxDataRpcKind,
+        };
+        use serde_json::Value;
+
+        let repo: Arc<dyn ControlRepository> = Arc::new(
+            ControlStoreRepository::spawn("memory", crate::MemoryStore::default()).expect("repo"),
+        );
+        let server = Arc::new(ControlServer::from_repository(repo).expect("server"));
+        let now = crate::unix_now_ms();
+
+        // Register node, create sandbox, assign and transition to Running.
+        let hb = serde_json::to_vec(&serde_json::json!({
+            "op": "heartbeat",
+            "node_id": "node-up-1",
+            "capacity_cpu": 8,
+            "capacity_memory_mib": 16384,
+            "now_unix_ms": now
+        }))
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", None, &hb)
+                .await
+                .status,
+            200
+        );
+
+        let create = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "t-up",
+            "sandbox": "sb-up-1",
+            "idempotency_key": "create-up-1",
+            "now_unix_ms": now,
+            "spec": {
+                "image_ref": "oci://example/browser:latest",
+                "vcpu_count": 2,
+                "memory_mib": 512,
+                "renewal_window_ms": 10000
+            },
+            "policy": {
+                "network": {
+                    "default_ingress": "Deny",
+                    "default_egress": "Allow",
+                    "upstream_proxy": {
+                        "endpoint": "socks5h://gw1.vendor.example:1080",
+                        "route_id": "pool-a",
+                        "username": "cust-{session_key}",
+                        "password_secret_ref": "env://VENDOR_PASS",
+                        "session_key": "initial-sticky-token"
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let cr = server
+            .dispatch_async("POST", "/v1/command", None, &create)
+            .await;
+        assert_eq!(cr.status, 200);
+        let cr_json: Value = serde_json::from_slice(&cr.body).unwrap();
+        assert_eq!(cr_json["sandbox"]["sandbox"], "sb-up-1");
+
+        // 1. Update while Creating -> durable persist, live_reloaded == false.
+        let put_creating = serde_json::to_vec(&serde_json::json!({
+            "upstream_proxy": {
+                "endpoint": "https://gw2.vendor.example:8443",
+                "route_id": "pool-b",
+                "username": "cust-{session_key}",
+                "password_secret_ref": "env://VENDOR_PASS",
+                "session_key": "creating-sticky-token"
+            }
+        }))
+        .unwrap();
+        let p1 = server
+            .dispatch_async(
+                "PUT",
+                "/v1/sandboxes/sb-up-1/network/upstream-proxy?tenant=t-up",
+                None,
+                &put_creating,
+            )
+            .await;
+        assert_eq!(p1.status, 200);
+        let p1_json: Value = serde_json::from_slice(&p1.body).unwrap();
+        assert_eq!(p1_json["live_reloaded"], false);
+        assert_eq!(p1_json["upstream_route_id"], "pool-b");
+        assert_eq!(
+            p1_json["upstream_proxy_host"],
+            "https://gw2.vendor.example:8443"
+        );
+        let rev = p1_json["sandbox"]["revision"].as_u64().unwrap();
+        assert!(rev > 0);
+
+        // Assign & mark Running.
+        let assign = serde_json::to_vec(&serde_json::json!({
+            "op": "assign",
+            "tenant": "t-up",
+            "sandbox": "sb-up-1",
+            "node_id": "node-up-1",
+            "expected_revision": rev,
+            "idempotency_key": "assign-up-1"
+        }))
+        .unwrap();
+        let ar = server
+            .dispatch_async("POST", "/v1/command", None, &assign)
+            .await;
+        assert_eq!(ar.status, 200);
+        let aj: Value = serde_json::from_slice(&ar.body).unwrap();
+        let run_ev = crate::NodeEvent {
+            operation_id: aj["operation_id"].as_str().unwrap().to_owned(),
+            sandbox: "sb-up-1".to_owned(),
+            observed: crate::SandboxStateWire::Running,
+            generation: aj["generation"].as_u64().unwrap(),
+            fence_token: aj["fence_token"].as_u64().unwrap(),
+            checkpoint: None,
+            error: None,
+        };
+        server
+            .apply_node_event_typed("t-up", "sb-up-1", &run_ev, None, None)
+            .await
+            .unwrap();
+
+        // 2. Spawn mock worker answering SandboxDataRpcKind::UpdateEgressProxy.
+        let responder = Arc::clone(&server);
+        let worker = tokio::spawn(async move {
+            for _ in 0..80 {
+                for rpc in responder.runtime.data_rpcs.drain_for_node("node-up-1") {
+                    let payload = match rpc.kind {
+                        SandboxDataRpcKind::UpdateEgressProxy {
+                            network,
+                            drain_active,
+                            ..
+                        } => {
+                            let route_id = network
+                                .upstream_proxy
+                                .as_ref()
+                                .and_then(|u| u.route_id.clone());
+                            let proxy_host = network
+                                .upstream_proxy
+                                .as_ref()
+                                .and_then(crate::UpstreamProxyPolicy::anonymized_endpoint);
+                            DataRpcResultPayload::EgressProxyUpdated {
+                                upstream_route_id: route_id,
+                                upstream_proxy_host: proxy_host,
+                                drained_active: drain_active,
+                            }
+                        }
+                        _ => DataRpcResultPayload::Error {
+                            status: 400,
+                            message: "unexpected rpc".to_owned(),
+                        },
+                    };
+                    let _ = responder.complete_data_rpc_typed(&rpc.rpc_id, payload);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+
+        // PATCH /v1/sandboxes/sb-up-1/network rotates upstream proxy live with drain_active=true!
+        let patch_live = serde_json::to_vec(&serde_json::json!({
+            "drain_active": true,
+            "upstream_proxy": {
+                "endpoint": "socks5h://gw3.vendor.example:1080",
+                "route_id": "pool-c",
+                "username": "cust-{session_key}",
+                "password_secret_ref": "env://VENDOR_PASS",
+                "session_key": "SUPER_SENSITIVE_ROTATED_SESSION_999"
+            }
+        }))
+        .unwrap();
+        let p2 = server
+            .dispatch_async(
+                "PATCH",
+                "/v1/sandboxes/sb-up-1/network?tenant=t-up",
+                None,
+                &patch_live,
+            )
+            .await;
+        assert_eq!(p2.status, 200);
+        let p2_json: Value = serde_json::from_slice(&p2.body).unwrap();
+        assert_eq!(p2_json["live_reloaded"], true);
+        assert_eq!(p2_json["drained_active"], true);
+        assert_eq!(p2_json["upstream_route_id"], "pool-c");
+        assert_eq!(
+            p2_json["upstream_proxy_host"],
+            "socks5h://gw3.vendor.example:1080"
+        );
+
+        // Verify audit trail logged anonymized route info and ZERO session tokens/credentials!
+        let audits = server.repo.audit_events().await.unwrap();
+        let net_audits: Vec<&crate::AuditEvent> = audits
+            .iter()
+            .filter(|ev| ev.action == "sandbox.network_policy.updated")
+            .collect();
+        assert_eq!(net_audits.len(), 2);
+        for ev in net_audits {
+            let raw = serde_json::to_string(&ev.details).unwrap();
+            assert!(!raw.contains("SUPER_SENSITIVE_ROTATED_SESSION_999"));
+            assert!(!raw.contains("creating-sticky-token"));
+            assert!(!raw.contains("VENDOR_PASS"));
+        }
+
+        // Verify embedded user:pass@ in PATCH is rejected with 400.
+        let bad_patch = serde_json::to_vec(&serde_json::json!({
+            "upstream_proxy": {
+                "endpoint": "http://u:p@gw3.vendor.example:8080"
+            }
+        }))
+        .unwrap();
+        let p_bad = server
+            .dispatch_async(
+                "PATCH",
+                "/v1/sandboxes/sb-up-1/network?tenant=t-up",
+                None,
+                &bad_patch,
+            )
+            .await;
+        assert_eq!(p_bad.status, 400);
+
+        worker.abort();
     }
 
     #[tokio::test]

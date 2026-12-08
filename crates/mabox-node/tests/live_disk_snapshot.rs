@@ -118,6 +118,8 @@ impl ControlTransport for InProcessControlTransport {
                 gpu_vram_mib: request.gpu_vram_mib,
                 cuda_driver_version: request.cuda_driver_version,
                 trusted_tenant_scope: request.trusted_tenant_scope,
+                availability_zone: request.availability_zone,
+                role: request.role,
             })
             .await
             .map_err(|error| error.to_string())?;
@@ -130,6 +132,7 @@ impl ControlTransport for InProcessControlTransport {
             exec_signals: out.exec_signals,
             data_rpcs: out.data_rpcs,
             artifact_prewarms: out.artifact_prewarms,
+            cache_nodes: out.cache_nodes,
         })
     }
 
@@ -349,6 +352,8 @@ impl LiveTestNode {
                 max_concurrent_transfers: 16,
                 max_bandwidth_bytes_per_sec: None,
                 io_timeout: Duration::from_secs(5),
+                allow_upstream_fetch: false,
+                vfs_read_cache: None,
             },
         )
         .expect("start peer artifact server");
@@ -368,6 +373,8 @@ impl LiveTestNode {
         let config = ShardedWorkerConfig {
             node_id: node_id.to_owned(),
             pool: DEFAULT_POOL_ID.to_owned(),
+            availability_zone: None,
+            role: mabox_control::NodeRole::Compute,
             physical_cpu: 16,
             overcommit: OvercommitConfig::default(),
             explicit_cpu: Some(16),
@@ -415,6 +422,8 @@ impl LiveTestNode {
             cuda_driver_version: None,
             trusted_tenant_scope: None,
             dormant_handler: None,
+            vfs_manager: None,
+            peer_client_config: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);

@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use mabox_control::fsm::vfs::{TenantChunkLruState, TenantScopeAuthTable, is_metadata_cache_fresh};
+use mabox_control::{NvmeCacheDomain, SharedNvmeCacheBudget};
 use ring::digest::{Context as Sha256Context, SHA256};
 
 use crate::VfsError;
@@ -32,6 +33,10 @@ pub struct VfsCacheConfig {
     pub chunk_size_bytes: usize,
     pub max_disk_bytes: u64,
     pub metadata_ttl: Duration,
+    /// Optional unified host `NVMe` cache budget shared with `mabox-storage::LayerStore`
+    /// (Issue #85). When attached, `TenantReadCache` dynamically shares the full
+    /// host `NVMe` ceiling without static capacity partitioning.
+    pub nvme_budget: Option<Arc<SharedNvmeCacheBudget>>,
 }
 
 impl VfsCacheConfig {
@@ -43,7 +48,17 @@ impl VfsCacheConfig {
             chunk_size_bytes: DEFAULT_CACHE_CHUNK_BYTES,
             max_disk_bytes: DEFAULT_CACHE_MAX_DISK_BYTES,
             metadata_ttl: Duration::from_secs(5),
+            nvme_budget: None,
         }
+    }
+
+    /// Attaches a unified host `NVMe` cache budget and raises `max_disk_bytes` to
+    /// the shared pool ceiling so idle domains never strand `NVMe` headroom.
+    #[must_use]
+    pub fn with_shared_nvme_budget(mut self, budget: Arc<SharedNvmeCacheBudget>) -> Self {
+        self.max_disk_bytes = budget.total_capacity_bytes();
+        self.nvme_budget = Some(budget);
+        self
     }
 }
 
@@ -185,7 +200,8 @@ pub struct PeerCacheStatsSnapshot {
 #[derive(Debug)]
 pub struct TenantReadCache {
     config: VfsCacheConfig,
-    state: Mutex<CacheState>,
+    state: Arc<Mutex<CacheState>>,
+    nvme_budget: Option<Arc<SharedNvmeCacheBudget>>,
     peer_fetcher: Mutex<Option<Arc<dyn PeerChunkFetcher>>>,
     peer_chunk_hits: AtomicU64,
     peer_chunk_fallbacks: AtomicU64,
@@ -199,14 +215,59 @@ impl TenantReadCache {
     /// Returns [`VfsError::Io`] if the cache directory cannot be created.
     pub fn new(config: VfsCacheConfig) -> Result<Self, VfsError> {
         fs::create_dir_all(&config.cache_dir)?;
-        let max_disk_bytes = config.max_disk_bytes;
+        let nvme_budget = config.nvme_budget.clone();
+        let max_disk_bytes = nvme_budget
+            .as_ref()
+            .map_or(config.max_disk_bytes, |b| b.total_capacity_bytes());
+        let state = Arc::new(Mutex::new(CacheState::new(max_disk_bytes)));
+        if let Some(budget) = &nvme_budget {
+            let weak_state = Arc::downgrade(&state);
+            budget.register_reclaimer(
+                NvmeCacheDomain::VfsChunks,
+                Arc::new(move |reclaim_bytes| {
+                    let state = weak_state.upgrade()?;
+                    let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+                    let target_limit = guard
+                        .lru_index
+                        .total_disk_bytes
+                        .saturating_sub(reclaim_bytes);
+                    for evicted_digest in guard.lru_index.evict_to_limit(target_limit) {
+                        if let Some(entry) = guard.chunks.remove(&evicted_digest) {
+                            let _ = fs::remove_file(&entry.disk_path);
+                        }
+                    }
+                    Some(guard.lru_index.total_disk_bytes)
+                }),
+            );
+            budget.set_usage_only(NvmeCacheDomain::VfsChunks, 0);
+        }
         Ok(Self {
             config,
-            state: Mutex::new(CacheState::new(max_disk_bytes)),
+            state,
+            nvme_budget,
             peer_fetcher: Mutex::new(None),
             peer_chunk_hits: AtomicU64::new(0),
             peer_chunk_fallbacks: AtomicU64::new(0),
         })
+    }
+
+    /// Initializes a [`TenantReadCache`] wired into a unified host
+    /// [`SharedNvmeCacheBudget`] (Issue #85).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VfsError::Io`] if the cache directory cannot be created.
+    pub fn new_with_shared_budget(
+        config: VfsCacheConfig,
+        budget: Arc<SharedNvmeCacheBudget>,
+    ) -> Result<Self, VfsError> {
+        Self::new(config.with_shared_nvme_budget(budget))
+    }
+
+    /// Returns the attached unified host `NVMe` cache budget, if configured.
+    #[must_use]
+    pub fn shared_nvme_budget(&self) -> Option<Arc<SharedNvmeCacheBudget>> {
+        self.nvme_budget.clone()
     }
 
     /// Attaches or clears an optional host-side [`PeerChunkFetcher`] consulted
@@ -440,9 +501,44 @@ impl TenantReadCache {
         if !disk_path.is_file() {
             let _ = guard.chunks.remove(&digest);
             let _ = guard.lru_index.remove(&digest);
+            let updated_bytes = guard.lru_index.total_disk_bytes;
+            drop(guard);
+            if let Some(budget) = &self.nvme_budget {
+                budget.set_usage_only(NvmeCacheDomain::VfsChunks, updated_bytes);
+            }
             return None;
         }
         let _ = guard.lru_index.touch(&digest);
+        Some(disk_path)
+    }
+
+    /// Looks up a locally cached immutable VFS chunk file strictly by its full
+    /// 64-char SHA-256 [`TenantChunkKey::digest_hex`] for cluster-authenticated
+    /// Peer CAS serving (`GET /v1/peer/blobs/{digest}`, Issue #85).
+    ///
+    /// Because the digest cryptographically commits to
+    /// `(tenant_id, endpoint_hash, bucket, object_key, etag, chunk_idx)` and
+    /// requesting peers gate peer lookup on verified tenant authorization
+    /// (`INV-SEC1`), cross-tenant collisions or unauthorized reads are impossible.
+    #[must_use]
+    pub fn local_chunk_path_by_digest(&self, digest_hex: &str) -> Option<PathBuf> {
+        if digest_hex.len() != 64 || !digest_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let normalized = digest_hex.to_ascii_lowercase();
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let disk_path = guard.chunks.get(&normalized)?.disk_path.clone();
+        if !disk_path.is_file() {
+            let _ = guard.chunks.remove(&normalized);
+            let _ = guard.lru_index.remove(&normalized);
+            let updated_bytes = guard.lru_index.total_disk_bytes;
+            drop(guard);
+            if let Some(budget) = &self.nvme_budget {
+                budget.set_usage_only(NvmeCacheDomain::VfsChunks, updated_bytes);
+            }
+            return None;
+        }
+        let _ = guard.lru_index.touch(&normalized);
         Some(disk_path)
     }
 
@@ -469,21 +565,40 @@ impl TenantReadCache {
         }
 
         let size_bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.chunks.insert(
-            digest.clone(),
-            ChunkIndexEntry {
-                digest: digest.clone(),
-                tenant_id: key.tenant_id.clone(),
-                endpoint_hash: key.endpoint_hash.clone(),
-                bucket: key.bucket.clone(),
-                object_key: key.object_key.clone(),
-                disk_path: disk_path.clone(),
-            },
-        );
-        for oldest in guard.lru_index.put(digest, size_bytes) {
-            if let Some(evicted) = guard.chunks.remove(&oldest) {
-                let _ = fs::remove_file(&evicted.disk_path);
+        let used_after_put = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.chunks.insert(
+                digest.clone(),
+                ChunkIndexEntry {
+                    digest: digest.clone(),
+                    tenant_id: key.tenant_id.clone(),
+                    endpoint_hash: key.endpoint_hash.clone(),
+                    bucket: key.bucket.clone(),
+                    object_key: key.object_key.clone(),
+                    disk_path: disk_path.clone(),
+                },
+            );
+            for oldest in guard.lru_index.put(digest, size_bytes) {
+                if let Some(evicted) = guard.chunks.remove(&oldest) {
+                    let _ = fs::remove_file(&evicted.disk_path);
+                }
+            }
+            guard.lru_index.total_disk_bytes
+        };
+        if let Some(budget) = &self.nvme_budget {
+            let effective_limit =
+                budget.record_usage_and_reclaim(NvmeCacheDomain::VfsChunks, used_after_put);
+            if used_after_put > effective_limit {
+                let updated_bytes = {
+                    let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    for oldest in guard.lru_index.evict_to_limit(effective_limit) {
+                        if let Some(evicted) = guard.chunks.remove(&oldest) {
+                            let _ = fs::remove_file(&evicted.disk_path);
+                        }
+                    }
+                    guard.lru_index.total_disk_bytes
+                };
+                budget.set_usage_only(NvmeCacheDomain::VfsChunks, updated_bytes);
             }
         }
         Ok(disk_path)
@@ -535,6 +650,11 @@ impl TenantReadCache {
                 let _ = fs::remove_file(&entry.disk_path);
                 evicted_chunks = evicted_chunks.saturating_add(1);
             }
+        }
+        let updated_bytes = guard.lru_index.total_disk_bytes;
+        drop(guard);
+        if let Some(budget) = &self.nvme_budget {
+            budget.set_usage_only(NvmeCacheDomain::VfsChunks, updated_bytes);
         }
         (evicted_meta, evicted_chunks)
     }

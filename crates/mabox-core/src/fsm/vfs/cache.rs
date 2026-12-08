@@ -166,6 +166,39 @@ impl<K: Ord + Clone> TenantChunkLruState<K> {
         Some(removed_size)
     }
 
+    /// Evicts oldest chunks in LRU order until `total_disk_bytes <= target_max_bytes`
+    /// (or the cache becomes empty). Returns the evicted keys in eviction order.
+    pub fn evict_to_limit(&mut self, target_max_bytes: u64) -> Vec<K> {
+        let mut evicted = Vec::new();
+        while self.total_disk_bytes > target_max_bytes {
+            let Some(oldest) = self.lru.pop_front() else {
+                break;
+            };
+            if let Some(old_size) = self.sizes.remove(&oldest) {
+                self.total_disk_bytes = self.total_disk_bytes.saturating_sub(old_size);
+                evicted.push(oldest);
+            }
+        }
+        evicted
+    }
+
+    /// Updates `max_disk_bytes` and evicts oldest chunks if needed so
+    /// `BoundedDiskCapacity` holds whenever more than one chunk is cached.
+    pub fn set_max_disk_bytes(&mut self, max_disk_bytes: u64) -> Vec<K> {
+        self.max_disk_bytes = max_disk_bytes;
+        let mut evicted = Vec::new();
+        while self.total_disk_bytes > self.max_disk_bytes && self.sizes.len() > 1 {
+            let Some(oldest) = self.lru.pop_front() else {
+                break;
+            };
+            if let Some(old_size) = self.sizes.remove(&oldest) {
+                self.total_disk_bytes = self.total_disk_bytes.saturating_sub(old_size);
+                evicted.push(oldest);
+            }
+        }
+        evicted
+    }
+
     /// Verifies exact disk-byte accounting, LRU bijection, and bounded capacity.
     ///
     /// # Errors
@@ -203,6 +236,7 @@ pub enum TenantChunkLruEvent<K> {
     Put { key: K, size_bytes: u64 },
     Touch(K),
     Remove(K),
+    EvictToLimit(u64),
 }
 
 /// Declarative side-effect emitted by [`TenantChunkLruFsm`].
@@ -239,6 +273,200 @@ where
             TenantChunkLruEvent::Touch(key) => vec![TenantChunkLruEffect::Touched(next.touch(key))],
             TenantChunkLruEvent::Remove(key) => {
                 vec![TenantChunkLruEffect::Removed(next.remove(key).is_some())]
+            }
+            TenantChunkLruEvent::EvictToLimit(limit) => next
+                .evict_to_limit(*limit)
+                .into_iter()
+                .map(TenantChunkLruEffect::EvictDiskFile)
+                .collect(),
+        };
+        Ok(StepOutcome {
+            state: next,
+            effects,
+        })
+    }
+
+    fn check_invariants(state: &Self::State) -> Result<(), &'static str> {
+        state.check_invariants()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified Host NVMe Cache Pool Accounting & Reclaim Plan FSM (Issue #85)
+// ---------------------------------------------------------------------------
+
+/// Cache consumer sharing one unified host `NVMe` byte ceiling across VM layers,
+/// memory chunks, OCI layers, and `mabox-vfs` 256 KiB read chunks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum NvmeCacheDomain {
+    /// `mabox-storage::LayerStore` hot/warm/peer-range CAS blobs.
+    LayerStore,
+    /// `mabox-vfs::TenantReadCache` 256 KiB tenant-isolated read chunks.
+    VfsChunks,
+    /// Shared host-side unpacked/lazy OCI image cache.
+    OciLayers,
+}
+
+/// Pure Sans-I/O unified host `NVMe` cache pool accounting state (`INV-S3`).
+///
+/// Tracks exact bytes occupied by every host cache domain under one shared
+/// `total_capacity_bytes` ceiling so idle domains leave zero stranded headroom
+/// while active domains trigger deterministic cross-domain reclaim plans.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct NvmeCachePoolState {
+    pub total_capacity_bytes: u64,
+    pub domain_bytes: BTreeMap<NvmeCacheDomain, u64>,
+    pub total_used_bytes: u64,
+}
+
+impl NvmeCachePoolState {
+    /// Creates an empty unified host `NVMe` cache pool state with ceiling
+    /// `total_capacity_bytes`.
+    #[must_use]
+    pub const fn new(total_capacity_bytes: u64) -> Self {
+        Self {
+            total_capacity_bytes,
+            domain_bytes: BTreeMap::new(),
+            total_used_bytes: 0,
+        }
+    }
+
+    /// Returns the bytes currently accounted to `domain`.
+    #[must_use]
+    pub fn domain_used(&self, domain: NvmeCacheDomain) -> u64 {
+        self.domain_bytes.get(&domain).copied().unwrap_or(0)
+    }
+
+    /// Returns the bytes currently accounted to all domains other than `domain`.
+    #[must_use]
+    pub fn other_domains_used(&self, domain: NvmeCacheDomain) -> u64 {
+        self.total_used_bytes
+            .saturating_sub(self.domain_used(domain))
+    }
+
+    /// Returns the remaining shared capacity ceiling available to `domain`
+    /// given current usage of all other domains.
+    #[must_use]
+    pub fn effective_limit_for(&self, domain: NvmeCacheDomain) -> u64 {
+        self.total_capacity_bytes
+            .saturating_sub(self.other_domains_used(domain))
+    }
+
+    /// Returns the number of bytes exceeding `total_capacity_bytes` (`0` when within budget).
+    #[must_use]
+    pub const fn excess_bytes(&self) -> u64 {
+        self.total_used_bytes
+            .saturating_sub(self.total_capacity_bytes)
+    }
+
+    /// Updates `domain`'s tracked byte usage and returns the deterministic
+    /// cross-domain reclaim plan `Vec<(NvmeCacheDomain, bytes_to_reclaim)>`
+    /// targeting other domains first whenever `total_used_bytes > total_capacity_bytes`.
+    pub fn set_domain_bytes(
+        &mut self,
+        domain: NvmeCacheDomain,
+        bytes: u64,
+    ) -> Vec<(NvmeCacheDomain, u64)> {
+        let prev = self.domain_used(domain);
+        if bytes == 0 {
+            self.domain_bytes.remove(&domain);
+        } else {
+            self.domain_bytes.insert(domain, bytes);
+        }
+        self.total_used_bytes = self
+            .total_used_bytes
+            .saturating_sub(prev)
+            .saturating_add(bytes);
+        self.reclaim_plan(domain)
+    }
+
+    /// Computes a deterministic reclaim plan targeting domains other than
+    /// `active_domain` in descending usage order (ties broken by domain order)
+    /// to eliminate `excess_bytes()`.
+    #[must_use]
+    pub fn reclaim_plan(&self, active_domain: NvmeCacheDomain) -> Vec<(NvmeCacheDomain, u64)> {
+        let mut deficit = self.excess_bytes();
+        if deficit == 0 {
+            return Vec::new();
+        }
+        let mut peers: Vec<(NvmeCacheDomain, u64)> = self
+            .domain_bytes
+            .iter()
+            .filter_map(|(&d, &used)| (d != active_domain && used > 0).then_some((d, used)))
+            .collect();
+        peers.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+        let mut plan = Vec::new();
+        for (peer_domain, used) in peers {
+            if deficit == 0 {
+                break;
+            }
+            let take = used.min(deficit);
+            plan.push((peer_domain, take));
+            deficit = deficit.saturating_sub(take);
+        }
+        plan
+    }
+
+    /// Verifies exact total byte conservation and absence of zero-byte zombie entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns the violated invariant name on accounting corruption.
+    pub fn check_invariants(&self) -> Result<(), &'static str> {
+        if self.domain_bytes.values().any(|&v| v == 0) {
+            return Err("NoZeroByteDomainEntries");
+        }
+        let expected = self
+            .domain_bytes
+            .values()
+            .copied()
+            .fold(0_u64, u64::saturating_add);
+        if self.total_used_bytes != expected {
+            return Err("ExactUnifiedNvmeByteAccounting");
+        }
+        Ok(())
+    }
+}
+
+/// Input event driving [`NvmeCachePoolFsm`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum NvmeCachePoolEvent {
+    SetDomainBytes { domain: NvmeCacheDomain, bytes: u64 },
+    SetTotalCapacity(u64),
+}
+
+/// Declarative reclaim effect emitted by [`NvmeCachePoolFsm`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NvmeCachePoolEffect {
+    ReclaimDomain { domain: NvmeCacheDomain, bytes: u64 },
+}
+
+/// Pure Sans-I/O unified host `NVMe` cache budget state machine.
+pub struct NvmeCachePoolFsm;
+
+impl PureStateMachine for NvmeCachePoolFsm {
+    type State = NvmeCachePoolState;
+    type Event = NvmeCachePoolEvent;
+    type Effect = NvmeCachePoolEffect;
+    type Error = ();
+
+    fn step(
+        state: &Self::State,
+        event: &Self::Event,
+    ) -> Result<StepOutcome<Self::State, Self::Effect>, Self::Error> {
+        let mut next = state.clone();
+        let effects = match *event {
+            NvmeCachePoolEvent::SetDomainBytes { domain, bytes } => next
+                .set_domain_bytes(domain, bytes)
+                .into_iter()
+                .map(|(target, amount)| NvmeCachePoolEffect::ReclaimDomain {
+                    domain: target,
+                    bytes: amount,
+                })
+                .collect(),
+            NvmeCachePoolEvent::SetTotalCapacity(cap) => {
+                next.total_capacity_bytes = cap;
+                Vec::new()
             }
         };
         Ok(StepOutcome {
@@ -317,6 +545,8 @@ mod tests {
                     TenantChunkLruEvent::Touch(2),
                     TenantChunkLruEvent::Remove(1),
                     TenantChunkLruEvent::Remove(2),
+                    TenantChunkLruEvent::EvictToLimit(4),
+                    TenantChunkLruEvent::EvictToLimit(0),
                 ]
             },
             256,
@@ -440,6 +670,87 @@ mod tests {
         assert_eq!(
             TenantChunkLruFsm::check_invariants(&bad_cap),
             Err("BoundedDiskCapacity")
+        );
+    }
+
+    #[test]
+    fn exhaustive_bfs_nvme_cache_pool_fsm_and_anti_vacuity() {
+        let initial = NvmeCachePoolState::new(10);
+        let report = bfs_verify::<NvmeCachePoolFsm, _>(
+            initial.clone(),
+            |_s| {
+                vec![
+                    NvmeCachePoolEvent::SetDomainBytes {
+                        domain: NvmeCacheDomain::LayerStore,
+                        bytes: 0,
+                    },
+                    NvmeCachePoolEvent::SetDomainBytes {
+                        domain: NvmeCacheDomain::LayerStore,
+                        bytes: 6,
+                    },
+                    NvmeCachePoolEvent::SetDomainBytes {
+                        domain: NvmeCacheDomain::VfsChunks,
+                        bytes: 0,
+                    },
+                    NvmeCachePoolEvent::SetDomainBytes {
+                        domain: NvmeCacheDomain::VfsChunks,
+                        bytes: 6,
+                    },
+                    NvmeCachePoolEvent::SetDomainBytes {
+                        domain: NvmeCacheDomain::OciLayers,
+                        bytes: 4,
+                    },
+                    NvmeCachePoolEvent::SetTotalCapacity(10),
+                ]
+            },
+            256,
+        )
+        .expect("NvmeCachePoolFsm must conserve exact unified byte accounting");
+        assert!(!report.truncated);
+        assert!(report.states_explored >= 8);
+
+        let s1 = NvmeCachePoolFsm::step(
+            &initial,
+            &NvmeCachePoolEvent::SetDomainBytes {
+                domain: NvmeCacheDomain::LayerStore,
+                bytes: 8,
+            },
+        )
+        .unwrap();
+        assert_eq!(s1.effects, Vec::new());
+        assert_eq!(s1.state.effective_limit_for(NvmeCacheDomain::VfsChunks), 2);
+
+        let s2 = NvmeCachePoolFsm::step(
+            &s1.state,
+            &NvmeCachePoolEvent::SetDomainBytes {
+                domain: NvmeCacheDomain::VfsChunks,
+                bytes: 5,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            s2.effects,
+            vec![NvmeCachePoolEffect::ReclaimDomain {
+                domain: NvmeCacheDomain::LayerStore,
+                bytes: 3,
+            }]
+        );
+        assert_eq!(s2.state.total_used_bytes, 13);
+        assert_eq!(s2.state.excess_bytes(), 3);
+
+        // Anti-vacuity checks.
+        let mut bad_total = s2.state.clone();
+        bad_total.total_used_bytes = 999;
+        assert_eq!(
+            NvmeCachePoolFsm::check_invariants(&bad_total),
+            Err("ExactUnifiedNvmeByteAccounting")
+        );
+
+        let mut bad_zero = s2.state;
+        bad_zero.domain_bytes.insert(NvmeCacheDomain::OciLayers, 0);
+        assert_eq!(
+            NvmeCachePoolFsm::check_invariants(&bad_zero),
+            Err("NoZeroByteDomainEntries")
         );
     }
 }

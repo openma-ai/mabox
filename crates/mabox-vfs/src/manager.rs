@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use mabox_control::{
-    MountKind, MountSpec, VfsDiffReport, VfsFlushReport, VfsInvalidateReport, VfsRollbackReport,
-    VfsSyncMode, normalize_posix_mount_path,
+    MountKind, MountSpec, SharedNvmeCacheBudget, VfsDiffReport, VfsFlushReport,
+    VfsInvalidateReport, VfsRollbackReport, VfsSyncMode, normalize_posix_mount_path,
 };
 
 use crate::VfsError;
@@ -73,11 +73,36 @@ impl SandboxVfsManager {
         work_dir: impl Into<PathBuf>,
         endpoint_policy: OutboundEndpointPolicy,
     ) -> Result<Self, VfsError> {
+        Self::new_with_cache_config(work_dir, endpoint_policy, None)
+    }
+
+    /// Initializes a [`SandboxVfsManager`] whose [`TenantReadCache`] shares a
+    /// unified host [`SharedNvmeCacheBudget`] with `mabox-storage::LayerStore`
+    /// (Issue #85).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VfsError::Io`] if working directories cannot be created.
+    pub fn new_with_shared_nvme_budget(
+        work_dir: impl Into<PathBuf>,
+        endpoint_policy: OutboundEndpointPolicy,
+        nvme_budget: Arc<SharedNvmeCacheBudget>,
+    ) -> Result<Self, VfsError> {
+        Self::new_with_cache_config(work_dir, endpoint_policy, Some(nvme_budget))
+    }
+
+    fn new_with_cache_config(
+        work_dir: impl Into<PathBuf>,
+        endpoint_policy: OutboundEndpointPolicy,
+        nvme_budget: Option<Arc<SharedNvmeCacheBudget>>,
+    ) -> Result<Self, VfsError> {
         let work_dir = work_dir.into();
         fs::create_dir_all(&work_dir)?;
-        let read_cache = Arc::new(TenantReadCache::new(VfsCacheConfig::new(
-            work_dir.join("read-cache"),
-        ))?);
+        let mut cache_config = VfsCacheConfig::new(work_dir.join("read-cache"));
+        if let Some(budget) = nvme_budget {
+            cache_config = cache_config.with_shared_nvme_budget(budget);
+        }
+        let read_cache = Arc::new(TenantReadCache::new(cache_config)?);
         Ok(Self {
             work_dir,
             read_cache,

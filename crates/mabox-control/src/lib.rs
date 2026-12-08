@@ -19,9 +19,10 @@ pub use mabox_core::{
     ConnectionParkingConfig, ConnectionParkingMode, DEFAULT_IDLE_PARK_TIMEOUT_MS,
     DEFAULT_MAX_WAKE_BUFFER_BYTES, DEFAULT_RESUME_SESSION_HEADER, IsolationClass,
     IsolationRequirement, IsolationUpgradePolicy, MAX_ALLOWED_WAKE_BUFFER_BYTES,
-    MAX_CPU_MILLICORES, MIN_CPU_MILLICORES, RuntimeCapability, default_micro_vm_capabilities,
-    driver_version_satisfies, effective_cpu_millicores, fsm, normalize_isolation_classes,
-    normalize_runtime_capabilities, parse_allowed_cloud_isolation_classes,
+    MAX_CPU_MILLICORES, MIN_CPU_MILLICORES, NvmeCacheDomain, NvmeCachePoolState, RuntimeCapability,
+    SharedNvmeCacheBudget, default_micro_vm_capabilities, driver_version_satisfies,
+    effective_cpu_millicores, fsm, hrw_chunk_score, hrw_score, normalize_isolation_classes,
+    normalize_runtime_capabilities, parse_allowed_cloud_isolation_classes, rank_cache_nodes_hrw,
 };
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use serde::{Deserialize, Serialize};
@@ -75,7 +76,8 @@ pub use exchanges::{
     ExchangePartitionScheme, ExchangeRangeEntry, ExchangeRangeQuery, ExchangeRangesResponse,
     ExchangeRecord, SealPackRequest, active_exchange_pack_digests, apply_commit_barrier,
     apply_create_exchange, apply_seal_pack, build_exchange_ranges_response, normalize_hex_sha256,
-    resolve_pack_peer_hints, validate_exchange_id, validate_pack_or_barrier_id,
+    resolve_pack_peer_hints, resolve_pack_peer_hints_in_az, validate_exchange_id,
+    validate_pack_or_barrier_id,
 };
 pub use harness::{
     DEFAULT_HARNESS_BIN_REL_PATH, DEFAULT_HARNESS_MOUNT_PATH, HarnessCatalog, HarnessManifest,
@@ -87,7 +89,10 @@ pub use live_relay::{
     NodeDataRpcDispatch, NodeExecSignalDispatch, SandboxDataRpcKind, SandboxRouteCache,
 };
 pub use lsm_store::{LsmDurability, LsmStore};
-pub use mabox_protocol::{DirEntry, ExecSignal, OutputStream};
+pub use mabox_protocol::{
+    CacheNodeInfo, DirEntry, ExecSignal, NodeRole, OutputStream,
+    availability_zones_compatible_for_peer_cache, normalize_availability_zone,
+};
 pub use migrations::{
     AppliedMigration, CURRENT_SCHEMA_VERSION, MAX_SUPPORTED_SCHEMA_VERSION,
     MIN_SUPPORTED_SCHEMA_VERSION, MigrationPhase, MigrationStatusReport, SchemaMigration,
@@ -4639,12 +4644,34 @@ impl ControlStore for MemoryStore {
     ) -> Result<Option<()>, ControlError> {
         self.ensure_indexes();
         let pool = normalize_pool_id(&metrics.pool).to_owned();
-        let cached_artifacts = normalize_cached_artifacts(metrics.cached_artifacts);
+        let role = metrics.role;
+        let is_cache_only = role.is_cache_only();
+        let capacity_cpu = if is_cache_only {
+            0
+        } else {
+            metrics.capacity_cpu
+        };
+        let capacity_cpu_millicores = if is_cache_only {
+            0
+        } else {
+            metrics.capacity_cpu_millicores
+        };
+        let capacity_gpus = if is_cache_only {
+            0
+        } else {
+            metrics.capacity_gpus
+        };
+        let cached_artifacts = if is_cache_only {
+            Vec::new()
+        } else {
+            normalize_cached_artifacts(metrics.cached_artifacts)
+        };
         let peer_advertise_addr = normalize_peer_advertise_addr(metrics.peer_advertise_addr);
+        let availability_zone = normalize_availability_zone(metrics.availability_zone);
         if let Some(&index) = self.indexes.node_by_id.get(&node.0) {
             let existing = &mut self.state.nodes[index];
             existing.last_heartbeat_unix_ms = now_unix_ms;
-            existing.capacity_cpu = metrics.capacity_cpu;
+            existing.capacity_cpu = capacity_cpu;
             existing.capacity_memory_mib = metrics.capacity_memory_mib;
             existing.physical_cpu = metrics.physical_cpu;
             existing.physical_memory_mib = metrics.physical_memory_mib;
@@ -4652,6 +4679,10 @@ impl ControlStore for MemoryStore {
             existing.host_cpu_used_pct = metrics.host_cpu_used_pct;
             existing.preempting = metrics.preempting;
             existing.pool = pool;
+            if let Some(az) = availability_zone {
+                existing.availability_zone = Some(az);
+            }
+            existing.role = role;
             existing.active_ingress_sandboxes = metrics.active_ingress_sandboxes;
             existing.cached_artifacts = cached_artifacts;
             if let Some(addr) = peer_advertise_addr {
@@ -4673,8 +4704,8 @@ impl ControlStore for MemoryStore {
             if !metrics.capabilities.is_empty() {
                 existing.capabilities = normalize_runtime_capabilities(metrics.capabilities);
             }
-            existing.capacity_cpu_millicores = metrics.capacity_cpu_millicores;
-            existing.capacity_gpus = metrics.capacity_gpus;
+            existing.capacity_cpu_millicores = capacity_cpu_millicores;
+            existing.capacity_gpus = capacity_gpus;
             existing.gpu_model = metrics.gpu_model;
             existing.gpu_vram_mib = metrics.gpu_vram_mib;
             existing.cuda_driver_version = metrics.cuda_driver_version;
@@ -4684,7 +4715,7 @@ impl ControlStore for MemoryStore {
             self.state.nodes.push(PersistedNode {
                 id: node.0.clone(),
                 last_heartbeat_unix_ms: now_unix_ms,
-                capacity_cpu: metrics.capacity_cpu,
+                capacity_cpu,
                 capacity_memory_mib: metrics.capacity_memory_mib,
                 physical_cpu: metrics.physical_cpu,
                 physical_memory_mib: metrics.physical_memory_mib,
@@ -4692,6 +4723,8 @@ impl ControlStore for MemoryStore {
                 host_cpu_used_pct: metrics.host_cpu_used_pct,
                 preempting: metrics.preempting,
                 pool,
+                availability_zone,
+                role,
                 active_ingress_sandboxes: metrics.active_ingress_sandboxes,
                 cached_artifacts,
                 peer_advertise_addr,
@@ -4712,8 +4745,8 @@ impl ControlStore for MemoryStore {
                 } else {
                     normalize_runtime_capabilities(metrics.capabilities)
                 },
-                capacity_cpu_millicores: metrics.capacity_cpu_millicores,
-                capacity_gpus: metrics.capacity_gpus,
+                capacity_cpu_millicores,
+                capacity_gpus,
                 gpu_model: metrics.gpu_model,
                 gpu_vram_mib: metrics.gpu_vram_mib,
                 cuda_driver_version: metrics.cuda_driver_version,
@@ -5262,6 +5295,13 @@ pub struct NodeHeartbeatMetrics {
     /// Worker pool identifier co-locating hosts with their same-region object store and edge proxy.
     #[serde(default = "default_pool_id")]
     pub pool: String,
+    /// Optional cloud availability zone (e.g. `"us-east-1a"`), used to keep
+    /// ordinary Peer CAS cache-acceleration fetches strictly within one AZ (Issue #85).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub availability_zone: Option<String>,
+    /// Cluster node role (`Compute` default vs. dedicated Tier-2 `CacheOnly`).
+    #[serde(default, skip_serializing_if = "NodeRole::is_default")]
+    pub role: NodeRole,
     /// Sandbox IDs currently serving active ingress streams (HTTP/WS/VNC/PTY) on this host.
     #[serde(default)]
     pub active_ingress_sandboxes: Vec<String>,
@@ -5328,6 +5368,8 @@ impl Default for NodeHeartbeatMetrics {
             host_cpu_used_pct: 0,
             preempting: false,
             pool: default_pool_id(),
+            availability_zone: None,
+            role: NodeRole::Compute,
             active_ingress_sandboxes: Vec::new(),
             recent_activity_sandboxes: Vec::new(),
             cached_artifacts: Vec::new(),
@@ -5366,6 +5408,10 @@ pub struct PersistedNode {
     pub preempting: bool,
     #[serde(default = "default_pool_id")]
     pub pool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub availability_zone: Option<String>,
+    #[serde(default, skip_serializing_if = "NodeRole::is_default")]
+    pub role: NodeRole,
     #[serde(default)]
     pub active_ingress_sandboxes: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -5456,6 +5502,10 @@ pub struct NodeCapacityView {
     pub id: String,
     #[serde(default = "default_pool_id")]
     pub pool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub availability_zone: Option<String>,
+    #[serde(default, skip_serializing_if = "NodeRole::is_default")]
+    pub role: NodeRole,
     pub last_heartbeat_unix_ms: u64,
     /// Effective schedulable vCPU capacity advertised by the node (includes any
     /// host `MABOX_CPU_OVERCOMMIT_RATIO`; `0` indicates soft-cordon).
@@ -5832,6 +5882,8 @@ impl ControlState {
                 NodeCapacityView {
                     id: node.id.clone(),
                     pool: node.pool_id().to_owned(),
+                    availability_zone: node.availability_zone.clone(),
+                    role: node.role,
                     last_heartbeat_unix_ms: node.last_heartbeat_unix_ms,
                     capacity_cpu: node.capacity_cpu,
                     capacity_memory_mib: node.capacity_memory_mib,
@@ -5849,7 +5901,8 @@ impl ControlState {
                         .saturating_sub(allocated_memory_mib),
                     active_sandboxes,
                     overcommitted,
-                    schedulable: (node.capacity_cpu > 0 || capacity_cpu_millicores > 0)
+                    schedulable: !node.role.is_cache_only()
+                        && (node.capacity_cpu > 0 || capacity_cpu_millicores > 0)
                         && node.capacity_memory_mib > 0
                         && !node.preempting
                         && node.lifecycle_state.is_schedulable(),
@@ -6291,16 +6344,128 @@ impl ControlState {
         }
         updated
     }
+}
 
-    /// Returns healthy same-pool peer artifact server URLs (`http(s)://host:port`)
-    /// that hold the requested checkpoint (either as its pinned `LocalOnly` /
-    /// `Uploading` owner or via `cached_artifacts`).
+/// Collects healthy same-pool, same-AZ Tier-2 `CacheOnly` nodes from `nodes`
+/// for worker heartbeat responses (`cache_nodes`), sorted deterministically by
+/// `node_id` so workers can run client-side Rendezvous Hashing without
+/// chunk-level heartbeat bloat (Issue #85 Phase 2).
+#[must_use]
+pub fn collect_healthy_cache_nodes(
+    nodes: &[PersistedNode],
+    pool: &str,
+    requester_az: Option<&str>,
+    exclude_node_id: Option<&str>,
+    now_unix_ms: u64,
+    max_heartbeat_age_ms: u64,
+) -> Vec<CacheNodeInfo> {
+    let target_pool = normalize_pool_id(pool);
+    let mut out: Vec<CacheNodeInfo> = nodes
+        .iter()
+        .filter_map(|node| {
+            if !node.role.is_cache_only()
+                || exclude_node_id == Some(node.id.as_str())
+                || node.pool_id() != target_pool
+                || node.preempting
+                || node.lifecycle_state != NodeLifecycleState::Active
+            {
+                return None;
+            }
+            if !availability_zones_compatible_for_peer_cache(
+                requester_az,
+                node.availability_zone.as_deref(),
+            ) {
+                return None;
+            }
+            if max_heartbeat_age_ms > 0
+                && now_unix_ms.saturating_sub(node.last_heartbeat_unix_ms) > max_heartbeat_age_ms
+            {
+                return None;
+            }
+            let addr = node.peer_advertise_addr.as_deref()?;
+            Some(CacheNodeInfo {
+                node_id: node.id.clone(),
+                peer_advertise_addr: addr.to_owned(),
+                availability_zone: node.availability_zone.clone(),
+            })
+        })
+        .collect();
+    out.sort_by(|left, right| left.node_id.cmp(&right.node_id));
+    out
+}
+
+impl ControlState {
+    /// Returns healthy same-pool, same-AZ Tier-2 `CacheOnly` nodes for worker
+    /// heartbeat discovery (Issue #85 Phase 2).
+    #[must_use]
+    pub fn healthy_cache_nodes_for_az(
+        &self,
+        pool: &str,
+        requester_az: Option<&str>,
+        exclude_node_id: Option<&str>,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+    ) -> Vec<CacheNodeInfo> {
+        collect_healthy_cache_nodes(
+            &self.nodes,
+            pool,
+            requester_az,
+            exclude_node_id,
+            now_unix_ms,
+            max_heartbeat_age_ms,
+        )
+    }
+
+    /// Returns healthy same-pool peer artifact server URLs that hold checkpoint
+    /// `(source_sandbox, checkpoint_id)` (allowing cross-AZ for `LocalOnly`
+    /// checkpoints where remote OSS has no copy).
     #[must_use]
     pub fn healthy_peer_addrs_for_checkpoint(
         &self,
         source_sandbox: &str,
         checkpoint_id: &str,
         pool: &str,
+        exclude_node_id: Option<&str>,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+    ) -> Vec<String> {
+        let target_az = exclude_node_id.and_then(|id| {
+            self.nodes
+                .iter()
+                .find(|n| n.id == id)
+                .and_then(|n| n.availability_zone.as_deref())
+        });
+        let is_local_only = self
+            .checkpoints
+            .iter()
+            .rev()
+            .find(|cp| cp.sandbox == source_sandbox && cp.checkpoint_id == checkpoint_id)
+            .is_some_and(|cp| matches!(cp.remote_state, CheckpointRemoteState::LocalOnly { .. }));
+        self.healthy_peer_addrs_for_checkpoint_in_az(
+            source_sandbox,
+            checkpoint_id,
+            pool,
+            target_az,
+            is_local_only,
+            exclude_node_id,
+            now_unix_ms,
+            max_heartbeat_age_ms,
+        )
+    }
+
+    /// Returns healthy same-pool peer artifact server URLs that hold checkpoint
+    /// `(source_sandbox, checkpoint_id)`, enforcing strict same-AZ filtering
+    /// unless `allow_cross_az` is `true` (reserved for `LocalOnly` checkpoints
+    /// and live peer migrations where remote OSS has no copy).
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn healthy_peer_addrs_for_checkpoint_in_az(
+        &self,
+        source_sandbox: &str,
+        checkpoint_id: &str,
+        pool: &str,
+        target_az: Option<&str>,
+        allow_cross_az: bool,
         exclude_node_id: Option<&str>,
         now_unix_ms: u64,
         max_heartbeat_age_ms: u64,
@@ -6314,7 +6479,7 @@ impl ControlState {
             .find(|cp| cp.sandbox == source_sandbox && cp.checkpoint_id == checkpoint_id)
             .and_then(|cp| cp.remote_state.pinned_owner());
 
-        let mut candidates: Vec<(bool, bool, u64, &str, &str)> = self
+        let mut candidates: Vec<(bool, bool, bool, u64, &str, &str)> = self
             .nodes
             .iter()
             .filter_map(|node| {
@@ -6322,6 +6487,13 @@ impl ControlState {
                     return None;
                 }
                 if node.pool_id() != target_pool {
+                    return None;
+                }
+                let same_az = availability_zones_compatible_for_peer_cache(
+                    target_az,
+                    node.availability_zone.as_deref(),
+                );
+                if !allow_cross_az && !same_az {
                     return None;
                 }
                 if matches!(
@@ -6344,6 +6516,7 @@ impl ControlState {
                 }
                 Some((
                     is_owner,
+                    same_az,
                     !node.preempting && node.lifecycle_state == NodeLifecycleState::Active,
                     node.capacity_memory_mib,
                     node.id.as_str(),
@@ -6358,11 +6531,12 @@ impl ControlState {
                 .cmp(&left.0)
                 .then_with(|| right.1.cmp(&left.1))
                 .then_with(|| right.2.cmp(&left.2))
-                .then_with(|| left.3.cmp(right.3))
+                .then_with(|| right.3.cmp(&left.3))
+                .then_with(|| left.4.cmp(right.4))
         });
 
         let mut out = Vec::new();
-        for (_, _, _, _, addr) in candidates {
+        for (_, _, _, _, _, addr) in candidates {
             if !out.iter().any(|existing: &String| existing == addr) {
                 out.push(addr.to_owned());
                 if out.len() >= MAX_PEER_HINTS {
@@ -6373,8 +6547,8 @@ impl ControlState {
         out
     }
 
-    /// Returns healthy same-pool peer artifact server URLs that advertise
-    /// `artifact_key` in their `cached_artifacts` inventory.
+    /// Returns healthy same-pool, same-AZ peer artifact server URLs that
+    /// advertise `artifact_key` in their `cached_artifacts` inventory.
     #[must_use]
     pub fn healthy_peer_addrs_for_artifact(
         &self,
@@ -6384,11 +6558,44 @@ impl ControlState {
         now_unix_ms: u64,
         max_heartbeat_age_ms: u64,
     ) -> Vec<String> {
+        let target_az = exclude_node_id.and_then(|id| {
+            self.nodes
+                .iter()
+                .find(|n| n.id == id)
+                .and_then(|n| n.availability_zone.as_deref())
+        });
+        self.healthy_peer_addrs_for_artifact_in_az(
+            artifact_key,
+            pool,
+            target_az,
+            exclude_node_id,
+            now_unix_ms,
+            max_heartbeat_age_ms,
+        )
+    }
+
+    /// Returns healthy same-pool, strictly same-AZ peer artifact server URLs
+    /// that advertise `artifact_key` in their `cached_artifacts` inventory
+    /// (Issue #85 Phase 0: never routes ordinary cache acceleration cross-AZ).
+    #[must_use]
+    pub fn healthy_peer_addrs_for_artifact_in_az(
+        &self,
+        artifact_key: &str,
+        pool: &str,
+        target_az: Option<&str>,
+        exclude_node_id: Option<&str>,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+    ) -> Vec<String> {
         let target_pool = normalize_pool_id(pool);
         let mut out = Vec::new();
         for node in &self.nodes {
             if exclude_node_id == Some(node.id.as_str())
                 || node.pool_id() != target_pool
+                || !availability_zones_compatible_for_peer_cache(
+                    target_az,
+                    node.availability_zone.as_deref(),
+                )
                 || matches!(
                     node.lifecycle_state,
                     NodeLifecycleState::Drained | NodeLifecycleState::Retired
@@ -6416,6 +6623,14 @@ impl ControlState {
 
     /// Resolves ordered intra-cluster peer artifact server URLs (`peer_hints`)
     /// for a dispatched `Start` or `Restore` command targeting `target_node_id`.
+    ///
+    /// Enforces Issue #85 Phase 0 AZ topology guards:
+    /// - Ordinary cache-acceleration peer hints strictly stay within the same
+    ///   `availability_zone` (failing closed whenever either node specifies an AZ
+    ///   and the AZs do not match).
+    /// - Cross-AZ hints are permitted ONLY for `LocalOnly` checkpoints or active
+    ///   peer migrations where remote OSS has no copy (still preferring same-AZ
+    ///   peers ahead of cross-AZ peers).
     #[must_use]
     #[allow(clippy::too_many_lines)]
     pub fn resolve_peer_hints_for_dispatch(
@@ -6433,14 +6648,12 @@ impl ControlState {
             }
         };
 
-        let target_pool = self
-            .nodes
-            .iter()
-            .find(|node| node.id == target_node_id)
-            .map_or_else(
-                || normalize_pool_id(&dispatch.request.spec.policy.pool),
-                PersistedNode::pool_id,
-            );
+        let target_node = self.nodes.iter().find(|node| node.id == target_node_id);
+        let target_pool = target_node.map_or_else(
+            || normalize_pool_id(&dispatch.request.spec.policy.pool),
+            PersistedNode::pool_id,
+        );
+        let target_az = target_node.and_then(|node| node.availability_zone.as_deref());
 
         let mut desired_keys = Vec::new();
         let mut push_key = |key: String| {
@@ -6451,10 +6664,35 @@ impl ControlState {
 
         match &dispatch.request.command.kind {
             NodeCommandKind::Restore { checkpoint } => {
-                for addr in self.healthy_peer_addrs_for_checkpoint(
+                let is_local_only_cp = self
+                    .checkpoints
+                    .iter()
+                    .rev()
+                    .find(|cp| {
+                        cp.sandbox == checkpoint.source_sandbox
+                            && cp.checkpoint_id == checkpoint.checkpoint_id
+                    })
+                    .is_some_and(|cp| {
+                        matches!(cp.remote_state, CheckpointRemoteState::LocalOnly { .. })
+                    });
+                let is_active_peer_migration = self
+                    .find_active_peer_migration_for_sandbox(
+                        &dispatch.tenant,
+                        &dispatch.request.command.sandbox,
+                    )
+                    .is_some_and(|plan| {
+                        plan.target_node == target_node_id
+                            && plan.checkpoint_id == checkpoint.checkpoint_id
+                    });
+                let allow_cross_az = is_local_only_cp
+                    || is_active_peer_migration
+                    || dispatch.request.local_only_checkpoint;
+                for addr in self.healthy_peer_addrs_for_checkpoint_in_az(
                     &checkpoint.source_sandbox,
                     &checkpoint.checkpoint_id,
                     target_pool,
+                    target_az,
+                    allow_cross_az,
                     Some(target_node_id),
                     now_unix_ms,
                     max_heartbeat_age_ms,
@@ -6500,6 +6738,13 @@ impl ControlState {
             .iter()
             .filter_map(|node| {
                 if node.id == target_node_id || node.pool_id() != target_pool {
+                    return None;
+                }
+                // Strictly same-AZ for all ordinary cache-acceleration peer hints.
+                if !availability_zones_compatible_for_peer_cache(
+                    target_az,
+                    node.availability_zone.as_deref(),
+                ) {
                     return None;
                 }
                 if matches!(
@@ -9288,12 +9533,34 @@ impl<S: ControlStore> ControlPlane<S> {
             return Ok(());
         }
         let pool = normalize_pool_id(&metrics.pool).to_owned();
-        let cached_artifacts = normalize_cached_artifacts(metrics.cached_artifacts);
+        let role = metrics.role;
+        let is_cache_only = role.is_cache_only();
+        let capacity_cpu = if is_cache_only {
+            0
+        } else {
+            metrics.capacity_cpu
+        };
+        let capacity_cpu_millicores = if is_cache_only {
+            0
+        } else {
+            metrics.capacity_cpu_millicores
+        };
+        let capacity_gpus = if is_cache_only {
+            0
+        } else {
+            metrics.capacity_gpus
+        };
+        let cached_artifacts = if is_cache_only {
+            Vec::new()
+        } else {
+            normalize_cached_artifacts(metrics.cached_artifacts)
+        };
         let peer_advertise_addr = normalize_peer_advertise_addr(metrics.peer_advertise_addr);
+        let availability_zone = normalize_availability_zone(metrics.availability_zone);
         self.mutate(|state| {
             if let Some(existing) = state.nodes.iter_mut().find(|entry| entry.id == node.0) {
                 existing.last_heartbeat_unix_ms = now_unix_ms;
-                existing.capacity_cpu = metrics.capacity_cpu;
+                existing.capacity_cpu = capacity_cpu;
                 existing.capacity_memory_mib = metrics.capacity_memory_mib;
                 existing.physical_cpu = metrics.physical_cpu;
                 existing.physical_memory_mib = metrics.physical_memory_mib;
@@ -9301,6 +9568,10 @@ impl<S: ControlStore> ControlPlane<S> {
                 existing.host_cpu_used_pct = metrics.host_cpu_used_pct;
                 existing.preempting = metrics.preempting;
                 existing.pool.clone_from(&pool);
+                if let Some(az) = &availability_zone {
+                    existing.availability_zone = Some(az.clone());
+                }
+                existing.role = role;
                 existing
                     .active_ingress_sandboxes
                     .clone_from(&metrics.active_ingress_sandboxes);
@@ -9328,8 +9599,8 @@ impl<S: ControlStore> ControlPlane<S> {
                     existing.capabilities =
                         normalize_runtime_capabilities(metrics.capabilities.clone());
                 }
-                existing.capacity_cpu_millicores = metrics.capacity_cpu_millicores;
-                existing.capacity_gpus = metrics.capacity_gpus;
+                existing.capacity_cpu_millicores = capacity_cpu_millicores;
+                existing.capacity_gpus = capacity_gpus;
                 existing.gpu_model.clone_from(&metrics.gpu_model);
                 existing.gpu_vram_mib = metrics.gpu_vram_mib;
                 existing
@@ -9342,7 +9613,7 @@ impl<S: ControlStore> ControlPlane<S> {
                 state.nodes.push(PersistedNode {
                     id: node.0.clone(),
                     last_heartbeat_unix_ms: now_unix_ms,
-                    capacity_cpu: metrics.capacity_cpu,
+                    capacity_cpu,
                     capacity_memory_mib: metrics.capacity_memory_mib,
                     physical_cpu: metrics.physical_cpu,
                     physical_memory_mib: metrics.physical_memory_mib,
@@ -9350,6 +9621,8 @@ impl<S: ControlStore> ControlPlane<S> {
                     host_cpu_used_pct: metrics.host_cpu_used_pct,
                     preempting: metrics.preempting,
                     pool: pool.clone(),
+                    availability_zone: availability_zone.clone(),
+                    role,
                     active_ingress_sandboxes: metrics.active_ingress_sandboxes.clone(),
                     cached_artifacts: cached_artifacts.clone(),
                     peer_advertise_addr: peer_advertise_addr.clone(),
@@ -9370,8 +9643,8 @@ impl<S: ControlStore> ControlPlane<S> {
                     } else {
                         normalize_runtime_capabilities(metrics.capabilities.clone())
                     },
-                    capacity_cpu_millicores: metrics.capacity_cpu_millicores,
-                    capacity_gpus: metrics.capacity_gpus,
+                    capacity_cpu_millicores,
+                    capacity_gpus,
                     gpu_model: metrics.gpu_model.clone(),
                     gpu_vram_mib: metrics.gpu_vram_mib,
                     cuda_driver_version: metrics.cuda_driver_version.clone(),
@@ -10216,12 +10489,18 @@ impl<S: ControlStore> ControlPlane<S> {
                     kind: command_kind,
                 });
             }
-            let (target_pool, target_lifecycle) = state
+            let (target_pool, target_lifecycle, target_role) = state
                 .nodes
                 .iter()
                 .find(|entry| entry.id == node.0)
-                .map(|entry| (entry.pool_id().to_owned(), entry.lifecycle_state))
+                .map(|entry| (entry.pool_id().to_owned(), entry.lifecycle_state, entry.role))
                 .ok_or_else(|| ControlError::NodeNotFound(node.clone()))?;
+            if target_role.is_cache_only() {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "node {} has role cache_only and cannot accept sandbox assignments",
+                    node.0
+                )));
+            }
             if matches!(
                 target_lifecycle,
                 NodeLifecycleState::Drained | NodeLifecycleState::Retired
@@ -10433,12 +10712,18 @@ impl<S: ControlStore> ControlPlane<S> {
                     kind: command_kind,
                 });
             }
-            let (target_pool, target_lifecycle) = state
+            let (target_pool, target_lifecycle, target_role) = state
                 .nodes
                 .iter()
                 .find(|entry| entry.id == node.0)
-                .map(|entry| (entry.pool_id().to_owned(), entry.lifecycle_state))
+                .map(|entry| (entry.pool_id().to_owned(), entry.lifecycle_state, entry.role))
                 .ok_or_else(|| ControlError::NodeNotFound(node.clone()))?;
+            if target_role.is_cache_only() {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "node {} has role cache_only and cannot accept sandbox restores",
+                    node.0
+                )));
+            }
             if matches!(
                 target_lifecycle,
                 NodeLifecycleState::Drained | NodeLifecycleState::Retired
@@ -12911,6 +13196,30 @@ impl<S: ControlStore> ControlPlane<S> {
             Ok(())
         })?;
         Ok(removed)
+    }
+
+    /// Returns healthy same-pool, same-AZ Tier-2 `CacheOnly` nodes for worker
+    /// heartbeat discovery (Issue #85 Phase 2).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when loading control state fails.
+    pub fn list_healthy_cache_nodes(
+        &self,
+        pool: &str,
+        requester_az: Option<&str>,
+        exclude_node_id: Option<&str>,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+    ) -> Result<Vec<CacheNodeInfo>, StoreError> {
+        let state = self.store.load()?;
+        Ok(state.healthy_cache_nodes_for_az(
+            pool,
+            requester_az,
+            exclude_node_id,
+            now_unix_ms,
+            max_heartbeat_age_ms,
+        ))
     }
 
     /// Marks an unassigned `Creating` sandbox as durably queued for automatic

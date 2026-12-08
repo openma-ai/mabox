@@ -40,6 +40,18 @@ const MAX_PEER_RESPONSE_HEADER_BYTES: usize = 16 * 1024;
 const MAX_PEER_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
 const STREAM_COPY_BUFFER_BYTES: usize = 64 * 1024;
 
+/// Default chunk granularity (256 KiB) used when deriving a Rendezvous Hashing
+/// (HRW) `chunk_idx` from a byte-range `offset` (Issue #85 Phase 2).
+pub const DEFAULT_PEER_SHARD_CHUNK_BYTES: u64 = 256 * 1024;
+
+/// Healthy same-AZ Tier-2 `CacheOnly` node advertised by the control plane for
+/// Rendezvous Hashing (HRW) chunk sharding (Issue #85 Phase 2).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CacheNodeEndpoint {
+    pub node_id: String,
+    pub peer_url: String,
+}
+
 /// Configuration for [`PeerFallbackBackend`] outbound HTTP/HTTPS peer reads.
 #[derive(Clone, Debug)]
 pub struct PeerClientConfig {
@@ -96,6 +108,7 @@ pub fn normalize_peer_url(raw: &str) -> Option<String> {
 #[derive(Debug, Default)]
 struct PeerHintState {
     default_peers: Vec<String>,
+    cache_nodes: Vec<CacheNodeEndpoint>,
     artifact_peers: HashMap<String, Vec<String>>,
     artifact_order: VecDeque<String>,
 }
@@ -208,19 +221,123 @@ impl PeerHintDirectory {
         }
     }
 
+    /// Replaces the healthy same-AZ Tier-2 `CacheOnly` node ring advertised by
+    /// the control plane for Rendezvous Hashing (HRW) chunk routing (Issue #85 Phase 2).
+    pub fn set_cache_nodes(&self, nodes: &[CacheNodeEndpoint]) {
+        let mut normalized: Vec<CacheNodeEndpoint> = Vec::with_capacity(nodes.len());
+        for entry in nodes {
+            let node_id = entry.node_id.trim();
+            if node_id.is_empty() {
+                continue;
+            }
+            let Some(peer_url) = normalize_peer_url(&entry.peer_url) else {
+                continue;
+            };
+            if !normalized
+                .iter()
+                .any(|existing| existing.node_id == node_id)
+            {
+                normalized.push(CacheNodeEndpoint {
+                    node_id: node_id.to_owned(),
+                    peer_url,
+                });
+            }
+        }
+        normalized.sort_by(|left, right| left.node_id.cmp(&right.node_id));
+        if let Ok(mut guard) = self.state.write() {
+            guard.cache_nodes = normalized;
+        }
+    }
+
+    /// Returns the currently registered same-AZ Tier-2 `CacheOnly` nodes.
+    #[must_use]
+    pub fn cache_nodes(&self) -> Vec<CacheNodeEndpoint> {
+        self.state
+            .read()
+            .map_or_else(|_| Vec::new(), |guard| guard.cache_nodes.clone())
+    }
+
+    /// Returns whether any default peers, artifact peer hints, or Tier-2 cache
+    /// nodes are currently registered.
+    #[must_use]
+    pub fn has_any_peers_or_cache_nodes(&self) -> bool {
+        self.state.read().is_ok_and(|guard| {
+            !guard.default_peers.is_empty()
+                || !guard.cache_nodes.is_empty()
+                || !guard.artifact_peers.is_empty()
+        })
+    }
+
+    /// Returns whether `peer_url` matches one of the currently registered Tier-2
+    /// `CacheOnly` nodes.
+    #[must_use]
+    pub fn is_cache_node_url(&self, peer_url: &str) -> bool {
+        let Some(norm) = normalize_peer_url(peer_url) else {
+            return false;
+        };
+        self.state
+            .read()
+            .is_ok_and(|guard| guard.cache_nodes.iter().any(|n| n.peer_url == norm))
+    }
+
+    /// Deterministically ranks all registered same-AZ Tier-2 `CacheOnly` nodes
+    /// for `(digest, chunk_idx)` using Rendezvous Hashing (HRW).
+    #[must_use]
+    pub fn rank_cache_nodes_for_chunk(
+        &self,
+        digest: &Digest,
+        chunk_idx: u64,
+    ) -> Vec<CacheNodeEndpoint> {
+        let Ok(guard) = self.state.read() else {
+            return Vec::new();
+        };
+        rank_cache_endpoints(&guard.cache_nodes, digest.as_str(), chunk_idx)
+    }
+
+    /// Selects the single primary same-AZ Tier-2 `CacheOnly` owner for
+    /// `(digest, chunk_idx)` via Rendezvous Hashing (HRW) so each hot chunk is
+    /// cached once per AZ with `~1/N` churn on membership changes.
+    #[must_use]
+    pub fn select_cache_node_for_chunk(
+        &self,
+        digest: &Digest,
+        chunk_idx: u64,
+    ) -> Option<CacheNodeEndpoint> {
+        self.rank_cache_nodes_for_chunk(digest, chunk_idx)
+            .into_iter()
+            .next()
+    }
+
+    /// Returns ordered, deduplicated peer URLs for fetching CAS blob `digest`
+    /// at `chunk_idx`:
+    /// 1. Explicit `artifact_peers` hints (fresh `LocalOnly` checkpoints & `#84` Pack Blobs).
+    /// 2. Primary Rendezvous-Hashed (HRW) same-AZ `CacheOnly` node for `(digest, chunk_idx)`.
+    /// 3. Fallback `default_peers`.
+    #[must_use]
+    pub fn peers_for_blob_chunk(&self, digest: &Digest, chunk_idx: u64) -> Vec<String> {
+        let key = format!("cas:{}", digest.as_str());
+        self.peers_for_key_with_hrw(&key, digest.as_str(), chunk_idx)
+    }
+
     /// Returns ordered, deduplicated peer URLs for fetching CAS blob `digest`.
     #[must_use]
     pub fn peers_for_blob(&self, digest: &Digest) -> Vec<String> {
-        self.peers_for_key(&format!("cas:{}", digest.as_str()))
+        self.peers_for_blob_chunk(digest, 0)
     }
 
     /// Returns ordered, deduplicated peer URLs for fetching checkpoint `(sandbox_id, checkpoint_id)`.
     #[must_use]
     pub fn peers_for_checkpoint(&self, sandbox_id: &str, checkpoint_id: &str) -> Vec<String> {
-        self.peers_for_key(&format!("cp:{sandbox_id}/{checkpoint_id}"))
+        let key = format!("cp:{sandbox_id}/{checkpoint_id}");
+        self.peers_for_key_with_hrw(&key, &key, 0)
     }
 
-    fn peers_for_key(&self, key: &str) -> Vec<String> {
+    fn peers_for_key_with_hrw(
+        &self,
+        key: &str,
+        hrw_object_key: &str,
+        chunk_idx: u64,
+    ) -> Vec<String> {
         let Ok(guard) = self.state.read() else {
             return Vec::new();
         };
@@ -232,6 +349,12 @@ impl PeerHintDirectory {
                 }
             }
         }
+        if let Some(primary_cache) =
+            select_primary_cache_endpoint(&guard.cache_nodes, hrw_object_key, chunk_idx)
+            && !out.iter().any(|p| p == &primary_cache.peer_url)
+        {
+            out.push(primary_cache.peer_url);
+        }
         for peer in &guard.default_peers {
             if !out.iter().any(|p| p == peer) {
                 out.push(peer.clone());
@@ -239,6 +362,30 @@ impl PeerHintDirectory {
         }
         out
     }
+}
+
+fn rank_cache_endpoints(
+    cache_nodes: &[CacheNodeEndpoint],
+    object_key: &str,
+    chunk_idx: u64,
+) -> Vec<CacheNodeEndpoint> {
+    if cache_nodes.is_empty() {
+        return Vec::new();
+    }
+    mabox_core::rank_cache_nodes_hrw(object_key, chunk_idx, cache_nodes, |n| n.node_id.as_str())
+        .into_iter()
+        .cloned()
+        .collect()
+}
+
+fn select_primary_cache_endpoint(
+    cache_nodes: &[CacheNodeEndpoint],
+    object_key: &str,
+    chunk_idx: u64,
+) -> Option<CacheNodeEndpoint> {
+    rank_cache_endpoints(cache_nodes, object_key, chunk_idx)
+        .into_iter()
+        .next()
 }
 
 fn dedup_normalized_peers(peers: &[String]) -> Vec<String> {
@@ -617,28 +764,34 @@ impl PeerFallbackBackend {
         length: u64,
         verify: &mut dyn FnMut(&[u8]) -> Result<(), StorageError>,
     ) -> Result<Option<Vec<u8>>, StorageError> {
-        match self.try_peers_blob_range_verified(digest, offset, length, verify) {
-            Ok(Some(bytes)) => Ok(Some(bytes)),
-            Ok(None) => Ok(None),
-            Err(err) => Err(err),
-        }
+        let chunk_idx = offset / DEFAULT_PEER_SHARD_CHUNK_BYTES;
+        self.fetch_blob_range_peers_only_for_chunk(digest, chunk_idx, offset, length, verify)
     }
 
-    fn try_peers_blob_range_verified(
+    /// Attempts to fetch byte range `[offset, offset + length)` from same-pool /
+    /// same-AZ peers ONLY using an explicit `chunk_idx` for Rendezvous Hashing
+    /// (HRW) sharding across Tier-2 `CacheOnly` nodes (Issue #85 Phase 2).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] on offset/length arithmetic overflow.
+    pub fn fetch_blob_range_peers_only_for_chunk(
         &self,
         digest: &Digest,
+        chunk_idx: u64,
         offset: u64,
         length: u64,
         verify: &mut dyn FnMut(&[u8]) -> Result<(), StorageError>,
     ) -> Result<Option<Vec<u8>>, StorageError> {
         let (result, _last_err) =
-            self.try_peers_blob_range_verified_with_err(digest, offset, length, verify)?;
+            self.try_peers_blob_range_verified_with_err(digest, chunk_idx, offset, length, verify)?;
         Ok(result)
     }
 
     fn try_peers_blob_range_verified_with_err(
         &self,
         digest: &Digest,
+        chunk_idx: u64,
         offset: u64,
         length: u64,
         verify: &mut dyn FnMut(&[u8]) -> Result<(), StorageError>,
@@ -654,7 +807,7 @@ impl PeerFallbackBackend {
             .map_err(|_| StorageError::Backend("peer range length exceeds usize".into()))?;
         let range_header = format!("bytes={offset}-{end_inclusive}");
         let path = format!("/v1/peer/blobs/{}", digest.as_str());
-        let peers = self.hints.peers_for_blob(digest);
+        let peers = self.hints.peers_for_blob_chunk(digest, chunk_idx);
         let mut last_error: Option<StorageError> = None;
 
         for peer in peers {
@@ -840,8 +993,9 @@ impl ArtifactBackend for PeerFallbackBackend {
         length: u64,
         verify: &mut dyn FnMut(&[u8]) -> Result<(), StorageError>,
     ) -> Result<Vec<u8>, StorageError> {
+        let chunk_idx = offset / DEFAULT_PEER_SHARD_CHUNK_BYTES;
         let (peer_hit, last_error) =
-            self.try_peers_blob_range_verified_with_err(digest, offset, length, verify)?;
+            self.try_peers_blob_range_verified_with_err(digest, chunk_idx, offset, length, verify)?;
         if let Some(bytes) = peer_hit {
             return Ok(bytes);
         }
@@ -934,7 +1088,9 @@ impl ArtifactBackend for PeerFallbackBackend {
                         last_error = Some(err);
                         continue;
                     }
-                    self.hints.record_manifest_blob_peers(&parsed, &peer);
+                    if !self.hints.is_cache_node_url(&peer) {
+                        self.hints.record_manifest_blob_peers(&parsed, &peer);
+                    }
                     self.stats
                         .peer_manifest_hits
                         .fetch_add(1, Ordering::Relaxed);
@@ -1656,5 +1812,89 @@ mod tests {
             "follower must wake with Failed state instead of deadlocking"
         );
         assert!(!map.lock().expect("lock").contains_key(&digest));
+    }
+
+    #[test]
+    fn hrw_cache_nodes_shard_chunks_deterministically_with_minimal_churn() {
+        use super::{CacheNodeEndpoint, PeerHintDirectory};
+
+        let dir = PeerHintDirectory::default();
+        let three_nodes = vec![
+            CacheNodeEndpoint {
+                node_id: "cache-a1".to_owned(),
+                peer_url: "http://10.85.1.1:9201".to_owned(),
+            },
+            CacheNodeEndpoint {
+                node_id: "cache-a2".to_owned(),
+                peer_url: "http://10.85.1.2:9201".to_owned(),
+            },
+            CacheNodeEndpoint {
+                node_id: "cache-a3".to_owned(),
+                peer_url: "http://10.85.1.3:9201".to_owned(),
+            },
+        ];
+        dir.set_cache_nodes(&three_nodes);
+
+        let digest = Digest::parse("a".repeat(64)).expect("digest");
+        let mut counts = std::collections::HashMap::<String, usize>::new();
+        let mut assignments_3 = Vec::with_capacity(600);
+        for chunk_idx in 0..600_u64 {
+            let winner = dir
+                .select_cache_node_for_chunk(&digest, chunk_idx)
+                .expect("winner");
+            // Determinism check: repeated selection returns identical node.
+            assert_eq!(
+                dir.select_cache_node_for_chunk(&digest, chunk_idx)
+                    .expect("repeat"),
+                winner
+            );
+            *counts.entry(winner.node_id.clone()).or_insert(0) += 1;
+            assignments_3.push(winner.node_id);
+        }
+        // Every node receives a roughly balanced share (~200/600).
+        for node in &three_nodes {
+            let share = counts.get(&node.node_id).copied().unwrap_or(0);
+            assert!(
+                (140..=260).contains(&share),
+                "expected balanced HRW share for {}, got {share}/600",
+                node.node_id
+            );
+        }
+
+        // Adding a 4th node remaps only ~1/4 of chunks (never reassigning between old nodes).
+        let mut four_nodes = three_nodes.clone();
+        four_nodes.push(CacheNodeEndpoint {
+            node_id: "cache-a4".to_owned(),
+            peer_url: "http://10.85.1.4:9201".to_owned(),
+        });
+        dir.set_cache_nodes(&four_nodes);
+        let mut moved = 0_usize;
+        for (idx, old_owner) in assignments_3.iter().enumerate() {
+            let new_owner = dir
+                .select_cache_node_for_chunk(&digest, idx as u64)
+                .expect("winner 4")
+                .node_id;
+            if &new_owner != old_owner {
+                assert_eq!(
+                    new_owner, "cache-a4",
+                    "HRW addition must only move keys onto the newly added node"
+                );
+                moved += 1;
+            }
+        }
+        assert!(
+            (100..=200).contains(&moved),
+            "expected ~1/4 (~150/600) HRW churn on 3->4 scale-out, got {moved}"
+        );
+
+        // Explicit artifact peer_hints ALWAYS rank ahead of the HRW cache node.
+        dir.register_blob_peers(&digest, &["http://10.85.1.99:9201".to_owned()]);
+        let peers = dir.peers_for_blob_chunk(&digest, 7);
+        assert_eq!(peers[0], "http://10.85.1.99:9201");
+        assert_eq!(
+            peers.len(),
+            2,
+            "should yield explicit peer hint + single primary HRW cache node"
+        );
     }
 }

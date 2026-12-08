@@ -67,6 +67,7 @@ pub use lisafs::{
     LISAFS_HEADER_LEN, LisafsMessage, LisafsSession, LisafsUnixServer, MAX_LISAFS_MESSAGE_BYTES,
     msg_id as lisafs_msg_id, read_lisafs_message_opt, write_lisafs_message,
 };
+pub use mabox_control::{NvmeCacheDomain, SharedNvmeCacheBudget};
 pub use manager::{PreparedHostVfsBind, SandboxVfsManager};
 pub use oci_backend::{
     ESTARGZ_FOOTER_LEN, ESTARGZ_FOOTER_MAGIC, EstargzToc, EstargzTocEntry, FileLazyLayerReader,

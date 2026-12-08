@@ -646,6 +646,17 @@ pub trait ControlRepository: Send + Sync + fmt::Debug {
         exchange_id: &'a str,
         now_unix_ms: u64,
     ) -> RepoFuture<'a, Result<Option<crate::ExchangeRecord>, ControlError>>;
+
+    /// Returns healthy same-pool, same-AZ Tier-2 `CacheOnly` nodes for worker
+    /// heartbeat discovery (Issue #85 Phase 2).
+    fn list_healthy_cache_nodes<'a>(
+        &'a self,
+        pool: &'a str,
+        requester_az: Option<&'a str>,
+        exclude_node_id: Option<&'a str>,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+    ) -> RepoFuture<'a, Result<Vec<crate::CacheNodeInfo>, StoreError>>;
 }
 
 // ---------------------------------------------------------------------------
@@ -1340,6 +1351,23 @@ impl ControlRepository for NormalizedPostgresStore {
         _now_unix_ms: u64,
     ) -> RepoFuture<'a, Result<Option<crate::ExchangeRecord>, ControlError>> {
         Box::pin(self.drop_exchange_async(tenant, exchange_id))
+    }
+
+    fn list_healthy_cache_nodes<'a>(
+        &'a self,
+        pool: &'a str,
+        requester_az: Option<&'a str>,
+        exclude_node_id: Option<&'a str>,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+    ) -> RepoFuture<'a, Result<Vec<crate::CacheNodeInfo>, StoreError>> {
+        Box::pin(self.list_healthy_cache_nodes_async(
+            pool,
+            requester_az,
+            exclude_node_id,
+            now_unix_ms,
+            max_heartbeat_age_ms,
+        ))
     }
 }
 
@@ -2524,6 +2552,23 @@ impl ControlRepository for LsmStore {
             store.drop_exchange(&tenant, &exchange_id, now_unix_ms)
         }))
     }
+
+    fn list_healthy_cache_nodes<'a>(
+        &'a self,
+        pool: &'a str,
+        requester_az: Option<&'a str>,
+        exclude_node_id: Option<&'a str>,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+    ) -> RepoFuture<'a, Result<Vec<crate::CacheNodeInfo>, StoreError>> {
+        Box::pin(std::future::ready(Ok(self.list_healthy_cache_nodes(
+            pool,
+            requester_az,
+            exclude_node_id,
+            now_unix_ms,
+            max_heartbeat_age_ms,
+        ))))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3679,6 +3724,23 @@ impl ControlRepository for SqliteStore {
             store.drop_exchange(&tenant, &exchange_id, now_unix_ms)
         }))
     }
+
+    fn list_healthy_cache_nodes<'a>(
+        &'a self,
+        pool: &'a str,
+        requester_az: Option<&'a str>,
+        exclude_node_id: Option<&'a str>,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+    ) -> RepoFuture<'a, Result<Vec<crate::CacheNodeInfo>, StoreError>> {
+        Box::pin(std::future::ready(Ok(self.list_healthy_cache_nodes(
+            pool,
+            requester_az,
+            exclude_node_id,
+            now_unix_ms,
+            max_heartbeat_age_ms,
+        ))))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4038,6 +4100,14 @@ enum ActorRequest {
         u64,
         oneshot::Sender<Result<Option<crate::ExchangeRecord>, ControlError>>,
     ),
+    ListHealthyCacheNodes {
+        pool: String,
+        requester_az: Option<String>,
+        exclude_node_id: Option<String>,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+        reply: oneshot::Sender<Result<Vec<crate::CacheNodeInfo>, StoreError>>,
+    },
 }
 
 /// Lock-free MPSC actor adapter exposing any synchronous [`ControlStore`]
@@ -4477,6 +4547,22 @@ fn dispatch_actor_request<S: ControlStore>(plane: &mut ControlPlane<S>, req: Act
         }
         ActorRequest::DropExchange(tenant, exchange_id, now_unix_ms, reply) => {
             let _ = reply.send(plane.drop_exchange(&tenant, &exchange_id, now_unix_ms));
+        }
+        ActorRequest::ListHealthyCacheNodes {
+            pool,
+            requester_az,
+            exclude_node_id,
+            now_unix_ms,
+            max_heartbeat_age_ms,
+            reply,
+        } => {
+            let _ = reply.send(plane.list_healthy_cache_nodes(
+                &pool,
+                requester_az.as_deref(),
+                exclude_node_id.as_deref(),
+                now_unix_ms,
+                max_heartbeat_age_ms,
+            ));
         }
     }
 }
@@ -5356,5 +5442,28 @@ impl ControlRepository for ControlStoreRepository {
         Box::pin(self.call_ctrl(move |reply| {
             ActorRequest::DropExchange(tenant, exchange_id, now_unix_ms, reply)
         }))
+    }
+
+    fn list_healthy_cache_nodes<'a>(
+        &'a self,
+        pool: &'a str,
+        requester_az: Option<&'a str>,
+        exclude_node_id: Option<&'a str>,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+    ) -> RepoFuture<'a, Result<Vec<crate::CacheNodeInfo>, StoreError>> {
+        let pool = pool.to_owned();
+        let requester_az = requester_az.map(ToOwned::to_owned);
+        let exclude_node_id = exclude_node_id.map(ToOwned::to_owned);
+        Box::pin(
+            self.call_store(move |reply| ActorRequest::ListHealthyCacheNodes {
+                pool,
+                requester_az,
+                exclude_node_id,
+                now_unix_ms,
+                max_heartbeat_age_ms,
+                reply,
+            }),
+        )
     }
 }

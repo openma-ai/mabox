@@ -3,6 +3,7 @@
 pub mod acp;
 pub mod exchange;
 pub mod parking;
+pub mod peer;
 
 pub use exchange::{
     CommitBarrierRequest, CreateExchangeRequest, DEFAULT_EXCHANGE_POOL, ExchangeDurabilityMode,
@@ -13,6 +14,10 @@ pub use exchange::{
 pub use parking::{
     DEFAULT_IDLE_PARK_TIMEOUT_MS, DEFAULT_MAX_WAKE_BUFFER_BYTES, DEFAULT_RESUME_SESSION_HEADER,
     WsResumeSessionClaims,
+};
+pub use peer::{
+    CacheNodeInfo, NodeRole, availability_zones_compatible_for_peer_cache,
+    normalize_availability_zone,
 };
 
 use std::collections::BTreeMap;

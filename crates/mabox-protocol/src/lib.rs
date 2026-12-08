@@ -3,6 +3,7 @@
 pub mod acp;
 pub mod exchange;
 pub mod mesh;
+pub mod peer;
 
 pub use exchange::{
     CommitBarrierRequest, CreateExchangeRequest, DEFAULT_EXCHANGE_POOL, ExchangeDurabilityMode,
@@ -15,6 +16,10 @@ pub use mesh::{
     PRIVATE_MESH_DNS_SUFFIX, PrivateMeshProtocol, PrivateNetworkEndpoint,
     PrivateNetworkEndpointKind, PrivateNetworkEndpointState, PrivateNetworkL4Rule,
     PrivateNetworkPolicyMode, PrivateNetworkRecord, PrivateNetworkRuleAction,
+};
+pub use peer::{
+    CacheNodeInfo, NodeRole, availability_zones_compatible_for_peer_cache,
+    normalize_availability_zone,
 };
 
 use std::collections::BTreeMap;

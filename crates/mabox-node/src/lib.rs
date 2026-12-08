@@ -98,7 +98,8 @@ pub use preemption::{
     AwsImdsPreemptionProbe, AzureImdsPreemptionProbe, DEFAULT_CLOUD_METADATA_ADDR,
     DEFAULT_PREEMPTION_HTTP_TIMEOUT, DEFAULT_PREEMPTION_PROBE_INTERVAL, FilePreemptionProbe,
     GcpMetadataPreemptionProbe, HttpWebhookPreemptionProbe, PreemptionNotice, PreemptionProbeChain,
-    PreemptionProbeSource, PreemptionSeverity,
+    PreemptionProbeSource, PreemptionSeverity, detect_availability_zone_from_metadata,
+    resolve_availability_zone,
 };
 pub use private_mesh::{
     NodePrivateMeshManager, convert_control_sync_to_mesh, to_pure_default_policy,

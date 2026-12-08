@@ -241,6 +241,8 @@ impl ControlTransport for DirectControlTransport {
                 host_cpu_used_pct: request.host_cpu_used_pct,
                 preempting: request.preempting,
                 pool: request.pool,
+                availability_zone: request.availability_zone,
+                role: request.role,
                 active_ingress_sandboxes: request.active_ingress_sandboxes,
                 recent_activity_sandboxes: request.recent_activity_sandboxes,
                 cached_artifacts: request.cached_artifacts,
@@ -275,6 +277,7 @@ impl ControlTransport for DirectControlTransport {
             data_rpcs: out.data_rpcs,
             artifact_prewarms: out.artifact_prewarms,
             private_networks: out.private_networks,
+            cache_nodes: out.cache_nodes,
         })
     }
 
@@ -693,6 +696,8 @@ pub async fn start_dev_server(
     let mut worker_config = ShardedWorkerConfig {
         node_id: options.node_id.clone(),
         pool: mabox_control::DEFAULT_POOL_ID.to_owned(),
+        availability_zone: None,
+        role: mabox_control::NodeRole::Compute,
         physical_cpu,
         overcommit,
         explicit_cpu: options.capacity_cpu,
@@ -742,6 +747,8 @@ pub async fn start_dev_server(
         dormant_handler: Some(Arc::new(DormantFsHandler::new())),
         mesh_advertise_addr,
         private_mesh: private_mesh.clone(),
+        vfs_manager: None,
+        peer_client_config: None,
     };
     let (advertised_cpu, advertised_memory_mib) =
         compute_worker_advertised_capacity(&worker_config, detect_local_host_memory_info());

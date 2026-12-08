@@ -2197,6 +2197,26 @@ impl SqliteStore {
         self.inner.commit_exchange_barrier(request)
     }
 
+    /// Returns healthy same-pool, same-AZ Tier-2 `CacheOnly` nodes for worker
+    /// heartbeat discovery (Issue #85 Phase 2).
+    #[must_use]
+    pub fn list_healthy_cache_nodes(
+        &self,
+        pool: &str,
+        requester_az: Option<&str>,
+        exclude_node_id: Option<&str>,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+    ) -> Vec<crate::CacheNodeInfo> {
+        self.inner.list_healthy_cache_nodes(
+            pool,
+            requester_az,
+            exclude_node_id,
+            now_unix_ms,
+            max_heartbeat_age_ms,
+        )
+    }
+
     /// Queries item and partition ranges with live `peer_hints` from SQLite node heartbeats.
     ///
     /// # Errors

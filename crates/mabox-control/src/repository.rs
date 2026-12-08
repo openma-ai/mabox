@@ -647,7 +647,6 @@ pub trait ControlRepository: Send + Sync + fmt::Debug {
         now_unix_ms: u64,
     ) -> RepoFuture<'a, Result<Option<crate::ExchangeRecord>, ControlError>>;
 
-    /// Creates (or idempotently replays) a tenant-scoped East-West `PrivateNetwork` (Issue #87).
     fn create_private_network<'a>(
         &'a self,
         request: &'a crate::CreatePrivateNetworkRequest,
@@ -692,6 +691,17 @@ pub trait ControlRepository: Send + Sync + fmt::Debug {
         &'a self,
         node_id: &'a str,
     ) -> RepoFuture<'a, Result<Vec<crate::NodePrivateNetworkSync>, ControlError>>;
+
+    /// Returns healthy same-pool, same-AZ Tier-2 `CacheOnly` nodes for worker
+    /// heartbeat discovery (Issue #85 Phase 2).
+    fn list_healthy_cache_nodes<'a>(
+        &'a self,
+        pool: &'a str,
+        requester_az: Option<&'a str>,
+        exclude_node_id: Option<&'a str>,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+    ) -> RepoFuture<'a, Result<Vec<crate::CacheNodeInfo>, StoreError>>;
 }
 
 // ---------------------------------------------------------------------------
@@ -1438,6 +1448,23 @@ impl ControlRepository for NormalizedPostgresStore {
         node_id: &'a str,
     ) -> RepoFuture<'a, Result<Vec<crate::NodePrivateNetworkSync>, ControlError>> {
         Box::pin(self.node_private_network_syncs_async(node_id))
+    }
+
+    fn list_healthy_cache_nodes<'a>(
+        &'a self,
+        pool: &'a str,
+        requester_az: Option<&'a str>,
+        exclude_node_id: Option<&'a str>,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+    ) -> RepoFuture<'a, Result<Vec<crate::CacheNodeInfo>, StoreError>> {
+        Box::pin(self.list_healthy_cache_nodes_async(
+            pool,
+            requester_az,
+            exclude_node_id,
+            now_unix_ms,
+            max_heartbeat_age_ms,
+        ))
     }
 }
 
@@ -2704,6 +2731,23 @@ impl ControlRepository for LsmStore {
             self.node_private_network_syncs(node_id)
         )))
     }
+
+    fn list_healthy_cache_nodes<'a>(
+        &'a self,
+        pool: &'a str,
+        requester_az: Option<&'a str>,
+        exclude_node_id: Option<&'a str>,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+    ) -> RepoFuture<'a, Result<Vec<crate::CacheNodeInfo>, StoreError>> {
+        Box::pin(std::future::ready(Ok(self.list_healthy_cache_nodes(
+            pool,
+            requester_az,
+            exclude_node_id,
+            now_unix_ms,
+            max_heartbeat_age_ms,
+        ))))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3941,6 +3985,23 @@ impl ControlRepository for SqliteStore {
             self.node_private_network_syncs(node_id)
         )))
     }
+
+    fn list_healthy_cache_nodes<'a>(
+        &'a self,
+        pool: &'a str,
+        requester_az: Option<&'a str>,
+        exclude_node_id: Option<&'a str>,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+    ) -> RepoFuture<'a, Result<Vec<crate::CacheNodeInfo>, StoreError>> {
+        Box::pin(std::future::ready(Ok(self.list_healthy_cache_nodes(
+            pool,
+            requester_az,
+            exclude_node_id,
+            now_unix_ms,
+            max_heartbeat_age_ms,
+        ))))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4331,6 +4392,14 @@ enum ActorRequest {
         String,
         oneshot::Sender<Result<Vec<crate::NodePrivateNetworkSync>, ControlError>>,
     ),
+    ListHealthyCacheNodes {
+        pool: String,
+        requester_az: Option<String>,
+        exclude_node_id: Option<String>,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+        reply: oneshot::Sender<Result<Vec<crate::CacheNodeInfo>, StoreError>>,
+    },
 }
 
 /// Lock-free MPSC actor adapter exposing any synchronous [`ControlStore`]
@@ -4791,6 +4860,22 @@ fn dispatch_actor_request<S: ControlStore>(plane: &mut ControlPlane<S>, req: Act
         }
         ActorRequest::NodePrivateNetworkSyncs(node_id, reply) => {
             let _ = reply.send(plane.node_private_network_syncs(&node_id));
+        }
+        ActorRequest::ListHealthyCacheNodes {
+            pool,
+            requester_az,
+            exclude_node_id,
+            now_unix_ms,
+            max_heartbeat_age_ms,
+            reply,
+        } => {
+            let _ = reply.send(plane.list_healthy_cache_nodes(
+                &pool,
+                requester_az.as_deref(),
+                exclude_node_id.as_deref(),
+                now_unix_ms,
+                max_heartbeat_age_ms,
+            ));
         }
     }
 }
@@ -5740,5 +5825,28 @@ impl ControlRepository for ControlStoreRepository {
     ) -> RepoFuture<'a, Result<Vec<crate::NodePrivateNetworkSync>, ControlError>> {
         let node_id = node_id.to_owned();
         Box::pin(self.call_ctrl(move |reply| ActorRequest::NodePrivateNetworkSyncs(node_id, reply)))
+    }
+
+    fn list_healthy_cache_nodes<'a>(
+        &'a self,
+        pool: &'a str,
+        requester_az: Option<&'a str>,
+        exclude_node_id: Option<&'a str>,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+    ) -> RepoFuture<'a, Result<Vec<crate::CacheNodeInfo>, StoreError>> {
+        let pool = pool.to_owned();
+        let requester_az = requester_az.map(ToOwned::to_owned);
+        let exclude_node_id = exclude_node_id.map(ToOwned::to_owned);
+        Box::pin(
+            self.call_store(move |reply| ActorRequest::ListHealthyCacheNodes {
+                pool,
+                requester_az,
+                exclude_node_id,
+                now_unix_ms,
+                max_heartbeat_age_ms,
+                reply,
+            }),
+        )
     }
 }

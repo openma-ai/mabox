@@ -788,6 +788,102 @@ fn parse_default_metadata_addr() -> SocketAddr {
         .unwrap_or_else(|_| SocketAddr::from(([169, 254, 169, 254], 80)))
 }
 
+/// Probes cloud instance metadata endpoints (AWS `IMDSv2`, GCP Metadata Server,
+/// Azure IMDS) at `addr` with a short bounded `timeout` to auto-detect the
+/// host's cloud availability zone (Issue #85 Phase 0).
+#[must_use]
+pub fn detect_availability_zone_from_metadata(
+    addr: SocketAddr,
+    timeout: Duration,
+) -> Option<String> {
+    // 1. AWS EC2 IMDSv2 (`/latest/api/token` -> `/latest/meta-data/placement/availability-zone`).
+    if let Some((200, token_bytes)) = http_request(
+        addr,
+        timeout,
+        "PUT",
+        "/latest/api/token",
+        "169.254.169.254",
+        &[("X-aws-ec2-metadata-token-ttl-seconds", "60")],
+    ) && let Ok(token) = std::str::from_utf8(&token_bytes)
+    {
+        let token = token.trim();
+        if !token.is_empty()
+            && let Some((200, body)) = http_request(
+                addr,
+                timeout,
+                "GET",
+                "/latest/meta-data/placement/availability-zone",
+                "169.254.169.254",
+                &[("X-aws-ec2-metadata-token", token)],
+            )
+            && let Ok(text) = std::str::from_utf8(&body)
+            && let Some(az) = mabox_control::normalize_availability_zone(Some(text.to_owned()))
+        {
+            return Some(az);
+        }
+    }
+
+    // 2. GCP Metadata Server (`/computeMetadata/v1/instance/zone` -> `projects/<num>/zones/<zone>`).
+    if let Some((200, body)) = http_request(
+        addr,
+        timeout,
+        "GET",
+        "/computeMetadata/v1/instance/zone",
+        "metadata.google.internal",
+        &[("Metadata-Flavor", "Google")],
+    ) && let Ok(text) = std::str::from_utf8(&body)
+    {
+        let last_segment = text.trim().rsplit('/').next().unwrap_or_default();
+        if let Some(az) = mabox_control::normalize_availability_zone(Some(last_segment.to_owned()))
+        {
+            return Some(az);
+        }
+    }
+
+    // 3. Azure IMDS (`/metadata/instance/compute/zone?api-version=2021-02-01&format=text`).
+    if let Some((200, body)) = http_request(
+        addr,
+        timeout,
+        "GET",
+        "/metadata/instance/compute/zone?api-version=2021-02-01&format=text",
+        "169.254.169.254",
+        &[("Metadata", "true")],
+    ) && let Ok(text) = std::str::from_utf8(&body)
+        && let Some(az) = mabox_control::normalize_availability_zone(Some(text.to_owned()))
+    {
+        return Some(az);
+    }
+
+    None
+}
+
+/// Resolves the host's availability zone from an explicit CLI override,
+/// `MABOX_AVAILABILITY_ZONE`, or (when `probe_cloud_metadata` is true) cloud
+/// instance metadata auto-detection (Issue #85 Phase 0).
+#[must_use]
+pub fn resolve_availability_zone(
+    cli_override: Option<&str>,
+    probe_cloud_metadata: bool,
+) -> Option<String> {
+    if let Some(az) =
+        mabox_control::normalize_availability_zone(cli_override.map(ToOwned::to_owned))
+    {
+        return Some(az);
+    }
+    if let Some(az) =
+        mabox_control::normalize_availability_zone(std::env::var("MABOX_AVAILABILITY_ZONE").ok())
+    {
+        return Some(az);
+    }
+    if probe_cloud_metadata {
+        return detect_availability_zone_from_metadata(
+            parse_default_metadata_addr(),
+            DEFAULT_PREEMPTION_HTTP_TIMEOUT,
+        );
+    }
+    None
+}
+
 fn http_request(
     addr: SocketAddr,
     timeout: Duration,

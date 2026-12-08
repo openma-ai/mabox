@@ -16,8 +16,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use mabox_control::{
-    NodeApplyRequest, NodeEvent, NodeExecResult, NodeWireMessage, ProfileCatalog, SandboxPolicy,
-    normalize_pool_id, read_node_frame, write_node_frame,
+    CacheNodeInfo, NodeApplyRequest, NodeEvent, NodeExecResult, NodeRole, NodeWireMessage,
+    ProfileCatalog, SandboxPolicy, normalize_pool_id, read_node_frame, write_node_frame,
 };
 #[cfg(test)]
 use mabox_core::SandboxState;
@@ -32,13 +32,14 @@ use mabox_node::{
     InMemoryRuntime, InMemoryRuntimeConfig, IsolateEngineKind, IsolateRuntime,
     IsolateRuntimeConfig, LinuxNamespaceConfig, LinuxNamespaceRuntime, LoopbackNode,
     MAX_DRAIN_CONCURRENCY, MacosVmSlotCoordinator, ManagedRuntime, NodeMetricsServerHandle,
-    NodeShard, OvercommitConfig, PeerArtifactServerHandle, PeerClientConfig, PeerFallbackBackend,
-    PeerHintDirectory, PeerServerConfig, PhysicalCoreAllocator, PreemptionProbeChain,
-    PreemptionSeverity, RuntimeBackendKind, RuntimeSelection, SandboxTelemetrySnapshot,
-    ShardedWorkerConfig, WorkerPollRequest, WorkerPollResponse, WslRuntime, WslRuntimeConfig,
-    auto_worker_concurrency, auto_worker_shards, cleanup_sharded_orphans, detect_host_memory,
-    detect_local_host_memory_mib, probe_host_runtime_report, probe_lazy_memory_capabilities,
-    reattach_sharded_sandboxes, require_firecracker_host, run_sharded_worker,
+    NodeShard, OvercommitConfig, PeerArtifactServerHandle, PeerCasChunkFetcher, PeerClientConfig,
+    PeerFallbackBackend, PeerHintDirectory, PeerServerConfig, PhysicalCoreAllocator,
+    PreemptionProbeChain, PreemptionSeverity, RuntimeBackendKind, RuntimeSelection,
+    SandboxTelemetrySnapshot, ShardedWorkerConfig, WorkerPollRequest, WorkerPollResponse,
+    WslRuntime, WslRuntimeConfig, auto_worker_concurrency, auto_worker_shards,
+    cleanup_sharded_orphans, detect_host_memory, detect_local_host_memory_mib,
+    probe_host_runtime_report, probe_lazy_memory_capabilities, reattach_sharded_sandboxes,
+    require_firecracker_host, resolve_availability_zone, run_sharded_worker,
     start_peer_artifact_server,
 };
 #[cfg(test)]
@@ -46,8 +47,8 @@ use mabox_node::{CheckpointRef, RuntimeControl};
 use mabox_proxy::ingress_tunnel::{WorkerIngressRegistry, WorkerTunnelPoolHandle};
 use mabox_storage::{
     CompressedObjectStore, DEFAULT_MAX_MEMORY_LAYERS, DEFAULT_REMOTE_EAGER_PREFETCH_MIB,
-    DEFAULT_REMOTE_PREFETCH_CHUNKS, FilesystemObjectStore, GcsObjectStore, ObjectArtifactBackend,
-    S3ObjectStore,
+    DEFAULT_REMOTE_PREFETCH_CHUNKS, FilesystemObjectStore, GcsObjectStore, LayerStore,
+    LayerStoreConfig, ObjectArtifactBackend, S3ObjectStore, SharedNvmeCacheBudget,
 };
 use mabox_uffd::{DEFAULT_PREFETCH_PAGES, is_supported as uffd_is_supported};
 use mabox_vfs::{OutboundEndpointPolicy, SandboxVfsManager};
@@ -61,6 +62,7 @@ const DEFAULT_CONTROL_LONG_POLL_MS: u64 = 25_000;
 const DEFAULT_ACTIVE_LONG_POLL_MS: u64 = 25_000;
 const DEFAULT_ACTIVE_LONG_POLL_GRACE_MS: u64 = 60_000;
 const DEFAULT_LOCAL_GC_INTERVAL_SECS: u64 = 600;
+const DEFAULT_CACHE_ONLY_PEER_MAX_CONCURRENCY: usize = 128;
 #[cfg(test)]
 const SHUTDOWN_SLEEP_SLICE: Duration = Duration::from_millis(100);
 const HTTP_EVENT_POOL_MAX_IDLE: usize = 16;
@@ -117,10 +119,59 @@ fn install_shutdown_signal_handler() {
 #[cfg(not(unix))]
 fn install_shutdown_signal_handler() {}
 
+fn parse_node_role_str(raw: &str) -> Result<NodeRole, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "compute" => Ok(NodeRole::Compute),
+        "cache-only" | "cache_only" | "cacheonly" => Ok(NodeRole::CacheOnly),
+        other => Err(format!(
+            "invalid node role {other:?}; expected 'compute' or 'cache-only'"
+        )),
+    }
+}
+
+fn parse_cli_invocation(
+    args: &[String],
+) -> Result<(String, Option<NodeRole>, Option<String>), String> {
+    let mut command: Option<String> = None;
+    let mut role: Option<NodeRole> = None;
+    let mut availability_zone: Option<String> = None;
+    let mut idx = 0_usize;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if let Some(val) = arg.strip_prefix("--role=") {
+            role = Some(parse_node_role_str(val)?);
+        } else if arg == "--role" {
+            idx += 1;
+            let val = args
+                .get(idx)
+                .ok_or_else(|| "--role requires a value ('compute' or 'cache-only')".to_owned())?;
+            role = Some(parse_node_role_str(val)?);
+        } else if let Some(val) = arg.strip_prefix("--availability-zone=") {
+            availability_zone = mabox_control::normalize_availability_zone(Some(val.to_owned()));
+        } else if arg == "--availability-zone" {
+            idx += 1;
+            let val = args
+                .get(idx)
+                .ok_or_else(|| "--availability-zone requires a value".to_owned())?;
+            availability_zone = mabox_control::normalize_availability_zone(Some(val.to_owned()));
+        } else if command.is_none() {
+            command = Some(arg.to_owned());
+        }
+        idx += 1;
+    }
+    Ok((
+        command.unwrap_or_else(|| "preflight".to_owned()),
+        role,
+        availability_zone,
+    ))
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     mabox_control::observability::init_tracing("mabox-node-agent");
     mabox_node::install_default_crypto_provider();
-    let command = env::args().nth(1).unwrap_or_else(|| "preflight".to_owned());
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let (command, cli_role, cli_az) = parse_cli_invocation(&raw_args)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
     match command.as_str() {
         "preflight" => {
             let capabilities = require_firecracker_host()?;
@@ -145,7 +196,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "serve-stdio" => serve_stdio()?,
         "serve-framed-stdio" => serve_framed_stdio()?,
         "serve-tcp" => serve_tcp()?,
-        "serve-control" => serve_control()?,
+        "serve-control" => serve_control(cli_role, cli_az.as_deref())?,
         "bake-golden" => bake_golden()?,
         "build-template" => build_template_cli()?,
         "-h" | "--help" | "help" => print_help(),
@@ -372,6 +423,8 @@ impl ControlTransport for HttpControlTransport {
         let poll_body = NodePollRequest {
             node_id: request.node_id,
             pool: request.pool,
+            availability_zone: request.availability_zone,
+            role: request.role,
             capacity_cpu: request.capacity_cpu,
             capacity_memory_mib: request.capacity_memory_mib,
             now_unix_ms: request.now_unix_ms,
@@ -419,6 +472,7 @@ impl ControlTransport for HttpControlTransport {
                     data_rpcs: resp.data_rpcs,
                     artifact_prewarms: resp.artifact_prewarms,
                     private_networks: resp.private_networks,
+                    cache_nodes: resp.cache_nodes,
                 })
                 .map_err(|error| error.to_string())
         })
@@ -1276,11 +1330,51 @@ fn build_control_backend_runtime(
     }
 }
 
+fn resolve_unified_nvme_cache_capacity_bytes() -> u64 {
+    if let Some(mib) = env::var("MABOX_NVME_CACHE_CAPACITY_MIB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+    {
+        return mib.saturating_mul(1024 * 1024);
+    }
+    let hot = env::var("MABOX_HOT_CACHE_MIB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .map(|mib| mib.saturating_mul(1024 * 1024));
+    let warm = env::var("MABOX_WARM_CACHE_MIB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .map(|mib| mib.saturating_mul(1024 * 1024));
+    match (hot, warm) {
+        (Some(h), Some(w)) => h.saturating_add(w),
+        (None, Some(w)) => w,
+        (Some(h), None) => h,
+        (None, None) => LayerStoreConfig::default().warm_cache_capacity_bytes,
+    }
+}
+
 #[allow(clippy::too_many_lines)]
-fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
+fn serve_control(
+    cli_role: Option<NodeRole>,
+    cli_availability_zone: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let cloud_only = env::var("MABOX_CLOUD_ONLY")
         .is_ok_and(|value| value.eq_ignore_ascii_case("true"))
         || env::var("MABOX_PROFILE").is_ok_and(|value| value.eq_ignore_ascii_case("cloud"));
+    let node_role = match cli_role {
+        Some(role) => role,
+        None => match env::var("MABOX_NODE_ROLE").ok() {
+            Some(raw) => parse_node_role_str(&raw)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?,
+            None => NodeRole::Compute,
+        },
+    };
+    let auto_detect_az =
+        parse_bool_env_default(env::var("MABOX_AUTO_DETECT_AZ").ok().as_deref(), cloud_only);
+    let availability_zone = resolve_availability_zone(cli_availability_zone, auto_detect_az);
     let requested_runtime = match env::var("MABOX_RUNTIME").ok().as_deref() {
         Some(raw) if !raw.trim().is_empty() => RuntimeSelection::parse(Some(raw))
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?,
@@ -1301,9 +1395,13 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
     let cloud_runtime_policy = CloudRuntimePolicy::from_env(allow_cloud_apple_vz)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let host_report = probe_host_runtime_report();
-    let backend_kind = requested_runtime
-        .resolve_for_node_with_policy(&host_report, cloud_only, &cloud_runtime_policy)
-        .map_err(|error| io::Error::new(io::ErrorKind::Unsupported, error))?;
+    let backend_kind = if node_role.is_cache_only() {
+        RuntimeBackendKind::InMemory
+    } else {
+        requested_runtime
+            .resolve_for_node_with_policy(&host_report, cloud_only, &cloud_runtime_policy)
+            .map_err(|error| io::Error::new(io::ErrorKind::Unsupported, error))?
+    };
     let control_endpoint = env::var("MABOX_CONTROL_ENDPOINT")?;
     let mut control = ControlClient::parse(&control_endpoint)?;
     if cloud_only && control.api_token.is_none() {
@@ -1411,7 +1509,8 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
     let peer_listen_addr = env::var("MABOX_PEER_LISTEN_ADDR")
         .ok()
         .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty());
+        .filter(|v| !v.is_empty())
+        .or_else(|| node_role.is_cache_only().then(|| "0.0.0.0:9201".to_owned()));
     let peer_advertise_addr_env =
         mabox_control::normalize_peer_advertise_addr(env::var("MABOX_PEER_ADVERTISE_ADDR").ok());
     let peer_hints = PeerHintDirectory::default();
@@ -1421,6 +1520,9 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         tls_client_config: peer_tls_client,
         ..PeerClientConfig::default()
     };
+    let unified_nvme_budget = Arc::new(SharedNvmeCacheBudget::new(
+        resolve_unified_nvme_cache_capacity_bytes(),
+    ));
 
     let (first_runtime, profiles, overcommit, fallback_memory_mib) = build_control_backend_runtime(
         backend_kind,
@@ -1431,8 +1533,16 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
         edge_tunnel_count,
         &control_endpoint,
         physical_cpu,
-        explicit_capacity_cpu,
-        explicit_capacity_memory_mib,
+        if node_role.is_cache_only() {
+            Some(0)
+        } else {
+            explicit_capacity_cpu
+        },
+        if node_role.is_cache_only() {
+            Some(0)
+        } else {
+            explicit_capacity_memory_mib
+        },
         true,
         None,
         None,
@@ -1446,10 +1556,51 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
     // Share ONE initialized LayerStore (and its single GcsObjectStore Tokio runtime,
     // `known_remote`, `verified_cache`, and `lazy_memory_cache`), ONE node-wide
     // pre-allocated `TapSlotPool`, and ONE bounded `CheckpointUploadManager` pool
-    // across all worker shards.
-    let shared_storage = first_runtime.shared_storage();
+    // across all worker shards. For `NodeRole::CacheOnly`, construct a dedicated
+    // NVMe `LayerStore` wired directly to the configured upstream object store
+    // without requiring microVM host capabilities.
+    let shared_storage = if node_role.is_cache_only() {
+        let storage_backend =
+            env::var("MABOX_STORAGE_BACKEND").unwrap_or_else(|_| "local".to_owned());
+        let endpoint = env::var("MABOX_OBJECT_STORE_ENDPOINT").ok();
+        let remote_backend = build_remote_artifact_backend(&storage_backend, endpoint.as_deref())?;
+        let cache_root = state_dir.join("storage");
+        let store_cfg = LayerStoreConfig {
+            hot_cache_capacity_bytes: unified_nvme_budget.total_capacity_bytes(),
+            warm_cache_capacity_bytes: unified_nvme_budget.total_capacity_bytes(),
+            ..LayerStoreConfig::default()
+        };
+        let store = match remote_backend {
+            Some(remote) => LayerStore::with_backend(cache_root, store_cfg, remote),
+            None => LayerStore::with_config(cache_root, store_cfg),
+        }
+        .with_shared_nvme_budget(Arc::clone(&unified_nvme_budget));
+        Some(store)
+    } else {
+        first_runtime
+            .shared_storage()
+            .map(|store| store.with_shared_nvme_budget(Arc::clone(&unified_nvme_budget)))
+    };
     let shared_tap_pool = first_runtime.shared_tap_pool();
     let shared_upload_manager = first_runtime.shared_upload_manager();
+    let host_vfs_manager = SandboxVfsManager::new_with_shared_nvme_budget(
+        state_dir.join("vfs"),
+        OutboundEndpointPolicy::from_env(),
+        Arc::clone(&unified_nvme_budget),
+    )
+    .map(Arc::new)
+    .ok();
+    if let Some(vfs) = &host_vfs_manager {
+        let peer_backend = Arc::new(PeerFallbackBackend::new(
+            None,
+            peer_hints.clone(),
+            peer_client_config.clone(),
+        ));
+        vfs.set_peer_chunk_fetcher(Some(Arc::new(PeerCasChunkFetcher::new(
+            shared_storage.clone(),
+            peer_backend,
+        ))));
+    }
     let reattach_enabled = env::var("MABOX_REATTACH_ON_RESTART").map_or(true, |raw| {
         !matches!(
             raw.trim().to_ascii_lowercase().as_str(),
@@ -1507,11 +1658,16 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
     let (peer_server_handle, peer_advertise_addr) = if let Some(listen_addr) = peer_listen_addr {
         if let Some(storage) = shared_storage.clone() {
             let (tls_server_config, tls_client_auth_required) = load_peer_tls_server_config()?;
+            let default_peer_concurrency = if node_role.is_cache_only() {
+                DEFAULT_CACHE_ONLY_PEER_MAX_CONCURRENCY
+            } else {
+                DEFAULT_PEER_MAX_CONCURRENCY
+            };
             let max_concurrent_transfers = env::var("MABOX_PEER_MAX_CONCURRENCY")
                 .ok()
                 .and_then(|v| v.trim().parse::<usize>().ok())
                 .filter(|&v| v > 0)
-                .unwrap_or(DEFAULT_PEER_MAX_CONCURRENCY);
+                .unwrap_or(default_peer_concurrency);
             let max_bandwidth_bytes_per_sec = env::var("MABOX_PEER_MAX_BANDWIDTH_MIB_S")
                 .ok()
                 .and_then(|v| v.trim().parse::<u64>().ok())
@@ -1532,6 +1688,10 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
                     tls_server_config,
                     tls_client_auth_required,
                     allow_insecure_no_auth,
+                    allow_upstream_fetch: node_role.is_cache_only(),
+                    vfs_read_cache: host_vfs_manager
+                        .as_ref()
+                        .map(|v| Arc::clone(v.read_cache())),
                     max_concurrent_transfers,
                     max_bandwidth_bytes_per_sec,
                     ..PeerServerConfig::default()
@@ -1542,6 +1702,9 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
             tracing::info!(
                 listen_addr = %handle.addr(),
                 advertise_addr = ?derived_advertise,
+                role = %node_role.as_str(),
+                availability_zone = ?availability_zone,
+                allow_upstream_fetch = node_role.is_cache_only(),
                 max_concurrent_transfers,
                 max_bandwidth_bytes_per_sec = ?max_bandwidth_bytes_per_sec,
                 node_id = %node_id,
@@ -1768,10 +1931,20 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
     let worker_config = ShardedWorkerConfig {
         node_id,
         pool: node_pool,
+        availability_zone,
+        role: node_role,
         physical_cpu,
         overcommit,
-        explicit_cpu: explicit_capacity_cpu,
-        explicit_memory_mib: explicit_capacity_memory_mib,
+        explicit_cpu: if node_role.is_cache_only() {
+            Some(0)
+        } else {
+            explicit_capacity_cpu
+        },
+        explicit_memory_mib: if node_role.is_cache_only() {
+            Some(0)
+        } else {
+            explicit_capacity_memory_mib
+        },
         fallback_memory_mib,
         scale_explicit_with_overcommit: true,
         lifecycle_concurrency: concurrency,
@@ -1820,6 +1993,8 @@ fn serve_control() -> Result<(), Box<dyn std::error::Error>> {
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty()),
         private_mesh: None,
+        vfs_manager: host_vfs_manager,
+        peer_client_config: Some(peer_client_config),
     };
 
     install_shutdown_signal_handler();
@@ -2132,6 +2307,8 @@ struct NodePollResponse {
     artifact_prewarms: Vec<mabox_control::NodeArtifactPrewarmDispatch>,
     #[serde(default)]
     private_networks: Vec<mabox_control::NodePrivateNetworkSync>,
+    #[serde(default)]
+    cache_nodes: Vec<CacheNodeInfo>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2187,6 +2364,10 @@ struct NodePollRequest {
     node_id: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pool: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    availability_zone: Option<String>,
+    #[serde(skip_serializing_if = "NodeRole::is_default")]
+    role: NodeRole,
     capacity_cpu: u32,
     capacity_memory_mib: u64,
     now_unix_ms: u64,
@@ -3686,27 +3867,12 @@ fn runtime_from_storage_backend(
     runtime_from_storage_backend_with_peers(config, backend, endpoint, None, None)
 }
 
-#[allow(clippy::too_many_lines)]
-fn runtime_from_storage_backend_with_peers(
-    config: FirecrackerRuntimeConfig,
+fn build_remote_artifact_backend(
     backend: &str,
     endpoint: Option<&str>,
-    peer_hints: Option<PeerHintDirectory>,
-    peer_client_config: Option<PeerClientConfig>,
-) -> Result<FirecrackerRuntime, Box<dyn std::error::Error>> {
+) -> Result<Option<Arc<dyn mabox_storage::ArtifactBackend>>, Box<dyn std::error::Error>> {
     match backend {
-        "local" => {
-            if let Some(hints) = peer_hints {
-                let peer_backend = Arc::new(PeerFallbackBackend::new(
-                    None,
-                    hints,
-                    peer_client_config.unwrap_or_default(),
-                )) as Arc<dyn mabox_storage::ArtifactBackend>;
-                Ok(FirecrackerRuntime::new_with_backend(config, peer_backend))
-            } else {
-                Ok(FirecrackerRuntime::new(config))
-            }
-        }
+        "local" => Ok(None),
         "object" => {
             let endpoint = endpoint.ok_or_else(|| {
                 io::Error::new(
@@ -3714,7 +3880,7 @@ fn runtime_from_storage_backend_with_peers(
                     "MABOX_OBJECT_STORE_ENDPOINT is required for the object backend",
                 )
             })?;
-            let backend = if let Some(root) = endpoint.strip_prefix("file://") {
+            let remote = if let Some(root) = endpoint.strip_prefix("file://") {
                 // Keep `put` durable while skipping redundant `fsync` on local
                 // cache hydration from shared POSIX stores (3FS/CPFS/Lustre/NFS).
                 Arc::new(
@@ -3793,25 +3959,52 @@ fn runtime_from_storage_backend_with_peers(
                     }
                 }
             };
-            let effective_backend = if let Some(hints) = peer_hints {
-                Arc::new(PeerFallbackBackend::new(
-                    Some(backend),
-                    hints,
-                    peer_client_config.unwrap_or_default(),
-                )) as Arc<dyn mabox_storage::ArtifactBackend>
-            } else {
-                backend
-            };
-            Ok(FirecrackerRuntime::new_with_backend(
-                config,
-                effective_backend,
-            ))
+            Ok(Some(remote))
         }
         other => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("unsupported MABOX_STORAGE_BACKEND value: {other}"),
         )
         .into()),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn runtime_from_storage_backend_with_peers(
+    config: FirecrackerRuntimeConfig,
+    backend: &str,
+    endpoint: Option<&str>,
+    peer_hints: Option<PeerHintDirectory>,
+    peer_client_config: Option<PeerClientConfig>,
+) -> Result<FirecrackerRuntime, Box<dyn std::error::Error>> {
+    match build_remote_artifact_backend(backend, endpoint)? {
+        None => {
+            if let Some(hints) = peer_hints {
+                let peer_backend = Arc::new(PeerFallbackBackend::new(
+                    None,
+                    hints,
+                    peer_client_config.unwrap_or_default(),
+                )) as Arc<dyn mabox_storage::ArtifactBackend>;
+                Ok(FirecrackerRuntime::new_with_backend(config, peer_backend))
+            } else {
+                Ok(FirecrackerRuntime::new(config))
+            }
+        }
+        Some(remote) => {
+            let effective_backend = if let Some(hints) = peer_hints {
+                Arc::new(PeerFallbackBackend::new(
+                    Some(remote),
+                    hints,
+                    peer_client_config.unwrap_or_default(),
+                )) as Arc<dyn mabox_storage::ArtifactBackend>
+            } else {
+                remote
+            };
+            Ok(FirecrackerRuntime::new_with_backend(
+                config,
+                effective_backend,
+            ))
+        }
     }
 }
 
@@ -4185,7 +4378,7 @@ fn build_template_cli() -> Result<(), Box<dyn std::error::Error>> {
 fn print_help() {
     println!(
         "mabox-node-agent\n\n  preflight            Check mandatory Firecracker host capabilities\n  probe                Report Firecracker and local container capabilities as JSON\n  serve-stdio          Apply newline-delimited JSON commands\n  serve-framed-stdio   Apply length-delimited native node frames\n  serve-tcp            Listen for length-delimited native node frames\n  serve-control        Poll the native control server and apply commands\n  bake-golden          Cold-boot baseline VM, bake read-only Golden Snapshot, emit RuntimeProfile JSON\n\nEnvironment for serve modes\n  MABOX_RUNTIME (default firecracker; local non-cloud serve-control also accepts auto, container, in-memory)\n  MABOX_CONTAINER_ENGINE (optional docker or podman executable for container runtime)\n  MABOX_LOCAL_DEFAULT_IMAGE (default alpine:3.20 when mapping /rootfs.ext4 in container runtime)\n  MABOX_FIRECRACKER_BIN\n  MABOX_KERNEL_IMAGE\n  MABOX_STATE_DIR (default /var/lib/mabox)\n  MABOX_NODE_ADDR (serve-tcp default 0.0.0.0:9090)\n  MABOX_CONTROL_ENDPOINT (serve-control, http://host:port)\n  MABOX_NODE_ID (serve-control default node-agent)\n  MABOX_CAPACITY_MEMORY_MIB (auto-detected from /proc/meminfo when unset)\n  MABOX_CONTROL_POLL_MS (serve-control base poll interval, default 500)\n  MABOX_CONTROL_IDLE_POLL_MAX_MS (serve-control adaptive idle backoff cap, default 5000)\n  MABOX_CONTROL_LONG_POLL_MS (long-poll wait_ms sent to control server, default 25000; set 0 for scale-to-zero idle backoff)\n  MABOX_CONTROL_ACTIVE_LONG_POLL_MS (adaptive long-poll wait_ms while sandboxes are running when MABOX_CONTROL_LONG_POLL_MS=0, default 25000; 0 disables)\n  MABOX_CONTROL_ACTIVE_GRACE_MS (grace window before reverting to idle backoff after last active sandbox, default 60000)\n  MABOX_NODE_SHARDS (consistent-hash shard count, auto-derived as (nproc/6).clamp(4,32) when unset)\n  MABOX_NODE_CONCURRENCY (lifecycle concurrency budget, auto-derived as (nproc/2).clamp(8,64) when unset)\n  MABOX_HOST_PRESET (semantic host preset: balanced [default], agent-density, or ci-dedicated; explicit env vars override preset defaults)\n  MABOX_HUGE_PAGES (optional host default hugetlbfs setting: none or 2M; defaults to 2M under ci-dedicated)\n  MABOX_LOCAL_GC_INTERVAL_SECS (periodic local LayerStore GC interval, default 600; 0 disables)\n  MABOX_HOT_CACHE_MIB (node-local hot CAS cache capacity in MiB, auto-derived as min(25% avail disk, 32 GiB) when unset)\n  MABOX_WARM_CACHE_MIB (node-local warm CAS cache capacity in MiB, auto-derived as min(50% avail disk, 96 GiB) when unset)\n  MABOX_CHECKPOINT_TIMING (emit checkpoint phase timings when set)\n  MABOX_OBJECT_STORE_COMPRESSION (set false or none to disable zstd transport)\n  MABOX_OBJECT_STORE_COMPRESSION_MIN_BYTES (default 4096)\n  MABOX_OBJECT_STORE_COMPRESSION_LEVEL (default 3)\n  MABOX_OBJECT_STORE_PRECOMPRESS_IMPORT (opt in to prepared zstd during CAS import)\n  MABOX_INCREMENTAL_SNAPSHOTS (Firecracker diff snapshots after the first full snapshot, default true)\n  MABOX_EVICT_ON_PAUSE (terminate paused VM and delete local disk after checkpoint commit, default false)\n  MABOX_UFFD_LAZY_MEMORY (serve restored VM memory lazily via built-in userfaultfd server when supported, default true)\n  MABOX_PREFER_SHARED_LOCAL_MEMORY (map local full/Golden Snapshot memory via MAP_PRIVATE File page-cache sharing across VMs instead of private UFFDIO_COPY pages, default true)\n  MABOX_UFFD_PREFETCH_PAGES (contiguous pages prefetched per UFFD fault, default 16, range 1..=64)\n  MABOX_CHUNKED_LAZY_MEMORY (publish seekable 256 KiB chunked memory blobs for cross-node Range-GET UFFD, default true)\n  MABOX_CHUNKED_LAZY_ROOTFS (publish seekable 256 KiB chunked rootfs indices for cross-node ublk lazy rootfs, default true with remote storage)\n  MABOX_UBLK_LAZY_ROOTFS (mount remote chunked rootfs via Linux /dev/ublkb<id> CoW without full rootfs download on cold nodes, default true with remote storage)\n  MABOX_REMOTE_PREFETCH_CHUNKS (logical look-ahead chunks coalesced per cold-node Range-GET miss, default 16)
-  MABOX_REMOTE_EAGER_PREFETCH_MIB (compressed MiB eagerly streamed in parallel during cold-node remote lazy restore, default 64; 0 disables)\n  MABOX_MAX_MEMORY_LAYERS (max incremental memory layers before automatic compaction, default 8; 0 or none disables)\n  MABOX_CPU_OVERCOMMIT_RATIO (CPU oversubscription multiplier >= 1.0, default 1.0)\n  MABOX_MEMORY_OVERCOMMIT_RATIO (memory oversubscription multiplier >= 1.0, default 1.0)\n  MABOX_MEMORY_RESERVE_MIB (physical host RAM reserved before memory overcommit, default 512)\n  MABOX_MEMORY_MAX_UTILIZATION_PCT (hard physical RAM watermark 1..=99 that soft-cordons and rejects launches; default 85 when memory overcommit > 1.0)\n  MABOX_CPU_MAX_UTILIZATION_PCT (optional hard physical CPU watermark 1..=99 that locally soft-cordons capacity to 0; default 0 = governed by control-plane scheduler/autoscaler)\n  MABOX_BALLOON_RECLAIM_THRESHOLD_PCT (soft physical RAM watermark 1..=99 that proactively inflates virtio-balloon; default 75 when memory overcommit > 1.0)\n  MABOX_PROXY_AUDIT (emit built-in vsock egress proxy JSON audit events when set)\n  MABOX_PROFILES_JSON (optional JSON overlay of workload trimming RuntimeProfile entries)\n  MABOX_BALLOON_MIB (optional Firecracker virtio-balloon target size in MiB)\n  MABOX_FREE_PAGE_REPORTING (enable virtio-balloon free page reporting when true)\n  MABOX_LAZY_MEMORY_SOCKET (optional node-local shared ublk provider socket)\n  MABOX_LAZY_MEMORY_TIMEOUT_MS (lazy provider request timeout, default 1000)\n  MABOX_TLS_CERT_FILE / MABOX_TLS_KEY_FILE / MABOX_TLS_CLIENT_CA_FILE (native rustls TLS/mTLS for serve-tcp)\n  MABOX_TLS_CA_FILE / MABOX_TLS_CLIENT_CERT_FILE / MABOX_TLS_CLIENT_KEY_FILE (native rustls TLS/mTLS client for serve-control)\n  MABOX_TAP_NETWORKING (enable built-in virtio-net/TAP + nftables L3 CIDR firewalling when true; default false/air-gapped)\n  MABOX_TAP_SUBNET / MABOX_TAP_DNS / MABOX_TAP_UPSTREAM_IFACE / MABOX_TAP_MTU / MABOX_TAP_NAT / MABOX_TAP_RX_RATE_MIB_S / MABOX_TAP_TX_RATE_MIB_S\n  MABOX_PIN_PHYSICAL_CORES (pin Firecracker vCPUs onto distinct physical host CPU cores tpc=1 and set smt=false; default false)\n  MABOX_PREEMPTION_PROBES (cloud-agnostic preemption probe list: comma-separated file,gcp,aws,azure,http or auto)\n  MABOX_PREEMPTING_FILE / MABOX_PREEMPTION_HTTP_URL / MABOX_PREEMPTION_HTTP_HEADER / MABOX_GCP_PREEMPTION_PROBE / MABOX_AWS_PREEMPTION_PROBE / MABOX_AZURE_PREEMPTION_PROBE\n  MABOX_PEER_LISTEN_ADDR / MABOX_PEER_ADVERTISE_ADDR / MABOX_PEER_AUTH_TOKEN / MABOX_PEER_MAX_CONCURRENCY / MABOX_PEER_MAX_BANDWIDTH_MIB_S / MABOX_PEER_TLS_* (authenticated read-only intra-cluster Peer CAS server & 3-tier fallback)\n  MABOX_DRAIN_STRATEGY (peer | remote | destroy; default remote when MABOX_SHUTDOWN_CHECKPOINT=true else destroy)\n  MABOX_DRAIN_HANDOFF_TIMEOUT_SECS (grace window for peer-based drain handoff before fallback, default 30)\n  MABOX_DRAIN_CONCURRENCY (bounded parallel shard drain concurrency on shutdown/preemption, default 8, range 1..=64)"
+  MABOX_REMOTE_EAGER_PREFETCH_MIB (compressed MiB eagerly streamed in parallel during cold-node remote lazy restore, default 64; 0 disables)\n  MABOX_MAX_MEMORY_LAYERS (max incremental memory layers before automatic compaction, default 8; 0 or none disables)\n  MABOX_CPU_OVERCOMMIT_RATIO (CPU oversubscription multiplier >= 1.0, default 1.0)\n  MABOX_MEMORY_OVERCOMMIT_RATIO (memory oversubscription multiplier >= 1.0, default 1.0)\n  MABOX_MEMORY_RESERVE_MIB (physical host RAM reserved before memory overcommit, default 512)\n  MABOX_MEMORY_MAX_UTILIZATION_PCT (hard physical RAM watermark 1..=99 that soft-cordons and rejects launches; default 85 when memory overcommit > 1.0)\n  MABOX_CPU_MAX_UTILIZATION_PCT (optional hard physical CPU watermark 1..=99 that locally soft-cordons capacity to 0; default 0 = governed by control-plane scheduler/autoscaler)\n  MABOX_BALLOON_RECLAIM_THRESHOLD_PCT (soft physical RAM watermark 1..=99 that proactively inflates virtio-balloon; default 75 when memory overcommit > 1.0)\n  MABOX_PROXY_AUDIT (emit built-in vsock egress proxy JSON audit events when set)\n  MABOX_PROFILES_JSON (optional JSON overlay of workload trimming RuntimeProfile entries)\n  MABOX_BALLOON_MIB (optional Firecracker virtio-balloon target size in MiB)\n  MABOX_FREE_PAGE_REPORTING (enable virtio-balloon free page reporting when true)\n  MABOX_LAZY_MEMORY_SOCKET (optional node-local shared ublk provider socket)\n  MABOX_LAZY_MEMORY_TIMEOUT_MS (lazy provider request timeout, default 1000)\n  MABOX_TLS_CERT_FILE / MABOX_TLS_KEY_FILE / MABOX_TLS_CLIENT_CA_FILE (native rustls TLS/mTLS for serve-tcp)\n  MABOX_TLS_CA_FILE / MABOX_TLS_CLIENT_CERT_FILE / MABOX_TLS_CLIENT_KEY_FILE (native rustls TLS/mTLS client for serve-control)\n  MABOX_TAP_NETWORKING (enable built-in virtio-net/TAP + nftables L3 CIDR firewalling when true; default false/air-gapped)\n  MABOX_TAP_SUBNET / MABOX_TAP_DNS / MABOX_TAP_UPSTREAM_IFACE / MABOX_TAP_MTU / MABOX_TAP_NAT / MABOX_TAP_RX_RATE_MIB_S / MABOX_TAP_TX_RATE_MIB_S\n  MABOX_PIN_PHYSICAL_CORES (pin Firecracker vCPUs onto distinct physical host CPU cores tpc=1 and set smt=false; default false)\n  MABOX_PREEMPTION_PROBES (cloud-agnostic preemption probe list: comma-separated file,gcp,aws,azure,http or auto)\n  MABOX_PREEMPTING_FILE / MABOX_PREEMPTION_HTTP_URL / MABOX_PREEMPTION_HTTP_HEADER / MABOX_GCP_PREEMPTION_PROBE / MABOX_AWS_PREEMPTION_PROBE / MABOX_AZURE_PREEMPTION_PROBE\n  MABOX_PEER_LISTEN_ADDR / MABOX_PEER_ADVERTISE_ADDR / MABOX_PEER_AUTH_TOKEN / MABOX_PEER_MAX_CONCURRENCY / MABOX_PEER_MAX_BANDWIDTH_MIB_S / MABOX_PEER_TLS_* (authenticated read-only intra-cluster Peer CAS server & 3-tier fallback)\n  MABOX_NODE_ROLE / --role (compute [default] | cache-only dedicated Tier-2 AZ cache node)\n  MABOX_AVAILABILITY_ZONE / --availability-zone / MABOX_AUTO_DETECT_AZ (AZ-aware Peer CAS routing & Tier-2 discovery)\n  MABOX_NVME_CACHE_CAPACITY_MIB (unified host NVMe cache budget shared across LayerStore and mabox-vfs)\n  MABOX_DRAIN_STRATEGY (peer | remote | destroy; default remote when MABOX_SHUTDOWN_CHECKPOINT=true else destroy)\n  MABOX_DRAIN_HANDOFF_TIMEOUT_SECS (grace window for peer-based drain handoff before fallback, default 30)\n  MABOX_DRAIN_CONCURRENCY (bounded parallel shard drain concurrency on shutdown/preemption, default 8, range 1..=64)"
     );
 }
 
@@ -4574,6 +4767,8 @@ MemAvailable:   12000000 kB
         let short_poll = NodePollRequest {
             node_id: "node-1".to_owned(),
             pool: String::new(),
+            availability_zone: None,
+            role: super::NodeRole::Compute,
             capacity_cpu: 4,
             capacity_memory_mib: 8192,
             now_unix_ms: 1000,
@@ -4903,6 +5098,8 @@ MemAvailable:   12000000 kB
         let req = super::NodePollRequest {
             node_id: "w-1".to_owned(),
             pool: "gcp-us".to_owned(),
+            availability_zone: Some("us-central1-a".to_owned()),
+            role: super::NodeRole::Compute,
             capacity_cpu: 6,
             capacity_memory_mib: 12_288,
             now_unix_ms: 1_000,
@@ -5027,5 +5224,42 @@ MemAvailable:   12000000 kB
         assert_eq!(crun_override.net_prewarm_slots, Some(12));
         assert_eq!(crun_override.cgroup_memory_high_pct, Some(78));
         assert!(crun_override.prefer_lazy_oci_vfs);
+    }
+
+    #[test]
+    fn cli_invocation_parses_cache_only_role_and_availability_zone() {
+        let args: Vec<String> = vec![
+            "serve-control",
+            "--role",
+            "cache-only",
+            "--availability-zone",
+            "US-East-1A",
+        ]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+        let (cmd, role, az) = super::parse_cli_invocation(&args).expect("parse cli");
+        assert_eq!(cmd, "serve-control");
+        assert_eq!(role, Some(super::NodeRole::CacheOnly));
+        assert_eq!(az.as_deref(), Some("us-east-1a"));
+
+        let eq_args: Vec<String> = vec![
+            "--role=compute",
+            "--availability-zone=eu-west-1b",
+            "serve-control",
+        ]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+        let (cmd2, role2, az2) = super::parse_cli_invocation(&eq_args).expect("parse eq cli");
+        assert_eq!(cmd2, "serve-control");
+        assert_eq!(role2, Some(super::NodeRole::Compute));
+        assert_eq!(az2.as_deref(), Some("eu-west-1b"));
+
+        let bad_args: Vec<String> = vec!["serve-control", "--role", "invalid-role"]
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert!(super::parse_cli_invocation(&bad_args).is_err());
     }
 }

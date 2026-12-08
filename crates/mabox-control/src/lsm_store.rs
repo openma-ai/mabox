@@ -2286,15 +2286,22 @@ impl LsmStore {
             .as_ref()
             .map_or_else(|| self.inner.alloc_order(), |existing| existing.order);
         let pool = crate::normalize_pool_id(&metrics.pool).to_owned();
+        let role = metrics.role;
         let recent_activity = metrics.recent_activity_sandboxes;
-        let cached_artifacts = crate::normalize_cached_artifacts(metrics.cached_artifacts);
+        let cached_artifacts = if role.is_cache_only() {
+            Vec::new()
+        } else {
+            crate::normalize_cached_artifacts(metrics.cached_artifacts)
+        };
         let peer_advertise_addr = crate::normalize_peer_advertise_addr(metrics.peer_advertise_addr);
         let mesh_advertise_addr = crate::normalize_mesh_advertise_addr(metrics.mesh_advertise_addr);
         let prev_mesh_addr = existing_arc
             .as_ref()
             .and_then(|e| e.item.mesh_advertise_addr.clone());
+        let availability_zone = crate::normalize_availability_zone(metrics.availability_zone);
         let (
             prev_peer_addr,
+            prev_availability_zone,
             prev_release,
             prev_agent_ver,
             prev_compat,
@@ -2306,6 +2313,7 @@ impl LsmStore {
         ) = existing_arc.as_ref().map_or_else(
             || {
                 (
+                    None,
                     None,
                     String::new(),
                     String::new(),
@@ -2320,6 +2328,7 @@ impl LsmStore {
             |e| {
                 (
                     e.item.peer_advertise_addr.clone(),
+                    e.item.availability_zone.clone(),
                     e.item.release_id.clone(),
                     e.item.agent_version.clone(),
                     e.item.supported_compat_classes.clone(),
@@ -2331,12 +2340,27 @@ impl LsmStore {
                 )
             },
         );
+        let capacity_cpu = if role.is_cache_only() {
+            0
+        } else {
+            metrics.capacity_cpu
+        };
+        let capacity_cpu_millicores = if role.is_cache_only() {
+            0
+        } else {
+            metrics.capacity_cpu_millicores
+        };
+        let capacity_gpus = if role.is_cache_only() {
+            0
+        } else {
+            metrics.capacity_gpus
+        };
         let persisted = Arc::new(Ordered {
             order,
             item: PersistedNode {
                 id: node.0.clone(),
                 last_heartbeat_unix_ms: now_unix_ms,
-                capacity_cpu: metrics.capacity_cpu,
+                capacity_cpu,
                 capacity_memory_mib: metrics.capacity_memory_mib,
                 physical_cpu: metrics.physical_cpu,
                 physical_memory_mib: metrics.physical_memory_mib,
@@ -2344,6 +2368,8 @@ impl LsmStore {
                 host_cpu_used_pct: metrics.host_cpu_used_pct,
                 preempting: metrics.preempting,
                 pool,
+                availability_zone: availability_zone.or(prev_availability_zone),
+                role,
                 active_ingress_sandboxes: metrics.active_ingress_sandboxes,
                 cached_artifacts,
                 peer_advertise_addr: peer_advertise_addr.or(prev_peer_addr),
@@ -2377,8 +2403,8 @@ impl LsmStore {
                 } else {
                     crate::normalize_runtime_capabilities(metrics.capabilities)
                 },
-                capacity_cpu_millicores: metrics.capacity_cpu_millicores,
-                capacity_gpus: metrics.capacity_gpus,
+                capacity_cpu_millicores,
+                capacity_gpus,
                 gpu_model: metrics.gpu_model,
                 gpu_vram_mib: metrics.gpu_vram_mib,
                 cuda_driver_version: metrics.cuda_driver_version,
@@ -3068,15 +3094,23 @@ impl LsmStore {
             drop(idem_g);
             let idem_guard = IdemGuard::new(self, &idem_key, &slot);
 
-            let Some((target_pool, target_lifecycle)) = self
-                .inner
-                .nodes
-                .pin()
-                .get(&node.0)
-                .map(|entry| (entry.item.pool_id().to_owned(), entry.item.lifecycle_state))
+            let Some((target_pool, target_lifecycle, target_role)) =
+                self.inner.nodes.pin().get(&node.0).map(|entry| {
+                    (
+                        entry.item.pool_id().to_owned(),
+                        entry.item.lifecycle_state,
+                        entry.item.role,
+                    )
+                })
             else {
                 return Err(ControlError::NodeNotFound(node.clone()));
             };
+            if target_role.is_cache_only() {
+                return Err(ControlError::InvalidNodeState(format!(
+                    "node {} has role cache_only and cannot accept sandbox assignments",
+                    node.0
+                )));
+            }
             if matches!(
                 target_lifecycle,
                 crate::NodeLifecycleState::Drained | crate::NodeLifecycleState::Retired
@@ -7904,6 +7938,34 @@ impl LsmStore {
             return Err(ControlError::Store(err));
         }
         Ok(updated_arc.as_ref().clone())
+    }
+
+    /// Returns healthy same-pool, same-AZ Tier-2 `CacheOnly` nodes for worker
+    /// heartbeat discovery (Issue #85 Phase 2).
+    #[must_use]
+    pub fn list_healthy_cache_nodes(
+        &self,
+        pool: &str,
+        requester_az: Option<&str>,
+        exclude_node_id: Option<&str>,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+    ) -> Vec<crate::CacheNodeInfo> {
+        let nodes: Vec<PersistedNode> = self
+            .inner
+            .nodes
+            .pin()
+            .values()
+            .map(|ordered| ordered.item.clone())
+            .collect();
+        crate::collect_healthy_cache_nodes(
+            &nodes,
+            pool,
+            requester_az,
+            exclude_node_id,
+            now_unix_ms,
+            max_heartbeat_age_ms,
+        )
     }
 
     /// Queries item and partition ranges for an active exchange, attaching live

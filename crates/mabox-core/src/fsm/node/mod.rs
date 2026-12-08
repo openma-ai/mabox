@@ -8,10 +8,12 @@
 //! - [`instance_lifecycle`]: Unified live runtime sandbox instance execution & egress-fencing lifecycle across all 7 host runtimes (`RuntimeInstanceLifecycleFsm`).
 //! - [`preemption`]: Cloud-agnostic monotonic preemption latching & network poll-throttling (`PreemptionLatchFsm`).
 //! - [`erofs`]: EROFS rootfs auto-promotion policy, shared kernel EROFS domain leases (`ErofsDomainLeaseFsm`), and Linux `/dev/cachefiles` on-demand protocol (`CachefilesDemandFsm`).
+//! - [`gpu_checkpoint`]: L2 gVisor `--nvproxy` NVIDIA `cuda-checkpoint` 2-phase pause/rollback/scale-to-zero & GPU compatibility matching (`GpuCheckpointFsm`, `evaluate_gpu_checkpoint_compat`).
 //! - [`zram`]: Per-cgroup `zram` swap-cap math, explicit anti-KSM multi-tenant guardrail (`INV-SEC1`), and idle-aware proactive reclaim (`IdleReclaimFsm`).
 
 pub mod dormant;
 pub mod erofs;
+pub mod gpu_checkpoint;
 pub mod instance_lifecycle;
 pub mod preemption;
 pub mod resource_pool;
@@ -21,6 +23,7 @@ pub mod zram;
 
 pub use dormant::*;
 pub use erofs::*;
+pub use gpu_checkpoint::*;
 pub use instance_lifecycle::*;
 pub use preemption::*;
 pub use resource_pool::*;

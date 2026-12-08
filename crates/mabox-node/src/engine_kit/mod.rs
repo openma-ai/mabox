@@ -28,6 +28,7 @@
 //! firewalls, CPU pinning, async storage writeback, or hot-upgrade reattach.
 
 pub mod async_cas;
+pub mod cuda_checkpoint;
 pub mod erofs_fscache;
 pub mod net_pool;
 pub mod oci_rootfs;
@@ -42,6 +43,12 @@ use mabox_control::NetworkPolicy;
 use mabox_storage::{Digest, LayerStore};
 
 pub use async_cas::{AsyncCasStats, AsyncCasWriteback, PendingEngineUpload};
+pub use cuda_checkpoint::{
+    CudaCheckpointError, CudaCheckpointRunner, CudaProcessState, NvidiaGpuProbeInfo,
+    NvidiaSmiProbe, discover_cuda_checkpoint_bin, parse_cuda_checkpoint_state,
+    parse_nvidia_smi_query_output, probe_host_nvidia_gpu_capabilities,
+    probe_nvidia_gpu_capabilities_with,
+};
 pub use erofs_fscache::{
     CACHEFILES_IOC_READ_COMPLETE, CACHEFILES_MSG_HEADER_BYTES, CACHEFILES_OP_CLOSE,
     CACHEFILES_OP_OPEN, CACHEFILES_OP_READ, CachefilesCodecError, CachefilesDaemonStats,

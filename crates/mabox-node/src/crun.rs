@@ -2353,6 +2353,7 @@ impl CrunRuntime {
             golden_vcpu_count: None,
             golden_memory_mib: None,
             golden_tap_enabled: None,
+            golden_gpu_compat: None,
             init_path: None,
             oci_metadata,
             cache_key: Some(cache_key),
@@ -4584,6 +4585,7 @@ mod tests {
             harness: None,
             auto_prewarm: false,
             prewarm_replicas: None,
+            gpu_count: 0,
         };
         let outcome = rt
             .build_template("acme", "py-ci", 1, &tmpl_spec)

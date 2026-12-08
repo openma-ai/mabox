@@ -49,6 +49,12 @@ use mabox_control::{
     MountKind, MountWriteMode, NetworkAction, NetworkDirection, NetworkPolicy, ProfileCatalog,
     SandboxPolicy, TemplateOciMetadata, TemplateSpec, validate_network_rule,
 };
+use mabox_core::fsm::PureStateMachine;
+use mabox_core::fsm::node::{
+    GpuCheckpointEffect, GpuCheckpointEvent, GpuCheckpointFsm, GpuCheckpointPhase,
+    GpuCheckpointState, GpuNodeCompatCandidate, NvidiaDriverVersion,
+    evaluate_gpu_checkpoint_compat, normalize_gpu_arch,
+};
 use mabox_core::{
     RuntimeCapability, SandboxId, SandboxSpec, SandboxState, effective_cpu_millicores,
 };
@@ -60,7 +66,9 @@ use mabox_proxy::ingress_tunnel::SandboxIngressTarget;
 use mabox_proxy::{
     AuditCallback, EgressProxyServer, ProxyAuditEvent, ProxyDecision, ProxyError, ProxyServerHandle,
 };
-use mabox_storage::{Digest, LayerStore, StorageError, parse_cas_ref};
+use mabox_storage::{
+    BlobRef, Digest, LayerStore, RuntimeCompatFingerprint, StorageError, parse_cas_ref,
+};
 use mabox_vfs::{PreparedHostVfsBind, SandboxVfsManager, VfsError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -70,12 +78,12 @@ use crate::crun::{
     sanitize_id_fragment,
 };
 use crate::engine_kit::{
-    DEFAULT_EROFS_LAZY_METADATA_PREFETCH_BYTES, DetachedSandboxRecord, EngineHostPresetConfig,
-    EnginePlatform, EnginePlatformConfig, ErofsBackingSource, PinnedEngineCpus, VethPoolBackend,
-    VethPoolConfig, VethSlotAttachment, VethSlotPoolStats, attach_lazy_oci_vfs_lowerdir,
-    clone_tree_cow, copy_tree_cow_with_hides, materialize_overlay_or_cow, read_cgroup_v2_frozen,
-    resolve_cas_erofs_backing, set_cgroup_v2_frozen, trigger_cgroup_v2_memory_reclaim,
-    unmount_overlay_if_mounted,
+    CudaCheckpointError, CudaCheckpointRunner, DEFAULT_EROFS_LAZY_METADATA_PREFETCH_BYTES,
+    DetachedSandboxRecord, EngineHostPresetConfig, EnginePlatform, EnginePlatformConfig,
+    ErofsBackingSource, PinnedEngineCpus, VethPoolBackend, VethPoolConfig, VethSlotAttachment,
+    VethSlotPoolStats, attach_lazy_oci_vfs_lowerdir, clone_tree_cow, copy_tree_cow_with_hides,
+    materialize_overlay_or_cow, read_cgroup_v2_frozen, resolve_cas_erofs_backing,
+    set_cgroup_v2_frozen, trigger_cgroup_v2_memory_reclaim, unmount_overlay_if_mounted,
 };
 use crate::template_builder::{self, TemplateBuildOutcome};
 
@@ -574,6 +582,17 @@ pub struct GVisorRuntimeConfig {
     pub gpu_devices: Vec<String>,
     /// Enables gVisor `--nvproxy` GPU device passthrough.
     pub nvproxy: bool,
+    /// Optional path to the host NVIDIA `cuda-checkpoint` utility enabling GPU
+    /// VRAM snapshot & scale-to-zero for L2 gVisor `--nvproxy` sandboxes (#93).
+    pub cuda_checkpoint_bin: Option<PathBuf>,
+    /// Canonical NVIDIA GPU compute architecture on this host (e.g. `"sm_89"`, `"sm_90"`).
+    pub gpu_arch: Option<String>,
+    /// Host NVIDIA driver version string (e.g. `"550.54.15"`).
+    pub cuda_driver_version: Option<String>,
+    /// Per-GPU VRAM capacity on this host in MiB (`0` = unreported).
+    pub gpu_vram_mib: u32,
+    /// Optional detected `runsc` version recorded in [`RuntimeCompatFingerprint`].
+    pub runsc_version: Option<String>,
     /// gVisor platform (`systrap`, `kvm`, `ptrace`).
     pub platform: GVisorPlatform,
     /// gVisor network mode (`none`, `sandbox`, `host`).
@@ -664,6 +683,11 @@ impl GVisorRuntimeConfig {
             capacity_gpus: 0,
             gpu_devices: Vec::new(),
             nvproxy: false,
+            cuda_checkpoint_bin: None,
+            gpu_arch: None,
+            cuda_driver_version: None,
+            gpu_vram_mib: 0,
+            runsc_version: None,
             platform: GVisorPlatform::Systrap,
             network_mode: GVisorNetworkMode::None,
             network_backend: GVisorNetworkBackend::LinuxSystem,
@@ -740,6 +764,43 @@ impl GVisorRuntimeConfig {
         self.gpu_devices = devices;
         self.nvproxy = gpu_count > 0;
         self
+    }
+
+    /// Configures host NVIDIA `cuda-checkpoint` GPU VRAM snapshotting metadata (#93).
+    #[must_use]
+    pub fn with_cuda_checkpoint(
+        mut self,
+        bin: impl Into<PathBuf>,
+        gpu_arch: impl Into<String>,
+        driver_version: impl Into<String>,
+        gpu_vram_mib: u32,
+    ) -> Self {
+        let raw_arch = gpu_arch.into();
+        self.cuda_checkpoint_bin = Some(bin.into());
+        self.gpu_arch = normalize_gpu_arch(&raw_arch).or(Some(raw_arch));
+        self.cuda_driver_version = Some(driver_version.into());
+        self.gpu_vram_mib = gpu_vram_mib;
+        self
+    }
+
+    /// Returns `true` when this node satisfies all requirements for NVIDIA
+    /// `cuda-checkpoint` GPU VRAM snapshotting (`--nvproxy`, `>= 1` GPU slot,
+    /// `cuda-checkpoint` binary configured, valid `gpu_arch`, and NVIDIA driver `>= 550`).
+    #[must_use]
+    pub fn cuda_checkpoint_available(&self) -> bool {
+        self.nvproxy
+            && self.capacity_gpus > 0
+            && self.cuda_checkpoint_bin.is_some()
+            && self
+                .gpu_arch
+                .as_deref()
+                .and_then(normalize_gpu_arch)
+                .is_some()
+            && self
+                .cuda_driver_version
+                .as_deref()
+                .and_then(NvidiaDriverVersion::parse)
+                .is_some_and(NvidiaDriverVersion::supports_cuda_checkpoint)
     }
 
     /// Configures whether the container rootfs is mounted strictly read-only.
@@ -902,6 +963,7 @@ struct GVisorErofsAttachment {
 
 #[derive(Debug)]
 struct GVisorRecord {
+    policy: SandboxPolicy,
     cpu_millicores: u64,
     memory_mib: u64,
     allocated_gpus: Vec<String>,
@@ -918,7 +980,27 @@ struct GVisorRecord {
     /// Authoritative pure Sans-I/O execution & egress-fencing phase
     /// (`mabox_core::fsm::node::RuntimeInstanceLifecycleFsm`).
     lifecycle: mabox_core::fsm::node::RuntimeInstancePhase,
+    /// Authoritative pure Sans-I/O GPU VRAM checkpoint phase (`GpuCheckpointFsm`)
+    /// when `cuda-checkpoint` scale-to-zero is active for this GPU sandbox.
+    gpu_checkpoint: Option<GpuCheckpointState>,
+    /// Host PID of the gVisor container sandbox process captured during CUDA lock.
+    cuda_target_pid: Option<u32>,
     active_execs: Arc<Mutex<HashMap<String, GVisorActiveExec>>>,
+}
+
+#[derive(Clone, Debug)]
+struct EvictedPausedGVisorRecord {
+    checkpoint: CheckpointRef,
+    policy: SandboxPolicy,
+    gpu_checkpoint: GpuCheckpointState,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum GVisorCheckpointKind {
+    #[default]
+    Standard,
+    CudaVram,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -938,6 +1020,12 @@ struct GVisorCheckpointMeta {
     erofs_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     erofs_rootfs_image: Option<String>,
+    #[serde(default)]
+    checkpoint_kind: GVisorCheckpointKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime_compat: Option<RuntimeCompatFingerprint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    source_gpu_devices: Vec<String>,
 }
 
 /// Errors returned by [`GVisorRuntime`].
@@ -972,6 +1060,10 @@ pub enum GVisorRuntimeError {
         available_gpus: u32,
         reason: String,
     },
+    /// NVIDIA `cuda-checkpoint` lock/checkpoint/restore/unlock failed.
+    CudaCheckpoint(CudaCheckpointError),
+    /// Fail-closed GPU checkpoint compatibility fencing rejected this target node (ADR-012 / #93).
+    GpuCompatMismatch(String),
     /// The operation is not provided by this backend.
     Unsupported(&'static str),
     /// The lifecycle requested a sandbox that is not tracked by this runtime.
@@ -1013,6 +1105,12 @@ impl fmt::Display for GVisorRuntimeError {
                 formatter,
                 "gVisor GPU unavailable requested_gpus={requested_gpus} available_gpus={available_gpus}: {reason}"
             ),
+            Self::CudaCheckpoint(error) => {
+                write!(formatter, "gVisor cuda-checkpoint failed: {error}")
+            }
+            Self::GpuCompatMismatch(message) => {
+                write!(formatter, "gVisor GPU checkpoint incompatible: {message}")
+            }
             Self::Unsupported(operation) => {
                 write!(formatter, "gVisor does not support {operation}")
             }
@@ -1039,6 +1137,12 @@ impl From<StorageError> for GVisorRuntimeError {
 impl From<ProxyError> for GVisorRuntimeError {
     fn from(error: ProxyError) -> Self {
         Self::Proxy(error)
+    }
+}
+
+impl From<CudaCheckpointError> for GVisorRuntimeError {
+    fn from(error: CudaCheckpointError) -> Self {
+        Self::CudaCheckpoint(error)
     }
 }
 
@@ -2234,6 +2338,10 @@ pub struct GVisorRuntime {
     platform: EnginePlatform,
     erofs_caps: OnceLock<RunscErofsCapabilities>,
     sandboxes: HashMap<SandboxId, GVisorRecord>,
+    /// GPU-checkpointed sandboxes that were evicted after `cuda-checkpoint` +
+    /// `runsc checkpoint` so their physical GPU slots are held at zero while
+    /// `Paused` (scale-to-zero, #93).
+    evicted_paused: HashMap<SandboxId, EvictedPausedGVisorRecord>,
     used_cpu_millicores: u64,
     used_memory_mib: u64,
     allocated_gpu_devices: Arc<Mutex<BTreeSet<String>>>,
@@ -2289,6 +2397,7 @@ impl GVisorRuntime {
             platform,
             erofs_caps: OnceLock::new(),
             sandboxes: HashMap::new(),
+            evicted_paused: HashMap::new(),
             used_cpu_millicores: 0,
             used_memory_mib: 0,
             allocated_gpu_devices,
@@ -2311,6 +2420,342 @@ impl GVisorRuntime {
         self.sandboxes
             .get(id)
             .is_some_and(|rec| rec.erofs_rootfs.is_some())
+    }
+
+    /// Returns this gVisor host's canonical [`RuntimeCompatFingerprint`] (`ADR-012`),
+    /// including normalized NVIDIA GPU architecture, driver version, and VRAM
+    /// when `cuda-checkpoint` GPU VRAM snapshotting is enabled on this node (#93).
+    #[must_use]
+    pub fn host_runtime_compat(&self) -> Option<RuntimeCompatFingerprint> {
+        let gpu_slots = if self.config.cuda_checkpoint_available() {
+            u8::try_from(self.config.capacity_gpus).unwrap_or(1).max(1)
+        } else {
+            0
+        };
+        Some(self.checkpoint_runtime_compat(gpu_slots, None, None))
+    }
+
+    /// Constructs the deterministic [`RuntimeCompatFingerprint`] recorded on
+    /// checkpoints and GPU golden snapshots produced by this gVisor node.
+    #[must_use]
+    pub fn checkpoint_runtime_compat(
+        &self,
+        gpu_count: u8,
+        vcpu_count: Option<u8>,
+        memory_mib: Option<u32>,
+    ) -> RuntimeCompatFingerprint {
+        let mut fp = RuntimeCompatFingerprint::new(
+            std::env::consts::ARCH,
+            "gvisor",
+            self.config
+                .runsc_version
+                .clone()
+                .unwrap_or_else(|| "runsc".to_owned()),
+            format!("gvisor-{}", self.config.platform.as_str()),
+            "host",
+            "",
+            1,
+        );
+        fp.vcpu_count = vcpu_count;
+        fp.memory_mib = memory_mib;
+        fp.tap_enabled = Some(false);
+        if gpu_count > 0
+            && let (Some(arch), Some(driver)) = (
+                self.config.gpu_arch.as_deref().and_then(normalize_gpu_arch),
+                self.config
+                    .cuda_driver_version
+                    .as_deref()
+                    .and_then(NvidiaDriverVersion::parse)
+                    .filter(|v| v.supports_cuda_checkpoint()),
+            )
+        {
+            fp = fp.with_gpu_compat(
+                arch,
+                driver.major,
+                driver.minor,
+                self.config.gpu_vram_mib,
+                gpu_count,
+            );
+        }
+        fp
+    }
+
+    /// Builds this host's [`GpuNodeCompatCandidate`] for fail-closed GPU
+    /// checkpoint restore validation (`ADR-012` / `INV-S15`).
+    #[must_use]
+    pub fn host_gpu_compat_candidate(&self) -> GpuNodeCompatCandidate {
+        let cuda_ok = self.config.cuda_checkpoint_available();
+        GpuNodeCompatCandidate {
+            has_gpu_memory_checkpoint_cap: cuda_ok,
+            cuda_checkpoint_available: cuda_ok,
+            driver_version: self.config.cuda_driver_version.clone(),
+            gpu_arch: self.config.gpu_arch.clone(),
+            gpu_vram_mib: self.config.gpu_vram_mib,
+            available_gpus: self.available_gpus(),
+        }
+    }
+
+    /// Returns the physical GPU device IDs currently leased to `id` (empty when
+    /// `id` is paused with scale-to-zero GPU release or not tracked).
+    #[must_use]
+    pub fn sandbox_allocated_gpus(&self, id: &SandboxId) -> Vec<String> {
+        self.sandboxes
+            .get(id)
+            .map_or_default(|rec| rec.allocated_gpus.clone())
+    }
+
+    /// Returns `true` when `id` is paused in GPU scale-to-zero state holding
+    /// zero physical GPU slots (`GpuCheckpointPhase::PausedGpuReleased`).
+    #[must_use]
+    pub fn is_paused_gpu_released(&self, id: &SandboxId) -> bool {
+        self.evicted_paused
+            .get(id)
+            .is_some_and(|rec| rec.gpu_checkpoint.is_gpu_released())
+    }
+
+    fn cuda_checkpoint_runner(&self) -> Option<CudaCheckpointRunner> {
+        self.config
+            .cuda_checkpoint_bin
+            .as_ref()
+            .map(CudaCheckpointRunner::new)
+    }
+
+    fn record_uses_cuda_checkpoint(&self, record: &GVisorRecord) -> bool {
+        !record.allocated_gpus.is_empty()
+            && record.gpu_checkpoint.is_some()
+            && self.config.cuda_checkpoint_available()
+    }
+
+    fn resolve_cuda_target_pid(&self, id: &SandboxId) -> Result<u32, GVisorRuntimeError> {
+        let Some((_state, pid)) = self.query_runsc_state(id.as_str()) else {
+            return Err(GVisorRuntimeError::InvalidBundle(format!(
+                "runsc state did not report a live container PID for GPU sandbox {id}"
+            )));
+        };
+        if pid == 0 {
+            return Err(GVisorRuntimeError::InvalidBundle(format!(
+                "runsc state reported pid=0 for GPU sandbox {id}"
+            )));
+        }
+        Ok(pid)
+    }
+
+    fn apply_record_egress_fence(&self, id: &SandboxId) -> Result<(), GVisorRuntimeError> {
+        let (proxy_fenced, net_to_fence) = {
+            let Some(record) = self.sandboxes.get(id) else {
+                return Err(GVisorRuntimeError::NotFound(id.clone()));
+            };
+            if let Some(handle) = record.proxy_handle.as_ref() {
+                handle.fence();
+            }
+            (
+                record.proxy_handle.is_some(),
+                record
+                    .network
+                    .clone()
+                    .map(|att| (att, record.bundle_dir.clone())),
+            )
+        };
+        if let Some((att, bundle_dir)) = &net_to_fence
+            && let Err(err) = self.platform.fence_network(att, bundle_dir)
+        {
+            if proxy_fenced
+                && let Some(record) = self.sandboxes.get(id)
+                && let Some(handle) = record.proxy_handle.as_ref()
+            {
+                handle.unfence();
+            }
+            return Err(GVisorRuntimeError::InvalidBundle(err));
+        }
+        Ok(())
+    }
+
+    fn apply_record_egress_unfence(&self, id: &SandboxId) -> Result<(), GVisorRuntimeError> {
+        let net_to_unfence = self.sandboxes.get(id).and_then(|record| {
+            record
+                .network
+                .clone()
+                .map(|att| (att, record.bundle_dir.clone()))
+        });
+        if let Some((att, bundle_dir)) = &net_to_unfence {
+            self.platform
+                .unfence_network(att, bundle_dir)
+                .map_err(GVisorRuntimeError::InvalidBundle)?;
+        }
+        if let Some(record) = self.sandboxes.get(id)
+            && let Some(handle) = record.proxy_handle.as_ref()
+        {
+            handle.unfence();
+        }
+        Ok(())
+    }
+
+    fn execute_gpu_pause_rollback(
+        &mut self,
+        id: &SandboxId,
+        runner: &CudaCheckpointRunner,
+        pid: Option<u32>,
+        container_was_paused: bool,
+        rolled_back: GpuCheckpointState,
+        effects: &[GpuCheckpointEffect],
+    ) {
+        if container_was_paused
+            && let Some((net_mode, nvproxy)) = self
+                .sandboxes
+                .get(id)
+                .map(|r| (r.effective_network_mode, r.nvproxy_enabled))
+        {
+            let mut cmd = self.command_for(net_mode, nvproxy);
+            cmd.arg("resume").arg(id.as_str());
+            let _ = Self::run_command("resume-rollback", cmd);
+        }
+
+        let mut unfence_ok = false;
+        for effect in effects {
+            match effect {
+                GpuCheckpointEffect::RestoreCuda => {
+                    if let Some(target_pid) = pid {
+                        let _ = runner.restore(target_pid, None);
+                    }
+                }
+                GpuCheckpointEffect::UnlockCuda => {
+                    if let Some(target_pid) = pid {
+                        let _ = runner.unlock(target_pid);
+                    }
+                }
+                GpuCheckpointEffect::UnfenceEgress => {
+                    unfence_ok = self.apply_record_egress_unfence(id).is_ok();
+                }
+                _ => {}
+            }
+        }
+        if let Some(record) = self.sandboxes.get_mut(id) {
+            record.gpu_checkpoint = Some(rolled_back);
+            record.cuda_target_pid = None;
+            if container_was_paused {
+                let _ = record.lifecycle.commit_resumed(unfence_ok);
+            }
+        }
+    }
+
+    fn evict_checkpointed_gpu_sandbox(
+        &mut self,
+        id: &SandboxId,
+        checkpoint: &CheckpointRef,
+        container_checkpointed_state: GpuCheckpointState,
+    ) -> Result<(), GVisorRuntimeError> {
+        let Some(mut record) = self.sandboxes.remove(id) else {
+            return Err(GVisorRuntimeError::NotFound(id.clone()));
+        };
+        let mut kill = self.command_for(record.effective_network_mode, record.nvproxy_enabled);
+        kill.arg("kill").arg(id.as_str()).arg("KILL");
+        let _ = kill.output();
+        let mut delete = self.command_for(record.effective_network_mode, record.nvproxy_enabled);
+        delete.arg("delete").arg("--force").arg(id.as_str());
+        let _ = delete.output();
+
+        if let Some(vfs_mgr) = &self.config.vfs_manager {
+            vfs_mgr.teardown_sandbox(id.as_str(), None);
+        }
+        if let Some(mut handle) = record.proxy_handle.take() {
+            handle.shutdown();
+        }
+        if let Some(att) = record.network.take() {
+            self.platform.release_network(&att);
+        }
+        self.platform.remove_detached(id.as_str());
+        drop(record.pinned_cpus.take());
+        self.release_resources(
+            record.cpu_millicores,
+            record.memory_mib,
+            &record.allocated_gpus,
+        );
+        if record.overlay_mounted {
+            unmount_overlay_if_mounted(&record.rootfs_dir);
+        }
+        if record.owns_bundle {
+            let _ = fs::remove_dir_all(&record.bundle_dir);
+        }
+
+        let released = GpuCheckpointFsm::step(
+            &container_checkpointed_state,
+            &GpuCheckpointEvent::GpuSlotsReleased,
+        )
+        .map_err(|err| GVisorRuntimeError::InvalidBundle(err.to_string()))?;
+
+        self.evicted_paused.insert(
+            id.clone(),
+            EvictedPausedGVisorRecord {
+                checkpoint: checkpoint.clone(),
+                policy: record.policy,
+                gpu_checkpoint: released.state,
+            },
+        );
+        Ok(())
+    }
+
+    fn load_checkpoint_meta_and_manifest(
+        &self,
+        source_sandbox: &str,
+        checkpoint_id: &str,
+        cp_dir: &Path,
+    ) -> Result<
+        (
+            GVisorCheckpointMeta,
+            Option<mabox_storage::CheckpointManifest>,
+        ),
+        GVisorRuntimeError,
+    > {
+        let manifest = self
+            .storage
+            .load_checkpoint(source_sandbox, checkpoint_id)
+            .ok();
+        let local_meta_path = cp_dir.join("metadata.json");
+        let mut meta: GVisorCheckpointMeta = if local_meta_path.is_file() {
+            let meta_raw = fs::read(&local_meta_path).map_err(|err| {
+                GVisorRuntimeError::InvalidBundle(format!(
+                    "failed to read checkpoint metadata in {}: {err}",
+                    cp_dir.display()
+                ))
+            })?;
+            serde_json::from_slice(&meta_raw).map_err(|err| {
+                GVisorRuntimeError::InvalidBundle(format!("invalid checkpoint metadata: {err}"))
+            })?
+        } else if let Some(ref mf) = manifest {
+            let (_blob_ref, blob_path) = self.storage.ensure_blob_local(&mf.vm_state.digest)?;
+            let meta_raw = fs::read(&blob_path)?;
+            serde_json::from_slice(&meta_raw).map_err(|err| {
+                GVisorRuntimeError::InvalidBundle(format!(
+                    "invalid CAS checkpoint metadata for {source_sandbox}/{checkpoint_id}: {err}"
+                ))
+            })?
+        } else {
+            return Err(GVisorRuntimeError::InvalidBundle(format!(
+                "missing checkpoint metadata in {} and no CAS manifest found for {source_sandbox}/{checkpoint_id}",
+                cp_dir.display()
+            )));
+        };
+
+        if meta.runtime_compat.is_none()
+            && let Some(ref mf) = manifest
+        {
+            meta.runtime_compat.clone_from(&mf.runtime_compat);
+        }
+        if meta.runsc_image_digest.is_none()
+            && meta.has_runsc_image
+            && let Some(ref mf) = manifest
+            && mf.memory.bytes > 0
+        {
+            meta.runsc_image_digest = Some(mf.memory.digest.as_str().to_owned());
+        }
+        if meta.rootfs_archive_digest.is_none()
+            && meta.has_rootfs_archive
+            && let Some(ref mf) = manifest
+            && mf.writable_layer.bytes > 0
+        {
+            meta.rootfs_archive_digest = Some(mf.writable_layer.digest.as_str().to_owned());
+        }
+        Ok((meta, manifest))
     }
 
     /// Returns the shared [`EnginePlatform`] powering this runtime.
@@ -2517,8 +2962,23 @@ impl GVisorRuntime {
             dst
         };
 
+        if spec.bake_snapshot && spec.gpu_count > 0 && !self.config.cuda_checkpoint_available() {
+            return Err(GVisorRuntimeError::GpuUnavailable {
+                requested_gpus: u32::from(spec.gpu_count),
+                available_gpus: self.available_gpus(),
+                reason: "GPU golden snapshot baking requires gVisor --nvproxy and host cuda-checkpoint support (NVIDIA driver >= 550)".to_owned(),
+            });
+        }
+
         let mut final_rootfs = rootfs_dir.clone();
-        if !spec.steps.is_empty() {
+        let mut golden_snapshot = None;
+        let mut compat_class_id = None;
+        let mut golden_vcpu_count = None;
+        let mut golden_memory_mib = None;
+        let mut golden_tap_enabled = None;
+        let mut golden_gpu_compat = None;
+
+        if !spec.steps.is_empty() || spec.bake_snapshot {
             let bake_name = format!(
                 "tmpl-gv-{}-v{version}-{}",
                 sanitize_id_fragment(template_id),
@@ -2528,10 +2988,12 @@ impl GVisorRuntime {
             );
             let bake_id = SandboxId::new(bake_name)
                 .map_err(|err| GVisorRuntimeError::InvalidBundle(err.to_string()))?;
+            let effective_vcpu = spec.vcpu_count.max(1);
+            let effective_mem = spec.memory_mib.max(128);
             let build_spec = SandboxSpec {
                 image_ref: rootfs_dir.display().to_string(),
-                vcpu_count: spec.vcpu_count.max(1),
-                memory_mib: spec.memory_mib.max(128),
+                vcpu_count: effective_vcpu,
+                memory_mib: effective_mem,
                 hard_ttl: Some(Duration::from_secs(3600)),
                 lease_ttl: Some(Duration::from_secs(600)),
                 renewal_window: Duration::from_secs(30),
@@ -2553,14 +3015,18 @@ impl GVisorRuntime {
             launch_res?;
 
             let mut req_id = 1_u64;
-            let step_res = template_builder::run_build_steps_on_runtime(
-                self,
-                &bake_id,
-                &spec.steps,
-                &mut oci_metadata,
-                &mut req_id,
-                &mut logs,
-            );
+            let step_res = if spec.steps.is_empty() {
+                Ok(())
+            } else {
+                template_builder::run_build_steps_on_runtime(
+                    self,
+                    &bake_id,
+                    &spec.steps,
+                    &mut oci_metadata,
+                    &mut req_id,
+                    &mut logs,
+                )
+            };
             let baked_rootfs_copy = tmpl_dir.join("baked-rootfs");
             if step_res.is_ok()
                 && let Ok(handle) = self.exec_handle(&bake_id)
@@ -2568,8 +3034,30 @@ impl GVisorRuntime {
                 clone_tree_cow(&handle.rootfs_dir, &baked_rootfs_copy)?;
                 final_rootfs = baked_rootfs_copy;
             }
+            let bake_res = if step_res.is_ok() && spec.bake_snapshot {
+                let golden_id = format!("golden-v{version}");
+                template_builder::bake_golden_snapshot_on_runtime(
+                    self, &bake_id, &golden_id, &mut logs,
+                )
+                .map(Some)
+            } else {
+                Ok(None)
+            };
             let _ = self.destroy(&bake_id);
             step_res.map_err(GVisorRuntimeError::InvalidBundle)?;
+            if let Some(baked_ref) = bake_res.map_err(GVisorRuntimeError::InvalidBundle)? {
+                let compat_fp = self.checkpoint_runtime_compat(
+                    spec.gpu_count,
+                    Some(effective_vcpu),
+                    Some(effective_mem),
+                );
+                golden_snapshot = Some(baked_ref);
+                compat_class_id = Some(compat_fp.compat_class_id.clone());
+                golden_vcpu_count = Some(effective_vcpu);
+                golden_memory_mib = Some(effective_mem);
+                golden_tap_enabled = Some(false);
+                golden_gpu_compat = compat_fp.gpu_compat_spec();
+            }
         }
 
         // Persist updated OCI metadata inside the rootfs so downstream `cas://`
@@ -2629,11 +3117,12 @@ impl GVisorRuntime {
             rootfs_digest: Some(rootfs_digest),
             erofs_digest,
             erofs_chunk_index_digest,
-            golden_snapshot: None,
-            compat_class_id: None,
-            golden_vcpu_count: None,
-            golden_memory_mib: None,
-            golden_tap_enabled: None,
+            golden_snapshot,
+            compat_class_id,
+            golden_vcpu_count,
+            golden_memory_mib,
+            golden_tap_enabled,
+            golden_gpu_compat,
             init_path: None,
             oci_metadata,
             cache_key: Some(cache_key),
@@ -2847,9 +3336,24 @@ impl GVisorRuntime {
                 state == SandboxState::Paused,
                 marker_fenced,
             );
+            let reattach_gpu_count = u8::try_from(rec.allocated_gpus.len()).unwrap_or(0);
+            let reattach_policy = SandboxPolicy {
+                cpu_millicores: Some(rec.cpu_millicores),
+                gpu_count: reattach_gpu_count,
+                ..SandboxPolicy::default()
+            };
+            let gpu_checkpoint = if reattach_gpu_count > 0
+                && self.config.cuda_checkpoint_available()
+                && state == SandboxState::Running
+            {
+                GpuCheckpointState::new_running(reattach_gpu_count, marker_fenced).ok()
+            } else {
+                None
+            };
             self.sandboxes.insert(
                 sb_id.clone(),
                 GVisorRecord {
+                    policy: reattach_policy,
                     cpu_millicores: cpu_mc,
                     memory_mib: rec.memory_mib,
                     allocated_gpus: rec.allocated_gpus.clone(),
@@ -2864,6 +3368,8 @@ impl GVisorRuntime {
                     proxy_handle: None,
                     pinned_cpus: None,
                     lifecycle,
+                    gpu_checkpoint,
+                    cuda_target_pid: None,
                     active_execs: Arc::new(Mutex::new(HashMap::new())),
                 },
             );
@@ -4093,7 +4599,7 @@ impl RuntimeControl for GVisorRuntime {
         spec: &SandboxSpec,
         policy: &SandboxPolicy,
     ) -> Result<(), Self::Error> {
-        if self.sandboxes.contains_key(id) {
+        if self.sandboxes.contains_key(id) || self.evicted_paused.contains_key(id) {
             return Err(GVisorRuntimeError::AlreadyExists(id.clone()));
         }
         fs::create_dir_all(&self.config.state_dir)?;
@@ -4183,9 +4689,17 @@ impl RuntimeControl for GVisorRuntime {
         };
         let _ = self.platform.record_detached(&detached_rec);
 
+        let gpu_slots = u8::try_from(allocated_gpus.len()).unwrap_or(0);
+        let gpu_checkpoint = if gpu_slots > 0 && self.config.cuda_checkpoint_available() {
+            GpuCheckpointState::new_running(gpu_slots, false).ok()
+        } else {
+            None
+        };
+
         self.sandboxes.insert(
             id.clone(),
             GVisorRecord {
+                policy: policy.clone(),
                 cpu_millicores,
                 memory_mib,
                 allocated_gpus,
@@ -4200,6 +4714,8 @@ impl RuntimeControl for GVisorRuntime {
                 proxy_handle: prepared.proxy_handle,
                 pinned_cpus: prepared.pinned_cpus,
                 lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
+                gpu_checkpoint,
+                cuda_target_pid: None,
                 active_execs: Arc::new(Mutex::new(HashMap::new())),
             },
         );
@@ -4215,8 +4731,152 @@ impl RuntimeControl for GVisorRuntime {
         handle.exec(request)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn pause(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
         use mabox_core::fsm::node::InstancePausePlan;
+        if self.evicted_paused.contains_key(id) {
+            return Ok(());
+        }
+
+        let gpu_pause_ctx = {
+            let record = self
+                .sandboxes
+                .get(id)
+                .ok_or_else(|| GVisorRuntimeError::NotFound(id.clone()))?;
+            if self.record_uses_cuda_checkpoint(record) {
+                let plan = record
+                    .lifecycle
+                    .plan_pause()
+                    .map_err(|_| GVisorRuntimeError::NotFound(id.clone()))?;
+                if plan == InstancePausePlan::AlreadyPausedNoOp {
+                    return Ok(());
+                }
+                record
+                    .gpu_checkpoint
+                    .map(|state| (state, record.effective_network_mode, record.nvproxy_enabled))
+            } else {
+                None
+            }
+        };
+
+        if let Some((gpu_state, effective_network_mode, nvproxy_enabled)) = gpu_pause_ctx {
+            let runner = self.cuda_checkpoint_runner().ok_or_else(|| {
+                GVisorRuntimeError::GpuUnavailable {
+                    requested_gpus: u32::from(gpu_state.required_gpu_slots),
+                    available_gpus: self.available_gpus(),
+                    reason: "cuda-checkpoint binary is not configured on this node".to_owned(),
+                }
+            })?;
+
+            // Phase 1: Fence egress (preserving any pre-existing quarantine) via GpuCheckpointFsm.
+            let begin = GpuCheckpointFsm::step(&gpu_state, &GpuCheckpointEvent::BeginPause)
+                .map_err(|err| GVisorRuntimeError::InvalidBundle(err.to_string()))?;
+            let fenced_state = begin.state;
+            if begin.effects.contains(&GpuCheckpointEffect::FenceEgress)
+                && let Err(err) = self.apply_record_egress_fence(id)
+            {
+                if let Ok(rb) =
+                    GpuCheckpointFsm::step(&fenced_state, &GpuCheckpointEvent::FenceFailed)
+                {
+                    self.execute_gpu_pause_rollback(
+                        id,
+                        &runner,
+                        None,
+                        false,
+                        rb.state,
+                        &rb.effects,
+                    );
+                }
+                return Err(err);
+            }
+
+            // Phase 2a: Resolve container host PID and lock CUDA context (`cuda-checkpoint --action lock`).
+            let pid = match self.resolve_cuda_target_pid(id) {
+                Ok(pid) => pid,
+                Err(err) => {
+                    if let Ok(rb) =
+                        GpuCheckpointFsm::step(&fenced_state, &GpuCheckpointEvent::CudaLockFailed)
+                    {
+                        self.execute_gpu_pause_rollback(
+                            id,
+                            &runner,
+                            None,
+                            false,
+                            rb.state,
+                            &rb.effects,
+                        );
+                    }
+                    return Err(err);
+                }
+            };
+            if let Err(cuda_err) = runner.lock(pid) {
+                if let Ok(rb) =
+                    GpuCheckpointFsm::step(&fenced_state, &GpuCheckpointEvent::CudaLockFailed)
+                {
+                    self.execute_gpu_pause_rollback(
+                        id,
+                        &runner,
+                        Some(pid),
+                        false,
+                        rb.state,
+                        &rb.effects,
+                    );
+                }
+                return Err(GVisorRuntimeError::CudaCheckpoint(cuda_err));
+            }
+            let locked =
+                GpuCheckpointFsm::step(&fenced_state, &GpuCheckpointEvent::CudaLockSucceeded)
+                    .map_err(|err| GVisorRuntimeError::InvalidBundle(err.to_string()))?;
+
+            // Phase 2b: Migrate GPU VRAM into host RAM (`cuda-checkpoint --action checkpoint`).
+            if let Err(cuda_err) = runner.checkpoint(pid) {
+                if let Ok(rb) =
+                    GpuCheckpointFsm::step(&locked.state, &GpuCheckpointEvent::CudaCheckpointFailed)
+                {
+                    self.execute_gpu_pause_rollback(
+                        id,
+                        &runner,
+                        Some(pid),
+                        false,
+                        rb.state,
+                        &rb.effects,
+                    );
+                }
+                return Err(GVisorRuntimeError::CudaCheckpoint(cuda_err));
+            }
+            let checkpointed =
+                GpuCheckpointFsm::step(&locked.state, &GpuCheckpointEvent::CudaCheckpointSucceeded)
+                    .map_err(|err| GVisorRuntimeError::InvalidBundle(err.to_string()))?;
+
+            // Phase 2c: Freeze gVisor container (`runsc pause`) so subsequent `snapshot` captures
+            // a quiescent CPU + migrated-VRAM image. Roll back CUDA + fence on failure.
+            let mut command = self.command_for(effective_network_mode, nvproxy_enabled);
+            command.arg("pause").arg(id.as_str());
+            if let Err(err) = Self::run_command("pause", command) {
+                if let Ok(rb) = GpuCheckpointFsm::step(
+                    &checkpointed.state,
+                    &GpuCheckpointEvent::ContainerCheckpointFailed,
+                ) {
+                    self.execute_gpu_pause_rollback(
+                        id,
+                        &runner,
+                        Some(pid),
+                        false,
+                        rb.state,
+                        &rb.effects,
+                    );
+                }
+                return Err(err);
+            }
+
+            if let Some(record) = self.sandboxes.get_mut(id) {
+                let _ = record.lifecycle.commit_paused();
+                record.gpu_checkpoint = Some(checkpointed.state);
+                record.cuda_target_pid = Some(pid);
+            }
+            return Ok(());
+        }
+
         let (effective_network_mode, nvproxy_enabled, plan, net_to_fence) = {
             let record = self
                 .sandboxes
@@ -4277,90 +4937,354 @@ impl RuntimeControl for GVisorRuntime {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn snapshot(&mut self, id: &SandboxId, checkpoint: &CheckpointRef) -> Result<(), Self::Error> {
-        let record = self
-            .sandboxes
-            .get(id)
-            .ok_or_else(|| GVisorRuntimeError::NotFound(id.clone()))?;
-        let nvproxy_enabled = record.nvproxy_enabled;
-        let effective_network_mode = record.effective_network_mode;
-        let rootfs_dir = record.rootfs_dir.clone();
-        let erofs_rootfs = record.erofs_rootfs.clone();
-        let cpu_millicores = record.cpu_millicores;
-        let memory_mib = record.memory_mib;
-        let gpu_count = u32::try_from(record.allocated_gpus.len()).unwrap_or(0);
+        let (
+            nvproxy_enabled,
+            effective_network_mode,
+            rootfs_dir,
+            erofs_rootfs,
+            cpu_millicores,
+            memory_mib,
+            allocated_gpus,
+            container_was_paused,
+            uses_cuda_checkpoint,
+            initial_gpu_state,
+            cached_pid,
+        ) = {
+            let record = self
+                .sandboxes
+                .get(id)
+                .ok_or_else(|| GVisorRuntimeError::NotFound(id.clone()))?;
+            let container_was_paused = matches!(
+                record.lifecycle,
+                mabox_core::fsm::node::RuntimeInstancePhase::PausedFenced
+            );
+            (
+                record.nvproxy_enabled,
+                record.effective_network_mode,
+                record.rootfs_dir.clone(),
+                record.erofs_rootfs.clone(),
+                record.cpu_millicores,
+                record.memory_mib,
+                record.allocated_gpus.clone(),
+                container_was_paused,
+                self.record_uses_cuda_checkpoint(record),
+                record.gpu_checkpoint,
+                record.cuda_target_pid,
+            )
+        };
+        let gpu_count = u32::try_from(allocated_gpus.len()).unwrap_or(0);
+
+        // When `snapshot` is called directly on a Running GPU sandbox with
+        // `cuda-checkpoint` enabled (without a prior `pause`), drive Phase 1+2a+2b
+        // via `GpuCheckpointFsm` first so VRAM is safely migrated to host RAM.
+        let (cuda_runner, cuda_pid, cuda_checkpointed_state) = if uses_cuda_checkpoint {
+            let runner = self.cuda_checkpoint_runner().ok_or_else(|| {
+                GVisorRuntimeError::GpuUnavailable {
+                    requested_gpus: gpu_count.max(1),
+                    available_gpus: self.available_gpus(),
+                    reason: "cuda-checkpoint binary is not configured on this node".to_owned(),
+                }
+            })?;
+            let gpu_state = initial_gpu_state.ok_or_else(|| {
+                GVisorRuntimeError::InvalidBundle(format!(
+                    "missing GpuCheckpointState for GPU sandbox {id}"
+                ))
+            })?;
+            match gpu_state.phase {
+                GpuCheckpointPhase::CudaCheckpointed => {
+                    let pid = match cached_pid {
+                        Some(pid) if pid > 0 => pid,
+                        _ => match self.resolve_cuda_target_pid(id) {
+                            Ok(pid) => pid,
+                            Err(err) => {
+                                if let Ok(rb) = GpuCheckpointFsm::step(
+                                    &gpu_state,
+                                    &GpuCheckpointEvent::ContainerCheckpointFailed,
+                                ) {
+                                    self.execute_gpu_pause_rollback(
+                                        id,
+                                        &runner,
+                                        None,
+                                        container_was_paused,
+                                        rb.state,
+                                        &rb.effects,
+                                    );
+                                }
+                                return Err(err);
+                            }
+                        },
+                    };
+                    (Some(runner), Some(pid), Some(gpu_state))
+                }
+                GpuCheckpointPhase::Running => {
+                    let begin = GpuCheckpointFsm::step(&gpu_state, &GpuCheckpointEvent::BeginPause)
+                        .map_err(|err| GVisorRuntimeError::InvalidBundle(err.to_string()))?;
+                    if begin.effects.contains(&GpuCheckpointEffect::FenceEgress)
+                        && let Err(err) = self.apply_record_egress_fence(id)
+                    {
+                        if let Ok(rb) =
+                            GpuCheckpointFsm::step(&begin.state, &GpuCheckpointEvent::FenceFailed)
+                        {
+                            self.execute_gpu_pause_rollback(
+                                id,
+                                &runner,
+                                None,
+                                false,
+                                rb.state,
+                                &rb.effects,
+                            );
+                        }
+                        return Err(err);
+                    }
+                    let pid = match self.resolve_cuda_target_pid(id) {
+                        Ok(pid) => pid,
+                        Err(err) => {
+                            if let Ok(rb) = GpuCheckpointFsm::step(
+                                &begin.state,
+                                &GpuCheckpointEvent::CudaLockFailed,
+                            ) {
+                                self.execute_gpu_pause_rollback(
+                                    id,
+                                    &runner,
+                                    None,
+                                    false,
+                                    rb.state,
+                                    &rb.effects,
+                                );
+                            }
+                            return Err(err);
+                        }
+                    };
+                    if let Err(cuda_err) = runner.lock(pid) {
+                        if let Ok(rb) = GpuCheckpointFsm::step(
+                            &begin.state,
+                            &GpuCheckpointEvent::CudaLockFailed,
+                        ) {
+                            self.execute_gpu_pause_rollback(
+                                id,
+                                &runner,
+                                Some(pid),
+                                false,
+                                rb.state,
+                                &rb.effects,
+                            );
+                        }
+                        return Err(GVisorRuntimeError::CudaCheckpoint(cuda_err));
+                    }
+                    let locked = GpuCheckpointFsm::step(
+                        &begin.state,
+                        &GpuCheckpointEvent::CudaLockSucceeded,
+                    )
+                    .map_err(|err| GVisorRuntimeError::InvalidBundle(err.to_string()))?;
+                    if let Err(cuda_err) = runner.checkpoint(pid) {
+                        if let Ok(rb) = GpuCheckpointFsm::step(
+                            &locked.state,
+                            &GpuCheckpointEvent::CudaCheckpointFailed,
+                        ) {
+                            self.execute_gpu_pause_rollback(
+                                id,
+                                &runner,
+                                Some(pid),
+                                false,
+                                rb.state,
+                                &rb.effects,
+                            );
+                        }
+                        return Err(GVisorRuntimeError::CudaCheckpoint(cuda_err));
+                    }
+                    let checkpointed = GpuCheckpointFsm::step(
+                        &locked.state,
+                        &GpuCheckpointEvent::CudaCheckpointSucceeded,
+                    )
+                    .map_err(|err| GVisorRuntimeError::InvalidBundle(err.to_string()))?;
+                    if let Some(record) = self.sandboxes.get_mut(id) {
+                        record.gpu_checkpoint = Some(checkpointed.state);
+                        record.cuda_target_pid = Some(pid);
+                    }
+                    (Some(runner), Some(pid), Some(checkpointed.state))
+                }
+                other => {
+                    return Err(GVisorRuntimeError::InvalidBundle(format!(
+                        "unexpected GPU checkpoint phase {other:?} during snapshot of {id}"
+                    )));
+                }
+            }
+        } else {
+            (None, None, None)
+        };
+
         let source_sandbox = checkpoint
             .source_sandbox
             .as_deref()
             .unwrap_or(id.as_str())
             .to_owned();
         let cp_dir = self.checkpoint_dir(&source_sandbox, &checkpoint.id);
-        fs::create_dir_all(&cp_dir)?;
         let image_dir = cp_dir.join("runsc-image");
-        fs::create_dir_all(&image_dir)?;
 
-        let mut command = self.command_for(effective_network_mode, nvproxy_enabled);
-        command
-            .arg("checkpoint")
-            .arg("--leave-running")
-            .arg("--image-path")
-            .arg(image_dir.as_os_str())
-            .arg(id.as_str());
-        Self::run_command("snapshot", command)?;
+        let checkpoint_io_res: Result<(u64, bool, Option<GpuCheckpointState>), GVisorRuntimeError> =
+            (|| {
+                fs::create_dir_all(&image_dir)?;
+                let mut command = self.command_for(effective_network_mode, nvproxy_enabled);
+                command
+                    .arg("checkpoint")
+                    .arg("--leave-running")
+                    .arg("--image-path")
+                    .arg(image_dir.as_os_str())
+                    .arg(id.as_str());
+                Self::run_command("snapshot", command)?;
 
-        let mut has_rootfs_archive = false;
-        let mut archive_bytes = 0_u64;
-        let mut rootfs_archive_digest = None;
-        if rootfs_dir.is_dir() {
-            let tar_path = cp_dir.join("rootfs.tar");
-            let file = fs::File::create(&tar_path)?;
-            let mut builder = tar::Builder::new(file);
-            let _ = append_dir_to_tar(&mut builder, &rootfs_dir, Path::new(""))?;
-            builder.finish()?;
-            archive_bytes = fs::metadata(&tar_path).map_or(0, |m| m.len());
-            has_rootfs_archive = true;
-            if !checkpoint.local_only {
-                let label = format!("gv-cp-rootfs-{source_sandbox}-{}", checkpoint.id);
-                if let Ok(digest) = self
-                    .platform
-                    .async_cas()
-                    .commit_file_async(&label, &tar_path)
-                {
-                    rootfs_archive_digest = Some(digest.as_str().to_owned());
+                let container_cp_state = if let Some(gpu_state) = cuda_checkpointed_state {
+                    let step = GpuCheckpointFsm::step(
+                        &gpu_state,
+                        &GpuCheckpointEvent::ContainerCheckpointSucceeded,
+                    )
+                    .map_err(|err| GVisorRuntimeError::InvalidBundle(err.to_string()))?;
+                    Some(step.state)
+                } else {
+                    None
+                };
+
+                let mut has_rootfs_archive = false;
+                let mut archive_bytes = 0_u64;
+                let mut rootfs_archive_digest = None;
+                let mut rootfs_blob: Option<BlobRef> = None;
+                if rootfs_dir.is_dir() {
+                    let tar_path = cp_dir.join("rootfs.tar");
+                    let file = fs::File::create(&tar_path)?;
+                    let mut builder = tar::Builder::new(file);
+                    let _ = append_dir_to_tar(&mut builder, &rootfs_dir, Path::new(""))?;
+                    builder.finish()?;
+                    archive_bytes = fs::metadata(&tar_path).map_or(0, |m| m.len());
+                    has_rootfs_archive = true;
+                    if !checkpoint.local_only {
+                        let label = format!("gv-cp-rootfs-{source_sandbox}-{}", checkpoint.id);
+                        if let Ok(digest) = self
+                            .platform
+                            .async_cas()
+                            .commit_file_async(&label, &tar_path)
+                        {
+                            rootfs_archive_digest = Some(digest.as_str().to_owned());
+                            rootfs_blob = Some(BlobRef {
+                                digest,
+                                bytes: archive_bytes,
+                            });
+                        }
+                    } else if let Ok(blob) = self.storage.put_file_local_only(&tar_path) {
+                        rootfs_blob = Some(blob);
+                    }
                 }
-            }
-        }
-        let runsc_image_digest = if checkpoint.local_only {
-            None
-        } else {
-            let label = format!("gv-cp-img-{source_sandbox}-{}", checkpoint.id);
-            self.platform
-                .publish_dir_async(&label, &image_dir)
-                .ok()
-                .map(|d| d.as_str().to_owned())
-        };
-        let upload_pending =
-            !checkpoint.local_only && self.platform.async_cas().pending_count() > 0;
+                let mut image_blob: Option<BlobRef> = None;
+                let runsc_image_digest = if checkpoint.local_only {
+                    None
+                } else {
+                    let label = format!("gv-cp-img-{source_sandbox}-{}", checkpoint.id);
+                    self.platform
+                        .publish_dir_async(&label, &image_dir)
+                        .ok()
+                        .map(|d| {
+                            if let Ok((blob_ref, _)) = self.storage.ensure_blob_local(&d) {
+                                image_blob = Some(blob_ref);
+                            }
+                            d.as_str().to_owned()
+                        })
+                };
+                let upload_pending =
+                    !checkpoint.local_only && self.platform.async_cas().pending_count() > 0;
 
-        let meta = GVisorCheckpointMeta {
-            source_sandbox,
-            checkpoint_id: checkpoint.id.clone(),
-            cpu_millicores,
-            memory_mib,
-            gpu_count,
-            has_runsc_image: true,
-            has_rootfs_archive,
-            runsc_image_digest,
-            rootfs_archive_digest,
-            erofs_digest: erofs_rootfs.as_ref().and_then(|e| e.digest.clone()),
-            erofs_rootfs_image: erofs_rootfs
-                .as_ref()
-                .map(|e| e.image_path.display().to_string()),
+                let vcpu_u8 =
+                    u8::try_from(cpu_millicores.div_ceil(1_000).clamp(1, 255)).unwrap_or(1);
+                let mem_u32 =
+                    u32::try_from(memory_mib.clamp(1, u64::from(u32::MAX))).unwrap_or(256);
+                let gpu_u8 = u8::try_from(gpu_count).unwrap_or(0);
+                let runtime_compat = self.checkpoint_runtime_compat(
+                    if uses_cuda_checkpoint { gpu_u8 } else { 0 },
+                    Some(vcpu_u8),
+                    Some(mem_u32),
+                );
+                let checkpoint_kind = if uses_cuda_checkpoint {
+                    GVisorCheckpointKind::CudaVram
+                } else {
+                    GVisorCheckpointKind::Standard
+                };
+
+                let meta = GVisorCheckpointMeta {
+                    source_sandbox: source_sandbox.clone(),
+                    checkpoint_id: checkpoint.id.clone(),
+                    cpu_millicores,
+                    memory_mib,
+                    gpu_count,
+                    has_runsc_image: true,
+                    has_rootfs_archive,
+                    runsc_image_digest,
+                    rootfs_archive_digest,
+                    erofs_digest: erofs_rootfs.as_ref().and_then(|e| e.digest.clone()),
+                    erofs_rootfs_image: erofs_rootfs
+                        .as_ref()
+                        .map(|e| e.image_path.display().to_string()),
+                    checkpoint_kind,
+                    runtime_compat: Some(runtime_compat.clone()),
+                    source_gpu_devices: allocated_gpus.clone(),
+                };
+                let meta_bytes = serde_json::to_vec_pretty(&meta).map_err(|err| {
+                    GVisorRuntimeError::InvalidBundle(format!(
+                        "failed to encode checkpoint meta: {err}"
+                    ))
+                })?;
+                fs::write(cp_dir.join("metadata.json"), &meta_bytes)?;
+
+                // Commit durable `CheckpointManifest` into `LayerStore` with full
+                // `RuntimeCompatFingerprint` (including GPU arch/driver/VRAM when present)
+                // so cross-node restores and ADR-012 fencing work directly from CAS/OSS.
+                let empty_blob = self.storage.put_bytes(b"")?;
+                let writable_blob = rootfs_blob.unwrap_or_else(|| empty_blob.clone());
+                let meta_blob = self.storage.put_bytes(&meta_bytes)?;
+                let memory_blob = image_blob.unwrap_or(empty_blob);
+                self.storage.commit_prepacked_checkpoint_manifest(
+                    &source_sandbox,
+                    &checkpoint.id,
+                    writable_blob.clone(),
+                    writable_blob,
+                    meta_blob,
+                    memory_blob,
+                    Some(runtime_compat),
+                    !checkpoint.local_only,
+                )?;
+
+                Ok((archive_bytes, upload_pending, container_cp_state))
+            })();
+
+        let (archive_bytes, upload_pending, container_cp_state) = match checkpoint_io_res {
+            Ok(out) => out,
+            Err(err) => {
+                if let (Some(runner), Some(gpu_state)) =
+                    (cuda_runner.as_ref(), cuda_checkpointed_state)
+                    && let Ok(rb) = GpuCheckpointFsm::step(
+                        &gpu_state,
+                        &GpuCheckpointEvent::ContainerCheckpointFailed,
+                    )
+                {
+                    self.execute_gpu_pause_rollback(
+                        id,
+                        runner,
+                        cuda_pid,
+                        container_was_paused,
+                        rb.state,
+                        &rb.effects,
+                    );
+                }
+                return Err(err);
+            }
         };
-        let meta_bytes = serde_json::to_vec_pretty(&meta).map_err(|err| {
-            GVisorRuntimeError::InvalidBundle(format!("failed to encode checkpoint meta: {err}"))
-        })?;
-        fs::write(cp_dir.join("metadata.json"), meta_bytes)?;
+
+        // True GPU Scale-to-Zero: evict container and IMMEDIATELY release all physical
+        // GPU slots back to `GVisorRuntime`'s GPU allocator so other sandboxes/tenants
+        // can acquire that exact physical GPU while this sandbox is `Paused`.
+        if let Some(container_cp_state) = container_cp_state {
+            self.evict_checkpointed_gpu_sandbox(id, checkpoint, container_cp_state)?;
+        }
+
         self.last_checkpoint_upload_pending
             .insert(id.clone(), upload_pending);
         self.last_telemetry.insert(
@@ -4389,15 +5313,59 @@ impl RuntimeControl for GVisorRuntime {
         }
         let source_sandbox = checkpoint.source_sandbox.as_deref().unwrap_or(id.as_str());
         let cp_dir = self.checkpoint_dir(source_sandbox, &checkpoint.id);
-        let meta_raw = fs::read(cp_dir.join("metadata.json")).map_err(|err| {
-            GVisorRuntimeError::InvalidBundle(format!(
-                "missing checkpoint metadata in {}: {err}",
-                cp_dir.display()
-            ))
-        })?;
-        let meta: GVisorCheckpointMeta = serde_json::from_slice(&meta_raw).map_err(|err| {
-            GVisorRuntimeError::InvalidBundle(format!("invalid checkpoint metadata: {err}"))
-        })?;
+        let (meta, _manifest) =
+            self.load_checkpoint_meta_and_manifest(source_sandbox, &checkpoint.id, &cp_dir)?;
+
+        let is_cuda_vram = meta.checkpoint_kind == GVisorCheckpointKind::CudaVram
+            || meta
+                .runtime_compat
+                .as_ref()
+                .is_some_and(RuntimeCompatFingerprint::has_gpu_checkpoint_state);
+
+        // Fail-closed ADR-012 GPU compatibility fencing BEFORE reserving ANY CPU/RAM/GPU slots!
+        let (cuda_runner, mut gpu_restore_state) = if is_cuda_vram {
+            let compat_spec = meta
+                .runtime_compat
+                .as_ref()
+                .and_then(RuntimeCompatFingerprint::gpu_compat_spec)
+                .ok_or_else(|| {
+                    GVisorRuntimeError::GpuCompatMismatch(
+                        "GPU VRAM checkpoint is missing required RuntimeCompatFingerprint GPU metadata"
+                            .to_owned(),
+                    )
+                })?;
+            let node_candidate = self.host_gpu_compat_candidate();
+            let paused_state =
+                GpuCheckpointState::new_paused_released(compat_spec.gpu_count.max(1))
+                    .map_err(|err| GVisorRuntimeError::GpuCompatMismatch(err.to_string()))?;
+            if let Err(mismatch) = evaluate_gpu_checkpoint_compat(&compat_spec, &node_candidate) {
+                let _ = GpuCheckpointFsm::step(
+                    &paused_state,
+                    &GpuCheckpointEvent::BeginRestore {
+                        compat_ok: false,
+                        gpu_slots_available: node_candidate.available_gpus
+                            >= u32::from(compat_spec.gpu_count.max(1)),
+                    },
+                );
+                return Err(GVisorRuntimeError::GpuCompatMismatch(mismatch.to_string()));
+            }
+            let runner = self.cuda_checkpoint_runner().ok_or_else(|| {
+                GVisorRuntimeError::GpuCompatMismatch(
+                    "target node lacks host cuda-checkpoint binary for GPU VRAM restore".to_owned(),
+                )
+            })?;
+            let begin = GpuCheckpointFsm::step(
+                &paused_state,
+                &GpuCheckpointEvent::BeginRestore {
+                    compat_ok: true,
+                    gpu_slots_available: true,
+                },
+            )
+            .map_err(|err| GVisorRuntimeError::GpuCompatMismatch(err.to_string()))?;
+            (Some(runner), Some(begin.state))
+        } else {
+            (None, None)
+        };
 
         let vcpu_count =
             u8::try_from(meta.cpu_millicores.div_ceil(1_000).clamp(1, 255)).unwrap_or(1);
@@ -4435,6 +5403,8 @@ impl RuntimeControl for GVisorRuntime {
                 local_tar
             } else if let Some(raw_digest) = meta.rootfs_archive_digest.as_deref() {
                 let parsed = Digest::parse(raw_digest).map_err(|err| {
+                    self.release_resources(cpu_millicores, reserved_mem, &allocated_gpus);
+                    let _ = fs::remove_dir_all(&bundle_dir);
                     GVisorRuntimeError::InvalidBundle(format!(
                         "invalid checkpoint rootfs digest {raw_digest:?}: {err}"
                     ))
@@ -4475,6 +5445,8 @@ impl RuntimeControl for GVisorRuntime {
             && let Some(raw_digest) = meta.runsc_image_digest.as_deref()
         {
             let parsed = Digest::parse(raw_digest).map_err(|err| {
+                self.release_resources(cpu_millicores, reserved_mem, &allocated_gpus);
+                let _ = fs::remove_dir_all(&bundle_dir);
                 GVisorRuntimeError::InvalidBundle(format!(
                     "invalid checkpoint runsc_image digest {raw_digest:?}: {err}"
                 ))
@@ -4644,6 +5616,9 @@ impl RuntimeControl for GVisorRuntime {
         }
         let log_path = bundle_dir.join("runtime.log");
         if let Err(err) = Self::run_detached_command("restore", command, &log_path) {
+            if let Some(state) = gpu_restore_state {
+                let _ = GpuCheckpointFsm::step(&state, &GpuCheckpointEvent::RunscRestoreFailed);
+            }
             if let Some(mut h) = proxy_handle.take() {
                 h.shutdown();
             }
@@ -4653,6 +5628,88 @@ impl RuntimeControl for GVisorRuntime {
             self.release_resources(cpu_millicores, reserved_mem, &allocated_gpus);
             let _ = fs::remove_dir_all(&bundle_dir);
             return Err(err);
+        }
+
+        // Phase 2 & 3 of GPU restore: DMA-restore VRAM onto the newly allocated
+        // physical GPU slot(s) and unlock CUDA execution in exact FSM order.
+        if let (Some(runner), Some(state)) = (cuda_runner.as_ref(), gpu_restore_state) {
+            let container_up =
+                GpuCheckpointFsm::step(&state, &GpuCheckpointEvent::RunscRestoreSucceeded)
+                    .map_err(|err| GVisorRuntimeError::InvalidBundle(err.to_string()))?;
+
+            let device_map = if !meta.source_gpu_devices.is_empty()
+                && meta.source_gpu_devices.len() == allocated_gpus.len()
+                && meta.source_gpu_devices != allocated_gpus
+            {
+                let pairs: Vec<String> = meta
+                    .source_gpu_devices
+                    .iter()
+                    .zip(allocated_gpus.iter())
+                    .map(|(src, dst)| format!("{src}={dst}"))
+                    .collect();
+                Some(pairs.join(","))
+            } else {
+                None
+            };
+
+            let cuda_wake_res: Result<GpuCheckpointState, GVisorRuntimeError> = (|| {
+                let restored_pid = self.resolve_cuda_target_pid(id)?;
+                runner
+                    .restore(restored_pid, device_map.as_deref())
+                    .map_err(GVisorRuntimeError::CudaCheckpoint)?;
+                let cuda_restored = GpuCheckpointFsm::step(
+                    &container_up.state,
+                    &GpuCheckpointEvent::CudaRestoreSucceeded,
+                )
+                .map_err(|err| GVisorRuntimeError::InvalidBundle(err.to_string()))?;
+
+                if let Err(unlock_err) = runner.unlock(restored_pid) {
+                    let _ = GpuCheckpointFsm::step(
+                        &cuda_restored.state,
+                        &GpuCheckpointEvent::CudaUnlockFailed,
+                    );
+                    return Err(GVisorRuntimeError::CudaCheckpoint(unlock_err));
+                }
+                let running = GpuCheckpointFsm::step(
+                    &cuda_restored.state,
+                    &GpuCheckpointEvent::CudaUnlockSucceeded,
+                )
+                .map_err(|err| GVisorRuntimeError::InvalidBundle(err.to_string()))?;
+                Ok(running.state)
+            })();
+
+            match cuda_wake_res {
+                Ok(running_state) => {
+                    gpu_restore_state = Some(running_state);
+                }
+                Err(err) => {
+                    let _ = GpuCheckpointFsm::step(
+                        &container_up.state,
+                        &GpuCheckpointEvent::CudaRestoreFailed,
+                    );
+                    let mut kill = self.command_for(effective_network_mode, nvproxy_enabled);
+                    kill.arg("kill").arg(id.as_str()).arg("KILL");
+                    let _ = kill.output();
+                    let mut del = self.command_for(effective_network_mode, nvproxy_enabled);
+                    del.arg("delete").arg("--force").arg(id.as_str());
+                    let _ = del.output();
+                    if let Some(mut h) = proxy_handle.take() {
+                        h.shutdown();
+                    }
+                    if let Some(att) = &network {
+                        self.platform.release_network(att);
+                    }
+                    self.release_resources(cpu_millicores, reserved_mem, &allocated_gpus);
+                    let _ = fs::remove_dir_all(&bundle_dir);
+                    return Err(err);
+                }
+            }
+        } else if !allocated_gpus.is_empty() && self.config.cuda_checkpoint_available() {
+            gpu_restore_state = GpuCheckpointState::new_running(
+                u8::try_from(allocated_gpus.len()).unwrap_or(1),
+                false,
+            )
+            .ok();
         }
 
         let started_unix_ms = SystemTime::now()
@@ -4691,9 +5748,11 @@ impl RuntimeControl for GVisorRuntime {
         };
         let _ = self.platform.record_detached(&detached_rec);
 
+        self.evicted_paused.remove(id);
         self.sandboxes.insert(
             id.clone(),
             GVisorRecord {
+                policy: effective_policy,
                 cpu_millicores,
                 memory_mib: reserved_mem,
                 allocated_gpus,
@@ -4708,6 +5767,8 @@ impl RuntimeControl for GVisorRuntime {
                 proxy_handle,
                 pinned_cpus,
                 lifecycle: mabox_core::fsm::node::RuntimeInstancePhase::RunningOpen,
+                gpu_checkpoint: gpu_restore_state,
+                cuda_target_pid: None,
                 active_execs: Arc::new(Mutex::new(HashMap::new())),
             },
         );
@@ -4716,7 +5777,11 @@ impl RuntimeControl for GVisorRuntime {
 
     fn resume(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
         use mabox_core::fsm::node::InstanceResumePlan;
-        let (effective_network_mode, nvproxy_enabled, net_to_unfence) = {
+        if let Some(evicted) = self.evicted_paused.get(id).cloned() {
+            return self.restore_with_policy(id, &evicted.checkpoint, &evicted.policy);
+        }
+
+        let (effective_network_mode, nvproxy_enabled, net_to_unfence, cuda_resume_ctx) = {
             let record = self
                 .sandboxes
                 .get(id)
@@ -4728,6 +5793,10 @@ impl RuntimeControl for GVisorRuntime {
             if plan == InstanceResumePlan::AlreadyRunningNoOp {
                 return Ok(());
             }
+            let cuda_ctx = record
+                .gpu_checkpoint
+                .filter(|s| s.phase == GpuCheckpointPhase::CudaCheckpointed)
+                .map(|s| (s, record.cuda_target_pid));
             (
                 record.effective_network_mode,
                 record.nvproxy_enabled,
@@ -4735,30 +5804,76 @@ impl RuntimeControl for GVisorRuntime {
                     .network
                     .clone()
                     .map(|att| (att, record.bundle_dir.clone())),
+                cuda_ctx,
             )
         };
         let mut command = self.command_for(effective_network_mode, nvproxy_enabled);
         command.arg("resume").arg(id.as_str());
         Self::run_command("resume", command)?;
-        // Unfence host network FIRST so proxy & lifecycle stay fail-closed on failure (Bug #21).
-        let unfence_res = if let Some((att, bundle_dir)) = net_to_unfence {
-            self.platform
-                .unfence_network(&att, &bundle_dir)
-                .map_err(GVisorRuntimeError::InvalidBundle)
+
+        let mut should_unfence = true;
+        if let Some((gpu_state, cached_pid)) = cuda_resume_ctx {
+            let runner = self.cuda_checkpoint_runner().ok_or_else(|| {
+                GVisorRuntimeError::GpuUnavailable {
+                    requested_gpus: u32::from(gpu_state.required_gpu_slots),
+                    available_gpus: self.available_gpus(),
+                    reason: "cuda-checkpoint binary is not configured on this node".to_owned(),
+                }
+            })?;
+            let pid = match cached_pid {
+                Some(pid) if pid > 0 => pid,
+                _ => self.resolve_cuda_target_pid(id)?,
+            };
+            runner.restore(pid, None)?;
+            runner.unlock(pid)?;
+            let resumed =
+                GpuCheckpointFsm::step(&gpu_state, &GpuCheckpointEvent::ContainerCheckpointFailed)
+                    .map_err(|err| GVisorRuntimeError::InvalidBundle(err.to_string()))?;
+            should_unfence = resumed
+                .effects
+                .contains(&GpuCheckpointEffect::UnfenceEgress);
+            if let Some(record) = self.sandboxes.get_mut(id) {
+                record.gpu_checkpoint = Some(resumed.state);
+                record.cuda_target_pid = None;
+            }
+        }
+
+        // Unfence host network FIRST so proxy & lifecycle stay fail-closed on failure (Bug #21),
+        // while preserving any pre-existing quarantine on GPU resume.
+        let unfence_res = if should_unfence {
+            if let Some((att, bundle_dir)) = net_to_unfence {
+                self.platform
+                    .unfence_network(&att, &bundle_dir)
+                    .map_err(GVisorRuntimeError::InvalidBundle)
+            } else {
+                Ok(())
+            }
         } else {
             Ok(())
         };
         if let Some(record) = self.sandboxes.get_mut(id) {
-            if unfence_res.is_ok()
+            if should_unfence
+                && unfence_res.is_ok()
                 && let Some(handle) = record.proxy_handle.as_ref()
             {
                 handle.unfence();
             }
-            let _ = record.lifecycle.commit_resumed(unfence_res.is_ok());
+            let _ = record
+                .lifecycle
+                .commit_resumed(should_unfence && unfence_res.is_ok());
         }
         unfence_res
     }
+
     fn destroy(&mut self, id: &SandboxId) -> Result<(), Self::Error> {
+        if !self.sandboxes.contains_key(id) {
+            if let Some(evicted) = self.evicted_paused.remove(id) {
+                let _ =
+                    GpuCheckpointFsm::step(&evicted.gpu_checkpoint, &GpuCheckpointEvent::Destroy);
+                return Ok(());
+            }
+            return Err(GVisorRuntimeError::NotFound(id.clone()));
+        }
         let (nvproxy_enabled, effective_network_mode) = {
             let record = self
                 .sandboxes
@@ -4777,8 +5892,12 @@ impl RuntimeControl for GVisorRuntime {
         if let Some(vfs_mgr) = &self.config.vfs_manager {
             vfs_mgr.teardown_sandbox(id.as_str(), None);
         }
+        self.evicted_paused.remove(id);
         if let Some(mut record) = self.sandboxes.remove(id) {
             record.lifecycle.mark_destroyed();
+            if let Some(state) = record.gpu_checkpoint {
+                let _ = GpuCheckpointFsm::step(&state, &GpuCheckpointEvent::Destroy);
+            }
             if let Some(mut handle) = record.proxy_handle.take() {
                 handle.shutdown();
             }
@@ -4830,11 +5949,21 @@ impl RuntimeControl for GVisorRuntime {
         }
         if should_commit && let Some(record) = self.sandboxes.get_mut(id) {
             let _ = record.lifecycle.commit_quarantine_fence();
+            if let Some(state) = record.gpu_checkpoint
+                && state.phase == GpuCheckpointPhase::Running
+                && let Ok(outcome) =
+                    GpuCheckpointFsm::step(&state, &GpuCheckpointEvent::QuarantineEgress)
+            {
+                record.gpu_checkpoint = Some(outcome.state);
+            }
         }
         Ok(())
     }
 
     fn is_egress_fenced(&self, id: &SandboxId) -> bool {
+        if let Some(evicted) = self.evicted_paused.get(id) {
+            return evicted.gpu_checkpoint.is_egress_fenced();
+        }
         self.sandboxes.get(id).is_some_and(|record| {
             record.lifecycle.is_egress_fenced()
                 || record
@@ -5191,6 +6320,9 @@ mod tests {
             runsc_image_digest: None,
             erofs_digest: None,
             erofs_rootfs_image: None,
+            checkpoint_kind: GVisorCheckpointKind::Standard,
+            runtime_compat: None,
+            source_gpu_devices: Vec::new(),
         };
         fs::write(
             cp_dir.join("metadata.json"),
@@ -5594,6 +6726,7 @@ mod tests {
             }],
             vcpu_count: 1,
             memory_mib: 512,
+            gpu_count: 0,
             disk_size_mib: None,
             arch: OciPlatform::host_linux().architecture,
             pool: "gvisor-serverless".to_owned(),
@@ -6145,6 +7278,822 @@ esac
 
         rt2.destroy(&sb).expect("destroy");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn write_gpu_mock_runsc(
+        root: &Path,
+        runsc_log: &Path,
+        fail_checkpoint_flag: Option<&Path>,
+        pid: u32,
+    ) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let script_path = root.join(format!("mock-gpu-runsc-{pid}.sh"));
+        let fail_cp_check = fail_checkpoint_flag.map_or_else(String::new, |p| {
+            format!(
+                "if [ -f '{}' ]; then echo 'injected runsc checkpoint failure' >&2; exit 1; fi\n",
+                p.display()
+            )
+        });
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+ROOT=""
+echo "runsc $*" >> '{log}'
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --root) ROOT="$2"; shift 2 ;;
+    --root=*) ROOT="${{1#--root=}}"; shift ;;
+    --platform=*|--network=*|--nvproxy|--nvproxy-docker=*) shift ;;
+    *) break ;;
+  esac
+done
+CMD="${{1:-}}"; shift || true
+case "$CMD" in
+  run)
+    ID=""
+    for arg in "$@"; do ID="$arg"; done
+    mkdir -p "$ROOT/mock-state/$ID"
+    echo "running" > "$ROOT/mock-state/$ID/status"
+    ;;
+  pause)
+    ID="$1"
+    mkdir -p "$ROOT/mock-state/$ID"
+    echo "paused" > "$ROOT/mock-state/$ID/status"
+    ;;
+  resume)
+    ID="$1"
+    mkdir -p "$ROOT/mock-state/$ID"
+    echo "running" > "$ROOT/mock-state/$ID/status"
+    ;;
+  state)
+    ID="$1"
+    if [ -f "$ROOT/mock-state/$ID/status" ]; then
+      ST="$(cat "$ROOT/mock-state/$ID/status")"
+      printf '{{"id":"%s","status":"%s","pid":{pid}}}\n' "$ID" "$ST"
+    else
+      exit 1
+    fi
+    ;;
+  checkpoint)
+    {fail_cp_check}IMG=""
+    ID=""
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --image-path) IMG="$2"; shift 2 ;;
+        --leave-running) shift ;;
+        *) ID="$1"; shift ;;
+      esac
+    done
+    mkdir -p "$IMG"
+    echo "gvisor-gpu-ram-and-vram-pages-for-$ID" > "$IMG/pages.img"
+    ;;
+  restore)
+    IMG=""
+    ID=""
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --image-path) IMG="$2"; shift 2 ;;
+        --bundle) shift 2 ;;
+        --detach) shift ;;
+        *) ID="$1"; shift ;;
+      esac
+    done
+    test -f "$IMG/pages.img"
+    mkdir -p "$ROOT/mock-state/$ID"
+    echo "running" > "$ROOT/mock-state/$ID/status"
+    ;;
+  exec)
+    echo "gpu-exec-ok"
+    ;;
+  delete)
+    ID=""
+    for arg in "$@"; do ID="$arg"; done
+    rm -rf "$ROOT/mock-state/$ID"
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"#,
+            log = runsc_log.display(),
+            pid = pid,
+            fail_cp_check = fail_cp_check,
+        );
+        fs::write(&script_path, script).expect("write mock gpu runsc");
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).expect("chmod runsc");
+        script_path
+    }
+
+    #[cfg(unix)]
+    fn write_mock_cuda_checkpoint(
+        root: &Path,
+        name: &str,
+        cuda_log: &Path,
+        fail_action: Option<&str>,
+    ) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let bin_path = root.join(name);
+        let fail_case = fail_action.map_or_else(String::new, |act| {
+            format!(
+                "if [ \"$ACTION\" = \"{act}\" ]; then echo 'injected cuda-checkpoint {act} failure' >&2; exit 1; fi\n"
+            )
+        });
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+echo "cuda-checkpoint $*" >> '{log}'
+ACTION=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --action) ACTION="$2"; shift 2 ;;
+    --action=*) ACTION="${{1#--action=}}"; shift ;;
+    *) shift ;;
+  esac
+done
+{fail_case}exit 0
+"#,
+            log = cuda_log.display(),
+            fail_case = fail_case,
+        );
+        fs::write(&bin_path, script).expect("write mock cuda-checkpoint");
+        fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).expect("chmod cuda");
+        bin_path
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn gvisor_gpu_cuda_checkpoint_scale_to_zero_slot_reuse_and_cross_slot_restore() {
+        use mabox_storage::{
+            ArtifactBackend, FilesystemObjectStore, LayerStoreConfig, ObjectArtifactBackend,
+        };
+
+        let root = temp_dir("gv-gpu-scale-to-zero");
+        let base_rootfs = root.join("base-rootfs");
+        fs::create_dir_all(base_rootfs.join("workspace")).expect("mkdir workspace");
+        fs::write(base_rootfs.join("workspace/base.txt"), b"pytorch").expect("write base");
+
+        let runsc_log_a = root.join("runsc-a.log");
+        let cuda_log_a = root.join("cuda-a.log");
+        let mock_runsc_a = write_gpu_mock_runsc(&root, &runsc_log_a, None, 7701);
+        let mock_cuda_a = write_mock_cuda_checkpoint(&root, "cuda-cp-a.sh", &cuda_log_a, None);
+
+        let remote: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(
+            FilesystemObjectStore::new(root.join("remote-cas")),
+        ));
+        let store_a = LayerStore::with_backend(
+            root.join("node-a-cas"),
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        );
+        let store_b = LayerStore::with_backend(
+            root.join("node-b-cas"),
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        );
+
+        let mut cfg_a = GVisorRuntimeConfig::new(&mock_runsc_a, &root, root.join("node-a"))
+            .with_capacity(4, 8192)
+            .with_gpus(1, vec!["gpu-0".to_owned()])
+            .with_cuda_checkpoint(&mock_cuda_a, "8.9", "550.54.15", 24_576)
+            .with_overlayfs(false)
+            .with_network_mode(GVisorNetworkMode::Sandbox)
+            .with_network_backend(GVisorNetworkBackend::DryRun)
+            .with_storage(store_a);
+        cfg_a.default_rootfs_dir = Some(base_rootfs.clone());
+        let mut rt_a = GVisorRuntime::new(cfg_a);
+
+        let spec = SandboxSpec {
+            image_ref: "nvcr.io/nvidia/pytorch:24.04".to_owned(),
+            vcpu_count: 2,
+            memory_mib: 2048,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        let gpu_policy = SandboxPolicy {
+            gpu_count: 1,
+            ..SandboxPolicy::default()
+        };
+
+        // 1. Launch sb1 -> consumes sole physical GPU `gpu-0`.
+        let sb1 = SandboxId::new("sb-gpu-1").expect("sb1");
+        let sb2 = SandboxId::new("sb-gpu-2").expect("sb2");
+        rt_a.launch_with_policy(&sb1, &spec, &gpu_policy)
+            .expect("launch sb1");
+        assert_eq!(rt_a.available_gpus(), 0);
+        assert_eq!(rt_a.sandbox_allocated_gpus(&sb1), vec!["gpu-0".to_owned()]);
+        assert!(matches!(
+            rt_a.launch_with_policy(&sb2, &spec, &gpu_policy),
+            Err(GVisorRuntimeError::GpuUnavailable { .. })
+        ));
+        rt_a.exec_handle(&sb1)
+            .expect("handle sb1")
+            .write_file(
+                "/workspace/vram_tag.txt",
+                b"weights-loaded".to_vec(),
+                None,
+                true,
+            )
+            .expect("write state");
+
+        // 2. Pause + snapshot sb1 -> TRUE GPU SCALE-TO-ZERO: physical `gpu-0` is IMMEDIATELY freed!
+        rt_a.pause(&sb1).expect("pause sb1");
+        let cp = CheckpointRef {
+            id: "cp-gpu-1".to_owned(),
+            source_sandbox: Some(sb1.as_str().to_owned()),
+            local_only: false,
+            eager_handoff: false,
+        };
+        rt_a.snapshot(&sb1, &cp).expect("snapshot sb1");
+        assert_eq!(
+            rt_a.available_gpus(),
+            1,
+            "Paused GPU sandbox MUST hold zero physical GPU slots"
+        );
+        assert!(rt_a.is_paused_gpu_released(&sb1));
+        assert_eq!(rt_a.sandbox_allocated_gpus(&sb1), Vec::<String>::new());
+
+        // 3. Another tenant/sandbox sb2 IMMEDIATELY acquires the exact same physical GPU `gpu-0`!
+        rt_a.launch_with_policy(&sb2, &spec, &gpu_policy)
+            .expect("sb2 acquires released gpu-0 while sb1 is paused");
+        assert_eq!(rt_a.available_gpus(), 0);
+        assert_eq!(rt_a.sandbox_allocated_gpus(&sb2), vec!["gpu-0".to_owned()]);
+
+        // 4. Verify durable CheckpointManifest in LayerStore carries GPU compat fingerprint.
+        let manifest = rt_a
+            .storage()
+            .load_checkpoint(sb1.as_str(), "cp-gpu-1")
+            .expect("load gpu checkpoint manifest");
+        let compat = manifest
+            .runtime_compat
+            .as_ref()
+            .expect("runtime_compat recorded on manifest");
+        assert_eq!(compat.gpu_arch.as_deref(), Some("sm_89"));
+        assert_eq!(compat.gpu_driver_major, Some(550));
+        assert_eq!(compat.gpu_driver_minor, Some(54));
+        assert_eq!(compat.gpu_vram_mib, Some(24_576));
+        assert_eq!(compat.gpu_count, Some(1));
+        assert!(rt_a.flush_async_uploads(Duration::from_secs(5)));
+
+        // Verify exact lock -> checkpoint order on Node A.
+        let cuda_a = fs::read_to_string(&cuda_log_a).expect("read cuda a log");
+        let lock_pos = cuda_a
+            .find("--action lock --pid 7701")
+            .expect("lock invoked");
+        let cp_pos = cuda_a
+            .find("--action checkpoint --pid 7701")
+            .expect("checkpoint invoked");
+        assert!(lock_pos < cp_pos, "lock MUST precede checkpoint");
+
+        // While sb2 holds gpu-0, waking sb1 on Node A fails closed without dropping evicted record.
+        assert!(matches!(
+            rt_a.resume(&sb1),
+            Err(GVisorRuntimeError::GpuCompatMismatch(_))
+        ));
+        assert!(rt_a.is_paused_gpu_released(&sb1));
+
+        // 5. Cold peer Node B (ZERO local checkpoint files!) restores sb1 onto DIFFERENT GPU slot `gpu-b`.
+        let runsc_log_b = root.join("runsc-b.log");
+        let cuda_log_b = root.join("cuda-b.log");
+        let mock_runsc_b = write_gpu_mock_runsc(&root, &runsc_log_b, None, 8802);
+        let mock_cuda_b = write_mock_cuda_checkpoint(&root, "cuda-cp-b.sh", &cuda_log_b, None);
+        let mut cfg_b = GVisorRuntimeConfig::new(&mock_runsc_b, &root, root.join("node-b"))
+            .with_capacity(8, 16_384)
+            .with_gpus(2, vec!["gpu-a".to_owned(), "gpu-b".to_owned()])
+            .with_cuda_checkpoint(&mock_cuda_b, "sm_89", "550.90.07", 24_576)
+            .with_overlayfs(false)
+            .with_network_mode(GVisorNetworkMode::Sandbox)
+            .with_network_backend(GVisorNetworkBackend::DryRun)
+            .with_storage(store_b);
+        cfg_b.default_rootfs_dir = Some(base_rootfs);
+        let mut rt_b = GVisorRuntime::new(cfg_b);
+
+        // Occupy `gpu-a` so restore MUST map `gpu-0 -> gpu-b`!
+        let sb_busy = SandboxId::new("sb-busy-a").expect("busy");
+        rt_b.launch_with_policy(&sb_busy, &spec, &gpu_policy)
+            .expect("occupy gpu-a");
+        assert_eq!(
+            rt_b.sandbox_allocated_gpus(&sb_busy),
+            vec!["gpu-a".to_owned()]
+        );
+
+        let sb_restored = SandboxId::new("sb-gpu-1-restored").expect("restored");
+        rt_b.restore_with_policy(&sb_restored, &cp, &gpu_policy)
+            .expect("cross-node GPU restore onto different physical GPU slot");
+        assert_eq!(rt_b.available_gpus(), 0);
+        assert_eq!(
+            rt_b.sandbox_allocated_gpus(&sb_restored),
+            vec!["gpu-b".to_owned()]
+        );
+        let restored_cfg: Value = serde_json::from_slice(
+            &fs::read(root.join("node-b/bundles/sb-gpu-1-restored/config.json"))
+                .expect("read restored config"),
+        )
+        .expect("parse restored config");
+        let env_list = restored_cfg["process"]["env"]
+            .as_array()
+            .expect("env array");
+        assert!(
+            env_list.iter().any(|v| v == "NVIDIA_VISIBLE_DEVICES=gpu-b"),
+            "restored container MUST bind the newly allocated physical GPU slot"
+        );
+        let restored_file = rt_b
+            .exec_handle(&sb_restored)
+            .expect("handle restored")
+            .read_file("/workspace/vram_tag.txt", None)
+            .expect("read restored tag");
+        assert_eq!(restored_file.data, b"weights-loaded");
+
+        // Verify exact `restore --device-map gpu-0=gpu-b` -> `unlock` order on Node B.
+        let cuda_b = fs::read_to_string(&cuda_log_b).expect("read cuda b log");
+        let restore_pos = cuda_b
+            .find("--action restore --pid 8802 --device-map gpu-0=gpu-b")
+            .expect("cuda-checkpoint restore with device-map invoked");
+        let unlock_pos = cuda_b
+            .find("--action unlock --pid 8802")
+            .expect("cuda-checkpoint unlock invoked");
+        assert!(restore_pos < unlock_pos, "restore MUST precede unlock");
+
+        // 6. On Node A, once sb2 exits, same-node `resume(&sb1)` wakes sb1 back onto `gpu-0`,
+        //    and destroying a paused-evicted sandbox never double-releases slots.
+        rt_a.destroy(&sb2).expect("destroy sb2");
+        assert_eq!(rt_a.available_gpus(), 1);
+        rt_a.resume(&sb1)
+            .expect("wake paused-evicted sb1 onto gpu-0");
+        assert_eq!(rt_a.available_gpus(), 0);
+        assert!(!rt_a.is_paused_gpu_released(&sb1));
+        rt_a.destroy(&sb1).expect("destroy woken sb1");
+        assert_eq!(rt_a.available_gpus(), 1);
+
+        rt_b.destroy(&sb_restored).expect("destroy restored");
+        rt_b.destroy(&sb_busy).expect("destroy busy");
+        assert_eq!(rt_b.available_gpus(), 2);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn gvisor_gpu_cuda_checkpoint_mid_transition_failures_rollback_cleanly_and_preserve_quarantine()
+    {
+        let root = temp_dir("gv-gpu-rollback");
+        let base_rootfs = root.join("base-rootfs");
+        fs::create_dir_all(base_rootfs.join("workspace")).expect("mkdir workspace");
+
+        let spec = SandboxSpec {
+            image_ref: "nvcr.io/nvidia/pytorch:24.04".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 1024,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        let gpu_policy = SandboxPolicy {
+            gpu_count: 1,
+            ..SandboxPolicy::default()
+        };
+
+        // Subtest A: `cuda-checkpoint --action checkpoint` fails mid-transition after `--action lock`.
+        let runsc_log_a = root.join("runsc-a.log");
+        let cuda_log_a = root.join("cuda-a.log");
+        let mock_runsc_a = write_gpu_mock_runsc(&root, &runsc_log_a, None, 9101);
+        let mock_cuda_fail_cp =
+            write_mock_cuda_checkpoint(&root, "cuda-fail-cp.sh", &cuda_log_a, Some("checkpoint"));
+        let mut cfg_a = GVisorRuntimeConfig::new(&mock_runsc_a, &root, root.join("state-a"))
+            .with_capacity(2, 4096)
+            .with_gpus(1, vec!["gpu-0".to_owned()])
+            .with_cuda_checkpoint(&mock_cuda_fail_cp, "sm_89", "550.54.15", 24_576)
+            .with_overlayfs(false)
+            .with_network_mode(GVisorNetworkMode::Sandbox)
+            .with_network_backend(GVisorNetworkBackend::DryRun);
+        cfg_a.default_rootfs_dir = Some(base_rootfs.clone());
+        let mut rt_a = GVisorRuntime::new(cfg_a);
+
+        let sb_a = SandboxId::new("sb-gpu-rb-a").expect("sb_a");
+        rt_a.launch_with_policy(&sb_a, &spec, &gpu_policy)
+            .expect("launch sb_a");
+        assert_eq!(rt_a.available_gpus(), 0);
+        assert!(matches!(
+            rt_a.pause(&sb_a),
+            Err(GVisorRuntimeError::CudaCheckpoint(_))
+        ));
+        assert_eq!(
+            rt_a.available_gpus(),
+            0,
+            "failed pause MUST retain physical GPU slot"
+        );
+        assert!(!rt_a.is_paused_gpu_released(&sb_a));
+        assert!(
+            !rt_a.is_egress_fenced(&sb_a),
+            "unquarantined sandbox MUST be unfenced after failed pause rollback"
+        );
+        let log_a = fs::read_to_string(&cuda_log_a).expect("read cuda log a");
+        let p_lock = log_a.find("--action lock --pid 9101").expect("lock called");
+        let p_cp = log_a
+            .find("--action checkpoint --pid 9101")
+            .expect("checkpoint called");
+        let p_unlock = log_a
+            .find("--action unlock --pid 9101")
+            .expect("unlock rollback called");
+        assert!(p_lock < p_cp && p_cp < p_unlock);
+        rt_a.destroy(&sb_a).expect("destroy sb_a");
+        assert_eq!(rt_a.available_gpus(), 1);
+
+        // Subtest B: `runsc checkpoint` fails AFTER CUDA lock+checkpoint+runsc pause,
+        // while sandbox had pre-existing egress quarantine (`INV-SEC4`).
+        let runsc_log_b = root.join("runsc-b.log");
+        let cuda_log_b = root.join("cuda-b.log");
+        let fail_flag = root.join("fail-runsc-checkpoint");
+        fs::write(&fail_flag, b"fail").expect("write fail flag");
+        let mock_runsc_b = write_gpu_mock_runsc(&root, &runsc_log_b, Some(&fail_flag), 9202);
+        let mock_cuda_ok = write_mock_cuda_checkpoint(&root, "cuda-ok.sh", &cuda_log_b, None);
+        let mut cfg_b = GVisorRuntimeConfig::new(&mock_runsc_b, &root, root.join("state-b"))
+            .with_capacity(2, 4096)
+            .with_gpus(1, vec!["gpu-0".to_owned()])
+            .with_cuda_checkpoint(&mock_cuda_ok, "sm_89", "550.54.15", 24_576)
+            .with_overlayfs(false)
+            .with_network_mode(GVisorNetworkMode::Sandbox)
+            .with_network_backend(GVisorNetworkBackend::DryRun);
+        cfg_b.default_rootfs_dir = Some(base_rootfs);
+        let mut rt_b = GVisorRuntime::new(cfg_b);
+
+        let sb_b = SandboxId::new("sb-gpu-rb-b").expect("sb_b");
+        rt_b.launch_with_policy(&sb_b, &spec, &gpu_policy)
+            .expect("launch sb_b");
+        // Apply explicit quarantine before pause (`INV-SEC4`).
+        rt_b.fence_egress(&sb_b).expect("quarantine sb_b");
+        assert!(rt_b.is_egress_fenced(&sb_b));
+
+        rt_b.pause(&sb_b).expect("phase 1+2 pause succeeds");
+        let cp = CheckpointRef {
+            id: "cp-fail".to_owned(),
+            source_sandbox: Some(sb_b.as_str().to_owned()),
+            local_only: false,
+            eager_handoff: false,
+        };
+        assert!(matches!(
+            rt_b.snapshot(&sb_b, &cp),
+            Err(GVisorRuntimeError::CommandFailed {
+                operation: "snapshot",
+                ..
+            })
+        ));
+        assert_eq!(
+            rt_b.available_gpus(),
+            0,
+            "failed runsc checkpoint MUST retain physical GPU slot"
+        );
+        assert!(!rt_b.is_paused_gpu_released(&sb_b));
+        assert!(
+            rt_b.is_egress_fenced(&sb_b),
+            "INV-SEC4: failed GPU checkpoint rollback MUST preserve pre-existing quarantine"
+        );
+        // Matches NodeAgent::pause error recovery calling `runtime.resume(&sb_b)`:
+        // must succeed as a no-op and STILL preserve quarantine!
+        rt_b.resume(&sb_b)
+            .expect("idempotent resume after rollback");
+        assert!(rt_b.is_egress_fenced(&sb_b));
+
+        let runsc_b = fs::read_to_string(&runsc_log_b).expect("read runsc log b");
+        assert!(
+            runsc_b.contains("resume sb-gpu-rb-b"),
+            "rollback MUST resume paused runsc container"
+        );
+        let cuda_b = fs::read_to_string(&cuda_log_b).expect("read cuda log b");
+        let p_cp_b = cuda_b
+            .find("--action checkpoint --pid 9202")
+            .expect("checkpoint");
+        let p_res_b = cuda_b
+            .find("--action restore --pid 9202")
+            .expect("restore rollback");
+        let p_unl_b = cuda_b
+            .find("--action unlock --pid 9202")
+            .expect("unlock rollback");
+        assert!(
+            p_cp_b < p_res_b && p_res_b < p_unl_b,
+            "rollback MUST run restore then unlock after failed runsc checkpoint"
+        );
+
+        rt_b.destroy(&sb_b).expect("destroy sb_b");
+        assert_eq!(rt_b.available_gpus(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn gvisor_gpu_checkpoint_restore_fails_closed_on_incompat_arch_vram_driver_cap_and_cuda_error()
+    {
+        use mabox_storage::{
+            ArtifactBackend, FilesystemObjectStore, LayerStoreConfig, ObjectArtifactBackend,
+        };
+
+        struct RejectCase<'a> {
+            label: &'a str,
+            bin: Option<&'a Path>,
+            arch: &'a str,
+            driver: &'a str,
+            vram: u32,
+            expected_msg: &'a str,
+        }
+
+        let root = temp_dir("gv-gpu-compat-fence");
+        let base_rootfs = root.join("base-rootfs");
+        fs::create_dir_all(base_rootfs.join("workspace")).expect("mkdir workspace");
+
+        let remote: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(
+            FilesystemObjectStore::new(root.join("remote-cas")),
+        ));
+        let make_store = |name: &str| {
+            LayerStore::with_backend(
+                root.join(name),
+                LayerStoreConfig::default(),
+                Arc::clone(&remote),
+            )
+        };
+
+        let runsc_log = root.join("runsc.log");
+        let cuda_log = root.join("cuda.log");
+        let mock_runsc = write_gpu_mock_runsc(&root, &runsc_log, None, 9303);
+        let mock_cuda_ok = write_mock_cuda_checkpoint(&root, "cuda-ok.sh", &cuda_log, None);
+        let mock_cuda_fail_restore =
+            write_mock_cuda_checkpoint(&root, "cuda-fail-restore.sh", &cuda_log, Some("restore"));
+
+        // Source node: H100 (`sm_90`, driver `550.54.15`, `81920 MiB`).
+        let mut src_cfg = GVisorRuntimeConfig::new(&mock_runsc, &root, root.join("src-h100"))
+            .with_capacity(4, 8192)
+            .with_gpus(1, vec!["gpu-h100".to_owned()])
+            .with_cuda_checkpoint(&mock_cuda_ok, "sm_90", "550.54.15", 81_920)
+            .with_overlayfs(false)
+            .with_storage(make_store("cas-src"));
+        src_cfg.default_rootfs_dir = Some(base_rootfs.clone());
+        let mut rt_src = GVisorRuntime::new(src_cfg);
+
+        let spec = SandboxSpec {
+            image_ref: "nvcr.io/nvidia/pytorch:24.04".to_owned(),
+            vcpu_count: 1,
+            memory_mib: 1024,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        let gpu_policy = SandboxPolicy {
+            gpu_count: 1,
+            ..SandboxPolicy::default()
+        };
+        let sb_src = SandboxId::new("sb-h100").expect("sb_src");
+        rt_src
+            .launch_with_policy(&sb_src, &spec, &gpu_policy)
+            .expect("launch h100");
+        rt_src.pause(&sb_src).expect("pause h100");
+        let cp = CheckpointRef {
+            id: "cp-h100".to_owned(),
+            source_sandbox: Some(sb_src.as_str().to_owned()),
+            local_only: false,
+            eager_handoff: false,
+        };
+        rt_src.snapshot(&sb_src, &cp).expect("snapshot h100");
+        assert!(rt_src.flush_async_uploads(Duration::from_secs(5)));
+
+        let cases = [
+            RejectCase {
+                label: "wrong-arch-a100",
+                bin: Some(&mock_cuda_ok),
+                arch: "sm_80",
+                driver: "550.54.15",
+                vram: 81_920,
+                expected_msg: "GPU architecture mismatch",
+            },
+            RejectCase {
+                label: "low-vram",
+                bin: Some(&mock_cuda_ok),
+                arch: "sm_90",
+                driver: "550.54.15",
+                vram: 24_576,
+                expected_msg: "VRAM is insufficient",
+            },
+            RejectCase {
+                label: "older-driver-minor",
+                bin: Some(&mock_cuda_ok),
+                arch: "sm_90",
+                driver: "550.40.07",
+                vram: 81_920,
+                expected_msg: "older than checkpoint driver",
+            },
+            RejectCase {
+                label: "driver-below-550",
+                bin: Some(&mock_cuda_ok),
+                arch: "sm_90",
+                driver: "535.129.03",
+                vram: 81_920,
+                expected_msg: "GpuMemoryCheckpoint",
+            },
+            RejectCase {
+                label: "no-cuda-checkpoint-bin",
+                bin: None,
+                arch: "sm_90",
+                driver: "550.54.15",
+                vram: 81_920,
+                expected_msg: "GpuMemoryCheckpoint",
+            },
+        ];
+
+        for case in &cases {
+            let RejectCase {
+                label,
+                bin,
+                arch,
+                driver,
+                vram,
+                expected_msg,
+            } = case;
+            let mut cfg = GVisorRuntimeConfig::new(&mock_runsc, &root, root.join(label))
+                .with_capacity(4, 8192)
+                .with_gpus(1, vec!["gpu-0".to_owned()])
+                .with_overlayfs(false)
+                .with_storage(make_store(&format!("cas-{label}")));
+            if let Some(cuda_bin) = bin {
+                cfg = cfg.with_cuda_checkpoint(cuda_bin, *arch, *driver, *vram);
+            } else {
+                cfg.gpu_arch = Some((*arch).to_owned());
+                cfg.cuda_driver_version = Some((*driver).to_owned());
+                cfg.gpu_vram_mib = *vram;
+            }
+            let mut rt_dst = GVisorRuntime::new(cfg);
+            let target_id = SandboxId::new(format!("sb-dst-{label}")).expect("target id");
+            let err = rt_dst
+                .restore_with_policy(&target_id, &cp, &gpu_policy)
+                .expect_err("incompatible GPU node MUST fail closed");
+            assert!(
+                matches!(err, GVisorRuntimeError::GpuCompatMismatch(_)),
+                "case {label}: expected GpuCompatMismatch, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains(expected_msg),
+                "case {label}: expected error containing {expected_msg:?}, got {err}"
+            );
+            assert_eq!(
+                rt_dst.available_gpus(),
+                1,
+                "case {label}: rejected restore MUST leak zero GPU slots"
+            );
+        }
+
+        // Failure DURING `cuda-checkpoint --action restore` MUST tear down container & release GPU slot!
+        let mut fail_cfg = GVisorRuntimeConfig::new(&mock_runsc, &root, root.join("dst-cuda-fail"))
+            .with_capacity(4, 8192)
+            .with_gpus(1, vec!["gpu-0".to_owned()])
+            .with_cuda_checkpoint(&mock_cuda_fail_restore, "sm_90", "550.54.15", 81_920)
+            .with_overlayfs(false)
+            .with_storage(make_store("cas-dst-cuda-fail"));
+        fail_cfg.default_rootfs_dir = Some(base_rootfs);
+        let mut rt_fail = GVisorRuntime::new(fail_cfg);
+        let fail_id = SandboxId::new("sb-cuda-restore-fail").expect("fail id");
+        let err = rt_fail
+            .restore_with_policy(&fail_id, &cp, &gpu_policy)
+            .expect_err("cuda-checkpoint restore error must fail closed");
+        assert!(matches!(err, GVisorRuntimeError::CudaCheckpoint(_)));
+        assert_eq!(
+            rt_fail.available_gpus(),
+            1,
+            "failed cuda-checkpoint restore MUST release newly allocated GPU slot immediately"
+        );
+
+        rt_src.destroy(&sb_src).expect("destroy evicted sb_src");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn gvisor_gpu_golden_snapshot_build_releases_gpu_and_fast_restores_replica() {
+        let root = temp_dir("gv-gpu-golden");
+        let runsc_log = root.join("runsc-golden.log");
+        let cuda_log = root.join("cuda-golden.log");
+        let mock_runsc = write_gpu_mock_runsc(&root, &runsc_log, None, 9404);
+        let mock_cuda = write_mock_cuda_checkpoint(&root, "cuda-golden.sh", &cuda_log, None);
+
+        let base_rootfs = root.join("base-rootfs");
+        fs::create_dir_all(base_rootfs.join("opt/vllm")).expect("mkdir vllm");
+        fs::write(base_rootfs.join("opt/vllm/model.cfg"), b"llama3-8b\n").expect("write cfg");
+
+        let mut cfg = GVisorRuntimeConfig::new(&mock_runsc, &root, root.join("state"))
+            .with_capacity(4, 8192)
+            .with_gpus(1, vec!["gpu-h100-0".to_owned()])
+            .with_cuda_checkpoint(&mock_cuda, "9.0", "550.54.15", 81_920)
+            .with_overlayfs(false);
+        cfg.default_rootfs_dir = Some(base_rootfs.clone());
+        let mut rt = GVisorRuntime::new(cfg);
+
+        let tmpl_spec = TemplateSpec {
+            base_image: base_rootfs.display().to_string(),
+            steps: vec![
+                mabox_control::TemplateBuildStep::StartCmd {
+                    args: vec![
+                        "python".to_owned(),
+                        "-m".to_owned(),
+                        "vllm.entrypoints.openai.api_server".to_owned(),
+                    ],
+                    cwd: Some("/opt/vllm".to_owned()),
+                },
+                mabox_control::TemplateBuildStep::ReadyCmd {
+                    cmd: "curl -sf http://127.0.0.1:8000/health".to_owned(),
+                    timeout_ms: Some(30_000),
+                },
+            ],
+            vcpu_count: 2,
+            memory_mib: 4096,
+            gpu_count: 1,
+            disk_size_mib: None,
+            arch: OciPlatform::host_linux().architecture,
+            pool: "gpu-h100".to_owned(),
+            build_network_allowed_hosts: Vec::new(),
+            registry_auth_ref: None,
+            bake_snapshot: true,
+            profile: None,
+            harness: None,
+            auto_prewarm: false,
+            prewarm_replicas: None,
+        };
+
+        let outcome = rt
+            .build_template("acme", "vllm-llama3", 1, &tmpl_spec)
+            .expect("build GPU golden snapshot template");
+        let golden_ref = outcome
+            .golden_snapshot
+            .as_ref()
+            .expect("golden_snapshot published");
+        assert!(outcome.compat_class_id.is_some());
+        assert_eq!(outcome.golden_vcpu_count, Some(2));
+        assert_eq!(outcome.golden_memory_mib, Some(4096));
+        assert_eq!(outcome.golden_tap_enabled, Some(false));
+        let golden_gpu = outcome
+            .golden_gpu_compat
+            .as_ref()
+            .expect("golden_gpu_compat populated");
+        assert_eq!(golden_gpu.gpu_arch, "sm_90");
+        assert_eq!(golden_gpu.driver_major, 550);
+        assert_eq!(golden_gpu.driver_minor, 54);
+        assert_eq!(golden_gpu.vram_mib, 81_920);
+        assert_eq!(golden_gpu.gpu_count, 1);
+
+        // Build container's GPU slot MUST be completely released after baking!
+        assert_eq!(
+            rt.available_gpus(),
+            1,
+            "GPU golden snapshot build MUST release build GPU slot"
+        );
+
+        // Fast-restore a replica directly from the published GPU Golden Snapshot!
+        let replica = SandboxId::new("sb-vllm-replica-1").expect("replica");
+        let gpu_policy = SandboxPolicy {
+            gpu_count: 1,
+            ..SandboxPolicy::default()
+        };
+        rt.restore_with_policy(
+            &replica,
+            &CheckpointRef {
+                id: golden_ref.checkpoint_id.clone(),
+                source_sandbox: Some(golden_ref.source_sandbox.clone()),
+                local_only: false,
+                eager_handoff: false,
+            },
+            &gpu_policy,
+        )
+        .expect("fast-restore replica from GPU golden snapshot");
+        assert_eq!(rt.available_gpus(), 0);
+        let cfg_file = rt
+            .exec_handle(&replica)
+            .expect("handle replica")
+            .read_file("/opt/vllm/model.cfg", None)
+            .expect("read model cfg");
+        assert_eq!(cfg_file.data, b"llama3-8b\n");
+        rt.destroy(&replica).expect("destroy replica");
+        assert_eq!(rt.available_gpus(), 1);
+
+        let cuda_log_text = fs::read_to_string(&cuda_log).expect("read cuda golden log");
+        assert!(cuda_log_text.contains("--action lock --pid 9404"));
+        assert!(cuda_log_text.contains("--action checkpoint --pid 9404"));
+        assert!(cuda_log_text.contains("--action restore --pid 9404"));
+        assert!(cuda_log_text.contains("--action unlock --pid 9404"));
+
+        // Building a GPU golden snapshot without `cuda-checkpoint` MUST fail closed!
+        let no_cuda_cfg = GVisorRuntimeConfig::new(&mock_runsc, &root, root.join("state-no-cuda"))
+            .with_capacity(4, 8192)
+            .with_gpus(1, vec!["gpu-0".to_owned()])
+            .with_overlayfs(false);
+        let mut rt_no_cuda = GVisorRuntime::new(no_cuda_cfg);
+        assert!(matches!(
+            rt_no_cuda.build_template("acme", "vllm-no-cuda", 1, &tmpl_spec),
+            Err(GVisorRuntimeError::GpuUnavailable { .. })
+        ));
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

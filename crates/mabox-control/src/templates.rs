@@ -678,6 +678,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn golden_snapshot_for_launch_enforces_shape_tap_and_compat_class() {
         let mut by_compat = BTreeMap::new();
         let l0_ref = GoldenSnapshotRef {

@@ -7,6 +7,7 @@
 //! microVM rootfs artifacts without requiring Docker or `BuildKit` daemons.
 
 mod builder;
+mod erofs;
 mod ext4;
 mod reference;
 mod registry;
@@ -21,6 +22,17 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as ShaDigest, Sha256};
 
 pub use builder::{BuiltOciRootfs, OciBuildRequest, build_rootfs_from_oci};
+pub use erofs::{
+    EROFS_BLKSZBITS, EROFS_BLOCK_SIZE, EROFS_DIRENT_SIZE, EROFS_FEATURE_COMPAT_SB_CHKSUM,
+    EROFS_FT_BLKDEV, EROFS_FT_CHRDEV, EROFS_FT_DIR, EROFS_FT_FIFO, EROFS_FT_REG_FILE,
+    EROFS_FT_SOCK, EROFS_FT_SYMLINK, EROFS_FT_UNKNOWN, EROFS_INODE_COMPACT_SIZE,
+    EROFS_INODE_EXTENDED_SIZE, EROFS_INODE_FLAT_INLINE, EROFS_INODE_FLAT_PLAIN,
+    EROFS_INODE_LAYOUT_COMPACT, EROFS_INODE_LAYOUT_EXTENDED, EROFS_ISLOTBITS, EROFS_ROOT_NID,
+    EROFS_SUPER_BLOCK_SIZE, EROFS_SUPER_MAGIC_V1, EROFS_SUPER_OFFSET, ErofsCompression,
+    ErofsDirent, ErofsImageReader, ErofsInode, ErofsPackOptions, ErofsPackResult, ErofsSuperBlock,
+    ErofsVerifyReport, compute_erofs_superblock_checksum, find_mkfs_erofs_bin,
+    has_erofs_superblock_magic, is_erofs_image_file, linux_erofs_crc32c, pack_erofs_rootfs,
+};
 pub use ext4::{
     Ext4PackOptions, Ext4PackResult, dir_disk_usage_bytes, find_mke2fs_bin, pack_ext4_rootfs,
 };
@@ -58,6 +70,8 @@ pub enum OciError {
     UnsupportedMediaType(String),
     /// External `mke2fs` / `ext4` packing failed or tool is unavailable.
     Ext4Pack(String),
+    /// EROFS image packing or structural parsing failed.
+    ErofsPack(String),
     /// Filesystem or stream I/O error.
     Io(io::Error),
     /// JSON serialization/deserialization error.
@@ -88,6 +102,7 @@ impl fmt::Display for OciError {
                 write!(f, "unsupported OCI media type: {media}")
             }
             Self::Ext4Pack(msg) => write!(f, "ext4 rootfs pack failed: {msg}"),
+            Self::ErofsPack(msg) => write!(f, "EROFS rootfs pack/parse failed: {msg}"),
             Self::Io(err) => write!(f, "OCI I/O error: {err}"),
             Self::Json(err) => write!(f, "OCI JSON error: {err}"),
         }

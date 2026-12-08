@@ -1214,7 +1214,7 @@ fn map_oci_error(err: OciError) -> VfsError {
         OciError::DigestMismatch { expected, actual } => VfsError::PreconditionFailed(format!(
             "OCI digest mismatch: expected {expected}, got {actual}"
         )),
-        OciError::Ext4Pack(msg) => VfsError::InvalidInput(msg),
+        OciError::Ext4Pack(msg) | OciError::ErofsPack(msg) => VfsError::InvalidInput(msg),
         OciError::Io(io_err) => VfsError::Io(io_err),
         OciError::Json(json_err) => VfsError::InvalidInput(json_err.to_string()),
     }

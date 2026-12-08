@@ -7,8 +7,10 @@
 //! - [`dormant`]: Node-local dormant rootfs, wake strategy, exclusive waking barrier, and quiesce lifecycle (`DormantLifecycleFsm`).
 //! - [`instance_lifecycle`]: Unified live runtime sandbox instance execution & egress-fencing lifecycle across all 7 host runtimes (`RuntimeInstanceLifecycleFsm`).
 //! - [`preemption`]: Cloud-agnostic monotonic preemption latching & network poll-throttling (`PreemptionLatchFsm`).
+//! - [`erofs`]: EROFS rootfs auto-promotion policy, shared kernel EROFS domain leases (`ErofsDomainLeaseFsm`), and Linux `/dev/cachefiles` on-demand protocol (`CachefilesDemandFsm`).
 
 pub mod dormant;
+pub mod erofs;
 pub mod instance_lifecycle;
 pub mod preemption;
 pub mod resource_pool;
@@ -16,6 +18,7 @@ pub mod vz_slots;
 pub mod worker;
 
 pub use dormant::*;
+pub use erofs::*;
 pub use instance_lifecycle::*;
 pub use preemption::*;
 pub use resource_pool::*;

@@ -729,6 +729,8 @@ impl IsolateRuntime {
         Ok(TemplateBuildOutcome {
             resolved_oci_digest: Some(format!("sha256:{rootfs_digest}")),
             rootfs_digest: Some(rootfs_digest),
+            erofs_digest: None,
+            erofs_chunk_index_digest: None,
             golden_snapshot: None,
             compat_class_id: None,
             golden_vcpu_count: None,
@@ -923,6 +925,8 @@ impl IsolateRuntime {
                     guest_agent_bin: None,
                     pack_ext4: false,
                     ext4_options: Ext4PackOptions::default(),
+                    pack_erofs: false,
+                    erofs_options: mabox_oci::ErofsPackOptions::default(),
                 };
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()

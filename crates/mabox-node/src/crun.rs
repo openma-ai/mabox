@@ -51,25 +51,28 @@ use mabox_core::{
     RuntimeCapability, SandboxId, SandboxSpec, SandboxState, effective_cpu_millicores,
 };
 use mabox_oci::{
-    Ext4PackOptions, OciBuildRequest, OciPlatform, OciSource, RegistryAuth, build_rootfs_from_oci,
+    ErofsPackOptions, Ext4PackOptions, OciBuildRequest, OciPlatform, OciSource, RegistryAuth,
+    build_rootfs_from_oci, is_erofs_image_file, pack_erofs_rootfs,
 };
 use mabox_proxy::ingress_tunnel::SandboxIngressTarget;
 use mabox_proxy::{
     AuditCallback, EgressProxyPolicy, EgressProxyServer, ProxyAuditEvent, ProxyDecision,
     ProxyError, ProxySecretBinding, ProxyServerHandle,
 };
-use mabox_storage::{LayerStore, StorageError, parse_cas_ref};
+use mabox_storage::{Digest, LayerStore, StorageError, parse_cas_ref};
 use mabox_vfs::{PreparedHostVfsBind, SandboxVfsManager, VfsError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::engine_kit::{
-    DetachedSandboxRecord, EnginePlatform, EnginePlatformConfig, PinnedEngineCpus,
-    UpperdirSnapshotManifest, VethPoolBackend, VethPoolConfig, VethSlotAttachment,
-    VethSlotPoolStats, attach_lazy_oci_vfs_lowerdir, clone_tree_cow, copy_tree_cow_with_hides,
-    discover_static_pause_bin, materialize_overlay_or_cow, read_cgroup_v2_frozen,
-    restore_overlay_upperdir, set_cgroup_v2_frozen, snapshot_overlay_upperdir,
-    trigger_cgroup_v2_memory_reclaim,
+    DetachedSandboxRecord, EnginePlatform, EnginePlatformConfig, ErofsBackingSource,
+    ErofsFscacheCapabilities, ErofsFscacheReadiness, ErofsMountMode, PinnedEngineCpus,
+    SharedErofsMountManager, SharedErofsMountStats, UpperdirSnapshotManifest, VethPoolBackend,
+    VethPoolConfig, VethSlotAttachment, VethSlotPoolStats, attach_erofs_fscache_lowerdir,
+    attach_lazy_oci_vfs_lowerdir, clone_tree_cow, copy_tree_cow_with_hides,
+    discover_static_pause_bin, materialize_overlay_or_cow, probe_erofs_fscache,
+    read_cgroup_v2_frozen, resolve_cas_erofs_backing, restore_overlay_upperdir,
+    set_cgroup_v2_frozen, snapshot_overlay_upperdir, trigger_cgroup_v2_memory_reclaim,
 };
 pub(crate) use crate::engine_kit::{is_dynamically_linked_linux_elf, unmount_overlay_if_mounted};
 use crate::gvisor::{resolve_confined_rootfs_path, stream_child_output};
@@ -415,18 +418,22 @@ pub struct CrunCapabilities {
     pub supported: bool,
     pub cgroup_v2: bool,
     pub crun_version: Option<String>,
+    #[serde(default)]
+    pub erofs_fscache: ErofsFscacheCapabilities,
     pub detail: Option<String>,
 }
 
 /// Probes whether `crun` and Linux `cgroup v2` are available on the current host.
 #[must_use]
 pub fn probe_crun_capabilities() -> CrunCapabilities {
+    let erofs_fscache = probe_erofs_fscache();
     #[cfg(not(target_os = "linux"))]
     {
         CrunCapabilities {
             supported: false,
             cgroup_v2: false,
             crun_version: None,
+            erofs_fscache,
             detail: Some("daemonless crun container runtime requires Linux".to_owned()),
         }
     }
@@ -452,6 +459,7 @@ pub fn probe_crun_capabilities() -> CrunCapabilities {
                     supported: true,
                     cgroup_v2,
                     crun_version: Some(first_line),
+                    erofs_fscache,
                     detail: Some(if cgroup_v2 {
                         "daemonless crun + cgroup v2 ready".to_owned()
                     } else {
@@ -463,6 +471,7 @@ pub fn probe_crun_capabilities() -> CrunCapabilities {
                 supported: false,
                 cgroup_v2,
                 crun_version: None,
+                erofs_fscache,
                 detail: Some("crun binary not found in PATH".to_owned()),
             },
         }
@@ -1288,6 +1297,7 @@ struct CrunSandboxEntry {
     rootfs_dir: PathBuf,
     image_ref: String,
     overlay_mounted: bool,
+    erofs_lease_digest: Option<String>,
     network: Option<VethSlotAttachment>,
     share_host_network: bool,
     proxy_handle: Option<ProxyServerHandle>,
@@ -1810,6 +1820,8 @@ pub struct CrunRuntime {
     config: CrunRuntimeConfig,
     state_root: PathBuf,
     platform: EnginePlatform,
+    erofs_fscache_caps: ErofsFscacheCapabilities,
+    erofs_mounts: Arc<SharedErofsMountManager>,
     sandboxes: Arc<Mutex<HashMap<String, CrunSandboxEntry>>>,
 }
 
@@ -1855,13 +1867,60 @@ impl CrunRuntime {
         });
         platform_cfg.net_pool = Some(VethPoolConfig::for_crun(pool_backend, prewarm_target));
         let platform = EnginePlatform::new(platform_cfg);
+        let erofs_fscache_caps = probe_erofs_fscache();
+        let erofs_mounts = Arc::new(SharedErofsMountManager::new(
+            config.work_dir.join("erofs-mounts"),
+            "mabox-crun-erofs",
+            ErofsMountMode::LinuxKernelFscache,
+            None,
+        ));
 
         Ok(Self {
             config,
             state_root,
             platform,
+            erofs_fscache_caps,
+            erofs_mounts,
             sandboxes: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    /// Returns the probed kernel `EROFS over fscache (ondemand)` capabilities.
+    #[must_use]
+    pub const fn erofs_fscache_capabilities(&self) -> &ErofsFscacheCapabilities {
+        &self.erofs_fscache_caps
+    }
+
+    /// Returns shared EROFS lowerdir mount/reuse/unmount counters.
+    #[must_use]
+    pub fn erofs_mount_stats(&self) -> SharedErofsMountStats {
+        self.erofs_mounts.stats()
+    }
+
+    /// Configures a deterministic simulated shared EROFS lowerdir mount mode
+    /// for cross-platform integration tests without requiring Linux root mounts.
+    #[must_use]
+    pub fn with_simulated_erofs_fscache(mut self, ready: bool) -> Self {
+        self.erofs_fscache_caps = if ready {
+            ErofsFscacheCapabilities {
+                readiness: ErofsFscacheReadiness::Ready,
+                kernel_version: Some("6.6.0-simulated".to_owned()),
+                detail: Some("simulated EROFS over fscache ready".to_owned()),
+            }
+        } else {
+            ErofsFscacheCapabilities {
+                readiness: ErofsFscacheReadiness::OndemandUnavailable,
+                kernel_version: Some("5.15.0-simulated".to_owned()),
+                detail: Some("simulated CONFIG_EROFS_FS_ONDEMAND absent".to_owned()),
+            }
+        };
+        self.erofs_mounts = Arc::new(SharedErofsMountManager::new(
+            self.config.work_dir.join("erofs-mounts"),
+            "mabox-crun-erofs",
+            ErofsMountMode::SimulatedSharedDir,
+            None,
+        ));
+        self
     }
 
     /// Returns the shared [`EnginePlatform`] powering this runtime.
@@ -2160,6 +2219,37 @@ impl CrunRuntime {
         }
         let blob_ref = self.config.storage.put_file(&tar_path)?;
         let rootfs_digest = blob_ref.digest.as_str().to_owned();
+
+        // Also pack a deterministic read-only `.erofs` image into the exact same CAS
+        // and publish its 256 KiB seekable zstd `RootfsChunkIndex` sidecar (Issue #91).
+        let erofs_path = tmpl_dir.join("rootfs.erofs");
+        let (erofs_digest, erofs_chunk_index_digest) =
+            match pack_erofs_rootfs(&final_rootfs, &erofs_path, &ErofsPackOptions::default()) {
+                Ok(erofs_packed) => {
+                    let erofs_blob = self.config.storage.put_file(&erofs_packed.path)?;
+                    let chunk_digest = self
+                        .config
+                        .storage
+                        .build_and_publish_rootfs_chunk_index(&erofs_blob.digest)
+                        .ok()
+                        .flatten()
+                        .map(|idx| idx.chunk_index.chunked_blob.digest.as_str().to_owned());
+                    logs.push(format!(
+                        "packed deterministic EROFS rootfs into CAS ({}, {} bytes, {} blocks)",
+                        erofs_blob.digest.as_str(),
+                        erofs_packed.size_bytes,
+                        erofs_packed.blocks
+                    ));
+                    (Some(erofs_blob.digest.as_str().to_owned()), chunk_digest)
+                }
+                Err(err) => {
+                    logs.push(format!(
+                        "warning: skipped EROFS template pack (falling back to tar): {err}"
+                    ));
+                    (None, None)
+                }
+            };
+
         let base_key = resolved_oci_digest.as_deref().unwrap_or(&spec.base_image);
         let cache_key = template_builder::compute_template_cache_key(base_key, &spec.steps);
         logs.push(format!(
@@ -2171,6 +2261,8 @@ impl CrunRuntime {
         Ok(TemplateBuildOutcome {
             resolved_oci_digest,
             rootfs_digest: Some(rootfs_digest),
+            erofs_digest,
+            erofs_chunk_index_digest,
             golden_snapshot: None,
             compat_class_id: None,
             golden_vcpu_count: None,
@@ -2332,6 +2424,7 @@ impl CrunRuntime {
                     rootfs_dir: rec.rootfs_dir.clone(),
                     image_ref: String::new(),
                     overlay_mounted: rec.overlay_mounted,
+                    erofs_lease_digest: None,
                     network,
                     share_host_network: rec.share_host_network,
                     proxy_handle: None,
@@ -2630,6 +2723,57 @@ impl CrunRuntime {
         })
     }
 
+    /// Resolves an optional read-only `.erofs` backing for `spec`/`policy` from:
+    /// 1. Explicit `policy.template_erofs_digest` (local CAS or lazy 256 KiB `RootfsChunkIndex`),
+    /// 2. Direct local `.erofs` file path (`spec.image_ref`),
+    /// 3. Direct `cas://<sha256>` reference when the blob carries EROFS v1 magic.
+    fn resolve_erofs_backing_for_launch(
+        &self,
+        spec: &SandboxSpec,
+        policy: &SandboxPolicy,
+    ) -> Option<(String, ErofsBackingSource)> {
+        let sparse_cache = self.config.work_dir.join("erofs-sparse");
+
+        // 1. Template-published EROFS digest (local CAS or lazy RootfsChunkIndex).
+        if let Some(raw_digest) = policy.template_erofs_digest.as_deref() {
+            let trimmed = raw_digest.strip_prefix("cas://").unwrap_or(raw_digest);
+            if let Ok(digest) = Digest::parse(trimmed)
+                && let Ok(Some(backing)) =
+                    resolve_cas_erofs_backing(&self.config.storage, &sparse_cache, &digest)
+            {
+                return Some((digest.as_str().to_owned(), backing));
+            }
+        }
+
+        let trimmed = spec.image_ref.trim();
+        // 2. Direct local `.erofs` file path.
+        let local_path = Path::new(trimmed);
+        if local_path.is_file()
+            && is_erofs_image_file(local_path).unwrap_or(false)
+            && let Ok(meta) = fs::metadata(local_path)
+        {
+            let key = mabox_oci::compute_step_cache_key("crun-erofs-file", trimmed.as_bytes());
+            return Some((
+                key.clone(),
+                ErofsBackingSource::LocalFile {
+                    path: local_path.to_path_buf(),
+                    digest: Some(key),
+                    size_bytes: meta.len(),
+                },
+            ));
+        }
+
+        // 3. Direct `cas://<sha256>` EROFS blob (local CAS or lazy RootfsChunkIndex).
+        if let Some(Ok(digest)) = parse_cas_ref(trimmed)
+            && let Ok(Some(backing)) =
+                resolve_cas_erofs_backing(&self.config.storage, &sparse_cache, &digest)
+        {
+            return Some((digest.as_str().to_owned(), backing));
+        }
+
+        None
+    }
+
     #[allow(clippy::too_many_lines)]
     fn resolve_and_materialize_oci_source(
         &self,
@@ -2728,6 +2872,8 @@ impl CrunRuntime {
                 guest_agent_bin: None,
                 pack_ext4: false,
                 ext4_options: Ext4PackOptions::default(),
+                pack_erofs: self.erofs_fscache_caps.supported(),
+                erofs_options: ErofsPackOptions::default(),
             };
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -2943,11 +3089,41 @@ impl CrunRuntime {
         }
         fs::create_dir_all(&rootfs_dir)?;
 
-        // Optional lazy `mabox-vfs` OCI `lowerdir` (PR #66 integration): when enabled
-        // for a remote OCI image, mount the read-only OCI image via host FUSE and layer
-        // per-sandbox `overlayfs` directly on top without eager multi-GB unpacking.
+        let resolved_erofs = self.resolve_erofs_backing_for_launch(spec, policy);
+        let erofs_avail = if resolved_erofs.is_some() {
+            mabox_core::fsm::node::ErofsBackingAvailability::Available
+        } else {
+            mabox_core::fsm::node::ErofsBackingAvailability::Unavailable
+        };
+        let overlay_pref = if !self.config.use_overlayfs {
+            mabox_core::fsm::node::HostOverlayPreference::Disabled
+        } else if self.config.prefer_lazy_oci_vfs {
+            mabox_core::fsm::node::HostOverlayPreference::LazyVfsOverlay
+        } else {
+            mabox_core::fsm::node::HostOverlayPreference::EagerOverlay
+        };
+        let rootfs_strategy = mabox_core::fsm::node::evaluate_crun_rootfs_strategy(
+            self.erofs_fscache_caps.supported(),
+            erofs_avail,
+            overlay_pref,
+        );
+
+        let mut erofs_lease_digest: Option<String> = None;
+        let mut shared_erofs_lower: Option<PathBuf> = None;
+        if rootfs_strategy == mabox_core::fsm::node::CrunRootfsStrategy::KernelErofsFscacheOverlay
+            && let Some((erofs_digest, backing)) = resolved_erofs
+            && let Ok(lease) =
+                attach_erofs_fscache_lowerdir(&self.erofs_mounts, &erofs_digest, &backing)
+        {
+            erofs_lease_digest = Some(lease.digest);
+            shared_erofs_lower = Some(lease.lower_dir);
+        }
+
+        // Fallback to lazy `mabox-vfs` OCI `lowerdir` (PR #66 integration) when
+        // kernel EROFS+fscache is unavailable or could not attach.
         let mut lazy_oci_lower: Option<PathBuf> = None;
-        if self.config.prefer_lazy_oci_vfs
+        if shared_erofs_lower.is_none()
+            && self.config.prefer_lazy_oci_vfs
             && self.config.use_overlayfs
             && let Some(vfs_mgr) = &self.config.vfs_manager
             && !spec.image_ref.trim().is_empty()
@@ -2979,7 +3155,13 @@ impl CrunRuntime {
             }
         }
 
-        let resolved_img = if let Some(lower_dir) = lazy_oci_lower {
+        let resolved_img = if let Some(lower_dir) = shared_erofs_lower {
+            let oci_metadata = load_oci_metadata_from_rootfs(&lower_dir).unwrap_or_default();
+            ResolvedCrunImage {
+                rootfs_dir: lower_dir,
+                oci_metadata,
+            }
+        } else if let Some(lower_dir) = lazy_oci_lower {
             ResolvedCrunImage {
                 rootfs_dir: lower_dir,
                 oci_metadata: TemplateOciMetadata::default(),
@@ -2988,13 +3170,22 @@ impl CrunRuntime {
             self.resolve_and_materialize_oci_source(&spec.image_ref, policy)?
         };
         let overlay_mounted = if resolved_img.rootfs_dir.is_dir() {
-            materialize_overlay_or_cow(
+            match materialize_overlay_or_cow(
                 &resolved_img.rootfs_dir,
                 &bundle_dir,
                 &rootfs_dir,
                 self.config.use_overlayfs,
                 preseeded_upper_dir,
-            )?
+            ) {
+                Ok(mounted) => mounted,
+                Err(err) => {
+                    if let Some(d) = erofs_lease_digest.take() {
+                        self.erofs_mounts.release(&d);
+                    }
+                    let _ = fs::remove_dir_all(&bundle_dir);
+                    return Err(CrunRuntimeError::Io(err));
+                }
+            }
         } else {
             false
         };
@@ -3028,6 +3219,9 @@ impl CrunRuntime {
                             if overlay_mounted {
                                 unmount_overlay_if_mounted(&rootfs_dir);
                             }
+                            if let Some(d) = erofs_lease_digest.take() {
+                                self.erofs_mounts.release(&d);
+                            }
                             let _ = fs::remove_dir_all(&bundle_dir);
                             return Err(CrunRuntimeError::Config(format!(
                                 "failed to attach VFS mount {:?}: {err}",
@@ -3048,6 +3242,9 @@ impl CrunRuntime {
                 }
                 if overlay_mounted {
                     unmount_overlay_if_mounted(&rootfs_dir);
+                }
+                if let Some(d) = erofs_lease_digest.take() {
+                    self.erofs_mounts.release(&d);
                 }
                 let _ = fs::remove_dir_all(&bundle_dir);
                 return Err(err);
@@ -3093,6 +3290,9 @@ impl CrunRuntime {
                     if overlay_mounted {
                         unmount_overlay_if_mounted(&rootfs_dir);
                     }
+                    if let Some(d) = erofs_lease_digest.take() {
+                        self.erofs_mounts.release(&d);
+                    }
                     let _ = fs::remove_dir_all(&bundle_dir);
                     return Err(err);
                 }
@@ -3127,6 +3327,9 @@ impl CrunRuntime {
                     }
                     if overlay_mounted {
                         unmount_overlay_if_mounted(&rootfs_dir);
+                    }
+                    if let Some(d) = erofs_lease_digest.take() {
+                        self.erofs_mounts.release(&d);
                     }
                     let _ = fs::remove_dir_all(&bundle_dir);
                     return Err(CrunRuntimeError::Config(err));
@@ -3220,6 +3423,9 @@ impl CrunRuntime {
             if overlay_mounted {
                 unmount_overlay_if_mounted(&rootfs_dir);
             }
+            if let Some(d) = erofs_lease_digest.take() {
+                self.erofs_mounts.release(&d);
+            }
             let _ = fs::remove_dir_all(&bundle_dir);
             return Err(err);
         }
@@ -3271,6 +3477,7 @@ impl CrunRuntime {
                     rootfs_dir,
                     image_ref: spec.image_ref.clone(),
                     overlay_mounted,
+                    erofs_lease_digest,
                     network: net_attachment,
                     share_host_network,
                     proxy_handle,
@@ -3469,6 +3676,9 @@ impl RuntimeControl for CrunRuntime {
         drop(entry.pinned_cpus.take());
         if entry.overlay_mounted {
             unmount_overlay_if_mounted(&entry.rootfs_dir);
+        }
+        if let Some(erofs_digest) = entry.erofs_lease_digest.take() {
+            self.erofs_mounts.release(&erofs_digest);
         }
         let _ = fs::remove_dir_all(&entry.bundle_dir);
         Ok(())
@@ -4897,6 +5107,123 @@ esac
         assert!(rt2.is_egress_fenced(&sb));
 
         rt2.destroy(&sb).expect("destroy");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[allow(clippy::too_many_lines)]
+    fn crun_erofs_fscache_shares_single_lowerdir_across_containers_and_falls_back_cleanly() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = unique_dir("erofs-fscache-e2e");
+        let base_rootfs = dir.join("base-rootfs");
+        fs::create_dir_all(base_rootfs.join("bin")).expect("mkdir bin");
+        fs::create_dir_all(base_rootfs.join("app")).expect("mkdir app");
+        fs::write(base_rootfs.join("bin/sh"), b"#!/bin/sh\n").expect("write sh");
+        fs::write(
+            base_rootfs.join("app/dataset.txt"),
+            b"shared-erofs-payload\n",
+        )
+        .expect("write dataset");
+
+        let erofs_img = dir.join("dataset.erofs");
+        let packed = pack_erofs_rootfs(&base_rootfs, &erofs_img, &ErofsPackOptions::default())
+            .expect("pack erofs");
+
+        let mock_crun = dir.join("mock-crun.sh");
+        fs::write(
+            &mock_crun,
+            "#!/bin/sh\nset -eu\nROOT=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    --root) ROOT=\"$2\"; shift 2 ;;\n    *) break ;;\n  esac\ndone\nCMD=\"${1:-}\"\nshift || true\ncase \"$CMD\" in\n  run)\n    ID=\"\"; for a in \"$@\"; do ID=\"$a\"; done\n    mkdir -p \"$ROOT/$ID\"\n    ;;\n  delete)\n    ID=\"\"; for a in \"$@\"; do ID=\"$a\"; done\n    rm -rf \"$ROOT/$ID\"\n    ;;\n  *) exit 0 ;;\nesac\n",
+        )
+        .expect("write mock crun");
+        fs::set_permissions(&mock_crun, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        // Publish EROFS artifact to CAS.
+        let cfg = CrunRuntimeConfig::new(dir.join("work"), &base_rootfs)
+            .with_crun_bin(&mock_crun)
+            .with_trusted_tenant_scope("acme")
+            .with_overlayfs(true);
+        let blob_ref = cfg.storage.put_file(&erofs_img).expect("put erofs in CAS");
+        assert_eq!(blob_ref.digest.as_str(), packed.sha256);
+
+        // 1) EROFS+fscache ready: two co-located containers MUST share ONE EROFS mount!
+        let mut rt = CrunRuntime::new(cfg.clone())
+            .expect("init crun")
+            .with_simulated_erofs_fscache(true);
+        assert!(rt.erofs_fscache_capabilities().supported());
+
+        let mut pol = SandboxPolicy::default();
+        pol.labels
+            .insert("mabox.tenant".to_owned(), "acme".to_owned());
+        pol.template_erofs_digest = Some(blob_ref.digest.as_str().to_owned());
+
+        let sb1 = SandboxId::new("sb-erofs-1").expect("sb1");
+        let sb2 = SandboxId::new("sb-erofs-2").expect("sb2");
+        rt.launch_with_policy(&sb1, &sample_spec(), &pol)
+            .expect("launch sb1 over EROFS");
+        rt.launch_with_policy(&sb2, &sample_spec(), &pol)
+            .expect("launch sb2 over shared EROFS");
+
+        let stats = rt.erofs_mount_stats();
+        assert_eq!(
+            stats.mounts_performed, 1,
+            "must mount shared EROFS domain once"
+        );
+        assert_eq!(
+            stats.reuses_served, 1,
+            "second container must reuse shared mount"
+        );
+        assert_eq!(stats.active_domains, 1);
+
+        // Both containers see the immutable EROFS payload while isolating writes.
+        let h1 = rt.exec_handle(&sb1).expect("h1");
+        let h2 = rt.exec_handle(&sb2).expect("h2");
+        assert_eq!(
+            h1.read_file("/app/dataset.txt", None).expect("read 1").data,
+            b"shared-erofs-payload\n"
+        );
+        assert_eq!(
+            h2.read_file("/app/dataset.txt", None).expect("read 2").data,
+            b"shared-erofs-payload\n"
+        );
+        h1.write_file("/workspace/private.txt", b"only-sb1", true)
+            .expect("write sb1");
+        assert!(h2.read_file("/workspace/private.txt", None).is_err());
+
+        // Portable disk-only snapshot over private upperdir/rootfs still works seamlessly!
+        let snap = rt.snapshot_disk(&sb1, "cp-erofs-1").expect("snapshot disk");
+        assert_ne!(snap.upperdir_digest, "");
+
+        // Destroying sb1 keeps shared EROFS lowerdir alive for sb2!
+        rt.destroy(&sb1).expect("destroy sb1");
+        assert_eq!(rt.erofs_mount_stats().active_domains, 1);
+        assert_eq!(rt.erofs_mount_stats().unmounts_performed, 0);
+        assert_eq!(
+            h2.read_file("/app/dataset.txt", None)
+                .expect("sb2 still reads")
+                .data,
+            b"shared-erofs-payload\n"
+        );
+
+        // Destroying final container sb2 cleanly unmounts the shared EROFS domain.
+        rt.destroy(&sb2).expect("destroy sb2");
+        assert_eq!(rt.erofs_mount_stats().active_domains, 0);
+        assert_eq!(rt.erofs_mount_stats().unmounts_performed, 1);
+
+        // 2) Fallback when CONFIG_EROFS_FS_ONDEMAND is absent: launches cleanly via existing path
+        //    with ZERO EROFS mounts attempted!
+        let mut rt_fallback = CrunRuntime::new(cfg)
+            .expect("init fallback crun")
+            .with_simulated_erofs_fscache(false);
+        assert!(!rt_fallback.erofs_fscache_capabilities().supported());
+        let sb3 = SandboxId::new("sb-erofs-fallback").expect("sb3");
+        rt_fallback
+            .launch_with_policy(&sb3, &sample_spec(), &pol)
+            .expect("fallback launch succeeds without EROFS");
+        assert_eq!(rt_fallback.erofs_mount_stats().mounts_performed, 0);
+        rt_fallback.destroy(&sb3).expect("destroy sb3");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

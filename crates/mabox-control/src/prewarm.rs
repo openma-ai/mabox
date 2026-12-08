@@ -577,6 +577,8 @@ mod tests {
             },
             resolved_oci_digest: None,
             rootfs_digest: Some("a".repeat(64)),
+            erofs_digest: None,
+            erofs_chunk_index_digest: None,
             canonical_rootfs_digest: None,
             artifacts_by_format: std::collections::BTreeMap::new(),
             golden_snapshot: Some(GoldenSnapshotRef {

@@ -20,6 +20,7 @@ use mabox_vfs::{PreparedHostVfsBind, SandboxVfsManager};
 use serde::{Deserialize, Serialize};
 
 use super::async_cas::AsyncCasWriteback;
+use super::erofs_fscache::{ErofsBackingSource, SharedErofsLease, SharedErofsMountManager};
 
 /// Returns `true` when `path` is a dynamically-linked Linux ELF64 executable
 /// (contains a `PT_INTERP` program header such as `/lib64/ld-linux-x86-64.so.2`).
@@ -277,6 +278,23 @@ fn copy_tree_cow_with_hides_inner(
         }
     }
     Ok(())
+}
+
+/// Attempts to attach (or reuse) a shared read-only kernel `EROFS over fscache`
+/// lowerdir via [`SharedErofsMountManager`] so multiple co-located `crun`
+/// containers share a single host kernel Page Cache beneath their private
+/// `OverlayFS` `upperdir`/`workdir` with zero FUSE context switches on cache hits.
+///
+/// # Errors
+///
+/// Returns a descriptive error string if acquiring or mounting the EROFS domain
+/// fails (callers fall back transparently to [`attach_lazy_oci_vfs_lowerdir`]).
+pub fn attach_erofs_fscache_lowerdir(
+    manager: &SharedErofsMountManager,
+    erofs_digest: &str,
+    backing: &ErofsBackingSource,
+) -> Result<SharedErofsLease, String> {
+    manager.acquire(erofs_digest, backing)
 }
 
 /// Attempts to attach a read-only lazy `MountKind::OciImage` mount via

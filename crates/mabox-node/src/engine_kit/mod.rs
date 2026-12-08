@@ -28,6 +28,7 @@
 //! firewalls, CPU pinning, async storage writeback, or hot-upgrade reattach.
 
 pub mod async_cas;
+pub mod erofs_fscache;
 pub mod net_pool;
 pub mod oci_rootfs;
 pub mod reattach;
@@ -41,15 +42,26 @@ use mabox_control::NetworkPolicy;
 use mabox_storage::{Digest, LayerStore};
 
 pub use async_cas::{AsyncCasStats, AsyncCasWriteback, PendingEngineUpload};
+pub use erofs_fscache::{
+    CACHEFILES_IOC_READ_COMPLETE, CACHEFILES_MSG_HEADER_BYTES, CACHEFILES_OP_CLOSE,
+    CACHEFILES_OP_OPEN, CACHEFILES_OP_READ, CachefilesCodecError, CachefilesDaemonStats,
+    CachefilesDemandDaemon, CachefilesRequest, CachefilesTransport,
+    DEFAULT_EROFS_LAZY_METADATA_PREFETCH_BYTES, ErofsBackingSource, ErofsFscacheCapabilities,
+    ErofsFscacheReadiness, ErofsMountMode, InMemoryCachefilesTransport, MAX_CACHEFILES_MSG_BYTES,
+    MIN_EROFS_FSCACHE_KERNEL, SharedErofsLease, SharedErofsMountManager, SharedErofsMountStats,
+    decode_cachefiles_msg, encode_cachefiles_msg, evaluate_erofs_fscache_probe,
+    format_cachefiles_bind_commands, format_cachefiles_copen_reply, format_cachefiles_cread_reply,
+    parse_linux_kernel_major_minor, probe_erofs_fscache, resolve_cas_erofs_backing,
+};
 pub use net_pool::{
     EGRESS_FENCED_MARKER_FILENAME, VethPoolBackend, VethPoolConfig, VethSlotAttachment,
     VethSlotPool, VethSlotPoolStats, parse_orphan_veth_slot_ids,
 };
 pub use oci_rootfs::{
-    UpperdirSnapshotManifest, attach_lazy_oci_vfs_lowerdir, clone_tree_cow,
-    copy_tree_cow_with_hides, discover_static_pause_bin, is_dynamically_linked_linux_elf,
-    materialize_overlay_or_cow, restore_overlay_upperdir, snapshot_overlay_upperdir,
-    unmount_overlay_if_mounted,
+    UpperdirSnapshotManifest, attach_erofs_fscache_lowerdir, attach_lazy_oci_vfs_lowerdir,
+    clone_tree_cow, copy_tree_cow_with_hides, discover_static_pause_bin,
+    is_dynamically_linked_linux_elf, materialize_overlay_or_cow, restore_overlay_upperdir,
+    snapshot_overlay_upperdir, unmount_overlay_if_mounted,
 };
 pub use reattach::{DetachedSandboxLedger, DetachedSandboxRecord, ReattachScanResult};
 pub use resources::{

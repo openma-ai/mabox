@@ -42,7 +42,7 @@ use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mabox_control::{
@@ -53,7 +53,8 @@ use mabox_core::{
     RuntimeCapability, SandboxId, SandboxSpec, SandboxState, effective_cpu_millicores,
 };
 use mabox_oci::{
-    Ext4PackOptions, OciBuildRequest, OciPlatform, OciSource, RegistryAuth, build_rootfs_from_oci,
+    ErofsPackOptions, Ext4PackOptions, OciBuildRequest, OciPlatform, OciSource, RegistryAuth,
+    build_rootfs_from_oci, is_erofs_image_file, pack_erofs_rootfs,
 };
 use mabox_proxy::ingress_tunnel::SandboxIngressTarget;
 use mabox_proxy::{
@@ -70,11 +71,12 @@ use crate::crun::{
     sanitize_id_fragment,
 };
 use crate::engine_kit::{
-    DetachedSandboxRecord, EngineHostPresetConfig, EnginePlatform, EnginePlatformConfig,
-    PinnedEngineCpus, VethPoolBackend, VethPoolConfig, VethSlotAttachment, VethSlotPoolStats,
-    attach_lazy_oci_vfs_lowerdir, clone_tree_cow, copy_tree_cow_with_hides,
-    materialize_overlay_or_cow, read_cgroup_v2_frozen, set_cgroup_v2_frozen,
-    trigger_cgroup_v2_memory_reclaim, unmount_overlay_if_mounted,
+    DEFAULT_EROFS_LAZY_METADATA_PREFETCH_BYTES, DetachedSandboxRecord, EngineHostPresetConfig,
+    EnginePlatform, EnginePlatformConfig, ErofsBackingSource, PinnedEngineCpus, VethPoolBackend,
+    VethPoolConfig, VethSlotAttachment, VethSlotPoolStats, attach_lazy_oci_vfs_lowerdir,
+    clone_tree_cow, copy_tree_cow_with_hides, materialize_overlay_or_cow, read_cgroup_v2_frozen,
+    resolve_cas_erofs_backing, set_cgroup_v2_frozen, trigger_cgroup_v2_memory_reclaim,
+    unmount_overlay_if_mounted,
 };
 use crate::template_builder::{self, TemplateBuildOutcome};
 
@@ -93,6 +95,133 @@ const GVISOR_PROXY_CA_REL: &str = "etc/mabox/proxy-ca.pem";
 const GVISOR_PROXY_CA_PATH: &str = "/etc/mabox/proxy-ca.pem";
 const GVISOR_PAUSE_GUEST_PATH: &str = "/.mabox/pause";
 const DEFAULT_DNS_SERVERS: &[&str] = &["1.1.1.1", "8.8.8.8"];
+
+/// OCI annotation instructing gVisor's Sentry to mount an immutable host `.erofs`
+/// image directly as the rootfs lower layer (bypassing Gofer/LISAFS).
+pub const GVISOR_EROFS_SOURCE_ANNOTATION: &str = "dev.gvisor.spec.rootfs.source";
+/// OCI annotation declaring the rootfs filesystem type (`"erofs"`).
+pub const GVISOR_EROFS_TYPE_ANNOTATION: &str = "dev.gvisor.spec.rootfs.type";
+/// OCI annotation requesting an internal Sentry writable overlay (`"memory"`).
+pub const GVISOR_EROFS_OVERLAY_ANNOTATION: &str = "dev.gvisor.spec.rootfs.overlay";
+/// Minimum gVisor release date (`YYYYMMDD`) shipping native in-Sentry EROFS support.
+pub const GVISOR_MIN_EROFS_RELEASE_DATE: u32 = 2023_0508;
+
+/// Observational capability probe for native in-Sentry EROFS support in `runsc`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RunscErofsCapabilities {
+    /// `true` when `runsc` supports native in-Sentry EROFS rootfs annotations
+    /// (`dev.gvisor.spec.rootfs.source`, `dev.gvisor.spec.rootfs.type=erofs`).
+    pub supported: bool,
+    /// `true` when `runsc` supports `--overlay2=root:self` for internal writable overlays.
+    pub overlay2_supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runsc_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Pure, cross-platform parser evaluating `runsc --version` and `runsc --help`
+/// output for native in-Sentry EROFS & `--overlay2` readiness.
+#[must_use]
+pub fn parse_runsc_erofs_probe(version_out: &str, help_out: &str) -> RunscErofsCapabilities {
+    let runsc_version = version_out
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(ToOwned::to_owned);
+    let release_date = parse_runsc_release_date(version_out);
+    let help_lower = help_out.to_ascii_lowercase();
+    let explicitly_disabled = help_lower.contains("no-erofs");
+    let explicit_erofs_hint = help_lower.contains("erofs")
+        || help_lower.contains("dev.gvisor.spec.rootfs")
+        || help_lower.contains("dev.gvisor.internal.rootfsoverlay");
+    let overlay2_supported = help_lower.contains("overlay2")
+        || release_date.is_some_and(|d| d >= GVISOR_MIN_EROFS_RELEASE_DATE);
+    let supported = !explicitly_disabled
+        && (explicit_erofs_hint
+            || release_date.is_some_and(|d| d >= GVISOR_MIN_EROFS_RELEASE_DATE));
+
+    let detail = if supported {
+        Some(format!(
+            "native in-Sentry EROFS ready (overlay2={overlay2_supported})"
+        ))
+    } else if explicitly_disabled {
+        Some("runsc explicitly advertised no-erofs; falling back to host overlayfs/VFS".to_owned())
+    } else {
+        Some("runsc EROFS support not detected; falling back to host overlayfs/VFS".to_owned())
+    };
+    RunscErofsCapabilities {
+        supported,
+        overlay2_supported,
+        runsc_version,
+        detail,
+    }
+}
+
+fn parse_runsc_release_date(version_out: &str) -> Option<u32> {
+    let idx = version_out.find("release-")?;
+    let rest = &version_out[idx + "release-".len()..];
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if digits.len() >= 8 {
+        digits[..8].parse::<u32>().ok()
+    } else {
+        None
+    }
+}
+
+/// Probes `runsc_bin` for native in-Sentry EROFS & `--overlay2=root:self` support.
+///
+/// Fails closed (`supported: false`) when `runsc_bin` is missing, older than
+/// `release-20230508`, or disabled via `MABOX_GVISOR_EROFS_DISABLE=1`.
+#[must_use]
+pub fn probe_runsc_erofs_support(runsc_bin: &Path) -> RunscErofsCapabilities {
+    if env::var("MABOX_GVISOR_EROFS_DISABLE").is_ok_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    }) {
+        return RunscErofsCapabilities {
+            supported: false,
+            overlay2_supported: false,
+            runsc_version: None,
+            detail: Some("disabled via MABOX_GVISOR_EROFS_DISABLE".to_owned()),
+        };
+    }
+
+    let version_out = Command::new(runsc_bin)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map_or_default(|o| {
+            format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            )
+        });
+
+    let help_out = Command::new(runsc_bin)
+        .arg("--help")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .ok()
+        .map_or_default(|o| {
+            format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            )
+        });
+
+    parse_runsc_erofs_probe(&version_out, &help_out)
+}
 
 const ANTI_SSRF_IPV4_CIDRS: &[&str] = &[
     "0.0.0.0/8",
@@ -740,6 +869,13 @@ struct GVisorActiveExec {
     started_unix_ms: u64,
 }
 
+#[derive(Clone, Debug)]
+struct GVisorErofsAttachment {
+    image_path: PathBuf,
+    digest: Option<String>,
+    overlay2_self: bool,
+}
+
 #[derive(Debug)]
 struct GVisorRecord {
     cpu_millicores: u64,
@@ -749,6 +885,7 @@ struct GVisorRecord {
     rootfs_dir: PathBuf,
     owns_bundle: bool,
     overlay_mounted: bool,
+    erofs_rootfs: Option<GVisorErofsAttachment>,
     nvproxy_enabled: bool,
     effective_network_mode: GVisorNetworkMode,
     network: Option<VethSlotAttachment>,
@@ -773,6 +910,10 @@ struct GVisorCheckpointMeta {
     runsc_image_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rootfs_archive_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    erofs_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    erofs_rootfs_image: Option<String>,
 }
 
 /// Errors returned by [`GVisorRuntime`].
@@ -885,12 +1026,29 @@ pub fn build_runsc_base_args(
     network_mode: GVisorNetworkMode,
     nvproxy: bool,
 ) -> Vec<String> {
+    build_runsc_base_args_with_erofs(state_dir, platform, network_mode, nvproxy, false)
+}
+
+/// Builds the global CLI flags passed to `runsc`, optionally enabling
+/// `--overlay2=root:self` for Sentry-native writable overlay backing over a
+/// read-only in-Sentry EROFS rootfs (zero Gofer/LISAFS round-trips).
+#[must_use]
+pub fn build_runsc_base_args_with_erofs(
+    state_dir: &Path,
+    platform: GVisorPlatform,
+    network_mode: GVisorNetworkMode,
+    nvproxy: bool,
+    erofs_overlay2_self: bool,
+) -> Vec<String> {
     let mut args = vec![
         "--root".to_owned(),
         state_dir.display().to_string(),
         format!("--platform={}", platform.as_str()),
         format!("--network={}", network_mode.as_str()),
     ];
+    if erofs_overlay2_self {
+        args.push("--overlay2=root:self".to_owned());
+    }
     if nvproxy {
         args.push("--nvproxy".to_owned());
         args.push("--nvproxy-docker=false".to_owned());
@@ -925,6 +1083,13 @@ pub struct GVisorSpecOverrides {
     pub cpuset_mems: Option<String>,
     /// Optional `cgroup v2` soft memory high watermark (`linux.resources.unified["memory.high"]`).
     pub memory_high_bytes: Option<u64>,
+    /// Optional read-only `.erofs` image mounted natively inside the gVisor Sentry
+    /// (`dev.gvisor.spec.rootfs.source`, `dev.gvisor.spec.rootfs.type=erofs`),
+    /// bypassing Gofer/LISAFS completely for rootfs reads (Issue #91).
+    pub erofs_rootfs_image: Option<PathBuf>,
+    /// Optional Sentry EROFS overlay annotation value (e.g. `"memory"`) when
+    /// writable rootfs is desired without CLI `--overlay2=root:self`.
+    pub erofs_overlay_mode: Option<String>,
 }
 
 /// Generates a hardened OCI Runtime Spec v1.0.2 `config.json` document enforcing
@@ -1196,7 +1361,7 @@ pub fn build_gvisor_oci_spec_json_with_options(
         overrides.rootfs_dir.as_deref(),
     );
 
-    json!({
+    let mut spec_doc = json!({
         "ociVersion": "1.0.2",
         "hostname": sandbox_id,
         "process": {
@@ -1219,7 +1384,25 @@ pub fn build_gvisor_oci_spec_json_with_options(
         },
         "mounts": mounts,
         "linux": linux
-    })
+    });
+    if let Some(erofs_image) = &overrides.erofs_rootfs_image {
+        let mut annotations = serde_json::Map::new();
+        annotations.insert(
+            GVISOR_EROFS_SOURCE_ANNOTATION.to_owned(),
+            json!(erofs_image.display().to_string()),
+        );
+        annotations.insert(GVISOR_EROFS_TYPE_ANNOTATION.to_owned(), json!("erofs"));
+        if !overrides.read_only_rootfs
+            && let Some(overlay_mode) = &overrides.erofs_overlay_mode
+        {
+            annotations.insert(
+                GVISOR_EROFS_OVERLAY_ANNOTATION.to_owned(),
+                json!(overlay_mode),
+            );
+        }
+        spec_doc["annotations"] = Value::Object(annotations);
+    }
+    spec_doc
 }
 
 fn resolve_gvisor_process_args(
@@ -1992,6 +2175,7 @@ struct PreparedGVisorBundle {
     rootfs_dir: PathBuf,
     owns_bundle: bool,
     overlay_mounted: bool,
+    erofs_rootfs: Option<GVisorErofsAttachment>,
     effective_network_mode: GVisorNetworkMode,
     network: Option<VethSlotAttachment>,
     proxy_handle: Option<ProxyServerHandle>,
@@ -1999,15 +2183,17 @@ struct PreparedGVisorBundle {
 }
 
 /// Production [`RuntimeControl`] implementation backed by gVisor `runsc`
-/// (`IsolationClass::UserKernel`, supporting arbitrary OCI images, `overlayfs`,
-/// pooled `veth`+single-table `nftables` IMDS-blocked networking, built-in
-/// `mabox-proxy`, HTTP/GPU Serverless `DirectTcp` ingress, sub-core millicores,
-/// SMT/NUMA CPU pinning, Track A reattach, async CAS checkpoints, and `--nvproxy` GPU).
+/// (`IsolationClass::UserKernel`, supporting arbitrary OCI images, native
+/// in-Sentry EROFS read-only rootfs, `overlayfs`, pooled `veth`+single-table
+/// `nftables` IMDS-blocked networking, built-in `mabox-proxy`, HTTP/GPU
+/// Serverless `DirectTcp` ingress, sub-core millicores, SMT/NUMA CPU pinning,
+/// Track A reattach, async CAS checkpoints, and `--nvproxy` GPU).
 #[derive(Debug)]
 pub struct GVisorRuntime {
     config: GVisorRuntimeConfig,
     storage: LayerStore,
     platform: EnginePlatform,
+    erofs_caps: OnceLock<RunscErofsCapabilities>,
     sandboxes: HashMap<SandboxId, GVisorRecord>,
     used_cpu_millicores: u64,
     used_memory_mib: u64,
@@ -2060,6 +2246,7 @@ impl GVisorRuntime {
             config,
             storage,
             platform,
+            erofs_caps: OnceLock::new(),
             sandboxes: HashMap::new(),
             used_cpu_millicores: 0,
             used_memory_mib: 0,
@@ -2067,6 +2254,22 @@ impl GVisorRuntime {
             last_telemetry: HashMap::new(),
             last_checkpoint_upload_pending: HashMap::new(),
         }
+    }
+
+    /// Probes and caches native in-Sentry EROFS capabilities for `config.runsc_bin`.
+    #[must_use]
+    pub fn erofs_capabilities(&self) -> &RunscErofsCapabilities {
+        self.erofs_caps
+            .get_or_init(|| probe_runsc_erofs_support(&self.config.runsc_bin))
+    }
+
+    /// Returns `true` when running sandbox `id` was launched with native
+    /// in-Sentry EROFS rootfs (bypassing Gofer/LISAFS).
+    #[must_use]
+    pub fn sandbox_uses_erofs(&self, id: &SandboxId) -> bool {
+        self.sandboxes
+            .get(id)
+            .is_some_and(|rec| rec.erofs_rootfs.is_some())
     }
 
     /// Returns the shared [`EnginePlatform`] powering this runtime.
@@ -2311,6 +2514,36 @@ impl GVisorRuntime {
         }
         let blob_ref = self.storage.put_file(&tar_path)?;
         let rootfs_digest = blob_ref.digest.as_str().to_owned();
+
+        // Also pack deterministic read-only `.erofs` into the exact same CAS +
+        // 256 KiB seekable zstd `RootfsChunkIndex` for zero-Gofer Sentry boots (Issue #91).
+        let erofs_path = tmpl_dir.join("rootfs.erofs");
+        let (erofs_digest, erofs_chunk_index_digest) =
+            match pack_erofs_rootfs(&final_rootfs, &erofs_path, &ErofsPackOptions::default()) {
+                Ok(erofs_packed) => {
+                    let erofs_blob = self.storage.put_file(&erofs_packed.path)?;
+                    let chunk_digest = self
+                        .storage
+                        .build_and_publish_rootfs_chunk_index(&erofs_blob.digest)
+                        .ok()
+                        .flatten()
+                        .map(|idx| idx.chunk_index.chunked_blob.digest.as_str().to_owned());
+                    logs.push(format!(
+                    "packed deterministic gVisor EROFS rootfs into CAS ({}, {} bytes, {} blocks)",
+                    erofs_blob.digest.as_str(),
+                    erofs_packed.size_bytes,
+                    erofs_packed.blocks
+                ));
+                    (Some(erofs_blob.digest.as_str().to_owned()), chunk_digest)
+                }
+                Err(err) => {
+                    logs.push(format!(
+                        "warning: skipped gVisor EROFS template pack (falling back to tar): {err}"
+                    ));
+                    (None, None)
+                }
+            };
+
         let base_key = resolved_oci_digest.as_deref().unwrap_or(&spec.base_image);
         let cache_key = template_builder::compute_template_cache_key(base_key, &spec.steps);
         logs.push(format!(
@@ -2322,6 +2555,8 @@ impl GVisorRuntime {
         Ok(TemplateBuildOutcome {
             resolved_oci_digest,
             rootfs_digest: Some(rootfs_digest),
+            erofs_digest,
+            erofs_chunk_index_digest,
             golden_snapshot: None,
             compat_class_id: None,
             golden_vcpu_count: None,
@@ -2550,6 +2785,7 @@ impl GVisorRuntime {
                     rootfs_dir: rec.rootfs_dir.clone(),
                     owns_bundle: true,
                     overlay_mounted: rec.overlay_mounted,
+                    erofs_rootfs: None,
                     nvproxy_enabled: rec.nvproxy_enabled,
                     effective_network_mode,
                     network,
@@ -2874,6 +3110,8 @@ impl GVisorRuntime {
                 guest_agent_bin: None,
                 pack_ext4: false,
                 ext4_options: Ext4PackOptions::default(),
+                pack_erofs: self.erofs_capabilities().supported,
+                erofs_options: ErofsPackOptions::default(),
             };
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -2887,6 +3125,13 @@ impl GVisorRuntime {
                 ))
             })?;
             let oci_metadata = template_builder::oci_config_to_metadata(&built.config);
+            if let Some(erofs_src) = &built.erofs_path
+                && erofs_src.is_file()
+            {
+                let cached_erofs = cache_entry.join("rootfs.erofs");
+                let _ = fs::remove_file(&cached_erofs);
+                let _ = fs::rename(erofs_src, &cached_erofs);
+            }
             let _ = fs::remove_dir_all(&cached_rootfs);
             fs::rename(&built.rootfs_dir, &cached_rootfs)?;
             let _ = fs::remove_dir_all(&staging);
@@ -3100,6 +3345,129 @@ impl GVisorRuntime {
         Ok(PreparedGVisorNetwork::default())
     }
 
+    /// Resolves an optional read-only `.erofs` backing for L2 `gVisor` native
+    /// in-Sentry EROFS from:
+    /// 1. Template-published `policy.template_erofs_digest` (local CAS or lazy
+    ///    256 KiB `RootfsChunkIndex` + `#85` peer cache),
+    /// 2. Direct local `.erofs` file path (`spec.image_ref`),
+    /// 3. Direct `cas://<sha256>` blob carrying EROFS v1 magic,
+    /// 4. Cached OCI image `.erofs` artifact (auto-packed on OCI pull when
+    ///    `runsc` supports EROFS).
+    fn resolve_erofs_backing_for_launch(
+        &self,
+        spec: &SandboxSpec,
+        policy: &SandboxPolicy,
+    ) -> Option<(ErofsBackingSource, TemplateOciMetadata)> {
+        let sparse_cache = self.config.state_dir.join("erofs-sparse");
+
+        // 1. Explicit template EROFS digest (local CAS or lazy RootfsChunkIndex).
+        if let Some(raw_digest) = policy.template_erofs_digest.as_deref() {
+            let trimmed = raw_digest.strip_prefix("cas://").unwrap_or(raw_digest);
+            if let Ok(digest) = Digest::parse(trimmed)
+                && let Ok(Some(backing)) =
+                    resolve_cas_erofs_backing(&self.storage, &sparse_cache, &digest)
+            {
+                return Some((backing, TemplateOciMetadata::default()));
+            }
+        }
+
+        let trimmed = spec.image_ref.trim();
+        let image = Path::new(trimmed);
+        let candidate = if image.is_absolute() {
+            image.to_path_buf()
+        } else {
+            self.config.bundle_root.join(image)
+        };
+
+        // 2. Direct local `.erofs` image file.
+        if candidate.is_file()
+            && is_erofs_image_file(&candidate).unwrap_or(false)
+            && let Ok(meta) = fs::metadata(&candidate)
+        {
+            return Some((
+                ErofsBackingSource::LocalFile {
+                    path: candidate,
+                    digest: None,
+                    size_bytes: meta.len(),
+                },
+                TemplateOciMetadata::default(),
+            ));
+        }
+
+        // 3. Direct `cas://<sha256>` EROFS image (local CAS or lazy RootfsChunkIndex).
+        if let Some(Ok(digest)) = parse_cas_ref(trimmed)
+            && let Ok(Some(backing)) =
+                resolve_cas_erofs_backing(&self.storage, &sparse_cache, &digest)
+        {
+            return Some((backing, TemplateOciMetadata::default()));
+        }
+
+        // 4. OCI image (`oci-layout://` or remote OCI ref when enabled): materialize/cache
+        //    its deterministic `rootfs.erofs` alongside `oci-metadata.json`.
+        let is_local_layout = trimmed.starts_with("oci-layout://");
+        let should_pull_oci = is_local_layout
+            || (self.config.pull_remote_oci_images
+                && template_builder::is_oci_base_image(trimmed)
+                && OciSource::parse(trimmed).is_ok());
+        if should_pull_oci {
+            let cache_key = mabox_oci::compute_step_cache_key("gvisor-oci-v1", trimmed.as_bytes());
+            let cache_entry = self
+                .config
+                .state_dir
+                .join("oci-cache")
+                .join(format!("oci-{}", &cache_key[..24.min(cache_key.len())]));
+            let cached_erofs = cache_entry.join("rootfs.erofs");
+            let meta_path = cache_entry.join("oci-metadata.json");
+            let marker = cache_entry.join(".complete");
+
+            if marker.is_file()
+                && cached_erofs.is_file()
+                && is_erofs_image_file(&cached_erofs).unwrap_or(false)
+                && let Ok(meta) = fs::metadata(&cached_erofs)
+            {
+                let oci_metadata = fs::read(&meta_path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_slice::<TemplateOciMetadata>(&raw).ok())
+                    .unwrap_or_default();
+                return Some((
+                    ErofsBackingSource::LocalFile {
+                        path: cached_erofs,
+                        digest: None,
+                        size_bytes: meta.len(),
+                    },
+                    oci_metadata,
+                ));
+            }
+
+            // Trigger standard OCI cache population (which packs `rootfs.erofs` when
+            // `erofs_capabilities().supported`), then return the cached `.erofs` file.
+            if let Ok(resolved) = self.resolve_and_materialize_oci_source(trimmed, policy) {
+                if !cached_erofs.is_file() && resolved.rootfs_dir.is_dir() {
+                    let _ = pack_erofs_rootfs(
+                        &resolved.rootfs_dir,
+                        &cached_erofs,
+                        &ErofsPackOptions::default(),
+                    );
+                }
+                if cached_erofs.is_file()
+                    && is_erofs_image_file(&cached_erofs).unwrap_or(false)
+                    && let Ok(meta) = fs::metadata(&cached_erofs)
+                {
+                    return Some((
+                        ErofsBackingSource::LocalFile {
+                            path: cached_erofs,
+                            digest: None,
+                            size_bytes: meta.len(),
+                        },
+                        resolved.oci_metadata,
+                    ));
+                }
+            }
+        }
+
+        None
+    }
+
     #[allow(clippy::too_many_lines)]
     fn prepare_bundle(
         &mut self,
@@ -3116,14 +3484,46 @@ impl GVisorRuntime {
         };
         let effective_network_mode = self.effective_network_mode(policy);
 
+        let is_prebuilt = candidate.is_dir() && candidate.join("config.json").is_file();
+        let erofs_caps = self.erofs_capabilities().clone();
+        let resolved_erofs = if !is_prebuilt && erofs_caps.supported {
+            self.resolve_erofs_backing_for_launch(spec, policy)
+        } else {
+            None
+        };
+        let bundle_kind = if is_prebuilt {
+            mabox_core::fsm::node::GVisorBundleKind::Prebuilt
+        } else {
+            mabox_core::fsm::node::GVisorBundleKind::Generated
+        };
+        let erofs_avail = if resolved_erofs.is_some() {
+            mabox_core::fsm::node::ErofsBackingAvailability::Available
+        } else {
+            mabox_core::fsm::node::ErofsBackingAvailability::Unavailable
+        };
+        let overlay_pref = if !self.config.use_overlayfs {
+            mabox_core::fsm::node::HostOverlayPreference::Disabled
+        } else if self.config.prefer_lazy_oci_vfs {
+            mabox_core::fsm::node::HostOverlayPreference::LazyVfsOverlay
+        } else {
+            mabox_core::fsm::node::HostOverlayPreference::EagerOverlay
+        };
+        let strategy = mabox_core::fsm::node::evaluate_gvisor_rootfs_strategy(
+            bundle_kind,
+            erofs_caps.supported,
+            erofs_avail,
+            overlay_pref,
+        );
+
         // 1) Prebuilt OCI bundle with `config.json` (preserves legacy caller & CI compat).
-        if candidate.is_dir() && candidate.join("config.json").is_file() {
+        if strategy == mabox_core::fsm::node::GVisorRootfsStrategy::PrebuiltBundle {
             let rootfs_dir = candidate.join("rootfs");
             return Ok(PreparedGVisorBundle {
                 bundle_dir: candidate,
                 rootfs_dir,
                 owns_bundle: false,
                 overlay_mounted: false,
+                erofs_rootfs: None,
                 effective_network_mode,
                 network: None,
                 proxy_handle: None,
@@ -3139,61 +3539,78 @@ impl GVisorRuntime {
         }
         fs::create_dir_all(&rootfs_dir)?;
 
-        // 2) Optional lazy `mabox-vfs` OCI `lowerdir` (PR #66 integration).
-        let mut lazy_oci_lower: Option<PathBuf> = None;
-        if self.config.prefer_lazy_oci_vfs
-            && self.config.use_overlayfs
-            && let Some(vfs_mgr) = &self.config.vfs_manager
-            && !spec.image_ref.trim().is_empty()
-            && !Path::new(spec.image_ref.trim()).is_dir()
-            && !spec.image_ref.trim().starts_with("cas://")
-            && !spec.image_ref.trim().starts_with("oci-layout://")
+        // 2) Native in-Sentry EROFS fast path (P0 — zero Gofer/LISAFS hops for rootfs!).
+        let mut erofs_attachment: Option<GVisorErofsAttachment> = None;
+        let resolved_oci_metadata;
+        let overlay_mounted = if strategy
+            == mabox_core::fsm::node::GVisorRootfsStrategy::NativeSentryErofs
+            && let Some((backing, oci_meta)) = resolved_erofs
+            && let Ok(erofs_host_path) =
+                backing.prepare_host_backing(DEFAULT_EROFS_LAZY_METADATA_PREFETCH_BYTES)
         {
-            let tenant_id = policy
-                .labels
-                .get("mabox.tenant")
-                .map_or("default", String::as_str);
-            let reg_auth = policy
-                .labels
-                .get("mabox.registry_auth_ref")
-                .map(String::as_str);
-            let secrets_map: HashMap<String, String> = self
-                .config
-                .secret_overrides
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            if let Ok(Some(bind)) = attach_lazy_oci_vfs_lowerdir(
-                vfs_mgr,
-                id.as_str(),
-                tenant_id,
-                spec.image_ref.trim(),
-                reg_auth,
-                None,
-                &secrets_map,
-            ) {
-                lazy_oci_lower = Some(bind.host_dir);
-            }
-        }
-
-        // 3) Resolve arbitrary OCI image (`oci-layout://`, remote registry, `cas://`, local dir,
-        //    or `default_rootfs_dir` fallback).
-        let resolved_img = if let Some(lower_dir) = lazy_oci_lower {
-            ResolvedGVisorImage {
-                rootfs_dir: lower_dir,
-                oci_metadata: TemplateOciMetadata::default(),
-            }
+            resolved_oci_metadata = oci_meta;
+            let overlay2_self = erofs_caps.overlay2_supported && !self.config.read_only_rootfs;
+            erofs_attachment = Some(GVisorErofsAttachment {
+                image_path: erofs_host_path,
+                digest: backing.digest().map(str::to_owned),
+                overlay2_self,
+            });
+            false
         } else {
-            self.resolve_and_materialize_oci_source(&spec.image_ref, policy)?
-        };
+            // 3) Fallback: Optional lazy `mabox-vfs` OCI `lowerdir` (PR #66 integration).
+            let mut lazy_oci_lower: Option<PathBuf> = None;
+            if strategy == mabox_core::fsm::node::GVisorRootfsStrategy::HostOverlayWithLazyVfs
+                && let Some(vfs_mgr) = &self.config.vfs_manager
+                && !spec.image_ref.trim().is_empty()
+                && !Path::new(spec.image_ref.trim()).is_dir()
+                && !spec.image_ref.trim().starts_with("cas://")
+                && !spec.image_ref.trim().starts_with("oci-layout://")
+            {
+                let tenant_id = policy
+                    .labels
+                    .get("mabox.tenant")
+                    .map_or("default", String::as_str);
+                let reg_auth = policy
+                    .labels
+                    .get("mabox.registry_auth_ref")
+                    .map(String::as_str);
+                let secrets_map: HashMap<String, String> = self
+                    .config
+                    .secret_overrides
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                if let Ok(Some(bind)) = attach_lazy_oci_vfs_lowerdir(
+                    vfs_mgr,
+                    id.as_str(),
+                    tenant_id,
+                    spec.image_ref.trim(),
+                    reg_auth,
+                    None,
+                    &secrets_map,
+                ) {
+                    lazy_oci_lower = Some(bind.host_dir);
+                }
+            }
 
-        let overlay_mounted = materialize_overlay_or_cow(
-            &resolved_img.rootfs_dir,
-            &bundle_dir,
-            &rootfs_dir,
-            self.config.use_overlayfs,
-            None,
-        )?;
+            // 4) Standard eager OCI / CAS / local dir rootfs materialization.
+            let resolved_img = if let Some(lower_dir) = lazy_oci_lower {
+                ResolvedGVisorImage {
+                    rootfs_dir: lower_dir,
+                    oci_metadata: TemplateOciMetadata::default(),
+                }
+            } else {
+                self.resolve_and_materialize_oci_source(&spec.image_ref, policy)?
+            };
+            resolved_oci_metadata = resolved_img.oci_metadata;
+            materialize_overlay_or_cow(
+                &resolved_img.rootfs_dir,
+                &bundle_dir,
+                &rootfs_dir,
+                self.config.use_overlayfs,
+                None,
+            )?
+        };
 
         let mut extra_vfs_binds = Vec::new();
         if let Some(vfs_mgr) = &self.config.vfs_manager {
@@ -3240,7 +3657,7 @@ impl GVisorRuntime {
             }
         }
 
-        let extra_mounts = match self.prepare_policy_mounts(&bundle_dir, policy) {
+        let mut extra_mounts = match self.prepare_policy_mounts(&bundle_dir, policy) {
             Ok(m) => m,
             Err(err) => {
                 if let Some(vfs_mgr) = &self.config.vfs_manager {
@@ -3278,14 +3695,40 @@ impl GVisorRuntime {
             }
         };
 
+        // When Sentry mounts `/` directly from an immutable `.erofs` image, bind-mount
+        // generated `/etc/resolv.conf` and `/etc/mabox/proxy-ca.pem` explicitly so the
+        // container sees runtime DNS & MITM proxy CA without touching the EROFS lower layer.
+        if erofs_attachment.is_some() {
+            let resolv_src = rootfs_dir.join("etc/resolv.conf");
+            if resolv_src.is_file() {
+                extra_mounts.push(json!({
+                    "destination": "/etc/resolv.conf",
+                    "type": "bind",
+                    "source": resolv_src.display().to_string(),
+                    "options": ["bind", "ro", "nosuid", "nodev"]
+                }));
+            }
+            let proxy_ca_src = rootfs_dir.join(GVISOR_PROXY_CA_REL);
+            if proxy_ca_src.is_file() {
+                extra_mounts.push(json!({
+                    "destination": GVISOR_PROXY_CA_PATH,
+                    "type": "bind",
+                    "source": proxy_ca_src.display().to_string(),
+                    "options": ["bind", "ro", "nosuid", "nodev"]
+                }));
+            }
+        }
+
         // Ensure configured working directory exists inside the rootfs so `runsc run`
         // never fails on a missing OCI `WORKDIR`.
         let effective_cwd = policy
             .template_workdir
             .as_deref()
-            .or(resolved_img.oci_metadata.working_dir.as_deref())
+            .or(resolved_oci_metadata.working_dir.as_deref())
             .filter(|dir| dir.starts_with('/'));
-        if let Some(cwd_path) = effective_cwd {
+        if erofs_attachment.is_none()
+            && let Some(cwd_path) = effective_cwd
+        {
             let rel = cwd_path.trim_start_matches('/');
             if !rel.is_empty() && !rel.contains("..") {
                 let _ = fs::create_dir_all(rootfs_dir.join(rel));
@@ -3297,9 +3740,16 @@ impl GVisorRuntime {
         let pinned_cpus = self.platform.pin_cpus(cpu_millicores);
         let memory_high_bytes = self.platform.cgroup_memory_high_bytes(mem_bytes);
 
+        let erofs_overlay_mode = erofs_attachment.as_ref().and_then(|att| {
+            if !self.config.read_only_rootfs && !att.overlay2_self {
+                Some("memory".to_owned())
+            } else {
+                None
+            }
+        });
         let overrides = GVisorSpecOverrides {
-            oci_metadata: resolved_img.oci_metadata,
-            rootfs_dir: Some(rootfs_dir.clone()),
+            oci_metadata: resolved_oci_metadata,
+            rootfs_dir: erofs_attachment.is_none().then(|| rootfs_dir.clone()),
             extra_mounts,
             extra_env: proxy_env,
             netns_path: network.as_ref().map(|a| a.netns_path.clone()),
@@ -3312,6 +3762,8 @@ impl GVisorRuntime {
                 .as_ref()
                 .and_then(|p| p.cpuset_mems().map(str::to_owned)),
             memory_high_bytes,
+            erofs_rootfs_image: erofs_attachment.as_ref().map(|a| a.image_path.clone()),
+            erofs_overlay_mode,
         };
 
         let spec_json = build_gvisor_oci_spec_json_with_options(
@@ -3369,6 +3821,7 @@ impl GVisorRuntime {
             rootfs_dir,
             owns_bundle: true,
             overlay_mounted,
+            erofs_rootfs: erofs_attachment,
             effective_network_mode,
             network,
             proxy_handle,
@@ -3467,12 +3920,22 @@ impl GVisorRuntime {
     }
 
     fn command_for(&self, network_mode: GVisorNetworkMode, nvproxy: bool) -> Command {
+        self.command_for_with_erofs(network_mode, nvproxy, false)
+    }
+
+    fn command_for_with_erofs(
+        &self,
+        network_mode: GVisorNetworkMode,
+        nvproxy: bool,
+        erofs_overlay2_self: bool,
+    ) -> Command {
         let mut command = Command::new(&self.config.runsc_bin);
-        for arg in build_runsc_base_args(
+        for arg in build_runsc_base_args_with_erofs(
             &self.config.state_dir,
             self.config.platform,
             network_mode,
             nvproxy,
+            erofs_overlay2_self,
         ) {
             command.arg(arg);
         }
@@ -3551,7 +4014,15 @@ impl RuntimeControl for GVisorRuntime {
             }
         };
         let nvproxy_enabled = self.config.nvproxy || !allocated_gpus.is_empty();
-        let mut command = self.command_for(prepared.effective_network_mode, nvproxy_enabled);
+        let erofs_overlay2_self = prepared
+            .erofs_rootfs
+            .as_ref()
+            .is_some_and(|e| e.overlay2_self);
+        let mut command = self.command_for_with_erofs(
+            prepared.effective_network_mode,
+            nvproxy_enabled,
+            erofs_overlay2_self,
+        );
         command
             .arg("run")
             .arg("--detach")
@@ -3629,6 +4100,7 @@ impl RuntimeControl for GVisorRuntime {
                 rootfs_dir: prepared.rootfs_dir,
                 owns_bundle: prepared.owns_bundle,
                 overlay_mounted: prepared.overlay_mounted,
+                erofs_rootfs: prepared.erofs_rootfs,
                 nvproxy_enabled,
                 effective_network_mode: prepared.effective_network_mode,
                 network: prepared.network,
@@ -3713,27 +4185,17 @@ impl RuntimeControl for GVisorRuntime {
     }
 
     fn snapshot(&mut self, id: &SandboxId, checkpoint: &CheckpointRef) -> Result<(), Self::Error> {
-        let (
-            nvproxy_enabled,
-            effective_network_mode,
-            rootfs_dir,
-            cpu_millicores,
-            memory_mib,
-            gpu_count,
-        ) = {
-            let record = self
-                .sandboxes
-                .get(id)
-                .ok_or_else(|| GVisorRuntimeError::NotFound(id.clone()))?;
-            (
-                record.nvproxy_enabled,
-                record.effective_network_mode,
-                record.rootfs_dir.clone(),
-                record.cpu_millicores,
-                record.memory_mib,
-                u32::try_from(record.allocated_gpus.len()).unwrap_or(0),
-            )
-        };
+        let record = self
+            .sandboxes
+            .get(id)
+            .ok_or_else(|| GVisorRuntimeError::NotFound(id.clone()))?;
+        let nvproxy_enabled = record.nvproxy_enabled;
+        let effective_network_mode = record.effective_network_mode;
+        let rootfs_dir = record.rootfs_dir.clone();
+        let erofs_rootfs = record.erofs_rootfs.clone();
+        let cpu_millicores = record.cpu_millicores;
+        let memory_mib = record.memory_mib;
+        let gpu_count = u32::try_from(record.allocated_gpus.len()).unwrap_or(0);
         let source_sandbox = checkpoint
             .source_sandbox
             .as_deref()
@@ -3797,6 +4259,10 @@ impl RuntimeControl for GVisorRuntime {
             has_rootfs_archive,
             runsc_image_digest,
             rootfs_archive_digest,
+            erofs_digest: erofs_rootfs.as_ref().and_then(|e| e.digest.clone()),
+            erofs_rootfs_image: erofs_rootfs
+                .as_ref()
+                .map(|e| e.image_path.display().to_string()),
         };
         let meta_bytes = serde_json::to_vec_pretty(&meta).map_err(|err| {
             GVisorRuntimeError::InvalidBundle(format!("failed to encode checkpoint meta: {err}"))
@@ -3958,6 +4424,45 @@ impl RuntimeControl for GVisorRuntime {
             }
         };
 
+        let erofs_caps = self.erofs_capabilities().clone();
+        let restored_erofs: Option<GVisorErofsAttachment> = if erofs_caps.supported {
+            let sparse_cache = self.config.state_dir.join("erofs-sparse");
+            let overlay2_self = erofs_caps.overlay2_supported && !self.config.read_only_rootfs;
+            if let Some(raw_digest) = meta.erofs_digest.as_deref()
+                && let Ok(digest) = Digest::parse(raw_digest)
+                && let Ok(Some(backing)) =
+                    resolve_cas_erofs_backing(&self.storage, &sparse_cache, &digest)
+                && let Ok(host_path) =
+                    backing.prepare_host_backing(DEFAULT_EROFS_LAZY_METADATA_PREFETCH_BYTES)
+            {
+                Some(GVisorErofsAttachment {
+                    image_path: host_path,
+                    digest: Some(raw_digest.to_owned()),
+                    overlay2_self,
+                })
+            } else if let Some(img_str) = meta.erofs_rootfs_image.as_deref()
+                && Path::new(img_str).is_file()
+                && is_erofs_image_file(Path::new(img_str)).unwrap_or(false)
+            {
+                Some(GVisorErofsAttachment {
+                    image_path: PathBuf::from(img_str),
+                    digest: meta.erofs_digest.clone(),
+                    overlay2_self,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let erofs_overlay_mode = restored_erofs.as_ref().and_then(|att| {
+            if !self.config.read_only_rootfs && !att.overlay2_self {
+                Some("memory".to_owned())
+            } else {
+                None
+            }
+        });
         let pinned_cpus = self
             .platform
             .pin_cpus(u32::try_from(cpu_millicores).unwrap_or(1000));
@@ -3967,7 +4472,7 @@ impl RuntimeControl for GVisorRuntime {
         let oci_metadata = load_oci_metadata_from_rootfs(&rootfs_dir).unwrap_or_default();
         let overrides = GVisorSpecOverrides {
             oci_metadata,
-            rootfs_dir: Some(rootfs_dir.clone()),
+            rootfs_dir: restored_erofs.is_none().then(|| rootfs_dir.clone()),
             extra_mounts,
             extra_env: proxy_env,
             netns_path: network.as_ref().map(|a| a.netns_path.clone()),
@@ -3980,6 +4485,8 @@ impl RuntimeControl for GVisorRuntime {
                 .as_ref()
                 .and_then(|p| p.cpuset_mems().map(str::to_owned)),
             memory_high_bytes,
+            erofs_rootfs_image: restored_erofs.as_ref().map(|e| e.image_path.clone()),
+            erofs_overlay_mode,
         };
         let spec_json = build_gvisor_oci_spec_json_with_options(
             id.as_str(),
@@ -4019,7 +4526,9 @@ impl RuntimeControl for GVisorRuntime {
         }
 
         let nvproxy_enabled = self.config.nvproxy || !allocated_gpus.is_empty();
-        let mut command = self.command_for(effective_network_mode, nvproxy_enabled);
+        let restore_overlay2 = restored_erofs.as_ref().is_some_and(|e| e.overlay2_self);
+        let mut command =
+            self.command_for_with_erofs(effective_network_mode, nvproxy_enabled, restore_overlay2);
         if meta.has_runsc_image {
             command
                 .arg("restore")
@@ -4096,6 +4605,7 @@ impl RuntimeControl for GVisorRuntime {
                 rootfs_dir,
                 owns_bundle: true,
                 overlay_mounted: false,
+                erofs_rootfs: restored_erofs,
                 nvproxy_enabled,
                 effective_network_mode,
                 network,
@@ -4583,6 +5093,8 @@ mod tests {
             has_rootfs_archive: true,
             rootfs_archive_digest: None,
             runsc_image_digest: None,
+            erofs_digest: None,
+            erofs_rootfs_image: None,
         };
         fs::write(
             cp_dir.join("metadata.json"),
@@ -5535,6 +6047,350 @@ esac
         assert!(rt2.is_egress_fenced(&sb));
 
         rt2.destroy(&sb).expect("destroy");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runsc_erofs_probe_parser_detects_supported_and_legacy_versions() {
+        let modern = parse_runsc_erofs_probe(
+            "runsc version release-20250115.0\nspec: 1.1.0-rc.1\n",
+            "Usage: runsc [flags] command\n  -overlay2 string\n",
+        );
+        assert!(modern.supported);
+        assert!(modern.overlay2_supported);
+        assert_eq!(
+            modern.runsc_version.as_deref(),
+            Some("runsc version release-20250115.0")
+        );
+
+        let legacy = parse_runsc_erofs_probe(
+            "runsc version release-20220101.0\n",
+            "Usage: runsc [flags] command\n",
+        );
+        assert!(!legacy.supported);
+        assert!(!legacy.overlay2_supported);
+
+        let explicit = parse_runsc_erofs_probe("", "supports erofs rootfs annotations\n");
+        assert!(explicit.supported);
+
+        let disabled =
+            parse_runsc_erofs_probe("runsc version release-20250115.0\n", "no-erofs mode\n");
+        assert!(!disabled.supported);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[allow(clippy::too_many_lines)]
+    fn gvisor_native_erofs_launches_with_nvproxy_overlay2_explicit_mounts_checkpoint_restore_and_lazy_chunk_backing()
+     {
+        use mabox_control::{MountKind, MountSpec, MountWriteMode};
+        use mabox_storage::{
+            ArtifactBackend, FilesystemObjectStore, LayerStoreConfig, ObjectArtifactBackend,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("erofs-p0-e2e");
+        let src_rootfs = dir.join("src-rootfs");
+        fs::create_dir_all(src_rootfs.join("bin")).expect("mkdir bin");
+        fs::create_dir_all(src_rootfs.join("usr/lib/python")).expect("mkdir py");
+        fs::write(src_rootfs.join("bin/sh"), b"#!/bin/sh\n").expect("write sh");
+        // Write >512 KiB so the `.erofs` image spans multiple 256 KiB zstd chunks.
+        let weights: Vec<u8> = (0..540_000_u32).map(|i| ((i * 17) % 251) as u8).collect();
+        fs::write(src_rootfs.join("usr/lib/python/torch_stub.bin"), &weights).expect("write");
+
+        let erofs_img = dir.join("torch.erofs");
+        let packed = pack_erofs_rootfs(&src_rootfs, &erofs_img, &ErofsPackOptions::default())
+            .expect("pack erofs");
+
+        // Publish `.erofs` + 256 KiB RootfsChunkIndex from Node 1 to shared remote OSS.
+        let remote: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(
+            FilesystemObjectStore::new(dir.join("remote-oss")),
+        ));
+        let store_node1 = LayerStore::with_backend(
+            dir.join("node1-cas"),
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        )
+        .with_rootfs_chunk_min_bytes(4096);
+        let blob_ref = store_node1.put_file(&erofs_img).expect("put erofs CAS");
+        assert_eq!(blob_ref.digest.as_str(), packed.sha256);
+        let chunk_idx = store_node1
+            .build_and_publish_rootfs_chunk_index(&blob_ref.digest)
+            .expect("publish chunk index")
+            .expect("chunk index created");
+        assert!(chunk_idx.chunk_index.chunks.len() >= 2);
+
+        // Mock modern `runsc` advertising release-20250115.0 + --overlay2 & recording invocations.
+        let runsc_log = dir.join("runsc-modern.log");
+        let mock_modern = dir.join("mock-runsc-modern.sh");
+        fs::write(
+            &mock_modern,
+            format!(
+                r#"#!/bin/sh
+set -eu
+for a in "$@"; do
+  case "$a" in
+    --version) echo "runsc version release-20250115.0"; exit 0 ;;
+    --help) echo "Usage: runsc --overlay2=root:self (erofs supported)"; exit 0 ;;
+  esac
+done
+echo "INVOCATION: $*" >> '{}'
+for a in "$@"; do
+  case "$a" in
+    checkpoint)
+      PREV=""
+      for x in "$@"; do
+        if [ "$PREV" = "--image-path" ]; then
+          mkdir -p "$x"
+          printf 'MOCK_CHECKPOINT_STATE' > "$x/checkpoint.img"
+        fi
+        PREV="$x"
+      done
+      exit 0
+      ;;
+  esac
+done
+exit 0
+"#,
+                runsc_log.display()
+            ),
+        )
+        .expect("write modern runsc");
+        fs::set_permissions(&mock_modern, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        // Cold Node 2 has NO local copy of the `.erofs` blob — hydrates lazily via RootfsChunkIndex!
+        let store_node2 = LayerStore::with_backend(
+            dir.join("node2-cas"),
+            LayerStoreConfig::default(),
+            Arc::clone(&remote),
+        )
+        .with_rootfs_chunk_min_bytes(4096);
+        assert!(store_node2.local_object_path(&blob_ref.digest).is_none());
+
+        let mut cfg = GVisorRuntimeConfig::new(&mock_modern, &dir, dir.join("node2-state"))
+            .with_gpus(1, vec!["0".to_owned()])
+            .with_network_mode(GVisorNetworkMode::Sandbox)
+            .with_network_backend(GVisorNetworkBackend::DryRun)
+            .with_storage(store_node2);
+        cfg.default_rootfs_dir = Some(src_rootfs.clone());
+        let mut rt = GVisorRuntime::new(cfg);
+        assert!(rt.erofs_capabilities().supported);
+        assert!(rt.erofs_capabilities().overlay2_supported);
+
+        let shadow_src = dir.join("user-repo");
+        fs::create_dir_all(&shadow_src).expect("mkdir shadow");
+        fs::write(shadow_src.join("train.py"), b"import torch\n").expect("write train.py");
+
+        let mut policy = SandboxPolicy {
+            gpu_count: 1,
+            template_erofs_digest: Some(blob_ref.digest.as_str().to_owned()),
+            ..SandboxPolicy::default()
+        };
+        policy.mounts.push(MountSpec {
+            name: "repo".to_owned(),
+            kind: MountKind::Shadow,
+            source: shadow_src.display().to_string(),
+            mount_path: "/workspace/repo".to_owned(),
+            read_only: false,
+            write_mode: MountWriteMode::ReadWrite,
+            hide_paths: Vec::new(),
+            object_store: None,
+            oci_image: None,
+            virtual_fs: None,
+        });
+
+        let spec = SandboxSpec {
+            image_ref: "pytorch:2.4".to_owned(),
+            vcpu_count: 2,
+            memory_mib: 2048,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(30),
+        };
+        let sb1 = SandboxId::new("sb-gv-erofs-gpu").expect("sb1");
+        rt.launch_with_policy(&sb1, &spec, &policy)
+            .expect("launch GPU sandbox with native EROFS");
+        assert!(rt.sandbox_uses_erofs(&sb1));
+
+        // Verify generated config.json has EROFS annotations, GPU env, DNS bind, and Shadow mount!
+        let cfg_raw =
+            fs::read_to_string(dir.join("node2-state/bundles/sb-gv-erofs-gpu/config.json"))
+                .expect("read config.json");
+        let cfg_json: Value = serde_json::from_str(&cfg_raw).expect("parse config.json");
+        assert_eq!(
+            cfg_json["annotations"][GVISOR_EROFS_TYPE_ANNOTATION].as_str(),
+            Some("erofs")
+        );
+        let erofs_src = cfg_json["annotations"][GVISOR_EROFS_SOURCE_ANNOTATION]
+            .as_str()
+            .expect("erofs source annotation");
+        assert!(Path::new(erofs_src).is_file());
+        assert!(is_erofs_image_file(Path::new(erofs_src)).expect("valid EROFS magic"));
+        // Verify NVIDIA GPU + explicit Shadow bind mount + /etc/resolv.conf bind mount preserved!
+        let envs = cfg_json["process"]["env"].as_array().expect("env array");
+        assert!(
+            envs.iter()
+                .any(|v| v.as_str() == Some("NVIDIA_VISIBLE_DEVICES=0"))
+        );
+        let mounts = cfg_json["mounts"].as_array().expect("mounts array");
+        assert!(
+            mounts
+                .iter()
+                .any(|m| m["destination"].as_str() == Some("/workspace/repo"))
+        );
+        assert!(
+            mounts
+                .iter()
+                .any(|m| m["destination"].as_str() == Some("/etc/resolv.conf"))
+        );
+
+        let log_text = fs::read_to_string(&runsc_log).expect("read runsc log");
+        assert!(log_text.contains("--overlay2=root:self"));
+        assert!(log_text.contains("--nvproxy"));
+
+        // Checkpoint & restore MUST preserve EROFS annotations and --overlay2=root:self!
+        let cp = CheckpointRef {
+            id: "cp-erofs-1".to_owned(),
+            source_sandbox: Some(sb1.as_str().to_owned()),
+            local_only: true,
+            eager_handoff: false,
+        };
+        rt.snapshot(&sb1, &cp).expect("snapshot EROFS sandbox");
+        rt.destroy(&sb1).expect("destroy sb1");
+
+        let sb2 = SandboxId::new("sb-gv-erofs-restored").expect("sb2");
+        rt.restore_with_policy(&sb2, &cp, &SandboxPolicy::default())
+            .expect("restore EROFS sandbox");
+        assert!(rt.sandbox_uses_erofs(&sb2));
+        let restored_cfg: Value = serde_json::from_str(
+            &fs::read_to_string(dir.join("node2-state/bundles/sb-gv-erofs-restored/config.json"))
+                .expect("read restored config"),
+        )
+        .expect("parse restored config");
+        assert_eq!(
+            restored_cfg["annotations"][GVISOR_EROFS_TYPE_ANNOTATION].as_str(),
+            Some("erofs")
+        );
+        rt.destroy(&sb2).expect("destroy sb2");
+
+        // Graceful fallback when `runsc` is legacy (`release-20220101.0`, no EROFS support).
+        let mock_legacy = dir.join("mock-runsc-legacy.sh");
+        fs::write(
+            &mock_legacy,
+            "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    --version) echo \"runsc version release-20220101.0\"; exit 0 ;;\n    --help) echo \"Usage: runsc\"; exit 0 ;;\n  esac\ndone\nexit 0\n",
+        )
+        .expect("write legacy runsc");
+        fs::set_permissions(&mock_legacy, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let mut legacy_cfg = GVisorRuntimeConfig::new(&mock_legacy, &dir, dir.join("legacy-state"))
+            .with_overlayfs(false);
+        legacy_cfg.default_rootfs_dir = Some(src_rootfs);
+        let mut rt_legacy = GVisorRuntime::new(legacy_cfg);
+        assert!(!rt_legacy.erofs_capabilities().supported);
+        let sb3 = SandboxId::new("sb-gv-legacy").expect("sb3");
+        rt_legacy
+            .launch_with_policy(&sb3, &spec, &SandboxPolicy::default())
+            .expect("legacy fallback launch succeeds");
+        assert!(!rt_legacy.sandbox_uses_erofs(&sb3));
+        let legacy_json: Value = serde_json::from_str(
+            &fs::read_to_string(dir.join("legacy-state/bundles/sb-gv-legacy/config.json"))
+                .expect("read legacy config"),
+        )
+        .expect("parse legacy config");
+        assert!(legacy_json.get("annotations").is_none());
+        rt_legacy.destroy(&sb3).expect("destroy sb3");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn gvisor_erofs_direct_read_benchmark_beats_simulated_gofer_ipc_by_over_3x() {
+        use mabox_oci::ErofsImageReader;
+        use std::io::{BufRead, BufReader, Write as _};
+        use std::os::unix::net::UnixStream;
+        use std::time::Instant;
+
+        let dir = temp_dir("erofs-vs-gofer-bench");
+        let rootfs = dir.join("py-rootfs");
+        let mut paths = Vec::new();
+        // Realistic Python `import torch`-style package hierarchy: 16 packages x 15 modules = 240 files.
+        for pkg in 0..16_u32 {
+            let pkg_dir = rootfs.join(format!("usr/lib/python3.12/site-packages/pkg_{pkg:02}"));
+            fs::create_dir_all(&pkg_dir).expect("mkdir pkg");
+            for m in 0..15_u32 {
+                let rel = format!("/usr/lib/python3.12/site-packages/pkg_{pkg:02}/mod_{m:02}.py");
+                fs::write(
+                    pkg_dir.join(format!("mod_{m:02}.py")),
+                    format!("PKG={pkg}\nMOD={m}\nDATA='{}'\n", "x".repeat(256)),
+                )
+                .expect("write py");
+                paths.push(rel);
+            }
+        }
+        let erofs_path = dir.join("py-rootfs.erofs");
+        pack_erofs_rootfs(&rootfs, &erofs_path, &ErofsPackOptions::default()).expect("pack erofs");
+        let erofs_bytes = fs::read(&erofs_path).expect("read erofs");
+
+        // 1) Direct in-Sentry EROFS read path: zero IPC hops, memory-mapped slice lookup + read.
+        let reader = ErofsImageReader::from_bytes(&erofs_bytes).expect("parse erofs");
+        let t_erofs_start = Instant::now();
+        let mut erofs_total_bytes = 0_usize;
+        for path in &paths {
+            let inode = reader
+                .lookup_path(path)
+                .expect("lookup")
+                .expect("module exists");
+            erofs_total_bytes += reader.read_inode_data(&inode).expect("read").len();
+        }
+        let erofs_elapsed = t_erofs_start.elapsed();
+
+        // 2) Simulated Sentry <-> LISAFS IPC <-> Gofer <-> Host OS path over real Unix socketpair.
+        let (mut client, server) = UnixStream::pair().expect("create gofer socketpair");
+        let host_root = rootfs.clone();
+        let gofer_thread = std::thread::spawn(move || {
+            let mut writer = server.try_clone().expect("clone stream");
+            let mut lines = BufReader::new(server).lines();
+            while let Some(Ok(req_path)) = lines.next() {
+                if req_path == "__QUIT__" {
+                    break;
+                }
+                let host_file = host_root.join(req_path.trim_start_matches('/'));
+                let payload = fs::read(&host_file).expect("gofer host read");
+                let len_hdr = u32::try_from(payload.len()).unwrap_or(0).to_le_bytes();
+                writer.write_all(&len_hdr).expect("write len");
+                writer.write_all(&payload).expect("write payload");
+                writer.flush().expect("flush");
+            }
+        });
+
+        let t_gofer_start = Instant::now();
+        let mut gofer_total_bytes = 0_usize;
+        for path in &paths {
+            client
+                .write_all(format!("{path}\n").as_bytes())
+                .expect("send req");
+            client.flush().expect("flush req");
+            let mut hdr = [0_u8; 4];
+            client.read_exact(&mut hdr).expect("read len");
+            let len = usize::try_from(u32::from_le_bytes(hdr)).unwrap_or(0);
+            let mut buf = vec![0_u8; len];
+            client.read_exact(&mut buf).expect("read body");
+            gofer_total_bytes += buf.len();
+        }
+        let gofer_elapsed = t_gofer_start.elapsed();
+        let _ = client.write_all(b"__QUIT__\n");
+        gofer_thread.join().expect("join gofer");
+
+        assert_eq!(erofs_total_bytes, gofer_total_bytes);
+        let erofs_ns = erofs_elapsed.as_nanos().max(1);
+        let gofer_ns = gofer_elapsed.as_nanos().max(1);
+        assert!(
+            gofer_ns >= erofs_ns.saturating_mul(3),
+            "expected >= 3x speedup from in-Sentry EROFS vs Gofer IPC (erofs={}us, gofer={}us)",
+            erofs_elapsed.as_micros(),
+            gofer_elapsed.as_micros(),
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

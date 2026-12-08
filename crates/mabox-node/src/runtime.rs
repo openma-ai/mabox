@@ -45,11 +45,11 @@ use super::{
     InMemoryExecHandle, InMemoryRuntime, InMemoryRuntimeError, IsolateCapabilities,
     IsolateEngineKind, IsolateRuntime, IsolateRuntimeError, LazyMemoryCapabilities,
     LinuxNamespaceCapabilities, LinuxNamespaceError, LinuxNamespaceRuntime, ReattachReport,
-    RuntimeControl, SandboxTelemetrySnapshot, TemplateBuildOutcome, UpgradeDrainReport,
-    VzExecHandle, WslCapabilities, WslRuntime, WslRuntimeError, probe_apple_vz_capabilities,
-    probe_container_capabilities, probe_crun_capabilities, probe_host_capabilities,
-    probe_isolate_capabilities, probe_lazy_memory_capabilities, probe_linux_namespace_capabilities,
-    probe_wsl_capabilities,
+    RunscErofsCapabilities, RuntimeControl, SandboxTelemetrySnapshot, TemplateBuildOutcome,
+    UpgradeDrainReport, VzExecHandle, WslCapabilities, WslRuntime, WslRuntimeError,
+    probe_apple_vz_capabilities, probe_container_capabilities, probe_crun_capabilities,
+    probe_host_capabilities, probe_isolate_capabilities, probe_lazy_memory_capabilities,
+    probe_linux_namespace_capabilities, probe_runsc_erofs_support, probe_wsl_capabilities,
 };
 
 static NEXT_HANDLE_RPC_ID: AtomicU64 = AtomicU64::new(1_000_000);
@@ -708,6 +708,8 @@ pub struct GVisorCapabilities {
     pub version: Option<String>,
     #[serde(default)]
     pub nvproxy_available: bool,
+    #[serde(default)]
+    pub erofs: RunscErofsCapabilities,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
@@ -723,6 +725,7 @@ pub fn probe_gvisor_capabilities() -> GVisorCapabilities {
             binary: None,
             version: None,
             nvproxy_available: false,
+            erofs: RunscErofsCapabilities::default(),
             detail: Some("gVisor (runsc) requires a Linux host".to_owned()),
         };
     }
@@ -740,22 +743,26 @@ pub fn probe_gvisor_capabilities() -> GVisorCapabilities {
             binary: None,
             version: None,
             nvproxy_available,
+            erofs: RunscErofsCapabilities::default(),
             detail: Some("`runsc` binary not found in MABOX_RUNSC_BIN or PATH".to_owned()),
         };
     };
 
-    let version = Command::new(&bin_path)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| {
-            String::from_utf8(output.stdout)
-                .ok()
-                .and_then(|raw| raw.lines().next().map(|line| line.trim().to_owned()))
-                .filter(|line| !line.is_empty())
-        });
+    let erofs = probe_runsc_erofs_support(&bin_path);
+    let version = erofs.runsc_version.clone().or_else(|| {
+        Command::new(&bin_path)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| {
+                String::from_utf8(output.stdout)
+                    .ok()
+                    .and_then(|raw| raw.lines().next().map(|line| line.trim().to_owned()))
+                    .filter(|line| !line.is_empty())
+            })
+    });
 
     GVisorCapabilities {
         supported: true,
@@ -763,6 +770,7 @@ pub fn probe_gvisor_capabilities() -> GVisorCapabilities {
         binary: Some(bin_path),
         version,
         nvproxy_available,
+        erofs,
         detail: None,
     }
 }
@@ -2890,6 +2898,7 @@ Pages purgeable:                                9368.
             binary: Some(PathBuf::from("/usr/bin/runsc")),
             version: Some("runsc version 2025".to_owned()),
             nvproxy_available: true,
+            erofs: RunscErofsCapabilities::default(),
             detail: None,
         };
 
@@ -3030,6 +3039,7 @@ Pages purgeable:                                9368.
             supported: true,
             cgroup_v2: true,
             crun_version: Some("crun 1.19".to_owned()),
+            erofs_fscache: crate::ErofsFscacheCapabilities::default(),
             detail: None,
         };
         assert!(

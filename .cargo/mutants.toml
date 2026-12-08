@@ -18,6 +18,7 @@ examine_globs = [
     "crates/mabox-core/src/fsm/persistence/group_commit.rs",
     "crates/mabox-core/src/fsm/persistence/schema_migration.rs",
     "crates/mabox-core/src/fsm/policy.rs",
+    "crates/mabox-core/src/fsm/postgres_ha.rs",
     "crates/mabox-core/src/fsm/rollout.rs",
     "crates/mabox-core/src/fsm/sandbox.rs",
     "crates/mabox-core/src/fsm/service/control.rs",

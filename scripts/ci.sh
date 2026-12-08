@@ -77,7 +77,7 @@ smoke() {
 }
 
 scripts() {
-    bash -n scripts/*.sh deploy/production/*.sh
+    bash -n scripts/*.sh deploy/production/*.sh deploy/postgres/*.sh
     python3 -m py_compile scripts/*.py benchmarks/harness/*.py deploy/postgres/*.py
     python3 scripts/check_fvdd.py
 }
@@ -252,6 +252,7 @@ mutants() {
         --file crates/mabox-core/src/fsm/persistence/group_commit.rs \
         --file crates/mabox-core/src/fsm/persistence/schema_migration.rs \
         --file crates/mabox-core/src/fsm/policy.rs \
+        --file crates/mabox-core/src/fsm/postgres_ha.rs \
         --file crates/mabox-core/src/fsm/rollout.rs \
         --file crates/mabox-core/src/fsm/sandbox.rs \
         --file crates/mabox-core/src/fsm/service/control.rs \

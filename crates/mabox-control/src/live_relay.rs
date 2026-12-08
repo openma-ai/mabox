@@ -442,6 +442,14 @@ pub enum SandboxDataRpcKind {
         mount_name: String,
         fence_token: u64,
     },
+    /// Hot-reloads a running sandbox's host-side egress proxy policy (including
+    /// upstream proxy slot / sticky session key rotation) without restarting the guest VM.
+    UpdateEgressProxy {
+        network: Box<crate::NetworkPolicy>,
+        #[serde(default)]
+        drain_active: bool,
+        fence_token: u64,
+    },
 }
 
 /// One queued control-plane direct binary `fs` / streaming `archive` RPC for a worker.
@@ -496,6 +504,13 @@ pub enum DataRpcResultPayload {
     },
     MountDetach {
         mount_name: String,
+    },
+    EgressProxyUpdated {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        upstream_route_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        upstream_proxy_host: Option<String>,
+        drained_active: bool,
     },
     Error {
         status: u16,

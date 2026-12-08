@@ -23,7 +23,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError, RwLock};
 
-use mabox_core::{ConnectionParkingConfig, IsolationClass, IsolationRequirement};
+use mabox_core::{
+    AntiAffinityPolicy, ConnectionParkingConfig, IsolationClass, IsolationRequirement,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -412,6 +414,10 @@ pub struct ServiceRecord {
     pub auth_mode: ServiceAuthMode,
     #[serde(default, skip_serializing_if = "IsolationRequirement::is_default")]
     pub default_isolation: IsolationRequirement,
+    /// Optional default cross-node / cross-AZ anti-affinity policy inherited by
+    /// revisions that do not set an explicit `policy.anti_affinity` (Issue #90).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_anti_affinity: Option<AntiAffinityPolicy>,
     #[serde(default = "default_route_version")]
     pub route_version: u64,
     pub created_unix_ms: u64,
@@ -984,6 +990,9 @@ impl ServiceRegistryHub {
             .default_isolation
             .validate()
             .map_err(ControlError::InvalidSpec)?;
+        if let Some(aa) = &service.default_anti_affinity {
+            aa.validate().map_err(ControlError::InvalidSpec)?;
+        }
 
         if service.domains.len() > MAX_DOMAINS_PER_SERVICE {
             return Err(ControlError::InvalidSpec(format!(
@@ -1620,6 +1629,12 @@ impl ServiceRegistryHub {
                 } else {
                     rev.policy.isolation.clone()
                 };
+                let mut replica_policy = rev.policy.clone();
+                if replica_policy.anti_affinity.is_none() {
+                    replica_policy
+                        .anti_affinity
+                        .clone_from(&svc.default_anti_affinity);
+                }
                 plan.provision.push(ReplicaProvisionAction {
                     tenant: rev.tenant.clone(),
                     service_id: rev.service_id.clone(),
@@ -1629,7 +1644,7 @@ impl ServiceRegistryHub {
                     template_id: rev.template_id.clone(),
                     port: rev.port,
                     spec: rev.spec.clone(),
-                    policy: rev.policy.clone(),
+                    policy: replica_policy,
                     isolation,
                     connection_parking: rev.connection_parking.clone(),
                 });
@@ -1707,6 +1722,7 @@ mod tests {
             traffic: Vec::new(),
             auth_mode: ServiceAuthMode::Public,
             default_isolation: IsolationRequirement::default(),
+            default_anti_affinity: None,
             route_version: 1,
             created_unix_ms: 1_000,
             updated_unix_ms: 1_000,

@@ -632,6 +632,7 @@ fn profile_trimming_dispatches_per_workload_vmm_and_golden_snapshot() {
         golden_snapshot: Some(GoldenSnapshotRef {
             source_sandbox: "golden-template".to_owned(),
             checkpoint_id: "cp-gold-v1".to_owned(),
+            working_set: None,
         }),
         boot_args: None,
         default_vcpu_count: 1,
@@ -961,6 +962,7 @@ fn chaos_corrupted_blob_and_missing_golden_fail_closed() {
         golden_snapshot: Some(GoldenSnapshotRef {
             source_sandbox: "no-such-template".to_owned(),
             checkpoint_id: "cp-missing".to_owned(),
+            working_set: None,
         }),
         boot_args: None,
         default_vcpu_count: 1,
@@ -993,6 +995,7 @@ fn chaos_corrupted_blob_and_missing_golden_fail_closed() {
         golden_snapshot: Some(GoldenSnapshotRef {
             source_sandbox: "corrupt-template".to_owned(),
             checkpoint_id: "cp-corrupt".to_owned(),
+            working_set: None,
         }),
         ..missing_golden.clone()
     };
@@ -5834,6 +5837,7 @@ fn adr013_template_golden_snapshot_fastboot_shape_l0_l1_tier_and_tap_fallback_or
     let golden_ref = GoldenSnapshotRef {
         source_sandbox: "tmpl-dev-v1".to_owned(),
         checkpoint_id: "golden-v1".to_owned(),
+        working_set: None,
     };
     let matching_spec = SandboxSpec {
         image_ref: rootfs.display().to_string(),
@@ -6106,6 +6110,7 @@ fn remote_cas_template_prewarm_and_persistent_protection_oracle() {
         template_snapshot: Some(GoldenSnapshotRef {
             source_sandbox: "tmpl-oracle-v1".to_owned(),
             checkpoint_id: "golden-v1".to_owned(),
+            working_set: None,
         }),
         ..SandboxPolicy::default()
     };

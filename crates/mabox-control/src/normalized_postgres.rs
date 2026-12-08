@@ -2812,15 +2812,11 @@ impl NormalizedPostgresStore {
                     && sb.assigned_node.is_none()
             })
             .map(|sb| {
-                let pool = sb.pool_id().to_owned();
                 let preferred_artifacts = crate::sandbox_preferred_artifacts(&sb, None, None);
                 crate::PendingAssignmentCandidate {
                     tenant: sb.tenant,
                     sandbox: sb.sandbox,
-                    vcpu_count: sb.spec.vcpu_count,
-                    memory_mib: sb.spec.memory_mib,
                     revision: sb.revision,
-                    pool,
                     preferred_artifacts,
                 }
             })
@@ -2833,14 +2829,21 @@ impl NormalizedPostgresStore {
 
         for candidate in pending {
             let state = self.load_async().await?;
-            let Some(target) = state.select_node_for_spec_with_affinity_in_pool(
-                u32::from(candidate.vcpu_count),
-                u64::from(candidate.memory_mib),
+            let Some(sb) = state
+                .sandboxes
+                .iter()
+                .find(|sb| sb.tenant == candidate.tenant && sb.sandbox == candidate.sandbox)
+            else {
+                continue;
+            };
+            let Ok(Some(target)) = state.select_node_for_sandbox_with_policy(
+                sb,
+                None,
                 now_unix_ms,
                 max_heartbeat_age_ms,
                 strategy,
-                Some(candidate.pool.as_str()),
                 &candidate.preferred_artifacts,
+                None,
             ) else {
                 continue;
             };
@@ -2993,6 +2996,21 @@ impl NormalizedPostgresStore {
         let client = self.get_client().await?;
         normalized_ops::op_renew_lease(&client, key, expected_revision, extension_ms, now_unix_ms)
             .await
+    }
+
+    /// Async lock-free durable update of a sandbox's [`crate::NetworkPolicy`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on invalid policy, missing/terminal sandbox, or SQL error.
+    pub async fn update_sandbox_network_policy_async(
+        &self,
+        key: &SandboxKey,
+        network: &crate::NetworkPolicy,
+        now_unix_ms: u64,
+    ) -> Result<SandboxRecord, ControlError> {
+        let client = self.get_client().await?;
+        normalized_ops::op_update_sandbox_network_policy(&client, key, network, now_unix_ms).await
     }
 
     /// Async lock-free `fork`.

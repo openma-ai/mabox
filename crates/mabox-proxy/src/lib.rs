@@ -8,6 +8,13 @@ pub mod ingress_tunnel;
 pub mod parking;
 pub mod preview_token;
 pub mod service_router;
+pub mod upstream;
+
+pub use upstream::{
+    ALLOWED_PRIVATE_UPSTREAMS_ENV, ParsedUpstreamEndpoint, UpstreamProxyConfig,
+    UpstreamProxyScheme, classify_ip_host_kind, classify_target_host_pre_upstream,
+    evaluate_private_upstream_access, is_link_local_or_metadata_ip, parse_nonstandard_ipv4,
+};
 
 pub use mabox_core::{ConnectionParkingConfig, ConnectionParkingMode};
 
@@ -18,7 +25,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -170,6 +177,9 @@ pub struct EgressProxyPolicy {
     pub io_timeout: Duration,
     #[serde(default)]
     pub dns_overrides: BTreeMap<String, IpAddr>,
+    /// Optional host-side upstream proxy chaining policy (`http://`, `https://`, `socks5h://`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_proxy: Option<UpstreamProxyConfig>,
 }
 
 impl Default for EgressProxyPolicy {
@@ -186,6 +196,7 @@ impl Default for EgressProxyPolicy {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             io_timeout: DEFAULT_IO_TIMEOUT,
             dns_overrides: BTreeMap::new(),
+            upstream_proxy: None,
         }
     }
 }
@@ -234,7 +245,7 @@ impl EgressProxyPolicy {
                 .any(|binding| !binding.placeholder.is_empty() && binding.matches_host(host))
     }
 
-    fn lookup_dns_override(&self, host: &str) -> Option<IpAddr> {
+    pub(crate) fn lookup_dns_override(&self, host: &str) -> Option<IpAddr> {
         let normalized = normalize_host(host)?;
         if let Some(ip) = self.dns_overrides.get(&normalized) {
             return Some(*ip);
@@ -273,6 +284,15 @@ pub struct ProxyAuditEvent {
     pub decision: ProxyDecision,
     pub secret_envs_injected: Vec<String>,
     pub cross_host_blocked: Vec<String>,
+    /// Logical upstream route ID when traffic chained through an upstream proxy (never credentials).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_route_id: Option<String>,
+    /// Anonymized `scheme://host:port` upstream proxy endpoint (never credentials or session tokens).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_proxy_host: Option<String>,
+    /// Sanitized upstream error detail on failure (never credentials or session tokens).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_error: Option<String>,
 }
 
 impl ProxyAuditEvent {
@@ -304,6 +324,12 @@ pub struct ProxyStatsSnapshot {
     pub blocked_fenced: u64,
     #[serde(default)]
     pub active_connections: u64,
+    #[serde(default)]
+    pub upstream_chained_requests: u64,
+    #[serde(default)]
+    pub upstream_bypassed_requests: u64,
+    #[serde(default)]
+    pub upstream_errors: u64,
     pub bytes_tx: u64,
     pub bytes_rx: u64,
 }
@@ -320,6 +346,9 @@ struct ProxyStats {
     cross_host_exfil_attempts: AtomicU64,
     blocked_fenced: AtomicU64,
     active_connections: AtomicU64,
+    upstream_chained_requests: AtomicU64,
+    upstream_bypassed_requests: AtomicU64,
+    upstream_errors: AtomicU64,
     bytes_tx: AtomicU64,
     bytes_rx: AtomicU64,
 }
@@ -337,6 +366,9 @@ impl ProxyStats {
             cross_host_exfil_attempts: self.cross_host_exfil_attempts.load(Ordering::Relaxed),
             blocked_fenced: self.blocked_fenced.load(Ordering::Relaxed),
             active_connections: self.active_connections.load(Ordering::Relaxed),
+            upstream_chained_requests: self.upstream_chained_requests.load(Ordering::Relaxed),
+            upstream_bypassed_requests: self.upstream_bypassed_requests.load(Ordering::Relaxed),
+            upstream_errors: self.upstream_errors.load(Ordering::Relaxed),
             bytes_tx: self.bytes_tx.load(Ordering::Relaxed),
             bytes_rx: self.bytes_rx.load(Ordering::Relaxed),
         }
@@ -478,7 +510,7 @@ fn is_blocked_ipv6(v6: Ipv6Addr) -> bool {
         || is_documentation
 }
 
-fn normalize_host(raw: &str) -> Option<String> {
+pub(crate) fn normalize_host(raw: &str) -> Option<String> {
     let trimmed = raw
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
@@ -752,7 +784,7 @@ pub fn install_default_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
-fn install_ring_provider() -> Arc<CryptoProvider> {
+pub(crate) fn install_ring_provider() -> Arc<CryptoProvider> {
     install_default_crypto_provider();
     Arc::new(rustls::crypto::ring::default_provider())
 }
@@ -813,34 +845,136 @@ fn build_upstream_tls_config(
     Ok(Arc::new(config))
 }
 
-struct ProxyState {
+struct CompiledProxyRuntime {
+    generation: u64,
     policy: EgressProxyPolicy,
-    ca: EphemeralCa,
     upstream_tls: Arc<ClientConfig>,
+    upstream_proxy: Option<upstream::CompiledUpstreamProxy>,
+    active_conns: AtomicU64,
+}
+
+impl CompiledProxyRuntime {
+    fn compile(generation: u64, policy: EgressProxyPolicy) -> Result<Self, ProxyError> {
+        let upstream_tls = build_upstream_tls_config(policy.extra_upstream_ca_pem.as_deref())?;
+        let upstream_proxy = match policy.upstream_proxy.clone() {
+            Some(cfg) => Some(upstream::CompiledUpstreamProxy::compile(
+                cfg,
+                policy.extra_upstream_ca_pem.as_deref(),
+            )?),
+            None => None,
+        };
+        Ok(Self {
+            generation,
+            policy,
+            upstream_tls,
+            upstream_proxy,
+            active_conns: AtomicU64::new(0),
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct AuditRouteContext {
+    route_id: Option<String>,
+    proxy_host: Option<String>,
+    error: Option<String>,
+}
+
+impl AuditRouteContext {
+    fn from_upstream(compiled: &upstream::CompiledUpstreamProxy) -> Self {
+        Self {
+            route_id: compiled.route_id.clone(),
+            proxy_host: Some(compiled.anonymized_endpoint.clone()),
+            error: None,
+        }
+    }
+
+    fn with_error(mut self, message: impl Into<String>) -> Self {
+        self.error = Some(message.into());
+        self
+    }
+}
+
+struct ProxyState {
+    runtime: RwLock<Arc<CompiledProxyRuntime>>,
+    ca: EphemeralCa,
     stats: ProxyStats,
     audit: Option<AuditCallback>,
     fenced: AtomicBool,
     fence_tx: watch::Sender<u64>,
+    drain_tx: watch::Sender<u64>,
     active_drain: (Mutex<u64>, Condvar),
 }
 
 impl ProxyState {
-    fn new(
-        policy: EgressProxyPolicy,
-        ca: EphemeralCa,
-        upstream_tls: Arc<ClientConfig>,
-        audit: Option<AuditCallback>,
-    ) -> Self {
+    fn new(compiled: CompiledProxyRuntime, ca: EphemeralCa, audit: Option<AuditCallback>) -> Self {
         let (fence_tx, _fence_rx) = watch::channel(0_u64);
+        let (drain_tx, _drain_rx) = watch::channel(0_u64);
         Self {
-            policy,
+            runtime: RwLock::new(Arc::new(compiled)),
             ca,
-            upstream_tls,
             stats: ProxyStats::default(),
             audit,
             fenced: AtomicBool::new(false),
             fence_tx,
+            drain_tx,
             active_drain: (Mutex::new(0), Condvar::new()),
+        }
+    }
+
+    fn current_runtime(&self) -> Arc<CompiledProxyRuntime> {
+        Arc::clone(
+            &self
+                .runtime
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    fn update_policy(
+        &self,
+        policy: EgressProxyPolicy,
+        drain_active: bool,
+    ) -> Result<(), ProxyError> {
+        let mut compiled = CompiledProxyRuntime::compile(0, policy)?;
+        let old_runtime = {
+            let mut guard = self
+                .runtime
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            compiled.generation = guard.generation.saturating_add(1);
+            let old = std::mem::replace(&mut *guard, Arc::new(compiled));
+            if drain_active {
+                let _ = self.drain_tx.send_replace(old.generation);
+            }
+            old
+        };
+
+        if drain_active {
+            self.wait_for_runtime_drain(&old_runtime, FENCE_DRAIN_TIMEOUT);
+        }
+        Ok(())
+    }
+
+    fn wait_for_runtime_drain(&self, old_runtime: &CompiledProxyRuntime, timeout_budget: Duration) {
+        let mut count = self
+            .active_drain
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut remaining = timeout_budget;
+        while old_runtime.active_conns.load(Ordering::Acquire) > 0 && !remaining.is_zero() {
+            let started = std::time::Instant::now();
+            let (next, wait_res) = self
+                .active_drain
+                .1
+                .wait_timeout(count, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            count = next;
+            if wait_res.timed_out() {
+                break;
+            }
+            remaining = remaining.saturating_sub(started.elapsed());
         }
     }
 
@@ -852,18 +986,27 @@ impl ProxyState {
         self.fence_tx.subscribe()
     }
 
-    fn enter_active_connection(self: &Arc<Self>) -> ActiveConnectionGuard {
+    fn drain_receiver(&self) -> watch::Receiver<u64> {
+        self.drain_tx.subscribe()
+    }
+
+    fn enter_active_connection(
+        self: &Arc<Self>,
+        runtime: Arc<CompiledProxyRuntime>,
+    ) -> ActiveConnectionGuard {
         let mut count = self
             .active_drain
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *count = count.saturating_add(1);
+        runtime.active_conns.fetch_add(1, Ordering::AcqRel);
         self.stats
             .active_connections
             .store(*count, Ordering::Relaxed);
         ActiveConnectionGuard {
             state: Arc::clone(self),
+            runtime,
         }
     }
 
@@ -905,6 +1048,28 @@ impl ProxyState {
         secret_envs_injected: Vec<String>,
         cross_host_blocked: Vec<String>,
     ) {
+        self.emit_audit_with_route(
+            method,
+            host,
+            port,
+            decision,
+            secret_envs_injected,
+            cross_host_blocked,
+            AuditRouteContext::default(),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_audit_with_route(
+        &self,
+        method: &str,
+        host: &str,
+        port: u16,
+        decision: ProxyDecision,
+        secret_envs_injected: Vec<String>,
+        cross_host_blocked: Vec<String>,
+        route: AuditRouteContext,
+    ) {
         if let Some(callback) = &self.audit {
             callback(ProxyAuditEvent {
                 timestamp_unix_ms: unix_timestamp_ms(),
@@ -914,6 +1079,9 @@ impl ProxyState {
                 decision,
                 secret_envs_injected,
                 cross_host_blocked,
+                upstream_route_id: route.route_id,
+                upstream_proxy_host: route.proxy_host,
+                upstream_error: route.error,
             });
         }
     }
@@ -921,10 +1089,12 @@ impl ProxyState {
 
 struct ActiveConnectionGuard {
     state: Arc<ProxyState>,
+    runtime: Arc<CompiledProxyRuntime>,
 }
 
 impl Drop for ActiveConnectionGuard {
     fn drop(&mut self) {
+        let prev_rt = self.runtime.active_conns.fetch_sub(1, Ordering::AcqRel);
         let mut count = self
             .state
             .active_drain
@@ -936,7 +1106,7 @@ impl Drop for ActiveConnectionGuard {
             .stats
             .active_connections
             .store(*count, Ordering::Relaxed);
-        if *count == 0 {
+        if *count == 0 || prev_rt == 1 {
             self.state.active_drain.1.notify_all();
         }
     }
@@ -991,6 +1161,65 @@ impl ProxyServerHandle {
     #[must_use]
     pub fn stats(&self) -> ProxyStatsSnapshot {
         self.state.stats.snapshot()
+    }
+
+    /// Returns a clone of the currently active [`EgressProxyPolicy`].
+    #[must_use]
+    pub fn policy(&self) -> EgressProxyPolicy {
+        self.state.current_runtime().policy.clone()
+    }
+
+    /// Returns `(route_id, anonymized_endpoint)` when an upstream proxy is active.
+    #[must_use]
+    pub fn upstream_route_info(&self) -> Option<(Option<String>, String)> {
+        self.state
+            .current_runtime()
+            .upstream_proxy
+            .as_ref()
+            .map(|up| (up.route_id.clone(), up.anonymized_endpoint.clone()))
+    }
+
+    /// Atomically hot-reloads the sandbox's [`EgressProxyPolicy`] without restarting
+    /// the proxy listener or guest VM. New connections immediately observe the new
+    /// policy; existing tunnels remain open until they finish.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProxyError`] if the new policy fails TLS or upstream proxy validation.
+    pub fn update_policy(&self, policy: EgressProxyPolicy) -> Result<(), ProxyError> {
+        self.state.update_policy(policy, false)
+    }
+
+    /// Atomically hot-reloads [`EgressProxyPolicy`], optionally draining active
+    /// prior-generation tunnels within `FENCE_DRAIN_TIMEOUT` without rejecting new
+    /// connections or changing fence state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProxyError`] if the new policy fails TLS or upstream proxy validation.
+    pub fn update_policy_with_drain(
+        &self,
+        policy: EgressProxyPolicy,
+        drain_active: bool,
+    ) -> Result<(), ProxyError> {
+        self.state.update_policy(policy, drain_active)
+    }
+
+    /// Rotates or clears only the [`UpstreamProxyConfig`] slot on a running sandbox
+    /// (preserving allowlist/blocklist/secret bindings), optionally draining active
+    /// prior-generation tunnels within `FENCE_DRAIN_TIMEOUT`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProxyError`] if the new upstream proxy configuration is invalid.
+    pub fn update_upstream_proxy(
+        &self,
+        upstream_proxy: Option<UpstreamProxyConfig>,
+        drain_active: bool,
+    ) -> Result<(), ProxyError> {
+        let mut next = self.policy();
+        next.upstream_proxy = upstream_proxy;
+        self.state.update_policy(next, drain_active)
     }
 
     /// Returns `true` when egress is currently fenced (blocking new requests and
@@ -1056,12 +1285,12 @@ impl EgressProxyServer {
         audit: Option<AuditCallback>,
     ) -> Result<ProxyServerHandle, ProxyError> {
         let ca = EphemeralCa::generate()?;
-        let upstream_tls = build_upstream_tls_config(policy.extra_upstream_ca_pem.as_deref())?;
+        let compiled = CompiledProxyRuntime::compile(1, policy)?;
         let std_listener = std::net::TcpListener::bind(bind_addr)?;
         std_listener.set_nonblocking(true)?;
         let local_addr = std_listener.local_addr()?;
 
-        let state = Arc::new(ProxyState::new(policy, ca, upstream_tls, audit));
+        let state = Arc::new(ProxyState::new(compiled, ca, audit));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<(), ProxyError>>(1);
         let thread_state = Arc::clone(&state);
@@ -1129,7 +1358,7 @@ impl EgressProxyServer {
     ) -> Result<ProxyServerHandle, ProxyError> {
         let socket_path = socket_path.into();
         let ca = EphemeralCa::generate()?;
-        let upstream_tls = build_upstream_tls_config(policy.extra_upstream_ca_pem.as_deref())?;
+        let compiled = CompiledProxyRuntime::compile(1, policy)?;
 
         match std::fs::remove_file(&socket_path) {
             Ok(()) => {}
@@ -1139,7 +1368,7 @@ impl EgressProxyServer {
         let std_listener = std::os::unix::net::UnixListener::bind(&socket_path)?;
         std_listener.set_nonblocking(true)?;
 
-        let state = Arc::new(ProxyState::new(policy, ca, upstream_tls, audit));
+        let state = Arc::new(ProxyState::new(compiled, ca, audit));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<(), ProxyError>>(1);
         let thread_state = Arc::clone(&state);
@@ -1263,7 +1492,10 @@ where
     }
     let mut fence_rx = state.fence_receiver();
     let accepted_epoch = *fence_rx.borrow_and_update();
-    let active_guard = state.enter_active_connection();
+    let mut drain_rx = state.drain_receiver();
+    let conn_runtime = state.current_runtime();
+    let conn_generation = conn_runtime.generation;
+    let active_guard = state.enter_active_connection(Arc::clone(&conn_runtime));
     // Double-check after subscribing & registering the active guard so a concurrent
     // `fence()` between the first check and guard registration cannot escape.
     if state.is_fenced() || *fence_rx.borrow() != accepted_epoch {
@@ -1278,26 +1510,42 @@ where
         let _guard = active_guard;
         tokio::select! {
             biased;
-            () = wait_for_fence_or_shutdown(&mut fence_rx, &mut abort_shutdown, accepted_epoch) => {
-                // Immediately drop client + upstream streams on fence/shutdown.
+            () = wait_for_fence_drain_or_shutdown(
+                &mut fence_rx,
+                &mut drain_rx,
+                &mut abort_shutdown,
+                accepted_epoch,
+                conn_generation,
+            ) => {
+                // Immediately drop client + upstream streams on fence/drain/shutdown.
             }
-            () = handle_client_connection(stream, state, shutdown_rx) => {}
+            () = handle_client_connection(stream, state, conn_runtime, shutdown_rx) => {}
         }
     });
 }
 
-async fn wait_for_fence_or_shutdown(
+async fn wait_for_fence_drain_or_shutdown(
     fence_rx: &mut watch::Receiver<u64>,
+    drain_rx: &mut watch::Receiver<u64>,
     shutdown_rx: &mut watch::Receiver<bool>,
     accepted_epoch: u64,
+    conn_generation: u64,
 ) {
     loop {
-        if *fence_rx.borrow() != accepted_epoch || *shutdown_rx.borrow() {
+        if *fence_rx.borrow() != accepted_epoch
+            || *drain_rx.borrow() >= conn_generation
+            || *shutdown_rx.borrow()
+        {
             return;
         }
         tokio::select! {
             changed = fence_rx.changed() => {
                 if changed.is_err() || *fence_rx.borrow() != accepted_epoch {
+                    return;
+                }
+            }
+            changed = drain_rx.changed() => {
+                if changed.is_err() || *drain_rx.borrow() >= conn_generation {
                     return;
                 }
             }
@@ -1390,15 +1638,24 @@ struct ParsedHttpHead {
     headers: Vec<(String, Vec<u8>)>,
 }
 
+enum TargetRoute {
+    Direct {
+        addrs: Vec<SocketAddr>,
+        bypassed_upstream: bool,
+    },
+    UpstreamProxy,
+}
+
 async fn handle_client_connection<S>(
     mut client: S,
     state: Arc<ProxyState>,
+    runtime: Arc<CompiledProxyRuntime>,
     shutdown_rx: watch::Receiver<bool>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut buf = BytesMut::with_capacity(4096);
-    let head = match read_http_head(&mut client, &mut buf, state.policy.io_timeout).await {
+    let head = match read_http_head(&mut client, &mut buf, runtime.policy.io_timeout).await {
         Ok(Some(head)) => head,
         Ok(None) => return,
         Err(err) => {
@@ -1417,9 +1674,9 @@ async fn handle_client_connection<S>(
     state.stats.requests_total.fetch_add(1, Ordering::Relaxed);
 
     if head.method.eq_ignore_ascii_case("CONNECT") {
-        handle_connect_request(client, buf, head, state, shutdown_rx).await;
+        handle_connect_request(client, buf, head, state, runtime, shutdown_rx).await;
     } else {
-        handle_plain_http_request(client, buf, head, state, shutdown_rx).await;
+        handle_plain_http_request(client, buf, head, state, runtime, shutdown_rx).await;
     }
 }
 
@@ -1428,6 +1685,7 @@ async fn handle_connect_request<S>(
     buf: BytesMut,
     head: ParsedHttpHead,
     state: Arc<ProxyState>,
+    runtime: Arc<CompiledProxyRuntime>,
     shutdown_rx: watch::Receiver<bool>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1444,32 +1702,63 @@ async fn handle_connect_request<S>(
         return;
     };
 
-    let Some(addrs) = authorize_and_resolve(&mut client, "CONNECT", &host, port, &state).await
+    let Some(route) =
+        authorize_and_route(&mut client, "CONNECT", &host, port, &state, &runtime).await
     else {
         return;
     };
 
-    if state.policy.requires_mitm(&host) {
-        handle_mitm_connect(client, buf, &host, port, &addrs, state, shutdown_rx).await;
+    if runtime.policy.requires_mitm(&host) {
+        handle_mitm_connect(client, buf, &host, port, route, state, runtime, shutdown_rx).await;
     } else {
-        handle_passthrough_connect(client, buf, &host, port, &addrs, state, shutdown_rx).await;
+        handle_passthrough_connect(client, buf, &host, port, route, state, runtime, shutdown_rx)
+            .await;
     }
 }
 
-async fn authorize_and_resolve<W>(
+async fn reject_blocked_ip<W>(
     client: &mut W,
     method: &str,
     host: &str,
     port: u16,
     state: &ProxyState,
-) -> Option<Vec<SocketAddr>>
+) where
+    W: AsyncWrite + Unpin,
+{
+    state.stats.blocked_ip.fetch_add(1, Ordering::Relaxed);
+    state.emit_audit(
+        method,
+        host,
+        port,
+        ProxyDecision::BlockedIp,
+        Vec::new(),
+        Vec::new(),
+    );
+    let _ = write_json_error(
+        client,
+        403,
+        "Forbidden",
+        "blocked_ip",
+        "destination IP is blocked by SSRF policy",
+    )
+    .await;
+}
+
+async fn authorize_and_route<W>(
+    client: &mut W,
+    method: &str,
+    host: &str,
+    port: u16,
+    state: &ProxyState,
+    runtime: &CompiledProxyRuntime,
+) -> Option<TargetRoute>
 where
     W: AsyncWrite + Unpin,
 {
     if reject_if_fenced(client, method, host, port, state).await {
         return None;
     }
-    if !state.policy.is_host_allowed(host) {
+    if !runtime.policy.is_host_allowed(host) {
         state.stats.blocked_host.fetch_add(1, Ordering::Relaxed);
         state.emit_audit(
             method,
@@ -1490,36 +1779,55 @@ where
         return None;
     }
 
-    match resolve_and_validate_host(host, port, &state.policy).await {
-        Ok(addrs) => Some(addrs),
+    if let Some(compiled) = &runtime.upstream_proxy
+        && !compiled.should_bypass(host)
+    {
+        // Layer 1 target SSRF check BEFORE touching the upstream proxy.
+        // Delegates precedence to `mabox_core::fsm::policy::evaluate_upstream_route_decision`
+        // without leaking target DNS locally when chaining through `socks5h://` or forward proxies.
+        let target_kind = upstream::classify_target_host_pre_upstream(host, &runtime.policy);
+        let verdict = mabox_core::fsm::policy::evaluate_upstream_route_decision(
+            mabox_core::fsm::policy::UpstreamRouteInput {
+                target: mabox_core::fsm::policy::EgressPolicyInput {
+                    egress_fenced: false,
+                    host_kind: target_kind,
+                    allow_private_ips: runtime.policy.allow_private_ips,
+                    default_allow: true,
+                    matched_blocklist: false,
+                    matched_allowlist: true,
+                },
+                selection: mabox_core::fsm::policy::UpstreamProxySelection::Chained,
+                upstream_host_kind: mabox_core::fsm::policy::EgressHostKind::Public,
+                private_upstream_access: mabox_core::fsm::policy::PrivateUpstreamAccess::Denied,
+            },
+        );
+        if verdict != mabox_core::fsm::policy::UpstreamRouteVerdict::ChainUpstream {
+            reject_blocked_ip(client, method, host, port, state).await;
+            return None;
+        }
+        return Some(TargetRoute::UpstreamProxy);
+    }
+
+    let bypassed_upstream = runtime.upstream_proxy.is_some();
+    match resolve_and_validate_host(host, port, &runtime.policy).await {
+        Ok(addrs) => Some(TargetRoute::Direct {
+            addrs,
+            bypassed_upstream,
+        }),
         Err(ResolveError::BlockedIp) => {
-            state.stats.blocked_ip.fetch_add(1, Ordering::Relaxed);
-            state.emit_audit(
-                method,
-                host,
-                port,
-                ProxyDecision::BlockedIp,
-                Vec::new(),
-                Vec::new(),
-            );
-            let _ = write_json_error(
-                client,
-                403,
-                "Forbidden",
-                "blocked_ip",
-                "destination IP is blocked by SSRF policy",
-            )
-            .await;
+            reject_blocked_ip(client, method, host, port, state).await;
             None
         }
         Err(ResolveError::Upstream(message)) => {
-            state.emit_audit(
+            state.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
+            state.emit_audit_with_route(
                 method,
                 host,
                 port,
                 ProxyDecision::UpstreamError,
                 Vec::new(),
                 Vec::new(),
+                AuditRouteContext::default().with_error(message.clone()),
             );
             let _ = write_json_error(client, 502, "Bad Gateway", "upstream_error", &message).await;
             None
@@ -1527,42 +1835,146 @@ where
     }
 }
 
+struct OpenedUpstreamStream {
+    stream: PrefixedStream<upstream::UpstreamTransport>,
+    route_ctx: AuditRouteContext,
+    chained: bool,
+    bypassed: bool,
+}
+
+async fn open_tunnel_stream<W>(
+    client: &mut W,
+    method: &str,
+    host: &str,
+    port: u16,
+    route: &TargetRoute,
+    state: &ProxyState,
+    runtime: &CompiledProxyRuntime,
+) -> Option<OpenedUpstreamStream>
+where
+    W: AsyncWrite + Unpin,
+{
+    if reject_if_fenced(client, method, host, port, state).await {
+        return None;
+    }
+
+    match route {
+        TargetRoute::Direct {
+            addrs,
+            bypassed_upstream,
+        } => match connect_validated_addrs(addrs, runtime.policy.connect_timeout).await {
+            Ok(stream) => Some(OpenedUpstreamStream {
+                stream: PrefixedStream {
+                    prefix: BytesMut::new(),
+                    inner: upstream::UpstreamTransport::Tcp(stream),
+                },
+                route_ctx: AuditRouteContext::default(),
+                chained: false,
+                bypassed: *bypassed_upstream,
+            }),
+            Err(err) => {
+                state.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
+                let msg = err.to_string();
+                state.emit_audit_with_route(
+                    method,
+                    host,
+                    port,
+                    ProxyDecision::UpstreamError,
+                    Vec::new(),
+                    Vec::new(),
+                    AuditRouteContext::default().with_error(msg.clone()),
+                );
+                let _ =
+                    write_json_error(client, 502, "Bad Gateway", "upstream_connect_failed", &msg)
+                        .await;
+                None
+            }
+        },
+        TargetRoute::UpstreamProxy => {
+            let Some(compiled) = runtime.upstream_proxy.as_ref() else {
+                state.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
+                let _ = write_json_error(
+                    client,
+                    502,
+                    "Bad Gateway",
+                    "upstream_proxy_missing",
+                    "upstream proxy route selected but not configured",
+                )
+                .await;
+                return None;
+            };
+            let route_ctx = AuditRouteContext::from_upstream(compiled);
+            match upstream::establish_upstream_tunnel(compiled, host, port, &runtime.policy).await {
+                Ok(stream) => Some(OpenedUpstreamStream {
+                    stream,
+                    route_ctx,
+                    chained: true,
+                    bypassed: false,
+                }),
+                Err(upstream::UpstreamDialError::BlockedIp(msg)) => {
+                    state.stats.blocked_ip.fetch_add(1, Ordering::Relaxed);
+                    state.emit_audit_with_route(
+                        method,
+                        host,
+                        port,
+                        ProxyDecision::BlockedIp,
+                        Vec::new(),
+                        Vec::new(),
+                        route_ctx.with_error(msg.clone()),
+                    );
+                    let _ = write_json_error(
+                        client,
+                        403,
+                        "Forbidden",
+                        "blocked_upstream_proxy_ip",
+                        &msg,
+                    )
+                    .await;
+                    None
+                }
+                Err(upstream::UpstreamDialError::Upstream(msg)) => {
+                    state.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
+                    state.emit_audit_with_route(
+                        method,
+                        host,
+                        port,
+                        ProxyDecision::UpstreamError,
+                        Vec::new(),
+                        Vec::new(),
+                        route_ctx.with_error(msg.clone()),
+                    );
+                    let _ =
+                        write_json_error(client, 502, "Bad Gateway", "upstream_proxy_failed", &msg)
+                            .await;
+                    None
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_passthrough_connect<S>(
     mut client: S,
     leftover: BytesMut,
     host: &str,
     port: u16,
-    addrs: &[SocketAddr],
+    route: TargetRoute,
     state: Arc<ProxyState>,
+    runtime: Arc<CompiledProxyRuntime>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let Some(mut opened) =
+        open_tunnel_stream(&mut client, "CONNECT", host, port, &route, &state, &runtime).await
+    else {
+        return;
+    };
+
     if reject_if_fenced(&mut client, "CONNECT", host, port, &state).await {
         return;
     }
-    let mut upstream = match connect_validated_addrs(addrs, state.policy.connect_timeout).await {
-        Ok(stream) => stream,
-        Err(err) => {
-            state.emit_audit(
-                "CONNECT",
-                host,
-                port,
-                ProxyDecision::UpstreamError,
-                Vec::new(),
-                Vec::new(),
-            );
-            let _ = write_json_error(
-                &mut client,
-                502,
-                "Bad Gateway",
-                "upstream_connect_failed",
-                &err.to_string(),
-            )
-            .await;
-            return;
-        }
-    };
 
     if client
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -1574,17 +1986,29 @@ async fn handle_passthrough_connect<S>(
     }
 
     state.stats.allowed_tunnel.fetch_add(1, Ordering::Relaxed);
-    state.emit_audit(
+    if opened.chained {
+        state
+            .stats
+            .upstream_chained_requests
+            .fetch_add(1, Ordering::Relaxed);
+    } else if opened.bypassed {
+        state
+            .stats
+            .upstream_bypassed_requests
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    state.emit_audit_with_route(
         "CONNECT",
         host,
         port,
         ProxyDecision::AllowedTunnel,
         Vec::new(),
         Vec::new(),
+        opened.route_ctx,
     );
 
     if !leftover.is_empty() {
-        if upstream.write_all(&leftover).await.is_err() {
+        if opened.stream.write_all(&leftover).await.is_err() {
             return;
         }
         state
@@ -1598,7 +2022,7 @@ async fn handle_passthrough_connect<S>(
             let _ = changed;
             return;
         }
-        result = tokio::io::copy_bidirectional(&mut client, &mut upstream) => result,
+        result = tokio::io::copy_bidirectional(&mut client, &mut opened.stream) => result,
     };
 
     if let Ok((tx, rx)) = copy_result {
@@ -1607,9 +2031,9 @@ async fn handle_passthrough_connect<S>(
     }
 }
 
-struct PrefixedStream<S> {
-    prefix: BytesMut,
-    inner: S,
+pub(crate) struct PrefixedStream<S> {
+    pub(crate) prefix: BytesMut,
+    pub(crate) inner: S,
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
@@ -1653,14 +2077,15 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
     }
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn handle_mitm_connect<S>(
     mut client: S,
     leftover: BytesMut,
     host: &str,
     port: u16,
-    addrs: &[SocketAddr],
+    route: TargetRoute,
     state: Arc<ProxyState>,
+    runtime: Arc<CompiledProxyRuntime>,
     shutdown_rx: watch::Receiver<bool>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1668,13 +2093,15 @@ async fn handle_mitm_connect<S>(
     let server_config = match state.ca.server_config_for_host(host) {
         Ok(cfg) => cfg,
         Err(err) => {
-            state.emit_audit(
+            state.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
+            state.emit_audit_with_route(
                 "CONNECT",
                 host,
                 port,
                 ProxyDecision::UpstreamError,
                 Vec::new(),
                 Vec::new(),
+                AuditRouteContext::default().with_error(err.to_string()),
             );
             let _ = write_json_error(
                 &mut client,
@@ -1702,13 +2129,14 @@ async fn handle_mitm_connect<S>(
         prefix: leftover,
         inner: client,
     };
-    let Ok(Ok(mut tls_client)) = timeout(state.policy.io_timeout, acceptor.accept(prefixed)).await
+    let Ok(Ok(mut tls_client)) =
+        timeout(runtime.policy.io_timeout, acceptor.accept(prefixed)).await
     else {
         return;
     };
 
     let Some((inner_head, body)) =
-        read_full_inner_request(&mut tls_client, state.policy.io_timeout).await
+        read_full_inner_request(&mut tls_client, runtime.policy.io_timeout).await
     else {
         let _ = tls_client.shutdown().await;
         return;
@@ -1737,6 +2165,7 @@ async fn handle_mitm_connect<S>(
         &inner_head.headers,
         &body,
         &state,
+        &runtime.policy,
         true,
     )
     .await
@@ -1745,13 +2174,14 @@ async fn handle_mitm_connect<S>(
         return;
     };
 
-    let Some(upstream_tls) = connect_upstream_tls(
+    let Some((upstream_tls, route_ctx, chained, bypassed)) = connect_upstream_tls(
         &mut tls_client,
         &inner_head.method,
         host,
         port,
-        addrs,
+        &route,
         &state,
+        &runtime,
     )
     .await
     else {
@@ -1767,8 +2197,14 @@ async fn handle_mitm_connect<S>(
         port,
         443,
         &rewritten,
+        None,
+        &[],
         ProxyDecision::AllowedMitm,
+        route_ctx,
+        chained,
+        bypassed,
         &state,
+        &runtime.policy,
         shutdown_rx,
     )
     .await;
@@ -1820,12 +2256,13 @@ async fn evaluate_rewrite_or_respond<W>(
     headers: &[(String, Vec<u8>)],
     body: &[u8],
     state: &ProxyState,
+    policy: &EgressProxyPolicy,
     is_tls: bool,
 ) -> Option<RewrittenRequest>
 where
     W: AsyncWrite + Unpin,
 {
-    match inspect_and_rewrite_request(host, target, headers, body, &state.policy, is_tls) {
+    match inspect_and_rewrite_request(host, target, headers, body, policy, is_tls) {
         RewriteOutcome::Allowed(rewritten) => Some(rewritten),
         RewriteOutcome::BlockedCrossHostExfil(blocked_envs) => {
             state
@@ -1883,65 +2320,37 @@ where
     }
 }
 
-async fn connect_upstream_tcp<W>(
-    client: &mut W,
-    method: &str,
-    host: &str,
-    port: u16,
-    addrs: &[SocketAddr],
-    state: &ProxyState,
-) -> Option<TcpStream>
-where
-    W: AsyncWrite + Unpin,
-{
-    if reject_if_fenced(client, method, host, port, state).await {
-        return None;
-    }
-    match connect_validated_addrs(addrs, state.policy.connect_timeout).await {
-        Ok(stream) => Some(stream),
-        Err(err) => {
-            state.emit_audit(
-                method,
-                host,
-                port,
-                ProxyDecision::UpstreamError,
-                Vec::new(),
-                Vec::new(),
-            );
-            let _ = write_json_error(
-                client,
-                502,
-                "Bad Gateway",
-                "upstream_connect_failed",
-                &err.to_string(),
-            )
-            .await;
-            None
-        }
-    }
-}
-
 async fn connect_upstream_tls<W>(
     client: &mut W,
     method: &str,
     host: &str,
     port: u16,
-    addrs: &[SocketAddr],
+    route: &TargetRoute,
     state: &ProxyState,
-) -> Option<tokio_rustls::client::TlsStream<TcpStream>>
+    runtime: &CompiledProxyRuntime,
+) -> Option<(
+    tokio_rustls::client::TlsStream<PrefixedStream<upstream::UpstreamTransport>>,
+    AuditRouteContext,
+    bool,
+    bool,
+)>
 where
     W: AsyncWrite + Unpin,
 {
-    let upstream_tcp = connect_upstream_tcp(client, method, host, port, addrs, state).await?;
+    let opened = open_tunnel_stream(client, method, host, port, route, state, runtime).await?;
 
     let Ok(server_name) = ServerName::try_from(host.to_owned()) else {
-        state.emit_audit(
+        state.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
+        state.emit_audit_with_route(
             method,
             host,
             port,
             ProxyDecision::UpstreamError,
             Vec::new(),
             Vec::new(),
+            opened
+                .route_ctx
+                .with_error("failed to build TLS server name for upstream host"),
         );
         let _ = write_json_error(
             client,
@@ -1954,41 +2363,41 @@ where
         return None;
     };
 
-    let connector = TlsConnector::from(Arc::clone(&state.upstream_tls));
+    let connector = TlsConnector::from(Arc::clone(&runtime.upstream_tls));
     match timeout(
-        state.policy.connect_timeout,
-        connector.connect(server_name, upstream_tcp),
+        runtime.policy.connect_timeout,
+        connector.connect(server_name, opened.stream),
     )
     .await
     {
-        Ok(Ok(stream)) => Some(stream),
+        Ok(Ok(stream)) => Some((stream, opened.route_ctx, opened.chained, opened.bypassed)),
         Ok(Err(err)) => {
-            state.emit_audit(
+            state.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
+            let msg = err.to_string();
+            state.emit_audit_with_route(
                 method,
                 host,
                 port,
                 ProxyDecision::UpstreamError,
                 Vec::new(),
                 Vec::new(),
+                opened.route_ctx.with_error(msg.clone()),
             );
-            let _ = write_json_error(
-                client,
-                502,
-                "Bad Gateway",
-                "upstream_tls_failed",
-                &err.to_string(),
-            )
-            .await;
+            let _ = write_json_error(client, 502, "Bad Gateway", "upstream_tls_failed", &msg).await;
             None
         }
         Err(_) => {
-            state.emit_audit(
+            state.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
+            state.emit_audit_with_route(
                 method,
                 host,
                 port,
                 ProxyDecision::UpstreamError,
                 Vec::new(),
                 Vec::new(),
+                opened
+                    .route_ctx
+                    .with_error("upstream TLS handshake timed out"),
             );
             let _ = write_json_error(
                 client,
@@ -2012,42 +2421,51 @@ async fn forward_rewritten_request<C, U>(
     port: u16,
     default_port: u16,
     rewritten: &RewrittenRequest,
+    target_override: Option<&[u8]>,
+    extra_proxy_headers: &[(String, String)],
     decision: ProxyDecision,
+    route_ctx: AuditRouteContext,
+    chained: bool,
+    bypassed: bool,
     state: &ProxyState,
+    policy: &EgressProxyPolicy,
     mut shutdown_rx: watch::Receiver<bool>,
 ) where
     C: AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
 {
+    let wire_target = target_override.unwrap_or(&rewritten.target);
     let wire_request = serialize_http11_request(
         method,
-        &rewritten.target,
+        wire_target,
         &rewritten.headers,
+        extra_proxy_headers,
         &rewritten.body,
         host,
         port,
         default_port,
         rewritten.had_body_framing,
+        target_override.is_some(),
     );
 
     if reject_if_fenced(client, method, host, port, state).await {
         return;
     }
 
-    if timeout(state.policy.io_timeout, upstream.write_all(&wire_request))
+    if timeout(policy.io_timeout, upstream.write_all(&wire_request))
         .await
         .is_err()
-        || timeout(state.policy.io_timeout, upstream.flush())
-            .await
-            .is_err()
+        || timeout(policy.io_timeout, upstream.flush()).await.is_err()
     {
-        state.emit_audit(
+        state.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
+        state.emit_audit_with_route(
             method,
             host,
             port,
             ProxyDecision::UpstreamError,
             Vec::new(),
             Vec::new(),
+            route_ctx.with_error("failed to send request to upstream"),
         );
         let _ = write_json_error(
             client,
@@ -2073,19 +2491,31 @@ async fn forward_rewritten_request<C, U>(
         }
         _ => {}
     }
+    if chained {
+        state
+            .stats
+            .upstream_chained_requests
+            .fetch_add(1, Ordering::Relaxed);
+    } else if bypassed {
+        state
+            .stats
+            .upstream_bypassed_requests
+            .fetch_add(1, Ordering::Relaxed);
+    }
     if !rewritten.injected_envs.is_empty() {
         state
             .stats
             .secrets_injected
             .fetch_add(rewritten.injected_envs.len() as u64, Ordering::Relaxed);
     }
-    state.emit_audit(
+    state.emit_audit_with_route(
         method,
         host,
         port,
         decision,
         rewritten.injected_envs.clone(),
         Vec::new(),
+        route_ctx,
     );
 
     let copy_result = tokio::select! {
@@ -2101,11 +2531,13 @@ async fn forward_rewritten_request<C, U>(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn handle_plain_http_request<S>(
     mut client: S,
     mut buf: BytesMut,
     head: ParsedHttpHead,
     state: Arc<ProxyState>,
+    runtime: Arc<CompiledProxyRuntime>,
     shutdown_rx: watch::Receiver<bool>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -2134,7 +2566,8 @@ async fn handle_plain_http_request<S>(
         return;
     }
 
-    let Some(addrs) = authorize_and_resolve(&mut client, &head.method, &host, port, &state).await
+    let Some(route) =
+        authorize_and_route(&mut client, &head.method, &host, port, &state, &runtime).await
     else {
         return;
     };
@@ -2143,7 +2576,7 @@ async fn handle_plain_http_request<S>(
         &mut client,
         &mut buf,
         &head.headers,
-        state.policy.io_timeout,
+        runtime.policy.io_timeout,
     )
     .await
     {
@@ -2170,6 +2603,7 @@ async fn handle_plain_http_request<S>(
         &head.headers,
         &body,
         &state,
+        &runtime.policy,
         false,
     )
     .await
@@ -2177,25 +2611,148 @@ async fn handle_plain_http_request<S>(
         return;
     };
 
-    let Some(upstream) =
-        connect_upstream_tcp(&mut client, &head.method, &host, port, &addrs, &state).await
-    else {
-        return;
-    };
-
-    forward_rewritten_request(
-        &mut client,
-        upstream,
-        &head.method,
-        &host,
-        port,
-        80,
-        &rewritten,
-        ProxyDecision::AllowedHttp,
-        &state,
-        shutdown_rx,
-    )
-    .await;
+    match &route {
+        TargetRoute::UpstreamProxy
+            if matches!(
+                runtime.upstream_proxy.as_ref().map(|u| u.endpoint.scheme),
+                Some(UpstreamProxyScheme::Http | UpstreamProxyScheme::Https)
+            ) =>
+        {
+            if reject_if_fenced(&mut client, &head.method, &host, port, &state).await {
+                return;
+            }
+            let Some(compiled) = runtime.upstream_proxy.as_ref() else {
+                return;
+            };
+            let route_ctx = AuditRouteContext::from_upstream(compiled);
+            let proxy_headers = match compiled.config.render_http_proxy_headers() {
+                Ok(hdrs) => hdrs,
+                Err(err) => {
+                    state.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
+                    let msg = err.to_string();
+                    state.emit_audit_with_route(
+                        &head.method,
+                        &host,
+                        port,
+                        ProxyDecision::UpstreamError,
+                        Vec::new(),
+                        Vec::new(),
+                        route_ctx.with_error(msg.clone()),
+                    );
+                    let _ = write_json_error(
+                        &mut client,
+                        502,
+                        "Bad Gateway",
+                        "upstream_proxy_config_error",
+                        &msg,
+                    )
+                    .await;
+                    return;
+                }
+            };
+            let transport =
+                match upstream::connect_to_upstream_proxy(compiled, &runtime.policy).await {
+                    Ok(stream) => stream,
+                    Err(upstream::UpstreamDialError::BlockedIp(msg)) => {
+                        state.stats.blocked_ip.fetch_add(1, Ordering::Relaxed);
+                        state.emit_audit_with_route(
+                            &head.method,
+                            &host,
+                            port,
+                            ProxyDecision::BlockedIp,
+                            Vec::new(),
+                            Vec::new(),
+                            route_ctx.with_error(msg.clone()),
+                        );
+                        let _ = write_json_error(
+                            &mut client,
+                            403,
+                            "Forbidden",
+                            "blocked_upstream_proxy_ip",
+                            &msg,
+                        )
+                        .await;
+                        return;
+                    }
+                    Err(upstream::UpstreamDialError::Upstream(msg)) => {
+                        state.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
+                        state.emit_audit_with_route(
+                            &head.method,
+                            &host,
+                            port,
+                            ProxyDecision::UpstreamError,
+                            Vec::new(),
+                            Vec::new(),
+                            route_ctx.with_error(msg.clone()),
+                        );
+                        let _ = write_json_error(
+                            &mut client,
+                            502,
+                            "Bad Gateway",
+                            "upstream_proxy_failed",
+                            &msg,
+                        )
+                        .await;
+                        return;
+                    }
+                };
+            let absolute_target =
+                upstream::format_absolute_http_target(&host, port, &rewritten.target);
+            forward_rewritten_request(
+                &mut client,
+                transport,
+                &head.method,
+                &host,
+                port,
+                80,
+                &rewritten,
+                Some(&absolute_target),
+                &proxy_headers,
+                ProxyDecision::AllowedHttp,
+                route_ctx,
+                true,
+                false,
+                &state,
+                &runtime.policy,
+                shutdown_rx,
+            )
+            .await;
+        }
+        _ => {
+            let Some(opened) = open_tunnel_stream(
+                &mut client,
+                &head.method,
+                &host,
+                port,
+                &route,
+                &state,
+                &runtime,
+            )
+            .await
+            else {
+                return;
+            };
+            forward_rewritten_request(
+                &mut client,
+                opened.stream,
+                &head.method,
+                &host,
+                port,
+                80,
+                &rewritten,
+                None,
+                &[],
+                ProxyDecision::AllowedHttp,
+                opened.route_ctx,
+                opened.chained,
+                opened.bypassed,
+                &state,
+                &runtime.policy,
+                shutdown_rx,
+            )
+            .await;
+        }
+    }
     let _ = client.flush().await;
     let _ = client.shutdown().await;
 }
@@ -2239,15 +2796,20 @@ async fn resolve_and_validate_host(
     port: u16,
     policy: &EgressProxyPolicy,
 ) -> Result<Vec<SocketAddr>, ResolveError> {
+    let ip_blocked = |ip: IpAddr| {
+        upstream::is_link_local_or_metadata_ip(ip)
+            || (!policy.allow_private_ips && is_blocked_ip(ip))
+    };
+
     if let Some(ip) = policy.lookup_dns_override(host) {
-        if !policy.allow_private_ips && is_blocked_ip(ip) {
+        if ip_blocked(ip) {
             return Err(ResolveError::BlockedIp);
         }
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
 
     if let Ok(ip) = host.parse::<IpAddr>() {
-        if !policy.allow_private_ips && is_blocked_ip(ip) {
+        if ip_blocked(ip) {
             return Err(ResolveError::BlockedIp);
         }
         return Ok(vec![SocketAddr::new(ip, port)]);
@@ -2267,14 +2829,14 @@ async fn resolve_and_validate_host(
         )));
     }
 
-    if !policy.allow_private_ips && addrs.iter().any(|addr| is_blocked_ip(addr.ip())) {
+    if addrs.iter().any(|addr| ip_blocked(addr.ip())) {
         return Err(ResolveError::BlockedIp);
     }
 
     Ok(addrs)
 }
 
-async fn connect_validated_addrs(
+pub(crate) async fn connect_validated_addrs(
     addrs: &[SocketAddr],
     connect_timeout: Duration,
 ) -> Result<TcpStream, ProxyError> {
@@ -2549,7 +3111,10 @@ where
     }
 }
 
-fn parse_host_port(authority: &str, default_port: u16) -> Result<(String, u16), ProxyError> {
+pub(crate) fn parse_host_port(
+    authority: &str,
+    default_port: u16,
+) -> Result<(String, u16), ProxyError> {
     if authority.is_empty()
         || authority.bytes().any(|b| {
             b.is_ascii_whitespace()
@@ -2795,11 +3360,13 @@ fn serialize_http11_request(
     method: &str,
     target: &[u8],
     headers: &[(String, Vec<u8>)],
+    extra_proxy_headers: &[(String, String)],
     body: &[u8],
     host: &str,
     port: u16,
     default_port: u16,
     had_body_framing: bool,
+    via_http_upstream_proxy: bool,
 ) -> Vec<u8> {
     let extra_hop_by_hop = collect_connection_header_tokens(headers);
     let mut has_host = false;
@@ -2814,6 +3381,9 @@ fn serialize_http11_request(
         if is_hop_by_hop_header(name, &extra_hop_by_hop)
             || name.eq_ignore_ascii_case("content-length")
             || name.eq_ignore_ascii_case("transfer-encoding")
+            || extra_proxy_headers
+                .iter()
+                .any(|(proxy_hdr, _)| name.eq_ignore_ascii_case(proxy_hdr))
         {
             continue;
         }
@@ -2833,6 +3403,16 @@ fn serialize_http11_request(
         out.extend_from_slice(b"\r\n");
     }
 
+    for (name, value) in extra_proxy_headers {
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(value.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+
+    if via_http_upstream_proxy {
+        out.extend_from_slice(b"Proxy-Connection: close\r\n");
+    }
     out.extend_from_slice(b"Connection: close\r\n");
     if had_body_framing || !body.is_empty() {
         out.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
@@ -2842,7 +3422,7 @@ fn serialize_http11_request(
     out
 }
 
-fn format_host_header(host: &str, port: u16, default_port: u16) -> String {
+pub(crate) fn format_host_header(host: &str, port: u16, default_port: u16) -> String {
     let formatted_host = if host.contains(':') {
         format!("[{host}]")
     } else {

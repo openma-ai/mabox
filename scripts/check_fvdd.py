@@ -322,6 +322,8 @@ def check_production_delegation(errors: list[str]) -> int:
         ("crates/mabox-storage/src/peer.rs", "rank_cache_nodes_hrw"),
         ("crates/mabox-control/src/exchanges.rs", "evaluate_exchange_writer_fence"),
         ("crates/mabox-proxy/src/lib.rs", "mabox_core::fsm::policy::"),
+        ("crates/mabox-proxy/src/lib.rs", "evaluate_upstream_route_decision"),
+        ("crates/mabox-proxy/src/upstream.rs", "evaluate_upstream_route_decision"),
         ("crates/mabox-proxy/src/ingress_tunnel.rs", "EdgeStreamOpenFsm::step"),
         ("crates/mabox-proxy/src/ingress_tunnel.rs", "evaluate_tunnel_stream_open"),
         ("crates/mabox-proxy/src/ingress_tunnel.rs", "MuxStreamFlowState"),
@@ -352,6 +354,7 @@ def check_production_delegation(errors: list[str]) -> int:
         ("crates/mabox-ublk/src/linux_ublk.rs", "UblkDeviceLifecycle"),
         ("crates/mabox-uffd/src/lib.rs", "UffdFaultFsm::step"),
         ("crates/mabox-uffd/src/lib.rs", "evaluate_partial_op_pages"),
+        ("crates/mabox-uffd/src/lib.rs", "evaluate_uffd_replay_schedule"),
         ("crates/mabox-workspace/src/patch.rs", "PatchHunkFsm::transition"),
         ("crates/mabox-workspace/src/engine.rs", "resolve_worktree_rollback_target"),
         ("crates/mabox-workspace/src/engine.rs", "evaluate_merge_apply_outcome"),
@@ -396,6 +399,10 @@ def check_production_delegation(errors: list[str]) -> int:
         ("crates/mabox-dcs/src/coordinator.rs", "DcsTakeoverFsm::transition"),
         ("crates/mabox-dcs/src/coordinator.rs", "evaluate_standby_takeover"),
         ("crates/mabox-dcs/src/coordinator.rs", "compute_local_lease_deadline_ms"),
+        ("crates/mabox-control/src/lib.rs", "evaluate_anti_affinity_candidate"),
+        ("crates/mabox-control/src/lsm_store.rs", "evaluate_anti_affinity_candidate"),
+        ("crates/mabox-control/src/normalized_ops.rs", "evaluate_anti_affinity_candidate"),
+        ("crates/mabox-control/src/postgres_ha.rs", "PgPromotionFsm::transition"),
     )
     for rel_path, token in expected_refs:
         full = ROOT / rel_path

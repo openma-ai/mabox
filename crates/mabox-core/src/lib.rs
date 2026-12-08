@@ -6,6 +6,7 @@ pub mod isolation;
 pub mod stdio;
 
 pub use cache::{SharedNvmeCacheBudget, hrw_chunk_score, hrw_score, rank_cache_nodes_hrw};
+pub use fsm::postgres_ha::{AntiAffinityEnforcement, AntiAffinityPolicy, TopologyDomain};
 pub use fsm::tunnel::{
     ConnectionParkingConfig, ConnectionParkingMode, DEFAULT_IDLE_PARK_TIMEOUT_MS,
     DEFAULT_MAX_WAKE_BUFFER_BYTES, DEFAULT_RESUME_SESSION_HEADER, MAX_ALLOWED_WAKE_BUFFER_BYTES,

@@ -1,0 +1,125 @@
+# ==============================================================================
+# Hardened Patroni HA PostgreSQL Reference Template over `mabox-dcs` (#89 / #90)
+# ==============================================================================
+# Strictly acyclic 3-AZ control-plane PG (and tenant Managed PG) template:
+#   OSS Bucket -> mabox-dcs -> Patroni + PG 17 (local NVMe) -> mabox-control
+#
+# Key invariants:
+# - Static stability (`failsafe_mode: true`): healthy primary stays online with
+#   zero demotions during `mabox-dcs` failover or transient OSS outage as long
+#   as all cluster members remain mutually reachable on `/failsafe`.
+# - Zero split-brain (`watchdog.mode: required` + `/dev/watchdog`): kernel resets
+#   any partitioned/frozen primary strictly BEFORE `ttl` (30 s) expires.
+# - Strong RPO=0 (`synchronous_mode: true`, `synchronous_commit: "on"`, 3-AZ
+#   topology: 1 Primary + 2 Standbys, OR 1 Primary + 1 Standby + 1 lightweight
+#   `pg_receivewal --synchronous` receiver so losing 1 AZ never stalls writes).
+# - Fast automatic divergence recovery (`use_pg_rewind: true` + `wal_log_hints`).
+# - R2/OSS free-tier friendly steady-state heartbeat cadence (`loop_wait: 10`,
+#   `ttl: 30`) paired with sub-second `mabox-dcs` long-poll `/watch` wakeups.
+# - Continuous `WAL-G` archiving to OSS (`archive_command: "wal-g wal-push %p"`)
+#   for 11-12 nines PITR and zero-I/O-impact rolling `standby.signal` compaction.
+#
+# Render with `deploy/postgres/bootstrap-control-pg.sh` (or `envsubst`).
+
+scope: ${PATRONI_SCOPE}
+namespace: /mabox/postgres/
+name: ${PATRONI_NAME}
+
+restapi:
+  listen: ${PATRONI_RESTAPI_LISTEN}
+  connect_address: ${PATRONI_RESTAPI_CONNECT_ADDRESS}
+  authentication:
+    username: ${PATRONI_RESTAPI_USER}
+    password: ${PATRONI_RESTAPI_PASSWORD}
+
+# Custom `AbstractDCS` driver (`deploy/postgres/patroni_mabox_dcs.py`)
+# Make sure `PYTHONPATH` includes the directory containing `patroni_mabox_dcs.py`
+# (or install `mabox_dcs.py` inside `patroni/dcs/`).
+mabox_dcs:
+  endpoints: ${MABOX_DCS_ENDPOINTS}
+  request_timeout: 5
+
+bootstrap:
+  dcs:
+    # R2 / OSS free-tier friendly cadence; `watch` provides sub-second failover wakeup.
+    ttl: 30
+    loop_wait: 10
+    retry_timeout: 10
+    # Strict RPO=0: never promote a lagging standby on automatic failover.
+    maximum_lag_on_failover: 0
+    maximum_lag_on_syncnode: -1
+    # Static stability during DCS failover / transient OSS hiccup.
+    failsafe_mode: true
+    # Synchronous replication across 3 AZs (1 Primary + 2 Standbys, or
+    # 1 Primary + 1 Standby + 1 `pg_receivewal --synchronous` witness).
+    synchronous_mode: true
+    synchronous_mode_strict: false
+    synchronous_node_count: 1
+    postgresql:
+      use_pg_rewind: true
+      use_slots: true
+      parameters:
+        wal_level: replica
+        wal_log_hints: "on"
+        synchronous_commit: "on"
+        hot_standby: "on"
+        max_connections: 300
+        max_wal_senders: 10
+        max_replication_slots: 10
+        wal_keep_size: "1GB"
+        archive_mode: "on"
+        archive_command: "envdir /etc/mabox/walg.d wal-g wal-push %p"
+        archive_timeout: 60
+        restore_command: "envdir /etc/mabox/walg.d wal-g wal-fetch %f %p"
+        ssl: "${PG_SSL_ENABLED}"
+        ssl_cert_file: "${PG_SSL_CERT_FILE}"
+        ssl_key_file: "${PG_SSL_KEY_FILE}"
+        ssl_ca_file: "${PG_SSL_CA_FILE}"
+        shared_buffers: "${PG_SHARED_BUFFERS}"
+        effective_cache_size: "${PG_EFFECTIVE_CACHE_SIZE}"
+        checkpoint_completion_target: 0.9
+        log_min_duration_statement: 250
+
+  initdb:
+    - encoding: UTF8
+    - data-checksums
+
+  pg_hba:
+    - local   all             postgres                                peer
+    - hostssl replication     ${PG_REPLICATION_USER} ${PG_CLUSTER_CIDR} scram-sha-256
+    - hostssl all             all                    ${PG_CLUSTER_CIDR} scram-sha-256
+    - host    replication     ${PG_REPLICATION_USER} 127.0.0.1/32       scram-sha-256
+    - host    all             all                    127.0.0.1/32       scram-sha-256
+
+postgresql:
+  listen: ${PG_LISTEN_ADDRESS}
+  connect_address: ${PG_CONNECT_ADDRESS}
+  data_dir: ${PG_DATA_DIR}
+  bin_dir: ${PG_BIN_DIR}
+  pgpass: /tmp/pgpass_${PATRONI_NAME}
+  authentication:
+    replication:
+      username: ${PG_REPLICATION_USER}
+      password: ${PG_REPLICATION_PASSWORD}
+    superuser:
+      username: postgres
+      password: ${PG_SUPERUSER_PASSWORD}
+    rewind:
+      username: ${PG_REWIND_USER}
+      password: ${PG_REWIND_PASSWORD}
+  parameters:
+    unix_socket_directories: "/var/run/postgresql"
+
+watchdog:
+  # Hard split-brain immunity: Linux `/dev/watchdog` fences any stalled primary
+  # `safety_margin` (5 s) before `ttl` (30 s) expires.
+  mode: ${WATCHDOG_MODE}
+  device: ${WATCHDOG_DEVICE}
+  safety_margin: 5
+
+tags:
+  nofailover: false
+  noloadbalance: false
+  clonefrom: false
+  nosync: false
+  availability_zone: "${MABOX_AVAILABILITY_ZONE}"

@@ -669,10 +669,12 @@ mod tests {
         let l0_ref = GoldenSnapshotRef {
             source_sandbox: "tmpl-dev-v1".to_owned(),
             checkpoint_id: "golden-l0".to_owned(),
+            working_set: None,
         };
         let l1_ref = GoldenSnapshotRef {
             source_sandbox: "tmpl-dev-v1".to_owned(),
             checkpoint_id: "golden-l1".to_owned(),
+            working_set: None,
         };
         by_compat.insert("fc-x86_64-l0".to_owned(), l0_ref.clone());
         by_compat.insert("fc-x86_64-l1".to_owned(), l1_ref.clone());

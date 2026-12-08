@@ -4167,6 +4167,7 @@ fn bake_golden() -> Result<(), Box<dyn std::error::Error>> {
     config.incremental_snapshots = true;
     config.chunked_lazy_memory = true;
     config.chunked_lazy_rootfs = true;
+    config.golden_working_set_capture = Some(mabox_node::WorkingSetCaptureConfig::default());
     let tap_enabled = config.tap_network.enabled;
     let mut runtime = runtime_from_env(config)?;
 
@@ -4341,6 +4342,7 @@ fn build_template_cli() -> Result<(), Box<dyn std::error::Error>> {
     config.incremental_snapshots = true;
     config.chunked_lazy_memory = true;
     config.chunked_lazy_rootfs = true;
+    config.golden_working_set_capture = Some(mabox_node::WorkingSetCaptureConfig::default());
     let mut runtime = runtime_from_env(config)?;
 
     let spec = mabox_control::TemplateSpec {

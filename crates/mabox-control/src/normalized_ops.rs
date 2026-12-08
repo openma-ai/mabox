@@ -908,6 +908,36 @@ pub(crate) async fn op_assign_node_with_checkpoint_and_overrides(
                                      WHERE COALESCE(NULLIF(BTRIM(fp.val), ''), 'default') = mabox_nodes.pool\
                                  )\
                              )\
+                         ) \
+                         AND (\
+                             COALESCE($10, mabox_sandboxes.policy)->'anti_affinity' IS NULL \
+                             OR COALESCE($10, mabox_sandboxes.policy)->'anti_affinity' = 'null'::jsonb \
+                             OR COALESCE(COALESCE($10, mabox_sandboxes.policy)->'anti_affinity'->>'enforcement', 'hard') <> 'hard' \
+                             OR (\
+                                 (\
+                                     COALESCE(COALESCE($10, mabox_sandboxes.policy)->'anti_affinity'->>'topology_domain', 'availability_zone') <> 'availability_zone' \
+                                     OR NULLIF(BTRIM(LOWER(mabox_nodes.availability_zone)), '') IS NOT NULL\
+                                 ) \
+                                 AND NOT EXISTS (\
+                                     SELECT 1 \
+                                     FROM mabox_sandboxes peer \
+                                     LEFT JOIN mabox_nodes peer_node ON peer_node.node_id = peer.assigned_node \
+                                     WHERE peer.tenant_id = $1 \
+                                       AND peer.sandbox_id <> $2 \
+                                       AND peer.assigned_node IS NOT NULL \
+                                       AND peer.observed IN ('Creating', 'Running', 'Stopping', 'Dormant') \
+                                       AND NULLIF(BTRIM(peer.policy->'anti_affinity'->>'key'), '') \
+                                           = NULLIF(BTRIM(COALESCE($10, mabox_sandboxes.policy)->'anti_affinity'->>'key'), '') \
+                                       AND (\
+                                           peer.assigned_node = $3 \
+                                           OR (\
+                                               COALESCE(COALESCE($10, mabox_sandboxes.policy)->'anti_affinity'->>'topology_domain', 'availability_zone') = 'availability_zone' \
+                                               AND NULLIF(BTRIM(LOWER(peer_node.availability_zone)), '') \
+                                                   = NULLIF(BTRIM(LOWER(mabox_nodes.availability_zone)), '')\
+                                           )\
+                                       )\
+                                 )\
+                             )\
                          )\
                    ) \
                    AND NOT EXISTS (\
@@ -1055,7 +1085,7 @@ pub(crate) async fn op_assign_node_with_checkpoint_and_overrides(
 
         let node_stmt = client
             .prepare_cached(
-                "SELECT pool, lifecycle_state, node_role FROM mabox_nodes WHERE node_id = $1",
+                "SELECT pool, lifecycle_state, node_role, availability_zone FROM mabox_nodes WHERE node_id = $1",
             )
             .await
             .map_err(backend_err)?;
@@ -1069,6 +1099,7 @@ pub(crate) async fn op_assign_node_with_checkpoint_and_overrides(
         let node_pool: String = node_row.try_get(0).map_err(backend_err)?;
         let node_lifecycle: String = node_row.try_get(1).map_err(backend_err)?;
         let node_role: String = node_row.try_get(2).map_err(backend_err)?;
+        let node_az: Option<String> = node_row.try_get(3).map_err(backend_err)?;
         if node_role == "cache_only" {
             return Err(ControlError::InvalidNodeState(format!(
                 "node {} has role cache_only and cannot accept sandbox assignments",
@@ -1099,6 +1130,58 @@ pub(crate) async fn op_assign_node_with_checkpoint_and_overrides(
                 node.0,
                 crate::normalize_pool_id(&node_pool)
             )));
+        }
+        let effective_policy = override_policy.unwrap_or(&sandbox.policy);
+        if let Some(aa) = effective_policy.anti_affinity.as_ref()
+            && aa.enforcement == mabox_core::AntiAffinityEnforcement::Hard
+        {
+            let norm_key = aa.normalized_key();
+            let peer_stmt = client
+                .prepare_cached(
+                    "SELECT peer.assigned_node, peer_node.availability_zone \
+                     FROM mabox_sandboxes peer \
+                     LEFT JOIN mabox_nodes peer_node ON peer_node.node_id = peer.assigned_node \
+                     WHERE peer.tenant_id = $1 \
+                       AND peer.sandbox_id <> $2 \
+                       AND peer.assigned_node IS NOT NULL \
+                       AND peer.observed IN ('Creating', 'Running', 'Stopping', 'Dormant') \
+                       AND NULLIF(BTRIM(peer.policy->'anti_affinity'->>'key'), '') = $3",
+                )
+                .await
+                .map_err(backend_err)?;
+            let peer_rows = client
+                .query(&peer_stmt, &[&tenant, &sandbox_id, &norm_key])
+                .await
+                .map_err(backend_err)?;
+            let mut peers = Vec::with_capacity(peer_rows.len());
+            for row in peer_rows {
+                let peer_node_id: String = row.try_get(0).map_err(backend_err)?;
+                let peer_az: Option<String> = row.try_get(1).map_err(backend_err)?;
+                peers.push(mabox_core::fsm::postgres_ha::PlacedPeer {
+                    node_id: peer_node_id,
+                    availability_zone: peer_az,
+                });
+            }
+            let parsed_role =
+                crate::NodeRole::parse(&node_role).unwrap_or(crate::NodeRole::Compute);
+            if let mabox_core::fsm::postgres_ha::AntiAffinityDecision::Rejected(reason) =
+                mabox_core::fsm::postgres_ha::evaluate_anti_affinity_candidate(
+                    aa,
+                    &node.0,
+                    node_az.as_deref(),
+                    crate::placement_role_from_node_role(parsed_role),
+                    &peers,
+                )
+            {
+                return Err(ControlError::InvalidNodeState(
+                    crate::format_anti_affinity_rejection(
+                        key.sandbox.as_str(),
+                        &node.0,
+                        aa,
+                        reason,
+                    ),
+                ));
+            }
         }
         if sandbox.revision != expected_revision {
             return Err(ControlError::RevisionConflict {

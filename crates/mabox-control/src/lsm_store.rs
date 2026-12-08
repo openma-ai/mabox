@@ -2792,6 +2792,63 @@ impl LsmStore {
         Ok(public)
     }
 
+    /// Lock-free durable update of a non-terminal sandbox's [`crate::NetworkPolicy`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on invalid policy, missing/terminal sandbox, or
+    /// persistence failure.
+    pub fn update_sandbox_network_policy(
+        &self,
+        key: &SandboxKey,
+        network: &crate::NetworkPolicy,
+        now_unix_ms: u64,
+    ) -> Result<SandboxRecord, ControlError> {
+        crate::validate_network_policy(network)?;
+        let sb_g = self.inner.sandboxes.pin();
+        let compute = sb_g.compute(key.clone(), |entry| match entry {
+            None => Operation::Abort(ControlError::NotFound(key.clone())),
+            Some((_, current)) => {
+                if matches!(
+                    current.item.observed,
+                    SandboxStateWire::Stopped | SandboxStateWire::Failed
+                ) {
+                    return Operation::Abort(ControlError::InvalidNodeState(format!(
+                        "cannot update network policy for terminal sandbox in state {:?}",
+                        current.item.observed
+                    )));
+                }
+                let mut updated = current.item.clone();
+                updated.policy.network = network.clone();
+                updated.last_activity_unix_ms = now_unix_ms;
+                updated.revision = updated.revision.saturating_add(1);
+                Operation::Insert(Arc::new(Ordered {
+                    order: current.order,
+                    item: updated,
+                }))
+            }
+        });
+
+        let (old_arc, new_arc) = match compute {
+            Compute::Updated { old, new } => (Arc::clone(old.1), Arc::clone(new.1)),
+            Compute::Aborted(error) => return Err(error),
+            Compute::Inserted(_, _) | Compute::Removed(_, _) => {
+                return Err(ControlError::NotFound(key.clone()));
+            }
+        };
+        drop(sb_g);
+
+        let public = new_arc.item.to_public()?;
+        let _ = self.inner.bump_store_revision();
+        let mut batch = self.inner.new_batch();
+        batch.put_sandbox(key, new_arc.as_ref())?;
+        if let Err(error) = self.inner.commit_batch(batch) {
+            self.revert_sandbox(key, &new_arc, &old_arc);
+            return Err(ControlError::Store(error));
+        }
+        Ok(public)
+    }
+
     /// Lock-free `assign_node`.
     ///
     /// # Errors
@@ -4273,6 +4330,11 @@ impl LsmStore {
                 }
                 child_record.policy = override_policy;
             }
+            child_record.policy.prepare_for_fork(
+                child.sandbox.as_str(),
+                child_record.runtime_generation,
+                normalized_override.is_some(),
+            );
             if !options.is_empty()
                 && let Err(error) =
                     options.validate_and_apply(&mut child_record.spec, &mut child_record.policy)

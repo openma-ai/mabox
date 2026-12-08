@@ -57,8 +57,7 @@ use mabox_oci::{
 };
 use mabox_proxy::ingress_tunnel::SandboxIngressTarget;
 use mabox_proxy::{
-    AuditCallback, EgressProxyPolicy, EgressProxyServer, ProxyAuditEvent, ProxyDecision,
-    ProxyError, ProxySecretBinding, ProxyServerHandle,
+    AuditCallback, EgressProxyServer, ProxyAuditEvent, ProxyDecision, ProxyError, ProxyServerHandle,
 };
 use mabox_storage::{Digest, LayerStore, StorageError, parse_cas_ref};
 use mabox_vfs::{PreparedHostVfsBind, SandboxVfsManager, VfsError};
@@ -2671,9 +2670,44 @@ impl GVisorRuntime {
     }
 
     fn policy_uses_builtin_proxy(policy: &SandboxPolicy) -> bool {
-        !policy.secrets.is_empty()
-            || !policy.network.allowed_hosts.is_empty()
-            || !policy.network.blocked_hosts.is_empty()
+        crate::egress_proxy::policy_uses_builtin_proxy(policy)
+    }
+
+    /// Hot-reloads the running `gVisor` sandbox's host-side `mabox-proxy` policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GVisorRuntimeError`] when the sandbox or its active proxy cannot
+    /// be found or policy resolution fails.
+    pub fn update_egress_proxy_policy(
+        &mut self,
+        id: &SandboxId,
+        network: &NetworkPolicy,
+        drain_active: bool,
+    ) -> Result<(Option<String>, Option<String>), GVisorRuntimeError> {
+        let Some(record) = self.sandboxes.get(id) else {
+            return Err(GVisorRuntimeError::InvalidBundle(format!(
+                "sandbox {} not found on gVisor runtime",
+                id.as_str()
+            )));
+        };
+        let Some(handle) = record.proxy_handle.as_ref() else {
+            return Err(GVisorRuntimeError::InvalidBundle(format!(
+                "sandbox {} has no active host-side egress proxy for live hot-reload",
+                id.as_str()
+            )));
+        };
+        crate::egress_proxy::hot_reload_proxy_handle(
+            id,
+            handle,
+            network,
+            drain_active,
+            |secret_ref, label| {
+                self.resolve_secret_value(secret_ref, label)
+                    .map_err(|e| e.to_string())
+            },
+        )
+        .map_err(GVisorRuntimeError::InvalidBundle)
     }
 
     fn start_egress_proxy_if_needed(
@@ -2690,33 +2724,17 @@ impl GVisorRuntime {
             return Ok(StartedGVisorProxy::default());
         }
 
-        let mut proxy_env = BTreeMap::new();
-        let mut proxy_secrets = Vec::with_capacity(normalized.secrets.len());
-        for secret in &normalized.secrets {
-            let secret_value = self.resolve_secret_value(&secret.secret_ref, &secret.env_name)?;
-            proxy_env.insert(secret.env_name.clone(), secret.placeholder.clone());
-            proxy_secrets.push(ProxySecretBinding {
-                env_name: secret.env_name.clone(),
-                placeholder: secret.placeholder.clone(),
-                secret_value,
-                allowed_hosts: secret.allowed_hosts.clone(),
-            });
-        }
-
-        let default_allow = normalized.network.default_egress == NetworkAction::Allow
-            && normalized.network.allowed_hosts.is_empty();
-        let proxy_policy = EgressProxyPolicy {
-            default_allow,
-            allowed_hosts: normalized.network.allowed_hosts.clone(),
-            blocked_hosts: normalized.network.blocked_hosts.clone(),
-            allow_private_ips: normalized.network.allow_private_ips,
-            allow_plaintext_secret_injection: false,
-            mitm_all_allowed_https: false,
-            secrets: proxy_secrets,
-            extra_upstream_ca_pem: self.config.proxy_extra_upstream_ca_pem.clone(),
-            dns_overrides: self.config.proxy_dns_overrides.clone(),
-            ..EgressProxyPolicy::default()
-        };
+        let (proxy_policy, mut proxy_env) = crate::egress_proxy::build_egress_proxy_policy(
+            id,
+            &normalized,
+            self.config.proxy_extra_upstream_ca_pem.clone(),
+            self.config.proxy_dns_overrides.clone(),
+            |secret_ref, label| {
+                self.resolve_secret_value(secret_ref, label)
+                    .map_err(|e| e.to_string())
+            },
+        )
+        .map_err(GVisorRuntimeError::InvalidBundle)?;
 
         let sandbox_name = id.as_str().to_owned();
         let emit_all = env::var_os("MABOX_PROXY_AUDIT").is_some();
@@ -4752,6 +4770,7 @@ mod tests {
                 action: NetworkAction::Allow,
             }],
             mode: mabox_control::NetworkMode::Tap,
+            ..NetworkPolicy::default()
         };
 
         let rules = render_gvisor_nftables_ruleset(&att, &policy).expect("render rules");

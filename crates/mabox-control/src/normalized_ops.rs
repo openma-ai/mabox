@@ -348,6 +348,79 @@ pub(crate) async fn op_heartbeat(
     Ok(())
 }
 
+pub(crate) async fn op_update_sandbox_network_policy(
+    client: &Client,
+    key: &SandboxKey,
+    network: &crate::NetworkPolicy,
+    now_unix_ms: u64,
+) -> Result<SandboxRecord, ControlError> {
+    crate::validate_network_policy(network)?;
+    let now_i64 = u64_to_i64(now_unix_ms, "last_activity_unix_ms")?;
+    let mut sandbox = fetch_sandbox(client, key)
+        .await?
+        .ok_or_else(|| ControlError::NotFound(key.clone()))?;
+    if matches!(
+        sandbox.observed,
+        SandboxStateWire::Stopped | SandboxStateWire::Failed
+    ) {
+        return Err(ControlError::InvalidNodeState(format!(
+            "cannot update network policy for terminal sandbox in state {:?}",
+            sandbox.observed
+        )));
+    }
+    let expected_i64 = u64_to_i64(sandbox.revision, "revision")?;
+    sandbox.policy.network = network.clone();
+    let tenant = key.tenant.as_str();
+    let sandbox_id = key.sandbox.as_str();
+    let sql = format!(
+        "WITH updated AS (\
+             UPDATE mabox_sandboxes \
+             SET policy = $4, \
+                 last_activity_unix_ms = $5::bigint, \
+                 revision = revision + 1 \
+             WHERE tenant_id = $1 \
+               AND sandbox_id = $2 \
+               AND revision = $3 \
+               AND observed NOT IN ('Stopped', 'Failed') \
+             RETURNING {SELECT_SANDBOX_COLS}\
+         ) \
+         SELECT {SELECT_SANDBOX_COLS}, nextval('mabox_revision_seq') FROM updated"
+    );
+    let stmt = client.prepare_cached(&sql).await.map_err(backend_err)?;
+    if let Some(row) = client
+        .query_opt(
+            &stmt,
+            &[
+                &tenant,
+                &sandbox_id,
+                &expected_i64,
+                &Json(&sandbox.policy),
+                &now_i64,
+            ],
+        )
+        .await
+        .map_err(backend_err)?
+    {
+        return decode_sandbox(&row, 0)?.to_public();
+    }
+    let latest = fetch_sandbox(client, key)
+        .await?
+        .ok_or_else(|| ControlError::NotFound(key.clone()))?;
+    if matches!(
+        latest.observed,
+        SandboxStateWire::Stopped | SandboxStateWire::Failed
+    ) {
+        return Err(ControlError::InvalidNodeState(format!(
+            "cannot update network policy for terminal sandbox in state {:?}",
+            latest.observed
+        )));
+    }
+    Err(ControlError::RevisionConflict {
+        expected: sandbox.revision,
+        actual: latest.revision,
+    })
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn op_renew_lease(
     client: &Client,
@@ -2066,6 +2139,11 @@ pub(crate) async fn op_fork_from_checkpoint_with_options(
         } else {
             src_sb.policy.clone()
         };
+        child_policy.prepare_for_fork(
+            child.sandbox.as_str(),
+            src_sb.runtime_generation.saturating_add(1),
+            normalized_override.is_some(),
+        );
         if !options.is_empty() {
             options.validate_and_apply(&mut child_spec, &mut child_policy)?;
         }

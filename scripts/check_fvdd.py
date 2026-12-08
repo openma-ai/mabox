@@ -315,6 +315,8 @@ def check_production_delegation(errors: list[str]) -> int:
         ("crates/mabox-storage/src/upload_queue.rs", "evaluate_upload_attempt"),
         ("crates/mabox-storage/src/peer.rs", "InFlightFetchFsm::transition"),
         ("crates/mabox-proxy/src/lib.rs", "mabox_core::fsm::policy::"),
+        ("crates/mabox-proxy/src/lib.rs", "evaluate_upstream_route_decision"),
+        ("crates/mabox-proxy/src/upstream.rs", "evaluate_upstream_route_decision"),
         ("crates/mabox-proxy/src/ingress_tunnel.rs", "EdgeStreamOpenFsm::step"),
         ("crates/mabox-proxy/src/ingress_tunnel.rs", "evaluate_tunnel_stream_open"),
         ("crates/mabox-proxy/src/ingress_tunnel.rs", "MuxStreamFlowState"),

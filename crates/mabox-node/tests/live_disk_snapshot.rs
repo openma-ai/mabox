@@ -698,12 +698,22 @@ async fn live_disk_snapshot_two_node_peer_hydration_active_tcp_zero_pause_zero_f
     assert_eq!(sb_state.observed, mabox_core::SandboxState::Running);
     assert_eq!(sb_state.desired, mabox_control::DesiredState::Running);
 
+    // Confirm TCP traffic continues exchanging packets uninterrupted AFTER the live disk snapshot.
+    let post_snap_baseline = tcp_packets_ok.load(Ordering::Acquire);
+    let post_snap_target = post_snap_baseline.saturating_add(5).max(15);
+    let post_snap_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while tcp_packets_ok.load(Ordering::Acquire) < post_snap_target
+        && std::time::Instant::now() < post_snap_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
     // Stop TCP stream and confirm continuous uninterrupted traffic.
-    tcp_stop.store(true, Ordering::Relaxed);
+    tcp_stop.store(true, Ordering::Release);
     tcp_client.join().expect("tcp client");
     tcp_echo_server.join().expect("tcp server");
     assert!(
-        tcp_packets_ok.load(Ordering::Acquire) >= 15,
+        tcp_packets_ok.load(Ordering::Acquire) >= post_snap_target,
         "active TCP stream must continue exchanging packets uninterrupted"
     );
 

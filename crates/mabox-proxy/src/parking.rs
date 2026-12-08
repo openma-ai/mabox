@@ -203,6 +203,9 @@ async fn wake_and_attach_upstream(
 ) -> Result<AttachedUpstream, String> {
     let last_sb = route_target.current_sandbox_id().to_owned();
     if !last_sb.is_empty() {
+        // Evict any pre-park cached `Running` route so wake immediately observes
+        // `Paused`/`Pausing` and drives coalesced auto-resume without a stale dial.
+        state.invalidate_sandbox_route(&last_sb);
         let _ = state.resolver.signal_wake_activity(&last_sb).await;
     }
 
@@ -790,6 +793,12 @@ pub(crate) async fn serve_hibernating_websocket(
                     fsm.phase,
                     WsParkingPhase::Active | WsParkingPhase::FragmentedFrame
                 ) {
+                    if *drain_rx.borrow() || state.is_draining() {
+                        if let Ok(out) = WsParkingFsm::step(&fsm, &WsParkingEvent::EdgeDrain) {
+                            fsm = out.state;
+                        }
+                        break;
+                    }
                     let Some(up) = upstream.as_mut() else {
                         break;
                     };
@@ -802,11 +811,13 @@ pub(crate) async fn serve_hibernating_websocket(
                     };
                     tokio::select! {
                         biased;
-                        _ = drain_rx.changed(), if *drain_rx.borrow() => {
-                            if let Ok(out) = WsParkingFsm::step(&fsm, &WsParkingEvent::EdgeDrain) {
-                                fsm = out.state;
+                        _ = drain_rx.changed() => {
+                            if *drain_rx.borrow() {
+                                if let Ok(out) = WsParkingFsm::step(&fsm, &WsParkingEvent::EdgeDrain) {
+                                    fsm = out.state;
+                                }
+                                break;
                             }
-                            break;
                         }
                         read_res = client.read(&mut client_scratch) => {
                             match read_res {
@@ -924,6 +935,13 @@ pub(crate) async fn serve_hibernating_websocket(
                         .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
                     let has_partial = partial_deadline.is_some();
 
+                    let read_cap = client_scratch.len().min(
+                        max_wake_bytes
+                            .max(131)
+                            .saturating_add(16)
+                            .saturating_sub(client_buf.len())
+                            .max(1),
+                    );
                     tokio::select! {
                         biased;
                         _ = drain_rx.changed() => {
@@ -943,7 +961,7 @@ pub(crate) async fn serve_hibernating_websocket(
                             parked_guard.release();
                             return;
                         }
-                        read_res = client.read(&mut client_scratch) => {
+                        read_res = client.read(&mut client_scratch[..read_cap]) => {
                             match read_res {
                                 Ok(0) | Err(_) => {
                                     let _ = WsParkingFsm::step(&fsm, &WsParkingEvent::ClientDisconnect);
@@ -952,19 +970,6 @@ pub(crate) async fn serve_hibernating_websocket(
                                     return;
                                 }
                                 Ok(n) => {
-                                    if client_buf.len().saturating_add(n) > max_wake_bytes {
-                                        // Fail closed immediately on oversized payload with 0 wake!
-                                        let total = client_buf.len().saturating_add(n);
-                                        let _ = WsParkingFsm::step(
-                                            &fsm,
-                                            &WsParkingEvent::ClientDataFrame { raw_bytes: total, fin: true },
-                                        );
-                                        state.stats.parked_oversized_rejections_total.fetch_add(1, Ordering::Relaxed);
-                                        let _ = client.write_all(&encode_server_close(1009, "wake payload too large")).await;
-                                        let _ = client.shutdown().await;
-                                        parked_guard.release();
-                                        return;
-                                    }
                                     client_buf.extend_from_slice(&client_scratch[..n]);
                                 }
                             }
@@ -1084,6 +1089,28 @@ enum ParkedFrameAction {
     CloseWithoutWake,
 }
 
+/// Sends a final protocol error/Close frame, shuts down the write half cleanly,
+/// and briefly drains already-queued unread peer bytes (bounded to 64 KiB / 50ms)
+/// so closing the socket does not trigger an immediate kernel TCP RST before the
+/// client reads the error frame.
+async fn send_error_and_close_cleanly(client: &mut TcpStream, payload: &[u8]) {
+    let _ = client.write_all(payload).await;
+    let _ = client.flush().await;
+    let _ = client.shutdown().await;
+    let mut discard = [0_u8; 1024];
+    let mut drained = 0_usize;
+    let deadline = Instant::now() + Duration::from_millis(50);
+    while drained < 64 * 1024 {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        match timeout(rem, client.read(&mut discard)).await {
+            Ok(Ok(0) | Err(_)) | Err(_) => break,
+            Ok(Ok(n)) => drained = drained.saturating_add(n),
+        }
+    }
+}
+
 fn ws_client_frame_event(frame: &ParsedWsFrame) -> WsParkingEvent {
     match frame.opcode {
         0x0 => WsParkingEvent::ClientContinuation {
@@ -1189,7 +1216,15 @@ async fn process_parked_ws_frames(
     state: &EdgeProxyState,
 ) -> ParkedFrameAction {
     loop {
-        match try_decode_ws_frame(client_buf, fsm.max_wake_buffer_bytes) {
+        // Control frames (Close/Ping/Pong, max 131 bytes per RFC 6455) can be decoded
+        // even when `max_wake_buffer_bytes < 131`; wake-triggering payloads remain
+        // strictly bounded by `fsm.max_wake_buffer_bytes` via `WsParkingFsm::step`.
+        let decode_limit = if client_buf.first().is_some_and(|b| (b & 0x0F) >= 0x8) {
+            fsm.max_wake_buffer_bytes.max(131)
+        } else {
+            fsm.max_wake_buffer_bytes
+        };
+        match try_decode_ws_frame(client_buf, decode_limit) {
             Ok(Some(frame)) => {
                 let ev = ws_client_frame_event(&frame);
                 match WsParkingFsm::step(fsm, &ev) {
@@ -1213,10 +1248,11 @@ async fn process_parked_ws_frames(
                                 .stats
                                 .parked_oversized_rejections_total
                                 .fetch_add(1, Ordering::Relaxed);
-                            let _ = client
-                                .write_all(&encode_server_close(1009, "wake payload too large"))
-                                .await;
-                            let _ = client.shutdown().await;
+                            send_error_and_close_cleanly(
+                                client,
+                                &encode_server_close(1009, "wake payload too large"),
+                            )
+                            .await;
                             return ParkedFrameAction::CloseWithoutWake;
                         }
                         if out.effects.contains(&WsParkingEffect::CloseClient) {
@@ -1255,10 +1291,11 @@ async fn process_parked_ws_frames(
                     .stats
                     .parked_oversized_rejections_total
                     .fetch_add(1, Ordering::Relaxed);
-                let _ = client
-                    .write_all(&encode_server_close(1009, "wake payload too large"))
-                    .await;
-                let _ = client.shutdown().await;
+                send_error_and_close_cleanly(
+                    client,
+                    &encode_server_close(1009, "wake payload too large"),
+                )
+                .await;
                 return ParkedFrameAction::CloseWithoutWake;
             }
             Err(WsFrameDecodeError::InvalidProtocol(_)) => {
@@ -1269,10 +1306,8 @@ async fn process_parked_ws_frames(
                     .stats
                     .parked_clean_closes_total
                     .fetch_add(1, Ordering::Relaxed);
-                let _ = client
-                    .write_all(&encode_server_close(1002, "protocol error"))
+                send_error_and_close_cleanly(client, &encode_server_close(1002, "protocol error"))
                     .await;
-                let _ = client.shutdown().await;
                 return ParkedFrameAction::CloseWithoutWake;
             }
         }
@@ -1287,7 +1322,15 @@ async fn drain_waking_ws_frames(
     state: &EdgeProxyState,
 ) -> bool {
     loop {
-        match try_decode_ws_frame(client_buf, fsm.max_wake_buffer_bytes) {
+        // Control frames (Close/Ping/Pong, max 131 bytes per RFC 6455) can be decoded
+        // even when `max_wake_buffer_bytes < 131`; wake-triggering payloads remain
+        // strictly bounded by `fsm.max_wake_buffer_bytes` via `WsParkingFsm::step`.
+        let decode_limit = if client_buf.first().is_some_and(|b| (b & 0x0F) >= 0x8) {
+            fsm.max_wake_buffer_bytes.max(131)
+        } else {
+            fsm.max_wake_buffer_bytes
+        };
+        match try_decode_ws_frame(client_buf, decode_limit) {
             Ok(Some(frame)) => {
                 let ev = ws_client_frame_event(&frame);
                 match WsParkingFsm::step(fsm, &ev) {
@@ -1920,6 +1963,12 @@ pub(crate) async fn serve_parked_postgres(
                 }
 
                 while fsm.phase == PgParkingPhase::Active {
+                    if *drain_rx.borrow() || state.is_draining() {
+                        if let Ok(out) = PgParkingFsm::step(&fsm, &PgParkingEvent::EdgeDrain) {
+                            fsm = out.state;
+                        }
+                        break;
+                    }
                     let Some(up) = upstream.as_mut() else {
                         break;
                     };
@@ -1932,11 +1981,13 @@ pub(crate) async fn serve_parked_postgres(
                     };
                     tokio::select! {
                         biased;
-                        _ = drain_rx.changed(), if *drain_rx.borrow() => {
-                            if let Ok(out) = PgParkingFsm::step(&fsm, &PgParkingEvent::EdgeDrain) {
-                                fsm = out.state;
+                        _ = drain_rx.changed() => {
+                            if *drain_rx.borrow() {
+                                if let Ok(out) = PgParkingFsm::step(&fsm, &PgParkingEvent::EdgeDrain) {
+                                    fsm = out.state;
+                                }
+                                break;
                             }
-                            break;
                         }
                         read_res = client.read(&mut client_scratch) => {
                             match read_res {
@@ -2055,6 +2106,13 @@ pub(crate) async fn serve_parked_postgres(
                         .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
                     let has_partial = partial_deadline.is_some();
 
+                    let read_cap = client_scratch.len().min(
+                        max_wake_bytes
+                            .max(5)
+                            .saturating_add(16)
+                            .saturating_sub(client_buf.len())
+                            .max(1),
+                    );
                     tokio::select! {
                         biased;
                         _ = drain_rx.changed() => {
@@ -2074,7 +2132,7 @@ pub(crate) async fn serve_parked_postgres(
                             parked_guard.release();
                             return;
                         }
-                        read_res = client.read(&mut client_scratch) => {
+                        read_res = client.read(&mut client_scratch[..read_cap]) => {
                             match read_res {
                                 Ok(0) | Err(_) => {
                                     let _ = PgParkingFsm::step(&fsm, &PgParkingEvent::ClientDisconnect);
@@ -2083,23 +2141,6 @@ pub(crate) async fn serve_parked_postgres(
                                     return;
                                 }
                                 Ok(n) => {
-                                    if client_buf.len().saturating_add(n) > max_wake_bytes {
-                                        let total = client_buf.len().saturating_add(n);
-                                        let _ = PgParkingFsm::step(
-                                            &fsm,
-                                            &PgParkingEvent::FrontendQuery { raw_bytes: total, marks_dirty: false },
-                                        );
-                                        state.stats.parked_oversized_rejections_total.fetch_add(1, Ordering::Relaxed);
-                                        let _ = client
-                                            .write_all(&encode_pg_error_response(
-                                                "54000",
-                                                "wake query exceeds max_wake_buffer_bytes",
-                                            ))
-                                            .await;
-                                        let _ = client.shutdown().await;
-                                        parked_guard.release();
-                                        return;
-                                    }
                                     client_buf.extend_from_slice(&client_scratch[..n]);
                                 }
                             }
@@ -2295,7 +2336,12 @@ async fn process_parked_pg_messages(
     client: &mut TcpStream,
     state: &EdgeProxyState,
 ) -> ParkedFrameAction {
-    match try_decode_pg_message(client_buf, fsm.max_wake_buffer_bytes) {
+    let decode_limit = if client_buf.first() == Some(&b'X') {
+        fsm.max_wake_buffer_bytes.max(5)
+    } else {
+        fsm.max_wake_buffer_bytes
+    };
+    match try_decode_pg_message(client_buf, decode_limit) {
         Ok(Some(msg)) => {
             let ev = match msg.tag {
                 b'Q' => PgParkingEvent::FrontendQuery {
@@ -2319,13 +2365,14 @@ async fn process_parked_pg_messages(
                             .stats
                             .parked_oversized_rejections_total
                             .fetch_add(1, Ordering::Relaxed);
-                        let _ = client
-                            .write_all(&encode_pg_error_response(
+                        send_error_and_close_cleanly(
+                            client,
+                            &encode_pg_error_response(
                                 "54000",
                                 "wake query exceeds max_wake_buffer_bytes",
-                            ))
-                            .await;
-                        let _ = client.shutdown().await;
+                            ),
+                        )
+                        .await;
                         return ParkedFrameAction::CloseWithoutWake;
                     }
                     if out.effects.contains(&PgParkingEffect::CloseClient) {
@@ -2360,13 +2407,11 @@ async fn process_parked_pg_messages(
                 .stats
                 .parked_oversized_rejections_total
                 .fetch_add(1, Ordering::Relaxed);
-            let _ = client
-                .write_all(&encode_pg_error_response(
-                    "54000",
-                    "wake query exceeds max_wake_buffer_bytes",
-                ))
-                .await;
-            let _ = client.shutdown().await;
+            send_error_and_close_cleanly(
+                client,
+                &encode_pg_error_response("54000", "wake query exceeds max_wake_buffer_bytes"),
+            )
+            .await;
             ParkedFrameAction::CloseWithoutWake
         }
         Err(PgDecodeError::InvalidProtocol(_)) => {
@@ -2391,7 +2436,12 @@ async fn drain_waking_pg_messages(
     state: &EdgeProxyState,
 ) -> bool {
     loop {
-        match try_decode_pg_message(client_buf, fsm.max_wake_buffer_bytes) {
+        let decode_limit = if client_buf.first() == Some(&b'X') {
+            fsm.max_wake_buffer_bytes.max(5)
+        } else {
+            fsm.max_wake_buffer_bytes
+        };
+        match try_decode_pg_message(client_buf, decode_limit) {
             Ok(Some(msg)) => {
                 let ev = match msg.tag {
                     b'Q' => PgParkingEvent::FrontendQuery {

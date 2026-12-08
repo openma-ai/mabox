@@ -1156,6 +1156,10 @@ impl EdgeProxyState {
         self.drain_tx.subscribe()
     }
 
+    pub(crate) fn invalidate_sandbox_route(&self, sandbox_id: &str) {
+        self.route_cache.remove(sandbox_id);
+    }
+
     pub(crate) fn effective_resume_signing_secret(&self) -> &str {
         self.config
             .preview_signing_secret

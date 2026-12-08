@@ -254,6 +254,7 @@ async fn spawn_ws_echo_backend() -> (SocketAddr, Arc<Mutex<Vec<Option<String>>>>
 /// Spawns a lightweight mock PostgreSQL v3 wire-protocol backend handling
 /// `StartupMessage` -> `AuthenticationOk` + `ParameterStatus` + `BackendKeyData` + `ReadyForQuery('I')`,
 /// and Simple Query ('Q') for `SELECT <n>`, `BEGIN` -> `'T'`, `COMMIT` -> `'I'`, `ROLLBACK` -> `'I'`.
+#[allow(clippy::too_many_lines)]
 async fn spawn_mock_pg_v3_backend() -> (SocketAddr, Arc<AtomicU64>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind pg");
     let addr = listener.local_addr().expect("pg addr");
@@ -332,6 +333,19 @@ async fn spawn_mock_pg_v3_backend() -> (SocketAddr, Arc<AtomicU64>) {
                                     resp.extend_from_slice(&encode_pg_msg(b'Z', status));
                                 }
                                 if sock.write_all(&resp).await.is_err() {
+                                    return;
+                                }
+                            }
+                            b'P' => {
+                                // Extended query Parse -> ParseComplete ('1')
+                                if sock.write_all(&encode_pg_msg(b'1', &[])).await.is_err() {
+                                    return;
+                                }
+                            }
+                            b'S' => {
+                                // Extended query Sync -> ReadyForQuery ('Z')
+                                let status = if in_tx { b"T" } else { b"I" };
+                                if sock.write_all(&encode_pg_msg(b'Z', status)).await.is_err() {
                                     return;
                                 }
                             }
@@ -847,6 +861,27 @@ async fn postgres_idle_session_parking_e2e_wakes_transparently_and_blocks_open_t
     );
     assert_eq!(edge.parked_connections(), 0);
 
+    // 6. Re-park cleanly and verify Extended Query `Parse ('P') + Sync ('S')` also wakes!
+    wait_for_condition(
+        2_000,
+        || edge.parked_connections() == 1 && worker_reg.active_sandbox_ids().is_empty(),
+        "PG re-parks cleanly after SELECT 2",
+    )
+    .await;
+    resolver.pause_sandbox();
+
+    let mut ext_wake = encode_pg_msg(b'P', b"\0SELECT 3\0\x00\x00");
+    ext_wake.extend_from_slice(&encode_pg_msg(b'S', &[]));
+    client
+        .write_all(&ext_wake)
+        .await
+        .expect("write parse+sync wake");
+    let (_, parse_status) = read_pg_until_ready(&mut client, &mut pg_buf).await;
+    assert_eq!(parse_status, b'I');
+    assert_eq!(resolver.resume_calls.load(Ordering::Acquire), 2);
+    assert_eq!(startup_count.load(Ordering::Acquire), 3);
+    assert_eq!(edge.parked_connections(), 0);
+
     drop(client);
     let _ = stop_tx.send(true);
     worker_task.abort();
@@ -1043,6 +1078,23 @@ async fn oversized_wake_payload_fails_closed_without_waking_backend_for_ws_and_p
     )
     .await;
     ws_resolver.pause_sandbox();
+
+    // Pipelined control Pings totaling > max_wake_buffer_bytes (2 * 60 > 96) MUST still
+    // receive native Pong replies with 0 wakes (not false oversized rejection).
+    let mut two_pings = make_client_ws_frame(true, 0x9, &[b'p'; 54]);
+    two_pings.extend_from_slice(&make_client_ws_frame(true, 0x9, &[b'q'; 54]));
+    ws_client
+        .write_all(&two_pings)
+        .await
+        .expect("write pipelined pings");
+    let pong_a = read_one_ws_frame(&mut ws_client, &mut ws_buf).await;
+    let pong_b = read_one_ws_frame(&mut ws_client, &mut ws_buf).await;
+    assert_eq!(pong_a.opcode, 0xA);
+    assert_eq!(pong_a.payload, vec![b'p'; 54]);
+    assert_eq!(pong_b.opcode, 0xA);
+    assert_eq!(pong_b.payload, vec![b'q'; 54]);
+    assert_eq!(ws_resolver.resume_calls.load(Ordering::Acquire), 0);
+    assert_eq!(ws_edge.parked_connections(), 1);
 
     // Send 512-byte Text frame (> 96 byte cap): proxy must reject with Close(1009) and 0 wakes!
     let huge_ws = make_client_ws_frame(true, 0x1, &[b'A'; 512]);

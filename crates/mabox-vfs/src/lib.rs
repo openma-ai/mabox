@@ -25,6 +25,7 @@ pub mod backend;
 pub mod cache;
 pub mod engine;
 pub mod error;
+pub mod exchange;
 pub mod fuse_abi;
 pub mod host_fuse;
 pub mod lisafs;
@@ -40,8 +41,9 @@ pub use backend::{
     UploadedPart, VfsObjectStore,
 };
 pub use cache::{
-    CachedMetadata, DEFAULT_CACHE_CHUNK_BYTES, DEFAULT_CACHE_MAX_DISK_BYTES, TenantChunkKey,
-    TenantReadCache, VfsCacheConfig, hash_endpoint,
+    CachedMetadata, DEFAULT_CACHE_CHUNK_BYTES, DEFAULT_CACHE_MAX_DISK_BYTES,
+    PeerCacheStatsSnapshot, PeerChunkFetcher, TenantChunkKey, TenantReadCache, VfsCacheConfig,
+    hash_endpoint,
 };
 pub use engine::{
     DEFAULT_STREAMING_PART_BYTES, MaboxVfsEngine, OpenFileResult, OpenFlags, ROOT_INO,
@@ -49,6 +51,11 @@ pub use engine::{
     VfsInodeSnapshotEntry, VfsStatFs,
 };
 pub use error::{VfsError, posix_errno};
+pub use exchange::{
+    DEFAULT_EXCHANGE_PARTITION_KEY, ExchangeSinkTarget, ExchangeSinkVirtualFsPlugin,
+    SealedPackRangeReader, SealedPackVirtualFsPlugin, exchange_sink_engine_config,
+    sealed_pack_engine_config,
+};
 pub use fuse_abi::{
     FUSE_IN_HEADER_LEN, FUSE_KERNEL_MINOR_VERSION, FUSE_KERNEL_VERSION, FUSE_MAX_READAHEAD_BYTES,
     FUSE_MAX_WRITE_BYTES, FUSE_MIN_MINOR_VERSION, FUSE_OUT_HEADER_LEN, FuseInHeader,

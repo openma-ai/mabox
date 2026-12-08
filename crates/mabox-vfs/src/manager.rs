@@ -20,14 +20,18 @@ use mabox_control::{
 
 use crate::VfsError;
 use crate::backend::VfsObjectStore;
-use crate::cache::{TenantReadCache, VfsCacheConfig};
+use crate::cache::{PeerChunkFetcher, TenantReadCache, VfsCacheConfig};
 use crate::engine::{MaboxVfsEngine, VfsEngineOptions};
+use crate::exchange::{
+    ExchangeSinkVirtualFsPlugin, SealedPackVirtualFsPlugin, exchange_sink_engine_config,
+    sealed_pack_engine_config,
+};
 use crate::host_fuse::HostFuseMount;
 use crate::lisafs::LisafsUnixServer;
 use crate::oci_backend::{OciVfsBackend, oci_mount_engine_config};
 use crate::s3_backend::{ResolvedObjectCredentials, S3ObjectStore};
 use crate::ssrf::OutboundEndpointPolicy;
-use crate::virtual_fs::{VirtualFsObjectStoreAdapter, virtual_fs_engine_config};
+use crate::virtual_fs::{VirtualFsObjectStoreAdapter, VirtualFsPlugin, virtual_fs_engine_config};
 
 /// Host bind-mount descriptor produced when preparing VFS mounts for an OCI
 /// container (`crun` / `gVisor`).
@@ -86,6 +90,12 @@ impl SandboxVfsManager {
     #[must_use]
     pub const fn read_cache(&self) -> &Arc<TenantReadCache> {
         &self.read_cache
+    }
+
+    /// Attaches or clears an optional host-side [`PeerChunkFetcher`] on the
+    /// shared [`TenantReadCache`] (`Local NVMe -> Same-Pool Peer NVMe -> OSS`).
+    pub fn set_peer_chunk_fetcher(&self, fetcher: Option<Arc<dyn PeerChunkFetcher>>) {
+        self.read_cache.set_peer_fetcher(fetcher);
     }
 
     /// Returns the configured fail-closed outbound endpoint SSRF policy.
@@ -270,6 +280,96 @@ impl SandboxVfsManager {
             cfg,
             backend,
             read_only,
+            mount_host_fuse,
+        )
+    }
+
+    /// Attaches any host-side [`VirtualFsPlugin`] to `sandbox_id` with an
+    /// explicit [`mabox_control::ObjectStoreMountConfig`] (zero credentials inside
+    /// guests; inherits Dormant, host `/dev/fuse`, `FUSE-over-vsock`, and `lisafs`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VfsError`] on duplicate mount name/path or host FUSE error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach_virtual_fs_plugin(
+        &self,
+        sandbox_id: &str,
+        tenant_id: &str,
+        fence_token: u64,
+        mount: &MountSpec,
+        cfg: mabox_control::ObjectStoreMountConfig,
+        plugin: Arc<dyn VirtualFsPlugin>,
+        read_only: bool,
+        mount_host_fuse: bool,
+    ) -> Result<Option<PreparedHostVfsBind>, VfsError> {
+        let backend: Arc<dyn VfsObjectStore> = Arc::new(VirtualFsObjectStoreAdapter::new(plugin));
+        self.attach_engine_with_config(
+            sandbox_id,
+            tenant_id,
+            fence_token,
+            mount,
+            cfg,
+            backend,
+            read_only,
+            mount_host_fuse,
+        )
+    }
+
+    /// Attaches a zero-credential [`ExchangeSinkVirtualFsPlugin`] to `sandbox_id`
+    /// in either [`VfsSyncMode::WriteThrough`] or [`VfsSyncMode::BarrierSync`] mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VfsError`] on duplicate mount or host FUSE failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach_exchange_sink(
+        &self,
+        sandbox_id: &str,
+        tenant_id: &str,
+        fence_token: u64,
+        mount: &MountSpec,
+        plugin: Arc<ExchangeSinkVirtualFsPlugin>,
+        sync_mode: VfsSyncMode,
+        mount_host_fuse: bool,
+    ) -> Result<Option<PreparedHostVfsBind>, VfsError> {
+        let cfg = exchange_sink_engine_config(mount, plugin.exchange_id(), sync_mode);
+        self.attach_virtual_fs_plugin(
+            sandbox_id,
+            tenant_id,
+            fence_token,
+            mount,
+            cfg,
+            plugin,
+            false,
+            mount_host_fuse,
+        )
+    }
+
+    /// Attaches a strictly read-only, zero-credential [`SealedPackVirtualFsPlugin`]
+    /// to `sandbox_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VfsError`] on duplicate mount or host FUSE failure.
+    pub fn attach_sealed_pack(
+        &self,
+        sandbox_id: &str,
+        tenant_id: &str,
+        fence_token: u64,
+        mount: &MountSpec,
+        plugin: Arc<SealedPackVirtualFsPlugin>,
+        mount_host_fuse: bool,
+    ) -> Result<Option<PreparedHostVfsBind>, VfsError> {
+        let cfg = sealed_pack_engine_config(mount, plugin.exchange_id());
+        self.attach_virtual_fs_plugin(
+            sandbox_id,
+            tenant_id,
+            fence_token,
+            mount,
+            cfg,
+            plugin,
+            true,
             mount_host_fuse,
         )
     }

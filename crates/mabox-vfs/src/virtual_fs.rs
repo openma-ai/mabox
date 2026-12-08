@@ -71,6 +71,11 @@ pub trait VirtualFsPlugin: Send + Sync + std::fmt::Debug {
         )))
     }
 
+    /// Optional immutable SHA-256 CAS blob digest backing `path`, when known.
+    fn immutable_cas_digest(&self, _path: &str) -> Option<String> {
+        None
+    }
+
     /// Deletes `path` (default: read-only `-EROFS`).
     ///
     /// # Errors
@@ -320,6 +325,10 @@ impl VfsObjectStore for VirtualFsObjectStoreAdapter {
 
     fn requires_auth_gate(&self) -> bool {
         false
+    }
+
+    fn immutable_cas_digest(&self, key: &str) -> Option<String> {
+        self.plugin.immutable_cas_digest(key)
     }
 
     fn verify_access(&self, _prefix: &str) -> Result<(), VfsError> {

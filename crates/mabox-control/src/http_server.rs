@@ -43,25 +43,27 @@ use crate::{
     API_KEY_TOKEN_PREFIX, ApiKeyPublicView, ApiKeyRecord, AuditEvent, AuditStore, AuditStoreMode,
     AuthError, AuthPrincipal, CheckpointDeleteEvent, CheckpointDurability,
     CheckpointDurabilityEvent, CheckpointRecord, CheckpointRemoteState, CheckpointStatus,
-    ControlError, ControlRepoAuditAdapter, ControlRepoTenantAdapter, ControlRepository,
-    ControlStoreRepository, CreateRequest, CreatedApiKey, DEFAULT_EGRESS_QUOTA_WINDOW_MS,
-    DefragConfig, DefragExecutionReport, DesiredState, DirEntry, DisabledAuditStore,
-    DisabledTenantStore, ExecRequest, ExecSignal, FileStore, GoldenSnapshotRef, HarnessCatalog,
+    CommitBarrierRequest, ControlError, ControlRepoAuditAdapter, ControlRepoTenantAdapter,
+    ControlRepository, ControlStoreRepository, CreateExchangeRequest, CreateRequest, CreatedApiKey,
+    DEFAULT_EGRESS_QUOTA_WINDOW_MS, DefragConfig, DefragExecutionReport, DesiredState, DirEntry,
+    DisabledAuditStore, DisabledTenantStore, ExchangeDurabilityMode, ExchangePackItem,
+    ExchangePackPartition, ExchangePartitionScheme, ExchangeRangeQuery, ExchangeRangesResponse,
+    ExchangeRecord, ExecRequest, ExecSignal, FileStore, GoldenSnapshotRef, HarnessCatalog,
     HarnessManifest, IdempotencyKey, JwtConfig, LsmStore, METERING_TELEMETRY_ACTION, NetworkPolicy,
     NodeCheckpointDeleteDispatch, NodeCommandKind, NodeEvent, NodeExecResult, NodeHeartbeatMetrics,
     NodeId, NodeSpec, NodeTemplateBuildDispatch, NormalizedPostgresStore, OperationKind,
     OperationListFilter, OperationLookup, OperationPhase, OutputStream, PeerTlsIdentity,
     PersistedEdge, PostgresAuditStore, PostgresStore, PostgresTenantStore, ProfileCatalog,
     RebalanceConfig, RebalanceExecutionReport, Role, RuntimeProfile, SandboxKey, SandboxListFilter,
-    SandboxPolicy, SandboxStateWire, SchedulerStrategy, SqliteAuditStore, SqliteStore,
-    SqliteTenantStore, TemplateBuildEvent, TemplateOciMetadata, TemplateRecord, TemplateSpec,
-    TemplateStatus, TenantQuotaLimits, TenantQuotaView, TenantRateLimiter, TenantStore,
-    TenantStoreMode, TlsServerOptions, authorize_route, build_rustls_server_config,
+    SandboxPolicy, SandboxStateWire, SchedulerStrategy, SealPackRequest, SqliteAuditStore,
+    SqliteStore, SqliteTenantStore, TemplateBuildEvent, TemplateOciMetadata, TemplateRecord,
+    TemplateSpec, TemplateStatus, TenantQuotaLimits, TenantQuotaView, TenantRateLimiter,
+    TenantStore, TenantStoreMode, TlsServerOptions, authorize_route, build_rustls_server_config,
     compute_tenant_quota_usage, constant_time_eq, default_harness_arch, extract_peer_identity,
     generate_api_key, generate_sandbox_id, is_default_pool_id, normalize_pool_id,
     parse_bootstrap_api_keys, parse_operation_kind, parse_operation_phase,
     parse_sandbox_state_wire, resolve_checkpoint_remote_state, tenant_allocated_disk_mib,
-    validate_checkpoint_id, validate_disk_size_mib, validate_template_id,
+    validate_checkpoint_id, validate_disk_size_mib, validate_exchange_id, validate_template_id,
     verify_api_key_against_records, verify_jwt_hs256,
 };
 use bytes::Bytes;
@@ -3225,6 +3227,95 @@ impl ControlServer {
         .await
     }
 
+    /// Creates (or idempotently replays) a tenant-scoped artifact exchange directly in-process.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation failure, conflict, or persistence error.
+    pub async fn create_exchange_typed(
+        &self,
+        request: &CreateExchangeRequest,
+    ) -> Result<ExchangeRecord, ControlError> {
+        self.repo.create_exchange(request).await
+    }
+
+    /// Fetches one tenant-scoped artifact exchange directly in-process.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on persistence error.
+    pub async fn get_exchange_typed(
+        &self,
+        tenant: &str,
+        exchange_id: &str,
+    ) -> Result<Option<ExchangeRecord>, ControlError> {
+        self.repo.get_exchange(tenant, exchange_id).await
+    }
+
+    /// Lists tenant-scoped artifact exchanges directly in-process.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on persistence error.
+    pub async fn list_exchanges_typed(
+        &self,
+        tenant: Option<&str>,
+    ) -> Result<Vec<ExchangeRecord>, ControlError> {
+        self.repo.list_exchanges(tenant).await
+    }
+
+    /// Registers a sealed CAS Pack Blob on an exchange directly in-process.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing/expired exchange, stale fence, or conflict.
+    pub async fn seal_exchange_pack_typed(
+        &self,
+        request: &SealPackRequest,
+    ) -> Result<ExchangeRecord, ControlError> {
+        self.repo.seal_exchange_pack(request).await
+    }
+
+    /// Commits a fenced exchange barrier directly in-process.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing/expired exchange, stale fence, or conflict.
+    pub async fn commit_exchange_barrier_typed(
+        &self,
+        request: &CommitBarrierRequest,
+    ) -> Result<ExchangeRecord, ControlError> {
+        self.repo.commit_exchange_barrier(request).await
+    }
+
+    /// Queries item and partition ranges for an exchange with live `peer_hints`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::NotFound`] if missing or expired.
+    pub async fn list_exchange_ranges_typed(
+        &self,
+        query: &ExchangeRangeQuery,
+    ) -> Result<ExchangeRangesResponse, ControlError> {
+        self.repo.list_exchange_ranges(query).await
+    }
+
+    /// Drops an exchange by `(tenant, exchange_id)` directly in-process.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on persistence error.
+    pub async fn drop_exchange_typed(
+        &self,
+        tenant: &str,
+        exchange_id: &str,
+        now_unix_ms: u64,
+    ) -> Result<Option<ExchangeRecord>, ControlError> {
+        self.repo
+            .drop_exchange(tenant, exchange_id, now_unix_ms)
+            .await
+    }
+
     /// Commits a node guest-exec result directly in-process with zero JSON
     /// serialization, running the exact same repository and operation
     /// notification logic as `POST /v1/exec/event`.
@@ -6101,6 +6192,68 @@ impl ControlServer {
                 Err(error) => error_response(error),
             };
         }
+        if method == "GET" && route_path == "/v1/exchanges" {
+            let tenant = match principal
+                .resolve_list_tenant(parse_query_string(query, "tenant").as_deref())
+            {
+                Ok(t) => t,
+                Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+            };
+            return match self.repo.list_exchanges(tenant.as_deref()).await {
+                Ok(exchanges) => {
+                    HttpResponse::json(200, serde_json::json!({ "exchanges": exchanges }))
+                }
+                Err(error) => error_response(error),
+            };
+        }
+        if method == "POST" && route_path == "/v1/exchanges" {
+            return self.handle_create_exchange_async(body, &principal).await;
+        }
+        if let Some(rest) = route_path.strip_prefix("/v1/exchanges/") {
+            if let Some(exchange_id) = rest.strip_suffix("/packs")
+                && !exchange_id.is_empty()
+                && !exchange_id.contains('/')
+                && method == "POST"
+            {
+                return self
+                    .handle_seal_exchange_pack_async(exchange_id, body, &principal)
+                    .await;
+            }
+            if let Some(exchange_id) = rest
+                .strip_suffix("/commit-barrier")
+                .or_else(|| rest.strip_suffix("/barrier"))
+                && !exchange_id.is_empty()
+                && !exchange_id.contains('/')
+                && method == "POST"
+            {
+                return self
+                    .handle_commit_exchange_barrier_async(exchange_id, body, &principal)
+                    .await;
+            }
+            if let Some(exchange_id) = rest.strip_suffix("/ranges")
+                && !exchange_id.is_empty()
+                && !exchange_id.contains('/')
+                && method == "GET"
+            {
+                return self
+                    .handle_list_exchange_ranges_async(exchange_id, query, &principal)
+                    .await;
+            }
+            if !rest.is_empty() && !rest.contains('/') {
+                let tenant = match principal
+                    .resolve_tenant(parse_query_string(query, "tenant").as_deref())
+                {
+                    Ok(t) => t,
+                    Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+                };
+                if method == "GET" {
+                    return self.handle_get_exchange_async(&tenant, rest).await;
+                }
+                if method == "DELETE" {
+                    return self.handle_drop_exchange_async(&tenant, rest).await;
+                }
+            }
+        }
         if method == "POST" && route_path == "/v1/checkpoints/event" {
             return self
                 .handle_checkpoint_delete_event_async(body, peer_tls)
@@ -7157,6 +7310,244 @@ impl ControlServer {
             .await
         {
             Ok(checkpoints) => HttpResponse::json(200, CheckpointsView { checkpoints }),
+            Err(error) => error_response(error),
+        }
+    }
+
+    async fn handle_create_exchange_async(
+        &self,
+        body: &[u8],
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        #[derive(Deserialize)]
+        struct CreateExchangeHttpBody {
+            #[serde(default)]
+            tenant: Option<String>,
+            exchange_id: String,
+            #[serde(default)]
+            pool: Option<String>,
+            #[serde(default)]
+            durability: ExchangeDurabilityMode,
+            #[serde(default)]
+            ttl_ms: Option<u64>,
+            #[serde(default)]
+            partition_scheme: Option<ExchangePartitionScheme>,
+            #[serde(default)]
+            initial_writer_fence: u64,
+            #[serde(default)]
+            idempotency_key: Option<String>,
+            #[serde(default)]
+            now_unix_ms: Option<u64>,
+        }
+        let parsed: CreateExchangeHttpBody = match serde_json::from_slice(body) {
+            Ok(val) => val,
+            Err(error) => {
+                return HttpResponse::error(
+                    400,
+                    format!("invalid create exchange payload: {error}"),
+                );
+            }
+        };
+        let tenant = match resolve_request_tenant(principal, parsed.tenant.as_deref()) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        let req = CreateExchangeRequest {
+            tenant,
+            exchange_id: parsed.exchange_id,
+            pool: parsed.pool,
+            durability: parsed.durability,
+            ttl_ms: parsed.ttl_ms,
+            partition_scheme: parsed.partition_scheme,
+            initial_writer_fence: parsed.initial_writer_fence,
+            idempotency_key: parsed.idempotency_key,
+            now_unix_ms: parsed.now_unix_ms.unwrap_or_else(unix_now_ms),
+        };
+        match self.repo.create_exchange(&req).await {
+            Ok(exchange) => HttpResponse::json(200, &exchange),
+            Err(error) => error_response(error),
+        }
+    }
+
+    async fn handle_get_exchange_async(&self, tenant: &str, exchange_id: &str) -> HttpResponse {
+        if let Err(error) = validate_exchange_id(exchange_id) {
+            return error_response(error);
+        }
+        let now_ms = unix_now_ms();
+        match self.repo.get_exchange(tenant, exchange_id).await {
+            Ok(Some(ex)) if !ex.is_expired_at(now_ms) => HttpResponse::json(200, &ex),
+            Ok(Some(_) | None) => HttpResponse::error(404, "exchange not found"),
+            Err(error) => error_response(error),
+        }
+    }
+
+    async fn handle_drop_exchange_async(&self, tenant: &str, exchange_id: &str) -> HttpResponse {
+        if let Err(error) = validate_exchange_id(exchange_id) {
+            return error_response(error);
+        }
+        match self
+            .repo
+            .drop_exchange(tenant, exchange_id, unix_now_ms())
+            .await
+        {
+            Ok(Some(dropped)) => HttpResponse::json(200, &dropped),
+            Ok(None) => HttpResponse::error(404, "exchange not found"),
+            Err(error) => error_response(error),
+        }
+    }
+
+    async fn handle_seal_exchange_pack_async(
+        &self,
+        exchange_id: &str,
+        body: &[u8],
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        #[derive(Deserialize)]
+        struct SealPackHttpBody {
+            #[serde(default)]
+            tenant: Option<String>,
+            pack_id: String,
+            pack_digest: String,
+            total_bytes: u64,
+            #[serde(default)]
+            writer_fence: u64,
+            #[serde(default)]
+            barrier_id: Option<String>,
+            #[serde(default)]
+            idempotency_key: Option<String>,
+            #[serde(default)]
+            host_node_id: Option<String>,
+            #[serde(default)]
+            partitions: Vec<ExchangePackPartition>,
+            #[serde(default)]
+            items: Vec<ExchangePackItem>,
+            #[serde(default)]
+            now_unix_ms: Option<u64>,
+        }
+        if let Err(error) = validate_exchange_id(exchange_id) {
+            return error_response(error);
+        }
+        let parsed: SealPackHttpBody = match serde_json::from_slice(body) {
+            Ok(val) => val,
+            Err(error) => {
+                return HttpResponse::error(400, format!("invalid seal pack payload: {error}"));
+            }
+        };
+        let tenant = match resolve_request_tenant(principal, parsed.tenant.as_deref()) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        let req = SealPackRequest {
+            tenant,
+            exchange_id: exchange_id.to_owned(),
+            pack_id: parsed.pack_id,
+            pack_digest: parsed.pack_digest,
+            total_bytes: parsed.total_bytes,
+            writer_fence: parsed.writer_fence,
+            barrier_id: parsed.barrier_id,
+            idempotency_key: parsed.idempotency_key,
+            host_node_id: parsed.host_node_id,
+            partitions: parsed.partitions,
+            items: parsed.items,
+            now_unix_ms: parsed.now_unix_ms.unwrap_or_else(unix_now_ms),
+        };
+        match self.repo.seal_exchange_pack(&req).await {
+            Ok(exchange) => HttpResponse::json(200, &exchange),
+            Err(error) => error_response(error),
+        }
+    }
+
+    async fn handle_commit_exchange_barrier_async(
+        &self,
+        exchange_id: &str,
+        body: &[u8],
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        #[derive(Deserialize)]
+        struct CommitBarrierHttpBody {
+            #[serde(default)]
+            tenant: Option<String>,
+            barrier_id: String,
+            #[serde(default)]
+            writer_fence: u64,
+            #[serde(default)]
+            idempotency_key: Option<String>,
+            #[serde(default)]
+            final_pack: Option<SealPackRequest>,
+            #[serde(default)]
+            now_unix_ms: Option<u64>,
+        }
+        if let Err(error) = validate_exchange_id(exchange_id) {
+            return error_response(error);
+        }
+        let parsed: CommitBarrierHttpBody = match serde_json::from_slice(body) {
+            Ok(val) => val,
+            Err(error) => {
+                return HttpResponse::error(
+                    400,
+                    format!("invalid commit barrier payload: {error}"),
+                );
+            }
+        };
+        let tenant = match resolve_request_tenant(principal, parsed.tenant.as_deref()) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        let now_ms = parsed.now_unix_ms.unwrap_or_else(unix_now_ms);
+        let final_pack = parsed.final_pack.map(|mut pack| {
+            pack.tenant.clone_from(&tenant);
+            exchange_id.clone_into(&mut pack.exchange_id);
+            if pack.now_unix_ms == 0 {
+                pack.now_unix_ms = now_ms;
+            }
+            pack
+        });
+        let req = CommitBarrierRequest {
+            tenant,
+            exchange_id: exchange_id.to_owned(),
+            barrier_id: parsed.barrier_id,
+            writer_fence: parsed.writer_fence,
+            idempotency_key: parsed.idempotency_key,
+            final_pack,
+            now_unix_ms: now_ms,
+        };
+        match self.repo.commit_exchange_barrier(&req).await {
+            Ok(exchange) => HttpResponse::json(200, &exchange),
+            Err(error) => error_response(error),
+        }
+    }
+
+    async fn handle_list_exchange_ranges_async(
+        &self,
+        exchange_id: &str,
+        query: Option<&str>,
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        if let Err(error) = validate_exchange_id(exchange_id) {
+            return error_response(error);
+        }
+        let tenant = match principal.resolve_tenant(parse_query_string(query, "tenant").as_deref())
+        {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        let now_unix_ms = parse_query_string(query, "now_unix_ms")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or_else(unix_now_ms);
+        let max_heartbeat_age_ms = parse_query_string(query, "max_heartbeat_age_ms")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or_else(|| DefragConfig::default().max_heartbeat_age_ms);
+        let req = ExchangeRangeQuery {
+            tenant,
+            exchange_id: exchange_id.to_owned(),
+            partition_key: parse_query_string(query, "partition_key"),
+            item_key: parse_query_string(query, "item_key"),
+            exclude_node_id: parse_query_string(query, "exclude_node_id"),
+            now_unix_ms,
+            max_heartbeat_age_ms,
+        };
+        match self.repo.list_exchange_ranges(&req).await {
+            Ok(ranges) => HttpResponse::json(200, &ranges),
             Err(error) => error_response(error),
         }
     }
@@ -12734,7 +13125,9 @@ fn error_response(error: impl std::fmt::Display) -> HttpResponse {
         || message.contains("does not support required runtime compatibility class")
     {
         409
-    } else if message.starts_with("node ") && message.ends_with(" was not found") {
+    } else if (message.starts_with("node ") || message.starts_with("exchange "))
+        && message.ends_with(" was not found")
+    {
         404
     } else if message.contains("control store") {
         500
@@ -23410,5 +23803,290 @@ mod tests {
             .dispatch_async("DELETE", "/v1/harnesses/codex@0.48.0", None, b"")
             .await;
         assert_eq!(del_missing.status, 404);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn exchange_http_endpoints_enforce_rbac_tenant_binding_fences_and_peer_hints() {
+        use crate::{NodeHeartbeatMetrics, NodeId, Role, SqliteStore, generate_api_key};
+        use serde_json::Value;
+
+        let now_ms = super::unix_now_ms();
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-exchange-http-{}-{now_ms}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let store = SqliteStore::open(dir.join("control.db")).expect("open sqlite");
+
+        // Provision Tenant, ReadOnly, and Builder keys for tenant `acme` plus Tenant key for `beta`.
+        let (acme_tenant_key, acme_tenant_tok) = generate_api_key(
+            "ex-acme-rw",
+            "acme",
+            Role::Tenant,
+            "acme rw".to_owned(),
+            now_ms,
+            None,
+        )
+        .unwrap();
+        let (acme_ro_key, acme_ro_tok) = generate_api_key(
+            "ex-acme-ro",
+            "acme",
+            Role::ReadOnly,
+            "acme ro".to_owned(),
+            now_ms,
+            None,
+        )
+        .unwrap();
+        let (acme_builder_key, acme_builder_tok) = generate_api_key(
+            "ex-acme-bld",
+            "acme",
+            Role::Builder,
+            "acme builder".to_owned(),
+            now_ms,
+            None,
+        )
+        .unwrap();
+        let (beta_tenant_key, beta_tenant_tok) = generate_api_key(
+            "ex-beta-rw",
+            "beta",
+            Role::Tenant,
+            "beta rw".to_owned(),
+            now_ms,
+            None,
+        )
+        .unwrap();
+        for key in [
+            &acme_tenant_key,
+            &acme_ro_key,
+            &acme_builder_key,
+            &beta_tenant_key,
+        ] {
+            store.create_api_key(key).unwrap();
+        }
+
+        let pack_digest = "a".repeat(64);
+        let item_sha = "b".repeat(64);
+        // Register live node advertising `cas:<pack_digest>` and `peer_advertise_addr`.
+        store
+            .heartbeat_with_metrics(
+                &NodeId::new("node-a").unwrap(),
+                NodeHeartbeatMetrics {
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 8192,
+                    cached_artifacts: vec![format!("cas:{pack_digest}")],
+                    peer_advertise_addr: Some("http://10.0.0.11:9201".to_owned()),
+                    ..NodeHeartbeatMetrics::default()
+                },
+                now_ms,
+            )
+            .unwrap();
+
+        let mut server = ControlServer::from_repository(Arc::new(store)).expect("server");
+        server.config.api_token = Some("admin-root-secret".to_owned());
+        server.config.require_api_token = true;
+
+        let create_body = serde_json::to_vec(&serde_json::json!({
+            "exchange_id": "rl-run-1",
+            "durability": "durable",
+            "initial_writer_fence": 1,
+            "idempotency_key": "create-ex-1",
+            "now_unix_ms": now_ms,
+        }))
+        .unwrap();
+
+        // Unauthenticated -> 401; ReadOnly -> 403; Builder -> 403.
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/exchanges", None, &create_body)
+                .await
+                .status,
+            401
+        );
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/exchanges",
+                    Some(&format!("Bearer {acme_ro_tok}")),
+                    &create_body
+                )
+                .await
+                .status,
+            403
+        );
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/exchanges",
+                    Some(&format!("Bearer {acme_builder_tok}")),
+                    &create_body
+                )
+                .await
+                .status,
+            403
+        );
+
+        // Tenant acme creates exchange cleanly.
+        let acme_auth = format!("Bearer {acme_tenant_tok}");
+        let acme_ro_auth = format!("Bearer {acme_ro_tok}");
+        let beta_auth = format!("Bearer {beta_tenant_tok}");
+        let create_resp = server
+            .dispatch_async("POST", "/v1/exchanges", Some(&acme_auth), &create_body)
+            .await;
+        assert_eq!(create_resp.status, 200);
+
+        // Cross-tenant attempt by acme specifying tenant=beta -> 403.
+        let cross_body = serde_json::to_vec(&serde_json::json!({
+            "tenant": "beta",
+            "exchange_id": "hijack",
+        }))
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/exchanges", Some(&acme_auth), &cross_body)
+                .await
+                .status,
+            403
+        );
+
+        // Seal pack on acme's exchange with fence=2.
+        let seal_body = serde_json::to_vec(&serde_json::json!({
+            "pack_id": "pack-0001",
+            "pack_digest": pack_digest,
+            "total_bytes": 128,
+            "writer_fence": 2,
+            "host_node_id": "node-a",
+            "idempotency_key": "seal-1",
+            "partitions": [{
+                "partition_key": "p0",
+                "offset": 0,
+                "len": 128,
+                "item_count": 1,
+            }],
+            "items": [{
+                "partition_key": "p0",
+                "item_key": "traj-0.json",
+                "offset": 0,
+                "len": 128,
+                "item_sha256": item_sha,
+                "producer_sandbox": "sb-0",
+            }],
+            "now_unix_ms": now_ms,
+        }))
+        .unwrap();
+        let seal_resp = server
+            .dispatch_async(
+                "POST",
+                "/v1/exchanges/rl-run-1/packs",
+                Some(&acme_auth),
+                &seal_body,
+            )
+            .await;
+        assert_eq!(seal_resp.status, 200);
+
+        // Stale writer fence=1 must fail closed (409).
+        let stale_body = serde_json::to_vec(&serde_json::json!({
+            "pack_id": "pack-0002",
+            "pack_digest": "c".repeat(64),
+            "total_bytes": 16,
+            "writer_fence": 1,
+            "now_unix_ms": now_ms,
+        }))
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/exchanges/rl-run-1/packs",
+                    Some(&acme_auth),
+                    &stale_body
+                )
+                .await
+                .status,
+            409
+        );
+
+        // ReadOnly acme caller can query ranges and sees live peer_hints from node-a.
+        let ranges_resp = server
+            .dispatch_async(
+                "GET",
+                &format!("/v1/exchanges/rl-run-1/ranges?partition_key=p0&now_unix_ms={now_ms}"),
+                Some(&acme_ro_auth),
+                b"",
+            )
+            .await;
+        assert_eq!(ranges_resp.status, 200);
+        let ranges_val: Value = serde_json::from_slice(&ranges_resp.body).unwrap();
+        assert_eq!(ranges_val["ranges"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            ranges_val["ranges"][0]["peer_hints"][0],
+            "http://10.0.0.11:9201"
+        );
+        assert_eq!(
+            ranges_val["partitions"][0]["peer_hints"][0],
+            "http://10.0.0.11:9201"
+        );
+
+        // Tenant beta cannot see acme's exchange (404 under beta scope, 403 if requesting tenant=acme).
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "GET",
+                    "/v1/exchanges/rl-run-1/ranges",
+                    Some(&beta_auth),
+                    b""
+                )
+                .await
+                .status,
+            404
+        );
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "GET",
+                    "/v1/exchanges/rl-run-1/ranges?tenant=acme",
+                    Some(&beta_auth),
+                    b""
+                )
+                .await
+                .status,
+            403
+        );
+
+        // Commit barrier + drop exchange cleanly.
+        let barrier_body = serde_json::to_vec(&serde_json::json!({
+            "barrier_id": "epoch-1",
+            "writer_fence": 3,
+            "now_unix_ms": now_ms,
+        }))
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "POST",
+                    "/v1/exchanges/rl-run-1/commit-barrier",
+                    Some(&acme_auth),
+                    &barrier_body
+                )
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            server
+                .dispatch_async("DELETE", "/v1/exchanges/rl-run-1", Some(&acme_auth), b"")
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/v1/exchanges/rl-run-1", Some(&acme_auth), b"")
+                .await
+                .status,
+            404
+        );
     }
 }

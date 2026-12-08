@@ -30,13 +30,14 @@ pub const DEFAULT_SNAPSHOT_UPLOAD_CONCURRENCY: usize = 4;
 pub const MAX_SNAPSHOT_UPLOAD_CONCURRENCY: usize = 32;
 
 /// Durable write-ahead record persisted under `<root>/pending_remote_uploads/`
-/// while a locally committed checkpoint awaits remote object-store publication.
+/// while a locally committed checkpoint or raw CAS pack blob awaits remote
+/// object-store publication.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PendingRemoteUpload {
     pub sandbox_id: String,
     pub checkpoint_id: String,
     /// All immutable local CAS digests that must remain pinned against cache
-    /// eviction until remote publication succeeds or the checkpoint is deleted.
+    /// eviction until remote publication succeeds or the checkpoint/pack is deleted.
     pub blobs: Vec<Digest>,
     /// Estimated local disk footprint reserved against the upload backpressure budget.
     pub estimated_bytes: u64,
@@ -44,7 +45,35 @@ pub struct PendingRemoteUpload {
     /// in the background before uploading.
     #[serde(default)]
     pub needs_memory_chunk_index: bool,
+    /// When `Some(digest)`, uploads this single immutable local CAS blob raw
+    /// (bypassing outer transport compression so HTTP `206 Range` fetches work
+    /// at exact byte offsets on remote OSS) instead of a checkpoint manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_blob_digest: Option<Digest>,
     pub enqueued_at_unix_ms: u64,
+}
+
+impl PendingRemoteUpload {
+    /// Builds a durable write-ahead upload entry for one raw immutable CAS blob
+    /// (such as a coalesced exchange Pack Blob).
+    #[must_use]
+    pub fn for_raw_blob(
+        owner_id: impl Into<String>,
+        pack_id: impl Into<String>,
+        digest: Digest,
+        estimated_bytes: u64,
+        enqueued_at_unix_ms: u64,
+    ) -> Self {
+        Self {
+            sandbox_id: owner_id.into(),
+            checkpoint_id: pack_id.into(),
+            blobs: vec![digest.clone()],
+            estimated_bytes,
+            needs_memory_chunk_index: false,
+            raw_blob_digest: Some(digest),
+            enqueued_at_unix_ms,
+        }
+    }
 }
 
 /// Result returned by [`LayerStore::commit_checkpoint_local`] and
@@ -403,6 +432,112 @@ impl CheckpointUploadManager {
         let _ = self.try_enqueue(upload);
     }
 
+    /// Persists a durable WAL entry, pins `digest` against cache eviction, and
+    /// enqueues one locally committed raw CAS blob (such as a sealed coalesced
+    /// Pack Blob) for asynchronous raw upload to remote object storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] when WAL persistence fails or the upload
+    /// manager is shut down / has no live worker threads.
+    pub fn enqueue_raw_blob(
+        &self,
+        owner_id: &str,
+        pack_id: &str,
+        digest: &Digest,
+        estimated_bytes: u64,
+    ) -> Result<PendingRemoteUpload, StorageError> {
+        let now_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let pending = PendingRemoteUpload::for_raw_blob(
+            owner_id,
+            pack_id,
+            digest.clone(),
+            estimated_bytes,
+            now_unix_ms,
+        );
+        self.inner.store.write_pending_remote_upload(&pending)?;
+        self.inner
+            .store
+            .pin_upload_digests(std::slice::from_ref(digest));
+        if let Err(err) = self.try_enqueue(pending.clone()) {
+            if self
+                .inner
+                .store
+                .remove_pending_remote_upload_checked(owner_id, pack_id)
+                .unwrap_or(false)
+            {
+                self.inner
+                    .store
+                    .unpin_upload_digests(std::slice::from_ref(digest));
+            }
+            return Err(err);
+        }
+        Ok(pending)
+    }
+
+    /// Blocks until a queued raw blob upload `(owner_id, pack_id)` finishes
+    /// remote publication (or fails / times out).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Backend`] if the upload fails, is not durable, or times out.
+    pub fn wait_for_raw_blob(
+        &self,
+        owner_id: &str,
+        pack_id: &str,
+        digest: &Digest,
+        timeout: Duration,
+    ) -> Result<(), StorageError> {
+        let key = (owner_id.to_owned(), pack_id.to_owned());
+        let deadline = Instant::now() + timeout;
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            match guard.fsm.wait_barrier(&key) {
+                UploadBarrierStatus::WaitActive => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(StorageError::Backend(format!(
+                            "timed out waiting for raw blob {owner_id}/{pack_id} ({digest}) remote durability after {} ms",
+                            timeout.as_millis()
+                        )));
+                    }
+                    let wait = deadline.saturating_duration_since(now);
+                    let (next_guard, _) = self
+                        .inner
+                        .done_cv
+                        .wait_timeout(guard, wait)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard = next_guard;
+                }
+                UploadBarrierStatus::Failed => {
+                    let reason = guard
+                        .fsm
+                        .failed_outcomes
+                        .get(&key)
+                        .map_or("unknown error", String::as_str);
+                    return Err(StorageError::Backend(format!(
+                        "remote upload failed for raw blob {owner_id}/{pack_id} ({digest}): {reason}"
+                    )));
+                }
+                UploadBarrierStatus::Durable => return Ok(()),
+                UploadBarrierStatus::CheckRemoteStore => break,
+            }
+        }
+        drop(guard);
+        if self.inner.store.is_blob_remote_durable(digest) {
+            return Ok(());
+        }
+        Err(StorageError::Backend(format!(
+            "raw blob {owner_id}/{pack_id} ({digest}) is not durable in remote storage"
+        )))
+    }
+
     /// Startup crash-recovery scan: reads all durable WAL entries from
     /// `<storage_root>/pending_remote_uploads/`, re-pins their referenced local
     /// CAS blobs against cache eviction, and re-enqueues them for remote upload.
@@ -592,16 +727,39 @@ fn upload_worker_loop(inner: &UploadQueueInner) {
         let max_backoff_ms =
             u64::try_from(inner.config.retry_max_delay.as_millis()).unwrap_or(u64::MAX);
         for attempt in 1..=inner.config.max_attempts {
-            let (attempt_outcome, err_msg) = match inner
-                .store
-                .publish_checkpoint_remote(&job.sandbox_id, &job.checkpoint_id)
-            {
-                Ok(_) => (UploadAttemptOutcome::Published, None),
-                Err(StorageError::ManifestNotFound { .. }) => (
-                    UploadAttemptOutcome::ManifestRemoved,
-                    Some("checkpoint manifest removed before upload".to_owned()),
-                ),
-                Err(err) => (UploadAttemptOutcome::TransientError, Some(err.to_string())),
+            let (attempt_outcome, err_msg) = if let Some(raw_digest) = &job.raw_blob_digest {
+                match inner.store.publish_local_raw_blob_remote(raw_digest) {
+                    Ok(_) => {
+                        if inner
+                            .store
+                            .remove_pending_remote_upload_checked(
+                                &job.sandbox_id,
+                                &job.checkpoint_id,
+                            )
+                            .unwrap_or(false)
+                        {
+                            inner.store.unpin_upload_digests(&job.blobs);
+                        }
+                        (UploadAttemptOutcome::Published, None)
+                    }
+                    Err(StorageError::BlobNotFound(_)) => (
+                        UploadAttemptOutcome::ManifestRemoved,
+                        Some("local raw blob removed before remote upload".to_owned()),
+                    ),
+                    Err(err) => (UploadAttemptOutcome::TransientError, Some(err.to_string())),
+                }
+            } else {
+                match inner
+                    .store
+                    .publish_checkpoint_remote(&job.sandbox_id, &job.checkpoint_id)
+                {
+                    Ok(_) => (UploadAttemptOutcome::Published, None),
+                    Err(StorageError::ManifestNotFound { .. }) => (
+                        UploadAttemptOutcome::ManifestRemoved,
+                        Some("checkpoint manifest removed before upload".to_owned()),
+                    ),
+                    Err(err) => (UploadAttemptOutcome::TransientError, Some(err.to_string())),
+                }
             };
             let current_backoff_ms = u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX);
             match evaluate_upload_attempt(
@@ -1106,6 +1264,7 @@ mod tests {
             blobs: Vec::new(),
             estimated_bytes: 100,
             needs_memory_chunk_index: false,
+            raw_blob_digest: None,
             enqueued_at_unix_ms: 0,
         };
         assert!(manager.try_enqueue(pending).is_err());

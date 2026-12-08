@@ -5,6 +5,8 @@ pub mod fsm;
 pub mod isolation;
 pub mod stdio;
 
+pub use cache::{SharedNvmeCacheBudget, hrw_chunk_score, hrw_score, rank_cache_nodes_hrw};
+pub use fsm::vfs::{NvmeCacheDomain, NvmeCachePoolState};
 pub use isolation::{
     IsolationClass, IsolationRequirement, IsolationUpgradePolicy, MAX_CPU_MILLICORES,
     MIN_CPU_MILLICORES, RuntimeCapability, default_micro_vm_capabilities, driver_version_satisfies,

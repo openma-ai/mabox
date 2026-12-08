@@ -604,6 +604,8 @@ mod tests {
         NodeCapacityView {
             id: id.to_owned(),
             pool: "default".to_owned(),
+            availability_zone: None,
+            role: crate::NodeRole::Compute,
             capacity_cpu: 16,
             capacity_memory_mib: 32_768,
             allocated_cpu: 0,

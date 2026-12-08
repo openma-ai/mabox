@@ -19,7 +19,8 @@ pub use mabox_protocol::exchange::{
 };
 
 use crate::{
-    ControlError, MAX_PEER_HINTS, NodeLifecycleState, PersistedNode, normalize_pool_id,
+    ControlError, MAX_PEER_HINTS, NodeLifecycleState, PersistedNode,
+    availability_zones_compatible_for_peer_cache, normalize_availability_zone, normalize_pool_id,
     validate_pool_name,
 };
 
@@ -472,11 +473,51 @@ pub fn apply_commit_barrier(
 
 /// Resolves live healthy same-pool peer URLs holding `pack_digest` (combining
 /// node heartbeat `cached_artifacts` `cas:<digest>` entries and the live
-/// `host_node_id` `peer_advertise_addr`).
+/// `host_node_id` `peer_advertise_addr`) under zero-AZ defaults.
 #[must_use]
 pub fn resolve_pack_peer_hints(
     nodes: &[PersistedNode],
     pool: &str,
+    pack_digest: &str,
+    host_node_id: Option<&str>,
+    exclude_node_id: Option<&str>,
+    now_unix_ms: u64,
+    max_heartbeat_age_ms: u64,
+) -> Vec<String> {
+    let requester_az = exclude_node_id.and_then(|req_id| {
+        nodes
+            .iter()
+            .find(|n| n.id == req_id)
+            .and_then(|n| n.availability_zone.as_deref())
+    });
+    resolve_pack_peer_hints_in_az(
+        nodes,
+        pool,
+        requester_az,
+        false,
+        pack_digest,
+        host_node_id,
+        exclude_node_id,
+        now_unix_ms,
+        max_heartbeat_age_ms,
+    )
+}
+
+/// Resolves live healthy same-pool peer URLs holding `pack_digest` with strict
+/// AZ topology enforcement (Issue #85 Phase 0):
+/// - When `allow_cross_az == false` (`ExchangeDurabilityMode::Durable`), strictly
+///   restricts peer hints to the requester's `availability_zone` (failing closed
+///   on AZ mismatch so ordinary cache acceleration never crosses AZ boundaries).
+/// - When `allow_cross_az == true` (`ExchangeDurabilityMode::Ephemeral` /
+///   `LocalOnly`, where remote OSS has no copy), permits cross-AZ peers while
+///   still preferring same-AZ peers ahead of cross-AZ peers.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_pack_peer_hints_in_az(
+    nodes: &[PersistedNode],
+    pool: &str,
+    requester_az: Option<&str>,
+    allow_cross_az: bool,
     pack_digest: &str,
     host_node_id: Option<&str>,
     exclude_node_id: Option<&str>,
@@ -492,7 +533,7 @@ pub fn resolve_pack_peer_hints(
         }
     };
 
-    let is_eligible = |node: &PersistedNode| -> bool {
+    let is_eligible = |node: &PersistedNode| -> Option<bool> {
         if exclude_node_id == Some(node.id.as_str())
             || node.pool_id() != target_pool
             || matches!(
@@ -500,26 +541,39 @@ pub fn resolve_pack_peer_hints(
                 NodeLifecycleState::Drained | NodeLifecycleState::Retired
             )
         {
-            return false;
+            return None;
+        }
+        let same_az = availability_zones_compatible_for_peer_cache(
+            requester_az,
+            node.availability_zone.as_deref(),
+        );
+        if !allow_cross_az && !same_az {
+            return None;
         }
         if max_heartbeat_age_ms > 0
             && now_unix_ms.saturating_sub(node.last_heartbeat_unix_ms) > max_heartbeat_age_ms
         {
-            return false;
+            return None;
         }
-        true
+        Some(same_az)
     };
 
-    // Pass 1: nodes explicitly advertising `cas:<pack_digest>` in `cached_artifacts`.
+    // Pass 1: nodes explicitly advertising `cas:<pack_digest>` in `cached_artifacts`
+    // (same-AZ ranked ahead of cross-AZ when `allow_cross_az == true`).
+    let mut advertised: Vec<(bool, &str)> = Vec::new();
     for node in nodes {
-        if !is_eligible(node) {
+        let Some(same_az) = is_eligible(node) else {
             continue;
-        }
+        };
         if let Some(addr) = node.peer_advertise_addr.as_deref()
             && node.cached_artifacts.iter().any(|k| k == &cas_key)
         {
-            push_unique(addr);
+            advertised.push((same_az, addr));
         }
+    }
+    advertised.sort_by_key(|left| std::cmp::Reverse(left.0));
+    for (_, addr) in advertised {
+        push_unique(addr);
     }
 
     // Pass 2: live originating `host_node_id` (closes the window between
@@ -527,7 +581,7 @@ pub fn resolve_pack_peer_hints(
     if let Some(host_id) = host_node_id {
         for node in nodes {
             if node.id == host_id
-                && is_eligible(node)
+                && is_eligible(node).is_some()
                 && let Some(addr) = node.peer_advertise_addr.as_deref()
             {
                 push_unique(addr);
@@ -556,13 +610,25 @@ pub fn build_exchange_ranges_response(
         });
     }
 
+    let requester_az = normalize_availability_zone(query.availability_zone.clone()).or_else(|| {
+        query.exclude_node_id.as_deref().and_then(|req_id| {
+            nodes
+                .iter()
+                .find(|n| n.id == req_id)
+                .and_then(|n| n.availability_zone.clone())
+        })
+    });
+    let allow_cross_az = exchange.durability == ExchangeDurabilityMode::Ephemeral;
+
     let mut ranges = Vec::new();
     let mut partitions = Vec::new();
 
     for pack in &exchange.packs {
-        let peer_hints = resolve_pack_peer_hints(
+        let peer_hints = resolve_pack_peer_hints_in_az(
             nodes,
             &exchange.pool,
+            requester_az.as_deref(),
+            allow_cross_az,
             &pack.pack_digest,
             pack.host_node_id.as_deref(),
             query.exclude_node_id.as_deref(),

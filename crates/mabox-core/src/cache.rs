@@ -1,9 +1,13 @@
 //! Bounded, scan-resistant caches for immutable data and derived metadata.
 
 use std::borrow::Borrow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::hash::{BuildHasher, Hash, RandomState};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use crate::fsm::vfs::{NvmeCacheDomain, NvmeCachePoolState};
 
 /// A four-row count-min sketch with packed 4-bit counters and a Bloom doorkeeper.
 ///
@@ -439,6 +443,264 @@ impl<K: Eq + Hash + Clone, V> ShardedAdmissionCache<K, V> {
         let hash = self.hasher.hash_one(key);
         let idx = usize::try_from(hash % (self.shards.len() as u64)).unwrap_or(0);
         &self.shards[idx]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Rendezvous Hashing (HRW) for Tier-2 AZ Shared Cache (Issue #85)
+// ---------------------------------------------------------------------------
+
+/// Computes a deterministic 64-bit Rendezvous (HRW — Highest Random Weight)
+/// score for `(key, node_id)` using 64-bit FNV-1a followed by `SplitMix64`
+/// avalanche mixing.
+#[must_use]
+pub fn hrw_score(key: &str, node_id: &str) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    let mut h = FNV_OFFSET;
+    for byte in key.as_bytes() {
+        h ^= u64::from(*byte);
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h ^= 0xff_u64;
+    h = h.wrapping_mul(FNV_PRIME);
+    for byte in node_id.as_bytes() {
+        h ^= u64::from(*byte);
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    splitmix64(h)
+}
+
+/// Computes a deterministic 64-bit Rendezvous (HRW) score for one immutable
+/// CAS chunk `(digest, chunk_idx)` against Tier-2 cache node `node_id`.
+///
+/// Shards hot read-only chunks uniformly across same-AZ `CacheOnly` nodes
+/// (1 copy per AZ) with minimal `~1/N` key remapping churn on node add/remove.
+#[must_use]
+pub fn hrw_chunk_score(digest: &str, chunk_idx: u64, node_id: &str) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    let mut h = FNV_OFFSET;
+    for byte in digest.as_bytes() {
+        h ^= u64::from(*byte);
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h ^= 0xff_u64;
+    h = h.wrapping_mul(FNV_PRIME);
+    for byte in chunk_idx.to_le_bytes() {
+        h ^= u64::from(byte);
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h ^= 0xfe_u64;
+    h = h.wrapping_mul(FNV_PRIME);
+    for byte in node_id.as_bytes() {
+        h ^= u64::from(*byte);
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    splitmix64(h)
+}
+
+const fn splitmix64(mut h: u64) -> u64 {
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+/// Ranks `candidates` in descending deterministic Rendezvous (HRW) order for
+/// `(digest, chunk_idx)`, breaking exact hash ties deterministically by `node_id`.
+#[must_use]
+pub fn rank_cache_nodes_hrw<'a, T>(
+    digest: &str,
+    chunk_idx: u64,
+    candidates: &'a [T],
+    node_id_of: impl Fn(&T) -> &str,
+) -> Vec<&'a T> {
+    let mut scored: Vec<(u64, &str, &'a T)> = candidates
+        .iter()
+        .map(|item| {
+            let id = node_id_of(item);
+            (hrw_chunk_score(digest, chunk_idx, id), id, item)
+        })
+        .collect();
+    scored.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(right.1)));
+    scored.into_iter().map(|(_, _, item)| item).collect()
+}
+
+// ---------------------------------------------------------------------------
+// Unified Host NVMe Cache Budget Coordinator (Issue #85)
+// ---------------------------------------------------------------------------
+
+type NvmeReclaimFn = Arc<dyn Fn(u64) -> Option<u64> + Send + Sync>;
+
+struct SharedNvmeBudgetInner {
+    pool: NvmeCachePoolState,
+    reclaimers: BTreeMap<NvmeCacheDomain, NvmeReclaimFn>,
+}
+
+/// Thread-safe host-wide `NVMe` cache budget coordinator shared across
+/// `mabox-storage::LayerStore`, `mabox-vfs::TenantReadCache`, and OCI layers.
+///
+/// Delegates exact byte conservation and deterministic cross-domain reclaim
+/// planning to the pure FVDD [`NvmeCachePoolState`] while guaranteeing zero
+/// lock-inversion deadlocks (consumer reclaimer callbacks are always invoked
+/// outside the budget mutex with a re-entrancy guard).
+pub struct SharedNvmeCacheBudget {
+    inner: Mutex<SharedNvmeBudgetInner>,
+    reclaiming: AtomicBool,
+}
+
+impl fmt::Debug for SharedNvmeCacheBudget {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        formatter
+            .debug_struct("SharedNvmeCacheBudget")
+            .field("total_capacity_bytes", &guard.pool.total_capacity_bytes)
+            .field("total_used_bytes", &guard.pool.total_used_bytes)
+            .field("domain_bytes", &guard.pool.domain_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+struct ReclaimGuard<'a>(&'a AtomicBool);
+
+impl Drop for ReclaimGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl SharedNvmeCacheBudget {
+    /// Creates a shared host `NVMe` cache budget enforcing `total_capacity_bytes`
+    /// across all attached cache domains.
+    #[must_use]
+    pub fn new(total_capacity_bytes: u64) -> Self {
+        Self {
+            inner: Mutex::new(SharedNvmeBudgetInner {
+                pool: NvmeCachePoolState::new(total_capacity_bytes),
+                reclaimers: BTreeMap::new(),
+            }),
+            reclaiming: AtomicBool::new(false),
+        }
+    }
+
+    /// Returns the unified host `NVMe` cache capacity ceiling in bytes.
+    #[must_use]
+    pub fn total_capacity_bytes(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pool
+            .total_capacity_bytes
+    }
+
+    /// Returns the total bytes currently tracked across all domains.
+    #[must_use]
+    pub fn total_used_bytes(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pool
+            .total_used_bytes
+    }
+
+    /// Returns the bytes currently tracked for `domain`.
+    #[must_use]
+    pub fn domain_used_bytes(&self, domain: NvmeCacheDomain) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pool
+            .domain_used(domain)
+    }
+
+    /// Returns the remaining shared capacity ceiling available to `domain`
+    /// given the current usage of all other domains.
+    #[must_use]
+    pub fn effective_limit_for(&self, domain: NvmeCacheDomain) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pool
+            .effective_limit_for(domain)
+    }
+
+    /// Registers or replaces the eviction callback for `domain`.
+    ///
+    /// The callback receives `target_free_bytes` and returns
+    /// `Some(new_domain_used_bytes)` (exact authoritative usage after eviction),
+    /// or `None` if the consumer has been dropped (allowing automatic cleanup).
+    /// Callers MUST NOT hold domain locks when calling
+    /// [`Self::record_usage_and_reclaim`].
+    pub fn register_reclaimer(
+        &self,
+        domain: NvmeCacheDomain,
+        reclaimer: Arc<dyn Fn(u64) -> Option<u64> + Send + Sync>,
+    ) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.reclaimers.insert(domain, reclaimer);
+    }
+
+    /// Updates `domain`'s tracked byte usage without invoking cross-domain
+    /// reclaim callbacks (safe to call from inside a reclaimer or on invalidation).
+    pub fn set_usage_only(&self, domain: NvmeCacheDomain, bytes: u64) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = guard.pool.set_domain_bytes(domain, bytes);
+    }
+
+    /// Updates `domain`'s tracked byte usage, invokes other domains' reclaimers
+    /// (outside the lock) if total usage exceeds `total_capacity_bytes`, and
+    /// returns the post-reclaim `effective_limit_for(domain)`.
+    pub fn record_usage_and_reclaim(&self, domain: NvmeCacheDomain, bytes: u64) -> u64 {
+        let callbacks: Vec<(NvmeCacheDomain, u64, NvmeReclaimFn)> = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let plan = guard.pool.set_domain_bytes(domain, bytes);
+            if plan.is_empty() {
+                return guard.pool.effective_limit_for(domain);
+            }
+            plan.into_iter()
+                .filter_map(|(target, want)| {
+                    guard
+                        .reclaimers
+                        .get(&target)
+                        .cloned()
+                        .map(|cb| (target, want, cb))
+                })
+                .collect()
+        };
+
+        if !callbacks.is_empty()
+            && self
+                .reclaiming
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            let _reclaim_guard = ReclaimGuard(&self.reclaiming);
+            let mut remaining_excess = self
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pool
+                .excess_bytes();
+            for (target_domain, planned_bytes, reclaimer) in callbacks {
+                if remaining_excess == 0 {
+                    break;
+                }
+                let ask = planned_bytes.min(remaining_excess);
+                let result = reclaimer(ask);
+                let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(new_used) = result {
+                    let _ = guard.pool.set_domain_bytes(target_domain, new_used);
+                } else {
+                    guard.reclaimers.remove(&target_domain);
+                    let _ = guard.pool.set_domain_bytes(target_domain, 0);
+                }
+                remaining_excess = guard.pool.excess_bytes();
+            }
+        }
+
+        self.effective_limit_for(domain)
     }
 }
 

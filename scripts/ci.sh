@@ -72,12 +72,13 @@ smoke() {
     cargo run -p mabox-cli --bin mabox --all-features --locked -- --help >/dev/null
     cargo run -p mabox-cli --bin mabox --all-features --locked -- doctor --json >/dev/null
     cargo run -p mabox-daemon --all-features --locked -- --help >/dev/null
+    cargo run -p mabox-dcs --bin mabox-dcs --all-features --locked -- --help >/dev/null
     cargo run -p mabox-node --bin mabox-node-agent --all-features --locked -- --help >/dev/null
 }
 
 scripts() {
     bash -n scripts/*.sh deploy/production/*.sh
-    python3 -m py_compile scripts/*.py benchmarks/harness/*.py
+    python3 -m py_compile scripts/*.py benchmarks/harness/*.py deploy/postgres/*.py
     python3 scripts/check_fvdd.py
 }
 
@@ -246,6 +247,7 @@ mutants() {
         --file crates/mabox-core/src/fsm/node/resource_pool.rs \
         --file crates/mabox-core/src/fsm/node/vz_slots.rs \
         --file crates/mabox-core/src/fsm/node/worker.rs \
+        --file crates/mabox-core/src/fsm/persistence/dcs_fencing.rs \
         --file crates/mabox-core/src/fsm/persistence/group_commit.rs \
         --file crates/mabox-core/src/fsm/persistence/schema_migration.rs \
         --file crates/mabox-core/src/fsm/policy.rs \

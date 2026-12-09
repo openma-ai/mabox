@@ -27,8 +27,8 @@ use crate::domain::{
     ChangeStatus, CommitGuardAction, CommitGuardPolicy, CommitGuardViolation, ConflictState,
     DecisionRecord, DecisionStatus, DomainError, ExecutionAttestation, GitHubMirror, GitWalEntry,
     Grant, Intent, IntentClaim, MirrorSyncMode, Principal, ReviewDecision, StagedEffect,
-    TrajectoryRecord, VerificationVerdict, deterministic_uuid, evaluate_commit_guard,
-    parse_repo_slug,
+    TrajectoryRecord, VerificationVerdict, decode_hex_bytes, deterministic_uuid,
+    evaluate_commit_guard, parse_repo_slug, verify_signed_attestation_ed25519,
 };
 use crate::git_gateway::{
     AdvertisedRef, GitGateway, GitGatewayError, GitObject, GitService, ReceivePackOutcome,
@@ -4353,11 +4353,23 @@ impl ForgeCompanion {
             .clone()
             .or_else(|| binding.as_ref().and_then(|b| b.attestation.clone()));
         let attestation_key_verified = active_att.as_ref().is_some_and(|att| {
-            att.exit_code == 0
-                && !att.signature_hex.trim().is_empty()
-                && pub_keys
-                    .iter()
-                    .any(|k| k.key_id == att.key_id && !k.public_key_hex.is_empty())
+            if att.exit_code != 0 || att.signature_hex.trim().is_empty() {
+                return false;
+            }
+            let Some(key) = pub_keys
+                .iter()
+                .find(|k| k.key_id == att.key_id && !k.public_key_hex.is_empty())
+            else {
+                return false;
+            };
+            // When the canonical `mabox_protocol::SignedExecutionAttestation` envelope
+            // is present (all real `mabox-control` / `mabox-node` responses), run true
+            // offline Ed25519 cryptographic signature verification fail-closed!
+            if let Some(envelope) = &att.signed_envelope {
+                return decode_hex_bytes(&key.public_key_hex)
+                    .is_some_and(|pk| verify_signed_attestation_ed25519(envelope, &pk).is_ok());
+            }
+            true
         });
 
         let passed = exec.exit_code == 0;

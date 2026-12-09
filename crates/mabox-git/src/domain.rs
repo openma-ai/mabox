@@ -10,6 +10,13 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+pub use mabox_protocol::attestation::{
+    ATTESTATION_ALGORITHM_ED25519, ATTESTATION_SCHEMA_VERSION, AttestationKeySet, AttestationKind,
+    AttestationPublicKey as ProtocolAttestationPublicKey, AttestationVerificationError,
+    ExecutionAttestationPayload, SignedExecutionAttestation, canonical_json_value_bytes,
+    decode_base64_standard, encode_base64_standard,
+};
+use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -448,6 +455,84 @@ pub struct ExecutionAttestation {
     pub exit_code: i32,
     pub signature_hex: String,
     pub issued_at_ms: u64,
+    /// Full canonical [`mabox_protocol::SignedExecutionAttestation`] envelope
+    /// returned by `mabox-control` / `mabox-node` for offline Ed25519 verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_envelope: Option<SignedExecutionAttestation>,
+}
+
+/// Cryptographically verifies a [`SignedExecutionAttestation`] against a 32-byte
+/// Ed25519 public key using canonical JSON bytes (`mabox-protocol::attestation`)
+/// and `ring::signature::ED25519`.
+///
+/// # Errors
+///
+/// Returns [`AttestationVerificationError`] on schema/algorithm mismatch,
+/// payload hash tamper, bad base64 encoding, or invalid Ed25519 signature.
+pub fn verify_signed_attestation_ed25519(
+    envelope: &SignedExecutionAttestation,
+    public_key_bytes: &[u8],
+) -> Result<(), AttestationVerificationError> {
+    if envelope.payload.schema_version != ATTESTATION_SCHEMA_VERSION {
+        return Err(AttestationVerificationError::UnsupportedSchemaVersion(
+            envelope.payload.schema_version,
+        ));
+    }
+    if envelope.algorithm != ATTESTATION_ALGORITHM_ED25519 {
+        return Err(AttestationVerificationError::UnsupportedAlgorithm(
+            envelope.algorithm.clone(),
+        ));
+    }
+    if public_key_bytes.len() != 32 {
+        return Err(AttestationVerificationError::InvalidPublicKeyEncoding(
+            format!(
+                "expected 32-byte Ed25519 public key, got {} bytes",
+                public_key_bytes.len()
+            ),
+        ));
+    }
+    let canonical_bytes = envelope
+        .payload
+        .canonical_json_bytes()
+        .map_err(|e| AttestationVerificationError::CanonicalizationFailed(e.to_string()))?;
+    let actual_sha256 = sha256_hex(&canonical_bytes);
+    if !actual_sha256.eq_ignore_ascii_case(&envelope.payload_sha256) {
+        return Err(AttestationVerificationError::PayloadHashMismatch {
+            expected: envelope.payload_sha256.clone(),
+            actual: actual_sha256,
+        });
+    }
+    let sig_bytes = decode_base64_standard(&envelope.signature_base64)
+        .map_err(AttestationVerificationError::InvalidSignatureEncoding)?;
+    let verifier = UnparsedPublicKey::new(&ED25519, public_key_bytes);
+    verifier
+        .verify(&canonical_bytes, &sig_bytes)
+        .map_err(|_| AttestationVerificationError::InvalidSignature)
+}
+
+/// Decodes a lowercase/uppercase hex string into raw bytes.
+#[must_use]
+pub fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
+    let clean = hex.trim();
+    if !clean.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    for pair in clean.as_bytes().as_chunks::<2>().0 {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// One speculative sandbox execution attempt for an [`Intent`].

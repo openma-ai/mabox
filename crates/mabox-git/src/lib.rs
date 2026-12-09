@@ -36,17 +36,21 @@ pub use dataset_export::{
     detect_raw_secret, export_datasets, parse_duration_ms,
 };
 pub use distill::{
-    DistillError, DistillInput, DistillResolution, DistillTier, OutputManifest, OutputRuntime,
-    PromoteRoute, PromoteRouteTarget, translate_authoritative_manifest, translate_workspace_dir,
-    validate_output_manifest,
+    DistillError, DistillInput, DistillResolution, DistillTier, OUTPUT_MANIFEST_PATH,
+    OutputManifest, OutputRuntime, PromoteRoute, PromoteRouteTarget,
+    translate_authoritative_manifest, translate_workspace_dir, validate_output_manifest,
 };
 pub use domain::{
-    Attempt, AttemptStatus, CapabilityLevel, ChangeBinding, ChangeRecord, ChangeReview,
-    ChangeStatus, CommitGuardAction, CommitGuardPolicy, CommitGuardViolation, ConflictState,
-    DecisionRecord, DecisionStatus, DomainError, ExecutionAttestation, GitHubMirror,
-    GitObjectIndexEntry, GitRefRecord, GitWalEntry, Grant, Intent, IntentClaim, MirrorSyncMode,
-    Principal, ReviewDecision, StagedEffect, TrajectoryRecord, VerificationVerdict,
-    deterministic_uuid, evaluate_commit_guard, parse_repo_slug, sha256_hex,
+    ATTESTATION_ALGORITHM_ED25519, ATTESTATION_SCHEMA_VERSION, Attempt, AttemptStatus,
+    AttestationKeySet, AttestationKind, AttestationVerificationError, CapabilityLevel,
+    ChangeBinding, ChangeRecord, ChangeReview, ChangeStatus, CommitGuardAction, CommitGuardPolicy,
+    CommitGuardViolation, ConflictState, DecisionRecord, DecisionStatus, DomainError,
+    ExecutionAttestation, ExecutionAttestationPayload, GitHubMirror, GitObjectIndexEntry,
+    GitRefRecord, GitWalEntry, Grant, Intent, IntentClaim, MirrorSyncMode, Principal,
+    ProtocolAttestationPublicKey, ReviewDecision, SignedExecutionAttestation, StagedEffect,
+    TrajectoryRecord, VerificationVerdict, canonical_json_value_bytes, decode_base64_standard,
+    decode_hex_bytes, deterministic_uuid, encode_base64_standard, evaluate_commit_guard,
+    parse_repo_slug, sha256_hex, verify_signed_attestation_ed25519,
 };
 pub use git_gateway::{
     AdvertisedRef, DELTA_MAX_CHAIN_DEPTH, DELTA_MIN_BLOB_BYTES, GitGateway, GitGatewayError,
@@ -84,12 +88,14 @@ pub use merge_queue::{
 };
 pub use pack_store::{
     CdnReadConfig, CdnReadThroughObjectStore, ChblPackCache, DEFAULT_HOT_CACHE_MAX_BYTES,
-    FilesystemObjectStore, GIT_PACK_KEY_PREFIX, HotCacheStats, HttpS3ObjectCasStore,
-    InMemoryObjectCasStore, LocalFsObjectCasStore, MaboxStorageObjectCasStore, ObjectCasStore,
-    ObjectStore, OssBdpPolicy, OssBdpSnapshot, OssBdpTelemetry, PackCompactionDecision,
-    PackCompactionPolicy, PackStore, PackStoreError, PackTtlCohort, StoredPackMeta,
-    canonical_pack_key, canonical_pack_key_for_cohort, evaluate_pack_compaction,
-    extract_pack_sha256, pack_cohort_from_key, validate_cas_key,
+    FilesystemObjectStore, FrequencySketch, GIT_PACK_KEY_PREFIX, GcsObjectStore, HotCacheStats,
+    HttpS3ObjectCasStore, InMemoryObjectCasStore, LocalFsObjectCasStore,
+    MaboxStorageObjectCasStore, NvmeCacheDomain, ObjectCasStore, ObjectStore, OssBdpPolicy,
+    OssBdpSnapshot, OssBdpTelemetry, PackCompactionDecision, PackCompactionPolicy, PackStore,
+    PackStoreError, PackTtlCohort, S3ObjectStore, SharedNvmeCacheBudget, StorageError,
+    StoredPackMeta, canonical_pack_key, canonical_pack_key_for_cohort, evaluate_pack_compaction,
+    extract_pack_sha256, hrw_chunk_score, hrw_score, pack_cohort_from_key, rank_cache_nodes_hrw,
+    validate_cas_key,
 };
 pub use runner::{
     AttachTarget, AttenuateGrantRequest, BakeMirrorRequest, BakeMirrorResponse, ChangeDetail,

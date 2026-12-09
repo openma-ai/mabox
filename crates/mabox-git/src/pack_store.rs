@@ -18,10 +18,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub use mabox_core::NvmeCacheDomain;
+pub use mabox_core::cache::{
+    FrequencySketch, SharedNvmeCacheBudget, hrw_chunk_score, hrw_score, rank_cache_nodes_hrw,
+};
 pub use mabox_storage::{
-    CdnReadConfig, CdnReadThroughObjectStore, FilesystemObjectStore, ObjectStore, OssBdpPolicy,
-    OssBdpSnapshot, OssBdpTelemetry, PackCompactionDecision, PackCompactionPolicy, PackTtlCohort,
-    StorageError, evaluate_pack_compaction,
+    CdnReadConfig, CdnReadThroughObjectStore, FilesystemObjectStore, GcsObjectStore, ObjectStore,
+    OssBdpPolicy, OssBdpSnapshot, OssBdpTelemetry, PackCompactionDecision, PackCompactionPolicy,
+    PackTtlCohort, S3ObjectStore, StorageError, evaluate_pack_compaction,
 };
 use serde::{Deserialize, Serialize};
 
@@ -365,6 +369,63 @@ impl MaboxStorageObjectCasStore {
         let mut adapter = Self::new(store, "");
         adapter.staging_dir = root_buf.join(".stage");
         Ok(adapter)
+    }
+
+    /// Creates a production S3-compatible [`S3ObjectStore`] adapter (real AWS
+    /// `SigV4`, R2, Alibaba OSS, `MinIO`, S3 Express One Zone, multipart, Range-GET,
+    /// and 1,000-key `DeleteObjects`), optionally accelerated by Edge CDN
+    /// Read-Through when `cdn_base_url` is provided.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PackStoreError::Remote`] if initializing [`S3ObjectStore`] fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn s3(
+        endpoint: &str,
+        bucket: &str,
+        region: &str,
+        access_key: Option<&str>,
+        secret_key: Option<&str>,
+        session_token: Option<&str>,
+        prefix: impl Into<String>,
+        cdn_base_url: Option<&str>,
+    ) -> Result<Self, PackStoreError> {
+        let store = S3ObjectStore::new(
+            endpoint,
+            bucket,
+            region,
+            access_key,
+            secret_key,
+            session_token,
+        )
+        .map_err(|e| PackStoreError::Remote(e.to_string()))?;
+        if let Some(cdn) = cdn_base_url.filter(|u| !u.trim().is_empty()) {
+            Ok(Self::with_cdn_read_through(store, cdn, prefix))
+        } else {
+            Ok(Self::new(Arc::new(store), prefix))
+        }
+    }
+
+    /// Creates a native Google Cloud Storage [`GcsObjectStore`] adapter using
+    /// ADC, optionally accelerated by Edge CDN Read-Through when `cdn_base_url`
+    /// is provided.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PackStoreError::Remote`] if initializing [`GcsObjectStore`] fails.
+    pub fn gcs(
+        endpoint: &str,
+        bucket: &str,
+        prefix: impl Into<String>,
+        cdn_base_url: Option<&str>,
+    ) -> Result<Self, PackStoreError> {
+        let store = GcsObjectStore::new(endpoint, bucket)
+            .map_err(|e| PackStoreError::Remote(e.to_string()))?;
+        if let Some(cdn) = cdn_base_url.filter(|u| !u.trim().is_empty()) {
+            Ok(Self::with_cdn_read_through(store, cdn, prefix))
+        } else {
+            Ok(Self::new(Arc::new(store), prefix))
+        }
     }
 
     /// Wraps any authoritative [`ObjectStore`] with ADR-021 read-only Edge CDN
@@ -838,7 +899,11 @@ impl ObjectCasStore for HttpS3ObjectCasStore {
     }
 }
 
-/// Snapshot metrics for the evictable CHBL `NVMe` hot pack cache.
+/// Minimum `FrequencySketch` counter required on an LRU victim before
+/// W-TinyLFU scan resistance rejects a cold one-hit candidate from evicting it.
+const TINYLFU_HOT_VICTIM_MIN_FREQ: u8 = 3;
+
+/// Snapshot metrics for the evictable CHBL + W-TinyLFU `NVMe` hot pack cache.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct HotCacheStats {
     pub max_bytes: u64,
@@ -847,6 +912,10 @@ pub struct HotCacheStats {
     pub hits: u64,
     pub misses: u64,
     pub evictions: u64,
+    /// Cold scan candidates rejected by `mabox_core::cache::FrequencySketch`
+    /// W-TinyLFU admission control to protect hot resident packs.
+    #[serde(default)]
+    pub rejected_admissions: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -857,7 +926,6 @@ struct CachedPackEntry {
     in_memory_bytes: Option<Vec<u8>>,
 }
 
-#[derive(Default)]
 struct ChblCacheState {
     entries: BTreeMap<String, CachedPackEntry>,
     used_bytes: u64,
@@ -865,16 +933,35 @@ struct ChblCacheState {
     hits: u64,
     misses: u64,
     evictions: u64,
+    rejected_admissions: u64,
+    sketch: FrequencySketch,
 }
 
-/// Bounded LRU / CHBL evictable hot pack cache (RFC-0003 §4.1 & §5).
+impl Default for ChblCacheState {
+    fn default() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            used_bytes: 0,
+            access_seq: 0,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+            rejected_admissions: 0,
+            sketch: FrequencySketch::new(1024),
+        }
+    }
+}
+
+/// Bounded W-TinyLFU / HRW evictable hot pack cache (RFC-0003 §4.1 & §5) backed
+/// by `mabox_core::cache::{FrequencySketch, rank_cache_nodes_hrw, SharedNvmeCacheBudget}`.
 ///
 /// Cold repositories occupy strictly **0 B** of local cache until read; evicted
 /// packs are removed from local disk immediately so `used_bytes <= max_bytes`
-/// holds as a hard invariant.
+/// holds as a hard invariant, while hot resident packs resist cold full-clone scans.
 pub struct ChblPackCache {
     cache_dir: Option<PathBuf>,
     max_bytes: u64,
+    shared_budget: Option<Arc<SharedNvmeCacheBudget>>,
     state: Mutex<ChblCacheState>,
 }
 
@@ -885,6 +972,7 @@ impl ChblPackCache {
         Self {
             cache_dir: None,
             max_bytes,
+            shared_budget: None,
             state: Mutex::new(ChblCacheState::default()),
         }
     }
@@ -901,23 +989,40 @@ impl ChblPackCache {
         Ok(Self {
             cache_dir: Some(dir),
             max_bytes,
+            shared_budget: None,
             state: Mutex::new(ChblCacheState::default()),
         })
     }
 
-    /// Consistent-Hash Bounded-Load (CHBL) deterministic shard assignment for `repo_id`
-    /// across `node_count` cache nodes (pure, deterministic SHA-256 jump hash).
+    /// Attaches a host-wide [`SharedNvmeCacheBudget`] (`mabox-core::cache`) so
+    /// pack cache usage coordinates cleanly with sandbox & VFS `NVMe` domains.
+    #[must_use]
+    pub fn with_shared_nvme_budget(mut self, budget: Arc<SharedNvmeCacheBudget>) -> Self {
+        self.shared_budget = Some(budget);
+        self
+    }
+
+    /// Highest-Random-Weight (Rendezvous Hashing) deterministic shard assignment
+    /// for `repo_id` across `node_count` cache nodes via `mabox_core::cache::hrw_score`.
     #[must_use]
     pub fn chbl_shard_for_repo(repo_id: &str, node_count: usize) -> usize {
         if node_count <= 1 {
             return 0;
         }
-        let digest = sha256_hex(repo_id.as_bytes());
-        let prefix = u64::from_str_radix(&digest[..16], 16).unwrap_or(0);
-        usize::try_from(prefix % u64::try_from(node_count).unwrap_or(1)).unwrap_or(0)
+        (0..node_count)
+            .max_by_key(|&idx| hrw_score(repo_id, &format!("node-{idx}")))
+            .unwrap_or(0)
     }
 
-    /// Attempts to read a cached pack by CAS key. Updates LRU sequence on hit.
+    /// Ranks cache node identifiers in deterministic descending Rendezvous (HRW)
+    /// order for `repo_id` using `mabox_core::cache::rank_cache_nodes_hrw`.
+    #[must_use]
+    pub fn rank_nodes_for_repo<'a>(repo_id: &str, node_ids: &'a [String]) -> Vec<&'a String> {
+        rank_cache_nodes_hrw(repo_id, 0, node_ids, String::as_str)
+    }
+
+    /// Attempts to read a cached pack by CAS key. Updates W-TinyLFU frequency
+    /// sketch (on both hit and miss) and LRU recency on hit.
     ///
     /// # Errors
     ///
@@ -928,6 +1033,7 @@ impl ChblPackCache {
             .state
             .lock()
             .map_err(|_| PackStoreError::Io("CHBL cache mutex poisoned".to_owned()))?;
+        guard.sketch.record(clean);
         if !guard.entries.contains_key(clean) {
             guard.misses += 1;
             return Ok(None);
@@ -958,6 +1064,7 @@ impl ChblPackCache {
             // Local file was externally evicted/reclaimed: clean up index entry and report miss.
             if let Some(removed) = guard.entries.remove(clean) {
                 guard.used_bytes = guard.used_bytes.saturating_sub(removed.size_bytes);
+                self.sync_shared_budget(guard.used_bytes);
             }
             guard.misses += 1;
             Ok(None)
@@ -981,6 +1088,7 @@ impl ChblPackCache {
             .state
             .lock()
             .map_err(|_| PackStoreError::Io("CHBL cache mutex poisoned".to_owned()))?;
+        guard.sketch.record(clean);
         if !guard.entries.contains_key(clean) {
             guard.misses += 1;
             return Ok(None);
@@ -1010,6 +1118,7 @@ impl ChblPackCache {
         } else {
             if let Some(removed) = guard.entries.remove(clean) {
                 guard.used_bytes = guard.used_bytes.saturating_sub(removed.size_bytes);
+                self.sync_shared_budget(guard.used_bytes);
             }
             guard.misses += 1;
             Ok(None)
@@ -1025,14 +1134,47 @@ impl ChblPackCache {
             if let Some(dir) = &self.cache_dir {
                 let _ = std::fs::remove_file(Self::disk_path(dir, key));
             }
+            self.sync_shared_budget(guard.used_bytes);
         }
     }
 
-    /// Inserts a verified pack into the bounded hot cache, evicting LRU entries
-    /// until `used_bytes + bytes.len() <= max_bytes`.
+    /// Evicts up to `target_free_bytes` least-recently-used cached packs (used by
+    /// host-wide [`SharedNvmeCacheBudget`] reclaim callbacks) and returns the
+    /// authoritative remaining cached byte usage.
+    #[must_use]
+    pub fn evict_bytes(&self, target_free_bytes: u64) -> u64 {
+        let Ok(mut guard) = self.state.lock() else {
+            return 0;
+        };
+        let mut freed = 0_u64;
+        while freed < target_free_bytes {
+            let Some(victim_key) = guard
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_access_seq)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = guard.entries.remove(&victim_key) {
+                guard.used_bytes = guard.used_bytes.saturating_sub(removed.size_bytes);
+                guard.evictions += 1;
+                freed = freed.saturating_add(removed.size_bytes);
+                if let Some(dir) = &self.cache_dir {
+                    let _ = std::fs::remove_file(Self::disk_path(dir, &victim_key));
+                }
+            }
+        }
+        self.sync_shared_budget(guard.used_bytes);
+        guard.used_bytes
+    }
+
+    /// Inserts a verified pack into the bounded hot cache with W-TinyLFU
+    /// scan-resistant admission control (`mabox_core::cache::FrequencySketch`),
+    /// evicting LRU entries until `used_bytes + bytes.len() <= effective_max_bytes`.
     ///
-    /// Packs larger than `max_bytes` are intentionally skipped (bypassing cache)
-    /// so the local disk budget is never exceeded.
+    /// Packs larger than `effective_max_bytes` or cold scan candidates rejected
+    /// by W-TinyLFU bypass local cache cleanly so hot repos stay resident.
     ///
     /// # Errors
     ///
@@ -1040,7 +1182,8 @@ impl ChblPackCache {
     pub fn put(&self, key: &str, bytes: &[u8]) -> Result<bool, PackStoreError> {
         let clean = validate_cas_key(key)?;
         let size_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        if self.max_bytes == 0 || size_bytes > self.max_bytes {
+        let effective_max = self.effective_max_bytes();
+        if effective_max == 0 || size_bytes > effective_max {
             return Ok(false);
         }
 
@@ -1058,8 +1201,27 @@ impl ChblPackCache {
             return Ok(true);
         }
 
-        // Evict least-recently-used entries until we fit within `max_bytes`.
-        while guard.used_bytes.saturating_add(size_bytes) > self.max_bytes {
+        // W-TinyLFU scan-resistance gate: if inserting `clean` requires evicting a
+        // genuinely hot resident pack (`victim_freq >= 3 && victim_freq > candidate_freq`),
+        // reject the cold one-hit candidate instead of trashing the working set!
+        if guard.used_bytes.saturating_add(size_bytes) > effective_max {
+            let candidate_freq = guard.sketch.estimate(clean);
+            if let Some(victim_key) = guard
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_access_seq)
+                .map(|(k, _)| k.as_str())
+            {
+                let victim_freq = guard.sketch.estimate(victim_key);
+                if victim_freq >= TINYLFU_HOT_VICTIM_MIN_FREQ && victim_freq > candidate_freq {
+                    guard.rejected_admissions += 1;
+                    return Ok(false);
+                }
+            }
+        }
+
+        // Evict least-recently-used entries until we fit within `effective_max`.
+        while guard.used_bytes.saturating_add(size_bytes) > effective_max {
             let Some(victim_key) = guard
                 .entries
                 .iter()
@@ -1101,7 +1263,23 @@ impl ChblPackCache {
             },
         );
         guard.used_bytes = guard.used_bytes.saturating_add(size_bytes);
+        self.sync_shared_budget(guard.used_bytes);
         Ok(true)
+    }
+
+    fn effective_max_bytes(&self) -> u64 {
+        match &self.shared_budget {
+            Some(budget) => self
+                .max_bytes
+                .min(budget.effective_limit_for(NvmeCacheDomain::LayerStore)),
+            None => self.max_bytes,
+        }
+    }
+
+    fn sync_shared_budget(&self, used_bytes: u64) {
+        if let Some(budget) = &self.shared_budget {
+            budget.set_usage_only(NvmeCacheDomain::LayerStore, used_bytes);
+        }
     }
 
     /// Returns whether `key` is currently cached locally.
@@ -1125,6 +1303,7 @@ impl ChblPackCache {
                 hits: g.hits,
                 misses: g.misses,
                 evictions: g.evictions,
+                rejected_admissions: g.rejected_admissions,
             },
         )
     }

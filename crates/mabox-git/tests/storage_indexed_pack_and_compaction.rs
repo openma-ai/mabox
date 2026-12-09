@@ -20,12 +20,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use mabox_git::{
-    ChblPackCache, DELTA_MAX_CHAIN_DEPTH, FilesystemObjectStore, GitGateway, GitObject,
-    InMemoryObjectCasStore, PackCompactionPolicy, PackStore, PackTtlCohort, SqliteForgeStore,
-    ZERO_OID, apply_git_delta, build_commit_object, build_packfile_v2,
-    build_packfile_v2_from_entries, build_tree_hierarchy_from_files, encode_git_delta,
-    encode_pkt_line, parse_packfile_v2, push_flush_pkt, sha1_digest,
+    ATTESTATION_ALGORITHM_ED25519, ATTESTATION_SCHEMA_VERSION, AttestationKind,
+    AttestationVerificationError, ChblPackCache, DELTA_MAX_CHAIN_DEPTH, DistillInput,
+    ExecutionAttestationPayload, FilesystemObjectStore, GitGateway, GitObject,
+    InMemoryObjectCasStore, NvmeCacheDomain, OUTPUT_MANIFEST_PATH, OutputManifest,
+    PackCompactionPolicy, PackStore, PackTtlCohort, SharedNvmeCacheBudget,
+    SignedExecutionAttestation, SqliteForgeStore, ZERO_OID, apply_git_delta, build_commit_object,
+    build_packfile_v2, build_packfile_v2_from_entries, build_tree_hierarchy_from_files,
+    encode_base64_standard, encode_git_delta, encode_pkt_line, parse_packfile_v2, push_flush_pkt,
+    sha1_digest, sha256_hex, translate_authoritative_manifest, verify_signed_attestation_ed25519,
 };
+use ring::signature::{Ed25519KeyPair, KeyPair as _};
 
 static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -864,5 +869,153 @@ async fn compaction_path_bucketed_ofs_delta_recompresses_history_and_passes_real
         fsck.status.success(),
         "real `git fsck --full --strict` failed!\nstderr: {}",
         String::from_utf8_lossy(&fsck.stderr)
+    );
+}
+
+#[test]
+fn reused_mabox_core_promote_manifest_is_ssot_and_fails_closed() {
+    // Compile-time proof that `mabox_git::OutputManifest` IS `mabox_core::OutputManifest`.
+    let assert_same_type = |m: mabox_core::OutputManifest| -> OutputManifest { m };
+
+    let mut input = DistillInput::default();
+    input.files.insert(
+        OUTPUT_MANIFEST_PATH.to_owned(),
+        r#"{"version":1,"runtime":"workerd","bundle_root":"dist","entry":"worker.mjs","routes":[{"prefix":"/","target":"entry"}]}"#
+            .to_owned(),
+    );
+    let res = translate_authoritative_manifest(&input).expect("valid tier-1 manifest");
+    let canonical = assert_same_type(res.manifest);
+    assert_eq!(canonical.entry, "worker.mjs");
+
+    // Duplicate JSON keys & unsafe `.env` / bad extension must be rejected by `mabox-core::promote`.
+    let mut bad = DistillInput::default();
+    bad.files.insert(
+        OUTPUT_MANIFEST_PATH.to_owned(),
+        r#"{"version":1,"runtime":"workerd","bundle_root":".env","entry":"worker.js"}"#.to_owned(),
+    );
+    assert!(translate_authoritative_manifest(&bad).is_err());
+
+    let mut bad_ext = DistillInput::default();
+    bad_ext.files.insert(
+        OUTPUT_MANIFEST_PATH.to_owned(),
+        r#"{"version":1,"runtime":"workerd","bundle_root":"dist","entry":"worker.py"}"#.to_owned(),
+    );
+    assert!(translate_authoritative_manifest(&bad_ext).is_err());
+}
+
+#[test]
+fn reused_mabox_protocol_ed25519_attestation_verifies_and_catches_tampering() {
+    let kp = Ed25519KeyPair::from_seed_unchecked(&[7_u8; 32]).expect("ed25519 keypair");
+    let pub_bytes = kp.public_key().as_ref();
+
+    let payload = ExecutionAttestationPayload {
+        schema_version: ATTESTATION_SCHEMA_VERSION,
+        kind: AttestationKind::Exec,
+        tenant: "acme".to_owned(),
+        sandbox_id: "sb-verify-1".to_owned(),
+        node_id: "node-local".to_owned(),
+        isolation_class: "l3_micro_vm".to_owned(),
+        template_digest: Some("sha256:aaaa".to_owned()),
+        harness_digest: Some("sha256:bbbb".to_owned()),
+        input_checkpoint_id: Some("cp-0".to_owned()),
+        output_checkpoint_id: Some("cp-1".to_owned()),
+        command_digest: Some("sha256:cccc".to_owned()),
+        exit_code: Some(0),
+        oom_killed: false,
+        egress_hosts_observed: vec!["api.github.com".to_owned()],
+        started_at_unix_ms: 1_700_000_000_000,
+        finished_at_unix_ms: 1_700_000_000_120,
+    };
+    let canonical = payload.canonical_json_bytes().expect("canonical json");
+    let sig = kp.sign(&canonical);
+    let envelope = SignedExecutionAttestation {
+        key_id: "ed25519-k1".to_owned(),
+        algorithm: ATTESTATION_ALGORITHM_ED25519.to_owned(),
+        payload,
+        payload_sha256: sha256_hex(&canonical),
+        signature_base64: encode_base64_standard(sig.as_ref()),
+    };
+
+    verify_signed_attestation_ed25519(&envelope, pub_bytes).expect("valid signature passes");
+
+    // 1. Tampering `exit_code` triggers PayloadHashMismatch fail-closed.
+    let mut tampered_payload = envelope.clone();
+    tampered_payload.payload.exit_code = Some(1);
+    assert!(matches!(
+        verify_signed_attestation_ed25519(&tampered_payload, pub_bytes),
+        Err(AttestationVerificationError::PayloadHashMismatch { .. })
+    ));
+
+    // 2. Tampering signature triggers InvalidSignature fail-closed.
+    let mut tampered_sig = envelope.clone();
+    let mut bad_sig_bytes = sig.as_ref().to_vec();
+    bad_sig_bytes[0] ^= 0xFF;
+    tampered_sig.signature_base64 = encode_base64_standard(&bad_sig_bytes);
+    assert_eq!(
+        verify_signed_attestation_ed25519(&tampered_sig, pub_bytes),
+        Err(AttestationVerificationError::InvalidSignature)
+    );
+
+    // 3. Wrong public key triggers InvalidSignature fail-closed.
+    let other_kp = Ed25519KeyPair::from_seed_unchecked(&[9_u8; 32]).expect("other keypair");
+    assert_eq!(
+        verify_signed_attestation_ed25519(&envelope, other_kp.public_key().as_ref()),
+        Err(AttestationVerificationError::InvalidSignature)
+    );
+}
+
+#[test]
+fn reused_mabox_core_tinylfu_protects_hot_packs_from_cold_scan_and_coordinates_hrw_budget() {
+    let budget = Arc::new(SharedNvmeCacheBudget::new(1024));
+    let cache = ChblPackCache::in_memory(600).with_shared_nvme_budget(budget.clone());
+
+    let hot_key = format!("git/packs/{}.pack", "a".repeat(64));
+    let cold_key = format!("git/packs/{}.pack", "b".repeat(64));
+    let hot_bytes = vec![1_u8; 500];
+    let cold_bytes = vec![2_u8; 500];
+
+    // Admit hot pack and access it 5 times -> high FrequencySketch score (>= 3).
+    assert!(cache.put(&hot_key, &hot_bytes).expect("put hot"));
+    for _ in 0..5 {
+        assert_eq!(
+            cache.get(&hot_key).expect("get hot"),
+            Some(hot_bytes.clone())
+        );
+    }
+    assert_eq!(budget.domain_used_bytes(NvmeCacheDomain::LayerStore), 500);
+
+    // Cold scan misses once (freq == 1) and tries to enter cache -> W-TinyLFU REJECTS it,
+    // protecting the hot pack with ZERO evictions!
+    assert_eq!(cache.get(&cold_key).expect("cold miss"), None);
+    assert!(
+        !cache.put(&cold_key, &cold_bytes).expect("cold rejected"),
+        "cold 1-hit scan must not evict hot pack"
+    );
+    assert!(cache.contains(&hot_key));
+    assert!(!cache.contains(&cold_key));
+    let stats = cache.stats();
+    assert_eq!(stats.evictions, 0);
+    assert_eq!(stats.rejected_admissions, 1);
+
+    // SharedNvmeCacheBudget eviction callback reclaims cleanly down to 0 B.
+    assert_eq!(cache.evict_bytes(500), 0);
+    assert_eq!(budget.domain_used_bytes(NvmeCacheDomain::LayerStore), 0);
+
+    // Rendezvous Hashing (HRW) via `mabox_core::cache::rank_cache_nodes_hrw` is deterministic
+    // and stable across node additions.
+    let nodes3: Vec<String> = (0..3).map(|i| format!("gw-{i}")).collect();
+    let nodes4: Vec<String> = (0..4).map(|i| format!("gw-{i}")).collect();
+    let mut moved = 0_usize;
+    for i in 0..100 {
+        let repo = format!("acme/repo-{i}");
+        let top3 = ChblPackCache::rank_nodes_for_repo(&repo, &nodes3)[0];
+        let top4 = ChblPackCache::rank_nodes_for_repo(&repo, &nodes4)[0];
+        if top3 != top4 {
+            moved += 1;
+        }
+    }
+    assert!(
+        moved < 45,
+        "HRW adding 4th node should move ~25% of repos (not ~75% like mod-hash), moved {moved}/100"
     );
 }

@@ -139,6 +139,7 @@ impl MaboxPublicApiClient for MockMaboxClient {
                 exit_code,
                 signature_hex: "deadbeefcafebabe0123456789abcdef0123456789abcdef".to_owned(),
                 issued_at_ms: 1_700_000_000_000,
+                signed_envelope: None,
             };
             Ok(ExecCommandResponse {
                 exit_code,

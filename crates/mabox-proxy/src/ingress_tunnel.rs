@@ -9,6 +9,8 @@
 //! + 2-byte guest port).
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -21,7 +23,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bytes::{BufMut, Bytes, BytesMut};
 use papaya::HashMap as ConcurrentHashMap;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
+use tokio::io::{
+    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, DuplexStream, ReadBuf,
+};
 use tokio::net::TcpStream;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio::time::timeout;
@@ -60,6 +64,8 @@ const TUNNEL_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
 const WRITER_CHANNEL_CAPACITY: usize = 1024;
+const TUNNEL_IO_BUF_BYTES: usize = 128 * 1024;
+const WRITER_BATCH_MAX_BYTES: usize = 256 * 1024;
 
 const FRAME_AUTH: u8 = 1;
 const FRAME_AUTH_OK: u8 = 2;
@@ -175,12 +181,71 @@ async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Option<M
     }))
 }
 
+async fn read_frame_buffered<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    slab: &mut BytesMut,
+) -> io::Result<Option<MuxFrame>> {
+    let mut header = [0_u8; FRAME_HEADER_LEN];
+    match reader.read_exact(&mut header).await {
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(err) => return Err(err),
+    }
+    let frame_type = header[0];
+    let stream_id = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
+    let payload_len = u32::from_be_bytes([header[5], header[6], header[7], header[8]]) as usize;
+    if payload_len > MAX_MUX_PAYLOAD_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("mux frame payload {payload_len} exceeds limit {MAX_MUX_PAYLOAD_BYTES}"),
+        ));
+    }
+    let payload = if payload_len == 0 {
+        Bytes::new()
+    } else {
+        if slab.capacity() < payload_len {
+            slab.reserve(payload_len.max(TUNNEL_IO_BUF_BYTES));
+        }
+        slab.resize(payload_len, 0);
+        reader.read_exact(&mut slab[..payload_len]).await?;
+        slab.split_to(payload_len).freeze()
+    };
+    Ok(Some(MuxFrame {
+        frame_type,
+        stream_id,
+        payload,
+    }))
+}
+
 async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &MuxFrame) -> io::Result<()> {
     let mut buf = BytesMut::with_capacity(FRAME_HEADER_LEN + frame.payload.len());
     frame
         .encode_into(&mut buf)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
     writer.write_all(&buf).await?;
+    writer.flush().await
+}
+
+async fn write_frame_batch<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    first: &MuxFrame,
+    outbound_rx: &mut mpsc::Receiver<MuxFrame>,
+    buf: &mut BytesMut,
+) -> io::Result<()> {
+    buf.clear();
+    first
+        .encode_into(buf)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+    while buf.len() < WRITER_BATCH_MAX_BYTES {
+        match outbound_rx.try_recv() {
+            Ok(next) => {
+                next.encode_into(buf)
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+            }
+            Err(_) => break,
+        }
+    }
+    writer.write_all(buf).await?;
     writer.flush().await
 }
 
@@ -206,7 +271,7 @@ struct StreamSlot {
     /// Authoritative pure Sans-I/O bidirectional flow-control & two-half close FSM
     /// (`mabox_core::fsm::tunnel::MuxStreamFlowFsm`).
     flow: std::sync::Mutex<mabox_core::fsm::tunnel::MuxStreamFlowState>,
-    window_notify: Notify,
+    window_notify: Arc<Notify>,
 }
 
 impl StreamSlot {
@@ -217,7 +282,7 @@ impl StreamSlot {
                 INITIAL_STREAM_WINDOW,
                 MAX_STREAM_WINDOW,
             )),
-            window_notify: Notify::new(),
+            window_notify: Arc::new(Notify::new()),
         }
     }
 
@@ -269,6 +334,14 @@ impl StreamSlot {
         }
     }
 
+    fn has_send_credit(&self) -> bool {
+        self.flow
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .send_window
+            > 0
+    }
+
     fn take_credit(&self, wanted: usize) -> usize {
         let max_payload = u32::try_from(MAX_MUX_PAYLOAD_BYTES).unwrap_or(u32::MAX);
         let wanted_u32 = u32::try_from(wanted.min(MAX_MUX_PAYLOAD_BYTES)).unwrap_or(u32::MAX);
@@ -286,15 +359,118 @@ impl StreamSlot {
     }
 }
 
-/// A bidirectional multiplexed stream implementing Tokio's [`AsyncRead`] and [`AsyncWrite`].
-#[derive(Debug)]
+type ReservePermitFuture = Pin<
+    Box<
+        dyn Future<Output = Result<mpsc::OwnedPermit<MuxFrame>, mpsc::error::SendError<()>>> + Send,
+    >,
+>;
+
+fn send_control_frame_best_effort(tx: &mpsc::Sender<MuxFrame>, frame: MuxFrame) {
+    if let Err(mpsc::error::TrySendError::Full(frame)) = tx.try_send(frame)
+        && let Ok(handle) = tokio::runtime::Handle::try_current()
+    {
+        let tx_bg = tx.clone();
+        handle.spawn(async move {
+            let _ = timeout(Duration::from_secs(2), tx_bg.send(frame)).await;
+        });
+    }
+}
+
+/// A zero-copy bidirectional multiplexed stream implementing Tokio's
+/// [`AsyncRead`] and [`AsyncWrite`] directly over `MaboxMux` credit-controlled
+/// channels without intermediate `DuplexStream` copies or per-stream pump tasks.
 pub struct MuxStream {
-    inner: DuplexStream,
+    stream_id: u32,
+    slot: Arc<StreamSlot>,
+    streams: Arc<ConcurrentHashMap<u32, Arc<StreamSlot>>>,
+    outbound_tx: mpsc::Sender<MuxFrame>,
+    inbound_rx: mpsc::UnboundedReceiver<InboundEvent>,
+    read_buf: Bytes,
+    read_closed: bool,
+    write_closed: bool,
+    read_close_wait: Option<Pin<Box<tokio::sync::futures::OwnedNotified>>>,
+    write_credit_wait: Option<Pin<Box<tokio::sync::futures::OwnedNotified>>>,
+    write_reserve: Option<ReservePermitFuture>,
+}
+
+impl fmt::Debug for MuxStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MuxStream")
+            .field("stream_id", &self.stream_id)
+            .field("read_closed", &self.read_closed)
+            .field("write_closed", &self.write_closed)
+            .finish_non_exhaustive()
+    }
 }
 
 impl MuxStream {
-    fn new(inner: DuplexStream) -> Self {
-        Self { inner }
+    fn new(
+        stream_id: u32,
+        slot: Arc<StreamSlot>,
+        inbound_rx: mpsc::UnboundedReceiver<InboundEvent>,
+        outbound_tx: mpsc::Sender<MuxFrame>,
+        streams: Arc<ConcurrentHashMap<u32, Arc<StreamSlot>>>,
+    ) -> Self {
+        Self {
+            stream_id,
+            slot,
+            streams,
+            outbound_tx,
+            inbound_rx,
+            read_buf: Bytes::new(),
+            read_closed: false,
+            write_closed: false,
+            read_close_wait: None,
+            write_credit_wait: None,
+            write_reserve: None,
+        }
+    }
+
+    fn finish_read_half(&mut self) {
+        if !self.read_closed {
+            self.read_closed = true;
+            self.read_close_wait = None;
+            if self.slot.close_half() {
+                self.streams.pin().remove(&self.stream_id);
+            }
+        }
+    }
+
+    fn finish_write_half(&mut self) {
+        if !self.write_closed {
+            self.write_closed = true;
+            self.write_credit_wait = None;
+            self.write_reserve = None;
+            if self.slot.close_half() {
+                self.streams.pin().remove(&self.stream_id);
+            }
+        }
+    }
+}
+
+impl Drop for MuxStream {
+    fn drop(&mut self) {
+        if !self.write_closed {
+            let fin = MuxFrame {
+                frame_type: FRAME_FIN,
+                stream_id: self.stream_id,
+                payload: Bytes::new(),
+            };
+            send_control_frame_best_effort(&self.outbound_tx, fin);
+            self.finish_write_half();
+        }
+        if !self.read_closed {
+            if !self.slot.is_closed() {
+                self.slot.mark_closed();
+                let rst = MuxFrame {
+                    frame_type: FRAME_RST,
+                    stream_id: self.stream_id,
+                    payload: Bytes::new(),
+                };
+                send_control_frame_best_effort(&self.outbound_tx, rst);
+            }
+            self.finish_read_half();
+        }
     }
 }
 
@@ -304,7 +480,69 @@ impl AsyncRead for MuxStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+        loop {
+            if !self.read_buf.is_empty() {
+                let take = self.read_buf.len().min(buf.remaining());
+                if take == 0 {
+                    return Poll::Ready(Ok(()));
+                }
+                buf.put_slice(&self.read_buf[..take]);
+                let _ = self.read_buf.split_to(take);
+                let len = u32::try_from(take).unwrap_or(u32::MAX);
+                if let Some(credit) = self
+                    .slot
+                    .record_inbound_delivered(len, WINDOW_UPDATE_THRESHOLD)
+                {
+                    let wu = MuxFrame {
+                        frame_type: FRAME_WINDOW_UPDATE,
+                        stream_id: self.stream_id,
+                        payload: Bytes::copy_from_slice(&credit.to_be_bytes()),
+                    };
+                    send_control_frame_best_effort(&self.outbound_tx, wu);
+                }
+                return Poll::Ready(Ok(()));
+            }
+
+            if self.read_closed {
+                return Poll::Ready(Ok(()));
+            }
+
+            match self.inbound_rx.poll_recv(cx) {
+                Poll::Ready(Some(InboundEvent::Data(data))) => {
+                    if !data.is_empty() {
+                        self.read_buf = data;
+                    }
+                }
+                Poll::Ready(Some(InboundEvent::Fin) | None) => {
+                    self.finish_read_half();
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Some(InboundEvent::Rst)) => {
+                    self.slot.mark_closed();
+                    self.finish_read_half();
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Pending => {
+                    if self.slot.is_closed() {
+                        self.finish_read_half();
+                        return Poll::Ready(Ok(()));
+                    }
+                    let mut fut = self.read_close_wait.take().unwrap_or_else(|| {
+                        Box::pin(Arc::clone(&self.slot.window_notify).notified_owned())
+                    });
+                    fut.as_mut().enable();
+                    if self.slot.is_closed() {
+                        self.finish_read_half();
+                        return Poll::Ready(Ok(()));
+                    }
+                    if fut.as_mut().poll(cx).is_ready() {
+                        continue;
+                    }
+                    self.read_close_wait = Some(fut);
+                    return Poll::Pending;
+                }
+            }
+        }
     }
 }
 
@@ -314,15 +552,137 @@ impl AsyncWrite for MuxStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
+        loop {
+            if self.write_closed || self.slot.is_closed() {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "mux stream closed",
+                )));
+            }
+            if buf.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
+
+            // Acquire channel permit BEFORE spending flow-control credit so
+            // cancellation or channel backpressure never leaks stream credit.
+            let permit = if let Some(mut fut) = self.write_reserve.take() {
+                match fut.as_mut().poll(cx) {
+                    Poll::Ready(Ok(p)) => p,
+                    Poll::Ready(Err(_)) => {
+                        self.slot.mark_closed();
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "mux tunnel closed",
+                        )));
+                    }
+                    Poll::Pending => {
+                        self.write_reserve = Some(fut);
+                        return Poll::Pending;
+                    }
+                }
+            } else {
+                match self.outbound_tx.clone().try_reserve_owned() {
+                    Ok(p) => p,
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        self.slot.mark_closed();
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "mux tunnel closed",
+                        )));
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        self.write_reserve =
+                            Some(Box::pin(self.outbound_tx.clone().reserve_owned()));
+                        continue;
+                    }
+                }
+            };
+
+            let grant = self.slot.take_credit(buf.len());
+            if grant > 0 {
+                self.write_credit_wait = None;
+                permit.send(MuxFrame {
+                    frame_type: FRAME_DATA,
+                    stream_id: self.stream_id,
+                    payload: Bytes::copy_from_slice(&buf[..grant]),
+                });
+                return Poll::Ready(Ok(grant));
+            }
+
+            // Release channel permit while waiting for peer WINDOW_UPDATE credit.
+            drop(permit);
+            if self.slot.is_closed() {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "mux stream closed",
+                )));
+            }
+            let mut fut = self
+                .write_credit_wait
+                .take()
+                .unwrap_or_else(|| Box::pin(Arc::clone(&self.slot.window_notify).notified_owned()));
+            fut.as_mut().enable();
+            if self.slot.is_closed() {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "mux stream closed",
+                )));
+            }
+            if self.slot.has_send_credit() {
+                continue;
+            }
+            if fut.as_mut().poll(cx).is_ready() {
+                continue;
+            }
+            self.write_credit_wait = Some(fut);
+            return Poll::Pending;
+        }
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        if self.write_closed {
+            return Poll::Ready(Ok(()));
+        }
+        let permit = if let Some(mut fut) = self.write_reserve.take() {
+            match fut.as_mut().poll(cx) {
+                Poll::Ready(Ok(p)) => Some(p),
+                Poll::Ready(Err(_)) => None,
+                Poll::Pending => {
+                    self.write_reserve = Some(fut);
+                    return Poll::Pending;
+                }
+            }
+        } else {
+            match self.outbound_tx.clone().try_reserve_owned() {
+                Ok(p) => Some(p),
+                Err(mpsc::error::TrySendError::Closed(_)) => None,
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    let mut fut: ReservePermitFuture =
+                        Box::pin(self.outbound_tx.clone().reserve_owned());
+                    match fut.as_mut().poll(cx) {
+                        Poll::Ready(Ok(p)) => Some(p),
+                        Poll::Ready(Err(_)) => None,
+                        Poll::Pending => {
+                            self.write_reserve = Some(fut);
+                            return Poll::Pending;
+                        }
+                    }
+                }
+            }
+        };
+        if let Some(p) = permit {
+            p.send(MuxFrame {
+                frame_type: FRAME_FIN,
+                stream_id: self.stream_id,
+                payload: Bytes::new(),
+            });
+        }
+        self.finish_write_half();
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -356,37 +716,6 @@ impl SandboxStreamTracker {
     }
 }
 
-fn spawn_stream_pumps(
-    stream_id: u32,
-    slot: Arc<StreamSlot>,
-    inbound_rx: mpsc::UnboundedReceiver<InboundEvent>,
-    outbound_tx: mpsc::Sender<MuxFrame>,
-    streams: Arc<ConcurrentHashMap<u32, Arc<StreamSlot>>>,
-    mux_side: DuplexStream,
-    activity_tracker: Option<Arc<SandboxStreamTracker>>,
-) {
-    let (mux_read, mux_write) = tokio::io::split(mux_side);
-
-    tokio::spawn(run_inbound_stream_pump(
-        stream_id,
-        Arc::clone(&slot),
-        inbound_rx,
-        outbound_tx.clone(),
-        Arc::clone(&streams),
-        mux_write,
-        activity_tracker.clone(),
-    ));
-
-    tokio::spawn(run_outbound_stream_pump(
-        stream_id,
-        slot,
-        outbound_tx,
-        streams,
-        mux_read,
-        activity_tracker,
-    ));
-}
-
 async fn wait_slot_closed(slot: &StreamSlot) {
     loop {
         if slot.is_closed() {
@@ -418,13 +747,13 @@ async fn wait_flag_false(flag: &AtomicBool, notify: &Notify) {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_inbound_stream_pump(
+async fn run_inbound_stream_pump<W: AsyncWrite + Unpin>(
     stream_id: u32,
     inbound_slot: Arc<StreamSlot>,
     mut inbound_rx: mpsc::UnboundedReceiver<InboundEvent>,
     inbound_out_tx: mpsc::Sender<MuxFrame>,
     inbound_streams: Arc<ConcurrentHashMap<u32, Arc<StreamSlot>>>,
-    mut mux_write: tokio::io::WriteHalf<DuplexStream>,
+    mut mux_write: W,
     inbound_tracker: Option<Arc<SandboxStreamTracker>>,
 ) {
     loop {
@@ -501,12 +830,12 @@ async fn run_inbound_stream_pump(
 }
 
 #[allow(clippy::too_many_lines)]
-async fn run_outbound_stream_pump(
+async fn run_outbound_stream_pump<R: AsyncRead + Unpin>(
     stream_id: u32,
     slot: Arc<StreamSlot>,
     outbound_tx: mpsc::Sender<MuxFrame>,
     streams: Arc<ConcurrentHashMap<u32, Arc<StreamSlot>>>,
-    mut mux_read: tokio::io::ReadHalf<DuplexStream>,
+    mut mux_read: R,
     activity_tracker: Option<Arc<SandboxStreamTracker>>,
 ) {
     let mut buf = vec![0_u8; MAX_MUX_PAYLOAD_BYTES];
@@ -910,17 +1239,13 @@ impl EdgeNodeSession {
             OpenReply::Ok => {
                 guard.step(EdgeStreamOpenEvent::ReceiveOpenOk);
                 self.streams_opened_total.fetch_add(1, Ordering::Relaxed);
-                let (client_side, mux_side) = tokio::io::duplex(INITIAL_STREAM_WINDOW as usize);
-                spawn_stream_pumps(
+                Ok(MuxStream::new(
                     stream_id,
                     slot,
                     inbound_rx,
                     self.outbound_tx.clone(),
                     Arc::clone(&self.streams),
-                    mux_side,
-                    None,
-                );
-                Ok(MuxStream::new(client_side))
+                ))
             }
             OpenReply::Err(message) => {
                 guard.step(EdgeStreamOpenEvent::ReceiveOpenErrOrTunnelClosed);
@@ -1231,13 +1556,16 @@ impl EdgeTunnelRegistry {
             previous.close();
         }
 
-        let (mut reader, mut writer) = tokio::io::split(stream);
+        let (raw_reader, mut writer) = tokio::io::split(stream);
+        let mut reader = BufReader::with_capacity(TUNNEL_IO_BUF_BYTES, raw_reader);
+        let mut read_slab = BytesMut::with_capacity(TUNNEL_IO_BUF_BYTES);
         let writer_alive = Arc::clone(&alive);
         let writer_close = Arc::clone(&close_notify);
         let writer_task = tokio::spawn(async move {
             let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
             keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut ping_seq: u64 = 1;
+            let mut write_buf = BytesMut::with_capacity(WRITER_BATCH_MAX_BYTES);
             loop {
                 tokio::select! {
                     biased;
@@ -1246,7 +1574,7 @@ impl EdgeTunnelRegistry {
                         let Some(frame) = maybe_frame else {
                             break;
                         };
-                        if write_frame(&mut writer, &frame).await.is_err() {
+                        if write_frame_batch(&mut writer, &frame, &mut outbound_rx, &mut write_buf).await.is_err() {
                             break;
                         }
                     }
@@ -1257,7 +1585,7 @@ impl EdgeTunnelRegistry {
                             payload: Bytes::copy_from_slice(&ping_seq.to_be_bytes()),
                         };
                         ping_seq = ping_seq.wrapping_add(1);
-                        if write_frame(&mut writer, &ping).await.is_err() {
+                        if write_frame_batch(&mut writer, &ping, &mut outbound_rx, &mut write_buf).await.is_err() {
                             break;
                         }
                     }
@@ -1272,7 +1600,7 @@ impl EdgeTunnelRegistry {
             let frame = tokio::select! {
                 biased;
                 () = wait_flag_false(&alive, &close_notify) => break,
-                res = timeout(read_idle_timeout, read_frame(&mut reader)) => match res {
+                res = timeout(read_idle_timeout, read_frame_buffered(&mut reader, &mut read_slab)) => match res {
                     Ok(Ok(Some(frame))) => frame,
                     _ => break,
                 },
@@ -1968,7 +2296,12 @@ impl WorkerTunnelPoolHandle {
         let thread = std::thread::Builder::new()
             .name("mabox-edge-tunnels".to_owned())
             .spawn(move || {
-                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                let worker_threads = std::thread::available_parallelism()
+                    .map_or(4, std::num::NonZeroUsize::get)
+                    .clamp(2, 8);
+                let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(worker_threads)
+                    .thread_name("mabox-mux-worker")
                     .enable_all()
                     .build()
                 else {
@@ -2143,12 +2476,18 @@ where
 
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<MuxFrame>(WRITER_CHANNEL_CAPACITY);
     let streams = Arc::new(ConcurrentHashMap::<u32, Arc<StreamSlot>>::new());
-    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (raw_reader, mut writer) = tokio::io::split(stream);
+    let mut reader = BufReader::with_capacity(TUNNEL_IO_BUF_BYTES, raw_reader);
+    let mut read_slab = BytesMut::with_capacity(TUNNEL_IO_BUF_BYTES);
 
     let (writer_done_tx, mut writer_done_rx) = oneshot::channel::<()>();
     let writer_task = tokio::spawn(async move {
+        let mut write_buf = BytesMut::with_capacity(WRITER_BATCH_MAX_BYTES);
         while let Some(frame) = outbound_rx.recv().await {
-            if write_frame(&mut writer, &frame).await.is_err() {
+            if write_frame_batch(&mut writer, &frame, &mut outbound_rx, &mut write_buf)
+                .await
+                .is_err()
+            {
                 break;
             }
         }
@@ -2173,7 +2512,7 @@ where
                 }
                 continue;
             }
-            res = timeout(read_idle_timeout, read_frame(&mut reader)) => match res {
+            res = timeout(read_idle_timeout, read_frame_buffered(&mut reader, &mut read_slab)) => match res {
                 Ok(Ok(Some(frame))) => frame,
                 _ => break,
             },
@@ -2591,37 +2930,36 @@ async fn spawn_worker_backend_splice(
         return;
     }
 
-    let (mut local_side, mux_side) = tokio::io::duplex(INITIAL_STREAM_WINDOW as usize);
-    let splice_slot = Arc::clone(&slot);
-    spawn_stream_pumps(
+    // Direct zero-copy splice between MaboxMux channels and BackendStream
+    // (eliminates intermediate 256 KiB DuplexStream + copy_bidirectional + 2 extra tasks).
+    let (backend_read, backend_write) = tokio::io::split(backend);
+    let tracker = Some(Arc::clone(&active_guard.tracker));
+    let inbound_fut = run_inbound_stream_pump(
         stream_id,
-        slot,
+        Arc::clone(&slot),
         inbound_rx,
+        outbound_tx.clone(),
+        Arc::clone(&streams),
+        backend_write,
+        tracker.clone(),
+    );
+    let outbound_fut = run_outbound_stream_pump(
+        stream_id,
+        Arc::clone(&slot),
         outbound_tx,
         streams,
-        mux_side,
-        Some(Arc::clone(&active_guard.tracker)),
+        backend_read,
+        tracker,
     );
 
-    // Race bidirectional splice against hard stream close (`FRAME_RST`, recv-credit
+    // Race direct bidirectional pumps against hard stream close (`FRAME_RST`, recv-credit
     // violation, or tunnel teardown) so silent/stalled sandbox backends cannot pin
     // `ActiveStreamGuard` (`total_active_streams` / `hard_concurrency` / drain barrier).
     tokio::select! {
         biased;
-        () = wait_slot_closed(&splice_slot) => {}
+        () = wait_slot_closed(&slot) => {}
         () = async {
-            match backend {
-                BackendStream::Tcp(mut tcp) => {
-                    let _ = tokio::io::copy_bidirectional(&mut local_side, &mut tcp).await;
-                }
-                BackendStream::Duplex(mut duplex) => {
-                    let _ = tokio::io::copy_bidirectional(&mut local_side, &mut duplex).await;
-                }
-                #[cfg(unix)]
-                BackendStream::Vsock(mut uds) => {
-                    let _ = tokio::io::copy_bidirectional(&mut local_side, &mut uds).await;
-                }
-            }
+            let _ = tokio::join!(inbound_fut, outbound_fut);
         } => {}
     }
 }

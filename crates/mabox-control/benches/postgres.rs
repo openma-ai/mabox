@@ -421,6 +421,7 @@ fn activate_sample_sandboxes<S: ControlStore>(
                 observed: SandboxStateWire::Running,
                 checkpoint: None,
                 error: None,
+                attestation: None,
             },
         )?;
     }

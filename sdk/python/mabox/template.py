@@ -17,7 +17,9 @@ class Template:
     def __init__(
         self,
         *,
-        base_image: str,
+        base_image: str = "",
+        base_template_id: Optional[str] = None,
+        isolation_class: Optional[str] = None,
         steps: Sequence[Dict[str, Any]] = (),
         vcpu_count: int = 1,
         memory_mib: int = 512,
@@ -32,6 +34,8 @@ class Template:
         prewarm_replicas: Optional[int] = None,
     ) -> None:
         self._base_image = base_image
+        self._base_template_id = base_template_id
+        self._isolation_class = isolation_class
         self._steps = list(steps)
         self._vcpu_count = vcpu_count
         self._memory_mib = memory_mib
@@ -50,9 +54,20 @@ class Template:
         """Starts a template from any public/private OCI image or `cas://` rootfs."""
         return cls(base_image=image)
 
+    @classmethod
+    def from_template(cls, base_template_id: str, *, base_image: str = "") -> Template:
+        """Starts an incremental template by CoW-forking from an existing `Ready` parent template."""
+        return cls(base_image=base_image, base_template_id=base_template_id)
+
     def _clone(self, **overrides: Any) -> Template:
         return Template(
             base_image=overrides.get("base_image", self._base_image),
+            base_template_id=overrides["base_template_id"]
+            if "base_template_id" in overrides
+            else self._base_template_id,
+            isolation_class=overrides["isolation_class"]
+            if "isolation_class" in overrides
+            else self._isolation_class,
             steps=overrides.get("steps", self._steps),
             vcpu_count=overrides.get("vcpu_count", self._vcpu_count),
             memory_mib=overrides.get("memory_mib", self._memory_mib),
@@ -168,6 +183,14 @@ class Template:
             updates["prewarm_replicas"] = replicas
         return self._clone(**updates)
 
+    def base_template(self, base_template_id: str) -> Template:
+        """Configures incremental CoW baking from an existing `Ready` parent template."""
+        return self._clone(base_template_id=base_template_id)
+
+    def isolation_class(self, isolation_class: str) -> Template:
+        """Pins target isolation class (`micro_vm`, `user_kernel`, `container`, `isolate`)."""
+        return self._clone(isolation_class=isolation_class)
+
     def to_spec(self) -> Dict[str, Any]:
         spec: Dict[str, Any] = {
             "base_image": self._base_image,
@@ -175,6 +198,10 @@ class Template:
             "memory_mib": self._memory_mib,
             "bake_snapshot": self._bake_snapshot,
         }
+        if self._base_template_id:
+            spec["base_template_id"] = self._base_template_id
+        if self._isolation_class:
+            spec["isolation_class"] = self._isolation_class
         if self._steps:
             spec["steps"] = list(self._steps)
         if self._disk_size_mib is not None:
@@ -206,6 +233,7 @@ class Template:
         timeout_ms: int = 600_000,
         wait: Optional[bool] = None,
         build: bool = True,
+        base_template_id: Optional[str] = None,
         rootfs_digest: Optional[str] = None,
         golden_snapshot: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
@@ -216,12 +244,26 @@ class Template:
         should_wait = build if wait is None else wait
         initial_wait = min(timeout_ms, client.default_wait_ms) if should_wait else 0
         post_path = f"/v1/templates?wait_ms={initial_wait}" if initial_wait > 0 else "/v1/templates"
+        spec = self.to_spec()
+        resolved_base = base_template_id or spec.get("base_template_id")
+        if (
+            base_template_id
+            and spec.get("base_template_id")
+            and base_template_id != spec["base_template_id"]
+        ):
+            raise ValueError(
+                f"conflicting base_template_id ({base_template_id} vs {spec['base_template_id']})"
+            )
+        if resolved_base:
+            spec["base_template_id"] = resolved_base
         payload: Dict[str, Any] = {
             "tenant": client.tenant,
             "template_id": template_id,
-            "spec": self.to_spec(),
+            "spec": spec,
             "build": build,
         }
+        if resolved_base:
+            payload["base_template_id"] = resolved_base
         if alias:
             payload["alias"] = alias
         if rootfs_digest:
@@ -258,6 +300,7 @@ class Template:
         timeout_ms: int = 600_000,
         wait: Optional[bool] = None,
         build: bool = True,
+        base_template_id: Optional[str] = None,
         rootfs_digest: Optional[str] = None,
         golden_snapshot: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
@@ -268,12 +311,26 @@ class Template:
         should_wait = build if wait is None else wait
         initial_wait = min(timeout_ms, client.default_wait_ms) if should_wait else 0
         post_path = f"/v1/templates?wait_ms={initial_wait}" if initial_wait > 0 else "/v1/templates"
+        spec = self.to_spec()
+        resolved_base = base_template_id or spec.get("base_template_id")
+        if (
+            base_template_id
+            and spec.get("base_template_id")
+            and base_template_id != spec["base_template_id"]
+        ):
+            raise ValueError(
+                f"conflicting base_template_id ({base_template_id} vs {spec['base_template_id']})"
+            )
+        if resolved_base:
+            spec["base_template_id"] = resolved_base
         payload: Dict[str, Any] = {
             "tenant": client.tenant,
             "template_id": template_id,
-            "spec": self.to_spec(),
+            "spec": spec,
             "build": build,
         }
+        if resolved_base:
+            payload["base_template_id"] = resolved_base
         if alias:
             payload["alias"] = alias
         if rootfs_digest:

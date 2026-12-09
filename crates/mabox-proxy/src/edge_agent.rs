@@ -8,16 +8,22 @@
 //! - `POST /_mabox/agent/{sandbox}/exec` — blocking JSON command execution
 //! - `POST /_mabox/agent/{sandbox}/exec/stream` — real-time chunked `application/x-ndjson`
 //!   streaming matching `@mabox/sdk`'s `ExecStreamEvent` wire format
-//! - `POST /_mabox/agent/{sandbox}/fs/read` — native guest `ReadFile` RPC
-//! - `POST /_mabox/agent/{sandbox}/fs/write` — native guest `WriteFile` RPC
-//! - `POST /_mabox/agent/{sandbox}/fs/stat` — native guest `StatPath` RPC
-//! - `POST /_mabox/agent/{sandbox}/fs/list` — native guest `ListDir` RPC
+//! - `POST /_mabox/agent/{sandbox}/fs/read` — native guest/dormant `ReadFile` RPC (supports `offset` + `max_bytes`)
+//! - `POST /_mabox/agent/{sandbox}/fs/write` — native guest/dormant `WriteFile` RPC (supports CAS `expected_sha256` -> `409 Conflict`)
+//! - `POST /_mabox/agent/{sandbox}/fs/stat` — native guest/dormant `StatPath` RPC
+//! - `POST /_mabox/agent/{sandbox}/fs/list` — native guest/dormant `ListDir` RPC
+//! - `POST /_mabox/agent/{sandbox}/fs/walk` — bounded recursive `WalkGlob` RPC (0 compute on `Dormant`)
+//! - `POST /_mabox/agent/{sandbox}/fs/grep` — bounded `Grep` RPC (0 compute on `Dormant`)
 //! - `GET  /_mabox/agent/{sandbox}/pty` — RFC 6455 WebSocket full-duplex
 //!   interactive terminal bridged to `InteractiveStart` / `InteractiveInput` /
 //!   `InteractiveEof` / `ExecOutput` / `ExecFinished`
 //! - `GET  /_mabox/agent/{sandbox}/stdio` — RFC 6455 WebSocket 8-bit clean
 //!   3-pipe bridge (`0x00` stdin, `0x01` stdout, `0x02` stderr, `0x03` stdin EOF,
 //!   `0x04` exit i32 BE, `0x05` error) for ACP/MCP/LSP servers (ADR-020)
+//! - `GET  /_mabox/agent/{sandbox}/codex-exec-server` — RFC 6455 WebSocket
+//!   `codex-exec-server-protocol` JSON-RPC 2.0 endpoint routing `fs/*` to
+//!   zero-compute `Dormant` pushdown and `process/*` to coalesced auto-wake +
+//!   streaming execution (ADR-020 Stage C)
 //!
 //! # Security Isolation
 //!
@@ -34,6 +40,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::BytesMut;
+use mabox_core::fsm::tunnel::{DormantRequestIntent, classify_edge_agent_intent};
 use mabox_core::stdio::{StdioFrame, decode_stdio_frame, encode_stdio_frame};
 use openssl::memcmp;
 use openssl::sha::sha1;
@@ -44,7 +51,7 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::edge_proxy::{
-    EdgeProxyState, is_valid_sandbox_id, open_agent_stream_with_reroute, send_json_response,
+    EdgeProxyState, is_valid_sandbox_id, open_agent_stream_with_intent, send_json_response,
     send_simple_response, unix_now_s,
 };
 use crate::preview_token::{PreviewTokenError, verify_agent_token};
@@ -77,10 +84,13 @@ enum AgentAction {
     FsWrite,
     FsStat,
     FsList,
+    FsWalk,
+    FsGrep,
     ArchiveDownload { query: String },
     ArchiveUpload { query: String },
     Pty { query: String },
     Stdio { query: String },
+    CodexExecServer,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -108,6 +118,8 @@ fn parse_agent_route(method: &str, raw_path: &str) -> Option<ParsedAgentRoute> {
         ("POST", "fs/write") => AgentAction::FsWrite,
         ("POST", "fs/stat") => AgentAction::FsStat,
         ("POST", "fs/list") => AgentAction::FsList,
+        ("POST", "fs/walk") => AgentAction::FsWalk,
+        ("POST", "fs/grep") => AgentAction::FsGrep,
         ("GET", "archive") => AgentAction::ArchiveDownload {
             query: query.to_owned(),
         },
@@ -120,6 +132,7 @@ fn parse_agent_route(method: &str, raw_path: &str) -> Option<ParsedAgentRoute> {
         ("GET", "stdio") => AgentAction::Stdio {
             query: query.to_owned(),
         },
+        ("GET", "codex-exec-server") => AgentAction::CodexExecServer,
         _ => return None,
     };
     Some(ParsedAgentRoute {
@@ -142,6 +155,22 @@ struct GuestDirEntry {
     is_file: bool,
     size_bytes: u64,
     mode: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct GuestWalkEntry {
+    path: String,
+    is_dir: bool,
+    is_file: bool,
+    size_bytes: u64,
+    mode: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct GuestGrepMatch {
+    path: String,
+    line_number: u64,
+    line: String,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -221,6 +250,8 @@ enum GuestPayload {
     },
     ExecFinished {
         exit_code: i32,
+        #[serde(default)]
+        oom_killed: bool,
     },
     Error {
         code: String,
@@ -230,10 +261,16 @@ enum GuestPayload {
         path: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<u64>,
     },
     FileData {
         data: Vec<u8>,
         truncated: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_size_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sha256: Option<String>,
     },
     WriteFile {
         path: String,
@@ -242,6 +279,8 @@ enum GuestPayload {
         mode: Option<u32>,
         #[serde(default)]
         create_parents: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_sha256: Option<String>,
     },
     FileWritten {
         bytes: u64,
@@ -261,6 +300,44 @@ enum GuestPayload {
     },
     DirEntries {
         entries: Vec<GuestDirEntry>,
+    },
+    WalkGlob {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        glob: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_entries: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_depth: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_duration_ms: Option<u64>,
+    },
+    WalkEntries {
+        entries: Vec<GuestWalkEntry>,
+        truncated: bool,
+    },
+    Grep {
+        path: String,
+        pattern: String,
+        #[serde(default)]
+        case_insensitive: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        glob: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_matches: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_output_bytes: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_file_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_depth: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_duration_ms: Option<u64>,
+    },
+    GrepMatches {
+        matches: Vec<GuestGrepMatch>,
+        files_searched: u64,
+        truncated: bool,
     },
 }
 
@@ -296,6 +373,8 @@ struct FsReadHttpRequest {
     path: String,
     #[serde(default)]
     max_bytes: Option<u64>,
+    #[serde(default)]
+    offset: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -311,11 +390,46 @@ struct FsWriteHttpRequest {
     mode: Option<u32>,
     #[serde(default)]
     create_parents: bool,
+    #[serde(default)]
+    expected_sha256: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct FsPathHttpRequest {
     path: String,
+}
+
+#[derive(Deserialize)]
+struct FsWalkHttpRequest {
+    path: String,
+    #[serde(default)]
+    glob: Option<String>,
+    #[serde(default)]
+    max_entries: Option<usize>,
+    #[serde(default)]
+    max_depth: Option<usize>,
+    #[serde(default)]
+    max_duration_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct FsGrepHttpRequest {
+    path: String,
+    pattern: String,
+    #[serde(default)]
+    case_insensitive: bool,
+    #[serde(default)]
+    glob: Option<String>,
+    #[serde(default)]
+    max_matches: Option<usize>,
+    #[serde(default)]
+    max_output_bytes: Option<usize>,
+    #[serde(default)]
+    max_file_bytes: Option<u64>,
+    #[serde(default)]
+    max_depth: Option<usize>,
+    #[serde(default)]
+    max_duration_ms: Option<u64>,
 }
 
 /// Request headers relevant to `/_mabox/agent/*` auth, framing, and WebSocket upgrade.
@@ -344,7 +458,7 @@ pub(crate) async fn handle_agent_request(
             &mut client,
             404,
             "Not Found",
-            "unknown edge agent route (expected /_mabox/agent/<sandbox>/{exec,exec/stream,fs/read,fs/write,fs/stat,fs/list,pty,stdio})",
+            "unknown edge agent route (expected /_mabox/agent/<sandbox>/{exec,exec/stream,fs/read,fs/write,fs/stat,fs/list,fs/walk,fs/grep,pty,stdio,codex-exec-server})",
         )
         .await;
         return;
@@ -352,7 +466,7 @@ pub(crate) async fn handle_agent_request(
 
     let is_ws = matches!(
         route.action,
-        AgentAction::Pty { .. } | AgentAction::Stdio { .. }
+        AgentAction::Pty { .. } | AgentAction::Stdio { .. } | AgentAction::CodexExecServer
     );
     let ws_subprotocol_token = if is_ws {
         extract_ws_agent_subprotocol(headers.ws_protocols.as_deref())
@@ -441,6 +555,39 @@ pub(crate) async fn handle_agent_request(
                 &route.sandbox_id,
                 expected_tenant.as_deref(),
                 &query,
+                ws_key,
+                selected_subprotocol.as_deref(),
+                leftover,
+            )
+            .await;
+        }
+        AgentAction::CodexExecServer => {
+            if !headers.is_websocket_upgrade {
+                let _ = send_simple_response(
+                    &mut client,
+                    426,
+                    "Upgrade Required",
+                    "/_mabox/agent/<sandbox>/codex-exec-server requires Upgrade: websocket",
+                )
+                .await;
+                return;
+            }
+            let Some(ws_key) = headers.ws_key.as_deref().filter(|k| !k.is_empty()) else {
+                let _ = send_simple_response(
+                    &mut client,
+                    400,
+                    "Bad Request",
+                    "missing Sec-WebSocket-Key header",
+                )
+                .await;
+                return;
+            };
+            let selected_subprotocol = select_safe_ws_subprotocol(headers.ws_protocols.as_deref());
+            handle_codex_exec_server_websocket(
+                client,
+                Arc::clone(&state),
+                route.sandbox_id,
+                expected_tenant,
                 ws_key,
                 selected_subprotocol.as_deref(),
                 leftover,
@@ -544,6 +691,26 @@ pub(crate) async fn handle_agent_request(
                     )
                     .await;
                 }
+                AgentAction::FsWalk => {
+                    handle_agent_fs_walk(
+                        &mut client,
+                        &state,
+                        &route.sandbox_id,
+                        expected_tenant.as_deref(),
+                        &body,
+                    )
+                    .await;
+                }
+                AgentAction::FsGrep => {
+                    handle_agent_fs_grep(
+                        &mut client,
+                        &state,
+                        &route.sandbox_id,
+                        expected_tenant.as_deref(),
+                        &body,
+                    )
+                    .await;
+                }
                 AgentAction::ArchiveDownload { query } => {
                     handle_agent_archive_download(
                         &mut client,
@@ -565,7 +732,9 @@ pub(crate) async fn handle_agent_request(
                     )
                     .await;
                 }
-                AgentAction::Pty { .. } | AgentAction::Stdio { .. } => {}
+                AgentAction::Pty { .. }
+                | AgentAction::Stdio { .. }
+                | AgentAction::CodexExecServer => {}
             }
         }
     }
@@ -719,7 +888,14 @@ async fn handle_agent_exec(
         return;
     }
 
-    let mut mux = match open_agent_stream_with_reroute(state, sandbox_id, expected_tenant).await {
+    let (mut mux, _) = match open_agent_stream_with_intent(
+        state,
+        sandbox_id,
+        expected_tenant,
+        DormantRequestIntent::LiveComputeRequired,
+    )
+    .await
+    {
         Ok(s) => s,
         Err((status, reason, msg)) => {
             let _ = send_simple_response(client, status, reason, &msg).await;
@@ -801,10 +977,14 @@ async fn handle_agent_exec(
                         return;
                     }
                 }
-                GuestPayload::ExecFinished { exit_code } => {
+                GuestPayload::ExecFinished {
+                    exit_code,
+                    oom_killed,
+                } => {
                     let line = serde_json::json!({
                         "kind": "finished",
                         "exit_code": exit_code,
+                        "oom_killed": oom_killed,
                     })
                     .to_string();
                     let _ = write_http_chunk(client, &format!("{line}\n")).await;
@@ -834,6 +1014,7 @@ async fn handle_agent_exec(
     let mut stderr_truncated = false;
     let mut error_msg: Option<String> = None;
 
+    let mut oom_killed = false;
     let exit_code = loop {
         let incoming = match read_guest_frame(&mut mux).await {
             Ok(f) => f,
@@ -861,7 +1042,13 @@ async fn handle_agent_exec(
                     }
                 }
             },
-            GuestPayload::ExecFinished { exit_code: code } => break code,
+            GuestPayload::ExecFinished {
+                exit_code: code,
+                oom_killed: oom,
+            } => {
+                oom_killed = oom;
+                break code;
+            }
             GuestPayload::Error { code, message } => {
                 error_msg = Some(format!("{code}: {message}"));
                 break -1;
@@ -882,6 +1069,7 @@ async fn handle_agent_exec(
         "stdout_truncated": stdout_truncated,
         "stderr_truncated": stderr_truncated,
         "exit_code": exit_code,
+        "oom_killed": oom_killed,
         "error": error_msg,
     })
     .to_string();
@@ -908,13 +1096,15 @@ async fn handle_agent_fs_read(
             return;
         }
     };
-    let reply = match execute_single_guest_rpc(
+    let reply = match execute_single_guest_rpc_with_intent(
         state,
         sandbox_id,
         expected_tenant,
+        DormantRequestIntent::PureFsPushdown,
         GuestPayload::ReadFile {
             path: req.path,
             max_bytes: req.max_bytes,
+            offset: req.offset,
         },
     )
     .await
@@ -927,12 +1117,19 @@ async fn handle_agent_fs_read(
     };
     state.stats.agent_fs_total.fetch_add(1, Ordering::Relaxed);
     match reply {
-        GuestPayload::FileData { data, truncated } => {
+        GuestPayload::FileData {
+            data,
+            truncated,
+            total_size_bytes,
+            sha256,
+        } => {
             let json = serde_json::json!({
                 "data": data,
                 "data_base64": base64_std_encode(&data),
                 "text": String::from_utf8_lossy(&data),
                 "truncated": truncated,
+                "total_size_bytes": total_size_bytes,
+                "sha256": sha256,
             })
             .to_string();
             let _ = send_edge_agent_json(client, 200, "OK", &json).await;
@@ -989,15 +1186,17 @@ async fn handle_agent_fs_write(
         Vec::new()
     };
 
-    let reply = match execute_single_guest_rpc(
+    let reply = match execute_single_guest_rpc_with_intent(
         state,
         sandbox_id,
         expected_tenant,
+        DormantRequestIntent::PureFsPushdown,
         GuestPayload::WriteFile {
             path: req.path,
             data,
             mode: req.mode,
             create_parents: req.create_parents,
+            expected_sha256: req.expected_sha256,
         },
     )
     .await
@@ -1015,8 +1214,13 @@ async fn handle_agent_fs_write(
             let _ = send_edge_agent_json(client, 200, "OK", &json).await;
         }
         GuestPayload::Error { code, message } => {
+            let (status, reason) = if code == "cas_conflict" {
+                (409, "Conflict")
+            } else {
+                (400, "Bad Request")
+            };
             let json = serde_json::json!({ "code": code, "error": message }).to_string();
-            let _ = send_json_response(client, 400, "Bad Request", &json).await;
+            let _ = send_json_response(client, status, reason, &json).await;
         }
         _ => {
             let _ = send_simple_response(
@@ -1050,10 +1254,11 @@ async fn handle_agent_fs_stat(
             return;
         }
     };
-    let reply = match execute_single_guest_rpc(
+    let reply = match execute_single_guest_rpc_with_intent(
         state,
         sandbox_id,
         expected_tenant,
+        DormantRequestIntent::PureFsPushdown,
         GuestPayload::StatPath { path: req.path },
     )
     .await
@@ -1119,10 +1324,11 @@ async fn handle_agent_fs_list(
             return;
         }
     };
-    let reply = match execute_single_guest_rpc(
+    let reply = match execute_single_guest_rpc_with_intent(
         state,
         sandbox_id,
         expected_tenant,
+        DormantRequestIntent::PureFsPushdown,
         GuestPayload::ListDir { path: req.path },
     )
     .await
@@ -1155,17 +1361,162 @@ async fn handle_agent_fs_list(
     }
 }
 
-async fn execute_single_guest_rpc(
+async fn handle_agent_fs_walk(
+    client: &mut TcpStream,
     state: &EdgeProxyState,
     sandbox_id: &str,
     expected_tenant: Option<&str>,
+    body: &[u8],
+) {
+    let req: FsWalkHttpRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(err) => {
+            let _ = send_simple_response(
+                client,
+                400,
+                "Bad Request",
+                &format!("invalid fs/walk JSON: {err}"),
+            )
+            .await;
+            return;
+        }
+    };
+    let reply = match execute_single_guest_rpc_with_intent(
+        state,
+        sandbox_id,
+        expected_tenant,
+        DormantRequestIntent::PureFsPushdown,
+        GuestPayload::WalkGlob {
+            path: req.path,
+            glob: req.glob,
+            max_entries: req.max_entries,
+            max_depth: req.max_depth,
+            max_duration_ms: req.max_duration_ms,
+        },
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err((status, reason, msg)) => {
+            let _ = send_simple_response(client, status, reason, &msg).await;
+            return;
+        }
+    };
+    state.stats.agent_fs_total.fetch_add(1, Ordering::Relaxed);
+    match reply {
+        GuestPayload::WalkEntries { entries, truncated } => {
+            let json = serde_json::json!({
+                "entries": entries,
+                "truncated": truncated,
+            })
+            .to_string();
+            let _ = send_edge_agent_json(client, 200, "OK", &json).await;
+        }
+        GuestPayload::Error { code, message } => {
+            let json = serde_json::json!({ "code": code, "error": message }).to_string();
+            let _ = send_json_response(client, 400, "Bad Request", &json).await;
+        }
+        _ => {
+            let _ = send_simple_response(
+                client,
+                502,
+                "Bad Gateway",
+                "unexpected guest-agent reply for WalkGlob",
+            )
+            .await;
+        }
+    }
+}
+
+async fn handle_agent_fs_grep(
+    client: &mut TcpStream,
+    state: &EdgeProxyState,
+    sandbox_id: &str,
+    expected_tenant: Option<&str>,
+    body: &[u8],
+) {
+    let req: FsGrepHttpRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(err) => {
+            let _ = send_simple_response(
+                client,
+                400,
+                "Bad Request",
+                &format!("invalid fs/grep JSON: {err}"),
+            )
+            .await;
+            return;
+        }
+    };
+    let reply = match execute_single_guest_rpc_with_intent(
+        state,
+        sandbox_id,
+        expected_tenant,
+        DormantRequestIntent::PureFsPushdown,
+        GuestPayload::Grep {
+            path: req.path,
+            pattern: req.pattern,
+            case_insensitive: req.case_insensitive,
+            glob: req.glob,
+            max_matches: req.max_matches,
+            max_output_bytes: req.max_output_bytes,
+            max_file_bytes: req.max_file_bytes,
+            max_depth: req.max_depth,
+            max_duration_ms: req.max_duration_ms,
+        },
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err((status, reason, msg)) => {
+            let _ = send_simple_response(client, status, reason, &msg).await;
+            return;
+        }
+    };
+    state.stats.agent_fs_total.fetch_add(1, Ordering::Relaxed);
+    match reply {
+        GuestPayload::GrepMatches {
+            matches,
+            files_searched,
+            truncated,
+        } => {
+            let json = serde_json::json!({
+                "matches": matches,
+                "files_searched": files_searched,
+                "truncated": truncated,
+            })
+            .to_string();
+            let _ = send_edge_agent_json(client, 200, "OK", &json).await;
+        }
+        GuestPayload::Error { code, message } => {
+            let json = serde_json::json!({ "code": code, "error": message }).to_string();
+            let _ = send_json_response(client, 400, "Bad Request", &json).await;
+        }
+        _ => {
+            let _ = send_simple_response(
+                client,
+                502,
+                "Bad Gateway",
+                "unexpected guest-agent reply for Grep",
+            )
+            .await;
+        }
+    }
+}
+
+async fn execute_single_guest_rpc_with_intent(
+    state: &EdgeProxyState,
+    sandbox_id: &str,
+    expected_tenant: Option<&str>,
+    intent: DormantRequestIntent,
     payload: GuestPayload,
 ) -> Result<GuestPayload, (u16, &'static str, String)> {
-    let mut mux = open_agent_stream_with_reroute(state, sandbox_id, expected_tenant).await?;
+    let (mut mux, served_dormant) =
+        open_agent_stream_with_intent(state, sandbox_id, expected_tenant, intent).await?;
     let frame = GuestFrame {
         version: GUEST_PROTOCOL_VERSION,
         request_id: next_request_id(),
-        payload,
+        payload: payload.clone(),
     };
     write_guest_frame(&mut mux, &frame)
         .await
@@ -1173,6 +1524,46 @@ async fn execute_single_guest_rpc(
     let response = read_guest_frame(&mut mux)
         .await
         .map_err(|err| (502, "Bad Gateway", format!("read guest RPC failed: {err}")))?;
+
+    // If a PureFsPushdown call hit a kernel pseudo-path (`/proc`, `/sys`, `/dev`, `/run`)
+    // or exceeded `dormant_upper/` quota while `Dormant`, transparently coalesce an
+    // auto-wake to `Running` and retry the exact RPC once against the live guest agent.
+    if served_dormant
+        && state.config.auto_resume
+        && matches!(&response.payload, GuestPayload::Error { code, .. } if code == "wake_required")
+    {
+        state.route_cache.remove(sandbox_id);
+        let (mut live_mux, _) = open_agent_stream_with_intent(
+            state,
+            sandbox_id,
+            expected_tenant,
+            DormantRequestIntent::LiveComputeRequired,
+        )
+        .await?;
+        let retry_frame = GuestFrame {
+            version: GUEST_PROTOCOL_VERSION,
+            request_id: next_request_id(),
+            payload,
+        };
+        write_guest_frame(&mut live_mux, &retry_frame)
+            .await
+            .map_err(|err| {
+                (
+                    502,
+                    "Bad Gateway",
+                    format!("write guest RPC retry failed: {err}"),
+                )
+            })?;
+        let retry_resp = read_guest_frame(&mut live_mux).await.map_err(|err| {
+            (
+                502,
+                "Bad Gateway",
+                format!("read guest RPC retry failed: {err}"),
+            )
+        })?;
+        return Ok(retry_resp.payload);
+    }
+
     Ok(response.payload)
 }
 
@@ -1226,10 +1617,11 @@ async fn handle_agent_exec_signal(
             return;
         }
     };
-    let reply = match execute_single_guest_rpc(
+    let reply = match execute_single_guest_rpc_with_intent(
         state,
         sandbox_id,
         expected_tenant,
+        DormantRequestIntent::LiveComputeRequired,
         GuestPayload::SignalExec {
             target_request_id: req.request_id,
             exec_id: req.exec_id,
@@ -1276,10 +1668,11 @@ async fn handle_agent_exec_processes(
     sandbox_id: &str,
     expected_tenant: Option<&str>,
 ) {
-    let reply = match execute_single_guest_rpc(
+    let reply = match execute_single_guest_rpc_with_intent(
         state,
         sandbox_id,
         expected_tenant,
+        DormantRequestIntent::LiveComputeRequired,
         GuestPayload::ListProcesses,
     )
     .await
@@ -1336,7 +1729,14 @@ async fn handle_agent_archive_download(
         return;
     };
     let max_bytes = query_param_decoded(query, "max_bytes").and_then(|v| v.parse::<u64>().ok());
-    let mut mux = match open_agent_stream_with_reroute(state, sandbox_id, expected_tenant).await {
+    let (mut mux, _) = match open_agent_stream_with_intent(
+        state,
+        sandbox_id,
+        expected_tenant,
+        DormantRequestIntent::LiveComputeRequired,
+    )
+    .await
+    {
         Ok(s) => s,
         Err((status, reason, msg)) => {
             let _ = send_simple_response(client, status, reason, &msg).await;
@@ -1445,7 +1845,14 @@ async fn handle_agent_archive_upload(
         .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
     let max_bytes = query_param_decoded(query, "max_bytes").and_then(|v| v.parse::<u64>().ok());
 
-    let mut mux = match open_agent_stream_with_reroute(state, sandbox_id, expected_tenant).await {
+    let (mut mux, _) = match open_agent_stream_with_intent(
+        state,
+        sandbox_id,
+        expected_tenant,
+        DormantRequestIntent::LiveComputeRequired,
+    )
+    .await
+    {
         Ok(s) => s,
         Err((status, reason, msg)) => {
             let _ = send_simple_response(client, status, reason, &msg).await;
@@ -1644,7 +2051,14 @@ async fn handle_pty_websocket(
     leftover: Vec<u8>,
 ) {
     let params = parse_pty_query(query);
-    let mut mux = match open_agent_stream_with_reroute(state, sandbox_id, expected_tenant).await {
+    let (mut mux, _) = match open_agent_stream_with_intent(
+        state,
+        sandbox_id,
+        expected_tenant,
+        DormantRequestIntent::LiveComputeRequired,
+    )
+    .await
+    {
         Ok(s) => s,
         Err((status, reason, msg)) => {
             let _ = send_simple_response(&mut client, status, reason, &msg).await;
@@ -1844,7 +2258,7 @@ async fn handle_pty_websocket(
                     break;
                 }
             }
-            GuestPayload::ExecFinished { exit_code } => {
+            GuestPayload::ExecFinished { exit_code, .. } => {
                 let _ = ws_tx
                     .send(WsOutbound::Close {
                         code: 1000,
@@ -1889,7 +2303,14 @@ async fn handle_stdio_websocket(
             return;
         }
     };
-    let mut mux = match open_agent_stream_with_reroute(state, sandbox_id, expected_tenant).await {
+    let (mut mux, _) = match open_agent_stream_with_intent(
+        state,
+        sandbox_id,
+        expected_tenant,
+        DormantRequestIntent::LiveComputeRequired,
+    )
+    .await
+    {
         Ok(s) => s,
         Err((status, reason, msg)) => {
             let _ = send_simple_response(&mut client, status, reason, &msg).await;
@@ -2128,7 +2549,7 @@ async fn bridge_stdio_websocket_streams<C, G>(
                     }
                 }
             }
-            GuestPayload::ExecFinished { exit_code } => {
+            GuestPayload::ExecFinished { exit_code, .. } => {
                 let _ = ws_tx
                     .send(WsOutbound::Data {
                         opcode: 0x2,
@@ -2166,6 +2587,1082 @@ async fn bridge_stdio_websocket_streams<C, G>(
     drop(ws_tx);
     client_to_guest.abort();
     let _ = ws_writer_task.await;
+}
+
+/// Native `mabox-edge-proxy` `codex-exec-server-protocol` JSON-RPC 2.0 WebSocket
+/// endpoint (`GET /_mabox/agent/{sandbox}/codex-exec-server`, ADR-020 Stage C).
+///
+/// Upgrades immediately without waking a `Dormant` sandbox:
+/// - `initialize` / `initialized` and `fs/*` methods route directly to
+///   `DormantLocal` pushdown (`0` vCPU / `0` RAM), escalating via coalesced
+///   auto-wake only if a kernel pseudo-path or upper quota demands a live kernel.
+/// - `process/start` / `process/terminate` / `process/list` trigger a single
+///   coalesced auto-wake (`Dormant -> Running`) and stream `process/output` and
+///   `process/exited` JSON-RPC notifications without altering any model-facing
+///   tool schema.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+async fn handle_codex_exec_server_websocket(
+    mut client: TcpStream,
+    state: Arc<EdgeProxyState>,
+    sandbox_id: String,
+    expected_tenant: Option<String>,
+    ws_key: &str,
+    selected_subprotocol: Option<&str>,
+    leftover: Vec<u8>,
+) {
+    let accept = compute_ws_accept(ws_key);
+    let mut upgrade_resp = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nX-Mabox-Data-Plane: edge-direct\r\n"
+    );
+    if let Some(proto) = selected_subprotocol
+        && !proto.starts_with(WS_AGENT_SUBPROTOCOL_PREFIX)
+        && !proto
+            .bytes()
+            .any(|b| b == b'\r' || b == b'\n' || b.is_ascii_control())
+    {
+        let _ = write!(upgrade_resp, "Sec-WebSocket-Protocol: {proto}\r\n");
+    }
+    upgrade_resp.push_str("\r\n");
+    if client.write_all(upgrade_resp.as_bytes()).await.is_err() || client.flush().await.is_err() {
+        return;
+    }
+
+    state
+        .stats
+        .agent_codex_exec_server_total
+        .fetch_add(1, Ordering::Relaxed);
+    state
+        .stats
+        .websocket_upgrades
+        .fetch_add(1, Ordering::Relaxed);
+
+    let (ws_read_raw, mut ws_write) = tokio::io::split(client);
+    let (ws_tx, mut ws_rx) = mpsc::channel::<WsOutbound>(128);
+
+    let ws_writer_task = tokio::spawn(async move {
+        while let Some(msg) = ws_rx.recv().await {
+            let res = match msg {
+                WsOutbound::Data { opcode, payload } => {
+                    write_ws_frame(&mut ws_write, opcode, &payload).await
+                }
+                WsOutbound::Pong(payload) => write_ws_frame(&mut ws_write, 0xA, &payload).await,
+                WsOutbound::Close { code, reason } => {
+                    let mut close_payload = Vec::with_capacity(2 + reason.len().min(123));
+                    close_payload.extend_from_slice(&code.to_be_bytes());
+                    close_payload.extend_from_slice(&reason.as_bytes()[..reason.len().min(123)]);
+                    let _ = write_ws_frame(&mut ws_write, 0x8, &close_payload).await;
+                    break;
+                }
+            };
+            if res.is_err() {
+                break;
+            }
+        }
+        let _ = ws_write.shutdown().await;
+    });
+
+    let mut ws_reader = PrefixedReader::new(leftover, ws_read_raw);
+    while let Ok(Some((opcode, payload))) = read_ws_frame(&mut ws_reader).await {
+        match opcode {
+            0x1 | 0x2 => {
+                let Ok(text) = String::from_utf8(payload) else {
+                    send_jsonrpc_error(
+                        &ws_tx,
+                        serde_json::Value::Null,
+                        -32700,
+                        "invalid UTF-8 JSON-RPC frame",
+                        None,
+                    )
+                    .await;
+                    continue;
+                };
+                let envelope: serde_json::Value = match serde_json::from_str(&text) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        send_jsonrpc_error(
+                            &ws_tx,
+                            serde_json::Value::Null,
+                            -32700,
+                            &format!("JSON-RPC parse error: {err}"),
+                            None,
+                        )
+                        .await;
+                        continue;
+                    }
+                };
+                let id = envelope.get("id").cloned();
+                let Some(method) = envelope.get("method").and_then(serde_json::Value::as_str)
+                else {
+                    if let Some(req_id) = id {
+                        send_jsonrpc_error(&ws_tx, req_id, -32600, "missing JSON-RPC method", None)
+                            .await;
+                    }
+                    continue;
+                };
+                let method_owned = method.to_owned();
+                let params = envelope
+                    .get("params")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                let state_c = Arc::clone(&state);
+                let sandbox_c = sandbox_id.clone();
+                let tenant_c = expected_tenant.clone();
+                let tx_c = ws_tx.clone();
+                tokio::spawn(async move {
+                    dispatch_codex_exec_server_rpc(
+                        &state_c,
+                        &sandbox_c,
+                        tenant_c.as_deref(),
+                        id,
+                        &method_owned,
+                        params,
+                        &tx_c,
+                    )
+                    .await;
+                });
+            }
+            0x8 => {
+                let _ = ws_tx
+                    .send(WsOutbound::Close {
+                        code: 1000,
+                        reason: "client closed".to_owned(),
+                    })
+                    .await;
+                break;
+            }
+            0x9 => {
+                let _ = ws_tx.send(WsOutbound::Pong(payload)).await;
+            }
+            _ => {}
+        }
+    }
+
+    drop(ws_tx);
+    let _ = ws_writer_task.await;
+}
+
+async fn send_jsonrpc_text(ws_tx: &mpsc::Sender<WsOutbound>, value: &serde_json::Value) {
+    let _ = ws_tx
+        .send(WsOutbound::Data {
+            opcode: 0x1,
+            payload: value.to_string().into_bytes(),
+        })
+        .await;
+}
+
+async fn send_jsonrpc_result(
+    ws_tx: &mpsc::Sender<WsOutbound>,
+    id: serde_json::Value,
+    result: serde_json::Value,
+) {
+    send_jsonrpc_text(
+        ws_tx,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": result,
+        }),
+    )
+    .await;
+}
+
+async fn send_jsonrpc_error(
+    ws_tx: &mpsc::Sender<WsOutbound>,
+    id: serde_json::Value,
+    code: i64,
+    message: &str,
+    data: Option<serde_json::Value>,
+) {
+    let err_obj = if let Some(extra) = data {
+        serde_json::json!({ "code": code, "message": message, "data": extra })
+    } else {
+        serde_json::json!({ "code": code, "message": message })
+    };
+    send_jsonrpc_text(
+        ws_tx,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": err_obj,
+        }),
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_lines)]
+async fn dispatch_codex_exec_server_rpc(
+    state: &EdgeProxyState,
+    sandbox_id: &str,
+    expected_tenant: Option<&str>,
+    id: Option<serde_json::Value>,
+    method: &str,
+    params: serde_json::Value,
+    ws_tx: &mpsc::Sender<WsOutbound>,
+) {
+    let intent = classify_edge_agent_intent(method);
+    match method {
+        "initialize" => {
+            if let Some(req_id) = id {
+                send_jsonrpc_result(
+                    ws_tx,
+                    req_id,
+                    serde_json::json!({
+                        "protocolVersion": "1",
+                        "serverInfo": {
+                            "name": "mabox-edge-proxy",
+                            "version": env!("CARGO_PKG_VERSION"),
+                        },
+                        "capabilities": {
+                            "fs": true,
+                            "process": true,
+                            "dormantPushdown": true,
+                        },
+                    }),
+                )
+                .await;
+            }
+        }
+        "initialized" => {}
+        "fs/readFile" | "fs/read" => {
+            let Some(req_id) = id else { return };
+            let Some(path) = params.get("path").and_then(serde_json::Value::as_str) else {
+                send_jsonrpc_error(ws_tx, req_id, -32602, "missing params.path", None).await;
+                return;
+            };
+            let max_bytes = params
+                .get("maxBytes")
+                .or_else(|| params.get("max_bytes"))
+                .and_then(serde_json::Value::as_u64);
+            let offset = params.get("offset").and_then(serde_json::Value::as_u64);
+            match execute_single_guest_rpc_with_intent(
+                state,
+                sandbox_id,
+                expected_tenant,
+                intent,
+                GuestPayload::ReadFile {
+                    path: path.to_owned(),
+                    max_bytes,
+                    offset,
+                },
+            )
+            .await
+            {
+                Ok(GuestPayload::FileData {
+                    data,
+                    truncated,
+                    total_size_bytes,
+                    sha256,
+                }) => {
+                    state.stats.agent_fs_total.fetch_add(1, Ordering::Relaxed);
+                    send_jsonrpc_result(
+                        ws_tx,
+                        req_id,
+                        serde_json::json!({
+                            "dataBase64": base64_std_encode(&data),
+                            "text": String::from_utf8_lossy(&data),
+                            "truncated": truncated,
+                            "totalSizeBytes": total_size_bytes,
+                            "sha256": sha256,
+                        }),
+                    )
+                    .await;
+                }
+                Ok(GuestPayload::Error { code, message }) => {
+                    send_jsonrpc_error(
+                        ws_tx,
+                        req_id,
+                        -32000,
+                        &message,
+                        Some(serde_json::json!({ "code": code })),
+                    )
+                    .await;
+                }
+                Ok(_) => {
+                    send_jsonrpc_error(ws_tx, req_id, -32603, "unexpected FileData reply", None)
+                        .await;
+                }
+                Err((status, _, msg)) => {
+                    send_jsonrpc_error(
+                        ws_tx,
+                        req_id,
+                        -32000,
+                        &msg,
+                        Some(serde_json::json!({ "httpStatus": status })),
+                    )
+                    .await;
+                }
+            }
+        }
+        "fs/writeFile" | "fs/write" => {
+            let Some(req_id) = id else { return };
+            let Some(path) = params.get("path").and_then(serde_json::Value::as_str) else {
+                send_jsonrpc_error(ws_tx, req_id, -32602, "missing params.path", None).await;
+                return;
+            };
+            let data = if let Some(b64) = params
+                .get("dataBase64")
+                .or_else(|| params.get("data_base64"))
+                .and_then(serde_json::Value::as_str)
+            {
+                let Some(decoded) = base64_std_decode(b64) else {
+                    send_jsonrpc_error(ws_tx, req_id, -32602, "invalid base64 dataBase64", None)
+                        .await;
+                    return;
+                };
+                decoded
+            } else if let Some(text) = params.get("content").and_then(serde_json::Value::as_str) {
+                text.as_bytes().to_vec()
+            } else if let Some(arr) = params.get("data").and_then(serde_json::Value::as_array) {
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let Some(byte) = item.as_u64().and_then(|v| u8::try_from(v).ok()) else {
+                        send_jsonrpc_error(ws_tx, req_id, -32602, "invalid byte in data", None)
+                            .await;
+                        return;
+                    };
+                    out.push(byte);
+                }
+                out
+            } else {
+                Vec::new()
+            };
+            let mode = params
+                .get("mode")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
+            let create_parents = params
+                .get("createParents")
+                .or_else(|| params.get("create_parents"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let expected_sha256 = params
+                .get("expectedSha256")
+                .or_else(|| params.get("expected_sha256"))
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned);
+            match execute_single_guest_rpc_with_intent(
+                state,
+                sandbox_id,
+                expected_tenant,
+                intent,
+                GuestPayload::WriteFile {
+                    path: path.to_owned(),
+                    data,
+                    mode,
+                    create_parents,
+                    expected_sha256,
+                },
+            )
+            .await
+            {
+                Ok(GuestPayload::FileWritten { bytes }) => {
+                    state.stats.agent_fs_total.fetch_add(1, Ordering::Relaxed);
+                    send_jsonrpc_result(ws_tx, req_id, serde_json::json!({ "bytes": bytes })).await;
+                }
+                Ok(GuestPayload::Error { code, message }) => {
+                    let rpc_code = if code == "cas_conflict" {
+                        -32009
+                    } else {
+                        -32000
+                    };
+                    send_jsonrpc_error(
+                        ws_tx,
+                        req_id,
+                        rpc_code,
+                        &message,
+                        Some(serde_json::json!({ "code": code })),
+                    )
+                    .await;
+                }
+                Ok(_) => {
+                    send_jsonrpc_error(ws_tx, req_id, -32603, "unexpected WriteFile reply", None)
+                        .await;
+                }
+                Err((status, _, msg)) => {
+                    send_jsonrpc_error(
+                        ws_tx,
+                        req_id,
+                        -32000,
+                        &msg,
+                        Some(serde_json::json!({ "httpStatus": status })),
+                    )
+                    .await;
+                }
+            }
+        }
+        "fs/stat" | "fs/getMetadata" => {
+            let Some(req_id) = id else { return };
+            let Some(path) = params.get("path").and_then(serde_json::Value::as_str) else {
+                send_jsonrpc_error(ws_tx, req_id, -32602, "missing params.path", None).await;
+                return;
+            };
+            match execute_single_guest_rpc_with_intent(
+                state,
+                sandbox_id,
+                expected_tenant,
+                intent,
+                GuestPayload::StatPath {
+                    path: path.to_owned(),
+                },
+            )
+            .await
+            {
+                Ok(GuestPayload::PathStat {
+                    exists,
+                    is_dir,
+                    is_file,
+                    size_bytes,
+                    mode,
+                }) => {
+                    state.stats.agent_fs_total.fetch_add(1, Ordering::Relaxed);
+                    send_jsonrpc_result(
+                        ws_tx,
+                        req_id,
+                        serde_json::json!({
+                            "exists": exists,
+                            "isDirectory": is_dir,
+                            "isFile": is_file,
+                            "sizeBytes": size_bytes,
+                            "mode": mode,
+                        }),
+                    )
+                    .await;
+                }
+                Ok(GuestPayload::Error { code, message }) => {
+                    send_jsonrpc_error(
+                        ws_tx,
+                        req_id,
+                        -32000,
+                        &message,
+                        Some(serde_json::json!({ "code": code })),
+                    )
+                    .await;
+                }
+                Ok(_) => {
+                    send_jsonrpc_error(ws_tx, req_id, -32603, "unexpected StatPath reply", None)
+                        .await;
+                }
+                Err((status, _, msg)) => {
+                    send_jsonrpc_error(
+                        ws_tx,
+                        req_id,
+                        -32000,
+                        &msg,
+                        Some(serde_json::json!({ "httpStatus": status })),
+                    )
+                    .await;
+                }
+            }
+        }
+        "fs/readDirectory" | "fs/list" => {
+            let Some(req_id) = id else { return };
+            let Some(path) = params.get("path").and_then(serde_json::Value::as_str) else {
+                send_jsonrpc_error(ws_tx, req_id, -32602, "missing params.path", None).await;
+                return;
+            };
+            match execute_single_guest_rpc_with_intent(
+                state,
+                sandbox_id,
+                expected_tenant,
+                intent,
+                GuestPayload::ListDir {
+                    path: path.to_owned(),
+                },
+            )
+            .await
+            {
+                Ok(GuestPayload::DirEntries { entries }) => {
+                    state.stats.agent_fs_total.fetch_add(1, Ordering::Relaxed);
+                    send_jsonrpc_result(ws_tx, req_id, serde_json::json!({ "entries": entries }))
+                        .await;
+                }
+                Ok(GuestPayload::Error { code, message }) => {
+                    send_jsonrpc_error(
+                        ws_tx,
+                        req_id,
+                        -32000,
+                        &message,
+                        Some(serde_json::json!({ "code": code })),
+                    )
+                    .await;
+                }
+                Ok(_) => {
+                    send_jsonrpc_error(ws_tx, req_id, -32603, "unexpected ListDir reply", None)
+                        .await;
+                }
+                Err((status, _, msg)) => {
+                    send_jsonrpc_error(
+                        ws_tx,
+                        req_id,
+                        -32000,
+                        &msg,
+                        Some(serde_json::json!({ "httpStatus": status })),
+                    )
+                    .await;
+                }
+            }
+        }
+        "fs/walk" | "fs/glob" => {
+            let Some(req_id) = id else { return };
+            let Some(path) = params.get("path").and_then(serde_json::Value::as_str) else {
+                send_jsonrpc_error(ws_tx, req_id, -32602, "missing params.path", None).await;
+                return;
+            };
+            let glob = params
+                .get("glob")
+                .or_else(|| params.get("pattern"))
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned);
+            let max_entries = params
+                .get("maxEntries")
+                .or_else(|| params.get("max_entries"))
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok());
+            let max_depth = params
+                .get("maxDepth")
+                .or_else(|| params.get("max_depth"))
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok());
+            let max_duration_ms = params
+                .get("maxDurationMs")
+                .or_else(|| params.get("max_duration_ms"))
+                .and_then(serde_json::Value::as_u64);
+            match execute_single_guest_rpc_with_intent(
+                state,
+                sandbox_id,
+                expected_tenant,
+                intent,
+                GuestPayload::WalkGlob {
+                    path: path.to_owned(),
+                    glob,
+                    max_entries,
+                    max_depth,
+                    max_duration_ms,
+                },
+            )
+            .await
+            {
+                Ok(GuestPayload::WalkEntries { entries, truncated }) => {
+                    state.stats.agent_fs_total.fetch_add(1, Ordering::Relaxed);
+                    send_jsonrpc_result(
+                        ws_tx,
+                        req_id,
+                        serde_json::json!({
+                            "entries": entries,
+                            "truncated": truncated,
+                        }),
+                    )
+                    .await;
+                }
+                Ok(GuestPayload::Error { code, message }) => {
+                    send_jsonrpc_error(
+                        ws_tx,
+                        req_id,
+                        -32000,
+                        &message,
+                        Some(serde_json::json!({ "code": code })),
+                    )
+                    .await;
+                }
+                Ok(_) => {
+                    send_jsonrpc_error(ws_tx, req_id, -32603, "unexpected WalkGlob reply", None)
+                        .await;
+                }
+                Err((status, _, msg)) => {
+                    send_jsonrpc_error(
+                        ws_tx,
+                        req_id,
+                        -32000,
+                        &msg,
+                        Some(serde_json::json!({ "httpStatus": status })),
+                    )
+                    .await;
+                }
+            }
+        }
+        "fs/grep" => {
+            let Some(req_id) = id else { return };
+            let Some(path) = params.get("path").and_then(serde_json::Value::as_str) else {
+                send_jsonrpc_error(ws_tx, req_id, -32602, "missing params.path", None).await;
+                return;
+            };
+            let Some(pattern) = params.get("pattern").and_then(serde_json::Value::as_str) else {
+                send_jsonrpc_error(ws_tx, req_id, -32602, "missing params.pattern", None).await;
+                return;
+            };
+            let case_insensitive = params
+                .get("caseInsensitive")
+                .or_else(|| params.get("case_insensitive"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let glob = params
+                .get("glob")
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned);
+            let max_matches = params
+                .get("maxMatches")
+                .or_else(|| params.get("max_matches"))
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok());
+            let max_output_bytes = params
+                .get("maxOutputBytes")
+                .or_else(|| params.get("max_output_bytes"))
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok());
+            let max_file_bytes = params
+                .get("maxFileBytes")
+                .or_else(|| params.get("max_file_bytes"))
+                .and_then(serde_json::Value::as_u64);
+            let max_depth = params
+                .get("maxDepth")
+                .or_else(|| params.get("max_depth"))
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok());
+            let max_duration_ms = params
+                .get("maxDurationMs")
+                .or_else(|| params.get("max_duration_ms"))
+                .and_then(serde_json::Value::as_u64);
+            match execute_single_guest_rpc_with_intent(
+                state,
+                sandbox_id,
+                expected_tenant,
+                intent,
+                GuestPayload::Grep {
+                    path: path.to_owned(),
+                    pattern: pattern.to_owned(),
+                    case_insensitive,
+                    glob,
+                    max_matches,
+                    max_output_bytes,
+                    max_file_bytes,
+                    max_depth,
+                    max_duration_ms,
+                },
+            )
+            .await
+            {
+                Ok(GuestPayload::GrepMatches {
+                    matches,
+                    files_searched,
+                    truncated,
+                }) => {
+                    state.stats.agent_fs_total.fetch_add(1, Ordering::Relaxed);
+                    send_jsonrpc_result(
+                        ws_tx,
+                        req_id,
+                        serde_json::json!({
+                            "matches": matches,
+                            "filesSearched": files_searched,
+                            "truncated": truncated,
+                        }),
+                    )
+                    .await;
+                }
+                Ok(GuestPayload::Error { code, message }) => {
+                    send_jsonrpc_error(
+                        ws_tx,
+                        req_id,
+                        -32000,
+                        &message,
+                        Some(serde_json::json!({ "code": code })),
+                    )
+                    .await;
+                }
+                Ok(_) => {
+                    send_jsonrpc_error(ws_tx, req_id, -32603, "unexpected Grep reply", None).await;
+                }
+                Err((status, _, msg)) => {
+                    send_jsonrpc_error(
+                        ws_tx,
+                        req_id,
+                        -32000,
+                        &msg,
+                        Some(serde_json::json!({ "httpStatus": status })),
+                    )
+                    .await;
+                }
+            }
+        }
+        "process/start" | "exec" => {
+            let Some(req_id) = id else { return };
+            let (program, args) = if let Some(argv) =
+                params.get("argv").and_then(serde_json::Value::as_array)
+            {
+                let mut items = Vec::with_capacity(argv.len());
+                for item in argv {
+                    let Some(s) = item.as_str() else {
+                        send_jsonrpc_error(ws_tx, req_id, -32602, "argv must be strings", None)
+                            .await;
+                        return;
+                    };
+                    items.push(s.to_owned());
+                }
+                let Some((first, rest)) = items.split_first() else {
+                    send_jsonrpc_error(ws_tx, req_id, -32602, "argv must not be empty", None).await;
+                    return;
+                };
+                (first.clone(), rest.to_vec())
+            } else if let Some(prog) = params.get("program").and_then(serde_json::Value::as_str) {
+                if prog.trim().is_empty() {
+                    send_jsonrpc_error(ws_tx, req_id, -32602, "program must not be empty", None)
+                        .await;
+                    return;
+                }
+                let args: Vec<String> = params
+                    .get("args")
+                    .and_then(serde_json::Value::as_array)
+                    .map_or_default(|arr| {
+                        arr.iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .map(ToOwned::to_owned)
+                            .collect()
+                    });
+                (prog.to_owned(), args)
+            } else {
+                send_jsonrpc_error(
+                    ws_tx,
+                    req_id,
+                    -32602,
+                    "missing params.argv or params.program",
+                    None,
+                )
+                .await;
+                return;
+            };
+            let cwd = params
+                .get("cwd")
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned);
+            let mut env = BTreeMap::new();
+            if let Some(obj) = params.get("env").and_then(serde_json::Value::as_object) {
+                for (k, v) in obj {
+                    if let Some(s) = v.as_str() {
+                        env.insert(k.clone(), s.to_owned());
+                    }
+                }
+            }
+            let timeout_ms = params
+                .get("timeoutMs")
+                .or_else(|| params.get("timeout_ms"))
+                .and_then(serde_json::Value::as_u64);
+            let request_id = next_request_id();
+            let process_id = params
+                .get("processId")
+                .or_else(|| params.get("process_id"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map_or_else(|| format!("proc-{request_id}"), ToOwned::to_owned);
+
+            let (mut mux, _) = match open_agent_stream_with_intent(
+                state,
+                sandbox_id,
+                expected_tenant,
+                DormantRequestIntent::LiveComputeRequired,
+            )
+            .await
+            {
+                Ok(pair) => pair,
+                Err((status, _, msg)) => {
+                    send_jsonrpc_error(
+                        ws_tx,
+                        req_id,
+                        -32000,
+                        &msg,
+                        Some(serde_json::json!({ "httpStatus": status })),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            state.stats.agent_exec_total.fetch_add(1, Ordering::Relaxed);
+            let frame = GuestFrame {
+                version: GUEST_PROTOCOL_VERSION,
+                request_id,
+                payload: GuestPayload::Exec {
+                    program,
+                    args,
+                    cwd,
+                    env,
+                    timeout_ms,
+                    exec_id: Some(process_id.clone()),
+                },
+            };
+            if let Err(err) = write_guest_frame(&mut mux, &frame).await {
+                send_jsonrpc_error(
+                    ws_tx,
+                    req_id,
+                    -32000,
+                    &format!("write guest exec frame failed: {err}"),
+                    None,
+                )
+                .await;
+                return;
+            }
+
+            let mut replied_start = false;
+            loop {
+                let incoming = match read_guest_frame(&mut mux).await {
+                    Ok(f) => f,
+                    Err(err) => {
+                        if replied_start {
+                            send_jsonrpc_text(
+                                ws_tx,
+                                &serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "process/exited",
+                                    "params": {
+                                        "processId": process_id,
+                                        "exitCode": -1,
+                                        "oomKilled": false,
+                                        "error": err.to_string(),
+                                    },
+                                }),
+                            )
+                            .await;
+                        } else {
+                            send_jsonrpc_error(
+                                ws_tx,
+                                req_id,
+                                -32000,
+                                &format!("read guest exec stream failed: {err}"),
+                                None,
+                            )
+                            .await;
+                        }
+                        break;
+                    }
+                };
+                match incoming.payload {
+                    GuestPayload::Accepted => {
+                        if !replied_start {
+                            replied_start = true;
+                            send_jsonrpc_result(
+                                ws_tx,
+                                req_id.clone(),
+                                serde_json::json!({ "processId": process_id }),
+                            )
+                            .await;
+                        }
+                    }
+                    GuestPayload::ExecOutput { stream, data } => {
+                        if !replied_start {
+                            replied_start = true;
+                            send_jsonrpc_result(
+                                ws_tx,
+                                req_id.clone(),
+                                serde_json::json!({ "processId": process_id }),
+                            )
+                            .await;
+                        }
+                        let stream_name = match stream {
+                            GuestOutputStream::Stdout => "stdout",
+                            GuestOutputStream::Stderr => "stderr",
+                        };
+                        send_jsonrpc_text(
+                            ws_tx,
+                            &serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "method": "process/output",
+                                "params": {
+                                    "processId": process_id,
+                                    "stream": stream_name,
+                                    "chunk": base64_std_encode(&data),
+                                    "text": String::from_utf8_lossy(&data),
+                                },
+                            }),
+                        )
+                        .await;
+                    }
+                    GuestPayload::ExecFinished {
+                        exit_code,
+                        oom_killed,
+                    } => {
+                        if !replied_start {
+                            send_jsonrpc_result(
+                                ws_tx,
+                                req_id.clone(),
+                                serde_json::json!({ "processId": process_id }),
+                            )
+                            .await;
+                        }
+                        send_jsonrpc_text(
+                            ws_tx,
+                            &serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "method": "process/exited",
+                                "params": {
+                                    "processId": process_id,
+                                    "exitCode": exit_code,
+                                    "oomKilled": oom_killed,
+                                },
+                            }),
+                        )
+                        .await;
+                        break;
+                    }
+                    GuestPayload::Error { code, message } => {
+                        if replied_start {
+                            send_jsonrpc_text(
+                                ws_tx,
+                                &serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "process/exited",
+                                    "params": {
+                                        "processId": process_id,
+                                        "exitCode": -1,
+                                        "oomKilled": false,
+                                        "code": code,
+                                        "error": message,
+                                    },
+                                }),
+                            )
+                            .await;
+                        } else {
+                            send_jsonrpc_error(
+                                ws_tx,
+                                req_id,
+                                -32000,
+                                &message,
+                                Some(serde_json::json!({ "code": code })),
+                            )
+                            .await;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "process/terminate" | "process/signal" => {
+            let Some(req_id) = id else { return };
+            let process_id = params
+                .get("processId")
+                .or_else(|| params.get("process_id"))
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned);
+            let raw_sig = params.get("signal").and_then(serde_json::Value::as_str);
+            let (wire_sig, posix_name) = match normalize_edge_signal_name(raw_sig) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    send_jsonrpc_error(ws_tx, req_id, -32602, &err, None).await;
+                    return;
+                }
+            };
+            match execute_single_guest_rpc_with_intent(
+                state,
+                sandbox_id,
+                expected_tenant,
+                DormantRequestIntent::LiveComputeRequired,
+                GuestPayload::SignalExec {
+                    target_request_id: None,
+                    exec_id: process_id,
+                    signal: wire_sig.to_owned(),
+                },
+            )
+            .await
+            {
+                Ok(GuestPayload::ExecSignaled { delivered, pid }) => {
+                    send_jsonrpc_result(
+                        ws_tx,
+                        req_id,
+                        serde_json::json!({
+                            "delivered": delivered,
+                            "pid": pid,
+                            "signal": posix_name,
+                        }),
+                    )
+                    .await;
+                }
+                Ok(GuestPayload::Error { code, message }) => {
+                    send_jsonrpc_error(
+                        ws_tx,
+                        req_id,
+                        -32000,
+                        &message,
+                        Some(serde_json::json!({ "code": code })),
+                    )
+                    .await;
+                }
+                Ok(_) => {
+                    send_jsonrpc_error(ws_tx, req_id, -32603, "unexpected SignalExec reply", None)
+                        .await;
+                }
+                Err((status, _, msg)) => {
+                    send_jsonrpc_error(
+                        ws_tx,
+                        req_id,
+                        -32000,
+                        &msg,
+                        Some(serde_json::json!({ "httpStatus": status })),
+                    )
+                    .await;
+                }
+            }
+        }
+        "process/list" => {
+            let Some(req_id) = id else { return };
+            match execute_single_guest_rpc_with_intent(
+                state,
+                sandbox_id,
+                expected_tenant,
+                DormantRequestIntent::LiveComputeRequired,
+                GuestPayload::ListProcesses,
+            )
+            .await
+            {
+                Ok(GuestPayload::ProcessList { processes }) => {
+                    send_jsonrpc_result(
+                        ws_tx,
+                        req_id,
+                        serde_json::json!({ "processes": processes }),
+                    )
+                    .await;
+                }
+                Ok(GuestPayload::Error { code, message }) => {
+                    send_jsonrpc_error(
+                        ws_tx,
+                        req_id,
+                        -32000,
+                        &message,
+                        Some(serde_json::json!({ "code": code })),
+                    )
+                    .await;
+                }
+                Ok(_) => {
+                    send_jsonrpc_error(
+                        ws_tx,
+                        req_id,
+                        -32603,
+                        "unexpected ListProcesses reply",
+                        None,
+                    )
+                    .await;
+                }
+                Err((status, _, msg)) => {
+                    send_jsonrpc_error(
+                        ws_tx,
+                        req_id,
+                        -32000,
+                        &msg,
+                        Some(serde_json::json!({ "httpStatus": status })),
+                    )
+                    .await;
+                }
+            }
+        }
+        other => {
+            if let Some(req_id) = id {
+                send_jsonrpc_error(
+                    ws_tx,
+                    req_id,
+                    -32601,
+                    &format!("unsupported codex-exec-server method {other:?}"),
+                    None,
+                )
+                .await;
+            }
+        }
+    }
 }
 
 struct PrefixedReader<R> {
@@ -2891,7 +4388,10 @@ mod tests {
             &GuestFrame {
                 version: GUEST_PROTOCOL_VERSION,
                 request_id: 42,
-                payload: GuestPayload::ExecFinished { exit_code: 0 },
+                payload: GuestPayload::ExecFinished {
+                    exit_code: 0,
+                    oom_killed: false,
+                },
             },
         )
         .await
@@ -2975,5 +4475,492 @@ mod tests {
         drop(tx);
         let mut reader = PrefixedReader::new(Vec::new(), rx);
         assert!(read_ws_frame(&mut reader).await.is_err());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn codex_exec_server_ws_and_intent_aware_dormant_routing_and_coalesced_wake() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::Mutex as StdMutex;
+        use std::sync::atomic::AtomicUsize;
+
+        use crate::edge_proxy::{
+            EdgeProxyConfig, EdgeProxyHandle, EdgeRouteResolver, SandboxRouteInfo,
+        };
+        use crate::ingress_tunnel::{
+            DormantAgentConnector, SandboxIngressTarget, WorkerIngressRegistry,
+            WorkerTunnelPoolHandle,
+        };
+
+        async fn http_post_json(
+            addr: std::net::SocketAddr,
+            path: &str,
+            token: &str,
+            body: &str,
+        ) -> (u16, serde_json::Value) {
+            let mut stream = TcpStream::connect(addr).await.expect("connect edge");
+            let req = format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(req.as_bytes()).await.expect("write req");
+            stream.flush().await.expect("flush req");
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).await.expect("read resp");
+            let text = String::from_utf8_lossy(&raw);
+            let (head, body_str) = text.split_once("\r\n\r\n").expect("http split");
+            let status: u16 = head
+                .lines()
+                .next()
+                .expect("status line")
+                .split_whitespace()
+                .nth(1)
+                .expect("status code")
+                .parse()
+                .expect("parse status");
+            let json = serde_json::from_str(body_str.trim()).expect("parse resp json");
+            (status, json)
+        }
+
+        async fn write_masked_ws_text<W: AsyncWrite + Unpin>(writer: &mut W, text: &str) {
+            let payload = text.as_bytes();
+            let mask = [0x11_u8, 0x22, 0x33, 0x44];
+            let mut out = Vec::with_capacity(14 + payload.len());
+            out.push(0x81); // FIN + Text
+            if payload.len() < 126 {
+                out.push(0x80 | u8::try_from(payload.len()).expect("len < 126"));
+            } else {
+                out.push(0x80 | 0x7e);
+                out.extend_from_slice(
+                    &u16::try_from(payload.len()).expect("len u16").to_be_bytes(),
+                );
+            }
+            out.extend_from_slice(&mask);
+            for (i, &b) in payload.iter().enumerate() {
+                out.push(b ^ mask[i % 4]);
+            }
+            writer.write_all(&out).await.expect("write ws text");
+            writer.flush().await.expect("flush ws text");
+        }
+
+        struct StatefulDormantResolver {
+            observed: StdMutex<String>,
+            fence: AtomicU64,
+            wake_calls: Arc<AtomicUsize>,
+            worker_registry: Arc<WorkerIngressRegistry>,
+            live_addr: std::net::SocketAddr,
+        }
+
+        impl EdgeRouteResolver for StatefulDormantResolver {
+            fn lookup_route<'a>(
+                &'a self,
+                sandbox_id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<Option<SandboxRouteInfo>, String>> + Send + 'a>>
+            {
+                let id = sandbox_id.to_owned();
+                let obs = self.observed.lock().expect("obs").clone();
+                let fence = self.fence.load(Ordering::Acquire);
+                Box::pin(async move {
+                    Ok(Some(SandboxRouteInfo {
+                        tenant: "acme".to_owned(),
+                        sandbox: id,
+                        pool: "default".to_owned(),
+                        desired: Some("running".to_owned()),
+                        observed: obs,
+                        assigned_node: Some("node-stage-c".to_owned()),
+                        revision: 1,
+                        runtime_generation: 1,
+                        fence_token: fence,
+                        connection_parking: mabox_core::ConnectionParkingConfig::default(),
+                    }))
+                })
+            }
+
+            fn trigger_resume<'a>(
+                &'a self,
+                _route: &'a SandboxRouteInfo,
+            ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+                let wake_calls = Arc::clone(&self.wake_calls);
+                let worker_registry = Arc::clone(&self.worker_registry);
+                let live_addr = self.live_addr;
+                Box::pin(async move {
+                    wake_calls.fetch_add(1, Ordering::SeqCst);
+                    // Hold briefly so concurrent callers coalesce behind this single leader!
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    worker_registry.register(
+                        "sb-stage-c".to_owned(),
+                        SandboxIngressTarget::DualTcp {
+                            ingress_addr: live_addr,
+                            agent_addr: live_addr,
+                        },
+                    );
+                    self.fence.store(8, Ordering::Release);
+                    *self.observed.lock().expect("obs") = "running".to_owned();
+                    Ok(())
+                })
+            }
+        }
+
+        // Mock live guest agent TCP listener (handles Exec once sandbox wakes to Running).
+        let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind live guest");
+        let live_addr = live_listener.local_addr().expect("live addr");
+        let live_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = live_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    while let Ok(frame) = read_guest_frame(&mut sock).await {
+                        match frame.payload {
+                            GuestPayload::Exec { program, args, .. } => {
+                                let _ = write_guest_frame(
+                                    &mut sock,
+                                    &GuestFrame {
+                                        version: GUEST_PROTOCOL_VERSION,
+                                        request_id: frame.request_id,
+                                        payload: GuestPayload::Accepted,
+                                    },
+                                )
+                                .await;
+                                let msg = format!("ran:{program}:{}", args.join(","));
+                                let _ = write_guest_frame(
+                                    &mut sock,
+                                    &GuestFrame {
+                                        version: GUEST_PROTOCOL_VERSION,
+                                        request_id: frame.request_id,
+                                        payload: GuestPayload::ExecOutput {
+                                            stream: GuestOutputStream::Stdout,
+                                            data: msg.into_bytes(),
+                                        },
+                                    },
+                                )
+                                .await;
+                                let _ = write_guest_frame(
+                                    &mut sock,
+                                    &GuestFrame {
+                                        version: GUEST_PROTOCOL_VERSION,
+                                        request_id: frame.request_id,
+                                        payload: GuestPayload::ExecFinished {
+                                            exit_code: 0,
+                                            oom_killed: false,
+                                        },
+                                    },
+                                )
+                                .await;
+                            }
+                            _ => {
+                                let _ = write_guest_frame(
+                                    &mut sock,
+                                    &GuestFrame {
+                                        version: GUEST_PROTOCOL_VERSION,
+                                        request_id: frame.request_id,
+                                        payload: GuestPayload::Error {
+                                            code: "unsupported".to_owned(),
+                                            message: "mock live".to_owned(),
+                                        },
+                                    },
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let worker_registry = Arc::new(WorkerIngressRegistry::new());
+        let expected_sha = "a".repeat(64);
+        let expected_sha_c = expected_sha.clone();
+        let dormant_connector: DormantAgentConnector = Arc::new(move |_sb, _fence| {
+            let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
+            let sha = expected_sha_c.clone();
+            tokio::spawn(async move {
+                while let Ok(frame) = read_guest_frame(&mut server_side).await {
+                    let reply = match frame.payload {
+                        GuestPayload::ReadFile { offset, .. } => GuestPayload::FileData {
+                            data: if offset.unwrap_or(0) > 0 {
+                                b"range".to_vec()
+                            } else {
+                                b"full-range".to_vec()
+                            },
+                            truncated: offset.unwrap_or(0) > 0,
+                            total_size_bytes: Some(10),
+                            sha256: if offset.unwrap_or(0) == 0 {
+                                Some(sha.clone())
+                            } else {
+                                None
+                            },
+                        },
+                        GuestPayload::WriteFile {
+                            data,
+                            expected_sha256,
+                            ..
+                        } => {
+                            if let Some(exp) = expected_sha256
+                                && exp != sha
+                            {
+                                GuestPayload::Error {
+                                    code: "cas_conflict".to_owned(),
+                                    message: "CAS mismatch".to_owned(),
+                                }
+                            } else {
+                                GuestPayload::FileWritten {
+                                    bytes: u64::try_from(data.len()).unwrap_or(0),
+                                }
+                            }
+                        }
+                        GuestPayload::WalkGlob { path, .. } => GuestPayload::WalkEntries {
+                            entries: vec![GuestWalkEntry {
+                                path: format!("{path}/main.rs"),
+                                is_dir: false,
+                                is_file: true,
+                                size_bytes: 10,
+                                mode: 0o100_644,
+                            }],
+                            truncated: false,
+                        },
+                        GuestPayload::Grep { path, pattern, .. } => GuestPayload::GrepMatches {
+                            matches: vec![GuestGrepMatch {
+                                path: format!("{path}/main.rs"),
+                                line_number: 1,
+                                line: format!("matched {pattern}"),
+                            }],
+                            files_searched: 1,
+                            truncated: false,
+                        },
+                        _ => GuestPayload::Error {
+                            code: "wake_required".to_owned(),
+                            message: "compute wake required".to_owned(),
+                        },
+                    };
+                    if write_guest_frame(
+                        &mut server_side,
+                        &GuestFrame {
+                            version: GUEST_PROTOCOL_VERSION,
+                            request_id: frame.request_id,
+                            payload: reply,
+                        },
+                    )
+                    .await
+                    .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            Ok(client_side)
+        });
+        worker_registry.set_dormant_agent_connector(dormant_connector);
+        worker_registry.register(
+            "sb-stage-c".to_owned(),
+            SandboxIngressTarget::DormantLocal { fence_token: 7 },
+        );
+
+        let wake_calls = Arc::new(AtomicUsize::new(0));
+        let resolver = Arc::new(StatefulDormantResolver {
+            observed: StdMutex::new("dormant".to_owned()),
+            fence: AtomicU64::new(7),
+            wake_calls: Arc::clone(&wake_calls),
+            worker_registry: Arc::clone(&worker_registry),
+            live_addr,
+        });
+
+        let edge = EdgeProxyHandle::bind(
+            "127.0.0.1:0".parse().expect("pub"),
+            "127.0.0.1:0".parse().expect("tun"),
+            EdgeProxyConfig {
+                control_api_token: Some("edge-secret".to_owned()),
+                node_registration_token: Some("tun-tok".to_owned()),
+                auto_resume: true,
+                auto_resume_timeout: Duration::from_secs(5),
+                ..EdgeProxyConfig::default()
+            },
+            resolver,
+        )
+        .await
+        .expect("bind edge");
+
+        let _pool = WorkerTunnelPoolHandle::spawn(
+            vec![edge.tunnel_addr().to_string()],
+            "node-stage-c".to_owned(),
+            "default".to_owned(),
+            "tun-tok".to_owned(),
+            Duration::from_millis(50),
+            Arc::clone(&worker_registry),
+        )
+        .expect("spawn tunnel");
+
+        for _ in 0..50 {
+            if edge.tunnel_registry().get("node-stage-c").is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(edge.tunnel_registry().get("node-stage-c").is_some());
+
+        // 1) Pure HTTP FS pushdown (range read, CAS 409/200, walk, grep) stays at 0 wakes!
+        let (st, read_json) = http_post_json(
+            edge.public_addr(),
+            "/_mabox/agent/sb-stage-c/fs/read",
+            "edge-secret",
+            r#"{"path":"/workspace/main.rs","offset":5,"max_bytes":5}"#,
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(read_json["text"], "range");
+        assert_eq!(read_json["total_size_bytes"], 10);
+
+        let (st_conflict, conflict_json) = http_post_json(
+            edge.public_addr(),
+            "/_mabox/agent/sb-stage-c/fs/write",
+            "edge-secret",
+            &format!(
+                r#"{{"path":"/workspace/main.rs","content":"bad","expected_sha256":"{}"}}"#,
+                "0".repeat(64)
+            ),
+        )
+        .await;
+        assert_eq!(st_conflict, 409);
+        assert_eq!(conflict_json["code"], "cas_conflict");
+
+        let (st_ok, ok_json) = http_post_json(
+            edge.public_addr(),
+            "/_mabox/agent/sb-stage-c/fs/write",
+            "edge-secret",
+            &format!(
+                r#"{{"path":"/workspace/main.rs","content":"good","expected_sha256":"{expected_sha}"}}"#
+            ),
+        )
+        .await;
+        assert_eq!(st_ok, 200);
+        assert_eq!(ok_json["bytes"], 4);
+
+        let (st_walk, walk_json) = http_post_json(
+            edge.public_addr(),
+            "/_mabox/agent/sb-stage-c/fs/walk",
+            "edge-secret",
+            r#"{"path":"/workspace","glob":"*.rs"}"#,
+        )
+        .await;
+        assert_eq!(st_walk, 200);
+        assert_eq!(walk_json["entries"][0]["path"], "/workspace/main.rs");
+
+        let (st_grep, grep_json) = http_post_json(
+            edge.public_addr(),
+            "/_mabox/agent/sb-stage-c/fs/grep",
+            "edge-secret",
+            r#"{"path":"/workspace","pattern":"fn main"}"#,
+        )
+        .await;
+        assert_eq!(st_grep, 200);
+        assert_eq!(grep_json["matches"][0]["line"], "matched fn main");
+        assert_eq!(
+            wake_calls.load(Ordering::SeqCst),
+            0,
+            "Pure FS pushdown must incur ZERO compute wakes"
+        );
+
+        // 2) Native `codex-exec-server` WebSocket: upgrades & serves FS ops at 0 wakes,
+        //    then coalesces two concurrent `process/start` calls into ONE wake!
+        let mut ws = TcpStream::connect(edge.public_addr())
+            .await
+            .expect("connect ws");
+        let upgrade_req = "GET /_mabox/agent/sb-stage-c/codex-exec-server HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer edge-secret\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+        ws.write_all(upgrade_req.as_bytes())
+            .await
+            .expect("write ws upgrade");
+        let mut head_buf = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !head_buf.ends_with(b"\r\n\r\n") {
+            ws.read_exact(&mut byte).await.expect("read ws head");
+            head_buf.push(byte[0]);
+        }
+        let head_str = String::from_utf8_lossy(&head_buf);
+        assert!(head_str.starts_with("HTTP/1.1 101"), "head={head_str}");
+        assert_eq!(wake_calls.load(Ordering::SeqCst), 0);
+
+        let (ws_r, mut ws_w) = tokio::io::split(ws);
+        let mut ws_reader = PrefixedReader::new(Vec::new(), ws_r);
+
+        // initialize + fs/readFile + fs/grep all stay in Dormant (0 wakes!).
+        write_masked_ws_text(
+            &mut ws_w,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        )
+        .await;
+        let (_, p1) = read_ws_frame(&mut ws_reader)
+            .await
+            .expect("init")
+            .expect("frame");
+        let v1: serde_json::Value = serde_json::from_slice(&p1).expect("init json");
+        assert_eq!(v1["result"]["capabilities"]["dormantPushdown"], true);
+
+        write_masked_ws_text(
+            &mut ws_w,
+            r#"{"jsonrpc":"2.0","id":2,"method":"fs/readFile","params":{"path":"/workspace/main.rs","offset":5,"maxBytes":5}}"#,
+        )
+        .await;
+        let (_, p2) = read_ws_frame(&mut ws_reader)
+            .await
+            .expect("fs/readFile")
+            .expect("frame");
+        let v2: serde_json::Value = serde_json::from_slice(&p2).expect("read json");
+        assert_eq!(v2["result"]["text"], "range");
+        assert_eq!(
+            wake_calls.load(Ordering::SeqCst),
+            0,
+            "codex-exec-server FS calls must incur ZERO wakes"
+        );
+
+        // Send TWO concurrent `process/start` calls -> MUST coalesce into ONE wake!
+        write_masked_ws_text(
+            &mut ws_w,
+            r#"{"jsonrpc":"2.0","id":3,"method":"process/start","params":{"processId":"p-1","argv":["/bin/echo","one"]}}"#,
+        )
+        .await;
+        write_masked_ws_text(
+            &mut ws_w,
+            r#"{"jsonrpc":"2.0","id":4,"method":"process/start","params":{"processId":"p-2","argv":["/bin/echo","two"]}}"#,
+        )
+        .await;
+
+        let mut seen_exited = 0_usize;
+        let mut seen_outputs = Vec::new();
+        for _ in 0..6 {
+            let (_, raw) = timeout(Duration::from_secs(5), read_ws_frame(&mut ws_reader))
+                .await
+                .expect("ws msg timeout")
+                .expect("ws read")
+                .expect("ws frame");
+            let msg: serde_json::Value = serde_json::from_slice(&raw).expect("ws json");
+            if msg.get("method").and_then(serde_json::Value::as_str) == Some("process/output") {
+                seen_outputs.push(msg["params"]["text"].as_str().unwrap_or("").to_owned());
+            } else if msg.get("method").and_then(serde_json::Value::as_str)
+                == Some("process/exited")
+            {
+                assert_eq!(msg["params"]["exitCode"], 0);
+                assert_eq!(msg["params"]["oomKilled"], false);
+                seen_exited += 1;
+            }
+        }
+        assert_eq!(seen_exited, 2);
+        seen_outputs.sort();
+        assert_eq!(seen_outputs, vec!["ran:/bin/echo:one", "ran:/bin/echo:two"]);
+        assert_eq!(
+            wake_calls.load(Ordering::SeqCst),
+            1,
+            "concurrent process/start calls on Dormant must coalesce into EXACTLY ONE wake!"
+        );
+        let stats = edge.stats();
+        assert_eq!(stats.dormant_wake_triggers, 1);
+        assert!(stats.dormant_wake_coalesced >= 1);
+        assert!(stats.dormant_fs_pushdown_total >= 5);
+        assert_eq!(stats.agent_codex_exec_server_total, 1);
+
+        live_task.abort();
+        edge.shutdown();
     }
 }

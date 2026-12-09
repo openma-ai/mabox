@@ -3,10 +3,15 @@ export {
   ExecProcess,
   ExecResult,
   normalizeCommand,
+  type AttestationKeySet,
+  type AttestationKind,
+  type AttestationPublicKey,
   type ExecOptions,
   type ExecSignal,
   type ExecSignalResult,
   type ExecStreamEvent,
+  type ExecutionAttestationPayload,
+  type SignedExecutionAttestation,
 } from "./exec.ts";
 export {
   SandboxFS,
@@ -54,7 +59,16 @@ export {
 } from "./policy.ts";
 export {
   ServicesClient,
+  type DistilledIsolateArtifactView,
   type EdgeScaleDemandWire,
+  type GoldenSnapshotRefView,
+  type OutputManifestView,
+  type OutputRuntime,
+  type PromoteMode,
+  type PromoteRouteTarget,
+  type PromoteRouteWire,
+  type PromoteSandboxOptions,
+  type PromoteSandboxResultView,
   type ReplicaHealthState,
   type ScaleReconcileDecisionView,
   type ScaleToZeroMode,
@@ -70,6 +84,8 @@ export {
   type ServiceRevisionView,
   type ServiceRouteSnapshotView,
   type ServiceScalingPolicyWire,
+  type SmokeCheckMode,
+  type SmokeCheckReportView,
   type TrafficTargetWire,
 } from "./services.ts";
 export {

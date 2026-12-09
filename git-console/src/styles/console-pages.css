@@ -1,0 +1,326 @@
+/* Editorial, hairline-separated page layouts — zero box-in-box soup */
+
+.forge-page {
+  display: flex;
+  width: 100%;
+  min-height: 100%;
+  max-width: 1380px;
+  flex-direction: column;
+  padding: 20px 28px 36px;
+  margin-inline: auto;
+}
+
+.forge-page--wide {
+  max-width: 1520px;
+}
+
+.forge-page--flush {
+  padding: 0;
+  max-width: none;
+}
+
+.forge-page-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--border-chrome);
+}
+
+.forge-page-title {
+  margin: 0;
+  color: var(--fg);
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 24px;
+}
+
+.forge-telemetry-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  color: var(--fg-subtle);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.forge-telemetry-strip strong {
+  color: var(--fg-muted);
+  font-weight: 500;
+}
+
+.forge-section-label {
+  color: var(--fg-subtle);
+  font-size: 11px;
+  font-weight: 560;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+/* Hairline list container — no outer heavy box, just crisp horizontal rules */
+.forge-hairline-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.forge-hairline-row {
+  border-bottom: 1px solid var(--border-chrome);
+  transition: background-color var(--dur-quick) var(--ease-soft);
+}
+
+.forge-hairline-row:hover {
+  background: var(--surface-row-hover);
+}
+
+/* Repo row: guaranteed single-line aligned actions on all viewports */
+.forge-repo-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 16px;
+  padding: 12px 6px;
+  border-bottom: 1px solid var(--border-chrome);
+  transition: background-color var(--dur-quick) var(--ease-soft);
+}
+
+.forge-repo-row:hover {
+  background: var(--surface-row-hover);
+}
+
+/* Elevated subtle surface (for composer, code viewer, modal inner blocks) */
+.forge-surface {
+  border: 1px solid var(--border);
+  border-radius: var(--console-radius-card);
+  background: var(--bg-surface);
+  box-shadow: var(--surface-sheen);
+}
+
+/* Clean underline tab bar */
+.forge-tabs {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  border-bottom: 1px solid var(--border-chrome);
+}
+
+.forge-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+  color: var(--fg-muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color var(--dur-quick) var(--ease-soft);
+}
+
+.forge-tab:hover {
+  color: var(--fg);
+}
+
+.forge-tab[aria-selected="true"] {
+  color: var(--fg);
+  font-weight: 560;
+}
+
+.forge-tab[aria-selected="true"]::after {
+  position: absolute;
+  inset: auto 0 -1px 0;
+  height: 1.5px;
+  background: var(--fg);
+  content: "";
+}
+
+/* Segmented control (compact 2-3 way toggle) */
+.forge-segmented {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-sidebar);
+}
+
+.forge-segmented-btn {
+  display: inline-flex;
+  height: 22px;
+  align-items: center;
+  gap: 4px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--fg-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color var(--dur-quick) var(--ease-soft), color var(--dur-quick) var(--ease-soft);
+}
+
+.forge-segmented-btn:hover {
+  color: var(--fg);
+}
+
+.forge-segmented-btn[data-active="true"] {
+  background: var(--bg-elevated);
+  color: var(--fg);
+  box-shadow: var(--surface-sheen), 0 1px 2px rgba(0, 0, 0, 0.2);
+}
+
+/* MR Detail 2-column layout (Main canvas + 320px sticky inspector rail) */
+.forge-mr-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 320px;
+  align-items: start;
+  gap: 28px;
+}
+
+.forge-inspector-rail {
+  position: sticky;
+  top: 16px;
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--border-chrome);
+  padding-left: 20px;
+}
+
+.forge-inspector-section {
+  padding-block: 14px;
+  border-bottom: 1px solid var(--border-chrome);
+}
+
+.forge-inspector-section:first-child {
+  padding-top: 2px;
+}
+
+.forge-inspector-section:last-child {
+  border-bottom: 0;
+}
+
+/* Property key/value pairs inside inspector */
+.forge-kv-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 24px;
+  font-size: 12px;
+}
+
+.forge-kv-row dt {
+  color: var(--fg-subtle);
+  flex-shrink: 0;
+}
+
+.forge-kv-row dd {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Master-Detail split (Trajectories, Code Explorer) */
+.forge-split {
+  display: grid;
+  grid-template-columns: 280px minmax(0, 1fr);
+  min-height: calc(100svh - var(--shell-top-h) - 62px);
+}
+
+.forge-split-list {
+  border-right: 1px solid var(--border-chrome);
+  overflow-y: auto;
+}
+
+.forge-split-main {
+  min-width: 0;
+  padding: 20px 28px 36px;
+}
+
+/* Thin progress meter */
+.console-meter-track {
+  height: 4px;
+  width: 100%;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--border);
+}
+
+.console-meter-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width var(--dur-base) var(--ease-soft);
+}
+
+/* Code block for disclosures & previews */
+.console-detail-code-block {
+  max-height: 320px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--console-radius-md);
+  padding: 12px 14px;
+  background: var(--bg-code);
+  color: var(--fg-muted);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* Tabular numbers helper */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 1080px) {
+  .forge-mr-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .forge-inspector-rail {
+    position: static;
+    border-left: 0;
+    border-top: 1px solid var(--border-chrome);
+    padding-left: 0;
+    padding-top: 16px;
+  }
+
+  .forge-split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .forge-split-list {
+    border-right: 0;
+    border-bottom: 1px solid var(--border-chrome);
+    max-height: 260px;
+  }
+}
+
+@media (max-width: 767px) {
+  .forge-page {
+    padding: 14px 16px 28px;
+  }
+
+  .forge-repo-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .forge-repo-meta-col {
+    display: none;
+  }
+
+  .forge-split-main {
+    padding: 16px;
+  }
+}

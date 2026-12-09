@@ -903,6 +903,7 @@ impl Daemon {
                     observed,
                     checkpoint: None,
                     error: Some(error_text.clone()),
+                    attestation: None,
                 };
                 if let Err(apply_err) = self.control.apply_node_event(&sandbox_key, failure_event) {
                     tracing::warn!(

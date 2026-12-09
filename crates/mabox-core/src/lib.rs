@@ -3,6 +3,7 @@
 pub mod cache;
 pub mod fsm;
 pub mod isolation;
+pub mod promote;
 pub mod stdio;
 
 pub use cache::{SharedNvmeCacheBudget, hrw_chunk_score, hrw_score, rank_cache_nodes_hrw};
@@ -17,6 +18,16 @@ pub use isolation::{
     MIN_CPU_MILLICORES, RuntimeCapability, default_micro_vm_capabilities, driver_version_satisfies,
     effective_cpu_millicores, normalize_isolation_classes, normalize_runtime_capabilities,
     parse_allowed_cloud_isolation_classes,
+};
+pub use promote::{
+    BundleEntryDisposition, DEFAULT_MAX_DISTILL_ASSETS_BYTES, DEFAULT_MAX_DISTILL_BUNDLE_BYTES,
+    DEFAULT_OUTPUT_MANIFEST_PATH, DEFAULT_SMOKE_CHECK_TIMEOUT_MS, DistilledIsolateArtifact,
+    MAX_OUTPUT_MANIFEST_BYTES, MAX_PROMOTE_ROUTES, MAX_SMOKE_CHECK_TIMEOUT_MS,
+    MIN_SMOKE_CHECK_TIMEOUT_MS, ManifestValidationError, OUTPUT_MANIFEST_SCHEMA_VERSION,
+    OutputManifest, OutputRuntime, PromoteMode, PromotePlanError, PromoteRoute, PromoteRouteTarget,
+    SmokeCheckMode, SmokeCheckReport, compute_promote_traffic_split, is_os_metadata_junk,
+    parse_output_manifest_json, validate_bundle_entry_path, validate_manifest_path,
+    validate_wasm_entry_bytes, validate_workerd_bundle_static,
 };
 
 use std::fmt;

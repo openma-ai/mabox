@@ -6,7 +6,7 @@ use std::fs;
 use std::fs::OpenOptions;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -68,7 +68,9 @@ pub mod metrics;
 pub mod peer_server;
 pub mod preemption;
 pub mod private_mesh;
+pub mod promote;
 mod runtime;
+pub mod secret_resolver;
 pub mod storage_mounts;
 pub mod tap_network;
 pub mod template_builder;
@@ -106,6 +108,15 @@ pub use preemption::{
 pub use private_mesh::{
     NodePrivateMeshManager, convert_control_sync_to_mesh, to_pure_default_policy,
     to_pure_endpoint_phase, to_pure_l4_rule,
+};
+pub use promote::{
+    DistillIsolateRequest, commit_distilled_to_cas, distill_isolate_from_handle,
+    distill_isolate_from_host_dir, extract_and_validate_clean_tar, join_guest_posix_path,
+    pack_deterministic_tar, validate_distilled_bundle_files,
+};
+pub use secret_resolver::{
+    AwsSigV4Headers, SecretBytes, SecretResolveError, SecretResolver, SecretResolverConfig,
+    SecretUri, format_amz_utc_timestamps, sign_aws_sigv4_secretsmanager, validate_tenant_scope,
 };
 pub use tap_network::{
     HOST_NFT_TABLE, NETNS_GUEST_IP, NETNS_GUEST_MAC, NETNS_TAP_GATEWAY_IP, NETNS_TAP_NAME,
@@ -2280,6 +2291,7 @@ pub struct FirecrackerRuntime {
     tap_pool: Option<TapSlotPool>,
     cpu_allocator: PhysicalCoreAllocator,
     apply_os_cpu_affinity: bool,
+    secret_resolver: SecretResolver,
 }
 
 impl FirecrackerRuntime {
@@ -2343,6 +2355,7 @@ impl FirecrackerRuntime {
             tap_pool,
             cpu_allocator: PhysicalCoreAllocator::detect_host(),
             apply_os_cpu_affinity: true,
+            secret_resolver: SecretResolver::from_env(),
         }
     }
 
@@ -2387,6 +2400,7 @@ impl FirecrackerRuntime {
             tap_pool,
             cpu_allocator: PhysicalCoreAllocator::detect_host(),
             apply_os_cpu_affinity: true,
+            secret_resolver: SecretResolver::from_env(),
         }
     }
 
@@ -2452,7 +2466,16 @@ impl FirecrackerRuntime {
             tap_pool,
             cpu_allocator: PhysicalCoreAllocator::detect_host(),
             apply_os_cpu_affinity: true,
+            secret_resolver: SecretResolver::from_env(),
         }
+    }
+
+    /// Overrides the host-side [`SecretResolver`] used for `VaultRef` and `mabox-proxy`
+    /// secret resolution (`vault://`, `gcp://`, `aws-sm://`, `env://`, `file://`).
+    #[must_use]
+    pub fn with_secret_resolver(mut self, resolver: SecretResolver) -> Self {
+        self.secret_resolver = resolver;
+        self
     }
 
     /// Returns a cloned handle to the shared pre-allocated [`TapSlotPool`] when enabled.
@@ -3121,6 +3144,26 @@ impl FirecrackerRuntime {
         version: u64,
         spec: &TemplateSpec,
     ) -> Result<TemplateBuildOutcome, FirecrackerRuntimeError> {
+        self.build_template_with_parent(tenant, template_id, version, spec, None)
+    }
+
+    /// Builds a dynamic template from an OCI image, CAS blob, local rootfs, or
+    /// by CoW-forking an existing `Ready` parent template (`parent`, Issue #123).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FirecrackerRuntimeError`] if OCI pull, parent artifact resolution,
+    /// ext4 packing, CAS import, VM boot/CoW-fork, build-step execution, or
+    /// snapshot publication fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn build_template_with_parent(
+        &mut self,
+        tenant: &str,
+        template_id: &str,
+        version: u64,
+        spec: &TemplateSpec,
+        parent: Option<&mabox_control::ResolvedParentTemplate>,
+    ) -> Result<TemplateBuildOutcome, FirecrackerRuntimeError> {
         let mut logs = Vec::new();
         let safe_tenant = template_builder::sanitize_template_path_segment(tenant);
         let safe_template = template_builder::sanitize_template_path_segment(template_id);
@@ -3136,8 +3179,57 @@ impl FirecrackerRuntime {
             let mut resolved_oci_digest = None;
             let mut oci_metadata = TemplateOciMetadata::default();
             let mut init_path = None;
+            let mut parent_golden_for_fork: Option<GoldenSnapshotRef> = None;
 
-            let base_blob = if template_builder::is_oci_base_image(&spec.base_image) {
+            let base_blob = if let Some(parent) = parent {
+                let host_compat_id = self.host_runtime_compat().compat_class_id;
+                let protected_count = template_builder::protect_parent_template_artifacts(
+                    &self.storage,
+                    parent,
+                    Some(&host_compat_id),
+                )
+                .len();
+                resolved_oci_digest.clone_from(&parent.resolved_oci_digest);
+                oci_metadata = parent.oci_metadata.clone();
+                init_path.clone_from(&parent.init_path);
+                parent_golden_for_fork = parent
+                    .golden_snapshot_for_compat(Some(&host_compat_id))
+                    .cloned();
+                logs.push(format!(
+                    "incremental build from parent template {} v{} (protected {} CAS digests)",
+                    parent.template_id, parent.version, protected_count
+                ));
+                if let Some(digest_hex) = parent.rootfs_digest.as_deref() {
+                    let digest = mabox_storage::Digest::parse(digest_hex)
+                        .map_err(FirecrackerRuntimeError::Storage)?;
+                    let (blob, _) = self
+                        .storage
+                        .ensure_blob_local(&digest)
+                        .map_err(FirecrackerRuntimeError::Storage)?;
+                    blob
+                } else if let Some(pg) = &parent_golden_for_fork {
+                    let manifest = self
+                        .storage
+                        .load_checkpoint(&pg.source_sandbox, &pg.checkpoint_id)
+                        .map_err(FirecrackerRuntimeError::Storage)?;
+                    let (blob, _) = self
+                        .storage
+                        .ensure_blob_local(&manifest.base_layer.digest)
+                        .map_err(FirecrackerRuntimeError::Storage)?;
+                    blob
+                } else if let Some(parsed) = parse_cas_ref(&spec.base_image) {
+                    let digest = parsed.map_err(FirecrackerRuntimeError::Storage)?;
+                    self.storage
+                        .ensure_blob_local(&digest)
+                        .map_err(FirecrackerRuntimeError::Storage)?
+                        .0
+                } else {
+                    return Err(FirecrackerRuntimeError::Policy(format!(
+                        "parent template {} has no resolvable rootfs_digest or golden_snapshot",
+                        parent.template_id
+                    )));
+                }
+            } else if template_builder::is_oci_base_image(&spec.base_image) {
                 logs.push(format!(
                     "pulling OCI base image {} (arch={})",
                     spec.base_image, spec.arch
@@ -3218,11 +3310,14 @@ impl FirecrackerRuntime {
                     }
                 }
             }
-            let base_cache_seed = resolved_oci_digest
-                .as_deref()
-                .unwrap_or(rootfs_digest.as_str());
-            let cache_key =
-                template_builder::compute_template_cache_key(base_cache_seed, &spec.steps);
+            let cache_key = if let Some(parent) = parent {
+                template_builder::compute_incremental_template_cache_key(parent, &spec.steps)
+            } else {
+                let base_cache_seed = resolved_oci_digest
+                    .as_deref()
+                    .unwrap_or(rootfs_digest.as_str());
+                template_builder::compute_template_cache_key(base_cache_seed, &spec.steps)
+            };
 
             // Apply declarative Env / Workdir steps to metadata even when baking is skipped.
             for step in &spec.steps {
@@ -3259,34 +3354,62 @@ impl FirecrackerRuntime {
                     lease_ttl: Some(Duration::from_secs(600)),
                     renewal_window: Duration::from_secs(30),
                 };
-                let build_policy = template_builder::build_isolated_build_policy_for_host(
-                    spec,
-                    init_path.clone(),
-                    self.config.tap_network.enabled,
-                );
+                let build_policy = if parent_golden_for_fork.is_some() {
+                    template_builder::build_isolated_incremental_build_policy_for_host(
+                        spec,
+                        init_path.clone(),
+                        self.config.tap_network.enabled,
+                    )
+                } else {
+                    template_builder::build_isolated_build_policy_for_host(
+                        spec,
+                        init_path.clone(),
+                        self.config.tap_network.enabled,
+                    )
+                };
                 let baked_tap =
                     build_policy.network.uses_tap_networking() && self.config.tap_network.enabled;
 
-                // Temporarily bypass default profile golden snapshot during template cold boot.
-                let saved_default_golden = self
-                    .config
-                    .profiles
-                    .get("default")
-                    .and_then(|p| p.golden_snapshot.clone());
-                if saved_default_golden.is_some()
-                    && let Some(mut default_profile) = self.config.profiles.get("default").cloned()
-                {
-                    default_profile.golden_snapshot = None;
-                    let _ = self.config.profiles.upsert(default_profile);
+                if let Some(pg) = &parent_golden_for_fork {
+                    let parent_cp = CheckpointRef::from_source(
+                        pg.source_sandbox.clone(),
+                        pg.checkpoint_id.clone(),
+                    );
+                    logs.push(format!(
+                        "CoW-forking build VM from parent Golden Snapshot {}/{} (RestoreMode::Disk)",
+                        pg.source_sandbox, pg.checkpoint_id
+                    ));
+                    self.restore_from_with_spec_and_policy(
+                        &bake_id,
+                        &build_spec,
+                        &pg.source_sandbox,
+                        &parent_cp,
+                        &build_policy,
+                    )?;
+                } else {
+                    // Temporarily bypass default profile golden snapshot during template cold boot.
+                    let saved_default_golden = self
+                        .config
+                        .profiles
+                        .get("default")
+                        .and_then(|p| p.golden_snapshot.clone());
+                    if saved_default_golden.is_some()
+                        && let Some(mut default_profile) =
+                            self.config.profiles.get("default").cloned()
+                    {
+                        default_profile.golden_snapshot = None;
+                        let _ = self.config.profiles.upsert(default_profile);
+                    }
+                    let launch_res = self.launch_with_policy(&bake_id, &build_spec, &build_policy);
+                    if let Some(golden) = saved_default_golden
+                        && let Some(mut default_profile) =
+                            self.config.profiles.get("default").cloned()
+                    {
+                        default_profile.golden_snapshot = Some(golden);
+                        let _ = self.config.profiles.upsert(default_profile);
+                    }
+                    launch_res?;
                 }
-                let launch_res = self.launch_with_policy(&bake_id, &build_spec, &build_policy);
-                if let Some(golden) = saved_default_golden
-                    && let Some(mut default_profile) = self.config.profiles.get("default").cloned()
-                {
-                    default_profile.golden_snapshot = Some(golden);
-                    let _ = self.config.profiles.upsert(default_profile);
-                }
-                launch_res?;
 
                 let run_res: Result<(GoldenSnapshotRef, String), FirecrackerRuntimeError> =
                     (|| {
@@ -3696,6 +3819,16 @@ impl FirecrackerRuntime {
             .map(ProxyServerHandle::stats)
     }
 
+    /// Returns deduplicated, sorted lowercase egress hostnames observed by the
+    /// sandbox's host-side `mabox-proxy` instance, when active.
+    #[must_use]
+    pub fn observed_egress_hosts(&self, id: &SandboxId) -> Vec<String> {
+        self.sandboxes
+            .get(id)
+            .and_then(|record| record.egress_proxy.as_ref())
+            .map_or_else(Vec::new, ProxyServerHandle::observed_egress_hosts)
+    }
+
     /// Returns the ephemeral PEM-encoded Root CA certificate for the sandbox's
     /// built-in `mabox-proxy` TLS MITM server, when active.
     #[must_use]
@@ -3748,13 +3881,14 @@ impl FirecrackerRuntime {
                 id.as_str()
             )));
         };
+        let tenant = record.policy.labels.get("mabox.tenant").cloned();
         let result = egress_proxy::hot_reload_proxy_handle(
             id,
             handle,
             network,
             drain_active,
-            |secret_ref, _label| {
-                self.resolve_secret_ref(secret_ref)
+            |secret_ref, label| {
+                self.resolve_secret_ref(secret_ref, label, tenant.as_deref())
                     .map_err(|e| e.to_string())
             },
         )
@@ -4391,12 +4525,18 @@ impl FirecrackerRuntime {
         }
         let mut normalized_policy = policy.clone();
         normalized_policy.ensure_secret_placeholders();
-        let prepared_mounts = match storage_mounts::prepare_firecracker_mounts(
+        let tenant = normalized_policy
+            .labels
+            .get("mabox.tenant")
+            .map(String::as_str);
+        let prepared_mounts = match storage_mounts::prepare_firecracker_mounts_with_resolver(
             &self.storage,
             sandbox_dir,
             &normalized_policy,
             &self.config.secret_overrides,
             &storage_mounts::PrepareMountsOptions::default(),
+            &self.secret_resolver,
+            tenant,
         ) {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -5474,64 +5614,20 @@ impl FirecrackerRuntime {
         egress_proxy::policy_uses_builtin_proxy(policy)
     }
 
-    fn resolve_secret_ref(&self, secret_ref: &str) -> Result<String, FirecrackerRuntimeError> {
-        if let Some(value) = self.config.secret_overrides.get(secret_ref) {
-            if value.is_empty() {
-                return Err(FirecrackerRuntimeError::Policy(format!(
-                    "secret override for {secret_ref} must not be empty"
-                )));
-            }
-            return Ok(value.clone());
-        }
-        if let Some(var_name) = secret_ref.strip_prefix("env://") {
-            if var_name.is_empty()
-                || var_name
-                    .bytes()
-                    .any(|byte| byte == b'=' || byte == 0 || byte.is_ascii_control())
-            {
-                return Err(FirecrackerRuntimeError::Policy(format!(
-                    "invalid env secret_ref: {secret_ref}"
-                )));
-            }
-            let value = std::env::var(var_name).map_err(|_| {
-                FirecrackerRuntimeError::Policy(format!(
-                    "required secret environment variable {var_name} is not set on node"
-                ))
-            })?;
-            if value.is_empty() {
-                return Err(FirecrackerRuntimeError::Policy(format!(
-                    "required secret environment variable {var_name} is empty on node"
-                )));
-            }
-            return Ok(value);
-        }
-        if let Some(raw_path) = secret_ref.strip_prefix("file://") {
-            let path = Path::new(raw_path);
-            if !path.is_absolute()
-                || path
-                    .components()
-                    .any(|component| matches!(component, Component::ParentDir))
-            {
-                return Err(FirecrackerRuntimeError::Policy(format!(
-                    "file secret_ref must be a clean absolute path: {secret_ref}"
-                )));
-            }
-            let raw = fs::read_to_string(path).map_err(|error| {
-                FirecrackerRuntimeError::Policy(format!(
-                    "failed to read secret file {raw_path}: {error}"
-                ))
-            })?;
-            let trimmed = raw.trim_end_matches(['\r', '\n']);
-            if trimmed.is_empty() {
-                return Err(FirecrackerRuntimeError::Policy(format!(
-                    "secret file {raw_path} is empty"
-                )));
-            }
-            return Ok(trimmed.to_owned());
-        }
-        Err(FirecrackerRuntimeError::Policy(format!(
-            "unsupported secret_ref scheme: {secret_ref} (expected env:// or file://)"
-        )))
+    fn resolve_secret_ref(
+        &self,
+        secret_ref: &str,
+        alias: &str,
+        tenant: Option<&str>,
+    ) -> Result<String, FirecrackerRuntimeError> {
+        egress_proxy::resolve_proxy_secret(
+            &self.secret_resolver,
+            &self.config.secret_overrides,
+            secret_ref,
+            alias,
+            tenant,
+        )
+        .map_err(FirecrackerRuntimeError::Policy)
     }
 
     fn start_builtin_egress_proxy(
@@ -5552,13 +5648,14 @@ impl FirecrackerRuntime {
         proxy_env.insert("NO_PROXY".to_owned(), "localhost,127.0.0.1".to_owned());
         proxy_env.insert("no_proxy".to_owned(), "localhost,127.0.0.1".to_owned());
 
+        let tenant = policy.labels.get("mabox.tenant").map(String::as_str);
         let (proxy_policy, secret_placeholder_env) = egress_proxy::build_egress_proxy_policy(
             id,
             policy,
             self.config.proxy_extra_upstream_ca_pem.clone(),
             self.config.proxy_dns_overrides.clone(),
-            |secret_ref, _label| {
-                self.resolve_secret_ref(secret_ref)
+            |secret_ref, label| {
+                self.resolve_secret_ref(secret_ref, label, tenant)
                     .map_err(|e| e.to_string())
             },
         )
@@ -7220,10 +7317,11 @@ impl FirecrackerRuntime {
             .mounts
             .iter()
             .any(|m| m.kind == mabox_control::MountKind::HostPath);
-        let vault_hook_required = normalized_policy
-            .vaults
-            .iter()
-            .any(|v| !v.secret_ref.starts_with("env://") && !v.secret_ref.starts_with("file://"));
+        let vault_hook_required = normalized_policy.vaults.iter().any(|v| {
+            !self.config.secret_overrides.contains_key(&v.name)
+                && !self.config.secret_overrides.contains_key(&v.secret_ref)
+                && !self.secret_resolver.can_resolve_natively(&v.secret_ref)
+        });
         if let Err(error) = Self::apply_policy_hooks_with_requirements(
             id,
             &sandbox_dir,
@@ -8679,7 +8777,7 @@ impl GuestAgentClient {
                         OutputStream::Stderr => result.stderr.extend(data),
                     }
                 }
-                Payload::ExecFinished { exit_code } => {
+                Payload::ExecFinished { exit_code, .. } => {
                     result.exit_code = exit_code;
                     let reusable = connection.set_read_timeout(self.timeout).is_ok();
                     return ExecAttempt::Done {
@@ -8770,11 +8868,14 @@ impl GuestAgentClient {
             Payload::ReadFile {
                 path: path.into(),
                 max_bytes,
+                offset: None,
             },
         );
         let response = self.single_round_trip(&frame)?;
         match response.payload {
-            Payload::FileData { data, truncated } => Ok(GuestFileData { data, truncated }),
+            Payload::FileData {
+                data, truncated, ..
+            } => Ok(GuestFileData { data, truncated }),
             Payload::Error { code, message } => Err(GuestAgentError::Remote { code, message }),
             _ => Err(GuestAgentError::Protocol(
                 "unexpected guest-agent response to read_file".to_owned(),
@@ -8802,6 +8903,7 @@ impl GuestAgentClient {
                 data,
                 mode,
                 create_parents,
+                expected_sha256: None,
             },
         );
         let response = self.single_round_trip(&frame)?;
@@ -9867,7 +9969,7 @@ where
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PreparedLoopbackExec {
     /// Operation was already completed previously; return the cached result.
-    Replayed(NodeExecResult),
+    Replayed(Box<NodeExecResult>),
     /// Fencing and sandbox state validated; caller may execute `guest_request`
     /// concurrently without holding the node lock, then call
     /// [`LoopbackNode::record_exec_result`].
@@ -10097,6 +10199,7 @@ where
             observed: SandboxStateWire::from(status.state),
             checkpoint,
             error: None,
+            attestation: None,
         };
         insert_bounded(
             &mut self.completed,
@@ -10122,7 +10225,7 @@ where
         request: &NodeExecRequest,
     ) -> Result<PreparedLoopbackExec, LoopbackError<R::Error>> {
         if let Some(result) = self.completed_execs.get(&request.operation_id) {
-            return Ok(PreparedLoopbackExec::Replayed(result.clone()));
+            return Ok(PreparedLoopbackExec::Replayed(Box::new(result.clone())));
         }
         let id = SandboxId::new(request.sandbox.clone())
             .map_err(|error| LoopbackError::InvalidSandboxId(error.to_string()))?;
@@ -10198,6 +10301,7 @@ where
             stderr: output.stderr,
             exit_code: output.exit_code,
             error: None,
+            attestation: None,
         };
         insert_bounded(
             &mut self.completed_execs,
@@ -10881,7 +10985,13 @@ mod tests {
             .expect("stdout response should write");
             write_frame(
                 reader.get_mut(),
-                &Frame::new(frame.request_id, Payload::ExecFinished { exit_code: 0 }),
+                &Frame::new(
+                    frame.request_id,
+                    Payload::ExecFinished {
+                        exit_code: 0,
+                        oom_killed: false,
+                    },
+                ),
             )
             .expect("exit response should write");
         });
@@ -12976,6 +13086,8 @@ cpu0 800 50 350 4075 225 0 0 0 700 25
     fn template_build_policy_selects_tap_or_hybrid_on_tap_hosts_and_passes_compat() {
         let mut spec = mabox_control::TemplateSpec {
             base_image: "/opt/mabox/artifacts/dev-rootfs.ext4".to_owned(),
+            base_template_id: None,
+            isolation_class: None,
             steps: Vec::new(),
             vcpu_count: 2,
             memory_mib: 2048,

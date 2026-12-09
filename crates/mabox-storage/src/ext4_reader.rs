@@ -99,6 +99,14 @@ pub struct Ext4FileData {
     pub truncated: bool,
 }
 
+/// Ranged file payload returned by [`Ext4Reader::read_file_range`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Ext4RangeFileData {
+    pub data: Vec<u8>,
+    pub truncated: bool,
+    pub total_size_bytes: u64,
+}
+
 #[derive(Clone, Debug)]
 struct Superblock {
     inodes_count: u32,
@@ -290,15 +298,48 @@ impl Ext4Reader {
         path: &str,
         max_bytes: Option<u64>,
     ) -> Result<Ext4FileData, Ext4Error> {
+        let range = self.read_file_range(path, 0, max_bytes)?;
+        Ok(Ext4FileData {
+            data: range.data,
+            truncated: range.truncated,
+        })
+    }
+
+    /// Reads a byte range `[offset, offset + max_bytes)` from the regular file
+    /// at `path` without loading preceding blocks into memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Ext4Error`] when `path` does not exist, is not a regular file,
+    /// or cannot be read.
+    pub fn read_file_range(
+        &mut self,
+        path: &str,
+        offset: u64,
+        max_bytes: Option<u64>,
+    ) -> Result<Ext4RangeFileData, Ext4Error> {
         let inode = self.resolve_path(path, true)?;
         if !inode.is_file() {
             return Err(Ext4Error::NotAFile(path.to_owned()));
         }
+        let total_size_bytes = inode.size;
+        if offset >= total_size_bytes {
+            return Ok(Ext4RangeFileData {
+                data: Vec::new(),
+                truncated: false,
+                total_size_bytes,
+            });
+        }
+        let remaining = total_size_bytes - offset;
         let limit = max_bytes.unwrap_or(u64::MAX);
-        let truncated = inode.size > limit;
-        let target_len = inode.size.min(limit);
-        let data = self.read_inode_data(&inode, target_len)?;
-        Ok(Ext4FileData { data, truncated })
+        let truncated = remaining > limit;
+        let target_len = remaining.min(limit);
+        let data = self.read_inode_data_range(&inode, offset, target_len)?;
+        Ok(Ext4RangeFileData {
+            data,
+            truncated,
+            total_size_bytes,
+        })
     }
 
     /// Lists entries inside the directory at `path` sorted lexicographically by name.
@@ -507,6 +548,15 @@ impl Ext4Reader {
     }
 
     fn read_inode_data(&mut self, inode: &Inode, length: u64) -> Result<Vec<u8>, Ext4Error> {
+        self.read_inode_data_range(inode, 0, length)
+    }
+
+    fn read_inode_data_range(
+        &mut self,
+        inode: &Inode,
+        range_offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, Ext4Error> {
         if length > MAX_EXT4_READ_BYTES {
             return Err(Ext4Error::InvalidImage(format!(
                 "requested ext4 read length {length} exceeds hard limit {MAX_EXT4_READ_BYTES}"
@@ -521,9 +571,15 @@ impl Ext4Reader {
         let mut out = vec![0_u8; target_len];
         if inode.uses_extents() {
             let mut visited_nodes = 0_usize;
-            self.read_extent_node(&inode.block_data, None, &mut visited_nodes, &mut out)?;
+            self.read_extent_node(
+                &inode.block_data,
+                None,
+                &mut visited_nodes,
+                range_offset,
+                &mut out,
+            )?;
         } else {
-            self.read_legacy_blocks(&inode.block_data, &mut out)?;
+            self.read_legacy_blocks(&inode.block_data, range_offset, &mut out)?;
         }
         Ok(out)
     }
@@ -533,6 +589,7 @@ impl Ext4Reader {
         node_bytes: &[u8],
         expected_depth: Option<u16>,
         visited_nodes: &mut usize,
+        range_offset: u64,
         out: &mut [u8],
     ) -> Result<(), Ext4Error> {
         *visited_nodes = visited_nodes.saturating_add(1);
@@ -586,7 +643,13 @@ impl Ext4Reader {
                 let start_hi = u64::from(read_u16_le(node_bytes, off + 6));
                 let start_lo = u64::from(read_u32_le(node_bytes, off + 8));
                 let phys_start = (start_hi << 32) | start_lo;
-                self.copy_extent_into_buffer(logical_block, phys_start, block_count, out)?;
+                self.copy_extent_into_buffer(
+                    logical_block,
+                    phys_start,
+                    block_count,
+                    range_offset,
+                    out,
+                )?;
             }
         } else {
             let block_len = usize::try_from(self.sb.block_size).unwrap_or(4096);
@@ -598,7 +661,13 @@ impl Ext4Reader {
                 let child_block = (leaf_hi << 32) | leaf_lo;
                 let child_offset = self.checked_block_offset(child_block)?;
                 self.read_exact_at(child_offset, &mut child_buf)?;
-                self.read_extent_node(&child_buf, Some(depth - 1), visited_nodes, out)?;
+                self.read_extent_node(
+                    &child_buf,
+                    Some(depth - 1),
+                    visited_nodes,
+                    range_offset,
+                    out,
+                )?;
             }
         }
         Ok(())
@@ -609,24 +678,46 @@ impl Ext4Reader {
         logical_block: u64,
         phys_start: u64,
         block_count: u64,
+        range_offset: u64,
         out: &mut [u8],
     ) -> Result<(), Ext4Error> {
         let out_len_u64 = u64::try_from(out.len()).unwrap_or(u64::MAX);
-        for rel in 0..block_count {
-            let byte_pos = logical_block
+        let range_end = range_offset.saturating_add(out_len_u64);
+        let extent_start_byte = logical_block.saturating_mul(self.sb.block_size);
+        let extent_end_byte = logical_block
+            .saturating_add(block_count)
+            .saturating_mul(self.sb.block_size);
+        if extent_end_byte <= range_offset || extent_start_byte >= range_end {
+            return Ok(());
+        }
+        let first_rel = if range_offset > extent_start_byte {
+            (range_offset - extent_start_byte) / self.sb.block_size
+        } else {
+            0
+        };
+        for rel in first_rel..block_count {
+            let block_start = logical_block
                 .saturating_add(rel)
                 .saturating_mul(self.sb.block_size);
-            if byte_pos >= out_len_u64 {
+            if block_start >= range_end {
                 break;
             }
-            let start = usize::try_from(byte_pos).unwrap_or(out.len());
-            let chunk_len =
-                usize::try_from(self.sb.block_size.min(out_len_u64 - byte_pos)).unwrap_or(0);
-            if chunk_len == 0 {
+            let block_end = block_start.saturating_add(self.sb.block_size);
+            if block_end <= range_offset {
+                continue;
+            }
+            let overlap_start = block_start.max(range_offset);
+            let overlap_end = block_end.min(range_end);
+            let in_block_offset = overlap_start - block_start;
+            let dst_start = usize::try_from(overlap_start - range_offset).unwrap_or(out.len());
+            let chunk_len = usize::try_from(overlap_end - overlap_start).unwrap_or(0);
+            if chunk_len == 0 || dst_start + chunk_len > out.len() {
                 break;
             }
-            let disk_offset = self.checked_block_offset(phys_start.saturating_add(rel))?;
-            self.read_exact_at(disk_offset, &mut out[start..start + chunk_len])?;
+            let disk_offset = self
+                .checked_block_offset(phys_start.saturating_add(rel))?
+                .saturating_add(in_block_offset);
+            self.read_exact_at(disk_offset, &mut out[dst_start..dst_start + chunk_len])?;
         }
         Ok(())
     }
@@ -634,6 +725,7 @@ impl Ext4Reader {
     fn read_legacy_blocks(
         &mut self,
         block_data: &[u8; 60],
+        range_offset: u64,
         out: &mut [u8],
     ) -> Result<(), Ext4Error> {
         let mut pointers = [0_u32; 15];
@@ -641,10 +733,12 @@ impl Ext4Reader {
             *slot = read_u32_le(block_data, i * 4);
         }
         let out_len_u64 = u64::try_from(out.len()).unwrap_or(u64::MAX);
-        let total_blocks = out_len_u64.div_ceil(self.sb.block_size);
+        let range_end = range_offset.saturating_add(out_len_u64);
+        let start_block = range_offset / self.sb.block_size;
+        let end_block = range_end.div_ceil(self.sb.block_size);
         let ptrs_per_block = self.sb.block_size / 4;
 
-        for logical_idx in 0..total_blocks {
+        for logical_idx in start_block..end_block {
             let phys = if logical_idx < 12 {
                 u64::from(pointers[usize::try_from(logical_idx).unwrap_or(0)])
             } else if logical_idx < 12 + ptrs_per_block {
@@ -675,12 +769,20 @@ impl Ext4Reader {
             if phys == 0 {
                 continue;
             }
-            let byte_pos = logical_idx.saturating_mul(self.sb.block_size);
-            let start = usize::try_from(byte_pos).unwrap_or(out.len());
-            let chunk_len =
-                usize::try_from(self.sb.block_size.min(out_len_u64 - byte_pos)).unwrap_or(0);
-            let disk_offset = self.checked_block_offset(phys)?;
-            self.read_exact_at(disk_offset, &mut out[start..start + chunk_len])?;
+            let block_start = logical_idx.saturating_mul(self.sb.block_size);
+            let block_end = block_start.saturating_add(self.sb.block_size);
+            let overlap_start = block_start.max(range_offset);
+            let overlap_end = block_end.min(range_end);
+            let in_block_offset = overlap_start - block_start;
+            let dst_start = usize::try_from(overlap_start - range_offset).unwrap_or(out.len());
+            let chunk_len = usize::try_from(overlap_end - overlap_start).unwrap_or(0);
+            if chunk_len == 0 || dst_start + chunk_len > out.len() {
+                continue;
+            }
+            let disk_offset = self
+                .checked_block_offset(phys)?
+                .saturating_add(in_block_offset);
+            self.read_exact_at(disk_offset, &mut out[dst_start..dst_start + chunk_len])?;
         }
         Ok(())
     }

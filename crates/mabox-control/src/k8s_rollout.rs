@@ -282,6 +282,7 @@ mod tests {
                     fence_token: assigned.fence_token,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
             )
             .unwrap();

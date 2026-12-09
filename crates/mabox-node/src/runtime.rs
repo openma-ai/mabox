@@ -2080,21 +2080,40 @@ impl ManagedRuntime {
         version: u64,
         spec: &TemplateSpec,
     ) -> Result<TemplateBuildOutcome, ManagedRuntimeError> {
+        self.build_template_with_parent(tenant, template_id, version, spec, None)
+    }
+
+    /// Executes a dynamic OCI/rootfs or incremental CoW-forked template build
+    /// on the active backend (Issue #123).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedRuntimeError`] when the active backend does not support
+    /// template building or the build fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn build_template_with_parent(
+        &mut self,
+        tenant: &str,
+        template_id: &str,
+        version: u64,
+        spec: &TemplateSpec,
+        parent: Option<&mabox_control::ResolvedParentTemplate>,
+    ) -> Result<TemplateBuildOutcome, ManagedRuntimeError> {
         match self {
             Self::Firecracker(runtime) => runtime
-                .build_template(tenant, template_id, version, spec)
+                .build_template_with_parent(tenant, template_id, version, spec, parent)
                 .map_err(ManagedRuntimeError::Firecracker),
             Self::AppleVz(runtime) => runtime
-                .build_template(tenant, template_id, version, spec)
+                .build_template_with_parent(tenant, template_id, version, spec, parent)
                 .map_err(ManagedRuntimeError::AppleVz),
             Self::LinuxNamespace(runtime) => runtime
-                .build_template(tenant, template_id, version, spec)
+                .build_template_with_parent(tenant, template_id, version, spec, parent)
                 .map_err(ManagedRuntimeError::LinuxNamespace),
             Self::Container(runtime) => runtime
-                .build_template(tenant, template_id, version, spec)
+                .build_template_with_parent(tenant, template_id, version, spec, parent)
                 .map_err(ManagedRuntimeError::Container),
             Self::InMemory(_) => {
-                let mut oci_metadata = mabox_control::TemplateOciMetadata::default();
+                let mut oci_metadata = parent.map_or_default(|p| p.oci_metadata.clone());
                 for step in &spec.steps {
                     match step {
                         mabox_control::TemplateBuildStep::Env { vars } => {
@@ -2108,29 +2127,82 @@ impl ManagedRuntime {
                         _ => {}
                     }
                 }
-                let cache_key = crate::template_builder::compute_template_cache_key(
-                    &spec.base_image,
-                    &spec.steps,
-                );
-                Ok(TemplateBuildOutcome {
-                    resolved_oci_digest: Some(format!("sha256:{cache_key}")),
-                    rootfs_digest: Some(cache_key.clone()),
-                    golden_snapshot: None,
-                    init_path: Some(crate::template_builder::default_oci_init_path()),
-                    oci_metadata,
-                    cache_key: Some(cache_key),
-                    logs: vec![format!("in-memory template build ok for {template_id}")],
-                    ..TemplateBuildOutcome::default()
-                })
+                if let Some(parent) = parent {
+                    let cache_key = crate::template_builder::compute_incremental_template_cache_key(
+                        parent,
+                        &spec.steps,
+                    );
+                    let rootfs_digest = if spec.steps.is_empty() {
+                        parent
+                            .rootfs_digest
+                            .clone()
+                            .or_else(|| Some(cache_key.clone()))
+                    } else {
+                        parent
+                            .rootfs_digest
+                            .clone()
+                            .or_else(|| Some(cache_key.clone()))
+                    };
+                    let safe_tenant =
+                        crate::template_builder::sanitize_template_path_segment(tenant);
+                    let safe_template =
+                        crate::template_builder::sanitize_template_path_segment(template_id);
+                    let golden_snapshot =
+                        spec.bake_snapshot
+                            .then(|| mabox_control::GoldenSnapshotRef {
+                                source_sandbox: format!(
+                                    "tmpl-{safe_tenant}-{safe_template}-v{version}"
+                                ),
+                                checkpoint_id: format!("golden-v{version}"),
+                                working_set: None,
+                            });
+                    Ok(TemplateBuildOutcome {
+                        resolved_oci_digest: parent
+                            .resolved_oci_digest
+                            .clone()
+                            .or_else(|| Some(format!("sha256:{cache_key}"))),
+                        rootfs_digest,
+                        golden_snapshot,
+                        golden_vcpu_count: spec.bake_snapshot.then_some(spec.vcpu_count),
+                        golden_memory_mib: spec.bake_snapshot.then_some(spec.memory_mib),
+                        golden_tap_enabled: spec.bake_snapshot.then_some(false),
+                        init_path: parent
+                            .init_path
+                            .clone()
+                            .or_else(|| Some(crate::template_builder::default_oci_init_path())),
+                        oci_metadata,
+                        cache_key: Some(cache_key),
+                        logs: vec![format!(
+                            "in-memory incremental template build from parent {} ok for {template_id}",
+                            parent.template_id
+                        )],
+                        ..TemplateBuildOutcome::default()
+                    })
+                } else {
+                    let cache_key = crate::template_builder::compute_template_cache_key(
+                        &spec.base_image,
+                        &spec.steps,
+                    );
+                    Ok(TemplateBuildOutcome {
+                        resolved_oci_digest: Some(format!("sha256:{cache_key}")),
+                        rootfs_digest: Some(cache_key.clone()),
+                        golden_snapshot: None,
+                        init_path: Some(crate::template_builder::default_oci_init_path()),
+                        oci_metadata,
+                        cache_key: Some(cache_key),
+                        logs: vec![format!("in-memory template build ok for {template_id}")],
+                        ..TemplateBuildOutcome::default()
+                    })
+                }
             }
             Self::GVisor(runtime) => runtime
-                .build_template(tenant, template_id, version, spec)
+                .build_template_with_parent(tenant, template_id, version, spec, parent)
                 .map_err(ManagedRuntimeError::GVisor),
             Self::Crun(runtime) => runtime
-                .build_template(tenant, template_id, version, spec)
+                .build_template_with_parent(tenant, template_id, version, spec, parent)
                 .map_err(ManagedRuntimeError::Crun),
             Self::Isolate(runtime) => runtime
-                .build_template(tenant, template_id, version, spec)
+                .build_template_with_parent(tenant, template_id, version, spec, parent)
                 .map_err(ManagedRuntimeError::Isolate),
             Self::Wsl(_) => Err(ManagedRuntimeError::Wsl(WslRuntimeError::CommandFailed(
                 "template builds on Windows require WSL2 Firecracker or --runtime container"
@@ -2195,6 +2267,23 @@ impl ManagedRuntime {
             | Self::LinuxNamespace(_)
             | Self::Wsl(_)
             | Self::Container(_) => {}
+        }
+    }
+
+    /// Returns deduplicated, lexicographically sorted lowercase egress hostnames
+    /// observed by the sandbox's host-side `mabox-proxy` instance (NEVER secret values).
+    #[must_use]
+    pub fn observed_egress_hosts(&self, id: &SandboxId) -> Vec<String> {
+        match self {
+            Self::Firecracker(runtime) => runtime.observed_egress_hosts(id),
+            Self::AppleVz(runtime) => runtime.observed_egress_hosts(id),
+            Self::GVisor(runtime) => runtime.observed_egress_hosts(id),
+            Self::Crun(runtime) => runtime.observed_egress_hosts(id),
+            Self::Isolate(runtime) => runtime.observed_egress_hosts(id),
+            Self::LinuxNamespace(runtime) => runtime.observed_egress_hosts(id),
+            Self::Wsl(runtime) => runtime.observed_egress_hosts(id),
+            Self::Container(runtime) => runtime.observed_egress_hosts(id),
+            Self::InMemory(runtime) => runtime.observed_egress_hosts(id),
         }
     }
 

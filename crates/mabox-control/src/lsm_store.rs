@@ -55,16 +55,17 @@ use crate::{
     OperationPhase, OperationRef, PREEMPTION_PARKED_ACTION, PersistedExecRequest,
     PersistedExecResult, PersistedIdempotency, PersistedNode, PersistedOperation, PersistedSandbox,
     PersistedSpec, PruneStats, RebalanceAction, RebalanceConfig, RebalanceExecutionReport,
-    RestoreOptions, STATE_VERSION, SandboxKey, SandboxListFilter, SandboxListPage, SandboxPolicy,
-    SandboxRecord, SandboxStateWire, SchedulerStrategy, StoreError, TemplateBuildEvent,
-    TemplateRecord, TemplateStatus, apply_template_build_event, command_is_valid_for_state,
-    decode_operation_cursor, decode_sandbox_cursor, default_pool_id, encode_operation_cursor,
-    encode_sandbox_cursor, extract_live_disk_snapshot_metadata, is_assignable_sandbox_state,
-    is_default_pool_id, is_lifecycle_command_op, metering_state_transition_details,
-    normalize_pool_id, operation_matches_filter, requested_audit_action, sandbox_blocks_node_drain,
-    sandbox_matches_filter, transitioned_audit_action, unix_now_ms, validate_api_key_id,
-    validate_api_key_record, validate_checkpoint_id, validate_checkpoint_metadata,
-    validate_template_id,
+    ResolvedParentTemplate, RestoreOptions, STATE_VERSION, SandboxKey, SandboxListFilter,
+    SandboxListPage, SandboxPolicy, SandboxRecord, SandboxStateWire, SchedulerStrategy, StoreError,
+    TemplateBuildEvent, TemplateRecord, TemplateStatus, apply_template_build_event,
+    check_template_delete_safety, command_is_valid_for_state, decode_operation_cursor,
+    decode_sandbox_cursor, default_pool_id, encode_operation_cursor, encode_sandbox_cursor,
+    extract_live_disk_snapshot_metadata, is_assignable_sandbox_state, is_default_pool_id,
+    is_lifecycle_command_op, metering_state_transition_details, normalize_pool_id,
+    normalize_template_record_with_parent, operation_matches_filter, requested_audit_action,
+    resolve_and_validate_incremental_parent, sandbox_blocks_node_drain, sandbox_matches_filter,
+    transitioned_audit_action, unix_now_ms, validate_api_key_id, validate_api_key_record,
+    validate_checkpoint_id, validate_checkpoint_metadata, validate_template_id,
 };
 
 use mabox_core::fsm::persistence::{
@@ -1973,6 +1974,13 @@ impl LsmStore {
                 .then_with(|| a.network_id.cmp(&b.network_id))
         });
 
+        let mut attestation_keys = Vec::new();
+        for (_, node) in &nodes {
+            if let Some(pk) = &node.attestation_public_key {
+                crate::upsert_attestation_key_in_vec(&mut attestation_keys, pk.clone());
+            }
+        }
+
         Ok(ControlState {
             version: if version == 0 { STATE_VERSION } else { version },
             store_revision: self.inner.store_revision.load(Ordering::Acquire),
@@ -1994,6 +2002,7 @@ impl LsmStore {
             service_replicas: Vec::new(),
             exchanges,
             private_networks,
+            attestation_keys,
             next_sequence: self.inner.next_sequence.load(Ordering::Acquire),
         })
     }
@@ -2341,6 +2350,9 @@ impl LsmStore {
                 )
             },
         );
+        let prev_attestation_public_key = existing_arc
+            .as_ref()
+            .and_then(|e| e.item.attestation_public_key.clone());
         let capacity_cpu = if role.is_cache_only() {
             0
         } else {
@@ -2413,6 +2425,9 @@ impl LsmStore {
                 cuda_checkpoint_available: metrics.cuda_checkpoint_available,
                 trusted_tenant_scope: metrics.trusted_tenant_scope,
                 host_zram: metrics.host_zram,
+                attestation_public_key: metrics
+                    .attestation_public_key
+                    .or(prev_attestation_public_key),
             },
         });
         let _ = self.inner.bump_store_revision();
@@ -2731,6 +2746,7 @@ impl LsmStore {
             durable_unix_ms,
             snapshot_kind: CheckpointKind::FullMemoryAndDisk,
             metadata: std::collections::BTreeMap::new(),
+            attestation: None,
         });
         let audit_seq = self.inner.alloc_seq();
         let audit_order = self.inner.alloc_order();
@@ -4075,6 +4091,7 @@ impl LsmStore {
                         durable_unix_ms: None,
                         snapshot_kind,
                         metadata: live_snapshot_metadata.clone(),
+                        attestation: event.attestation.clone(),
                     },
                     |prev| prev.as_ref().clone(),
                 );
@@ -4093,6 +4110,9 @@ impl LsmStore {
                 }
                 if rec.gpu_compat.is_none() {
                     rec.gpu_compat = derived_gpu_compat;
+                }
+                if rec.attestation.is_none() && event.attestation.is_some() {
+                    rec.attestation.clone_from(&event.attestation);
                 }
                 (cp_key, Arc::new(rec))
             })
@@ -4411,6 +4431,7 @@ impl LsmStore {
                 stderr: result.stderr.clone(),
                 exit_code,
                 error: result.error.clone(),
+                attestation: result.attestation.clone(),
             },
         });
         // Publish exec_result BEFORE transitioning operation phase so concurrent
@@ -4431,6 +4452,7 @@ impl LsmStore {
                 stderr: existing.stderr.clone(),
                 exit_code: existing.exit_code,
                 error: existing.error.clone(),
+                attestation: existing.attestation.clone(),
             });
         }
 
@@ -4528,6 +4550,7 @@ impl LsmStore {
             stderr: result.stderr.clone(),
             exit_code,
             error: result.error.clone(),
+            attestation: result.attestation.clone(),
         })
     }
 
@@ -4692,29 +4715,37 @@ impl LsmStore {
                 self.inner.sandbox_ids.pin().remove(&child_name);
                 return Err(ControlError::NotFound(source.clone()));
             };
-            let checkpoint = match self.resolve_checkpoint_for_sandbox(
-                source,
-                source_record.checkpoint.as_ref(),
-                checkpoint_id,
-            ) {
-                Ok(cp) => cp,
-                Err(error) => {
-                    self.inner.sandbox_ids.pin().remove(&child_name);
-                    return Err(error);
-                }
+            let is_dormant_fork =
+                source_record.observed == SandboxStateWire::Dormant && checkpoint_id.is_none();
+            let (checkpoint, snapshot_kind) = if is_dormant_fork {
+                (None, CheckpointKind::DiskOnly)
+            } else {
+                let cp = match self.resolve_checkpoint_for_sandbox(
+                    source,
+                    source_record.checkpoint.as_ref(),
+                    checkpoint_id,
+                ) {
+                    Ok(cp) => cp,
+                    Err(error) => {
+                        self.inner.sandbox_ids.pin().remove(&child_name);
+                        return Err(error);
+                    }
+                };
+                let kind = self
+                    .inner
+                    .checkpoints
+                    .pin()
+                    .get(&(
+                        source.tenant.clone(),
+                        cp.source_sandbox.clone(),
+                        cp.checkpoint_id.clone(),
+                    ))
+                    .map_or(CheckpointKind::FullMemoryAndDisk, |rec| rec.snapshot_kind);
+                (Some(cp), kind)
             };
 
-            let snapshot_kind = self
-                .inner
-                .checkpoints
-                .pin()
-                .get(&(
-                    source.tenant.clone(),
-                    checkpoint.source_sandbox.clone(),
-                    checkpoint.checkpoint_id.clone(),
-                ))
-                .map_or(CheckpointKind::FullMemoryAndDisk, |rec| rec.snapshot_kind);
-
+            let source_fence = source_record.fence_token;
+            let source_assigned_node = source_record.assigned_node.clone();
             let mut child_record = source_record;
             child.tenant.clone_into(&mut child_record.tenant);
             child_name.clone_into(&mut child_record.sandbox);
@@ -4726,7 +4757,7 @@ impl LsmStore {
             child_record.pending_assignment = false;
             child_record.restore_outcome = None;
             child_record.revision = 1;
-            child_record.checkpoint = Some(checkpoint);
+            child_record.checkpoint = checkpoint;
             if let Some(mut override_policy) = normalized_override.clone() {
                 if override_policy.pool.trim().is_empty()
                     || is_default_pool_id(&override_policy.pool)
@@ -4735,11 +4766,30 @@ impl LsmStore {
                 }
                 child_record.policy = override_policy;
             }
+            if is_dormant_fork {
+                child_record.policy.lazy_compute = true;
+            }
             child_record.policy.prepare_for_fork(
                 child.sandbox.as_str(),
                 child_record.runtime_generation,
                 normalized_override.is_some(),
             );
+            if is_dormant_fork {
+                child_record.policy.labels.insert(
+                    crate::DORMANT_FORK_SOURCE_LABEL.to_owned(),
+                    source.sandbox.as_str().to_owned(),
+                );
+                child_record.policy.labels.insert(
+                    crate::DORMANT_FORK_SOURCE_FENCE_LABEL.to_owned(),
+                    source_fence.to_string(),
+                );
+                if let Some(node_id) = source_assigned_node {
+                    child_record
+                        .policy
+                        .labels
+                        .insert(crate::DORMANT_FORK_SOURCE_NODE_LABEL.to_owned(), node_id);
+                }
+            }
             if let Err(error) = options.validate_and_apply_for_snapshot_kind(
                 &mut child_record.spec,
                 &mut child_record.policy,
@@ -6865,15 +6915,27 @@ impl LsmStore {
             validate_template_id(alias)?;
         }
         record.spec.validate()?;
-        let key = (record.tenant.clone(), record.template_id.clone());
+        let mut normalized = record.clone();
+        if normalized.effective_base_template_id().is_some() {
+            let tenant_templates = self.list_templates(Some(&normalized.tenant));
+            let require_ready = normalized.status == TemplateStatus::Pending;
+            if let Some(parent) = resolve_and_validate_incremental_parent(
+                &normalized,
+                &tenant_templates,
+                require_ready,
+            )? {
+                normalize_template_record_with_parent(&mut normalized, parent);
+            }
+        }
+        let key = (normalized.tenant.clone(), normalized.template_id.clone());
         let mut batch = self.inner.new_batch();
-        batch.put_template(record)?;
+        batch.put_template(&normalized)?;
         self.inner.commit_batch_with_meta(batch)?;
         self.inner
             .templates
             .pin()
-            .insert(key, Arc::new(record.clone()));
-        Ok(record.clone())
+            .insert(key, Arc::new(normalized.clone()));
+        Ok(normalized)
     }
 
     /// Wait-free lookup of a template by `(tenant, template_id_or_alias)`.
@@ -6918,6 +6980,8 @@ impl LsmStore {
         let Some(found) = self.get_template(tenant, id_or_alias) else {
             return Ok(None);
         };
+        let tenant_templates = self.list_templates(Some(tenant));
+        check_template_delete_safety(tenant, &found.template_id, &tenant_templates)?;
         let key = (found.tenant.clone(), found.template_id.clone());
         let mut batch = self.inner.new_batch();
         batch.remove_template(&found.tenant, &found.template_id);
@@ -6973,11 +7037,16 @@ impl LsmStore {
             } = res
             {
                 batch.put_template(updated.as_ref())?;
+                let parent = updated
+                    .effective_base_template_id()
+                    .and_then(|parent_id| self.get_template(&updated.tenant, parent_id))
+                    .map(|parent_rec| ResolvedParentTemplate::from_record(&parent_rec));
                 claimed.push(NodeTemplateBuildDispatch {
                     tenant: updated.tenant.clone(),
                     template_id: updated.template_id.clone(),
                     version: updated.version,
                     spec: updated.spec.clone(),
+                    parent,
                 });
             }
         }
@@ -7514,6 +7583,7 @@ impl LsmStore {
                 remote_state: event.remote_state.clone(),
                 snapshot_kind,
                 metadata,
+                attestation: None,
             }
         };
         if regressed {
@@ -9008,6 +9078,7 @@ mod tests {
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
                 1_100,
             )
@@ -9056,6 +9127,7 @@ mod tests {
                     stderr: Vec::new(),
                     exit_code: 0,
                     error: None,
+                    attestation: None,
                 },
             )
             .expect("finish exec");
@@ -9103,6 +9175,7 @@ mod tests {
                         checkpoint_id: "lsm-cp-1".into(),
                     }),
                     error: None,
+                    attestation: None,
                 },
                 pause_at + 200,
             )
@@ -9130,6 +9203,7 @@ mod tests {
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
                 resumed_at,
             )

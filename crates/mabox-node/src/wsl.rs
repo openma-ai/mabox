@@ -297,6 +297,7 @@ pub struct WslRuntime {
     persistent_agent: Option<WslPersistentAgent>,
     sandboxes: HashMap<SandboxId, ManagedWslSandbox>,
     last_telemetry: HashMap<SandboxId, SandboxTelemetrySnapshot>,
+    secret_resolver: crate::secret_resolver::SecretResolver,
 }
 
 impl WslRuntime {
@@ -308,7 +309,19 @@ impl WslRuntime {
             persistent_agent: None,
             sandboxes: HashMap::new(),
             last_telemetry: HashMap::new(),
+            secret_resolver: crate::secret_resolver::SecretResolver::from_env(),
         }
+    }
+
+    /// Overrides the host-side [`crate::SecretResolver`] used for `mabox-proxy`
+    /// secret resolution (`vault://`, `gcp://`, `aws-sm://`, `env://`, `file://`).
+    #[must_use]
+    pub fn with_secret_resolver(
+        mut self,
+        resolver: crate::secret_resolver::SecretResolver,
+    ) -> Self {
+        self.secret_resolver = resolver;
+        self
     }
 
     fn ensure_persistent_agent(&mut self) -> Option<(u16, String)> {
@@ -467,6 +480,16 @@ impl WslRuntime {
             && policy.network.upstream_proxy.is_none()
     }
 
+    /// Returns deduplicated, sorted lowercase egress hostnames observed by the
+    /// sandbox's host-side `mabox-proxy` instance, when active.
+    #[must_use]
+    pub fn observed_egress_hosts(&self, id: &SandboxId) -> Vec<String> {
+        self.sandboxes
+            .get(id)
+            .and_then(|record| record.proxy_handle.as_ref())
+            .map_or_else(Vec::new, ProxyServerHandle::observed_egress_hosts)
+    }
+
     /// Hot-reloads the running WSL sandbox's host-side `mabox-proxy` policy.
     ///
     /// # Errors
@@ -491,13 +514,14 @@ impl WslRuntime {
                 id.as_str()
             )));
         };
+        let tenant = record.policy.labels.get("mabox.tenant").map(String::as_str);
         crate::egress_proxy::hot_reload_proxy_handle(
             id,
             handle,
             network,
             drain_active,
             |secret_ref, label| {
-                self.resolve_secret_value(secret_ref, label)
+                self.resolve_secret_value(secret_ref, label, tenant)
                     .map_err(|e| e.to_string())
             },
         )
@@ -508,33 +532,16 @@ impl WslRuntime {
         &self,
         secret_ref: &str,
         name: &str,
+        tenant: Option<&str>,
     ) -> Result<String, WslRuntimeError> {
-        if let Some(override_val) = self
-            .config
-            .secret_overrides
-            .get(secret_ref)
-            .or_else(|| self.config.secret_overrides.get(name))
-        {
-            return Ok(override_val.clone());
-        }
-        if let Some(env_name) = secret_ref.strip_prefix("env://") {
-            return env::var(env_name).map_err(|_| {
-                WslRuntimeError::Policy(format!(
-                    "secret {name:?} references missing environment variable {env_name:?}"
-                ))
-            });
-        }
-        if let Some(file_path) = secret_ref.strip_prefix("file://") {
-            let content = fs::read_to_string(file_path).map_err(|error| {
-                WslRuntimeError::Policy(format!(
-                    "secret {name:?} could not read {file_path:?}: {error}"
-                ))
-            })?;
-            return Ok(content.trim_end_matches(['\r', '\n']).to_owned());
-        }
-        Err(WslRuntimeError::Policy(format!(
-            "secret {name:?} uses unsupported local ref {secret_ref:?}; use env://VAR or file:///path"
-        )))
+        crate::egress_proxy::resolve_proxy_secret(
+            &self.secret_resolver,
+            &self.config.secret_overrides,
+            secret_ref,
+            name,
+            tenant,
+        )
+        .map_err(WslRuntimeError::Policy)
     }
 
     fn start_proxy(
@@ -549,13 +556,14 @@ impl WslRuntime {
             return Ok((None, BTreeMap::new()));
         }
 
+        let tenant = normalized.labels.get("mabox.tenant").map(String::as_str);
         let (proxy_policy, mut proxy_env) = crate::egress_proxy::build_egress_proxy_policy(
             id,
             &normalized,
             None,
             BTreeMap::new(),
             |secret_ref, label| {
-                self.resolve_secret_value(secret_ref, label)
+                self.resolve_secret_value(secret_ref, label, tenant)
                     .map_err(|e| e.to_string())
             },
         )

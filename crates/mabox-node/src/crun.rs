@@ -1866,6 +1866,7 @@ pub struct CrunRuntime {
     erofs_fscache_caps: ErofsFscacheCapabilities,
     erofs_mounts: Arc<SharedErofsMountManager>,
     sandboxes: Arc<Mutex<HashMap<String, CrunSandboxEntry>>>,
+    secret_resolver: crate::secret_resolver::SecretResolver,
 }
 
 impl CrunRuntime {
@@ -1927,7 +1928,19 @@ impl CrunRuntime {
             erofs_fscache_caps,
             erofs_mounts,
             sandboxes: Arc::new(Mutex::new(HashMap::new())),
+            secret_resolver: crate::secret_resolver::SecretResolver::from_env(),
         })
+    }
+
+    /// Overrides the host-side [`crate::SecretResolver`] used for `mabox-proxy`
+    /// secret resolution (`vault://`, `gcp://`, `aws-sm://`, `env://`, `file://`).
+    #[must_use]
+    pub fn with_secret_resolver(
+        mut self,
+        resolver: crate::secret_resolver::SecretResolver,
+    ) -> Self {
+        self.secret_resolver = resolver;
+        self
     }
 
     /// Returns the probed kernel `EROFS over fscache (ondemand)` capabilities.
@@ -2191,6 +2204,26 @@ impl CrunRuntime {
         version: u64,
         spec: &TemplateSpec,
     ) -> Result<TemplateBuildOutcome, CrunRuntimeError> {
+        self.build_template_with_parent(tenant, template_id, version, spec, None)
+    }
+
+    /// Builds a dynamic `crun` template from an OCI image, CAS archive, local
+    /// rootfs directory, or by CoW-forking a `Ready` parent template (`parent`,
+    /// Issue #123).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrunRuntimeError`] on OCI pull/unpack, parent CoW-fork, build
+    /// step, or CAS error.
+    #[allow(clippy::too_many_lines)]
+    pub fn build_template_with_parent(
+        &mut self,
+        tenant: &str,
+        template_id: &str,
+        version: u64,
+        spec: &TemplateSpec,
+        parent: Option<&mabox_control::ResolvedParentTemplate>,
+    ) -> Result<TemplateBuildOutcome, CrunRuntimeError> {
         let mut logs = Vec::new();
         let tmpl_dir = self
             .config
@@ -2202,7 +2235,40 @@ impl CrunRuntime {
 
         let mut resolved_oci_digest = None;
         let mut oci_metadata = TemplateOciMetadata::default();
-        let rootfs_dir = if template_builder::is_oci_base_image(&spec.base_image) {
+        let rootfs_dir = if let Some(parent) = parent {
+            let protected = template_builder::protect_parent_template_artifacts(
+                &self.config.storage,
+                parent,
+                None,
+            );
+            resolved_oci_digest.clone_from(&parent.resolved_oci_digest);
+            oci_metadata = parent.oci_metadata.clone();
+            let dst = tmpl_dir.join("rootfs");
+            if let Some(digest_hex) = parent.rootfs_digest.as_deref() {
+                let cas_ref = format!("cas://{digest_hex}");
+                let resolved =
+                    self.resolve_and_materialize_oci_source(&cas_ref, &SandboxPolicy::default())?;
+                clone_tree_cow(&resolved.rootfs_dir, &dst)?;
+                logs.push(format!(
+                    "crun incremental CoW fork from parent template {} v{} ({cas_ref}, protected {} CAS digests)",
+                    parent.template_id,
+                    parent.version,
+                    protected.len()
+                ));
+            } else if Path::new(&spec.base_image).is_dir() {
+                clone_tree_cow(Path::new(&spec.base_image), &dst)?;
+                logs.push(format!(
+                    "crun incremental CoW fork from parent template {} local dir {}",
+                    parent.template_id, spec.base_image
+                ));
+            } else {
+                return Err(CrunRuntimeError::Config(format!(
+                    "parent template {} has no resolvable CAS rootfs_digest for crun incremental build",
+                    parent.template_id
+                )));
+            }
+            dst
+        } else if template_builder::is_oci_base_image(&spec.base_image) {
             let blob_cache = self.config.work_dir.join("oci-blobs");
             let built = template_builder::prepare_oci_rootfs_blocking(
                 spec,
@@ -2220,6 +2286,13 @@ impl CrunRuntime {
                 built.unpack_report.files_extracted
             ));
             built.rootfs_dir
+        } else if parse_cas_ref(&spec.base_image).is_some() {
+            let resolved = self
+                .resolve_and_materialize_oci_source(&spec.base_image, &SandboxPolicy::default())?;
+            let dst = tmpl_dir.join("rootfs");
+            clone_tree_cow(&resolved.rootfs_dir, &dst)?;
+            oci_metadata = resolved.oci_metadata;
+            dst
         } else {
             let src = PathBuf::from(&spec.base_image);
             let dst = tmpl_dir.join("rootfs");
@@ -2336,8 +2409,12 @@ impl CrunRuntime {
                 }
             };
 
-        let base_key = resolved_oci_digest.as_deref().unwrap_or(&spec.base_image);
-        let cache_key = template_builder::compute_template_cache_key(base_key, &spec.steps);
+        let cache_key = if let Some(parent) = parent {
+            template_builder::compute_incremental_template_cache_key(parent, &spec.steps)
+        } else {
+            let base_key = resolved_oci_digest.as_deref().unwrap_or(&spec.base_image);
+            template_builder::compute_template_cache_key(base_key, &spec.steps)
+        };
         logs.push(format!(
             "packed crun OCI template rootfs tar into CAS ({rootfs_digest}, {} bytes)",
             blob_ref.bytes
@@ -2713,32 +2790,34 @@ impl CrunRuntime {
         &self,
         secret_ref: &str,
         env_name: &str,
+        tenant: Option<&str>,
     ) -> Result<String, CrunRuntimeError> {
-        if let Some(val) = self.config.secret_overrides.get(secret_ref) {
-            return Ok(val.clone());
-        }
-        if let Some(var) = secret_ref.strip_prefix("env://") {
-            return env::var(var).map_err(|_| {
-                CrunRuntimeError::Config(format!(
-                    "secret {env_name} references env://{var}, which is not set on host"
-                ))
-            });
-        }
-        if let Some(path) = secret_ref.strip_prefix("file://") {
-            let raw = fs::read_to_string(path).map_err(|err| {
-                CrunRuntimeError::Config(format!(
-                    "secret {env_name} failed to read file://{path}: {err}"
-                ))
-            })?;
-            return Ok(raw.trim_end_matches(['\r', '\n']).to_owned());
-        }
-        Err(CrunRuntimeError::Config(format!(
-            "secret {env_name} uses unresolved secret_ref {secret_ref:?} (provide secret_overrides, env://, or file://)"
-        )))
+        crate::egress_proxy::resolve_proxy_secret(
+            &self.secret_resolver,
+            &self.config.secret_overrides,
+            secret_ref,
+            env_name,
+            tenant,
+        )
+        .map_err(CrunRuntimeError::Config)
     }
 
     fn policy_uses_builtin_proxy(policy: &SandboxPolicy) -> bool {
         crate::egress_proxy::policy_uses_builtin_proxy(policy)
+    }
+
+    /// Returns deduplicated, sorted lowercase egress hostnames observed by the
+    /// sandbox's host-side `mabox-proxy` instance, when active.
+    #[must_use]
+    pub fn observed_egress_hosts(&self, id: &SandboxId) -> Vec<String> {
+        let guard = self
+            .sandboxes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard
+            .get(id.as_str())
+            .and_then(|record| record.proxy_handle.as_ref())
+            .map_or_else(Vec::new, ProxyServerHandle::observed_egress_hosts)
     }
 
     /// Hot-reloads the running `crun` sandbox's host-side `mabox-proxy` policy.
@@ -2769,13 +2848,14 @@ impl CrunRuntime {
                 id.as_str()
             )));
         };
+        let tenant = self.config.trusted_tenant_scope.as_deref();
         crate::egress_proxy::hot_reload_proxy_handle(
             id,
             handle,
             network,
             drain_active,
             |secret_ref, label| {
-                self.resolve_secret_value(secret_ref, label)
+                self.resolve_secret_value(secret_ref, label, tenant)
                     .map_err(|e| e.to_string())
             },
         )
@@ -2796,13 +2876,18 @@ impl CrunRuntime {
             return Ok(StartedCrunProxy::default());
         }
 
+        let tenant = normalized
+            .labels
+            .get("mabox.tenant")
+            .or(self.config.trusted_tenant_scope.as_ref())
+            .map(String::as_str);
         let (proxy_policy, mut proxy_env) = crate::egress_proxy::build_egress_proxy_policy(
             id,
             &normalized,
             self.config.proxy_extra_upstream_ca_pem.clone(),
             self.config.proxy_dns_overrides.clone(),
             |secret_ref, label| {
-                self.resolve_secret_value(secret_ref, label)
+                self.resolve_secret_value(secret_ref, label, tenant)
                     .map_err(|e| e.to_string())
             },
         )
@@ -4717,6 +4802,8 @@ mod tests {
         // 3) CrunRuntime::build_template packs OCI layout into CAS tar and launches via cas://.
         let tmpl_spec = TemplateSpec {
             base_image: oci_ref,
+            base_template_id: None,
+            isolation_class: None,
             steps: vec![TemplateBuildStep::Env {
                 vars: BTreeMap::from([("CI_TEMPLATE".to_owned(), "1".to_owned())]),
             }],

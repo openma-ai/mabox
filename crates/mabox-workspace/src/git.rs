@@ -11,14 +11,21 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::WorkspaceError;
 use crate::patch::{PatchSummary, is_path_hidden, validate_patch, validate_repo_relative_path};
+use crate::registry::{
+    acquire_file_lock, atomic_rename_replace, atomic_write_bytes, unique_sibling_tmp_path,
+};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+const STAGE_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+const STAGE_LOCK_STALE_AFTER: Duration = Duration::from_secs(30);
 
 /// Safe Git configuration flags prepended to EVERY host-side `git` invocation.
 const SAFE_GIT_ARGS: &[&str] = &[
@@ -290,18 +297,48 @@ pub fn has_ext4_superblock(path: &Path) -> bool {
 
 /// Clones a block disk image via O(1) single-file `CoW` reflink (`clonefile` / `FICLONE`).
 ///
+/// Clones into a unique sibling temporary path and atomically renames into
+/// `dst` so readers never observe a missing or partially replaced destination.
+/// Retries briefly on transient `NotFound` in case a concurrent `base.ext4`
+/// refresh is mid-rename.
+///
 /// # Errors
 ///
 /// Returns an I/O error if the filesystem does not support single-file reflinks
 /// or the clone fails.
 pub fn clone_disk_image_cow(src: &Path, dst: &Path) -> Result<(), WorkspaceError> {
-    if let Some(parent) = dst.parent() {
+    if let Some(parent) = dst.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)?;
     }
-    if dst.exists() {
-        let _ = fs::remove_file(dst);
+    let tmp = unique_sibling_tmp_path(dst);
+    let mut last_err = None;
+    for attempt in 0..5u32 {
+        match reflink_copy::reflink(src, &tmp) {
+            Ok(()) => {
+                last_err = None;
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound && attempt < 4 => {
+                let _ = fs::remove_file(&tmp);
+                last_err = Some(err);
+                std::thread::sleep(Duration::from_millis(10 * u64::from(attempt + 1)));
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(err.into());
+            }
+        }
     }
-    reflink_copy::reflink(src, dst)?;
+    if let Some(err) = last_err {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    if let Err(err) = atomic_rename_replace(&tmp, dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -1380,34 +1417,52 @@ impl StageStore {
         self.root.join("manifest.json")
     }
 
+    fn manifest_lock_path(&self) -> PathBuf {
+        self.root.join("manifest.lock")
+    }
+
     fn blobs_dir(&self) -> PathBuf {
         self.root.join("blobs")
     }
 
     fn load_manifest(&self) -> Result<StageManifest, WorkspaceError> {
         let path = self.manifest_path();
-        if !path.exists() {
-            return Ok(StageManifest::default());
-        }
-        let raw = fs::read_to_string(&path)?;
+        let raw = match fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(StageManifest::default());
+            }
+            Err(err) => return Err(WorkspaceError::Io(err)),
+        };
         serde_json::from_str(&raw)
             .map_err(|e| WorkspaceError::Registry(format!("corrupt stage manifest: {e}")))
     }
 
     fn save_manifest(&self, manifest: &StageManifest) -> Result<(), WorkspaceError> {
-        fs::create_dir_all(&self.root)?;
         let encoded = serde_json::to_vec_pretty(manifest)
             .map_err(|e| WorkspaceError::Registry(format!("encode stage manifest: {e}")))?;
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = self
-            .root
-            .join(format!("manifest.json.tmp.{}.{seq}", std::process::id()));
-        fs::write(&tmp, encoded)?;
-        if let Err(err) = fs::rename(&tmp, self.manifest_path()) {
-            let _ = fs::remove_file(&tmp);
-            return Err(err.into());
-        }
-        Ok(())
+        atomic_write_bytes(&self.manifest_path(), &encoded)
+    }
+
+    fn update_manifest_locked<T, F>(&self, f: F) -> Result<T, WorkspaceError>
+    where
+        F: FnOnce(&mut StageManifest) -> Result<T, WorkspaceError>,
+    {
+        let _lock = acquire_file_lock(
+            &self.manifest_lock_path(),
+            STAGE_LOCK_WAIT_TIMEOUT,
+            STAGE_LOCK_STALE_AFTER,
+            |p| {
+                WorkspaceError::Registry(format!(
+                    "timed out waiting for stage manifest lock {}",
+                    p.display()
+                ))
+            },
+        )?;
+        let mut manifest = self.load_manifest()?;
+        let out = f(&mut manifest)?;
+        self.save_manifest(&manifest)?;
+        Ok(out)
     }
 
     /// Returns all currently staged entries (exact POSIX repo-relative paths).
@@ -1447,29 +1502,21 @@ impl StageStore {
         hasher.update(bytes);
         let digest = hex_encode(&hasher.finalize());
 
-        fs::create_dir_all(self.blobs_dir())?;
         let blob_path = self.blobs_dir().join(&digest);
         if !blob_path.exists() {
-            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp = self
-                .blobs_dir()
-                .join(format!("{digest}.tmp.{}.{seq}", std::process::id()));
-            fs::write(&tmp, bytes)?;
-            if let Err(err) = fs::rename(&tmp, &blob_path) {
-                let _ = fs::remove_file(&tmp);
-                return Err(err.into());
-            }
+            atomic_write_bytes(&blob_path, bytes)?;
         }
 
-        let mut manifest = self.load_manifest()?;
-        manifest.entries.insert(
-            normalized,
-            StagedEntry::Write {
-                blob_sha256: digest,
-                bytes: bytes.len(),
-            },
-        );
-        self.save_manifest(&manifest)
+        self.update_manifest_locked(|manifest| {
+            manifest.entries.insert(
+                normalized,
+                StagedEntry::Write {
+                    blob_sha256: digest,
+                    bytes: bytes.len(),
+                },
+            );
+            Ok(())
+        })
     }
 
     /// Stages a file deletion at `rel_path`.
@@ -1488,15 +1535,16 @@ impl StageStore {
     ) -> Result<(), WorkspaceError> {
         let normalized = normalize_rel_path(rel_path);
         validate_repo_relative_path(&normalized, hide_paths)?;
-
-        let mut manifest = self.load_manifest()?;
         let exists_in_lower = frozen_lowerdir.is_none_or(|dir| dir.join(&normalized).exists());
-        if exists_in_lower {
-            manifest.entries.insert(normalized, StagedEntry::Delete);
-        } else {
-            manifest.entries.remove(&normalized);
-        }
-        self.save_manifest(&manifest)
+
+        self.update_manifest_locked(|manifest| {
+            if exists_in_lower {
+                manifest.entries.insert(normalized, StagedEntry::Delete);
+            } else {
+                manifest.entries.remove(&normalized);
+            }
+            Ok(())
+        })
     }
 
     /// Reads `rel_path` through the overlay (`StageStore` on top of
@@ -1600,10 +1648,25 @@ impl StageStore {
     ///
     /// Returns an I/O error if cleanup fails.
     pub fn clear(&self) -> Result<(), WorkspaceError> {
-        if self.root.exists() {
-            fs::remove_dir_all(&self.root)?;
+        if !self.root.exists() {
+            return Ok(());
         }
-        Ok(())
+        let _lock = acquire_file_lock(
+            &self.manifest_lock_path(),
+            STAGE_LOCK_WAIT_TIMEOUT,
+            STAGE_LOCK_STALE_AFTER,
+            |p| {
+                WorkspaceError::Registry(format!(
+                    "timed out waiting for stage manifest lock {}",
+                    p.display()
+                ))
+            },
+        )?;
+        match fs::remove_dir_all(&self.root) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(WorkspaceError::Io(err)),
+        }
     }
 }
 
@@ -1881,6 +1944,132 @@ mod tests {
             resolve_ref_optional(&base, "refs/heads/evil-branch")
                 .unwrap()
                 .is_none()
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn concurrent_stage_store_writes_and_deletes_preserve_all_entries() {
+        use std::sync::{Arc, Barrier};
+
+        let base =
+            std::env::temp_dir().join(format!("mabox-ws-stage-concurrent-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let stage_root = base.join("stage");
+        let lower = base.join("lower");
+        fs::create_dir_all(&lower).expect("mkdir lower");
+        for i in 0..4 {
+            fs::write(lower.join(format!("del-{i}.txt")), b"old").expect("seed lower");
+        }
+
+        let writers = 10;
+        let files_per_writer = 8;
+        let barrier = Arc::new(Barrier::new(writers + 4));
+        let mut handles = Vec::new();
+
+        for w in 0..writers {
+            let root = stage_root.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let store = StageStore::new(root);
+                b.wait();
+                for f in 0..files_per_writer {
+                    let path = format!("dir-{w}/file-{f}.txt");
+                    let body = format!("payload-{w}-{f}");
+                    store
+                        .write_file(&path, body.as_bytes(), &[])
+                        .expect("concurrent StageStore::write_file");
+                }
+            }));
+        }
+
+        for d in 0..4 {
+            let root = stage_root.clone();
+            let lower_dir = lower.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let store = StageStore::new(root);
+                b.wait();
+                store
+                    .delete_file(Some(&lower_dir), &format!("del-{d}.txt"), &[])
+                    .expect("concurrent StageStore::delete_file");
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("join thread");
+        }
+
+        let store = StageStore::new(stage_root.clone());
+        let entries = store.entries().expect("load manifest");
+        assert_eq!(
+            entries.len(),
+            writers * files_per_writer + 4,
+            "zero lost manifest entries under concurrent writes and deletes"
+        );
+        for w in 0..writers {
+            for f in 0..files_per_writer {
+                let path = format!("dir-{w}/file-{f}.txt");
+                let expected = format!("payload-{w}-{f}");
+                let actual = store
+                    .read_file(&lower, &path, &[])
+                    .expect("read staged file");
+                assert_eq!(actual, expected.as_bytes());
+            }
+        }
+        for d in 0..4 {
+            assert_eq!(
+                entries.get(&format!("del-{d}.txt")),
+                Some(&StagedEntry::Delete)
+            );
+        }
+        assert!(
+            !stage_root.join("manifest.lock").exists(),
+            "manifest.lock must be cleaned up"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn clone_disk_image_cow_preserves_existing_dst_on_error_and_cleans_temp() {
+        let base =
+            std::env::temp_dir().join(format!("mabox-ws-clone-cow-atomic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("mkdir");
+
+        let existing_dst = base.join("disk.ext4");
+        fs::write(&existing_dst, b"original-disk-contents").expect("seed dst");
+
+        // Cloning from missing source must fail cleanly WITHOUT deleting existing_dst or leaking tmp.
+        let missing_src = base.join("missing.ext4");
+        let err =
+            clone_disk_image_cow(&missing_src, &existing_dst).expect_err("missing src must error");
+        assert!(matches!(err, WorkspaceError::Io(_)));
+        assert_eq!(
+            fs::read(&existing_dst).expect("dst preserved"),
+            b"original-disk-contents"
+        );
+
+        if supports_file_reflink(&base) {
+            let new_src = base.join("new-base.ext4");
+            fs::write(&new_src, b"replacement-disk-contents").expect("write src");
+            clone_disk_image_cow(&new_src, &existing_dst).expect("atomic reflink replace");
+            assert_eq!(
+                fs::read(&existing_dst).expect("dst replaced"),
+                b"replacement-disk-contents"
+            );
+        }
+
+        let leftovers: Vec<_> = fs::read_dir(&base)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no leftover temp files after clone_disk_image_cow: {leftovers:?}"
         );
 
         let _ = fs::remove_dir_all(&base);

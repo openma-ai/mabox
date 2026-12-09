@@ -50,22 +50,67 @@ export class ExecError extends Error {
   }
 }
 
+export type AttestationKind = "exec" | "checkpoint";
+
+export interface ExecutionAttestationPayload {
+  schema_version: number;
+  kind: AttestationKind;
+  tenant: string;
+  sandbox_id: string;
+  node_id: string;
+  isolation_class: string;
+  template_digest: string | null;
+  harness_digest: string | null;
+  input_checkpoint_id: string | null;
+  output_checkpoint_id: string | null;
+  command_digest: string | null;
+  exit_code: number | null;
+  oom_killed: boolean;
+  egress_hosts_observed: string[];
+  started_at_unix_ms: number;
+  finished_at_unix_ms: number;
+}
+
+export interface SignedExecutionAttestation {
+  key_id: string;
+  algorithm: string;
+  payload: ExecutionAttestationPayload;
+  payload_sha256: string;
+  signature_base64: string;
+}
+
+export interface AttestationPublicKey {
+  key_id: string;
+  algorithm: string;
+  public_key_base64: string;
+  node_id: string;
+  created_at_unix_ms: number;
+  expires_at_unix_ms?: number | null;
+}
+
+export interface AttestationKeySet {
+  keys: AttestationPublicKey[];
+}
+
 export class ExecResult {
   readonly operationId: string;
   readonly stdout: Uint8Array;
   readonly stderr: Uint8Array;
   readonly exitCode: number;
+  readonly attestation?: SignedExecutionAttestation | null;
 
   constructor(params: {
     operationId: string;
     stdout: Uint8Array;
     stderr: Uint8Array;
     exitCode: number;
+    attestation?: SignedExecutionAttestation | null;
   }) {
     this.operationId = params.operationId;
     this.stdout = params.stdout;
     this.stderr = params.stderr;
     this.exitCode = params.exitCode;
+    this.attestation = params.attestation;
   }
 
   get ok(): boolean {

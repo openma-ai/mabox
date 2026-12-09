@@ -463,6 +463,7 @@ impl ControlTransport for HttpControlTransport {
             cuda_checkpoint_available: request.cuda_checkpoint_available,
             trusted_tenant_scope: request.trusted_tenant_scope,
             host_zram: request.host_zram,
+            attestation_public_key: request.attestation_public_key,
         };
         let mut guard = self.poll_client.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || {
@@ -2111,6 +2112,7 @@ fn serve_control(
         private_mesh: None,
         vfs_manager: host_vfs_manager,
         peer_client_config: Some(peer_client_config),
+        attestation_signer: None,
     };
 
     install_shutdown_signal_handler();
@@ -2550,6 +2552,8 @@ struct NodePollRequest {
     trusted_tenant_scope: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     host_zram: Option<HostZramStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attestation_public_key: Option<mabox_control::AttestationPublicKey>,
 }
 
 #[derive(Serialize)]
@@ -4495,6 +4499,8 @@ fn build_template_cli() -> Result<(), Box<dyn std::error::Error>> {
 
     let spec = mabox_control::TemplateSpec {
         base_image,
+        base_template_id: None,
+        isolation_class: None,
         steps,
         vcpu_count: vcpu,
         memory_mib,
@@ -4955,6 +4961,7 @@ MemAvailable:   12000000 kB
             cuda_checkpoint_available: false,
             trusted_tenant_scope: None,
             host_zram: None,
+            attestation_public_key: None,
         };
         let short_json = serde_json::to_value(&short_poll).expect("short poll JSON");
         assert!(short_json.get("wait_ms").is_none());
@@ -5295,6 +5302,7 @@ MemAvailable:   12000000 kB
             cuda_checkpoint_available: false,
             trusted_tenant_scope: None,
             host_zram: None,
+            attestation_public_key: None,
         };
         let encoded = serde_json::to_value(&req).expect("serialize poll");
         assert_eq!(encoded["supports_direct_exec"], true);

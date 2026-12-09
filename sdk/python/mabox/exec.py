@@ -60,12 +60,13 @@ class ExecSignalResult:
 
 @dataclass(frozen=True)
 class ExecResult:
-    """Completed guest command output and exit code."""
+    """Completed guest command output, exit code, and optional signed attestation."""
 
     operation_id: str
     stdout: bytes
     stderr: bytes
     exit_code: int
+    attestation: Optional[Dict[str, Any]] = None
 
     @property
     def ok(self) -> bool:

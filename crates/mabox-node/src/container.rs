@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use mabox_control::{
     GoldenSnapshotRef, MountKind, MountSpec, MountWriteMode, NetworkAction, NetworkPolicy,
-    ProfileCatalog, SandboxPolicy, TemplateOciMetadata, TemplateSpec,
+    ProfileCatalog, SandboxPolicy, TemplateSpec,
 };
 use mabox_core::{SandboxId, SandboxSpec};
 use mabox_proxy::{
@@ -439,6 +439,7 @@ pub struct ContainerRuntime {
     last_telemetry: HashMap<SandboxId, SandboxTelemetrySnapshot>,
     used_vcpus: u32,
     used_memory_mib: u64,
+    secret_resolver: crate::secret_resolver::SecretResolver,
 }
 
 struct StagedShadowMount {
@@ -458,7 +459,19 @@ impl ContainerRuntime {
             last_telemetry: HashMap::new(),
             used_vcpus: 0,
             used_memory_mib: 0,
+            secret_resolver: crate::secret_resolver::SecretResolver::from_env(),
         }
+    }
+
+    /// Overrides the host-side [`crate::SecretResolver`] used for `mabox-proxy`
+    /// secret resolution (`vault://`, `gcp://`, `aws-sm://`, `env://`, `file://`).
+    #[must_use]
+    pub fn with_secret_resolver(
+        mut self,
+        resolver: crate::secret_resolver::SecretResolver,
+    ) -> Self {
+        self.secret_resolver = resolver;
+        self
     }
 
     /// Returns the active runtime configuration.
@@ -628,64 +641,20 @@ impl ContainerRuntime {
         self.used_memory_mib = self.used_memory_mib.saturating_sub(u64::from(memory_mib));
     }
 
-    fn resolve_secret_ref(&self, secret_ref: &str) -> Result<String, ContainerRuntimeError> {
-        if let Some(value) = self.config.secret_overrides.get(secret_ref) {
-            if value.is_empty() {
-                return Err(ContainerRuntimeError::Policy(format!(
-                    "secret override for {secret_ref} must not be empty"
-                )));
-            }
-            return Ok(value.clone());
-        }
-        if let Some(var_name) = secret_ref.strip_prefix("env://") {
-            if var_name.is_empty()
-                || var_name
-                    .bytes()
-                    .any(|byte| byte == b'=' || byte == 0 || byte.is_ascii_control())
-            {
-                return Err(ContainerRuntimeError::Policy(format!(
-                    "invalid env secret_ref: {secret_ref}"
-                )));
-            }
-            let value = env::var(var_name).map_err(|_| {
-                ContainerRuntimeError::Policy(format!(
-                    "required secret environment variable {var_name} is not set on host"
-                ))
-            })?;
-            if value.is_empty() {
-                return Err(ContainerRuntimeError::Policy(format!(
-                    "required secret environment variable {var_name} is empty on host"
-                )));
-            }
-            return Ok(value);
-        }
-        if let Some(raw_path) = secret_ref.strip_prefix("file://") {
-            let path = Path::new(raw_path);
-            if !path.is_absolute()
-                || path
-                    .components()
-                    .any(|component| matches!(component, Component::ParentDir))
-            {
-                return Err(ContainerRuntimeError::Policy(format!(
-                    "file secret_ref must be a clean absolute path: {secret_ref}"
-                )));
-            }
-            let raw = fs::read_to_string(path).map_err(|error| {
-                ContainerRuntimeError::Policy(format!(
-                    "failed to read secret file {raw_path}: {error}"
-                ))
-            })?;
-            let trimmed = raw.trim_end_matches(['\r', '\n']);
-            if trimmed.is_empty() {
-                return Err(ContainerRuntimeError::Policy(format!(
-                    "secret file {raw_path} is empty"
-                )));
-            }
-            return Ok(trimmed.to_owned());
-        }
-        Err(ContainerRuntimeError::Policy(format!(
-            "unsupported secret_ref scheme: {secret_ref} (expected env:// or file://)"
-        )))
+    fn resolve_secret_ref(
+        &self,
+        secret_ref: &str,
+        alias: &str,
+        tenant: Option<&str>,
+    ) -> Result<String, ContainerRuntimeError> {
+        crate::egress_proxy::resolve_proxy_secret(
+            &self.secret_resolver,
+            &self.config.secret_overrides,
+            secret_ref,
+            alias,
+            tenant,
+        )
+        .map_err(ContainerRuntimeError::Policy)
     }
 
     fn policy_uses_builtin_proxy(policy: &SandboxPolicy) -> bool {
@@ -699,6 +668,16 @@ impl ContainerRuntime {
             && policy.network.rules.is_empty()
             && policy.secrets.is_empty()
             && policy.network.upstream_proxy.is_none()
+    }
+
+    /// Returns deduplicated, sorted lowercase egress hostnames observed by the
+    /// sandbox's host-side `mabox-proxy` instance, when active.
+    #[must_use]
+    pub fn observed_egress_hosts(&self, id: &SandboxId) -> Vec<String> {
+        self.sandboxes
+            .get(id)
+            .and_then(|record| record.proxy.as_ref())
+            .map_or_else(Vec::new, ProxyServerHandle::observed_egress_hosts)
     }
 
     /// Hot-reloads the running container's host-side `mabox-proxy` policy
@@ -726,13 +705,14 @@ impl ContainerRuntime {
                 id.as_str()
             )));
         };
+        let tenant = record.policy.labels.get("mabox.tenant").map(String::as_str);
         crate::egress_proxy::hot_reload_proxy_handle(
             id,
             handle,
             network,
             drain_active,
-            |secret_ref, _label| {
-                self.resolve_secret_ref(secret_ref)
+            |secret_ref, label| {
+                self.resolve_secret_ref(secret_ref, label, tenant)
                     .map_err(|e| e.to_string())
             },
         )
@@ -750,13 +730,14 @@ impl ContainerRuntime {
             return Ok((None, None, BTreeMap::new()));
         }
 
+        let tenant = policy.labels.get("mabox.tenant").map(String::as_str);
         let (proxy_policy, mut proxy_env) = crate::egress_proxy::build_egress_proxy_policy(
             id,
             policy,
             self.config.proxy_extra_upstream_ca_pem.clone(),
             self.config.proxy_dns_overrides.clone(),
-            |secret_ref, _label| {
-                self.resolve_secret_ref(secret_ref)
+            |secret_ref, label| {
+                self.resolve_secret_ref(secret_ref, label, tenant)
                     .map_err(|e| e.to_string())
             },
         )
@@ -1036,9 +1017,29 @@ impl ContainerRuntime {
         version: u64,
         spec: &TemplateSpec,
     ) -> Result<TemplateBuildOutcome, ContainerRuntimeError> {
+        self.build_template_with_parent(tenant, template_id, version, spec, None)
+    }
+
+    /// Builds a container template from `spec.base_image` or incrementally from
+    /// a `Ready` parent template's committed container checkpoint (`parent`,
+    /// Issue #123).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContainerRuntimeError`] if container start/fork, step
+    /// execution, snapshot commit, or cleanup fails.
+    pub fn build_template_with_parent(
+        &mut self,
+        tenant: &str,
+        template_id: &str,
+        version: u64,
+        spec: &TemplateSpec,
+        parent: Option<&mabox_control::ResolvedParentTemplate>,
+    ) -> Result<TemplateBuildOutcome, ContainerRuntimeError> {
         let mut logs = vec![format!(
-            "container builder: base_image={} steps={}",
+            "container builder: base_image={} parent={} steps={}",
             spec.base_image,
+            parent.map_or("none", |p| p.template_id.as_str()),
             spec.steps.len()
         )];
         let safe_tenant = template_builder::sanitize_template_path_segment(tenant);
@@ -1056,10 +1057,19 @@ impl ContainerRuntime {
             lease_ttl: Some(Duration::from_secs(600)),
             renewal_window: Duration::from_secs(30),
         };
-        let build_policy = template_builder::build_isolated_build_policy(spec, None);
+        let mut build_policy = template_builder::build_isolated_build_policy(spec, None);
+        let mut oci_metadata = parent.map_or_default(|p| p.oci_metadata.clone());
+        if let Some(parent) = parent
+            && let Some(pg) = &parent.golden_snapshot
+        {
+            logs.push(format!(
+                "container incremental fork from parent template {} snapshot {}/{}",
+                parent.template_id, pg.source_sandbox, pg.checkpoint_id
+            ));
+            build_policy.template_snapshot = Some(pg.clone());
+        }
         self.launch_with_policy(&bake_id, &build_spec, &build_policy)?;
 
-        let mut oci_metadata = TemplateOciMetadata::default();
         let run_res: Result<GoldenSnapshotRef, ContainerRuntimeError> = (|| {
             let mut req_id = 1_u64;
             template_builder::run_build_steps_on_runtime(
@@ -1086,9 +1096,13 @@ impl ContainerRuntime {
         let golden = run_res?;
         destroy_res?;
 
-        let cache_key = template_builder::compute_template_cache_key(&spec.base_image, &spec.steps);
+        let cache_key = if let Some(parent) = parent {
+            template_builder::compute_incremental_template_cache_key(parent, &spec.steps)
+        } else {
+            template_builder::compute_template_cache_key(&spec.base_image, &spec.steps)
+        };
         Ok(TemplateBuildOutcome {
-            resolved_oci_digest: None,
+            resolved_oci_digest: parent.and_then(|p| p.resolved_oci_digest.clone()),
             rootfs_digest: None,
             golden_snapshot: Some(golden),
             init_path: None,

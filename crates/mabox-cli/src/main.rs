@@ -8,9 +8,12 @@
 mod acp_proxy;
 mod apple_routing;
 mod dev_server;
+mod git_cli;
 mod http_client;
 mod local_attach;
 mod worktree;
+mod wt_mcp;
+mod wt_tui;
 
 use std::collections::BTreeMap;
 use std::env;
@@ -212,7 +215,7 @@ impl CreateFlags {
 async fn main() -> ExitCode {
     mabox_node::install_default_crypto_provider();
     let raw_args: Vec<String> = env::args().skip(1).collect();
-    match dispatch_cli(&raw_args).await {
+    match Box::pin(dispatch_cli(&raw_args)).await {
         Ok(code) => code,
         Err(error) => {
             eprintln!("mabox: {error}");
@@ -325,7 +328,12 @@ async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
             cmd_service(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
         }
+        "promote" => {
+            cmd_promote(&mut globals, args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
         "worktree" | "wt" => worktree::cmd_worktree(&mut globals, args).await,
+        "git" => git_cli::cmd_git(&mut globals, args).await,
         "inspect" => {
             cmd_inspect(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
@@ -341,6 +349,7 @@ async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
             cmd_port_forward(&mut globals, args).await?;
             Ok(ExitCode::SUCCESS)
         }
+        "verify-attestation" => cmd_verify_attestation(&mut globals, args).await,
         other => Err(format!("unknown command {other:?}; run `mabox --help`")),
     }
 }
@@ -3425,6 +3434,7 @@ fn print_template_help() {
 
 USAGE
   mabox template build <ID> --from <OCI_IMAGE> [OPTIONS]
+  mabox template build <ID> --base-template <PARENT_ID> [OPTIONS]
   mabox template build [ID] --preset <rust|node|electron|python> [OPTIONS]
   mabox template ls [--tenant TENANT]
   mabox template inspect <ID>
@@ -3434,6 +3444,7 @@ USAGE
 
 BUILD OPTIONS
   --from IMAGE              OCI image (e.g. python:3.12-slim, ghcr.io/org/app:v1, oci-layout:///path)
+  --base-template ID        Incremental CoW fork from an existing Ready parent template in the same tenant
   --preset NAME             Built-in dev preset (`rust`, `node`, `electron`, `python`) with git + e2fsprogs + toolchain
   --alias NAME              Optional human-friendly alias
   --run CMD                 Run a shell step inside the isolated build VM (repeatable)
@@ -3546,6 +3557,7 @@ fn parse_template_build_args(
 ) -> Result<ParsedTemplateBuild, String> {
     let mut template_id: Option<String> = None;
     let mut base_image: Option<String> = None;
+    let mut base_template_id: Option<String> = None;
     let mut preset_name: Option<String> = None;
     let mut alias: Option<String> = None;
     let mut steps: Vec<TemplateBuildStep> = Vec::new();
@@ -3582,6 +3594,9 @@ fn parse_template_build_args(
             }
             "--from" | "--image" => {
                 base_image = Some(take_value(args, &mut i, "--from")?);
+            }
+            "--base-template" | "--base-template-id" => {
+                base_template_id = Some(take_value(args, &mut i, "--base-template")?);
             }
             "--preset" => {
                 preset_name = Some(take_value(args, &mut i, "--preset")?);
@@ -3741,13 +3756,19 @@ fn parse_template_build_args(
     }
 
     let template_id = template_id.ok_or_else(|| {
-        "usage: mabox template build <ID> --from <OCI_IMAGE> [OPTIONS] (or --preset rust|node|electron|python)"
+        "usage: mabox template build <ID> --from <OCI_IMAGE> [OPTIONS] (or --base-template <PARENT_ID> / --preset rust|node|electron|python)"
             .to_owned()
     })?;
-    let base_image = base_image.ok_or_else(|| {
-        "missing --from <OCI_IMAGE> (e.g. --from python:3.12-slim) or --preset <rust|node|electron|python>"
-            .to_owned()
-    })?;
+    let base_image = match (base_image, base_template_id.as_ref()) {
+        (Some(img), _) => img,
+        (None, Some(_)) => String::new(),
+        (None, None) => {
+            return Err(
+                "missing --from <OCI_IMAGE> (e.g. --from python:3.12-slim), --base-template <PARENT_ID>, or --preset <rust|node|electron|python>"
+                    .to_owned(),
+            );
+        }
+    };
 
     if !env_acc.is_empty() {
         steps.insert(0, TemplateBuildStep::Env { vars: env_acc });
@@ -3761,6 +3782,8 @@ fn parse_template_build_args(
 
     let spec = TemplateSpec {
         base_image,
+        base_template_id,
+        isolation_class: None,
         steps,
         vcpu_count: vcpu_count.unwrap_or(1),
         memory_mib: memory_mib.unwrap_or(512),
@@ -5478,14 +5501,203 @@ SANDBOX LIFECYCLE (IDENTICAL ON LOCAL & CLOUD)
   rollout           Orchestrate progressive rollouts with SLO gates & rollback (`rollout start|ls|status|promote|pause|resume|rollback`)
   profiles          List workload trimming profiles
   template          Build, list, inspect, and remove dynamic OCI templates (`template build|ls|inspect|rm`)
-  worktree | wt     Isolated Agent Worktrees (`wt init|fork|ls|exec|shell|preview|step|diff|merge|publish|rm`)
+  service | svc     Manage Serverless Services (`service deploy|ls|get|traffic|replicas|rm`)
+  promote           Promote a sandbox to a Serverless Service (`promote <SANDBOX> --service <NAME> [--mode isolate|service] [--canary <PCT>]`)
+  worktree | wt     Isolated Agent Worktrees (`wt init|fork|ls|exec|shell|preview|step|diff|merge|publish|rm|mcp|ui`)
+  git               AI-First Executable Forge & GitHub Shadow Companion (`git mirror|run|attach|deploy|status`)
   inspect           Print full JSON record for one sandbox
   cp                Copy files between host and <sandbox>:/path
   shell             Attach interactive PTY shell (apple-vz, firecracker, linux-ns, wsl, container)
   acp               Run local stdio ACP proxy bridged cleanly over 3-pipe WS/VSOCK into a sandbox
   stdio             Run protocol-agnostic 3-pipe stdio passthrough into a sandbox (stream-json, app-server, rpc, MCP, LSP)
-  port-forward | pf Forward local TCP ports into an air-gapped microVM over Virtio-VSOCK"
+  port-forward | pf Forward local TCP ports into an air-gapped microVM over Virtio-VSOCK
+  verify-attestation Verify a signed execution or checkpoint attestation offline (--keys-file) or online (--endpoint)"
     );
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct VerifyAttestationArgs {
+    file: String,
+    keys_file: Option<String>,
+    endpoint: Option<String>,
+    token: Option<String>,
+    json: bool,
+}
+
+fn parse_verify_attestation_args(
+    globals: &GlobalOpts,
+    args: &[String],
+) -> Result<Option<VerifyAttestationArgs>, String> {
+    let mut file: Option<String> = None;
+    let mut keys_file: Option<String> = None;
+    let mut endpoint: Option<String> = None;
+    let mut token = globals.token.clone();
+    let mut json = globals.json_output;
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "USAGE:\n  mabox verify-attestation --file <path> (--keys-file <path> | --endpoint <url>) [--token <token>] [--json]"
+                );
+                return Ok(None);
+            }
+            "--file" => {
+                file = Some(take_value(args, &mut idx, "--file")?);
+            }
+            "--keys-file" => {
+                keys_file = Some(take_value(args, &mut idx, "--keys-file")?);
+            }
+            "--endpoint" => {
+                endpoint = Some(take_value(args, &mut idx, "--endpoint")?);
+            }
+            "--token" => {
+                token = Some(take_value(args, &mut idx, "--token")?);
+            }
+            "--json" => {
+                json = true;
+                idx += 1;
+            }
+            other => {
+                return Err(format!(
+                    "unknown verify-attestation option {other:?}; expected --file, --keys-file, --endpoint, --token, or --json"
+                ));
+            }
+        }
+    }
+    let file =
+        file.ok_or_else(|| "verify-attestation requires --file <path> (receipt JSON)".to_owned())?;
+    if keys_file.is_some() && endpoint.is_some() {
+        return Err(
+            "verify-attestation accepts either --keys-file <path> OR --endpoint <url>, not both"
+                .to_owned(),
+        );
+    }
+    if keys_file.is_none() && endpoint.is_none() {
+        return Err(
+            "verify-attestation requires either --keys-file <path> (offline) or --endpoint <url> (online)"
+                .to_owned(),
+        );
+    }
+    Ok(Some(VerifyAttestationArgs {
+        file,
+        keys_file,
+        endpoint,
+        token,
+        json,
+    }))
+}
+
+fn parse_signed_attestation_bytes(
+    raw: &[u8],
+) -> Result<mabox_control::SignedExecutionAttestation, String> {
+    if let Ok(direct) = serde_json::from_slice::<mabox_control::SignedExecutionAttestation>(raw) {
+        return Ok(direct);
+    }
+    let val: Value = serde_json::from_slice(raw)
+        .map_err(|err| format!("failed to parse attestation JSON file: {err}"))?;
+    let candidate = val
+        .get("attestation")
+        .or_else(|| val.get("result").and_then(|r| r.get("attestation")))
+        .or_else(|| val.get("checkpoint").and_then(|c| c.get("attestation")))
+        .ok_or_else(|| {
+            "JSON file is neither a SignedExecutionAttestation nor an API response containing an `attestation` field"
+                .to_owned()
+        })?;
+    serde_json::from_value(candidate.clone())
+        .map_err(|err| format!("invalid `attestation` object in JSON file: {err}"))
+}
+
+fn parse_attestation_key_set_bytes(raw: &[u8]) -> Result<mabox_control::AttestationKeySet, String> {
+    let val: Value = serde_json::from_slice(raw)
+        .map_err(|err| format!("failed to parse keys JSON file: {err}"))?;
+    if val.get("keys").is_some() {
+        serde_json::from_value(val).map_err(|err| format!("invalid AttestationKeySet JSON: {err}"))
+    } else if val.get("public_key_base64").is_some() {
+        let single: mabox_control::AttestationPublicKey = serde_json::from_value(val)
+            .map_err(|err| format!("invalid AttestationPublicKey JSON: {err}"))?;
+        let mut set = mabox_control::AttestationKeySet::default();
+        set.upsert(single);
+        Ok(set)
+    } else {
+        Err("keys JSON file must contain either `keys` (AttestationKeySet) or a single AttestationPublicKey object".to_owned())
+    }
+}
+
+async fn cmd_verify_attestation(
+    globals: &mut GlobalOpts,
+    args: &[String],
+) -> Result<ExitCode, String> {
+    let Some(parsed) = parse_verify_attestation_args(globals, args)? else {
+        return Ok(ExitCode::SUCCESS);
+    };
+    let receipt_raw = std::fs::read(&parsed.file)
+        .map_err(|err| format!("failed to read attestation file {:?}: {err}", parsed.file))?;
+    let signed = parse_signed_attestation_bytes(&receipt_raw)?;
+
+    let key_set = if let Some(keys_path) = &parsed.keys_file {
+        let keys_raw = std::fs::read(keys_path)
+            .map_err(|err| format!("failed to read keys file {keys_path:?}: {err}"))?;
+        parse_attestation_key_set_bytes(&keys_raw)?
+    } else if let Some(endpoint) = &parsed.endpoint {
+        let client =
+            ApiClient::new(endpoint, parsed.token.clone()).map_err(|err| err.to_string())?;
+        client
+            .get_json::<mabox_control::AttestationKeySet>("/v1/attestations/public-keys")
+            .await
+            .map_err(|err| {
+                format!("failed to fetch attestation public keys from {endpoint}: {err}")
+            })?
+    } else {
+        return Err("either --keys-file or --endpoint is required".to_owned());
+    };
+
+    match mabox_control::verify_execution_attestation(&signed, &key_set) {
+        Ok(()) => {
+            if parsed.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "valid": true,
+                        "key_id": signed.key_id,
+                        "algorithm": signed.algorithm,
+                        "kind": signed.payload.kind,
+                        "tenant": signed.payload.tenant,
+                        "sandbox_id": signed.payload.sandbox_id,
+                        "node_id": signed.payload.node_id,
+                        "isolation_class": signed.payload.isolation_class,
+                        "payload_sha256": signed.payload_sha256,
+                    })
+                );
+            } else {
+                println!(
+                    "VALID: {} attestation verified (key_id={}, node={}, sandbox={}, sha256={})",
+                    signed.payload.kind,
+                    signed.key_id,
+                    signed.payload.node_id,
+                    signed.payload.sandbox_id,
+                    signed.payload_sha256
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(err) => {
+            if parsed.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "valid": false,
+                        "key_id": signed.key_id,
+                        "payload_sha256": signed.payload_sha256,
+                        "error": err.to_string(),
+                    })
+                );
+            } else {
+                eprintln!("INVALID: {err}");
+            }
+            Ok(ExitCode::from(1))
+        }
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -5750,6 +5962,291 @@ USAGE
   mabox service replicas <SERVICE_ID> [--tenant TENANT]
   mabox service rm <SERVICE_ID> [--tenant TENANT]"
     );
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct PromoteArgs {
+    sandbox_id: String,
+    service_id: String,
+    tenant: String,
+    mode: String,
+    revision_id: Option<String>,
+    canary_percent: Option<u8>,
+    manifest_path: Option<String>,
+    workdir: Option<String>,
+    port: u16,
+    domains: Vec<String>,
+    pool: Option<String>,
+    auth_mode: Option<String>,
+    min_isolation: Option<String>,
+    checkpoint_id: Option<String>,
+    min_replicas: Option<u32>,
+    max_replicas: Option<u32>,
+    smoke_timeout_ms: Option<u64>,
+    require_live_smoke: bool,
+    wait_ms: Option<u64>,
+}
+
+fn print_promote_help() {
+    println!(
+        "mabox promote — promote a Sandbox to a Serverless Service (RFC-0003 §7)
+
+USAGE
+  mabox promote <SANDBOX_ID> --service <NAME> [OPTIONS]
+
+OPTIONS
+  --service, -s <NAME>       Target Serverless Service ID (required)
+  --mode <isolate|service>   Promotion mode: `isolate` (L3->L0 distill, default) or `service` (same-tier O(1) checkpoint)
+  --canary <0..=100>         Gradual canary traffic percentage (default: 100% atomic cutover)
+  --manifest <PATH>          Relative output manifest path (default: .mabox/output/manifest.json)
+  --workdir <PATH>           Guest working directory containing manifest (default: /workspace)
+  --revision, -r <ID>        Explicit immutable revision ID (auto-generated when omitted)
+  --port, -p <PORT>          HTTP service port (default: 8080)
+  --domain, -d <HOST>        Custom domain binding (repeatable)
+  --pool <POOL>              Target worker pool override
+  --auth <MODE>              Service auth mode: public|bearer_token|hmac_preview
+  --min-isolation <CLASS>    Minimum isolation class (e.g. micro_vm for L3-nested isolate hardening)
+  --checkpoint <ID>          Existing Ready checkpoint ID to reuse or name for newly sealed checkpoint (mode=service)
+  --min-replicas <N>         Minimum replicas (default: 0 Scale-to-Zero)
+  --max-replicas <N>         Maximum replicas (default: 10)
+  --smoke-timeout-ms <MS>    Bounded in-sandbox smoke check timeout in milliseconds
+  --require-live-smoke       Fail closed if workerd/wasmtime binary is absent in sandbox
+  --wait-ms <MS>             Maximum wait time for promotion completion
+  --tenant <TENANT>          Tenant namespace override
+  --json                     Emit raw JSON output"
+    );
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_promote_args(globals: &mut GlobalOpts, args: &[String]) -> Result<PromoteArgs, String> {
+    let mut sandbox_id: Option<String> = None;
+    let mut service_id: Option<String> = None;
+    let mut tenant: Option<String> = None;
+    let mut mode = "isolate".to_owned();
+    let mut revision_id: Option<String> = None;
+    let mut canary_percent: Option<u8> = None;
+    let mut manifest_path: Option<String> = None;
+    let mut workdir: Option<String> = None;
+    let mut port = 8080_u16;
+    let mut domains: Vec<String> = Vec::new();
+    let mut pool: Option<String> = None;
+    let mut auth_mode: Option<String> = None;
+    let mut min_isolation: Option<String> = None;
+    let mut checkpoint_id: Option<String> = None;
+    let mut min_replicas: Option<u32> = None;
+    let mut max_replicas: Option<u32> = None;
+    let mut smoke_timeout_ms: Option<u64> = None;
+    let mut require_live_smoke = false;
+    let mut wait_ms: Option<u64> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--endpoint" => globals.endpoint = take_value(args, &mut i, "--endpoint")?,
+            "--token" => globals.token = Some(take_value(args, &mut i, "--token")?),
+            "--json" => {
+                globals.json_output = true;
+                i += 1;
+            }
+            "--tenant" => tenant = Some(take_value(args, &mut i, "--tenant")?),
+            "--service" | "-s" => service_id = Some(take_value(args, &mut i, "--service")?),
+            "--mode" | "-m" => {
+                let raw = take_value(args, &mut i, "--mode")?;
+                let parsed = mabox_core::PromoteMode::parse(&raw).map_err(|e| e.to_string())?;
+                parsed.as_str().clone_into(&mut mode);
+            }
+            "--canary" => {
+                let pct = take_value(args, &mut i, "--canary")?
+                    .parse::<u8>()
+                    .map_err(|e| format!("invalid --canary: {e}"))?;
+                if pct > 100 {
+                    return Err(format!("--canary must be 0..=100, got {pct}"));
+                }
+                canary_percent = Some(pct);
+            }
+            "--manifest" => {
+                let raw = take_value(args, &mut i, "--manifest")?;
+                let norm = mabox_core::validate_manifest_path(&raw).map_err(|e| e.to_string())?;
+                manifest_path = Some(norm);
+            }
+            "--workdir" => workdir = Some(take_value(args, &mut i, "--workdir")?),
+            "--revision" | "-r" => revision_id = Some(take_value(args, &mut i, "--revision")?),
+            "--port" | "-p" => {
+                port = take_value(args, &mut i, "--port")?
+                    .parse::<u16>()
+                    .map_err(|e| format!("invalid --port: {e}"))?;
+            }
+            "--domain" | "-d" => domains.push(take_value(args, &mut i, "--domain")?),
+            "--pool" => pool = Some(take_value(args, &mut i, "--pool")?),
+            "--auth" => auth_mode = Some(take_value(args, &mut i, "--auth")?),
+            "--min-isolation" => {
+                min_isolation = Some(take_value(args, &mut i, "--min-isolation")?);
+            }
+            "--checkpoint" => checkpoint_id = Some(take_value(args, &mut i, "--checkpoint")?),
+            "--min-replicas" => {
+                min_replicas = Some(
+                    take_value(args, &mut i, "--min-replicas")?
+                        .parse::<u32>()
+                        .map_err(|e| format!("invalid --min-replicas: {e}"))?,
+                );
+            }
+            "--max-replicas" => {
+                max_replicas = Some(
+                    take_value(args, &mut i, "--max-replicas")?
+                        .parse::<u32>()
+                        .map_err(|e| format!("invalid --max-replicas: {e}"))?,
+                );
+            }
+            "--smoke-timeout-ms" => {
+                smoke_timeout_ms = Some(
+                    take_value(args, &mut i, "--smoke-timeout-ms")?
+                        .parse::<u64>()
+                        .map_err(|e| format!("invalid --smoke-timeout-ms: {e}"))?,
+                );
+            }
+            "--require-live-smoke" => {
+                require_live_smoke = true;
+                i += 1;
+            }
+            "--wait-ms" => {
+                wait_ms = Some(
+                    take_value(args, &mut i, "--wait-ms")?
+                        .parse::<u64>()
+                        .map_err(|e| format!("invalid --wait-ms: {e}"))?,
+                );
+            }
+            other if !other.starts_with('-') && sandbox_id.is_none() => {
+                sandbox_id = Some(other.to_owned());
+                i += 1;
+            }
+            other => {
+                return Err(format!("unknown argument for `mabox promote`: {other}"));
+            }
+        }
+    }
+
+    let sandbox_id = sandbox_id.ok_or_else(|| {
+        "usage: mabox promote <SANDBOX_ID> --service <NAME> [--mode isolate|service] [--canary <PCT>] [--manifest <PATH>]"
+            .to_owned()
+    })?;
+    let service_id =
+        service_id.ok_or_else(|| "missing required flag --service <NAME>".to_owned())?;
+
+    Ok(PromoteArgs {
+        sandbox_id,
+        service_id,
+        tenant: tenant.unwrap_or_else(|| globals.tenant.clone()),
+        mode,
+        revision_id,
+        canary_percent,
+        manifest_path,
+        workdir,
+        port,
+        domains,
+        pool,
+        auth_mode,
+        min_isolation,
+        checkpoint_id,
+        min_replicas,
+        max_replicas,
+        smoke_timeout_ms,
+        require_live_smoke,
+        wait_ms,
+    })
+}
+
+async fn cmd_promote(globals: &mut GlobalOpts, args: &[String]) -> Result<(), String> {
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        print_promote_help();
+        return Ok(());
+    }
+    let parsed = parse_promote_args(globals, args)?;
+    let mut payload = serde_json::Map::new();
+    payload.insert("tenant".to_owned(), json!(parsed.tenant));
+    payload.insert("service_id".to_owned(), json!(parsed.service_id));
+    payload.insert("mode".to_owned(), json!(parsed.mode));
+    payload.insert("port".to_owned(), json!(parsed.port));
+    if let Some(rev) = parsed.revision_id {
+        payload.insert("revision_id".to_owned(), json!(rev));
+    }
+    if let Some(pct) = parsed.canary_percent {
+        payload.insert("canary_percent".to_owned(), json!(pct));
+    }
+    if let Some(manifest) = parsed.manifest_path {
+        payload.insert("manifest_path".to_owned(), json!(manifest));
+    }
+    if let Some(workdir) = parsed.workdir {
+        payload.insert("workdir".to_owned(), json!(workdir));
+    }
+    if !parsed.domains.is_empty() {
+        payload.insert("domains".to_owned(), json!(parsed.domains));
+    }
+    if let Some(pool) = parsed.pool {
+        payload.insert("pool".to_owned(), json!(pool));
+    }
+    if let Some(auth) = parsed.auth_mode {
+        payload.insert("auth_mode".to_owned(), json!(auth));
+    }
+    if let Some(min_iso) = parsed.min_isolation {
+        payload.insert("min_isolation".to_owned(), json!(min_iso));
+    }
+    if let Some(cp) = parsed.checkpoint_id {
+        payload.insert("checkpoint_id".to_owned(), json!(cp));
+    }
+    if parsed.min_replicas.is_some() || parsed.max_replicas.is_some() {
+        let mut scaling = serde_json::Map::new();
+        if let Some(min_r) = parsed.min_replicas {
+            scaling.insert("min_replicas".to_owned(), json!(min_r));
+        }
+        if let Some(max_r) = parsed.max_replicas {
+            scaling.insert("max_replicas".to_owned(), json!(max_r));
+        }
+        payload.insert("scaling".to_owned(), Value::Object(scaling));
+    }
+    if let Some(timeout) = parsed.smoke_timeout_ms {
+        payload.insert("smoke_timeout_ms".to_owned(), json!(timeout));
+    }
+    if parsed.require_live_smoke {
+        payload.insert("require_live_smoke".to_owned(), json!(true));
+    }
+    if let Some(wait_ms) = parsed.wait_ms {
+        payload.insert("wait_ms".to_owned(), json!(wait_ms));
+    }
+
+    let path = format!("/v1/sandboxes/{}/promote", parsed.sandbox_id);
+    let client = globals.client()?;
+    let resp: Value = client
+        .post_json(&path, &Value::Object(payload))
+        .await
+        .map_err(|e| e.to_string())?;
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+    } else {
+        let svc = resp["service"]["service_id"].as_str().unwrap_or("-");
+        let rev = resp["revision"]["revision_id"].as_str().unwrap_or("-");
+        let mode = resp["mode"].as_str().unwrap_or(&parsed.mode);
+        let route_ver = resp["service"]["route_version"].as_u64().unwrap_or(0);
+        let traffic = resp["service"]["traffic"].as_array().map_or_default(|arr| {
+            arr.iter()
+                .map(|t| {
+                    format!(
+                        "{}={}%",
+                        t["revision_id"].as_str().unwrap_or("?"),
+                        t["weight"].as_u64().unwrap_or(0)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        });
+        println!(
+            "promoted sandbox {} -> service {} (mode={}, revision={}, route_version={}, traffic=[{}])",
+            parsed.sandbox_id, svc, mode, rev, route_ver, traffic,
+        );
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_lines)]
@@ -6469,6 +6966,28 @@ mod tests {
             parse_template_build_args(&mut globals, &["--preset".to_owned(), "bogus".to_owned()])
                 .is_err()
         );
+
+        let incremental = parse_template_build_args(
+            &mut globals,
+            &[
+                "app-v2".to_owned(),
+                "--base-template".to_owned(),
+                "app-v1".to_owned(),
+                "--run".to_owned(),
+                "pip install httpx".to_owned(),
+                "--allow-build-host".to_owned(),
+                "pypi.org".to_owned(),
+            ],
+        )
+        .expect("incremental template build args");
+        assert_eq!(incremental.template_id, "app-v2");
+        assert_eq!(incremental.spec.base_template_id.as_deref(), Some("app-v1"));
+        assert_eq!(incremental.spec.base_image, "");
+        assert_eq!(
+            incremental.spec.build_network_allowed_hosts,
+            vec!["pypi.org".to_owned()]
+        );
+        assert!(incremental.spec.validate().is_ok());
     }
 
     #[test]
@@ -6958,5 +7477,268 @@ mod tests {
             "must not create any directories outside dest before rejecting symlink"
         );
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn verify_attestation_cli_succeeds_offline_and_online_and_rejects_tamper() {
+        let dir = env::temp_dir().join(format!(
+            "mabox-cli-verify-attest-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let signer = mabox_control::AttestationSigner::generate_ephemeral("node-cli-1", 1_000)
+            .expect("signer");
+        let receipt = signer
+            .sign_payload(mabox_control::ExecutionAttestationPayload {
+                schema_version: mabox_control::ATTESTATION_SCHEMA_VERSION,
+                kind: mabox_control::AttestationKind::Exec,
+                tenant: "acme".to_owned(),
+                sandbox_id: "sb-cli-1".to_owned(),
+                node_id: "node-cli-1".to_owned(),
+                isolation_class: "micro_vm".to_owned(),
+                template_digest: Some("cas:tmpl".to_owned()),
+                harness_digest: None,
+                input_checkpoint_id: None,
+                output_checkpoint_id: None,
+                command_digest: Some(mabox_control::compute_command_digest(
+                    "echo",
+                    &["ok".to_owned()],
+                    Some("/"),
+                )),
+                exit_code: Some(0),
+                oom_killed: false,
+                egress_hosts_observed: vec!["api.github.com".to_owned()],
+                started_at_unix_ms: 1_000,
+                finished_at_unix_ms: 1_100,
+            })
+            .expect("sign");
+
+        let mut key_set = mabox_control::AttestationKeySet::default();
+        key_set.upsert(signer.public_key());
+
+        let receipt_path = dir.join("receipt.json");
+        let wrapped_path = dir.join("wrapped.json");
+        let tampered_path = dir.join("tampered.json");
+        let keys_path = dir.join("keys.json");
+        let empty_keys_path = dir.join("empty-keys.json");
+
+        fs::write(&receipt_path, serde_json::to_vec_pretty(&receipt).unwrap()).unwrap();
+        fs::write(
+            &wrapped_path,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "operation_id": "op-1",
+                "phase": "Succeeded",
+                "result": { "attestation": &receipt }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut tampered = receipt.clone();
+        tampered.payload.exit_code = Some(1);
+        fs::write(
+            &tampered_path,
+            serde_json::to_vec_pretty(&tampered).unwrap(),
+        )
+        .unwrap();
+        fs::write(&keys_path, serde_json::to_vec_pretty(&key_set).unwrap()).unwrap();
+        fs::write(
+            &empty_keys_path,
+            serde_json::to_vec_pretty(&mabox_control::AttestationKeySet::default()).unwrap(),
+        )
+        .unwrap();
+
+        let mut globals = GlobalOpts::from_env();
+
+        // 1. Offline verification with raw SignedExecutionAttestation succeeds (exit 0).
+        let ok_code = cmd_verify_attestation(
+            &mut globals,
+            &[
+                "--file".to_owned(),
+                receipt_path.display().to_string(),
+                "--keys-file".to_owned(),
+                keys_path.display().to_string(),
+            ],
+        )
+        .await
+        .expect("offline verify");
+        assert_eq!(ok_code, ExitCode::SUCCESS);
+
+        // 2. Offline verification with wrapped API exec response succeeds (exit 0).
+        let wrapped_code = cmd_verify_attestation(
+            &mut globals,
+            &[
+                "--file".to_owned(),
+                wrapped_path.display().to_string(),
+                "--keys-file".to_owned(),
+                keys_path.display().to_string(),
+                "--json".to_owned(),
+            ],
+        )
+        .await
+        .expect("wrapped offline verify");
+        assert_eq!(wrapped_code, ExitCode::SUCCESS);
+
+        // 3. Tampered receipt fails deterministically (exit 1).
+        let bad_code = cmd_verify_attestation(
+            &mut globals,
+            &[
+                "--file".to_owned(),
+                tampered_path.display().to_string(),
+                "--keys-file".to_owned(),
+                keys_path.display().to_string(),
+            ],
+        )
+        .await
+        .expect("tampered verify");
+        assert_eq!(bad_code, ExitCode::from(1));
+
+        // 4. Unknown key_id fails deterministically (exit 1).
+        let unknown_code = cmd_verify_attestation(
+            &mut globals,
+            &[
+                "--file".to_owned(),
+                receipt_path.display().to_string(),
+                "--keys-file".to_owned(),
+                empty_keys_path.display().to_string(),
+            ],
+        )
+        .await
+        .expect("unknown key verify");
+        assert_eq!(unknown_code, ExitCode::from(1));
+
+        // 5. Online verification via `--endpoint` against a live ControlServer succeeds (exit 0).
+        let db_path = dir.join("control.db");
+        let server = std::sync::Arc::new(
+            mabox_control::http_server::ControlServer::open_local_sqlite(&db_path)
+                .expect("open local sqlite control server"),
+        );
+        server.register_attestation_public_key(signer.public_key());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test control server");
+        let addr = listener.local_addr().expect("local addr");
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let serve_task = tokio::spawn(async move {
+            let _ = mabox_control::http_server::serve_on_listener_with_shutdown(
+                server,
+                listener,
+                shutdown_rx,
+            )
+            .await;
+        });
+
+        let online_code = cmd_verify_attestation(
+            &mut globals,
+            &[
+                "--file".to_owned(),
+                receipt_path.display().to_string(),
+                "--endpoint".to_owned(),
+                format!("http://{addr}"),
+            ],
+        )
+        .await
+        .expect("online verify");
+        assert_eq!(online_code, ExitCode::SUCCESS);
+
+        let _ = shutdown_tx.send(true);
+        let _ = serve_task.await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_promote_args_covers_isolate_service_canary_manifest_and_validation() {
+        let mut globals = GlobalOpts::from_env();
+        let isolate = parse_promote_args(
+            &mut globals,
+            &[
+                "sb-web-1".to_owned(),
+                "--service".to_owned(),
+                "shop-edge".to_owned(),
+                "--mode".to_owned(),
+                "isolate".to_owned(),
+                "--canary".to_owned(),
+                "15".to_owned(),
+                "--manifest".to_owned(),
+                ".mabox/output/manifest.json".to_owned(),
+                "--min-isolation".to_owned(),
+                "micro_vm".to_owned(),
+                "--require-live-smoke".to_owned(),
+            ],
+        )
+        .expect("parse isolate promote args");
+        assert_eq!(isolate.sandbox_id, "sb-web-1");
+        assert_eq!(isolate.service_id, "shop-edge");
+        assert_eq!(isolate.mode, "isolate");
+        assert_eq!(isolate.canary_percent, Some(15));
+        assert_eq!(
+            isolate.manifest_path.as_deref(),
+            Some(".mabox/output/manifest.json")
+        );
+        assert_eq!(isolate.min_isolation.as_deref(), Some("micro_vm"));
+        assert!(isolate.require_live_smoke);
+
+        let svc = parse_promote_args(
+            &mut globals,
+            &[
+                "sb-ml-1".to_owned(),
+                "-s".to_owned(),
+                "ml-api".to_owned(),
+                "--mode".to_owned(),
+                "service".to_owned(),
+                "--checkpoint".to_owned(),
+                "cp-prod-1".to_owned(),
+                "--min-replicas".to_owned(),
+                "0".to_owned(),
+            ],
+        )
+        .expect("parse service promote args");
+        assert_eq!(svc.mode, "service");
+        assert_eq!(svc.checkpoint_id.as_deref(), Some("cp-prod-1"));
+        assert_eq!(svc.min_replicas, Some(0));
+
+        // Reject invalid canary > 100, traversal manifest, invalid mode, or missing --service.
+        assert!(
+            parse_promote_args(
+                &mut globals,
+                &[
+                    "sb-1".to_owned(),
+                    "--service".to_owned(),
+                    "app".to_owned(),
+                    "--canary".to_owned(),
+                    "101".to_owned(),
+                ],
+            )
+            .is_err()
+        );
+        assert!(
+            parse_promote_args(
+                &mut globals,
+                &[
+                    "sb-1".to_owned(),
+                    "--service".to_owned(),
+                    "app".to_owned(),
+                    "--manifest".to_owned(),
+                    "../escape.json".to_owned(),
+                ],
+            )
+            .is_err()
+        );
+        assert!(
+            parse_promote_args(
+                &mut globals,
+                &[
+                    "sb-1".to_owned(),
+                    "--service".to_owned(),
+                    "app".to_owned(),
+                    "--mode".to_owned(),
+                    "invalid".to_owned(),
+                ],
+            )
+            .is_err()
+        );
+        assert!(parse_promote_args(&mut globals, &["sb-1".to_owned()]).is_err());
     }
 }

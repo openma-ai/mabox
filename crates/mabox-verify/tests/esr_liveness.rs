@@ -94,6 +94,7 @@ fn esr_liveness_expired_leases_and_crashed_nodes_converge_to_zero_zombies() {
             observed: SandboxStateWire::Running,
             checkpoint: None,
             error: None,
+            attestation: None,
         },
     )
     .unwrap();
@@ -116,6 +117,7 @@ fn esr_liveness_expired_leases_and_crashed_nodes_converge_to_zero_zombies() {
             observed: SandboxStateWire::Running,
             checkpoint: None,
             error: None,
+            attestation: None,
         },
     )
     .unwrap();
@@ -150,6 +152,7 @@ fn esr_liveness_expired_leases_and_crashed_nodes_converge_to_zero_zombies() {
             observed: SandboxStateWire::Stopped,
             checkpoint: None,
             error: None,
+            attestation: None,
         },
     )
     .unwrap();
@@ -218,6 +221,7 @@ fn esr_liveness_autopause_and_dag_gc_converge_to_stable_fixed_point() {
             observed: SandboxStateWire::Running,
             checkpoint: None,
             error: None,
+            attestation: None,
         },
     )
     .unwrap();
@@ -239,6 +243,7 @@ fn esr_liveness_autopause_and_dag_gc_converge_to_stable_fixed_point() {
                 checkpoint_id: "cp-ap".to_owned(),
             }),
             error: None,
+            attestation: None,
         },
     )
     .unwrap();

@@ -351,13 +351,16 @@ def start_mock_server(state: MockState) -> Tuple[ThreadingHTTPServer, str]:
             # Templates CRUD
             if path == "/v1/templates" and method == "POST":
                 tid = str(body_json["template_id"])
+                spec = body_json["spec"]
                 rec = {
                     "tenant": body_json["tenant"],
                     "template_id": tid,
                     "alias": body_json.get("alias"),
                     "version": 1,
                     "status": "ready",
-                    "spec": body_json["spec"],
+                    "base_template_id": body_json.get("base_template_id")
+                    or spec.get("base_template_id"),
+                    "spec": spec,
                     "rootfs_digest": "a" * 64,
                     "init_path": "/sbin/mabox-init",
                     "created_unix_ms": 1_700_000_000_000,
@@ -969,6 +972,28 @@ class TestPythonSdk(unittest.TestCase):
                     Template.get("py", endpoint=endpoint, token="test-tok", tenant="acme")["template_id"],
                     "py-tmpl",
                 )
+                inc_built = (
+                    Template.from_template("py-tmpl")
+                    .run_cmd("pip install pydantic")
+                    .allow_build_hosts(["pypi.org"])
+                    .build("py-tmpl-v2", endpoint=endpoint, token="test-tok", tenant="acme")
+                )
+                self.assertEqual(inc_built["base_template_id"], "py-tmpl")
+                self.assertEqual(inc_built["spec"]["base_template_id"], "py-tmpl")
+                inc_opt = (
+                    Template.from_image("python:3.12-slim")
+                    .run_cmd("echo delta")
+                    .build(
+                        "py-tmpl-v3",
+                        endpoint=endpoint,
+                        token="test-tok",
+                        tenant="acme",
+                        base_template_id="py-tmpl-v2",
+                    )
+                )
+                self.assertEqual(inc_opt["base_template_id"], "py-tmpl-v2")
+                Template.delete("py-tmpl-v3", endpoint=endpoint, token="test-tok", tenant="acme")
+                Template.delete("py-tmpl-v2", endpoint=endpoint, token="test-tok", tenant="acme")
                 Template.delete("py-tmpl", endpoint=endpoint, token="test-tok", tenant="acme")
 
                 created_key = sb.client.create_api_key(tenant="acme", role="tenant", key_id="k-py")
@@ -1289,6 +1314,161 @@ class TestPythonSdk(unittest.TestCase):
                 stdio_url,
                 "wss://edge.mabox.dev/_mabox/agent/sb-acp/stdio?program=opencode&arg=acp&cwd=%2Fworkspace&env=RUST_LOG%3Dinfo",
             )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_get_attestation_public_keys_sync_and_async_and_exec_attestation(self) -> None:
+        sample_attestation = {
+            "key_id": "ed25519-0123456789abcdef",
+            "algorithm": "ed25519",
+            "payload": {
+                "schema_version": 1,
+                "kind": "exec",
+                "tenant": "acme",
+                "sandbox_id": "sb-att",
+                "node_id": "node-1",
+                "isolation_class": "micro_vm",
+                "template_digest": "cas:tmpl",
+                "harness_digest": None,
+                "input_checkpoint_id": None,
+                "output_checkpoint_id": None,
+                "command_digest": "a" * 64,
+                "exit_code": 0,
+                "oom_killed": False,
+                "egress_hosts_observed": ["api.github.com"],
+                "started_at_unix_ms": 1000,
+                "finished_at_unix_ms": 1100,
+            },
+            "payload_sha256": "b" * 64,
+            "signature_base64": "AAAA",
+        }
+        keys = [
+            {
+                "key_id": "ed25519-0123456789abcdef",
+                "algorithm": "ed25519",
+                "public_key_base64": "BBBB",
+                "node_id": "node-1",
+                "created_at_unix_ms": 1000,
+            },
+            {
+                "key_id": "ed25519-fedcba9876543210",
+                "algorithm": "ed25519",
+                "public_key_base64": "CCCC",
+                "node_id": "node-2",
+                "created_at_unix_ms": 2000,
+            },
+        ]
+
+        class AttestationHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                pass
+
+            def _send(self, code: int, obj: Any) -> None:
+                body = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:
+                from urllib.parse import parse_qs, urlparse
+
+                if self.path.startswith("/v1/attestations/public-keys"):
+                    parsed = urlparse(self.path)
+                    qs = parse_qs(parsed.query)
+                    node_id = qs.get("node_id", [None])[0]
+                    filtered = [k for k in keys if node_id is None or k["node_id"] == node_id]
+                    self._send(200, {"keys": filtered})
+                    return
+                if self.path.startswith("/v1/sandbox/sb-att"):
+                    self._send(
+                        200,
+                        {
+                            "tenant": "acme",
+                            "sandbox": "sb-att",
+                            "observed": "Running",
+                            "revision": 2,
+                            "policy": {},
+                        },
+                    )
+                    return
+                self._send(404, {"error": "not found"})
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                if self.path == "/v1/command":
+                    self._send(
+                        200,
+                        {
+                            "tenant": "acme",
+                            "sandbox": "sb-att",
+                            "observed": "Running",
+                            "revision": 2,
+                            "policy": {},
+                        },
+                    )
+                    return
+                if self.path == "/v1/exec":
+                    self._send(
+                        200,
+                        {
+                            "operation_id": "op-att-1",
+                            "phase": "Succeeded",
+                            "sandbox": {
+                                "tenant": "acme",
+                                "sandbox": "sb-att",
+                                "observed": "Running",
+                                "revision": 2,
+                                "policy": {},
+                            },
+                            "result": {
+                                "stdout": list(b"ok\n"),
+                                "stderr": [],
+                                "exit_code": 0,
+                                "attestation": sample_attestation,
+                            },
+                        },
+                    )
+                    return
+                self._send(404, {"error": "not found"})
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), AttestationHandler)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            endpoint = f"http://127.0.0.1:{srv.server_address[1]}"
+            client = MaboxClient(endpoint=endpoint, tenant="acme")
+            all_keys = client.get_attestation_public_keys()
+            self.assertEqual(len(all_keys["keys"]), 2)
+            node1_keys = client.get_attestation_public_keys(node_id="node-1")
+            self.assertEqual(len(node1_keys["keys"]), 1)
+            self.assertEqual(node1_keys["keys"][0]["key_id"], "ed25519-0123456789abcdef")
+
+            sb = Sandbox(
+                client,
+                {
+                    "tenant": "acme",
+                    "sandbox": "sb-att",
+                    "observed": "Running",
+                    "revision": 2,
+                    "policy": {},
+                },
+            )
+            res = sb.exec(["echo", "ok"]).wait()
+            self.assertEqual(res.text(), "ok\n")
+            self.assertIsNotNone(res.attestation)
+            self.assertEqual(res.attestation["key_id"], "ed25519-0123456789abcdef")
+
+            async def _run_async() -> None:
+                aclient = AsyncMaboxClient(endpoint=endpoint, tenant="acme")
+                akeys = await aclient.get_attestation_public_keys(node_id="node-2")
+                self.assertEqual(len(akeys["keys"]), 1)
+                self.assertEqual(akeys["keys"][0]["node_id"], "node-2")
+
+            asyncio.run(_run_async())
         finally:
             srv.shutdown()
             srv.server_close()

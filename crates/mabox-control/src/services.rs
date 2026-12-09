@@ -23,13 +23,15 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError, RwLock};
 
+use mabox_core::fsm::{TenantScope, TenantScoped};
 use mabox_core::{
     AntiAffinityPolicy, ConnectionParkingConfig, IsolationClass, IsolationRequirement,
+    compute_promote_traffic_split,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ControlError, PersistedSpec, SandboxPolicy, default_pool_id, is_default_pool_id,
+    ControlError, MountKind, PersistedSpec, SandboxPolicy, default_pool_id, is_default_pool_id,
     normalize_pool_id, validate_pool_name, validate_template_id,
 };
 
@@ -47,6 +49,61 @@ pub const DEFAULT_UNHEALTHY_REPLICA_GC_MS: u64 = 30_000;
 pub const MAX_DOMAINS_PER_SERVICE: usize = 16;
 /// Maximum number of traffic split targets per service.
 pub const MAX_TRAFFIC_TARGETS: usize = 16;
+
+/// Sanitizes a sandbox's development [`SandboxPolicy`] into a clean production
+/// policy for same-tier `mode = "service"` promotion (RFC-0003 §7, ADR-014):
+///
+/// 1. Starts from `override_policy` if supplied, otherwise clones `source`.
+/// 2. Always strips development harness selectors (`harness`, `resolved_harness`),
+///    host-local `MountKind::Shadow` dev mounts, `ephemeral`, and `lazy_compute`.
+/// 3. Strictly forbids silently downgrading `IsolationClass` below `source`'s
+///    `isolation.min_class` (fail-closed).
+///
+/// # Errors
+///
+/// Returns [`ControlError::InvalidSpec`] when `override_policy` attempts to
+/// downgrade `isolation.min_class` below the source sandbox's tier or fails
+/// standard [`SandboxPolicy::validate`].
+pub fn sanitize_policy_for_service_promotion(
+    source: &SandboxPolicy,
+    override_policy: Option<&SandboxPolicy>,
+) -> Result<SandboxPolicy, ControlError> {
+    let source_min = source.isolation.min_class;
+    let mut prod = override_policy.cloned().unwrap_or_else(|| source.clone());
+
+    if let Some(explicit) = override_policy {
+        let target_min = explicit.isolation.min_class;
+        if target_min < source_min {
+            return Err(ControlError::InvalidSpec(format!(
+                "cannot silently downgrade isolation class from {source_min:?} to {target_min:?} in mode=\"service\"; preserve >= {source_min:?} or use mode=\"isolate\" for explicit L3->L0 distillation"
+            )));
+        }
+        // Preserve higher tier if explicitly requested; otherwise ensure at least source_min.
+        if prod.isolation.min_class < source_min {
+            prod.isolation.min_class = source_min;
+        }
+        if let Some(max_c) = prod.isolation.max_class
+            && max_c < prod.isolation.min_class
+        {
+            return Err(ControlError::InvalidSpec(format!(
+                "production policy isolation.max_class ({max_c:?}) cannot be below min_class ({:?})",
+                prod.isolation.min_class
+            )));
+        }
+    } else {
+        prod.isolation.min_class = source_min;
+    }
+
+    // Strip development harness & host-local Shadow mounts unconditionally.
+    prod.harness = None;
+    prod.resolved_harness = None;
+    prod.mounts.retain(|m| m.kind != MountKind::Shadow);
+    prod.ephemeral = false;
+    prod.lazy_compute = false;
+    prod.autopause.enabled = false;
+    prod.validate()?;
+    Ok(prod)
+}
 
 /// Validates a logical service identifier (`[a-z0-9-]`, 1..=63 DNS label).
 ///
@@ -1198,6 +1255,179 @@ impl ServiceRegistryHub {
         Ok(svc.clone())
     }
 
+    /// Atomically promotes a new immutable [`ServiceRevision`] onto a service
+    /// (creating the service if absent or updating an existing service owned by
+    /// the same [`TenantScope`]) and shifts traffic weights according to
+    /// `canary_percent` (`None`/`Some(100)` = atomic 100% cutover; `Some(1..=99)`
+    /// = proportional canary split summing to 100) in a single write-lock
+    /// critical section.
+    ///
+    /// Enforces strict tenant ownership via [`TenantScoped`]: a caller scoped to
+    /// tenant A can never overwrite tenant B's service or hijack its domains.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] on tenant mismatch, validation
+    /// failure, domain collision across tenants, immutable revision conflict, or
+    /// invalid canary split (leaving state completely unmodified).
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    pub fn promote_revision_with_traffic(
+        &self,
+        caller_tenant: &TenantScope,
+        mut service_defaults: ServiceRecord,
+        revision: ServiceRevision,
+        canary_percent: Option<u8>,
+        replace_domains: bool,
+        now_unix_ms: u64,
+    ) -> Result<(ServiceRecord, ServiceRevision), ControlError> {
+        let rev_owner = TenantScope::new(&revision.tenant)
+            .map_err(|e| ControlError::InvalidSpec(e.to_string()))?;
+        let scoped_rev = TenantScoped::new(rev_owner, revision);
+        let revision = scoped_rev
+            .into_inner(caller_tenant)
+            .map_err(|e| ControlError::InvalidSpec(e.to_string()))?;
+
+        let svc_owner = TenantScope::new(&service_defaults.tenant)
+            .map_err(|e| ControlError::InvalidSpec(e.to_string()))?;
+        let scoped_svc = TenantScoped::new(svc_owner, service_defaults);
+        service_defaults = scoped_svc
+            .into_inner(caller_tenant)
+            .map_err(|e| ControlError::InvalidSpec(e.to_string()))?;
+
+        validate_service_id(&service_defaults.service_id)?;
+        let normalized_pool = normalize_pool_id(&service_defaults.pool).to_owned();
+        service_defaults.pool = normalized_pool;
+        validate_pool_name(&service_defaults.pool)?;
+        service_defaults
+            .default_isolation
+            .validate()
+            .map_err(ControlError::InvalidSpec)?;
+        if let Some(aa) = &service_defaults.default_anti_affinity {
+            aa.validate().map_err(ControlError::InvalidSpec)?;
+        }
+        if revision.service_id != service_defaults.service_id {
+            return Err(ControlError::InvalidSpec(
+                "promoted revision service_id must match target service".into(),
+            ));
+        }
+        revision.validate()?;
+
+        let mut normalized_requested_domains = Vec::with_capacity(service_defaults.domains.len());
+        let mut seen_domains = HashSet::new();
+        for raw in &service_defaults.domains {
+            let norm = normalize_service_domain(raw)?;
+            if seen_domains.insert(norm.clone()) {
+                normalized_requested_domains.push(norm);
+            }
+        }
+        if normalized_requested_domains.len() > MAX_DOMAINS_PER_SERVICE {
+            return Err(ControlError::InvalidSpec(format!(
+                "service domains count {} exceeds maximum {MAX_DOMAINS_PER_SERVICE}",
+                normalized_requested_domains.len()
+            )));
+        }
+
+        let mut inner = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        let svc_key = (
+            service_defaults.tenant.clone(),
+            service_defaults.service_id.clone(),
+        );
+        let existing_service = inner.services.get(&svc_key).cloned();
+
+        // Check immutable revision uniqueness before mutating anything.
+        let rev_key = (
+            revision.tenant.clone(),
+            revision.service_id.clone(),
+            revision.revision_id.clone(),
+        );
+        if let Some(existing_rev) = inner.revisions.get(&rev_key)
+            && existing_rev != &revision
+        {
+            return Err(ControlError::InvalidSpec(format!(
+                "revision {:?} is immutable and already exists with different spec",
+                revision.revision_id
+            )));
+        }
+
+        let final_domains = if let Some(prev) = &existing_service {
+            if replace_domains && !normalized_requested_domains.is_empty() {
+                normalized_requested_domains
+            } else {
+                prev.domains.clone()
+            }
+        } else {
+            normalized_requested_domains
+        };
+
+        // Enforce global domain uniqueness across all tenants/services.
+        for domain in &final_domains {
+            if let Some(owner) = inner.domains.get(domain)
+                && owner != &svc_key
+            {
+                return Err(ControlError::InvalidSpec(format!(
+                    "domain {domain:?} is already bound to another service"
+                )));
+            }
+        }
+
+        let existing_pairs: Vec<(String, u8)> = existing_service.as_ref().map_or_default(|svc| {
+            svc.traffic
+                .iter()
+                .map(|t| (t.revision_id.clone(), t.weight))
+                .collect()
+        });
+        let next_pairs =
+            compute_promote_traffic_split(&existing_pairs, &revision.revision_id, canary_percent)
+                .map_err(|e| ControlError::InvalidSpec(e.to_string()))?;
+        let next_traffic: Vec<TrafficTarget> = next_pairs
+            .into_iter()
+            .map(|(revision_id, weight)| TrafficTarget {
+                revision_id,
+                weight,
+            })
+            .collect();
+
+        // Validate resulting traffic split against all known revisions (existing + new).
+        let mut known_revs: Vec<String> = inner
+            .revisions
+            .keys()
+            .filter(|(t, s, _)| t == &svc_key.0 && s == &svc_key.1)
+            .map(|(_, _, r)| r.clone())
+            .collect();
+        known_revs.push(revision.revision_id.clone());
+        let rev_set: HashSet<&str> = known_revs.iter().map(String::as_str).collect();
+        validate_traffic_targets(&next_traffic, &rev_set)?;
+
+        let mut updated_service = if let Some(mut prev) = existing_service {
+            for old_domain in &prev.domains {
+                if !final_domains.contains(old_domain) {
+                    inner.domains.remove(old_domain);
+                }
+            }
+            prev.domains = final_domains;
+            prev.traffic = next_traffic;
+            prev.updated_unix_ms = now_unix_ms;
+            prev.route_version = prev.route_version.saturating_add(1);
+            prev
+        } else {
+            service_defaults.domains = final_domains;
+            service_defaults.traffic = next_traffic;
+            service_defaults.created_unix_ms = now_unix_ms;
+            service_defaults.updated_unix_ms = now_unix_ms;
+            service_defaults.route_version = service_defaults.route_version.max(1);
+            service_defaults
+        };
+
+        // Never drop route_version below 1.
+        updated_service.route_version = updated_service.route_version.max(1);
+        for domain in &updated_service.domains {
+            inner.domains.insert(domain.clone(), svc_key.clone());
+        }
+        inner.revisions.insert(rev_key, revision.clone());
+        inner.services.insert(svc_key, updated_service.clone());
+        Ok((updated_service, revision))
+    }
+
     /// Upserts one managed replica record (e.g. provisioned, ready, draining,
     /// unhealthy) and increments the service's `route_version`.
     ///
@@ -1243,6 +1473,40 @@ impl ServiceRegistryHub {
             svc.route_version = svc.route_version.saturating_add(1);
         }
         Ok(replica)
+    }
+
+    /// Pre-flight validates that every requested domain is syntactically valid
+    /// and is not already owned by a different `(tenant, service_id)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] on malformed domain or cross-tenant
+    /// domain collision.
+    pub fn validate_domains_available(
+        &self,
+        tenant: &str,
+        service_id: &str,
+        domains: &[String],
+    ) -> Result<(), ControlError> {
+        if domains.len() > MAX_DOMAINS_PER_SERVICE {
+            return Err(ControlError::InvalidSpec(format!(
+                "service domains count {} exceeds maximum {MAX_DOMAINS_PER_SERVICE}",
+                domains.len()
+            )));
+        }
+        let inner = self.inner.read().unwrap_or_else(PoisonError::into_inner);
+        let svc_key = (tenant.to_owned(), service_id.to_owned());
+        for raw in domains {
+            let norm = normalize_service_domain(raw)?;
+            if let Some(owner) = inner.domains.get(&norm)
+                && owner != &svc_key
+            {
+                return Err(ControlError::InvalidSpec(format!(
+                    "domain {norm:?} is already bound to another service"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Fetches one service by `(tenant, service_id)`.
@@ -2143,5 +2407,123 @@ mod tests {
             ..ConnectionParkingConfig::default()
         };
         assert!(hub.publish_revision(bad_rev, 2_000).is_err());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn promote_revision_with_traffic_enforces_tenant_scope_canary_splits_and_policy_sanitization() {
+        let hub = ServiceRegistryHub::new();
+        let acme = TenantScope::new("acme").expect("acme scope");
+        let beta = TenantScope::new("beta").expect("beta scope");
+
+        // 1. Initial atomic 100% cutover promotion.
+        let rev1 = sample_revision("acme", "edge-web", "rev-1", ServiceScalingPolicy::default());
+        let (svc1, r1) = hub
+            .promote_revision_with_traffic(
+                &acme,
+                sample_service("acme", "edge-web", "edge-web.acme.mabox.local"),
+                rev1,
+                None,
+                false,
+                1_000,
+            )
+            .expect("initial promote");
+        assert_eq!(r1.revision_id, "rev-1");
+        assert_eq!(svc1.traffic.len(), 1);
+        assert_eq!(svc1.traffic[0].weight, 100);
+        assert_eq!(svc1.route_version, 1);
+
+        // 2. Gradual 20% canary promotion keeps 80% on rev-1 and 20% on rev-2 atomically.
+        let rev2 = sample_revision("acme", "edge-web", "rev-2", ServiceScalingPolicy::default());
+        let (svc2, _) = hub
+            .promote_revision_with_traffic(
+                &acme,
+                sample_service("acme", "edge-web", "edge-web.acme.mabox.local"),
+                rev2,
+                Some(20),
+                false,
+                2_000,
+            )
+            .expect("canary promote");
+        assert_eq!(svc2.route_version, 2);
+        assert_eq!(
+            svc2.traffic,
+            vec![
+                TrafficTarget {
+                    revision_id: "rev-1".to_owned(),
+                    weight: 80,
+                },
+                TrafficTarget {
+                    revision_id: "rev-2".to_owned(),
+                    weight: 20,
+                },
+            ]
+        );
+
+        // 3. Cross-tenant caller cannot hijack acme's service or domain.
+        let hijack_rev = sample_revision(
+            "acme",
+            "edge-web",
+            "rev-evil",
+            ServiceScalingPolicy::default(),
+        );
+        assert!(
+            hub.promote_revision_with_traffic(
+                &beta,
+                sample_service("acme", "edge-web", "edge-web.acme.mabox.local"),
+                hijack_rev,
+                None,
+                false,
+                3_000,
+            )
+            .is_err()
+        );
+        let hijack_domain_rev =
+            sample_revision("beta", "edge-web", "rev-1", ServiceScalingPolicy::default());
+        assert!(
+            hub.promote_revision_with_traffic(
+                &beta,
+                sample_service("beta", "edge-web", "edge-web.acme.mabox.local"),
+                hijack_domain_rev,
+                None,
+                true,
+                3_000,
+            )
+            .is_err()
+        );
+
+        // 4. Policy sanitization strips dev harness & Shadow mounts and forbids silent downgrade.
+        let mut dev_policy = SandboxPolicy {
+            harness: Some("codex@1.0".to_owned()),
+            ephemeral: true,
+            lazy_compute: true,
+            ..SandboxPolicy::default()
+        };
+        dev_policy.isolation.min_class = IsolationClass::MicroVm;
+        dev_policy.mounts.push(crate::MountSpec {
+            name: "host-repo".to_owned(),
+            kind: crate::MountKind::Shadow,
+            mount_path: "/workspace".to_owned(),
+            source: "/tmp/repo".to_owned(),
+            read_only: false,
+            write_mode: crate::MountWriteMode::default(),
+            hide_paths: Vec::new(),
+            object_store: None,
+            oci_image: None,
+            virtual_fs: None,
+        });
+        let sanitized =
+            sanitize_policy_for_service_promotion(&dev_policy, None).expect("sanitize dev policy");
+        assert!(sanitized.harness.is_none());
+        assert!(sanitized.resolved_harness.is_none());
+        assert_eq!(sanitized.mounts.len(), 0);
+        assert!(!sanitized.ephemeral);
+        assert!(!sanitized.lazy_compute);
+        assert_eq!(sanitized.isolation.min_class, IsolationClass::MicroVm);
+
+        // Attempting to silently downgrade L3 -> L1 fails closed.
+        let mut downgraded = SandboxPolicy::default();
+        downgraded.isolation.min_class = IsolationClass::Container;
+        assert!(sanitize_policy_for_service_promotion(&dev_policy, Some(&downgraded)).is_err());
     }
 }

@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use mabox_control::{NetworkPolicy, SandboxPolicy, TemplateOciMetadata, TemplateSpec};
+use mabox_control::{NetworkPolicy, SandboxPolicy, TemplateSpec};
 use mabox_core::{
     IsolationClass, RuntimeCapability, SandboxId, SandboxSpec, effective_cpu_millicores,
 };
@@ -466,11 +466,37 @@ pub fn build_workerd_capnp_config_with_network(
     allow_private_ips: bool,
     proxy_addr: Option<SocketAddr>,
 ) -> String {
+    build_workerd_capnp_config_with_modules(
+        tenant,
+        service_id,
+        listen_addr,
+        &[("worker.mjs".to_owned(), module_filename.to_owned())],
+        env_bindings,
+        compatibility_date,
+        allow_private_ips,
+        proxy_addr,
+    )
+}
+
+/// Generates a tenant-isolated Cap'n Proto configuration for `workerd` supporting
+/// multi-module distilled bundles (ESM chunks + `.wasm` sub-modules) where
+/// `modules[0]` is the main entry module.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn build_workerd_capnp_config_with_modules(
+    tenant: &str,
+    service_id: &str,
+    listen_addr: SocketAddr,
+    modules: &[(String, String)],
+    env_bindings: &BTreeMap<String, String>,
+    compatibility_date: &str,
+    allow_private_ips: bool,
+    proxy_addr: Option<SocketAddr>,
+) -> String {
     use std::fmt::Write as _;
 
     let safe_name = sanitize_capnp_ident(service_id);
     let safe_tenant = escape_capnp_string(tenant);
-    let safe_file = escape_capnp_string(module_filename);
     let safe_date = escape_capnp_string(compatibility_date);
 
     let mut allow_list = vec!["\"public\"".to_owned()];
@@ -488,6 +514,30 @@ pub fn build_workerd_capnp_config_with_network(
     if !allow_private_ips {
         deny_list.push("\"private\"".to_owned());
         deny_list.push("\"local\"".to_owned());
+    }
+
+    let mut module_entries = Vec::with_capacity(modules.len().max(1));
+    for (mod_name, rel_file) in modules {
+        let safe_mod = escape_capnp_string(mod_name);
+        let safe_file = escape_capnp_string(rel_file);
+        let ext = Path::new(mod_name)
+            .extension()
+            .and_then(std::ffi::OsStr::to_str)
+            .unwrap_or_default();
+        let kind = if ext.eq_ignore_ascii_case("wasm") {
+            "wasm"
+        } else if ext.eq_ignore_ascii_case("cjs") {
+            "commonJsModule"
+        } else if ext.eq_ignore_ascii_case("json") {
+            "json"
+        } else if ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("mjs") {
+            "esModule"
+        } else {
+            "data"
+        };
+        module_entries.push(format!(
+            "(name = \"{safe_mod}\", {kind} = embed \"{safe_file}\")"
+        ));
     }
 
     let mut out = String::with_capacity(768);
@@ -510,10 +560,7 @@ pub fn build_workerd_capnp_config_with_network(
     let _ = writeln!(out, "  ],");
     let _ = writeln!(out, ");");
     let _ = writeln!(out, "const tenantWorker :Workerd.Worker = (");
-    let _ = writeln!(
-        out,
-        "  modules = [(name = \"worker.mjs\", esModule = embed \"{safe_file}\")],"
-    );
+    let _ = writeln!(out, "  modules = [{}],", module_entries.join(", "));
     let _ = writeln!(out, "  compatibilityDate = \"{safe_date}\",");
     let _ = writeln!(out, "  globalOutbound = \"internet\",");
     let _ = writeln!(out, "  bindings = [");
@@ -608,6 +655,7 @@ pub struct IsolateRuntime {
     config: IsolateRuntimeConfig,
     platform: EnginePlatform,
     sandboxes: Arc<Mutex<HashMap<String, IsolateEntry>>>,
+    secret_resolver: crate::secret_resolver::SecretResolver,
 }
 
 impl fmt::Debug for IsolateRuntime {
@@ -646,7 +694,19 @@ impl IsolateRuntime {
             config,
             platform,
             sandboxes: Arc::new(Mutex::new(HashMap::new())),
+            secret_resolver: crate::secret_resolver::SecretResolver::from_env(),
         })
+    }
+
+    /// Overrides the host-side [`crate::SecretResolver`] used for `mabox-proxy`
+    /// secret resolution (`vault://`, `gcp://`, `aws-sm://`, `env://`, `file://`).
+    #[must_use]
+    pub fn with_secret_resolver(
+        mut self,
+        resolver: crate::secret_resolver::SecretResolver,
+    ) -> Self {
+        self.secret_resolver = resolver;
+        self
     }
 
     /// Returns the shared [`EnginePlatform`] powering this runtime.
@@ -689,14 +749,45 @@ impl IsolateRuntime {
     /// Returns [`IsolateRuntimeError`] on artifact resolution, AOT compile, or CAS error.
     pub fn build_template(
         &mut self,
-        _tenant: &str,
+        tenant: &str,
         template_id: &str,
         version: u64,
         spec: &TemplateSpec,
     ) -> Result<TemplateBuildOutcome, IsolateRuntimeError> {
+        self.build_template_with_parent(tenant, template_id, version, spec, None)
+    }
+
+    /// Builds an L0 isolate template from `spec.base_image` or by inheriting
+    /// the CAS artifact from a `Ready` parent isolate template (`parent`,
+    /// Issue #123).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IsolateRuntimeError`] on artifact resolution, AOT compile, or CAS error.
+    pub fn build_template_with_parent(
+        &mut self,
+        _tenant: &str,
+        template_id: &str,
+        version: u64,
+        spec: &TemplateSpec,
+        parent: Option<&mabox_control::ResolvedParentTemplate>,
+    ) -> Result<TemplateBuildOutcome, IsolateRuntimeError> {
         let mut logs = Vec::new();
         let policy = SandboxPolicy::default();
-        let resolved = self.resolve_isolate_artifact(&spec.base_image, &policy)?;
+        let source_ref = if let Some(parent) = parent {
+            let _ = template_builder::protect_parent_template_artifacts(
+                &self.config.storage,
+                parent,
+                None,
+            );
+            parent
+                .rootfs_digest
+                .as_deref()
+                .map_or_else(|| spec.base_image.clone(), |d| format!("cas://{d}"))
+        } else {
+            spec.base_image.clone()
+        };
+        let resolved = self.resolve_isolate_artifact(&source_ref, &policy)?;
         let blob_ref = self.config.storage.put_file(&resolved.path)?;
         let rootfs_digest = blob_ref.digest.as_str().to_owned();
         logs.push(format!(
@@ -716,8 +807,19 @@ impl IsolateRuntime {
             ));
         }
 
-        let cache_key = template_builder::compute_template_cache_key(&rootfs_digest, &spec.steps);
-        let mut oci_metadata = TemplateOciMetadata::default();
+        let cache_key = if let Some(parent) = parent {
+            template_builder::compute_incremental_template_cache_key(parent, &spec.steps)
+        } else {
+            template_builder::compute_template_cache_key(&rootfs_digest, &spec.steps)
+        };
+        let mut oci_metadata = parent.map_or_default(|p| p.oci_metadata.clone());
+        for step in &spec.steps {
+            if let mabox_control::TemplateBuildStep::Env { vars } = step {
+                for (k, v) in vars {
+                    oci_metadata.env.insert(k.clone(), v.clone());
+                }
+            }
+        }
         oci_metadata
             .env
             .insert("MABOX_TEMPLATE_ID".to_owned(), template_id.to_owned());
@@ -747,32 +849,34 @@ impl IsolateRuntime {
         &self,
         secret_ref: &str,
         env_name: &str,
+        tenant: Option<&str>,
     ) -> Result<String, IsolateRuntimeError> {
-        if let Some(val) = self.config.secret_overrides.get(secret_ref) {
-            return Ok(val.clone());
-        }
-        if let Some(var) = secret_ref.strip_prefix("env://") {
-            return env::var(var).map_err(|_| {
-                IsolateRuntimeError::Config(format!(
-                    "secret {env_name} references env://{var}, which is not set on host"
-                ))
-            });
-        }
-        if let Some(path) = secret_ref.strip_prefix("file://") {
-            let raw = fs::read_to_string(path).map_err(|err| {
-                IsolateRuntimeError::Config(format!(
-                    "secret {env_name} failed to read file://{path}: {err}"
-                ))
-            })?;
-            return Ok(raw.trim_end_matches(['\r', '\n']).to_owned());
-        }
-        Err(IsolateRuntimeError::Config(format!(
-            "secret {env_name} uses unresolved secret_ref {secret_ref:?} (provide secret_overrides, env://, or file://)"
-        )))
+        crate::egress_proxy::resolve_proxy_secret(
+            &self.secret_resolver,
+            &self.config.secret_overrides,
+            secret_ref,
+            env_name,
+            tenant,
+        )
+        .map_err(IsolateRuntimeError::Config)
     }
 
     fn policy_uses_builtin_proxy(policy: &SandboxPolicy) -> bool {
         crate::egress_proxy::policy_uses_builtin_proxy(policy)
+    }
+
+    /// Returns deduplicated, sorted lowercase egress hostnames observed by the
+    /// sandbox's host-side `mabox-proxy` instance, when active.
+    #[must_use]
+    pub fn observed_egress_hosts(&self, id: &SandboxId) -> Vec<String> {
+        let guard = self
+            .sandboxes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard
+            .get(id.as_str())
+            .and_then(|record| record.proxy_handle.as_ref())
+            .map_or_else(Vec::new, ProxyServerHandle::observed_egress_hosts)
     }
 
     /// Hot-reloads the running isolate sandbox's host-side `mabox-proxy` policy.
@@ -803,13 +907,14 @@ impl IsolateRuntime {
                 id.as_str()
             )));
         };
+        let tenant = (!record.tenant.is_empty()).then_some(record.tenant.as_str());
         crate::egress_proxy::hot_reload_proxy_handle(
             id,
             handle,
             network,
             drain_active,
             |secret_ref, label| {
-                self.resolve_secret_value(secret_ref, label)
+                self.resolve_secret_value(secret_ref, label, tenant)
                     .map_err(|e| e.to_string())
             },
         )
@@ -828,13 +933,14 @@ impl IsolateRuntime {
             return Ok(StartedIsolateProxy::default());
         }
 
+        let tenant = normalized.labels.get("mabox.tenant").map(String::as_str);
         let (proxy_policy, mut proxy_env) = crate::egress_proxy::build_egress_proxy_policy(
             id,
             &normalized,
             self.config.proxy_extra_upstream_ca_pem.clone(),
             self.config.proxy_dns_overrides.clone(),
             |secret_ref, label| {
-                self.resolve_secret_value(secret_ref, label)
+                self.resolve_secret_value(secret_ref, label, tenant)
                     .map_err(|e| e.to_string())
             },
         )
@@ -1314,30 +1420,80 @@ impl RuntimeControl for IsolateRuntime {
                 }
             }
             IsolateEngineKind::Workerd => {
-                let module_file = "worker.mjs";
-                let dst_module = isolate_dir.join(module_file);
-                if resolved.path.is_file() {
-                    fs::copy(&resolved.path, &dst_module)?;
+                let compat_date = policy
+                    .labels
+                    .get("mabox.isolate_compat_date")
+                    .map(String::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&self.config.workerd_compatibility_date);
+                let is_bundle_tar = policy
+                    .labels
+                    .get("mabox.isolate_bundle_format")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("tar"));
+                let mut module_list: Vec<(String, String)> = Vec::new();
+                if is_bundle_tar && resolved.path.is_file() {
+                    let tar_bytes = fs::read(&resolved.path)?;
+                    let (files, _) = crate::promote::extract_and_validate_clean_tar(
+                        &tar_bytes,
+                        mabox_core::DEFAULT_MAX_DISTILL_BUNDLE_BYTES,
+                    )
+                    .map_err(|(_, msg)| IsolateRuntimeError::Config(msg))?;
+                    let entry_rel = policy
+                        .labels
+                        .get("mabox.isolate_entry")
+                        .cloned()
+                        .unwrap_or_else(|| "index.js".to_owned());
+                    if !files.contains_key(&entry_rel) {
+                        return Err(IsolateRuntimeError::Config(format!(
+                            "distilled workerd bundle tar is missing declared entry {entry_rel:?}"
+                        )));
+                    }
+                    // Write clean files under isolate_dir and put entry module first.
+                    for (rel, content) in &files {
+                        let dst = isolate_dir.join(rel);
+                        if let Some(parent) = dst.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::write(&dst, content)?;
+                        if self.config.run_as_uid.is_some() {
+                            ensure_world_readable_file(&dst);
+                        }
+                    }
+                    module_list.push((entry_rel.clone(), entry_rel.clone()));
+                    for rel in files.keys() {
+                        if rel != &entry_rel {
+                            module_list.push((rel.clone(), rel.clone()));
+                        }
+                    }
                 } else {
-                    fs::write(
-                        &dst_module,
-                        "export default { async fetch() { return new Response('ok'); } };\n",
-                    )?;
+                    let module_file = "worker.mjs";
+                    let dst_module = isolate_dir.join(module_file);
+                    if resolved.path.is_file() {
+                        fs::copy(&resolved.path, &dst_module)?;
+                    } else {
+                        fs::write(
+                            &dst_module,
+                            "export default { async fetch() { return new Response('ok'); } };\n",
+                        )?;
+                    }
+                    if self.config.run_as_uid.is_some() {
+                        ensure_world_readable_file(&dst_module);
+                    }
+                    module_list.push((module_file.to_owned(), module_file.to_owned()));
                 }
-                let capnp = build_workerd_capnp_config_with_network(
+                let capnp = build_workerd_capnp_config_with_modules(
                     &tenant_id,
                     &id_str,
                     listen_addr,
-                    module_file,
+                    &module_list,
                     &env_bindings,
-                    &self.config.workerd_compatibility_date,
+                    compat_date,
                     policy.network.allow_private_ips,
                     proxy_addr,
                 );
                 let capnp_path = isolate_dir.join("config.capnp");
                 fs::write(&capnp_path, capnp)?;
                 if self.config.run_as_uid.is_some() {
-                    ensure_world_readable_file(&dst_module);
                     ensure_world_readable_file(&capnp_path);
                 }
 
@@ -1938,6 +2094,8 @@ mod tests {
         // 3) build_template from `oci-layout://` -> stores in CAS + precompiles `.cwasm`!
         let tmpl_spec = TemplateSpec {
             base_image: format!("oci-layout://{}", layout.display()),
+            base_template_id: None,
+            isolation_class: None,
             steps: Vec::new(),
             vcpu_count: 1,
             memory_mib: 64,
@@ -2101,5 +2259,32 @@ mod tests {
 
         rt.destroy(&live_id).expect("destroy live");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_workerd_capnp_config_with_modules_supports_esm_chunks_and_wasm_submodules() {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18080);
+        let modules = vec![
+            ("index.js".to_owned(), "index.js".to_owned()),
+            ("chunks/util.mjs".to_owned(), "chunks/util.mjs".to_owned()),
+            ("core.wasm".to_owned(), "core.wasm".to_owned()),
+        ];
+        let capnp = build_workerd_capnp_config_with_modules(
+            "acme",
+            "shop-web",
+            addr,
+            &modules,
+            &BTreeMap::new(),
+            "2026-01-01",
+            false,
+            None,
+        );
+        assert!(capnp.contains("(name = \"index.js\", esModule = embed \"index.js\")"));
+        assert!(
+            capnp.contains("(name = \"chunks/util.mjs\", esModule = embed \"chunks/util.mjs\")")
+        );
+        assert!(capnp.contains("(name = \"core.wasm\", wasm = embed \"core.wasm\")"));
+        assert!(capnp.contains("compatibilityDate = \"2026-01-01\""));
+        assert!(capnp.contains("169.254.169.254/32"));
     }
 }

@@ -186,6 +186,51 @@ class MaboxClient(_BaseClientConfig):
     def services(self) -> ServicesClient:
         return ServicesClient(self)
 
+    def promote_sandbox(
+        self,
+        sandbox_id: str,
+        *,
+        service_id: str,
+        mode: str = "isolate",
+        revision_id: Optional[str] = None,
+        canary_percent: Optional[int] = None,
+        manifest_path: Optional[str] = None,
+        workdir: Optional[str] = None,
+        port: Optional[int] = None,
+        domains: Optional[Sequence[str]] = None,
+        pool: Optional[str] = None,
+        auth_mode: Optional[str] = None,
+        min_isolation: Optional[str] = None,
+        policy: Optional[Mapping[str, Any]] = None,
+        scaling: Optional[Mapping[str, Any]] = None,
+        checkpoint_id: Optional[str] = None,
+        smoke_timeout_ms: Optional[int] = None,
+        require_live_smoke: bool = False,
+        wait_ms: Optional[int] = None,
+        tenant: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        return self.services.promote_sandbox(
+            sandbox_id,
+            service_id=service_id,
+            mode=mode,
+            revision_id=revision_id,
+            canary_percent=canary_percent,
+            manifest_path=manifest_path,
+            workdir=workdir,
+            port=port,
+            domains=domains,
+            pool=pool,
+            auth_mode=auth_mode,
+            min_isolation=min_isolation,
+            policy=policy,
+            scaling=scaling,
+            checkpoint_id=checkpoint_id,
+            smoke_timeout_ms=smoke_timeout_ms,
+            require_live_smoke=require_live_smoke,
+            wait_ms=wait_ms,
+            tenant=tenant,
+        )
+
     def request(
         self,
         method: str,
@@ -517,6 +562,11 @@ class MaboxClient(_BaseClientConfig):
         return self.request(
             "POST", f"/v1/sandboxes/{quote(sandbox_id, safe='')}/agent-token", payload
         )
+
+    def get_attestation_public_keys(self, *, node_id: Optional[str] = None) -> Dict[str, Any]:
+        """Fetches active and rotated Ed25519 attestation public keys (`GET /v1/attestations/public-keys`)."""
+        qs = f"?node_id={quote(node_id, safe='')}" if node_id else ""
+        return self.request("GET", f"/v1/attestations/public-keys{qs}")
 
     def list_checkpoints(
         self, *, tenant: Optional[str] = None, sandbox: Optional[str] = None
@@ -866,6 +916,7 @@ class _SyncControlExecDriver:
                 stdout=bytes(r.get("stdout", [])),
                 stderr=bytes(r.get("stderr", [])),
                 exit_code=int(r.get("exit_code", 0)),
+                attestation=r.get("attestation"),
             )
         if phase == "Failed":
             raise MaboxError(str(res.get("error") or f"exec operation {op_id} failed"))
@@ -894,6 +945,7 @@ class _SyncControlExecDriver:
                     stdout=bytes(r.get("stdout", [])),
                     stderr=bytes(r.get("stderr", [])),
                     exit_code=int(r.get("exit_code", 0)),
+                    attestation=r.get("attestation"),
                 )
             if phase == "Failed":
                 err = res.get("operation", {}).get("error") or res.get("error")
@@ -1197,6 +1249,49 @@ class Sandbox:
         )
         return self._record
 
+    def promote(
+        self,
+        *,
+        service_id: str,
+        mode: str = "isolate",
+        revision_id: Optional[str] = None,
+        canary_percent: Optional[int] = None,
+        manifest_path: Optional[str] = None,
+        workdir: Optional[str] = None,
+        port: Optional[int] = None,
+        domains: Optional[Sequence[str]] = None,
+        pool: Optional[str] = None,
+        auth_mode: Optional[str] = None,
+        min_isolation: Optional[str] = None,
+        policy: Optional[Mapping[str, Any]] = None,
+        scaling: Optional[Mapping[str, Any]] = None,
+        checkpoint_id: Optional[str] = None,
+        smoke_timeout_ms: Optional[int] = None,
+        require_live_smoke: bool = False,
+        wait_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return self.client.promote_sandbox(
+            self.id,
+            service_id=service_id,
+            mode=mode,
+            revision_id=revision_id,
+            canary_percent=canary_percent,
+            manifest_path=manifest_path,
+            workdir=workdir,
+            port=port,
+            domains=domains,
+            pool=pool,
+            auth_mode=auth_mode,
+            min_isolation=min_isolation,
+            policy=policy,
+            scaling=scaling,
+            checkpoint_id=checkpoint_id,
+            smoke_timeout_ms=smoke_timeout_ms,
+            require_live_smoke=require_live_smoke,
+            wait_ms=wait_ms,
+            tenant=self.tenant,
+        )
+
     def exec(
         self,
         command: ExecCommand,
@@ -1329,6 +1424,11 @@ class Sandbox:
         cp = self.pause(checkpoint_id, timeout_ms=timeout_ms)
         self.resume(timeout_ms=timeout_ms)
         return cp
+
+    def get_attestation_public_keys(self, *, node_id: Optional[str] = None) -> Dict[str, Any]:
+        """Fetches active and rotated Ed25519 attestation public keys (`GET /v1/attestations/public-keys`)."""
+        qs = f"?node_id={quote(node_id, safe='')}" if node_id else ""
+        return self.request("GET", f"/v1/attestations/public-keys{qs}")
 
     def list_checkpoints(self) -> List[Dict[str, Any]]:
         return self.client.list_checkpoints(tenant=self.tenant, sandbox=self.id)
@@ -1542,6 +1642,51 @@ class AsyncMaboxClient(_BaseClientConfig):
     @property
     def services(self) -> AsyncServicesClient:
         return AsyncServicesClient(self)
+
+    async def promote_sandbox(
+        self,
+        sandbox_id: str,
+        *,
+        service_id: str,
+        mode: str = "isolate",
+        revision_id: Optional[str] = None,
+        canary_percent: Optional[int] = None,
+        manifest_path: Optional[str] = None,
+        workdir: Optional[str] = None,
+        port: Optional[int] = None,
+        domains: Optional[Sequence[str]] = None,
+        pool: Optional[str] = None,
+        auth_mode: Optional[str] = None,
+        min_isolation: Optional[str] = None,
+        policy: Optional[Mapping[str, Any]] = None,
+        scaling: Optional[Mapping[str, Any]] = None,
+        checkpoint_id: Optional[str] = None,
+        smoke_timeout_ms: Optional[int] = None,
+        require_live_smoke: bool = False,
+        wait_ms: Optional[int] = None,
+        tenant: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        return await self.services.promote_sandbox(
+            sandbox_id,
+            service_id=service_id,
+            mode=mode,
+            revision_id=revision_id,
+            canary_percent=canary_percent,
+            manifest_path=manifest_path,
+            workdir=workdir,
+            port=port,
+            domains=domains,
+            pool=pool,
+            auth_mode=auth_mode,
+            min_isolation=min_isolation,
+            policy=policy,
+            scaling=scaling,
+            checkpoint_id=checkpoint_id,
+            smoke_timeout_ms=smoke_timeout_ms,
+            require_live_smoke=require_live_smoke,
+            wait_ms=wait_ms,
+            tenant=tenant,
+        )
 
     async def request(
         self,
@@ -1886,6 +2031,13 @@ class AsyncMaboxClient(_BaseClientConfig):
         return await self.request(
             "POST", f"/v1/sandboxes/{quote(sandbox_id, safe='')}/agent-token", payload
         )
+
+    async def get_attestation_public_keys(
+        self, *, node_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Fetches active and rotated Ed25519 attestation public keys (`GET /v1/attestations/public-keys`)."""
+        qs = f"?node_id={quote(node_id, safe='')}" if node_id else ""
+        return await self.request("GET", f"/v1/attestations/public-keys{qs}")
 
     async def list_checkpoints(
         self, *, tenant: Optional[str] = None, sandbox: Optional[str] = None
@@ -2236,6 +2388,7 @@ class _AsyncControlExecDriver:
                 stdout=bytes(r.get("stdout", [])),
                 stderr=bytes(r.get("stderr", [])),
                 exit_code=int(r.get("exit_code", 0)),
+                attestation=r.get("attestation"),
             )
         if phase == "Failed":
             raise MaboxError(str(res.get("error") or f"exec operation {op_id} failed"))
@@ -2264,6 +2417,7 @@ class _AsyncControlExecDriver:
                     stdout=bytes(r.get("stdout", [])),
                     stderr=bytes(r.get("stderr", [])),
                     exit_code=int(r.get("exit_code", 0)),
+                    attestation=r.get("attestation"),
                 )
             if phase == "Failed":
                 err = res.get("operation", {}).get("error") or res.get("error")
@@ -2567,6 +2721,49 @@ class AsyncSandbox:
         )
         return self._record
 
+    async def promote(
+        self,
+        *,
+        service_id: str,
+        mode: str = "isolate",
+        revision_id: Optional[str] = None,
+        canary_percent: Optional[int] = None,
+        manifest_path: Optional[str] = None,
+        workdir: Optional[str] = None,
+        port: Optional[int] = None,
+        domains: Optional[Sequence[str]] = None,
+        pool: Optional[str] = None,
+        auth_mode: Optional[str] = None,
+        min_isolation: Optional[str] = None,
+        policy: Optional[Mapping[str, Any]] = None,
+        scaling: Optional[Mapping[str, Any]] = None,
+        checkpoint_id: Optional[str] = None,
+        smoke_timeout_ms: Optional[int] = None,
+        require_live_smoke: bool = False,
+        wait_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return await self.client.promote_sandbox(
+            self.id,
+            service_id=service_id,
+            mode=mode,
+            revision_id=revision_id,
+            canary_percent=canary_percent,
+            manifest_path=manifest_path,
+            workdir=workdir,
+            port=port,
+            domains=domains,
+            pool=pool,
+            auth_mode=auth_mode,
+            min_isolation=min_isolation,
+            policy=policy,
+            scaling=scaling,
+            checkpoint_id=checkpoint_id,
+            smoke_timeout_ms=smoke_timeout_ms,
+            require_live_smoke=require_live_smoke,
+            wait_ms=wait_ms,
+            tenant=self.tenant,
+        )
+
     def exec(
         self,
         command: ExecCommand,
@@ -2707,6 +2904,13 @@ class AsyncSandbox:
         cp = await self.pause(checkpoint_id, timeout_ms=timeout_ms)
         await self.resume(timeout_ms=timeout_ms)
         return cp
+
+    async def get_attestation_public_keys(
+        self, *, node_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Fetches active and rotated Ed25519 attestation public keys (`GET /v1/attestations/public-keys`)."""
+        qs = f"?node_id={quote(node_id, safe='')}" if node_id else ""
+        return await self.request("GET", f"/v1/attestations/public-keys{qs}")
 
     async def list_checkpoints(self) -> List[Dict[str, Any]]:
         return await self.client.list_checkpoints(tenant=self.tenant, sandbox=self.id)

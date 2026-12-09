@@ -450,6 +450,19 @@ pub enum SandboxDataRpcKind {
         drain_active: bool,
         fence_token: u64,
     },
+    /// Distills an L3 sandbox into a verified L0 isolate CAS artifact according
+    /// to `.mabox/output/manifest.json`, running an in-sandbox smoke check
+    /// before writing any bytes to CAS (RFC-0003 §7, Issue #124).
+    DistillIsolate {
+        workdir: String,
+        manifest_path: String,
+        smoke_timeout_ms: u64,
+        #[serde(default)]
+        require_live_smoke: bool,
+        max_bundle_bytes: u64,
+        max_assets_bytes: u64,
+        fence_token: u64,
+    },
 }
 
 /// One queued control-plane direct binary `fs` / streaming `archive` RPC for a worker.
@@ -493,6 +506,8 @@ pub enum DataRpcResultPayload {
         exit_code: Option<i32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attestation: Option<Box<crate::SignedExecutionAttestation>>,
     },
     MountFlush(VfsFlushReport),
     MountDiff(VfsDiffReport),
@@ -512,6 +527,7 @@ pub enum DataRpcResultPayload {
         upstream_proxy_host: Option<String>,
         drained_active: bool,
     },
+    DistilledIsolate(Box<mabox_core::DistilledIsolateArtifact>),
     Error {
         status: u16,
         message: String,
@@ -1094,6 +1110,19 @@ impl DirectExecHub {
         exit_code: Option<i32>,
         error: Option<String>,
     ) -> Option<DirectExecSnapshot> {
+        self.complete_with_attestation(operation_id, stdout, stderr, exit_code, error, None)
+    }
+
+    /// Marks `operation_id` completed with optional host-signed execution attestation.
+    pub fn complete_with_attestation(
+        &self,
+        operation_id: &str,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        exit_code: Option<i32>,
+        error: Option<String>,
+        attestation: Option<crate::SignedExecutionAttestation>,
+    ) -> Option<DirectExecSnapshot> {
         let entry = self.entries.pin().get(operation_id).cloned()?;
         let (snap, notify) = {
             let mut guard = entry.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1109,6 +1138,7 @@ impl DirectExecHub {
                 stderr,
                 exit_code,
                 error,
+                attestation,
             });
             (guard.snapshot(), Arc::clone(&guard.notify))
         };

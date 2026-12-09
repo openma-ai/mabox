@@ -605,11 +605,16 @@ fn send_request_on_stream(
         req.push_str(bearer.trim());
         req.push_str("\r\n");
     }
+    let has_content_type = extra_headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("content-type"));
     for (name, value) in extra_headers {
         let _ = write!(req, "{name}: {value}\r\n");
     }
     if body.is_some() {
-        req.push_str("Content-Type: application/json\r\n");
+        if !has_content_type {
+            req.push_str("Content-Type: application/json\r\n");
+        }
         let _ = write!(req, "Content-Length: {}\r\n", payload.len());
     }
     req.push_str("\r\n");

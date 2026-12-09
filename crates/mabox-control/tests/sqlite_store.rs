@@ -98,6 +98,7 @@ fn sqlite_store_full_lifecycle_parity_and_cold_reopen() {
             observed: SandboxStateWire::Running,
             checkpoint: None,
             error: None,
+            attestation: None,
         };
         let sb_sql = sqlite
             .apply_node_event(&key, started_event.clone())
@@ -144,6 +145,7 @@ fn sqlite_store_full_lifecycle_parity_and_cold_reopen() {
             stderr: vec![b'e', b'r', b'r'],
             exit_code: 0,
             error: None,
+            attestation: None,
         };
         sqlite
             .apply_node_exec_result(&key, exec_outcome.clone())
@@ -171,6 +173,7 @@ fn sqlite_store_full_lifecycle_parity_and_cold_reopen() {
                 source_sandbox: "sb-1".to_owned(),
             }),
             error: None,
+            attestation: None,
         };
         sqlite
             .apply_node_event(&key, paused_event)

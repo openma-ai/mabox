@@ -1,6 +1,6 @@
 # ADR-020: Pluggable Versioned Harness Catalog, Stdio ACP Proxy, and Serverless Agent Scaling
 
-- **Status**: Accepted (Stage A implemented; Stage B in progress)
+- **Status**: Accepted (Stages A, B, and C implemented)
 - **Date**: 2026-12-06
 - **Prerequisites**: [ADR-008](./ADR-008-shared-template-lazy-memory-fast-path.md), [ADR-011](./ADR-011-oci-template-builder.md), [ADR-013](./ADR-013-production-fast-path-snapshot-network-and-defaults.md), [ADR-014](./ADR-014-abstract-isolation-tiers-and-serverless-services.md), [ADR-015](./ADR-015-host-managed-vfs.md), [ADR-019](./ADR-019-memory-layer-compaction-pareto-frontier.md)
 
@@ -138,4 +138,4 @@ Users deliver pure business or evaluation OCI images without installing or pinni
 
 1. **Stage A (PR #77)**: `ADR-020`, `HarnessCatalog` (`/v1/harnesses`, `MABOX_HARNESSES_JSON`, `SandboxPolicy.harness`, `TemplateSpec.harness`), `RestoreOptions.policy_override` on `op: "restore"`, Firecracker/PID 1 read-only harness mount & two-step `MS_BIND | MS_REMOUNT | MS_RDONLY` `override_paths`, and `cgroup v2 freezer` (`engine_kit/resources.rs` + `crun.rs`).
 2. **Stage B (PR #78 & follow-up)**: `mabox-edge-proxy` 3-pipe `/_mabox/agent/{sandbox}/stdio` WebSocket endpoint, pure Sans-I/O `mabox-protocol::acp` (`AcpSessionFsm` with fail-closed `clientCapabilities` isolation, NDJSON classifier, bidirectional path rewriter), `mabox acp` & `mabox stdio` CLI (cloud WSS + local `vsock:1024` 3-pipe + turn-aware auto-pause/auto-resume + raw 3-pipe passthrough), `Payload::ConfigureDefaults` runtime environment injection into `mabox-guest-agent`, and thin TS/Python SDK helpers.
-3. **Stage C (Follow-up)**: Intent-aware `Dormant` Edge routing + minimal pushdown (`ReadFile` range, `Walk`/`Glob`, bounded `Grep`, `WriteFile(expected_sha256)`, `ExecFinished.oom_killed`, `Dormant` O(1) fork) + native `codex-exec-server` WS endpoint.
+3. **Stage C (Issue #122)**: Intent-aware `Dormant` Edge routing (`DormantEdgeRoutingFsm` + `evaluate_dormant_edge_route` + `coalesce_auto_wake`), minimal FS pushdown (range `ReadFile(offset, max_bytes)` across host & `Ext4Reader`, bounded `Walk`/`Glob`, bounded `Grep`, optimistic CAS `WriteFile(expected_sha256)` with `409 Conflict` / `cas_conflict`), `Payload::ExecFinished.oom_killed` (never misclassifying operator `SIGKILL`), O(1) `Dormant` fork (`op: "fork"` cloning `dormant_upper/` via CoW `reflink` with zero VM boot), and native `mabox-edge-proxy` `GET /_mabox/agent/{sandbox}/codex-exec-server` JSON-RPC 2.0 WebSocket endpoint.

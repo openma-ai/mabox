@@ -2196,6 +2196,7 @@ dependencies = [
  "papaya",
  "postgres",
  "postgres-openssl",
+ "ring",
  "rmp-serde",
  "rusqlite",
  "rustls",
@@ -2258,6 +2259,27 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "mabox-git"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "flate2",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "reqwest 0.13.5",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "toml",
+ "zstd",
 ]
 
 [[package]]

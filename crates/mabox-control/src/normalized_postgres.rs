@@ -34,11 +34,13 @@ use crate::{
     OperationListFilter, OperationListPage, OperationPhase, OperationRef, PREEMPTION_PARKED_ACTION,
     PersistedExecRequest, PersistedExecResult, PersistedIdempotency, PersistedNode,
     PersistedOperation, PersistedSandbox, PersistedSpec, PruneStats, RebalanceAction,
-    RebalanceConfig, RebalanceExecutionReport, STATE_VERSION, SandboxKey, SandboxListFilter,
-    SandboxListPage, SandboxPolicy, SandboxRecord, SandboxStateWire, SchedulerStrategy, StoreError,
-    TemplateBuildEvent, TemplateRecord, apply_template_build_event, build_postgres_tls,
+    RebalanceConfig, RebalanceExecutionReport, ResolvedParentTemplate, STATE_VERSION, SandboxKey,
+    SandboxListFilter, SandboxListPage, SandboxPolicy, SandboxRecord, SandboxStateWire,
+    SchedulerStrategy, StoreError, TemplateBuildEvent, TemplateRecord, TemplateStatus,
+    apply_template_build_event, build_postgres_tls, check_template_delete_safety,
     decode_operation_cursor, decode_sandbox_cursor, encode_operation_cursor, encode_sandbox_cursor,
-    extract_live_disk_snapshot_metadata, normalize_pool_id, unix_now_ms, validate_api_key_id,
+    extract_live_disk_snapshot_metadata, normalize_pool_id, normalize_template_record_with_parent,
+    resolve_and_validate_incremental_parent, unix_now_ms, validate_api_key_id,
     validate_api_key_record, validate_checkpoint_id, validate_template_id,
 };
 
@@ -850,7 +852,7 @@ impl NormalizedPostgresStore {
                 "SELECT \
                      o.operation_id, o.kind, o.tenant_id, o.sandbox_id, o.phase, \
                      o.generation, o.fence_token, o.command, o.error, \
-                     r.operation_id, r.request_id, r.stdout, r.stderr, r.exit_code, r.error \
+                     r.operation_id, r.request_id, r.stdout, r.stderr, r.exit_code, r.error, r.attestation \
                  FROM mabox_operations o \
                  LEFT JOIN mabox_exec_results r \
                      ON r.operation_id = o.operation_id \
@@ -2038,6 +2040,7 @@ impl NormalizedPostgresStore {
             durable_unix_ms,
             snapshot_kind: CheckpointKind::FullMemoryAndDisk,
             metadata: BTreeMap::new(),
+            attestation: None,
         };
         let cp_payload = Json(&cp_rec);
         let _ = tx
@@ -2680,7 +2683,7 @@ impl NormalizedPostgresStore {
                         agent_version, supported_compat_classes, lifecycle_state, drain_reason, \
                         drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, isolation_classes, capabilities, \
                         capacity_cpu_millicores, capacity_gpus, gpu_model, gpu_vram_mib, \
-                        cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, availability_zone, node_role, host_zram, mesh_advertise_addr \
+                        cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, availability_zone, node_role, host_zram, mesh_advertise_addr, attestation_public_key \
                  FROM mabox_nodes ORDER BY insert_order ASC",
                 &[],
             )
@@ -2717,7 +2720,7 @@ impl NormalizedPostgresStore {
                         agent_version, supported_compat_classes, lifecycle_state, drain_reason, \
                         drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, isolation_classes, capabilities, \
                         capacity_cpu_millicores, capacity_gpus, gpu_model, gpu_vram_mib, \
-                        cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, availability_zone, node_role, host_zram, mesh_advertise_addr \
+                        cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, availability_zone, node_role, host_zram, mesh_advertise_addr, attestation_public_key \
                  FROM mabox_nodes \
                  WHERE pool = $1 AND node_role = 'cache_only' \
                  ORDER BY node_id ASC",
@@ -3653,17 +3656,30 @@ impl NormalizedPostgresStore {
             validate_template_id(alias)?;
         }
         record.spec.validate()?;
+        let mut normalized = record.clone();
+        if normalized.effective_base_template_id().is_some() {
+            let tenant_templates = self.list_templates_async(Some(&normalized.tenant)).await?;
+            let require_ready = normalized.status == TemplateStatus::Pending;
+            if let Some(parent) = resolve_and_validate_incremental_parent(
+                &normalized,
+                &tenant_templates,
+                require_ready,
+            )? {
+                normalize_template_record_with_parent(&mut normalized, parent);
+            }
+        }
         let client = self.get_client().await?;
-        let pool = record.pool().to_owned();
-        let status = record.status.as_str();
-        let version = u64_to_i64(record.version, "template.version")?;
-        let updated = u64_to_i64(record.updated_unix_ms, "template.updated_unix_ms")?;
+        let pool = normalized.pool().to_owned();
+        let status = normalized.status.as_str();
+        let version = u64_to_i64(normalized.version, "template.version")?;
+        let updated = u64_to_i64(normalized.updated_unix_ms, "template.updated_unix_ms")?;
+        let base_template_id = normalized.effective_base_template_id().map(str::to_owned);
         let stmt = client
             .prepare_cached(
                 "INSERT INTO mabox_templates \
                  (tenant_id, template_id, alias, pool, status, version, payload, updated_unix_ms, \
-                  canonical_rootfs_digest, artifacts_by_format_json) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+                  canonical_rootfs_digest, artifacts_by_format_json, base_template_id) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
                  ON CONFLICT (tenant_id, template_id) DO UPDATE SET \
                    alias = EXCLUDED.alias, \
                    pool = EXCLUDED.pool, \
@@ -3672,7 +3688,8 @@ impl NormalizedPostgresStore {
                    payload = EXCLUDED.payload, \
                    updated_unix_ms = EXCLUDED.updated_unix_ms, \
                    canonical_rootfs_digest = EXCLUDED.canonical_rootfs_digest, \
-                   artifacts_by_format_json = EXCLUDED.artifacts_by_format_json",
+                   artifacts_by_format_json = EXCLUDED.artifacts_by_format_json, \
+                   base_template_id = EXCLUDED.base_template_id",
             )
             .await
             .map_err(backend_err)?;
@@ -3680,21 +3697,22 @@ impl NormalizedPostgresStore {
             .execute(
                 &stmt,
                 &[
-                    &record.tenant,
-                    &record.template_id,
-                    &record.alias,
+                    &normalized.tenant,
+                    &normalized.template_id,
+                    &normalized.alias,
                     &pool,
                     &status,
                     &version,
-                    &Json(record),
+                    &Json(&normalized),
                     &updated,
-                    &record.canonical_rootfs_digest,
-                    &Json(&record.artifacts_by_format),
+                    &normalized.canonical_rootfs_digest,
+                    &Json(&normalized.artifacts_by_format),
+                    &base_template_id,
                 ],
             )
             .await
             .map_err(backend_err)?;
-        Ok(record.clone())
+        Ok(normalized)
     }
 
     /// Looks up a template by `(tenant, template_id_or_alias)`.
@@ -3779,6 +3797,11 @@ impl NormalizedPostgresStore {
         tenant: &str,
         id_or_alias: &str,
     ) -> Result<Option<TemplateRecord>, ControlError> {
+        let Some(target) = self.get_template_async(tenant, id_or_alias).await? else {
+            return Ok(None);
+        };
+        let tenant_templates = self.list_templates_async(Some(tenant)).await?;
+        check_template_delete_safety(tenant, &target.template_id, &tenant_templates)?;
         let client = self.get_client().await?;
         let by_id_stmt = client
             .prepare_cached(
@@ -3788,29 +3811,8 @@ impl NormalizedPostgresStore {
             )
             .await
             .map_err(backend_err)?;
-        if let Some(row) = client
-            .query_opt(&by_id_stmt, &[&tenant, &id_or_alias])
-            .await
-            .map_err(backend_err)?
-        {
-            let payload: Json<TemplateRecord> = row.try_get(0).map_err(backend_err)?;
-            return Ok(Some(payload.0));
-        }
-        let by_alias_stmt = client
-            .prepare_cached(
-                "DELETE FROM mabox_templates \
-                 WHERE ctid = (\
-                     SELECT ctid FROM mabox_templates \
-                     WHERE tenant_id = $1 AND alias = $2 \
-                     ORDER BY template_id ASC \
-                     LIMIT 1\
-                 ) \
-                 RETURNING payload",
-            )
-            .await
-            .map_err(backend_err)?;
         let row = client
-            .query_opt(&by_alias_stmt, &[&tenant, &id_or_alias])
+            .query_opt(&by_id_stmt, &[&tenant, &target.template_id])
             .await
             .map_err(backend_err)?;
         match row {
@@ -3876,11 +3878,19 @@ impl NormalizedPostgresStore {
         for row in rows {
             let payload: Json<TemplateRecord> = row.try_get(0).map_err(backend_err)?;
             let record = payload.0;
+            let parent = if let Some(parent_id) = record.effective_base_template_id() {
+                self.get_template_async(&record.tenant, parent_id)
+                    .await?
+                    .map(|p| ResolvedParentTemplate::from_record(&p))
+            } else {
+                None
+            };
             out.push(NodeTemplateBuildDispatch {
                 tenant: record.tenant,
                 template_id: record.template_id,
                 version: record.version,
                 spec: record.spec,
+                parent,
             });
         }
         Ok(out)
@@ -4442,6 +4452,7 @@ impl NormalizedPostgresStore {
                 durable_unix_ms: event.remote_state.is_durable().then_some(event.at_unix_ms),
                 snapshot_kind,
                 metadata,
+                attestation: None,
             }
         };
         match mabox_core::fsm::checkpoint::evaluate_checkpoint_durability_transition(
@@ -5412,7 +5423,7 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
                 agent_version, supported_compat_classes, lifecycle_state, drain_reason, \
                 drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, isolation_classes, capabilities, \
                 capacity_cpu_millicores, capacity_gpus, gpu_model, gpu_vram_mib, \
-                cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, availability_zone, node_role, host_zram, mesh_advertise_addr \
+                cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, availability_zone, node_role, host_zram, mesh_advertise_addr, attestation_public_key \
          FROM mabox_nodes ORDER BY insert_order ASC",
         decode_node,
     )
@@ -5426,7 +5437,7 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
     .await?;
     let exec_results = query_all(
         tx,
-        "SELECT operation_id, request_id, stdout, stderr, exit_code, error \
+        "SELECT operation_id, request_id, stdout, stderr, exit_code, error, attestation \
          FROM mabox_exec_results ORDER BY insert_order ASC",
         |row| decode_exec_result(row, 0),
     )
@@ -5533,6 +5544,13 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
     )
     .await?;
 
+    let mut attestation_keys = Vec::new();
+    for node in &nodes {
+        if let Some(pk) = &node.attestation_public_key {
+            crate::upsert_attestation_key_in_vec(&mut attestation_keys, pk.clone());
+        }
+    }
+
     Ok(ControlState {
         version,
         store_revision: meta_rev.max(rev_seq),
@@ -5554,6 +5572,7 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
         service_replicas: Vec::new(),
         exchanges,
         private_networks,
+        attestation_keys,
         next_sequence: meta_seq.max(ctrl_seq),
     })
 }
@@ -5968,6 +5987,7 @@ async fn apply_node_delta(
         let availability_zone = crate::normalize_availability_zone(node.availability_zone.clone());
         let node_role = node.role.as_str();
         let host_zram = node.host_zram.as_ref().map(Json);
+        let attestation_public_key = node.attestation_public_key.as_ref().map(Json);
         let insert_order = usize_to_i64(order, "node.insert_order")?;
         let stmt = tx
             .prepare_cached(
@@ -5979,8 +5999,8 @@ async fn apply_node_delta(
                      drain_reason, drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, \
                      isolation_classes, capabilities, capacity_cpu_millicores, capacity_gpus, \
                      gpu_model, gpu_vram_mib, cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, \
-                     availability_zone, node_role, host_zram, mesh_advertise_addr, insert_order\
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35) \
+                     availability_zone, node_role, host_zram, mesh_advertise_addr, attestation_public_key, insert_order\
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36) \
                  ON CONFLICT (node_id) DO UPDATE SET \
                      last_heartbeat_unix_ms = EXCLUDED.last_heartbeat_unix_ms, \
                      capacity_cpu = EXCLUDED.capacity_cpu, \
@@ -6015,6 +6035,7 @@ async fn apply_node_delta(
                      node_role = EXCLUDED.node_role, \
                      host_zram = EXCLUDED.host_zram, \
                      mesh_advertise_addr = EXCLUDED.mesh_advertise_addr, \
+                     attestation_public_key = EXCLUDED.attestation_public_key, \
                      insert_order = EXCLUDED.insert_order",
             )
             .await
@@ -6056,6 +6077,7 @@ async fn apply_node_delta(
                 &node_role,
                 &host_zram,
                 &mesh_advertise_addr,
+                &attestation_public_key,
                 &insert_order,
             ],
         )
@@ -6127,18 +6149,20 @@ async fn apply_exec_result_delta(
         let insert_order = usize_to_i64(order, "exec_result.insert_order")?;
         let stdout = result.stdout.as_slice();
         let stderr = result.stderr.as_slice();
+        let attestation = result.attestation.as_ref().map(Json);
         let stmt = tx
             .prepare_cached(
                 "INSERT INTO mabox_exec_results (\
                      operation_id, request_id, stdout, stderr, \
-                     exit_code, error, insert_order\
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7) \
+                     exit_code, error, attestation, insert_order\
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
                  ON CONFLICT (operation_id) DO UPDATE SET \
                      request_id = EXCLUDED.request_id, \
                      stdout = EXCLUDED.stdout, \
                      stderr = EXCLUDED.stderr, \
                      exit_code = EXCLUDED.exit_code, \
                      error = EXCLUDED.error, \
+                     attestation = EXCLUDED.attestation, \
                      insert_order = EXCLUDED.insert_order",
             )
             .await
@@ -6152,6 +6176,7 @@ async fn apply_exec_result_delta(
                 &stderr,
                 &result.exit_code,
                 &result.error,
+                &attestation,
                 &insert_order,
             ],
         )
@@ -6317,6 +6342,7 @@ fn decode_idempotency(row: &Row) -> Result<PersistedIdempotency, StoreError> {
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn decode_node(row: &Row) -> Result<PersistedNode, StoreError> {
     let host_mem_pct_raw: i16 = row.try_get(6).map_err(backend_err)?;
     let host_memory_used_pct = u8::try_from(host_mem_pct_raw.clamp(0, 100)).unwrap_or(0);
@@ -6413,6 +6439,11 @@ fn decode_node(row: &Row) -> Result<PersistedNode, StoreError> {
             .ok()
             .flatten()
             .map(|v| v.0),
+        attestation_public_key: row
+            .try_get::<_, Option<Json<crate::AttestationPublicKey>>>(34)
+            .ok()
+            .flatten()
+            .map(|v| v.0),
     })
 }
 
@@ -6443,6 +6474,11 @@ pub(crate) fn decode_exec_result(
         stderr: row.try_get(offset + 3).map_err(backend_err)?,
         exit_code: row.try_get(offset + 4).map_err(backend_err)?,
         error: row.try_get(offset + 5).map_err(backend_err)?,
+        attestation: row
+            .try_get::<_, Option<Json<crate::SignedExecutionAttestation>>>(offset + 6)
+            .ok()
+            .flatten()
+            .map(|v| v.0),
     })
 }
 

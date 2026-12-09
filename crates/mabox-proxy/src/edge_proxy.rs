@@ -888,6 +888,14 @@ pub struct EdgeProxyStats {
     pub agent_fs_total: AtomicU64,
     pub agent_pty_total: AtomicU64,
     pub agent_stdio_total: AtomicU64,
+    /// Total `codex-exec-server` JSON-RPC 2.0 WebSocket sessions served at the edge.
+    pub agent_codex_exec_server_total: AtomicU64,
+    /// Total pure FS/search RPCs routed directly to `DormantLocal` at 0 vCPU / 0 RAM.
+    pub dormant_fs_pushdown_total: AtomicU64,
+    /// Total coalesced auto-wake triggers initiated from `Dormant -> Running`.
+    pub dormant_wake_triggers: AtomicU64,
+    /// Total concurrent requests coalesced behind an in-flight `Dormant -> Running` wake.
+    pub dormant_wake_coalesced: AtomicU64,
     /// Live gauge of client sockets currently parked inside `mabox-edge-proxy`.
     pub parked_connections: AtomicU64,
     /// Total connections that transitioned into the `Parked` state.
@@ -916,6 +924,10 @@ pub struct EdgeProxyStatsSnapshot {
     pub agent_fs_total: u64,
     pub agent_pty_total: u64,
     pub agent_stdio_total: u64,
+    pub agent_codex_exec_server_total: u64,
+    pub dormant_fs_pushdown_total: u64,
+    pub dormant_wake_triggers: u64,
+    pub dormant_wake_coalesced: u64,
     pub parked_connections: u64,
     pub connections_parked_total: u64,
     pub parked_wakes_total: u64,
@@ -939,6 +951,12 @@ impl EdgeProxyStats {
             agent_fs_total: self.agent_fs_total.load(Ordering::Relaxed),
             agent_pty_total: self.agent_pty_total.load(Ordering::Relaxed),
             agent_stdio_total: self.agent_stdio_total.load(Ordering::Relaxed),
+            agent_codex_exec_server_total: self
+                .agent_codex_exec_server_total
+                .load(Ordering::Relaxed),
+            dormant_fs_pushdown_total: self.dormant_fs_pushdown_total.load(Ordering::Relaxed),
+            dormant_wake_triggers: self.dormant_wake_triggers.load(Ordering::Relaxed),
+            dormant_wake_coalesced: self.dormant_wake_coalesced.load(Ordering::Relaxed),
             parked_connections: self.parked_connections.load(Ordering::Acquire),
             connections_parked_total: self.connections_parked_total.load(Ordering::Relaxed),
             parked_wakes_total: self.parked_wakes_total.load(Ordering::Relaxed),
@@ -1072,6 +1090,52 @@ impl EdgeProxyStats {
         );
         let _ = writeln!(
             out,
+            "# HELP mabox_edge_agent_codex_exec_server_total Total native codex-exec-server JSON-RPC WebSocket sessions."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE mabox_edge_agent_codex_exec_server_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "mabox_edge_agent_codex_exec_server_total{{pool=\"{escaped_pool}\"}} {}",
+            snap.agent_codex_exec_server_total
+        );
+        let _ = writeln!(
+            out,
+            "# HELP mabox_edge_dormant_fs_pushdown_total Total pure FS/search RPCs served in Dormant at 0 compute."
+        );
+        let _ = writeln!(out, "# TYPE mabox_edge_dormant_fs_pushdown_total counter");
+        let _ = writeln!(
+            out,
+            "mabox_edge_dormant_fs_pushdown_total{{pool=\"{escaped_pool}\"}} {}",
+            snap.dormant_fs_pushdown_total
+        );
+        let _ = writeln!(
+            out,
+            "# HELP mabox_edge_dormant_wake_triggers_total Total coalesced auto-wake transitions triggered from Dormant."
+        );
+        let _ = writeln!(out, "# TYPE mabox_edge_dormant_wake_triggers_total counter");
+        let _ = writeln!(
+            out,
+            "mabox_edge_dormant_wake_triggers_total{{pool=\"{escaped_pool}\"}} {}",
+            snap.dormant_wake_triggers
+        );
+        let _ = writeln!(
+            out,
+            "# HELP mabox_edge_dormant_wake_coalesced_total Total concurrent requests coalesced behind an in-flight Dormant wake."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE mabox_edge_dormant_wake_coalesced_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "mabox_edge_dormant_wake_coalesced_total{{pool=\"{escaped_pool}\"}} {}",
+            snap.dormant_wake_coalesced
+        );
+        let _ = writeln!(
+            out,
             "# HELP mabox_edge_connected_workers Current number of connected worker reverse tunnels in this pool."
         );
         let _ = writeln!(out, "# TYPE mabox_edge_connected_workers gauge");
@@ -1104,7 +1168,7 @@ impl EdgeProxyStats {
 }
 
 #[derive(Clone)]
-struct CachedRoute {
+pub(crate) struct CachedRoute {
     info: SandboxRouteInfo,
     cached_at: Instant,
 }
@@ -1127,7 +1191,7 @@ pub(crate) struct EdgeProxyState {
     pub(crate) config: EdgeProxyConfig,
     pub(crate) tunnels: Arc<EdgeTunnelRegistry>,
     pub(crate) resolver: Arc<dyn EdgeRouteResolver>,
-    route_cache: ShardedAdmissionCache<String, CachedRoute>,
+    pub(crate) route_cache: ShardedAdmissionCache<String, CachedRoute>,
     pub(crate) service_router: Arc<ServiceRouter>,
     service_roll_cursor: AtomicU64,
     resuming: ConcurrentHashMap<String, Arc<ResumingEntry>>,
@@ -2668,14 +2732,40 @@ fn rewrite_response_head_connection_close(raw_head: &[u8]) -> Vec<u8> {
     out
 }
 
+#[cfg(test)]
 pub(crate) async fn open_agent_stream_with_reroute(
     state: &EdgeProxyState,
     sandbox_id: &str,
     expected_tenant: Option<&str>,
 ) -> Result<MuxStream, (u16, &'static str, String)> {
+    open_agent_stream_with_intent(
+        state,
+        sandbox_id,
+        expected_tenant,
+        mabox_core::fsm::tunnel::DormantRequestIntent::PureFsPushdown,
+    )
+    .await
+    .map(|(stream, _)| stream)
+}
+
+/// Opens a fenced `port 0` guest-agent or zero-compute `DormantLocal` stream
+/// using intent-aware routing (`DormantEdgeRoutingFsm` / `evaluate_dormant_edge_route`):
+///
+/// - `PureFsPushdown` stays in `Dormant` at `0` vCPU / `0` RAM whenever an assigned
+///   node serves `DormantLocal`.
+/// - `LiveComputeRequired` coalesces concurrent callers into a single
+///   `Dormant -> Running` wake (`coalesce_auto_wake`) before opening the live stream.
+/// - Returns `(stream, served_dormant)`.
+pub(crate) async fn open_agent_stream_with_intent(
+    state: &EdgeProxyState,
+    sandbox_id: &str,
+    expected_tenant: Option<&str>,
+    mut intent: mabox_core::fsm::tunnel::DormantRequestIntent,
+) -> Result<(MuxStream, bool), (u16, &'static str, String)> {
     for attempt in 0..2 {
         let force_refresh = attempt > 0;
-        let route = resolve_active_route_inner(state, sandbox_id, force_refresh, true).await?;
+        let route =
+            resolve_active_route_with_intent(state, sandbox_id, force_refresh, intent).await?;
         if let Some(claim_tenant) = expected_tenant
             && !claim_tenant.is_empty()
             && !route.tenant.is_empty()
@@ -2705,16 +2795,33 @@ pub(crate) async fn open_agent_stream_with_reroute(
                 format!("sandbox {} has no assigned worker yet", route.sandbox),
             ));
         };
+        let served_dormant = route.observed.eq_ignore_ascii_case("dormant");
         match state
             .tunnels
             .open_agent_stream_with_fence(node_id, &route.sandbox, Some(route.fence_token))
             .await
         {
-            Ok(stream) => return Ok(stream),
+            Ok(stream) => {
+                if served_dormant {
+                    state
+                        .stats
+                        .dormant_fs_pushdown_total
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                return Ok((stream, served_dormant));
+            }
             Err(err) if attempt == 0 => {
+                let err_str = err.to_string();
                 state.route_cache.remove(sandbox_id);
                 state.stats.reroute_retries.fetch_add(1, Ordering::Relaxed);
-                let _ = err;
+                // If DormantFsHandler rejected pre-first-byte because a wake is in
+                // progress or live compute is required, escalate intent so attempt 1
+                // joins the coalesced wake cleanly.
+                if (err_str.contains("WAKING:") || err_str.contains("WAKE_REQUIRED:"))
+                    && state.config.auto_resume
+                {
+                    intent = mabox_core::fsm::tunnel::DormantRequestIntent::LiveComputeRequired;
+                }
             }
             Err(err) => {
                 return Err((502, "Bad Gateway", err.to_string()));
@@ -2800,21 +2907,34 @@ async fn resolve_active_route(
     sandbox_id: &str,
     force_refresh: bool,
 ) -> Result<SandboxRouteInfo, (u16, &'static str, String)> {
-    resolve_active_route_inner(state, sandbox_id, force_refresh, false).await
+    resolve_active_route_with_intent(
+        state,
+        sandbox_id,
+        force_refresh,
+        mabox_core::fsm::tunnel::DormantRequestIntent::LiveComputeRequired,
+    )
+    .await
 }
 
-async fn resolve_active_route_inner(
+async fn resolve_active_route_with_intent(
     state: &EdgeProxyState,
     sandbox_id: &str,
     force_refresh: bool,
-    allow_dormant: bool,
+    intent: mabox_core::fsm::tunnel::DormantRequestIntent,
 ) -> Result<SandboxRouteInfo, (u16, &'static str, String)> {
+    use mabox_core::fsm::tunnel::{DormantRouteDecision, evaluate_dormant_edge_route};
+
     let route_accepts = |info: &SandboxRouteInfo| {
-        if allow_dormant {
-            info.is_accepting_agent_ingress()
-        } else {
-            info.is_accepting_ingress()
-        }
+        matches!(
+            evaluate_dormant_edge_route(
+                &info.observed,
+                info.desired.as_deref(),
+                info.assigned_node.is_some(),
+                intent,
+                state.config.auto_resume,
+            ),
+            DormantRouteDecision::ServeDormantPushdown | DormantRouteDecision::ServeLiveGuest
+        )
     };
     let now = Instant::now();
     if !force_refresh
@@ -2844,36 +2964,40 @@ async fn resolve_active_route_inner(
             )
         })?;
 
-    if route_accepts(&route) {
-        state.route_cache.insert(
-            sandbox_id.to_owned(),
-            CachedRoute {
-                info: route.clone(),
-                cached_at: Instant::now(),
-            },
-        );
-        return Ok(route);
+    match evaluate_dormant_edge_route(
+        &route.observed,
+        route.desired.as_deref(),
+        route.assigned_node.is_some(),
+        intent,
+        state.config.auto_resume,
+    ) {
+        DormantRouteDecision::ServeDormantPushdown | DormantRouteDecision::ServeLiveGuest => {
+            state.route_cache.insert(
+                sandbox_id.to_owned(),
+                CachedRoute {
+                    info: route.clone(),
+                    cached_at: Instant::now(),
+                },
+            );
+            Ok(route)
+        }
+        DormantRouteDecision::TriggerOrCoalesceWake => {
+            // Evict any expired/stale cached entry before coalescing wake/resume.
+            state.route_cache.remove(sandbox_id);
+            coalesce_auto_resume(state, route).await
+        }
+        DormantRouteDecision::RejectUnavailable => {
+            state.route_cache.remove(sandbox_id);
+            Err((
+                503,
+                "Service Unavailable",
+                format!(
+                    "sandbox {} is in {} state and not accepting ingress",
+                    route.sandbox, route.observed
+                ),
+            ))
+        }
     }
-
-    // Evict any expired/stale cached entry whenever the live route is no longer accepting ingress.
-    state.route_cache.remove(sandbox_id);
-
-    if (route.observed.eq_ignore_ascii_case("paused")
-        || route.is_pausing()
-        || route.is_starting_or_restoring())
-        && state.config.auto_resume
-    {
-        return coalesce_auto_resume(state, route).await;
-    }
-
-    Err((
-        503,
-        "Service Unavailable",
-        format!(
-            "sandbox {} is in {} state and not accepting ingress",
-            route.sandbox, route.observed
-        ),
-    ))
 }
 
 fn cache_active_route(state: &EdgeProxyState, sandbox_id: &str, route: &SandboxRouteInfo) {
@@ -2975,7 +3099,9 @@ async fn drive_auto_resume_leader(
     if current.is_starting_or_restoring() {
         return wait_for_resume_ready(state, sandbox_id, deadline).await;
     }
-    if !current.observed.eq_ignore_ascii_case("paused") {
+    let is_paused = current.observed.eq_ignore_ascii_case("paused");
+    let is_dormant = current.observed.eq_ignore_ascii_case("dormant");
+    if !is_paused && !is_dormant {
         return Err((
             503,
             "Service Unavailable",
@@ -2986,10 +3112,14 @@ async fn drive_auto_resume_leader(
         ));
     }
 
-    let already_resuming = current
-        .desired
-        .as_deref()
-        .is_some_and(|desired| desired.eq_ignore_ascii_case("running"));
+    // A `Dormant` sandbox retains `desired == "running"` from initial lazy creation,
+    // so always issue `trigger_resume` (which wakes `Dormant -> Running`) rather
+    // than treating `desired == "running"` as already waking.
+    let already_resuming = is_paused
+        && current
+            .desired
+            .as_deref()
+            .is_some_and(|desired| desired.eq_ignore_ascii_case("running"));
     if !already_resuming {
         state
             .resolver
@@ -3038,6 +3168,7 @@ async fn coalesce_auto_resume(
     initial_route: SandboxRouteInfo,
 ) -> Result<SandboxRouteInfo, (u16, &'static str, String)> {
     let sandbox_id = initial_route.sandbox.clone();
+    let from_dormant = initial_route.observed.eq_ignore_ascii_case("dormant");
     let new_entry = Arc::new(ResumingEntry::new());
     let winner_or_waiter = {
         let guard = state.resuming.pin();
@@ -3059,6 +3190,12 @@ async fn coalesce_auto_resume(
                 .stats
                 .auto_resume_triggers
                 .fetch_add(1, Ordering::Relaxed);
+            if from_dormant {
+                state
+                    .stats
+                    .dormant_wake_triggers
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             let res = drive_auto_resume_leader(state, &sandbox_id, initial_route).await;
             if res.is_ok() {
                 leader_guard.mark_ready();
@@ -3070,6 +3207,12 @@ async fn coalesce_auto_resume(
                 .stats
                 .auto_resume_coalesced
                 .fetch_add(1, Ordering::Relaxed);
+            if from_dormant {
+                state
+                    .stats
+                    .dormant_wake_coalesced
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             let notified = existing.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();

@@ -32,14 +32,14 @@ use tokio_postgres::Client as PgClient;
 use crate::{StoreError, unix_now_ms};
 
 /// Latest schema version defined by this binary.
-pub const CURRENT_SCHEMA_VERSION: u32 = 9;
+pub const CURRENT_SCHEMA_VERSION: u32 = 11;
 /// Lowest database schema version this binary can safely operate against.
 pub const MIN_SUPPORTED_SCHEMA_VERSION: u32 = 1;
 /// Highest database schema version this binary can safely operate against.
 ///
 /// Starting this binary against a database whose highest applied version
 /// exceeds this constant fails closed to prevent silent schema corruption.
-pub const MAX_SUPPORTED_SCHEMA_VERSION: u32 = 9;
+pub const MAX_SUPPORTED_SCHEMA_VERSION: u32 = 11;
 
 /// Deterministic 64-bit PostgreSQL session advisory lock key (`"mabox_mi"`).
 pub const PG_MIGRATION_ADVISORY_LOCK_KEY: i64 = 0x6D61_626F_785F_6D69;
@@ -342,6 +342,28 @@ CREATE TABLE IF NOT EXISTS mabox_private_networks (\
 CREATE INDEX IF NOT EXISTS idx_mabox_private_networks_tenant_updated \
     ON mabox_private_networks (tenant, updated_unix_ms DESC);";
 
+const PG_V10_EXPAND_SQL: &str = "\
+ALTER TABLE mabox_templates ADD COLUMN IF NOT EXISTS base_template_id TEXT;\
+CREATE INDEX IF NOT EXISTS idx_mabox_templates_tenant_base_status \
+    ON mabox_templates (tenant_id, base_template_id, status);";
+
+const SQLITE_V10_EXPAND_SQL: &str = "\
+CREATE TABLE IF NOT EXISTS mabox_templates (\
+    tenant TEXT NOT NULL,\
+    template_id TEXT NOT NULL,\
+    payload_json TEXT NOT NULL,\
+    PRIMARY KEY (tenant, template_id)\
+);\
+CREATE INDEX IF NOT EXISTS idx_mabox_templates_tenant \
+    ON mabox_templates (tenant);";
+
+const PG_V11_EXPAND_SQL: &str = "\
+ALTER TABLE mabox_nodes ADD COLUMN IF NOT EXISTS attestation_public_key JSONB;\
+ALTER TABLE mabox_exec_results ADD COLUMN IF NOT EXISTS attestation JSONB;";
+
+const SQLITE_V11_EXPAND_SQL: &str = "\
+ALTER TABLE mabox_exec_results ADD COLUMN attestation_json TEXT;";
+
 /// Returns the ordered catalog of all embedded Expand-Contract schema migrations.
 #[must_use]
 pub fn migration_catalog(
@@ -411,6 +433,20 @@ pub fn migration_catalog(
             phase: MigrationPhase::Expand,
             pg_sql: PG_V9_EXPAND_SQL,
             sqlite_sql: SQLITE_V9_EXPAND_SQL,
+        },
+        SchemaMigration {
+            version: 10,
+            name: "incremental_template_lineage_expand",
+            phase: MigrationPhase::Expand,
+            pg_sql: PG_V10_EXPAND_SQL,
+            sqlite_sql: SQLITE_V10_EXPAND_SQL,
+        },
+        SchemaMigration {
+            version: 11,
+            name: "execution_attestations_expand",
+            phase: MigrationPhase::Expand,
+            pg_sql: PG_V11_EXPAND_SQL,
+            sqlite_sql: SQLITE_V11_EXPAND_SQL,
         },
     ]
 }
@@ -839,6 +875,15 @@ mod tests {
             capacity_cpu INTEGER NOT NULL,\
             capacity_memory_mib INTEGER NOT NULL,\
             payload_json TEXT NOT NULL\
+        );\
+        CREATE TABLE IF NOT EXISTS mabox_exec_results (\
+            operation_id TEXT PRIMARY KEY,\
+            order_seq INTEGER NOT NULL,\
+            request_id INTEGER NOT NULL,\
+            exit_code INTEGER,\
+            stdout BLOB NOT NULL,\
+            stderr BLOB NOT NULL,\
+            error TEXT\
         );";
 
     #[test]
@@ -847,13 +892,16 @@ mod tests {
 
         let before = check_sqlite_migrations(&conn, TEST_PG_V1, TEST_SQLITE_V1).expect("check");
         assert_eq!(before.current_version, 0);
-        assert_eq!(before.pending_versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(
+            before.pending_versions,
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        );
 
         let applied = apply_sqlite_migrations(&conn, TEST_PG_V1, TEST_SQLITE_V1, "0.1.0-test")
             .expect("apply");
         assert_eq!(applied.current_version, CURRENT_SCHEMA_VERSION);
         assert_eq!(applied.pending_versions, Vec::<u32>::new());
-        assert_eq!(applied.applied.len(), 9);
+        assert_eq!(applied.applied.len(), 11);
         assert_eq!(applied.applied[2].name, "abstract_isolation_tiers_expand");
         assert_eq!(applied.applied[2].phase, "expand");
         assert_eq!(applied.applied[3].name, "serverless_services_expand");
@@ -868,6 +916,13 @@ mod tests {
         assert_eq!(applied.applied[7].phase, "expand");
         assert_eq!(applied.applied[8].name, "private_networks_expand");
         assert_eq!(applied.applied[8].phase, "expand");
+        assert_eq!(
+            applied.applied[9].name,
+            "incremental_template_lineage_expand"
+        );
+        assert_eq!(applied.applied[9].phase, "expand");
+        assert_eq!(applied.applied[10].name, "execution_attestations_expand");
+        assert_eq!(applied.applied[10].phase, "expand");
 
         // Idempotent re-apply succeeds and keeps identical ledger.
         let again = apply_sqlite_migrations(&conn, TEST_PG_V1, TEST_SQLITE_V1, "0.1.0-test")

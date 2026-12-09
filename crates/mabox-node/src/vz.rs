@@ -1283,6 +1283,7 @@ pub struct AppleVzRuntime {
     sandboxes: HashMap<SandboxId, ManagedVzSandbox>,
     evicted: HashMap<SandboxId, EvictedVzSandbox>,
     last_telemetry: HashMap<SandboxId, SandboxTelemetrySnapshot>,
+    secret_resolver: crate::secret_resolver::SecretResolver,
 }
 
 impl AppleVzRuntime {
@@ -1295,7 +1296,19 @@ impl AppleVzRuntime {
             sandboxes: HashMap::new(),
             evicted: HashMap::new(),
             last_telemetry: HashMap::new(),
+            secret_resolver: crate::secret_resolver::SecretResolver::from_env(),
         }
+    }
+
+    /// Overrides the host-side [`crate::SecretResolver`] used for `mabox-proxy`
+    /// secret resolution (`vault://`, `gcp://`, `aws-sm://`, `env://`, `file://`).
+    #[must_use]
+    pub fn with_secret_resolver(
+        mut self,
+        resolver: crate::secret_resolver::SecretResolver,
+    ) -> Self {
+        self.secret_resolver = resolver;
+        self
     }
 
     /// Returns a reference to the backing `LocalFS` [`LayerStore`].
@@ -2013,6 +2026,26 @@ impl AppleVzRuntime {
         version: u64,
         spec: &TemplateSpec,
     ) -> Result<TemplateBuildOutcome, AppleVzRuntimeError> {
+        self.build_template_with_parent(tenant, template_id, version, spec, None)
+    }
+
+    /// Builds a dynamic template on Apple VZ, either from an OCI image / CAS
+    /// rootfs or incrementally via APFS `CoW` fork from a `Ready` parent template
+    /// (`parent`, Issue #123).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppleVzRuntimeError`] if OCI pull, parent artifact resolution,
+    /// `ext4` packing, CAS import, VM step execution, or snapshot creation fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn build_template_with_parent(
+        &mut self,
+        tenant: &str,
+        template_id: &str,
+        version: u64,
+        spec: &TemplateSpec,
+        parent: Option<&mabox_control::ResolvedParentTemplate>,
+    ) -> Result<TemplateBuildOutcome, AppleVzRuntimeError> {
         let mut logs = Vec::new();
         let safe_tenant = template_builder::sanitize_template_path_segment(tenant);
         let safe_template = template_builder::sanitize_template_path_segment(template_id);
@@ -2029,8 +2062,46 @@ impl AppleVzRuntime {
             let mut resolved_oci_digest = None;
             let mut oci_metadata = TemplateOciMetadata::default();
             let mut init_path = None;
+            let mut parent_golden_for_fork: Option<GoldenSnapshotRef> = None;
 
-            let base_blob = if template_builder::is_oci_base_image(&spec.base_image) {
+            let base_blob = if let Some(parent) = parent {
+                let protected = template_builder::protect_parent_template_artifacts(
+                    &self.config.storage,
+                    parent,
+                    None,
+                );
+                resolved_oci_digest.clone_from(&parent.resolved_oci_digest);
+                oci_metadata = parent.oci_metadata.clone();
+                init_path.clone_from(&parent.init_path);
+                parent_golden_for_fork.clone_from(&parent.golden_snapshot);
+                logs.push(format!(
+                    "apple-vz: incremental CoW build from parent {} v{} (protected {} CAS digests)",
+                    parent.template_id,
+                    parent.version,
+                    protected.len()
+                ));
+                if let Some(digest_hex) = parent.rootfs_digest.as_deref() {
+                    let digest = mabox_storage::Digest::parse(digest_hex)
+                        .map_err(AppleVzRuntimeError::Storage)?;
+                    self.config
+                        .storage
+                        .ensure_blob_local(&digest)
+                        .map_err(AppleVzRuntimeError::Storage)?
+                        .0
+                } else if let Some(parsed) = parse_cas_ref(&spec.base_image) {
+                    let digest = parsed.map_err(AppleVzRuntimeError::Storage)?;
+                    self.config
+                        .storage
+                        .ensure_blob_local(&digest)
+                        .map_err(AppleVzRuntimeError::Storage)?
+                        .0
+                } else {
+                    self.config
+                        .storage
+                        .put_file(&self.config.default_rootfs_image)
+                        .map_err(AppleVzRuntimeError::Storage)?
+                }
+            } else if template_builder::is_oci_base_image(&spec.base_image) {
                 logs.push(format!("apple-vz: pulling OCI image {}", spec.base_image));
                 let cache_dir = self.config.work_dir.join("oci-cache");
                 let built = template_builder::prepare_oci_rootfs_blocking(
@@ -2070,10 +2141,14 @@ impl AppleVzRuntime {
             };
 
             let rootfs_digest = base_blob.digest.as_str().to_owned();
-            let cache_seed = resolved_oci_digest
-                .as_deref()
-                .unwrap_or(rootfs_digest.as_str());
-            let cache_key = template_builder::compute_template_cache_key(cache_seed, &spec.steps);
+            let cache_key = if let Some(parent) = parent {
+                template_builder::compute_incremental_template_cache_key(parent, &spec.steps)
+            } else {
+                let cache_seed = resolved_oci_digest
+                    .as_deref()
+                    .unwrap_or(rootfs_digest.as_str());
+                template_builder::compute_template_cache_key(cache_seed, &spec.steps)
+            };
 
             let mut golden_snapshot = None;
             if spec.bake_snapshot || !spec.steps.is_empty() {
@@ -2090,9 +2165,32 @@ impl AppleVzRuntime {
                     lease_ttl: Some(Duration::from_secs(600)),
                     renewal_window: Duration::from_secs(30),
                 };
-                let build_policy =
-                    template_builder::build_isolated_build_policy(spec, init_path.clone());
-                self.launch_with_policy_internal(&bake_id, &build_spec, &build_policy, true)?;
+                if let Some(pg) = &parent_golden_for_fork {
+                    let build_policy =
+                        template_builder::build_isolated_incremental_build_policy_for_host(
+                            spec,
+                            init_path.clone(),
+                            false,
+                        );
+                    let parent_cp = CheckpointRef::from_source(
+                        pg.source_sandbox.clone(),
+                        pg.checkpoint_id.clone(),
+                    );
+                    logs.push(format!(
+                        "apple-vz: APFS CoW-forking parent Golden Snapshot {}/{} (RestoreMode::Disk)",
+                        pg.source_sandbox, pg.checkpoint_id
+                    ));
+                    self.restore_from_with_policy(
+                        &bake_id,
+                        &pg.source_sandbox,
+                        &parent_cp,
+                        &build_policy,
+                    )?;
+                } else {
+                    let build_policy =
+                        template_builder::build_isolated_build_policy(spec, init_path.clone());
+                    self.launch_with_policy_internal(&bake_id, &build_spec, &build_policy, true)?;
+                }
                 let run_res: Result<GoldenSnapshotRef, AppleVzRuntimeError> = (|| {
                     let mut req_id = 1_u64;
                     template_builder::wait_for_build_sandbox_ready(
@@ -2145,6 +2243,16 @@ impl AppleVzRuntime {
             || policy.network.default_egress == NetworkAction::Deny
     }
 
+    /// Returns deduplicated, sorted lowercase egress hostnames observed by the
+    /// sandbox's host-side `mabox-proxy` instance, when active.
+    #[must_use]
+    pub fn observed_egress_hosts(&self, id: &SandboxId) -> Vec<String> {
+        self.sandboxes
+            .get(id)
+            .and_then(|record| record.proxy_handle.as_ref())
+            .map_or_else(Vec::new, ProxyServerHandle::observed_egress_hosts)
+    }
+
     /// Hot-reloads the running Apple VZ sandbox's host-side `mabox-proxy` policy.
     ///
     /// # Errors
@@ -2169,13 +2277,14 @@ impl AppleVzRuntime {
                 id.as_str()
             )));
         };
+        let tenant = record.policy.labels.get("mabox.tenant").map(String::as_str);
         crate::egress_proxy::hot_reload_proxy_handle(
             id,
             handle,
             network,
             drain_active,
             |secret_ref, label| {
-                self.resolve_secret_value(secret_ref, label)
+                self.resolve_secret_value(secret_ref, label, tenant)
                     .map_err(|e| e.to_string())
             },
         )
@@ -2186,33 +2295,16 @@ impl AppleVzRuntime {
         &self,
         secret_ref: &str,
         name: &str,
+        tenant: Option<&str>,
     ) -> Result<String, AppleVzRuntimeError> {
-        if let Some(override_val) = self
-            .config
-            .secret_overrides
-            .get(secret_ref)
-            .or_else(|| self.config.secret_overrides.get(name))
-        {
-            return Ok(override_val.clone());
-        }
-        if let Some(env_name) = secret_ref.strip_prefix("env://") {
-            return env::var(env_name).map_err(|_| {
-                AppleVzRuntimeError::Policy(format!(
-                    "secret {name:?} references missing environment variable {env_name:?}"
-                ))
-            });
-        }
-        if let Some(file_path) = secret_ref.strip_prefix("file://") {
-            let content = fs::read_to_string(file_path).map_err(|error| {
-                AppleVzRuntimeError::Policy(format!(
-                    "secret {name:?} could not read {file_path:?}: {error}"
-                ))
-            })?;
-            return Ok(content.trim_end_matches(['\r', '\n']).to_owned());
-        }
-        Err(AppleVzRuntimeError::Policy(format!(
-            "secret {name:?} uses unsupported local ref {secret_ref:?}; use env://VAR or file:///path"
-        )))
+        crate::egress_proxy::resolve_proxy_secret(
+            &self.secret_resolver,
+            &self.config.secret_overrides,
+            secret_ref,
+            name,
+            tenant,
+        )
+        .map_err(AppleVzRuntimeError::Policy)
     }
 
     #[allow(clippy::type_complexity)]
@@ -2236,13 +2328,14 @@ impl AppleVzRuntime {
             return Ok((None, BTreeMap::new(), None));
         }
 
+        let tenant = normalized.labels.get("mabox.tenant").map(String::as_str);
         let (proxy_policy, mut proxy_env) = crate::egress_proxy::build_egress_proxy_policy(
             id,
             &normalized,
             self.config.proxy_extra_upstream_ca_pem.clone(),
             self.config.proxy_dns_overrides.clone(),
             |secret_ref, label| {
-                self.resolve_secret_value(secret_ref, label)
+                self.resolve_secret_value(secret_ref, label, tenant)
                     .map_err(|e| e.to_string())
             },
         )
@@ -2932,14 +3025,17 @@ impl AppleVzRuntime {
 
         let kernel_matches = meta.kernel_fingerprint.is_empty()
             || meta.kernel_fingerprint == file_fingerprint(&settings.kernel_image);
-        let restore_state_path =
-            if meta.has_vmstate && kernel_matches && cp_dir.join("vmstate.vz").is_file() {
-                let staged = sandbox_dir.join("restore.vz");
-                let _ = clone_file_cow(&cp_dir.join("vmstate.vz"), &staged)?;
-                Some(staged)
-            } else {
-                None
-            };
+        let restore_state_path = if policy.restore_mode != mabox_control::RestoreMode::Disk
+            && meta.has_vmstate
+            && kernel_matches
+            && cp_dir.join("vmstate.vz").is_file()
+        {
+            let staged = sandbox_dir.join("restore.vz");
+            let _ = clone_file_cow(&cp_dir.join("vmstate.vz"), &staged)?;
+            Some(staged)
+        } else {
+            None
+        };
 
         let use_policy_mounts =
             mount_policy_additions && !meta.has_data_disk && meta.host_shares.len() <= 1;

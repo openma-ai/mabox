@@ -16,8 +16,9 @@ pub mod working_set;
 pub use bdp::{
     CdnReadConfig, CdnReadStatsSnapshot, CdnReadThroughObjectStore,
     DEFAULT_MAX_ADAPTIVE_PACK_BYTES, DEFAULT_MIN_ADAPTIVE_LOOKAHEAD_CHUNKS,
-    DEFAULT_MIN_ADAPTIVE_PACK_BYTES, DEFAULT_WIRE_CHUNK_BYTES, OssBdpSnapshot, OssBdpTelemetry,
-    OssLatencyTier, compute_adaptive_lookahead_chunks, compute_adaptive_pack_target_bytes,
+    DEFAULT_MIN_ADAPTIVE_PACK_BYTES, DEFAULT_WIRE_CHUNK_BYTES, DemandReadaheadState,
+    DemandReadaheadTracker, OssBdpSnapshot, OssBdpTelemetry, OssLatencyTier,
+    compute_adaptive_lookahead_chunks, compute_adaptive_pack_target_bytes,
 };
 pub use compat::{
     DEFAULT_RETAINED_RUNTIME_SLOTS, RuntimeArtifactSlot, RuntimeCompatFingerprint,
@@ -922,7 +923,6 @@ struct LazyChunkedMemory {
     prefetch_done_lock: Mutex<()>,
     prefetch_done_cv: Condvar,
     active_prefetch_workers: AtomicUsize,
-    has_working_set: AtomicBool,
     started_working_sets: Mutex<BTreeSet<String>>,
     cancel_prefetch: AtomicBool,
     remote: Arc<dyn ArtifactBackend>,
@@ -939,6 +939,7 @@ struct LazyChunkedMemory {
     working_set_chunks_loaded: AtomicU64,
     working_set_blob_fetches: AtomicU64,
     bdp: OssBdpTelemetry,
+    readahead: DemandReadaheadTracker,
 }
 
 impl fmt::Debug for LazyChunkedMemory {
@@ -1002,7 +1003,6 @@ impl LazyChunkedMemory {
             prefetch_done_lock: Mutex::new(()),
             prefetch_done_cv: Condvar::new(),
             active_prefetch_workers: AtomicUsize::new(0),
-            has_working_set: AtomicBool::new(false),
             started_working_sets: Mutex::new(BTreeSet::new()),
             cancel_prefetch: AtomicBool::new(false),
             remote,
@@ -1019,6 +1019,7 @@ impl LazyChunkedMemory {
             working_set_chunks_loaded: AtomicU64::new(0),
             working_set_blob_fetches: AtomicU64::new(0),
             bdp: OssBdpTelemetry::new(),
+            readahead: DemandReadaheadTracker::new(),
         })
     }
 
@@ -1168,7 +1169,6 @@ impl LazyChunkedMemory {
                 return;
             }
         }
-        self.has_working_set.store(true, Ordering::Release);
         self.active_prefetch_workers.fetch_add(1, Ordering::AcqRel);
         let worker_guard = PrefetchWorkerGuard {
             mem: Arc::clone(self),
@@ -1723,12 +1723,12 @@ impl LazyChunkedMemory {
             }
 
             let primary = &self.chunks[chunk_idx];
-            // When a directed working-set profile is actively streaming, avoid
-            // competing sequential look-ahead across cold neighboring chunks.
-            // Once the directed stream completes (or when no working-set profile
-            // is attached), adapt demand look-ahead to observed OSS BDP (ADR-021)
-            // instead of pinning to a degraded ceiling.
-            let lookahead_chunks = self.effective_demand_lookahead_chunks();
+            // Unified Linux `mm/readahead.c`-isomorphic demand look-ahead capped
+            // by observed OSS BDP (`ADR-021`, `demand_readahead_bdp.ilvm`):
+            // random jumps fetch only the faulted chunk (`0` look-ahead), while
+            // contiguous sequential scans ramp exponentially up to `bdp_ceiling`.
+            let bdp_ceiling = self.bdp_demand_lookahead_ceiling();
+            let lookahead_chunks = self.readahead.on_demand_miss(chunk_idx, bdp_ceiling);
             let mut claimed = Vec::with_capacity(1 + lookahead_chunks);
             claimed.push(chunk_idx);
             let mut prev_end = primary.blob_offset + u64::from(primary.blob_len);
@@ -1766,6 +1766,9 @@ impl LazyChunkedMemory {
                 claimed.push(next_idx);
                 prev_end += next_len;
             }
+            let last_claimed = *claimed.last().unwrap_or(&chunk_idx);
+            self.readahead
+                .record_batch_end(self.next_non_zero_chunk_after(last_claimed));
 
             let batch_offset = primary.blob_offset;
             let batch_len = prev_end - batch_offset;
@@ -1839,10 +1842,7 @@ impl LazyChunkedMemory {
         Ok(())
     }
 
-    fn effective_demand_lookahead_chunks(&self) -> usize {
-        if self.has_working_set.load(Ordering::Acquire) && self.is_prefetch_active() {
-            return 0;
-        }
+    fn bdp_demand_lookahead_ceiling(&self) -> usize {
         let max_chunks = self.prefetch_chunks;
         if max_chunks <= DEFAULT_MIN_ADAPTIVE_LOOKAHEAD_CHUNKS {
             return max_chunks;
@@ -1858,6 +1858,10 @@ impl LazyChunkedMemory {
             DEFAULT_MIN_ADAPTIVE_LOOKAHEAD_CHUNKS.min(max_chunks),
             max_chunks,
         )
+    }
+
+    fn next_non_zero_chunk_after(&self, last_idx: usize) -> Option<usize> {
+        ((last_idx + 1)..self.chunks.len()).find(|&idx| self.chunks[idx].blob_len > 0)
     }
 
     fn bdp_snapshot(&self) -> OssBdpSnapshot {

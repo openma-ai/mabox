@@ -14,8 +14,8 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use rustls::pki_types::ServerName;
@@ -276,6 +276,114 @@ pub fn compute_adaptive_pack_target_bytes(
         OssLatencyTier::HighLatencyCloud => (4 * 1024 * 1024_u64).clamp(min_b, max_bytes),
     };
     target.max(tier_floor).clamp(min_b, max_bytes)
+}
+
+/// Pure Sans-I/O Linux `mm/readahead.c`-isomorphic sequentiality detector and
+/// exponential ramp controller bounded by the OSS BDP look-ahead ceiling
+/// (`ADR-021`, formally verified in `formal/ilvm/demand_readahead_bdp.ilvm`).
+///
+/// Replaces ad-hoc `if has_working_set && is_prefetch_active()` special cases
+/// with one unified policy:
+/// - **Start-of-file (`chunk_idx == 0`)**: grants an initial bounded sequential
+///   window `min(4, bdp_ceiling)` (Linux `ondemand_readahead` `index == 0` rule).
+/// - **Random jump (`chunk_idx > 0 && Some(chunk_idx) != expected_next_chunk`)**:
+///   resets `ramp_level = 0` and returns `0` look-ahead (fetches ONLY the single
+///   faulted chunk — zero wasted read amplification, zero contention with
+///   directed working-set replay).
+/// - **Sequential continuation (`Some(chunk_idx) == expected_next_chunk`)**:
+///   exponentially ramps `2 -> 4 -> 8 -> 16 -> 32` clamped to `bdp_ceiling`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DemandReadaheadState {
+    expected_next_chunk: Option<usize>,
+    ramp_level: u8,
+}
+
+impl DemandReadaheadState {
+    /// Creates a fresh cold readahead state (`expected_next_chunk = None`, `ramp_level = 0`).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            expected_next_chunk: None,
+            ramp_level: 0,
+        }
+    }
+
+    /// Computes the look-ahead chunk count for a demand miss at `chunk_idx`
+    /// given the OSS BDP ceiling `bdp_ceiling`, updating internal ramp state.
+    #[must_use]
+    pub fn on_demand_miss(&mut self, chunk_idx: usize, bdp_ceiling: usize) -> usize {
+        if bdp_ceiling == 0 {
+            self.ramp_level = 0;
+            return 0;
+        }
+        if chunk_idx == 0 {
+            self.ramp_level = 1;
+            return 4.min(bdp_ceiling);
+        }
+        if self.expected_next_chunk == Some(chunk_idx) {
+            let next_level = self.ramp_level.saturating_add(1).min(5);
+            self.ramp_level = next_level;
+            let raw_window = 1_usize << next_level;
+            raw_window.min(bdp_ceiling)
+        } else {
+            self.ramp_level = 0;
+            0
+        }
+    }
+
+    /// Records the first non-zero chunk immediately following the just-claimed
+    /// demand batch so the next contiguous fault is recognized as sequential.
+    pub fn record_batch_end(&mut self, next_non_zero_chunk: Option<usize>) {
+        self.expected_next_chunk = next_non_zero_chunk;
+    }
+
+    /// Returns the current sequential ramp level (`0` = cold/random, `1..=5` = sequential).
+    #[must_use]
+    pub const fn ramp_level(&self) -> u8 {
+        self.ramp_level
+    }
+
+    /// Returns the next chunk index expected to continue a sequential run.
+    #[must_use]
+    pub const fn expected_next_chunk(&self) -> Option<usize> {
+        self.expected_next_chunk
+    }
+}
+
+/// Thread-safe wrapper around [`DemandReadaheadState`] for concurrent demand
+/// fault dispatch inside `LazyChunkedMemory`.
+#[derive(Debug, Default)]
+pub struct DemandReadaheadTracker {
+    state: Mutex<DemandReadaheadState>,
+}
+
+impl DemandReadaheadTracker {
+    /// Creates a new tracker in cold state.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            state: Mutex::new(DemandReadaheadState::new()),
+        }
+    }
+
+    /// Evaluates the look-ahead window for a miss at `chunk_idx` under `bdp_ceiling`.
+    #[must_use]
+    pub fn on_demand_miss(&self, chunk_idx: usize, bdp_ceiling: usize) -> usize {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.on_demand_miss(chunk_idx, bdp_ceiling)
+    }
+
+    /// Advances the expected next non-zero chunk after claiming a demand batch.
+    pub fn record_batch_end(&self, next_non_zero_chunk: Option<usize>) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.record_batch_end(next_non_zero_chunk);
+    }
+
+    /// Returns a point-in-time snapshot of the pure [`DemandReadaheadState`].
+    #[must_use]
+    pub fn snapshot(&self) -> DemandReadaheadState {
+        *self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// Configuration for optional read-only Edge CDN acceleration (`ADR-021`).
@@ -864,6 +972,39 @@ mod tests {
         assert_eq!(snap.samples, 8);
         assert_eq!(snap.tier(), OssLatencyTier::HighLatencyCloud);
         assert!(snap.ewma_ttfb_ms() >= 100);
+    }
+
+    #[test]
+    fn demand_readahead_state_matches_linux_sequential_ramp_and_random_reset() {
+        let mut ra = DemandReadaheadState::new();
+
+        // Start-of-file (`chunk 0`) gets initial sequential window min(4, ceiling).
+        assert_eq!(ra.on_demand_miss(0, 16), 4);
+        assert_eq!(ra.ramp_level(), 1);
+        ra.record_batch_end(Some(5));
+
+        // Random jump to chunk 50 resets ramp to 0 and issues ZERO look-ahead!
+        assert_eq!(ra.on_demand_miss(50, 16), 0);
+        assert_eq!(ra.ramp_level(), 0);
+        ra.record_batch_end(Some(51));
+
+        // Sequential continuation ramps exponentially: 2 -> 4 -> 8 -> 16 (R2 ceiling).
+        assert_eq!(ra.on_demand_miss(51, 16), 2);
+        ra.record_batch_end(Some(54));
+        assert_eq!(ra.on_demand_miss(54, 16), 4);
+        ra.record_batch_end(Some(59));
+        assert_eq!(ra.on_demand_miss(59, 16), 8);
+        ra.record_batch_end(Some(68));
+        assert_eq!(ra.on_demand_miss(68, 16), 16);
+        ra.record_batch_end(Some(85));
+
+        // On S3 Express (`ceiling = 2`), sequential ramp stays tightly clamped at 2.
+        assert_eq!(ra.on_demand_miss(85, 2), 2);
+        ra.record_batch_end(Some(88));
+
+        // Another random jump immediately resets ramp back to 0!
+        assert_eq!(ra.on_demand_miss(200, 16), 0);
+        assert_eq!(ra.ramp_level(), 0);
     }
 
     #[test]

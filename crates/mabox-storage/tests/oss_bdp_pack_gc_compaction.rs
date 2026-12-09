@@ -179,9 +179,10 @@ fn pseudo_random_bytes(seed: u64, len: usize) -> Vec<u8> {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn bdp_adaptive_lazy_memory_tightens_on_fast_oss_and_widens_on_slow_oss() {
     let tmp = TempDir::new("bdp-lazy-mem");
-    let mem_bytes = 64 * 64 * 1024; // 64 x 64 KiB = 4 MiB
+    let mem_bytes = 96 * 64 * 1024; // 96 x 64 KiB = 6 MiB
     let mem_data = pseudo_random_bytes(42, mem_bytes);
     let mem_path = tmp.0.join("memory.bin");
     let disk_path = tmp.0.join("disk.bin");
@@ -234,16 +235,29 @@ fn bdp_adaptive_lazy_memory_tightens_on_fast_oss_and_widens_on_slow_oss() {
 
         remote_store.reset_counters();
         let mut buf = vec![0_u8; 4096];
-        // Read two non-adjacent chunks first to warm up EWMA BDP telemetry (>= 2 samples)
-        // with low-latency or high-latency observations, then read a contiguous run.
+        // 1) Start-of-file read (`chunk 0`): initial bounded sequential window (`min(4, 16) = 4`).
         view.read_at(0, &mut buf).expect("warmup 0");
         assert_eq!(buf, mem_data[..4096]);
+        let prefetched_after_init = view.lazy_stats().prefetch_chunks_loaded;
+        assert_eq!(
+            prefetched_after_init, 4,
+            "start-of-file read must grant bounded initial sequential window (4)"
+        );
+
+        // 2) Random jump to `chunk 18`: Linux `mm/readahead.c`-isomorphic policy MUST reset
+        //    ramp to 0 and issue ZERO wasted look-ahead (exactly 1 chunk fetched)!
         view.read_at(18 * 64 * 1024, &mut buf).expect("warmup 18");
         assert_eq!(buf, mem_data[18 * 64 * 1024..18 * 64 * 1024 + 4096]);
+        assert_eq!(
+            view.lazy_stats().prefetch_chunks_loaded,
+            prefetched_after_init,
+            "random jump fault MUST fetch only 1 chunk (0 wasted look-ahead)"
+        );
 
         let fetches_before_scan = remote_store.get_range_calls.load(Ordering::SeqCst);
-        // Sequential read across cold untouched chunks 40..56 (16 chunks) after warmup.
-        for chunk_idx in 40..56_usize {
+        // 3) Sequential scan across cold untouched chunks 40..72 (32 chunks) after BDP warmup:
+        //    first miss at 40 is a random jump (0 look-ahead), then 41..72 ramps 2 -> 4 -> 8 -> BDP ceiling!
+        for chunk_idx in 40..72_usize {
             let off_usize = chunk_idx * 64 * 1024;
             let off = off_usize as u64;
             view.read_at(off, &mut buf).expect("scan read");
@@ -251,6 +265,17 @@ fn bdp_adaptive_lazy_memory_tightens_on_fast_oss_and_widens_on_slow_oss() {
         }
         let scan_fetches =
             remote_store.get_range_calls.load(Ordering::SeqCst) - fetches_before_scan;
+
+        // 4) Another random jump to `chunk 90` MUST immediately reset ramp back to 0!
+        let prefetched_before_rand2 = view.lazy_stats().prefetch_chunks_loaded;
+        view.read_at(90 * 64 * 1024, &mut buf).expect("random 90");
+        assert_eq!(buf, mem_data[90 * 64 * 1024..90 * 64 * 1024 + 4096]);
+        assert_eq!(
+            view.lazy_stats().prefetch_chunks_loaded,
+            prefetched_before_rand2,
+            "random jump after sequential scan MUST reset look-ahead back to 0"
+        );
+
         let snap = view.bdp_snapshot().expect("lazy remote bdp snapshot");
         assert!(snap.samples >= 2);
         (scan_fetches, snap.tier())
@@ -261,12 +286,12 @@ fn bdp_adaptive_lazy_memory_tightens_on_fast_oss_and_widens_on_slow_oss() {
 
     assert_eq!(fast_tier, OssLatencyTier::UltraFastExpress);
     assert_eq!(slow_tier, OssLatencyTier::HighLatencyCloud);
-    // On high-TTFB OSS (85ms), BDP widens coalescing aggressively so 12 contiguous
-    // chunks finish in <= 2 Range-GETs, whereas ultra-low-latency OSS tightens
-    // lookahead (requiring >= fast_fetches > slow_fetches) to cut read amplification!
+    // On high-TTFB OSS (85ms), sequential ramp 0 -> 2 -> 4 -> 8 -> 16 finishes 32
+    // contiguous chunks in <= 6 Range-GETs, whereas ultra-low-latency OSS caps
+    // ramp tightly at 2 chunks (requiring >= 10 Range-GETs) to avoid over-read!
     assert!(
-        slow_fetches <= 2,
-        "high-latency OSS should coalesce 12 chunks into <= 2 Range-GETs, got {slow_fetches}"
+        slow_fetches <= 6,
+        "high-latency OSS should ramp to wide BDP window for 32 chunks (<= 6 Range-GETs), got {slow_fetches}"
     );
     assert!(
         fast_fetches > slow_fetches,

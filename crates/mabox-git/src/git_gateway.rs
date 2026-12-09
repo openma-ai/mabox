@@ -320,6 +320,267 @@ pub fn build_tree_object(entries: &[TreeEntry]) -> GitObject {
     GitObject::new(GitObjectKind::Tree, data)
 }
 
+/// Parses raw Git `tree` object bytes (`<mode> <name>\0<20-byte-oid>`).
+///
+/// # Errors
+///
+/// Returns [`GitGatewayError::InvalidPack`] if the binary tree encoding is malformed.
+pub fn parse_tree_entries(tree_data: &[u8]) -> Result<Vec<TreeEntry>, GitGatewayError> {
+    let mut entries = Vec::new();
+    let mut pos = 0_usize;
+    while pos < tree_data.len() {
+        let Some(space_rel) = tree_data[pos..].iter().position(|&b| b == b' ') else {
+            return Err(GitGatewayError::InvalidPack(
+                "malformed git tree entry: missing mode separator".to_owned(),
+            ));
+        };
+        let mode_end = pos + space_rel;
+        let mode = std::str::from_utf8(&tree_data[pos..mode_end])
+            .map_err(|_| GitGatewayError::InvalidPack("non-UTF8 git tree mode".to_owned()))?
+            .to_owned();
+        let name_start = mode_end + 1;
+        let Some(nul_rel) = tree_data[name_start..].iter().position(|&b| b == 0) else {
+            return Err(GitGatewayError::InvalidPack(
+                "malformed git tree entry: missing NUL terminator".to_owned(),
+            ));
+        };
+        let name_end = name_start + nul_rel;
+        let name = std::str::from_utf8(&tree_data[name_start..name_end])
+            .map_err(|_| GitGatewayError::InvalidPack("non-UTF8 git tree entry name".to_owned()))?
+            .to_owned();
+        let oid_start = name_end + 1;
+        if oid_start + 20 > tree_data.len() {
+            return Err(GitGatewayError::InvalidPack(
+                "malformed git tree entry: truncated 20-byte OID".to_owned(),
+            ));
+        }
+        let mut oid = [0_u8; 20];
+        oid.copy_from_slice(&tree_data[oid_start..oid_start + 20]);
+        entries.push(TreeEntry { mode, name, oid });
+        pos = oid_start + 20;
+    }
+    Ok(entries)
+}
+
+/// Extracts the root `tree` OID from a Git `commit` object.
+///
+/// # Errors
+///
+/// Returns [`GitGatewayError::InvalidPack`] if `commit_obj` is not a valid commit
+/// or lacks a valid `tree <oid>` header.
+pub fn extract_commit_tree_oid(commit_obj: &GitObject) -> Result<[u8; 20], GitGatewayError> {
+    if commit_obj.kind != GitObjectKind::Commit {
+        return Err(GitGatewayError::InvalidPack(format!(
+            "expected commit object, got {}",
+            commit_obj.kind.header_str()
+        )));
+    }
+    let text = std::str::from_utf8(&commit_obj.data)
+        .map_err(|_| GitGatewayError::InvalidPack("non-UTF8 commit header".to_owned()))?;
+    for line in text.lines() {
+        if line.is_empty() {
+            break;
+        }
+        if let Some(hex) = line.strip_prefix("tree ") {
+            return parse_oid_hex(hex.trim());
+        }
+    }
+    Err(GitGatewayError::InvalidPack(
+        "commit object missing `tree` header".to_owned(),
+    ))
+}
+
+/// Extracts all `parent <oid>` headers from a Git `commit` object in order.
+#[must_use]
+pub fn extract_commit_parents(commit_obj: &GitObject) -> Vec<[u8; 20]> {
+    if commit_obj.kind != GitObjectKind::Commit {
+        return Vec::new();
+    }
+    let Ok(text) = std::str::from_utf8(&commit_obj.data) else {
+        return Vec::new();
+    };
+    let mut parents = Vec::new();
+    for line in text.lines() {
+        if line.is_empty() {
+            break;
+        }
+        if let Some(hex) = line.strip_prefix("parent ")
+            && let Ok(oid) = parse_oid_hex(hex.trim())
+        {
+            parents.push(oid);
+        }
+    }
+    parents
+}
+
+/// Flat map of normalized POSIX relative file path -> `(octal_mode, blob_oid)`.
+pub type FlatGitTree = BTreeMap<String, (String, [u8; 20])>;
+
+/// Recursively flattens a Git `commit` object's tree into `rel_path -> (mode, blob_oid)`.
+///
+/// # Errors
+///
+/// Fails closed if the commit or any referenced subtree object is missing or corrupt.
+pub fn flatten_commit_tree(
+    objects: &BTreeMap<[u8; 20], GitObject>,
+    commit_oid: &[u8; 20],
+) -> Result<FlatGitTree, GitGatewayError> {
+    let commit = objects
+        .get(commit_oid)
+        .ok_or_else(|| GitGatewayError::MissingObject(oid_to_hex(commit_oid)))?;
+    let root_tree_oid = extract_commit_tree_oid(commit)?;
+    let mut out = BTreeMap::new();
+    flatten_tree_recursive(objects, &root_tree_oid, "", 0, &mut out)?;
+    Ok(out)
+}
+
+fn flatten_tree_recursive(
+    objects: &BTreeMap<[u8; 20], GitObject>,
+    tree_oid: &[u8; 20],
+    prefix: &str,
+    depth: usize,
+    out: &mut FlatGitTree,
+) -> Result<(), GitGatewayError> {
+    if depth > 64 {
+        return Err(GitGatewayError::InvalidPack(
+            "git tree nesting exceeded max depth 64".to_owned(),
+        ));
+    }
+    let tree = objects
+        .get(tree_oid)
+        .ok_or_else(|| GitGatewayError::MissingObject(oid_to_hex(tree_oid)))?;
+    if tree.kind != GitObjectKind::Tree {
+        return Err(GitGatewayError::InvalidPack(format!(
+            "expected tree object {}, got {}",
+            oid_to_hex(tree_oid),
+            tree.kind.header_str()
+        )));
+    }
+    for entry in parse_tree_entries(&tree.data)? {
+        let rel = if prefix.is_empty() {
+            entry.name.clone()
+        } else {
+            format!("{prefix}/{}", entry.name)
+        };
+        if entry.mode == "40000" || entry.mode == "040000" {
+            flatten_tree_recursive(objects, &entry.oid, &rel, depth + 1, out)?;
+        } else {
+            out.insert(rel, (entry.mode, entry.oid));
+        }
+    }
+    Ok(())
+}
+
+/// Builds a canonical nested Git `tree` hierarchy bottom-up from flat POSIX
+/// relative file paths `rel_path -> (mode, blob_oid)`.
+///
+/// Returns `(root_tree_object, all_created_tree_objects)`.
+#[must_use]
+pub fn build_tree_hierarchy_from_files(files: &FlatGitTree) -> (GitObject, Vec<GitObject>) {
+    #[derive(Default)]
+    struct DirNode {
+        files: BTreeMap<String, (String, [u8; 20])>,
+        subdirs: BTreeMap<String, DirNode>,
+    }
+
+    fn insert_path(node: &mut DirNode, segments: &[&str], mode: String, oid: [u8; 20]) {
+        match segments {
+            [] => {}
+            [leaf] => {
+                node.files.insert((*leaf).to_owned(), (mode, oid));
+            }
+            [dir, rest @ ..] => {
+                let child = node.subdirs.entry((*dir).to_owned()).or_default();
+                insert_path(child, rest, mode, oid);
+            }
+        }
+    }
+
+    fn emit_tree(node: &DirNode, out: &mut Vec<GitObject>) -> GitObject {
+        let mut entries = Vec::with_capacity(node.files.len() + node.subdirs.len());
+        for (name, (mode, oid)) in &node.files {
+            entries.push(TreeEntry {
+                mode: mode.clone(),
+                name: name.clone(),
+                oid: *oid,
+            });
+        }
+        for (name, child) in &node.subdirs {
+            let child_tree = emit_tree(child, out);
+            entries.push(TreeEntry {
+                mode: "40000".to_owned(),
+                name: name.clone(),
+                oid: child_tree.oid(),
+            });
+        }
+        let tree_obj = build_tree_object(&entries);
+        out.push(tree_obj.clone());
+        tree_obj
+    }
+
+    let mut root = DirNode::default();
+    for (rel_path, (mode, oid)) in files {
+        let segments: Vec<&str> = rel_path
+            .trim_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        insert_path(&mut root, &segments, mode.clone(), *oid);
+    }
+    let mut created = Vec::new();
+    let root_obj = emit_tree(&root, &mut created);
+    (root_obj, created)
+}
+
+/// Performs a pure Sans-I/O file-level 3-way merge of flat Git trees.
+///
+/// Returns `Ok(merged_tree)` when every path resolves deterministically without
+/// conflicting edits, or `Err(conflicting_paths)` (sorted) fail-closed.
+///
+/// # Errors
+///
+/// Returns the sorted list of conflicting file paths if both `ours` and `theirs`
+/// diverged from `base` on the same path with different content or mode.
+pub fn three_way_merge_trees(
+    base: &FlatGitTree,
+    ours: &FlatGitTree,
+    theirs: &FlatGitTree,
+) -> Result<FlatGitTree, Vec<String>> {
+    let mut all_paths: BTreeSet<&String> = BTreeSet::new();
+    all_paths.extend(base.keys());
+    all_paths.extend(ours.keys());
+    all_paths.extend(theirs.keys());
+
+    let mut merged = BTreeMap::new();
+    let mut conflicts = Vec::new();
+    for path in all_paths {
+        let b = base.get(path);
+        let o = ours.get(path);
+        let t = theirs.get(path);
+        if o == t {
+            if let Some(val) = o {
+                merged.insert(path.clone(), val.clone());
+            }
+        } else if o == b {
+            if let Some(val) = t {
+                merged.insert(path.clone(), val.clone());
+            }
+        } else if t == b {
+            if let Some(val) = o {
+                merged.insert(path.clone(), val.clone());
+            }
+        } else {
+            conflicts.push(path.clone());
+        }
+    }
+
+    if conflicts.is_empty() {
+        Ok(merged)
+    } else {
+        Err(conflicts)
+    }
+}
+
 /// Builds a canonical Git `commit` object.
 #[must_use]
 pub fn build_commit_object(
@@ -1233,6 +1494,47 @@ impl GitGateway {
             }
         }
         Ok(objects)
+    }
+
+    /// Reads requested UTF-8 files from a commit stored in [`PackStore`].
+    ///
+    /// Returns:
+    /// - `Ok(None)` when `commit_oid_hex` is not a valid 40-char SHA-1 or does not
+    ///   exist in the repository's `PackStore` (allowing callers to fall back to
+    ///   remote mirrors such as GitHub);
+    /// - `Ok(Some(files))` when the commit exists in `PackStore` (containing every
+    ///   requested path present as valid UTF-8 in that commit's tree).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitGatewayError`] if `PackStore` / WAL loading or tree parsing fails.
+    pub async fn read_commit_files(
+        store: &SqliteForgeStore,
+        pack_store: &PackStore,
+        repo_id: &str,
+        commit_oid_hex: &str,
+        paths: &[String],
+    ) -> Result<Option<BTreeMap<String, String>>, GitGatewayError> {
+        let Ok(commit_oid) = parse_oid_hex(commit_oid_hex.trim()) else {
+            return Ok(None);
+        };
+        let objects = Self::load_repo_objects(store, pack_store, repo_id).await?;
+        if !objects.contains_key(&commit_oid) {
+            return Ok(None);
+        }
+        let flat = flatten_commit_tree(&objects, &commit_oid)?;
+        let mut found = BTreeMap::new();
+        for raw_path in paths {
+            let norm = raw_path.trim_matches('/');
+            if let Some((_mode, blob_oid)) = flat.get(norm)
+                && let Some(obj) = objects.get(blob_oid)
+                && obj.kind == GitObjectKind::Blob
+                && let Ok(text) = std::str::from_utf8(&obj.data)
+            {
+                found.insert(norm.to_owned(), text.to_owned());
+            }
+        }
+        Ok(Some(found))
     }
 
     /// Processes a `POST /git/{owner}/{repo}.git/git-receive-pack` push:

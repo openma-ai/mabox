@@ -53,9 +53,10 @@ fn print_git_help() {
            MABOX_GIT_ENDPOINT    mabox-git-server HTTP endpoint (default {DEFAULT_GIT_ENDPOINT})\n\n\
          SUBCOMMANDS\n\
            status                                       Check mabox-git-server health, mirrors, and active changes\n\
-           mirror add <owner/repo> [OPTIONS]            Register a GitHub shadow mirror (`--sync bidirectional|pull_only`, `--branch`, `--no-bake`)\n\
+           space <add|ls|bake> [OPTIONS]                Manage standalone cloud-native Living Repo Spaces (zero GitHub dependency)\n\
+           mirror add <owner/repo> [OPTIONS]            Register a GitHub shadow mirror (`--sync bidirectional|pull_only`, `--branch`, `--local`, `--no-bake`)\n\
            mirror ls                                    List mirrored GitHub repositories & active Golden Snapshots\n\
-           run <issue> --harnesses <h1,h2,...> [OPTS]   Fan out N parallel harness attempts on the warm main Golden Snapshot (`--repo`, `--verify`, `--pr`)\n\
+           run <issue> --harnesses <h1,h2,...> [OPTS]   Fan out N parallel harness attempts on the warm main Golden Snapshot (`--repo`, `--verify`, `--solve-cmd`, `--verify-cmd`, `--pr`)\n\
            attach <mr> [ACP OPTIONS] [-- <cmd...>]      Bridge directly into `mabox acp` 3-pipe WSS for instant human takeover\n\
            deploy <mr> [OPTIONS]                        Promote verified change (`--prod`, `--canary <pct>`, `--mode auto|isolate|service`, `--domain`)\n\
            merge <mr> [OPTIONS]                         Enqueue change into Speculative CoW Merge Queue (`--verify-cmd`, `--json`)\n\
@@ -98,6 +99,10 @@ pub(crate) async fn cmd_git(
         }
         "status" => {
             cmd_git_status(globals, &endpoint, args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "space" => {
+            cmd_git_space(globals, &endpoint, args).await?;
             Ok(ExitCode::SUCCESS)
         }
         "mirror" => {
@@ -231,17 +236,22 @@ async fn cmd_git_mirror(
             let mut sync_mode = "bidirectional".to_owned();
             let mut branch: Option<String> = None;
             let mut bake_now = true;
+            let mut local_only = false;
             let mut i = 0;
             while i < sub_args.len() {
                 match sub_args[i].as_str() {
                     "-h" | "--help" => {
                         println!(
-                            "Usage: mabox git mirror add <owner/repo> [--sync bidirectional|pull_only] [--branch main] [--no-bake]"
+                            "Usage: mabox git mirror add <owner/repo> [--sync bidirectional|pull_only] [--branch main] [--local] [--no-bake]"
                         );
                         return Ok(());
                     }
                     "--sync" => sync_mode = take_value(sub_args, &mut i, "--sync")?,
                     "--branch" => branch = Some(take_value(sub_args, &mut i, "--branch")?),
+                    "--local" => {
+                        local_only = true;
+                        i += 1;
+                    }
                     "--no-bake" => {
                         bake_now = false;
                         i += 1;
@@ -269,6 +279,7 @@ async fn cmd_git_mirror(
                 "sync_mode": sync_mode,
                 "default_branch": branch,
                 "bake_now": bake_now,
+                "local_only": local_only,
             });
             let resp: Value = client
                 .post_json("/v1/mirrors", &payload)
@@ -302,6 +313,187 @@ async fn cmd_git_mirror(
 }
 
 #[allow(clippy::too_many_lines)]
+async fn cmd_git_space(
+    globals: &mut GlobalOpts,
+    endpoint: &str,
+    args: &[String],
+) -> Result<(), String> {
+    let Some((action, sub_args)) = args.split_first() else {
+        println!("Usage: mabox git space <add|ls|bake> [OPTIONS]");
+        return Ok(());
+    };
+    let client = git_client(endpoint, globals.token.clone())?;
+
+    match action.as_str() {
+        "ls" | "list" => {
+            let json_flag = globals.json_output || sub_args.iter().any(|a| a == "--json");
+            let resp: Value = client
+                .get_json("/v1/spaces")
+                .await
+                .map_err(|e| e.to_string())?;
+            if json_flag {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+                );
+                return Ok(());
+            }
+            let spaces = resp["spaces"].as_array().map_or(&[][..], Vec::as_slice);
+            if spaces.is_empty() {
+                println!("No Spaces registered (add one with `mabox git space add <owner/repo>`).");
+                return Ok(());
+            }
+            for s in spaces {
+                println!(
+                    "{:<32} branch={:<8} template={}",
+                    s["repo_id"].as_str().unwrap_or("-"),
+                    s["default_branch"].as_str().unwrap_or("main"),
+                    s["current_main_template_id"]
+                        .as_str()
+                        .unwrap_or("<unbaked>"),
+                );
+            }
+            Ok(())
+        }
+        "add" => {
+            let mut repo: Option<String> = None;
+            let mut branch: Option<String> = None;
+            let mut bake_now = true;
+            let mut i = 0;
+            while i < sub_args.len() {
+                match sub_args[i].as_str() {
+                    "-h" | "--help" => {
+                        println!(
+                            "Usage: mabox git space add <owner/repo> [--branch main] [--no-bake] [--json]"
+                        );
+                        return Ok(());
+                    }
+                    "--branch" => branch = Some(take_value(sub_args, &mut i, "--branch")?),
+                    "--no-bake" => {
+                        bake_now = false;
+                        i += 1;
+                    }
+                    "--json" => {
+                        globals.json_output = true;
+                        i += 1;
+                    }
+                    other if !other.starts_with('-') && repo.is_none() => {
+                        repo = Some(other.to_owned());
+                        i += 1;
+                    }
+                    other => {
+                        return Err(format!("unknown option for `mabox git space add`: {other}"));
+                    }
+                }
+            }
+            let repo = repo.ok_or_else(|| {
+                "missing space slug; usage: `mabox git space add <owner/repo>`".to_owned()
+            })?;
+            let payload = json!({
+                "repo": repo,
+                "default_branch": branch,
+                "bake_now": bake_now,
+                "local_only": true,
+            });
+            let resp: Value = client
+                .post_json("/v1/spaces", &payload)
+                .await
+                .map_err(|e| e.to_string())?;
+            if globals.json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "space {} (branch={}, template={})",
+                    resp.pointer("/mirror/repo_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("-"),
+                    resp.pointer("/mirror/default_branch")
+                        .and_then(Value::as_str)
+                        .unwrap_or("main"),
+                    resp.pointer("/mirror/current_main_template_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("<unbaked>"),
+                );
+            }
+            Ok(())
+        }
+        "bake" => {
+            let mut repo: Option<String> = None;
+            let mut commit_sha: Option<String> = None;
+            let mut i = 0;
+            while i < sub_args.len() {
+                match sub_args[i].as_str() {
+                    "-h" | "--help" => {
+                        println!(
+                            "Usage: mabox git space bake <owner/repo> [--commit SHA] [--json]"
+                        );
+                        return Ok(());
+                    }
+                    "--commit" => commit_sha = Some(take_value(sub_args, &mut i, "--commit")?),
+                    "--json" => {
+                        globals.json_output = true;
+                        i += 1;
+                    }
+                    other if !other.starts_with('-') && repo.is_none() => {
+                        repo = Some(other.to_owned());
+                        i += 1;
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown option for `mabox git space bake`: {other}"
+                        ));
+                    }
+                }
+            }
+            let repo = repo.ok_or_else(|| {
+                "missing space slug; usage: `mabox git space bake <owner/repo>`".to_owned()
+            })?;
+            let Some((owner, name)) = repo.trim().split_once('/') else {
+                return Err(format!(
+                    "invalid space slug {repo:?}; expected <owner/repo>"
+                ));
+            };
+            let path = format!(
+                "/v1/spaces/{}/{}/bake",
+                percent_encode_segment(owner),
+                percent_encode_segment(name)
+            );
+            let payload = json!({ "commit_sha": commit_sha });
+            let resp: Value = client
+                .post_json(&path, &payload)
+                .await
+                .map_err(|e| e.to_string())?;
+            if globals.json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "baked {} commit={} template={}",
+                    resp.pointer("/mirror/repo_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("-"),
+                    resp.pointer("/bake/commit_sha")
+                        .and_then(Value::as_str)
+                        .unwrap_or("-"),
+                    resp.pointer("/bake/template/template_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("-"),
+                );
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown `mabox git space` action {other:?} (expected `add`, `ls`, or `bake`)"
+        )),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 async fn cmd_git_run(
     globals: &mut GlobalOpts,
     endpoint: &str,
@@ -313,13 +505,15 @@ async fn cmd_git_run(
     let mut verify = false;
     let mut prompt: Option<String> = None;
     let mut pr_number: Option<u64> = None;
+    let mut solve_cmd: Option<String> = None;
+    let mut verify_cmd: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "Usage: mabox git run <issue> [--repo <owner/repo>] --harnesses <h1,h2,...> [--verify] [--prompt TEXT] [--pr N]"
+                    "Usage: mabox git run <issue> [--repo <owner/repo>] --harnesses <h1,h2,...> [--verify] [--prompt TEXT] [--solve-cmd CMD] [--verify-cmd CMD] [--pr N]"
                 );
                 return Ok(());
             }
@@ -339,6 +533,8 @@ async fn cmd_git_run(
                 i += 1;
             }
             "--prompt" => prompt = Some(take_value(args, &mut i, "--prompt")?),
+            "--solve-cmd" => solve_cmd = Some(take_value(args, &mut i, "--solve-cmd")?),
+            "--verify-cmd" => verify_cmd = Some(take_value(args, &mut i, "--verify-cmd")?),
             "--pr" => {
                 let raw = take_value(args, &mut i, "--pr")?;
                 pr_number = Some(
@@ -396,6 +592,8 @@ async fn cmd_git_run(
         "verify": verify,
         "prompt": prompt,
         "pr_number": pr_number,
+        "solve_cmd": solve_cmd,
+        "verify_cmd": verify_cmd,
     });
     let resp: Value = client
         .post_json(&format!("/v1/issues/{encoded_issue}/run"), &payload)

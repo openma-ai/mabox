@@ -781,6 +781,7 @@ export_for_training = false
         sync_mode: MirrorSyncMode::Bidirectional,
         default_branch: Some("main".to_owned()),
         bake_now: true,
+        local_only: false,
     })
     .expect("encode");
     let reg_resp = http
@@ -903,6 +904,8 @@ export_for_training = false
         prompt: Some("Fix coupon rounding".to_owned()),
         pr_number: Some(42),
         owner: Some("alice".to_owned()),
+        solve_cmd: None,
+        verify_cmd: None,
     };
     let run_resp = http
         .post(format!("{base}/v1/issues/issue%2F108/run"))

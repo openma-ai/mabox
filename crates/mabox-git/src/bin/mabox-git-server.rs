@@ -244,6 +244,11 @@ async fn main() -> ExitCode {
     };
     let pack_store = Arc::new(PackStore::new(pack_cas, pack_cache));
 
+    let public_git_base_url = env::var("MABOX_GIT_PUBLIC_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| format!("http://{}", cfg.addr));
+
     let companion = Arc::new(
         ForgeCompanion::new(
             store,
@@ -254,7 +259,8 @@ async fn main() -> ExitCode {
             cfg.webhook_secret,
         )
         .with_pack_store(pack_store)
-        .with_tenant(cfg.mabox_tenant),
+        .with_tenant(cfg.mabox_tenant)
+        .with_public_git_base_url(public_git_base_url),
     );
 
     let ui_status = if cfg.ui_disabled {

@@ -750,6 +750,7 @@ async fn smart_http_push_fetch_and_live_ref_zero_vm_boot_synthesis_and_fail_clos
             sync_mode: MirrorSyncMode::Bidirectional,
             default_branch: Some("main".to_owned()),
             bake_now: true,
+            local_only: false,
         })
         .await
         .expect("register mirror");
@@ -763,6 +764,8 @@ async fn smart_http_push_fetch_and_live_ref_zero_vm_boot_synthesis_and_fail_clos
             prompt: Some("Add feature".to_owned()),
             pr_number: None,
             owner: Some("alice".to_owned()),
+            solve_cmd: None,
+            verify_cmd: None,
         })
         .await
         .expect("run issue");
@@ -1324,6 +1327,7 @@ async fn http_merge_endpoint_drives_speculative_cow_verification_and_per_ref_cas
             sync_mode: MirrorSyncMode::Bidirectional,
             default_branch: Some("main".to_owned()),
             bake_now: true,
+            local_only: false,
         })
         .await
         .expect("mirror");
@@ -1337,6 +1341,8 @@ async fn http_merge_endpoint_drives_speculative_cow_verification_and_per_ref_cas
             prompt: Some("Implement payment fix".to_owned()),
             pr_number: Some(42),
             owner: Some("alice".to_owned()),
+            solve_cmd: None,
+            verify_cmd: None,
         })
         .await
         .expect("run");

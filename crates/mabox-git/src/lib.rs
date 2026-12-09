@@ -22,7 +22,10 @@ pub mod server;
 pub mod store;
 pub mod trajectory;
 
-pub use baker::{BakeResult, BakerError, bake_main_golden_snapshot, runtime_policy_from_config};
+pub use baker::{
+    BakeResult, BakerError, bake_main_golden_snapshot, bake_main_golden_snapshot_from_sources,
+    build_bake_template_request_with_origin, runtime_policy_from_config,
+};
 pub use config::{
     ConfigError, DeployConfig, DeployMode, EnvConfig, IsolationFloor, MaboxGitConfig,
     ResolvedRepoConfig, SecretSpec, SecurityConfig, ToolchainSource, TrajectoryConfig,
@@ -46,9 +49,11 @@ pub use domain::{
 pub use git_gateway::{
     AdvertisedRef, GitGateway, GitGatewayError, GitObject, GitObjectKind, GitService, PktLine,
     ReceivePackCommand, ReceivePackOutcome, SmartHttpResponse, TreeEntry, ZERO_OID,
-    apply_git_delta, build_commit_object, build_packfile_v2, build_tree_object,
-    encode_info_refs_response, encode_pkt_line, oid_to_hex, parse_oid_hex, parse_packfile_v2,
-    parse_pkt_lines, push_delim_pkt, push_flush_pkt, sha1_digest, sha1_hex, validate_git_ref_name,
+    apply_git_delta, build_commit_object, build_packfile_v2, build_tree_hierarchy_from_files,
+    build_tree_object, encode_info_refs_response, encode_pkt_line, extract_commit_parents,
+    extract_commit_tree_oid, flatten_commit_tree, oid_to_hex, parse_oid_hex, parse_packfile_v2,
+    parse_pkt_lines, parse_tree_entries, push_delim_pkt, push_flush_pkt, sha1_digest, sha1_hex,
+    three_way_merge_trees, validate_git_ref_name,
 };
 pub use github::{
     CommitStatusPayload, GitHubApiClient, GitHubCommentReceipt, GitHubError, GitHubIssue,

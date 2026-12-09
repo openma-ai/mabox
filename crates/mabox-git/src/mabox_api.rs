@@ -352,7 +352,7 @@ pub trait MaboxPublicApiClient: Send + Sync {
         Box::pin(async { Ok(Vec::new()) })
     }
 
-    /// Reads raw file bytes from a `Dormant` sandbox with **0 VM boot**
+    /// Reads raw file bytes from a `Dormant` or `Running` sandbox
     /// (`GET /v1/sandboxes/{id}/fs`).
     fn read_dormant_file(
         &self,
@@ -361,6 +361,27 @@ pub trait MaboxPublicApiClient: Send + Sync {
     ) -> BoxFuture<'_, Result<Vec<u8>, MaboxApiError>> {
         let msg = format!("dormant file read not supported for {sandbox_id}:{path}");
         Box::pin(async move { Err(MaboxApiError::new(Some(501), msg)) })
+    }
+
+    /// Writes raw file bytes into a sandbox (`PUT /v1/sandboxes/{id}/fs`),
+    /// creating parent directories automatically.
+    fn write_sandbox_file(
+        &self,
+        sandbox_id: &str,
+        path: &str,
+        _content: &[u8],
+    ) -> BoxFuture<'_, Result<(), MaboxApiError>> {
+        let msg = format!("sandbox file write not supported for {sandbox_id}:{path}");
+        Box::pin(async move { Err(MaboxApiError::new(Some(501), msg)) })
+    }
+
+    /// Resolves a harness command (`acp_command`) from `GET /v1/harnesses/{ref}`.
+    /// Returns `Ok(None)` when the harness is not registered in `HarnessCatalog`.
+    fn resolve_harness_command(
+        &self,
+        _harness_ref: &str,
+    ) -> BoxFuture<'_, Result<Option<Vec<String>>, MaboxApiError>> {
+        Box::pin(async { Ok(None) })
     }
 }
 
@@ -1011,6 +1032,84 @@ impl MaboxPublicApiClient for HttpMaboxPublicApiClient {
                 ));
             }
             Ok(bytes.to_vec())
+        })
+    }
+
+    fn write_sandbox_file(
+        &self,
+        sandbox_id: &str,
+        path: &str,
+        content: &[u8],
+    ) -> BoxFuture<'_, Result<(), MaboxApiError>> {
+        let sb = sandbox_id.to_owned();
+        let file_path = path.to_owned();
+        let body = content.to_vec();
+        Box::pin(async move {
+            let url = format!(
+                "{}/v1/sandboxes/{sb}/fs?tenant={}&path={}&create_parents=true",
+                self.endpoint,
+                encode_query_component(&self.tenant),
+                encode_query_component(&file_path),
+            );
+            let mut req = self
+                .http
+                .put(&url)
+                .header("content-type", "application/octet-stream")
+                .header("x-mabox-tenant", &self.tenant)
+                .body(body);
+            if let Some(tok) = &self.token {
+                req = req.header("authorization", format!("Bearer {tok}"));
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| MaboxApiError::new(None, format!("HTTP {url} failed: {e}")))?;
+            let status = resp.status().as_u16();
+            if !(200..300).contains(&status) {
+                let bytes = resp.bytes().await.unwrap_or_default();
+                let msg = String::from_utf8_lossy(&bytes).trim().to_owned();
+                return Err(MaboxApiError::new(
+                    Some(status),
+                    if msg.is_empty() {
+                        format!("HTTP {status}")
+                    } else {
+                        msg
+                    },
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    fn resolve_harness_command(
+        &self,
+        harness_ref: &str,
+    ) -> BoxFuture<'_, Result<Option<Vec<String>>, MaboxApiError>> {
+        let href = harness_ref.to_owned();
+        Box::pin(async move {
+            let path = format!("/v1/harnesses/{}", encode_query_component(&href));
+            match self
+                .send_json::<Value, Value>(reqwest::Method::GET, &path, None)
+                .await
+            {
+                Ok(raw) => {
+                    let harness = raw.get("harness").unwrap_or(&raw);
+                    let cmd: Vec<String> = harness
+                        .get("acp_command")
+                        .and_then(Value::as_array)
+                        .map_or_default(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                                .collect()
+                        });
+                    Ok((!cmd.is_empty()).then_some(cmd))
+                }
+                Err(err) if err.status == Some(404) => Ok(None),
+                Err(err) => Err(err),
+            }
         })
     }
 }

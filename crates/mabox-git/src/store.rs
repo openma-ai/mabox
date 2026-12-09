@@ -995,6 +995,36 @@ impl SqliteForgeStore {
         })
     }
 
+    /// Lists all [`ChangeBinding`] records for `change_id` ordered newest-first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure.
+    pub fn list_bindings_for_change(
+        &self,
+        change_id: &str,
+    ) -> Result<Vec<ChangeBinding>, StoreError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT change_id, commit_sha, base_template_id, sandbox_id, harness_ref,
+                            verified_checkpoint_id, preview_service_id, preview_revision_id,
+                            preview_url, attestation_sig, attestation_json, updated_at_ms
+                     FROM change_bindings WHERE change_id = ?1
+                     ORDER BY updated_at_ms DESC, commit_sha ASC",
+                )
+                .map_err(|e| map_sqlite(&e))?;
+            let rows = stmt
+                .query_map(params![change_id], row_to_binding)
+                .map_err(|e| map_sqlite(&e))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| map_sqlite(&e))?);
+            }
+            Ok(out)
+        })
+    }
+
     /// Persists a [`TrajectoryRecord`] (`training_opt_in` defaults to `false`).
     ///
     /// # Errors

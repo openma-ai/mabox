@@ -79,10 +79,14 @@ pub use pack_store::{
     PackStoreError, StoredPackMeta, canonical_pack_key, extract_pack_sha256, validate_cas_key,
 };
 pub use runner::{
-    AttachTarget, ChangeDetail, CompanionError, DeployChangeRequest, DeployChangeResponse,
-    ForgeCompanion, MergeChangeRequest, MergeChangeResponse, RegisterMirrorRequest,
-    RegisterMirrorResponse, RunIssueRequest, RunIssueResponse, TrajectoryDetail, WebhookOutcome,
+    AttachTarget, BakeMirrorRequest, BakeMirrorResponse, ChangeDetail, ChangeListItem,
+    CompanionError, DeployChangeRequest, DeployChangeResponse, ForgeCompanion, MergeChangeRequest,
+    MergeChangeResponse, MergeQueueSnapshot, MirrorView, RegisterMirrorRequest,
+    RegisterMirrorResponse, RepoMergeQueueView, RepoRefView, RepoRefsResponse, RepoWalResponse,
+    RunIssueRequest, RunIssueResponse, SpeculativeChainView, TrajectoryDetail, TrajectorySummary,
+    WebhookOutcome,
 };
+pub use server::{ServerOptions, detect_local_ui_dir};
 pub use store::{POSTGRES_SCHEMA_SQL, RefCasOp, RepoPolicy, SqliteForgeStore, StoreError};
 pub use trajectory::{
     AgentTracePointer, CasBlobStore, EntireSessionPointer, ExecutableTrajectory, HumanFeedback,

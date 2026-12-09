@@ -379,6 +379,67 @@ impl DormantFsHandler {
         })
     }
 
+    /// Resolves the host directory backing `workdir` for a `Dormant` sandbox
+    /// (zero VM boot), checking fence token and state fail-closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DormantHandlerError`] on missing sandbox, stale fence,
+    /// non-`Dormant` state, or invalid workdir path.
+    pub fn resolve_dormant_workdir(
+        &self,
+        sandbox_id: &str,
+        fence_token: u64,
+        workdir: &str,
+    ) -> Result<std::path::PathBuf, DormantHandlerError> {
+        let guard = self.lock_entries();
+        let entry = guard
+            .get(sandbox_id)
+            .ok_or_else(|| DormantHandlerError::NotFound(sandbox_id.to_owned()))?;
+        if entry.fsm.state == PureDormantState::Waking {
+            return Err(DormantHandlerError::WakingInProgress(sandbox_id.to_owned()));
+        }
+        if entry.fsm.state != PureDormantState::Dormant {
+            return Err(DormantHandlerError::NotDormant {
+                sandbox_id: sandbox_id.to_owned(),
+                state: from_pure_dormant_state(entry.fsm.state),
+            });
+        }
+        if fence_token != 0 && fence_token < entry.fsm.fence_token {
+            return Err(DormantHandlerError::StaleFence {
+                sandbox_id: sandbox_id.to_owned(),
+                expected: entry.fsm.fence_token,
+                actual: fence_token,
+            });
+        }
+        let rel = workdir.trim_start_matches('/');
+        if rel.split('/').any(|seg| seg == "..") || rel.contains('\0') {
+            return Err(DormantHandlerError::WakeRequired {
+                sandbox_id: sandbox_id.to_owned(),
+                reason: format!("invalid dormant workdir path {workdir:?}"),
+            });
+        }
+        let upper_ws = if rel.is_empty() {
+            entry.store.upper_dir().to_path_buf()
+        } else {
+            entry.store.upper_dir().join(rel)
+        };
+        if upper_ws.is_dir() {
+            return Ok(upper_ws);
+        }
+        if let DormantRootfsBacking::Directory(base_dir) = entry.store.backing() {
+            let base_ws = if rel.is_empty() {
+                base_dir.clone()
+            } else {
+                base_dir.join(rel)
+            };
+            if base_ws.is_dir() {
+                return Ok(base_ws);
+            }
+        }
+        Ok(upper_ws)
+    }
+
     /// Reads a file from a `Dormant` sandbox rootfs (`0` vCPU / `0` RAM).
     ///
     /// # Errors

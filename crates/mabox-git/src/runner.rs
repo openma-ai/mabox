@@ -2,7 +2,7 @@
 //! Distill/Promote Deployer, and GitHub Shadow Companion Orchestrator
 //! (RFC-0003 Phase 1 & RFC-0004 §7).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 
 use crate::baker::{
-    BakeResult, BakerError, REPO_CONFIG_CANDIDATE_FILES, bake_main_golden_snapshot,
+    BakeResult, BakerError, REPO_CONFIG_CANDIDATE_FILES, bake_main_golden_snapshot_from_sources,
     runtime_policy_from_config,
 };
 use crate::config::{DeployMode, ResolvedRepoConfig, resolve_repo_config_from_files};
@@ -19,7 +19,8 @@ use crate::dataset_export::{
     DatasetExportError, DatasetExportRequest, DatasetExportResponse, export_datasets,
 };
 use crate::distill::{
-    DistillError, DistillInput, DistillResolution, translate_authoritative_manifest,
+    DistillError, DistillInput, DistillResolution, DistillTier, OUTPUT_MANIFEST_PATH,
+    translate_authoritative_manifest,
 };
 use crate::domain::{
     Attempt, AttemptStatus, CapabilityLevel, ChangeBinding, ChangeRecord, ChangeStatus,
@@ -28,17 +29,23 @@ use crate::domain::{
 };
 use crate::git_gateway::{
     AdvertisedRef, GitGateway, GitGatewayError, GitObject, GitService, ReceivePackOutcome,
-    SmartHttpResponse, ZERO_OID, encode_info_refs_response,
+    SmartHttpResponse, ZERO_OID, build_commit_object, build_packfile_v2,
+    build_tree_hierarchy_from_files, encode_info_refs_response, extract_commit_parents,
+    flatten_commit_tree, parse_oid_hex, three_way_merge_trees,
 };
 use crate::github::{
     CommitStatusPayload, GitHubApiClient, GitHubError, GitHubPullRequest, GitHubWebhookEvent,
     PrEvidenceCard, parse_github_webhook, render_pr_evidence_comment,
     verify_github_webhook_signature,
 };
-use crate::live_ref::{LiveRefError, LiveSynthesisLimits, SynthesizedLiveRef, synthesize_live_ref};
+use crate::live_ref::{
+    LiveRefError, LiveSynthesisLimits, SynthesizedLiveRef, synthesize_live_ref,
+    validate_live_rel_path,
+};
 use crate::mabox_api::{
-    CreateSandboxRequest, ExecCommandRequest, MaboxApiError, MaboxPublicApiClient, PromoteMode,
-    PromoteSandboxRequest, PromoteSandboxResponse, UpsertServiceRequest,
+    CreateSandboxRequest, DormantEntryKind, ExecCommandRequest, MaboxApiError,
+    MaboxPublicApiClient, PromoteMode, PromoteSandboxRequest, PromoteSandboxResponse,
+    UpsertServiceRequest,
 };
 use crate::merge_queue::{
     CasCommitIntent, ForgeChangeNode, ForgeMergeQueueFsm, MergeQueueError, SpeculationPhase,
@@ -145,7 +152,8 @@ impl fmt::Display for CompanionError {
 
 impl std::error::Error for CompanionError {}
 
-/// Request to register a GitHub shadow mirror (`POST /v1/mirrors`).
+/// Request to register a GitHub shadow mirror (`POST /v1/mirrors`) or standalone
+/// cloud-native `Space` (`POST /v1/spaces` or `local_only: true`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RegisterMirrorRequest {
     pub repo: String,
@@ -155,6 +163,10 @@ pub struct RegisterMirrorRequest {
     pub default_branch: Option<String>,
     #[serde(default = "default_true")]
     pub bake_now: bool,
+    /// When `true`, registers a standalone cloud-native `Space` backed exclusively
+    /// by `mabox-git-server`'s `PackStore` with zero outbound GitHub API calls.
+    #[serde(default)]
+    pub local_only: bool,
 }
 
 const fn default_true() -> bool {
@@ -183,6 +195,13 @@ pub struct RunIssueRequest {
     pub pr_number: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// Optional explicit shell command executed in each attempt sandbox instead of
+    /// resolving a harness command from `HarnessCatalog`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solve_cmd: Option<String>,
+    /// Optional verifier shell command override (defaults to `.mabox/git.toml` `verify`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_cmd: Option<String>,
 }
 
 /// Outcome of a multi-harness Issue run.
@@ -451,6 +470,7 @@ pub struct ForgeCompanion {
     live_limits: LiveSynthesisLimits,
     default_tenant: String,
     edge_base_domain: String,
+    public_git_base_url: Option<String>,
     webhook_secret: Option<String>,
 }
 
@@ -476,8 +496,20 @@ impl ForgeCompanion {
             live_limits: LiveSynthesisLimits::default(),
             default_tenant: "default".to_owned(),
             edge_base_domain: edge_base_domain.into(),
+            public_git_base_url: None,
             webhook_secret: webhook_secret.filter(|s| !s.trim().is_empty()),
         }
+    }
+
+    /// Configures the self-hosted Smart HTTP base URL (e.g. `http://127.0.0.1:8090`)
+    /// used by the Golden Snapshot Baker when cloning `PackStore`-hosted Spaces.
+    #[must_use]
+    pub fn with_public_git_base_url(mut self, base_url: impl Into<String>) -> Self {
+        let trimmed = base_url.into().trim().trim_end_matches('/').to_owned();
+        if !trimmed.is_empty() {
+            self.public_git_base_url = Some(trimmed);
+        }
+        self
     }
 
     /// Configures a custom [`PackStore`] (e.g. disk CHBL cache + S3/local CAS).
@@ -574,8 +606,26 @@ impl ForgeCompanion {
                 CompanionError::NotFound(format!("mirror {repo_id:?} not registered"))
             })?;
 
+        let main_ref = format!("refs/heads/{}", mirror.default_branch);
+        let local_main_oid = self
+            .store
+            .get_git_ref(&repo_id, &main_ref)
+            .map_err(CompanionError::Store)?
+            .map(|r| r.oid);
+        let local_main_in_pack = if let Some(ref oid) = local_main_oid {
+            GitGateway::read_commit_files(&self.store, &self.pack_store, &repo_id, oid, &[])
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+        } else {
+            false
+        };
+
         let target_sha = if let Some(sha) = commit_sha.map(str::trim).filter(|s| !s.is_empty()) {
             sha.to_owned()
+        } else if local_main_in_pack && let Some(oid) = local_main_oid {
+            oid
         } else if let Ok(info) = self
             .github
             .fetch_repo_info(&mirror.owner, &mirror.repo)
@@ -585,26 +635,23 @@ impl ForgeCompanion {
             info.head_sha
         } else if let Some(sha) = mirror.current_main_sha.clone() {
             sha
+        } else if let Some(oid) = local_main_oid {
+            oid
         } else {
-            let main_ref = format!("refs/heads/{}", mirror.default_branch);
-            self.store
-                .get_git_ref(&repo_id, &main_ref)
-                .map_err(CompanionError::Store)?
-                .map(|r| r.oid)
-                .ok_or_else(|| {
-                    CompanionError::BadRequest(format!(
-                        "unable to resolve target commit SHA for mirror {repo_id}"
-                    ))
-                })?
+            return Err(CompanionError::BadRequest(format!(
+                "unable to resolve target commit SHA for mirror {repo_id}"
+            )));
         };
 
         let now_ms = current_unix_ms();
-        let bake = bake_main_golden_snapshot(
+        let bake = bake_main_golden_snapshot_from_sources(
             &self.store,
+            Some(&self.pack_store),
             self.mabox.as_ref(),
             self.github.as_ref(),
             &mirror,
             &target_sha,
+            self.public_git_base_url.as_deref(),
             now_ms,
         )
         .await
@@ -689,25 +736,63 @@ impl ForgeCompanion {
     ) -> Result<RegisterMirrorResponse, CompanionError> {
         let (owner, repo) = parse_repo_slug(&req.repo).map_err(CompanionError::Domain)?;
         let repo_id = format!("{owner}/{repo}");
-        let info = self
-            .github
-            .fetch_repo_info(&owner, &repo)
-            .await
-            .map_err(CompanionError::GitHub)?;
-        let default_branch = req.default_branch.unwrap_or(info.default_branch);
         let now_ms = current_unix_ms();
 
         let existing = self
             .store
             .get_mirror(&repo_id)
             .map_err(CompanionError::Store)?;
+        let local_refs = self
+            .store
+            .list_git_refs(&repo_id)
+            .map_err(CompanionError::Store)?;
+
+        let (default_branch, head_sha) = if req.local_only || !local_refs.is_empty() {
+            let branch = req
+                .default_branch
+                .filter(|b| !b.trim().is_empty())
+                .or_else(|| {
+                    if local_refs.iter().any(|r| r.ref_name == "refs/heads/main") {
+                        Some("main".to_owned())
+                    } else {
+                        local_refs
+                            .iter()
+                            .find_map(|r| r.ref_name.strip_prefix("refs/heads/").map(str::to_owned))
+                    }
+                })
+                .unwrap_or_else(|| "main".to_owned());
+            let head_ref = format!("refs/heads/{branch}");
+            let sha = local_refs
+                .iter()
+                .find(|r| r.ref_name == head_ref)
+                .map(|r| r.oid.clone())
+                .or_else(|| existing.as_ref().and_then(|m| m.current_main_sha.clone()))
+                .unwrap_or_default();
+            let _ = self
+                .store
+                .ensure_repo(&owner, &repo, &branch, now_ms)
+                .map_err(CompanionError::Store)?;
+            (branch, sha)
+        } else {
+            let info = self
+                .github
+                .fetch_repo_info(&owner, &repo)
+                .await
+                .map_err(CompanionError::GitHub)?;
+            let branch = req.default_branch.unwrap_or(info.default_branch);
+            (branch, info.head_sha)
+        };
+
         let mirror = GitHubMirror {
             repo_id: repo_id.clone(),
             owner,
             repo,
             default_branch,
             sync_mode: req.sync_mode,
-            current_main_sha: existing.as_ref().and_then(|m| m.current_main_sha.clone()),
+            current_main_sha: existing
+                .as_ref()
+                .and_then(|m| m.current_main_sha.clone())
+                .or_else(|| (!head_sha.is_empty()).then(|| head_sha.clone())),
             current_main_template_id: existing
                 .as_ref()
                 .and_then(|m| m.current_main_template_id.clone()),
@@ -718,13 +803,15 @@ impl ForgeCompanion {
             .upsert_mirror(&mirror)
             .map_err(CompanionError::Store)?;
 
-        let initial_bake = if req.bake_now && !info.head_sha.is_empty() {
-            let bake = bake_main_golden_snapshot(
+        let initial_bake = if req.bake_now && !head_sha.is_empty() {
+            let bake = bake_main_golden_snapshot_from_sources(
                 &self.store,
+                Some(&self.pack_store),
                 self.mabox.as_ref(),
                 self.github.as_ref(),
                 &mirror,
-                &info.head_sha,
+                &head_sha,
+                self.public_git_base_url.as_deref(),
                 now_ms,
             )
             .await
@@ -801,12 +888,14 @@ impl ForgeCompanion {
                 }
 
                 // 1. Incrementally bake a fresh `main` Golden Snapshot using `base_template_id`.
-                let bake = bake_main_golden_snapshot(
+                let bake = bake_main_golden_snapshot_from_sources(
                     &self.store,
+                    Some(&self.pack_store),
                     self.mabox.as_ref(),
                     self.github.as_ref(),
                     &mirror,
                     &after_sha,
+                    self.public_git_base_url.as_deref(),
                     now_ms,
                 )
                 .await
@@ -903,6 +992,8 @@ impl ForgeCompanion {
                         prompt: None,
                         pr_number: None,
                         owner: Some(commenter),
+                        solve_cmd: None,
+                        verify_cmd: None,
                     })
                     .await?;
                 Ok(WebhookOutcome {
@@ -925,11 +1016,23 @@ impl ForgeCompanion {
             .iter()
             .map(|s| (*s).to_owned())
             .collect();
-        let files = self
-            .github
-            .fetch_repo_files(&mirror.owner, &mirror.repo, git_ref, &candidate_paths)
-            .await
-            .map_err(CompanionError::GitHub)?;
+        let files = if let Some(pack_files) = GitGateway::read_commit_files(
+            &self.store,
+            &self.pack_store,
+            &mirror.repo_id,
+            git_ref,
+            &candidate_paths,
+        )
+        .await
+        .map_err(CompanionError::GitGateway)?
+        {
+            pack_files
+        } else {
+            self.github
+                .fetch_repo_files(&mirror.owner, &mirror.repo, git_ref, &candidate_paths)
+                .await
+                .map_err(CompanionError::GitHub)?
+        };
         resolve_repo_config_from_files(&files)
             .map_err(|e| CompanionError::Baker(BakerError::Config(e)))
     }
@@ -1252,9 +1355,22 @@ impl ForgeCompanion {
             .resolve_mirror_config(&mirror, &base_commit_sha)
             .await?;
         let runtime_policy = runtime_policy_from_config(&resolved);
+        let has_local_pack = GitGateway::read_commit_files(
+            &self.store,
+            &self.pack_store,
+            &mirror.repo_id,
+            &base_commit_sha,
+            &[],
+        )
+        .await
+        .ok()
+        .flatten()
+        .is_some();
 
         let issue_num = parse_numeric_ref(&req.issue_id);
-        let (title, description, owner) = if let Some(num) = issue_num {
+        let (title, description, owner) = if let Some(num) = issue_num
+            && !has_local_pack
+        {
             match self
                 .github
                 .fetch_issue(&mirror.owner, &mirror.repo, num)
@@ -1284,7 +1400,12 @@ impl ForgeCompanion {
             "mabox-git-intent",
             &format!("{}:{}:{now_ms}", mirror.repo_id, req.issue_id),
         );
-        let verify_cmd = resolved.verify.clone().unwrap_or_else(|| "true".to_owned());
+        let verify_cmd = req
+            .verify_cmd
+            .clone()
+            .filter(|c| !c.trim().is_empty())
+            .or_else(|| resolved.verify.clone())
+            .unwrap_or_else(|| "true".to_owned());
         let intent = Intent {
             intent_id: intent_id.clone(),
             repo_id: mirror.repo_id.clone(),
@@ -1357,6 +1478,8 @@ impl ForgeCompanion {
                 .upsert_grant(&child_grant)
                 .map_err(CompanionError::Store)?;
 
+            let store = Arc::clone(&self.store);
+            let pack_store = Arc::clone(&self.pack_store);
             let mabox = Arc::clone(&self.mabox);
             let cas = Arc::clone(&self.cas);
             let intent_id_cl = intent_id.clone();
@@ -1367,6 +1490,7 @@ impl ForgeCompanion {
             let policy = runtime_policy.clone();
             let verify_flag = req.verify;
             let verify_command = verify_cmd.clone();
+            let solve_cmd_override = req.solve_cmd.clone();
             let issue_ref = req.issue_id.clone();
             let prompt_text = description.clone();
 
@@ -1398,9 +1522,16 @@ impl ForgeCompanion {
                     .await
                     .map_err(CompanionError::MaboxApi)?;
 
-                // Step 1: invoke harness solver command inside sandbox.
-                let solve_cmd =
-                    format!("mabox-harness-run --harness {harness} --issue {issue_ref}");
+                // Step 1: resolve and execute real solver command (explicit `solve_cmd`,
+                // `HarnessCatalog` `acp_command`, or direct harness executable).
+                let solve_cmd = build_attempt_solve_command(
+                    mabox.as_ref(),
+                    &harness,
+                    &issue_ref,
+                    &prompt_text,
+                    solve_cmd_override.as_deref(),
+                )
+                .await;
                 let solve_exec = mabox
                     .exec_command(ExecCommandRequest {
                         sandbox_id: sandbox_id.clone(),
@@ -1433,6 +1564,29 @@ impl ForgeCompanion {
                     (solve_exec.clone(), ok)
                 };
 
+                // Step 3: capture real Git diff, changed files, and materialize a real
+                // Git commit + packfile into `PackStore` (zero hardcoded stubs).
+                let captured = if solve_exec.exit_code == 0 {
+                    capture_sandbox_git_diff(mabox.as_ref(), &sandbox_id, &base_sha).await?
+                } else {
+                    CapturedWorkspaceDiff::default()
+                };
+
+                let head_commit_sha = materialize_attempt_commit_in_pack_store(
+                    store.as_ref(),
+                    pack_store.as_ref(),
+                    mabox.as_ref(),
+                    &repo_id_cl,
+                    &sandbox_id,
+                    &attempt_id,
+                    &harness,
+                    &issue_ref,
+                    &base_sha,
+                    &captured.changed_files,
+                    now_ms,
+                )
+                .await?;
+
                 let checkpoint_id = if verifier_passed {
                     let cp = mabox
                         .checkpoint_sandbox(&sandbox_id, &format!("attempt-{harness}-verified"))
@@ -1443,24 +1597,25 @@ impl ForgeCompanion {
                     None
                 };
 
-                let head_commit_sha = crate::domain::sha256_hex(
-                    format!("{base_sha}:{attempt_id}:{harness}").as_bytes(),
-                );
-                let patch_bytes = format!(
-                    "diff --git a/solution.txt b/solution.txt\n# harness={harness} exit={}\n",
-                    final_exec.exit_code
-                )
-                .into_bytes();
-                let patch_cas_ref = cas
-                    .put_blob("patches", &patch_bytes)
-                    .map_err(CompanionError::Trajectory)?;
+                let patch_cas_ref = match captured.unified_diff {
+                    Some(ref diff) if !diff.trim().is_empty() => Some(
+                        cas.put_blob("patches", diff.as_bytes())
+                            .map_err(CompanionError::Trajectory)?,
+                    ),
+                    _ => None,
+                };
+                let files_changed: Vec<String> = captured
+                    .changed_files
+                    .iter()
+                    .map(|entry| entry.path.clone())
+                    .collect();
 
                 let effect = StagedEffect::GitPatch {
                     repo_id: repo_id_cl,
                     base_commit_sha: base_sha.clone(),
                     head_commit_sha: head_commit_sha.clone(),
-                    patch_cas_ref: Some(patch_cas_ref),
-                    files_changed: vec!["solution.txt".to_owned()],
+                    patch_cas_ref,
+                    files_changed,
                 };
 
                 let attempt = Attempt {
@@ -1751,6 +1906,7 @@ impl ForgeCompanion {
     /// Fails closed if the change is missing, conflicted, lacks a sandbox,
     /// has an invalid canary percentage, or requests `isolate` without a valid
     /// Tier-1 / Tier-2 authoritative manifest.
+    #[allow(clippy::too_many_lines)]
     pub async fn deploy_change(
         &self,
         change_ref: &str,
@@ -1811,22 +1967,51 @@ impl ForgeCompanion {
             explicit => explicit,
         };
 
+        let supplied_distill = req.distill_input.is_some();
         let (promote_mode, distill_res) = match effective_mode {
             DeployMode::Isolate => {
-                let input = req.distill_input.unwrap_or_default();
+                let input = match req.distill_input {
+                    Some(i) => i,
+                    None => self.collect_sandbox_distill_input(&sandbox_id).await,
+                };
                 let res =
                     translate_authoritative_manifest(&input).map_err(CompanionError::Distill)?;
                 (PromoteMode::Isolate, Some(res))
             }
             DeployMode::Service => (PromoteMode::Service, None),
-            DeployMode::Auto => match req.distill_input {
-                Some(input) => match translate_authoritative_manifest(&input) {
+            DeployMode::Auto => {
+                let input = match req.distill_input {
+                    Some(i) => i,
+                    None => self.collect_sandbox_distill_input(&sandbox_id).await,
+                };
+                match translate_authoritative_manifest(&input) {
                     Ok(res) => (PromoteMode::Isolate, Some(res)),
                     Err(_) => (PromoteMode::Service, None),
-                },
-                None => (PromoteMode::Service, None),
-            },
+                }
+            }
         };
+
+        // Ground `ControlServer` isolate distillation: `POST /v1/sandboxes/{id}/promote`
+        // reads `/workspace/.mabox/output/manifest.json` from inside the sandbox, so
+        // materialize translated Tier-2 (or caller-supplied) manifests before promoting.
+        if promote_mode == PromoteMode::Isolate
+            && let Some(ref res) = distill_res
+            && (res.tier != DistillTier::Tier1Explicit || supplied_distill)
+        {
+            let manifest_json = serde_json::to_vec_pretty(&res.manifest).map_err(|err| {
+                CompanionError::BadRequest(format!("serialize translated output manifest: {err}"))
+            })?;
+            let guest_manifest_path = format!("/workspace/{OUTPUT_MANIFEST_PATH}");
+            match self
+                .mabox
+                .write_sandbox_file(&sandbox_id, &guest_manifest_path, &manifest_json)
+                .await
+            {
+                Ok(()) => {}
+                Err(err) if err.status == Some(501) => {}
+                Err(err) => return Err(CompanionError::MaboxApi(err)),
+            }
+        }
 
         let service_id = if req.prod {
             sanitize_dns(&mirror.repo)
@@ -2554,11 +2739,12 @@ impl ForgeCompanion {
 
         let mut cas_retries = 0_u32;
         let mut last_spec_id = 0_u64;
+        let mut spec_pack_refs: BTreeMap<String, String> = BTreeMap::new();
 
         loop {
             for plan in &plans {
                 last_spec_id = plan.speculation_id;
-                let (passed, candidate_oid, fail_reason) = self
+                let (passed, candidate_oid, pack_cas_ref, fail_reason) = self
                     .execute_speculative_cow_plan(
                         &mirror.repo_id,
                         plan,
@@ -2566,6 +2752,9 @@ impl ForgeCompanion {
                         &runtime_policy,
                     )
                     .await?;
+                if let (Some(oid), Some(pack_ref)) = (&candidate_oid, pack_cas_ref) {
+                    spec_pack_refs.insert(oid.clone(), pack_ref);
+                }
 
                 let resolution = self.record_speculation_in_fsm(
                     &mirror.repo_id,
@@ -2610,13 +2799,22 @@ impl ForgeCompanion {
 
             let expected_ref =
                 (intent.expected_main_oid != ZERO_OID).then_some(intent.expected_main_oid.as_str());
+            let pack_cas_ref = spec_pack_refs
+                .get(&intent.new_main_oid)
+                .ok_or_else(|| {
+                    CompanionError::BadRequest(format!(
+                        "speculative merge commit {} is missing its persisted PackStore CAS ref",
+                        intent.new_main_oid
+                    ))
+                })?
+                .clone();
             let now_ms = current_unix_ms();
             match self.store.cas_update_git_ref(
                 &mirror.repo_id,
                 &main_ref_name,
                 expected_ref,
                 &intent.new_main_oid,
-                "cas://merge-queue/speculative-cow",
+                &pack_cas_ref,
                 now_ms,
             ) {
                 Ok((updated_ref, _wal)) => {
@@ -2679,13 +2877,74 @@ impl ForgeCompanion {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn execute_speculative_cow_plan(
         &self,
         repo_id: &str,
         plan: &SpeculativeForkPlan,
         verify_cmd: &str,
         runtime_policy: &crate::mabox_api::SandboxRuntimePolicy,
-    ) -> Result<(bool, Option<String>, Option<String>), CompanionError> {
+    ) -> Result<(bool, Option<String>, Option<String>, Option<String>), CompanionError> {
+        // 1. Perform a real pure-Rust 3-way Git tree merge over `PackStore` objects
+        //    so conflicts fail closed before wasting sandbox compute and the resulting
+        //    merge commit + packfile is 100% fetchable via native `git fetch`.
+        let all_objects = GitGateway::load_repo_objects(&self.store, &self.pack_store, repo_id)
+            .await
+            .map_err(CompanionError::GitGateway)?;
+        let base_tree = parse_oid_hex(&plan.base_main_oid)
+            .ok()
+            .filter(|oid| all_objects.contains_key(oid))
+            .map(|oid| flatten_commit_tree(&all_objects, &oid))
+            .transpose()
+            .map_err(CompanionError::GitGateway)?
+            .unwrap_or_default();
+
+        let mut merged_tree = base_tree.clone();
+        let mut merge_parents: Vec<String> = Vec::new();
+        if plan.base_main_oid != ZERO_OID && parse_oid_hex(&plan.base_main_oid).is_ok() {
+            merge_parents.push(plan.base_main_oid.clone());
+        }
+
+        for (cid, head_sha) in &plan.included_changes {
+            if let Ok(head_oid) = parse_oid_hex(head_sha)
+                && all_objects.contains_key(&head_oid)
+            {
+                let theirs_tree = flatten_commit_tree(&all_objects, &head_oid)
+                    .map_err(CompanionError::GitGateway)?;
+                let change_base_tree = self
+                    .store
+                    .get_change(cid)
+                    .map_err(CompanionError::Store)?
+                    .and_then(|chg| parse_oid_hex(&chg.base_commit_sha).ok())
+                    .filter(|oid| all_objects.contains_key(oid))
+                    .or_else(|| {
+                        all_objects
+                            .get(&head_oid)
+                            .and_then(|commit| extract_commit_parents(commit).into_iter().next())
+                            .filter(|oid| all_objects.contains_key(oid))
+                    })
+                    .map(|oid| flatten_commit_tree(&all_objects, &oid))
+                    .transpose()
+                    .map_err(CompanionError::GitGateway)?
+                    .unwrap_or_else(|| base_tree.clone());
+
+                match three_way_merge_trees(&change_base_tree, &merged_tree, &theirs_tree) {
+                    Ok(next_tree) => merged_tree = next_tree,
+                    Err(conflicts) => {
+                        return Ok((
+                            false,
+                            None,
+                            None,
+                            Some(format!("merge conflict on: {}", conflicts.join(", "))),
+                        ));
+                    }
+                }
+                if !merge_parents.iter().any(|p| p == head_sha) {
+                    merge_parents.push(head_sha.clone());
+                }
+            }
+        }
+
         let sb_id = format!("sb-mq-{}-s{}", sanitize_dns(repo_id), plan.speculation_id);
         let mut labels = BTreeMap::new();
         labels.insert("mabox.git/repo".to_owned(), repo_id.to_owned());
@@ -2710,6 +2969,52 @@ impl ForgeCompanion {
             .await
             .map_err(CompanionError::MaboxApi)?;
 
+        // 2. Materialize merged workspace deltas into the speculative CoW sandbox
+        //    before executing `verify_cmd`.
+        let mut deleted_paths: Vec<String> = Vec::new();
+        for rel_path in base_tree.keys() {
+            if !merged_tree.contains_key(rel_path) {
+                deleted_paths.push(rel_path.clone());
+            }
+        }
+        if !deleted_paths.is_empty() {
+            let rm_args = deleted_paths
+                .iter()
+                .map(|p| shell_quote(p))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let _ = self
+                .mabox
+                .exec_command(ExecCommandRequest {
+                    sandbox_id: sb_id.clone(),
+                    command: vec![
+                        "sh".to_owned(),
+                        "-lc".to_owned(),
+                        format!("rm -f -- {rm_args}"),
+                    ],
+                    cwd: Some("/workspace".to_owned()),
+                    timeout_ms: Some(30_000),
+                })
+                .await
+                .map_err(CompanionError::MaboxApi)?;
+        }
+        for (rel_path, entry) in &merged_tree {
+            if base_tree.get(rel_path) != Some(entry)
+                && let Some(blob) = all_objects.get(&entry.1)
+            {
+                let guest_path = format!("/workspace/{rel_path}");
+                match self
+                    .mabox
+                    .write_sandbox_file(&sb_id, &guest_path, &blob.data)
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(err) if err.status == Some(501) => {}
+                    Err(err) => return Err(CompanionError::MaboxApi(err)),
+                }
+            }
+        }
+
         let exec = self
             .mabox
             .exec_command(ExecCommandRequest {
@@ -2727,21 +3032,57 @@ impl ForgeCompanion {
                 .checkpoint_sandbox(&sb_id, &format!("mq-spec-{}", plan.speculation_id))
                 .await
                 .map_err(CompanionError::MaboxApi)?;
-            let seed = format!(
-                "{}:{}:{}",
-                plan.base_main_oid,
-                plan.speculation_id,
-                plan.included_changes
-                    .iter()
-                    .map(|(cid, sha)| format!("{cid}@{sha}"))
-                    .collect::<Vec<_>>()
-                    .join("+")
+
+            // 3. Build real Git tree + merge commit objects and store immutable `.pack`
+            //    in `PackStore` so Per-Ref CAS points to a real, fetchable Git commit.
+            let (root_tree, tree_objs) = build_tree_hierarchy_from_files(&merged_tree);
+            let unix_secs = current_unix_ms() / 1_000;
+            let author =
+                format!("mabox-git merge-queue <merge-queue@mabox.local> {unix_secs} +0000");
+            let change_summary = plan
+                .included_changes
+                .iter()
+                .map(|(cid, sha)| format!("{cid}@{}", &sha[..sha.len().min(12)]))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let commit_msg = format!(
+                "Merge queued changes ({change_summary})\n\nMabox-Speculation: {}\n",
+                plan.speculation_id
             );
-            let merged_oid = crate::git_gateway::sha1_hex(seed.as_bytes());
-            Ok((true, Some(merged_oid), None))
+            let merge_commit = build_commit_object(
+                &root_tree.oid_hex(),
+                &merge_parents,
+                &author,
+                &author,
+                &commit_msg,
+            );
+            let merged_oid = merge_commit.oid_hex();
+
+            let mut pack_objects = Vec::new();
+            let mut seen_oids: BTreeSet<[u8; 20]> = BTreeSet::new();
+            for obj in tree_objs.into_iter().chain(std::iter::once(merge_commit)) {
+                let oid = obj.oid();
+                if !all_objects.contains_key(&oid) && seen_oids.insert(oid) {
+                    pack_objects.push(obj);
+                }
+            }
+            // Always emit a non-empty valid packfile (include root tree if all trees already existed).
+            if pack_objects.is_empty() {
+                pack_objects.push(root_tree);
+            }
+            let pack_bytes =
+                build_packfile_v2(&pack_objects).map_err(CompanionError::GitGateway)?;
+            let stored = self
+                .pack_store
+                .put_pack(&pack_bytes, false)
+                .await
+                .map_err(|e| CompanionError::GitGateway(GitGatewayError::PackStore(e)))?;
+
+            Ok((true, Some(merged_oid), Some(stored.pack_cas_ref), None))
         } else {
             Ok((
                 false,
+                None,
                 None,
                 Some(format!("verifier exited with {}", exec.exit_code)),
             ))
@@ -2973,6 +3314,100 @@ impl ForgeCompanion {
             .map_err(CompanionError::DatasetExport)
     }
 
+    async fn collect_sandbox_distill_input(&self, sandbox_id: &str) -> DistillInput {
+        const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+        const DIRECT_MANIFEST_CANDIDATES: &[&str] = &[
+            OUTPUT_MANIFEST_PATH,
+            ".wrangler/deploy/config.json",
+            ".output/nitro.json",
+            "wrangler.jsonc",
+            "wrangler.json",
+        ];
+        const DIRECT_PRESENCE_CANDIDATES: &[&str] = &[".open-next/worker.js", "dist/index.html"];
+
+        let mut input = DistillInput::default();
+        let listed = self
+            .mabox
+            .list_dormant_upper(sandbox_id, "/workspace")
+            .await
+            .unwrap_or_default();
+
+        let mut to_read: BTreeSet<String> = BTreeSet::new();
+        for entry in &listed {
+            let norm = entry.path.trim_matches('/').to_owned();
+            if norm.is_empty() {
+                continue;
+            }
+            input.existing_paths.insert(norm.clone());
+            if entry.kind == DormantEntryKind::File
+                && DIRECT_MANIFEST_CANDIDATES.contains(&norm.as_str())
+            {
+                to_read.insert(norm);
+            }
+        }
+
+        if listed.is_empty() {
+            for candidate in DIRECT_MANIFEST_CANDIDATES {
+                to_read.insert((*candidate).to_owned());
+            }
+            for presence in DIRECT_PRESENCE_CANDIDATES {
+                if self
+                    .mabox
+                    .read_dormant_file(sandbox_id, &format!("/workspace/{presence}"))
+                    .await
+                    .is_ok()
+                {
+                    input.existing_paths.insert((*presence).to_owned());
+                }
+            }
+        }
+
+        for rel in to_read {
+            if let Ok(bytes) = self
+                .mabox
+                .read_dormant_file(sandbox_id, &format!("/workspace/{rel}"))
+                .await
+                && bytes.len() <= MAX_MANIFEST_BYTES
+                && let Ok(text) = String::from_utf8(bytes)
+            {
+                input.existing_paths.insert(rel.clone());
+                input.files.insert(rel, text);
+            }
+        }
+
+        // If `.wrangler/deploy/config.json` points at a redirected `wrangler.json`,
+        // fetch that redirected config file as well.
+        if let Some(raw_redirect) = input.files.get(".wrangler/deploy/config.json")
+            && let Some(redirected_rel) = extract_wrangler_redirect_target(raw_redirect)
+            && !input.files.contains_key(&redirected_rel)
+            && let Ok(bytes) = self
+                .mabox
+                .read_dormant_file(sandbox_id, &format!("/workspace/{redirected_rel}"))
+                .await
+            && bytes.len() <= MAX_MANIFEST_BYTES
+            && let Ok(text) = String::from_utf8(bytes)
+        {
+            input.existing_paths.insert(redirected_rel.clone());
+            input.files.insert(redirected_rel, text);
+        }
+
+        // If `.output/nitro.json` exists and listing was unavailable, probe default entry.
+        if input.files.contains_key(".output/nitro.json") && listed.is_empty() {
+            for nitro_path in [".output/server/index.mjs", ".output/public/index.html"] {
+                if self
+                    .mabox
+                    .read_dormant_file(sandbox_id, &format!("/workspace/{nitro_path}"))
+                    .await
+                    .is_ok()
+                {
+                    input.existing_paths.insert(nitro_path.to_owned());
+                }
+            }
+        }
+
+        input
+    }
+
     fn resolve_change(&self, change_ref: &str) -> Result<ChangeRecord, CompanionError> {
         let trimmed = change_ref.trim();
         if let Some(direct) = self
@@ -3170,4 +3605,316 @@ fn current_unix_ms() -> u64 {
         .ok()
         .and_then(|d| u64::try_from(d.as_millis()).ok())
         .unwrap_or(0)
+}
+
+const DIFF_CAPTURE_SEPARATOR: &str = "__MABOX_DIFF_SEP__";
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ChangedFileEntry {
+    status: char,
+    mode: String,
+    path: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct CapturedWorkspaceDiff {
+    changed_files: Vec<ChangedFileEntry>,
+    unified_diff: Option<String>,
+}
+
+fn shell_quote(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('\'');
+    for ch in raw.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+async fn build_attempt_solve_command(
+    mabox: &dyn MaboxPublicApiClient,
+    harness: &str,
+    issue_ref: &str,
+    prompt: &str,
+    solve_cmd_override: Option<&str>,
+) -> String {
+    let env_prefix = format!(
+        "export MABOX_HARNESS={} MABOX_ISSUE={} MABOX_PROMPT={}",
+        shell_quote(harness),
+        shell_quote(issue_ref),
+        shell_quote(prompt),
+    );
+    if let Some(cmd) = solve_cmd_override.map(str::trim).filter(|c| !c.is_empty()) {
+        return format!("{env_prefix}; {cmd}");
+    }
+    if let Ok(Some(argv)) = mabox.resolve_harness_command(harness).await
+        && !argv.is_empty()
+    {
+        let joined = argv
+            .iter()
+            .map(|arg| shell_quote(arg))
+            .collect::<Vec<_>>()
+            .join(" ");
+        return format!("{env_prefix}; {joined}");
+    }
+    format!(
+        "{env_prefix}; {} --issue {}",
+        shell_quote(harness),
+        shell_quote(issue_ref)
+    )
+}
+
+async fn capture_sandbox_git_diff(
+    mabox: &dyn MaboxPublicApiClient,
+    sandbox_id: &str,
+    base_sha: &str,
+) -> Result<CapturedWorkspaceDiff, CompanionError> {
+    let base_q = shell_quote(base_sha);
+    let script = format!(
+        "if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then \
+           BASE={base_q}; \
+           if [ -n \"$BASE\" ] && git rev-parse --verify \"${{BASE}}^{{commit}}\" >/dev/null 2>&1; then \
+             REF=\"$BASE\"; \
+           else \
+             REF=\"HEAD\"; \
+           fi; \
+           git diff --name-status --no-renames \"$REF\" | while IFS=\"$(printf '\\t')\" read -r st p; do \
+             [ -z \"$p\" ] && continue; \
+             if [ \"$st\" = \"D\" ]; then \
+               printf 'D\\t000000\\t%s\\n' \"$p\"; \
+             elif [ -x \"$p\" ]; then \
+               printf '%s\\t100755\\t%s\\n' \"$st\" \"$p\"; \
+             else \
+               printf '%s\\t100644\\t%s\\n' \"$st\" \"$p\"; \
+             fi; \
+           done; \
+           git ls-files --others --exclude-standard | while IFS= read -r f; do \
+             [ -z \"$f\" ] && continue; \
+             if [ -x \"$f\" ]; then \
+               printf 'A\\t100755\\t%s\\n' \"$f\"; \
+             else \
+               printf 'A\\t100644\\t%s\\n' \"$f\"; \
+             fi; \
+           done; \
+           printf '{DIFF_CAPTURE_SEPARATOR}\\n'; \
+           git diff --no-color --no-renames \"$REF\"; \
+           git ls-files --others --exclude-standard | while IFS= read -r f; do \
+             [ -n \"$f\" ] && git diff --no-color --no-index -- /dev/null \"$f\" || true; \
+           done; \
+         fi"
+    );
+
+    let exec = mabox
+        .exec_command(ExecCommandRequest {
+            sandbox_id: sandbox_id.to_owned(),
+            command: vec!["sh".to_owned(), "-lc".to_owned(), script],
+            cwd: Some("/workspace".to_owned()),
+            timeout_ms: Some(30_000),
+        })
+        .await
+        .map_err(CompanionError::MaboxApi)?;
+
+    Ok(parse_captured_git_diff(&exec.stdout))
+}
+
+fn parse_captured_git_diff(stdout: &str) -> CapturedWorkspaceDiff {
+    let mut by_path: BTreeMap<String, ChangedFileEntry> = BTreeMap::new();
+    let unified_diff: Option<String>;
+
+    if let Some((status_section, diff_section)) = stdout.split_once(DIFF_CAPTURE_SEPARATOR) {
+        for line in status_section.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = trimmed.split('\t').collect();
+            let (st_str, mode, path) = match parts.as_slice() {
+                [st, mode, path] => (*st, *mode, *path),
+                [st, path] => (*st, "100644", *path),
+                _ => continue,
+            };
+            let Some(status) = st_str.chars().next() else {
+                continue;
+            };
+            if !matches!(status, 'A' | 'M' | 'D' | 'T') {
+                continue;
+            }
+            let norm_path = path.trim().trim_matches('/');
+            if validate_live_rel_path(norm_path).is_err() {
+                continue;
+            }
+            let norm_mode = if mode == "100755" {
+                "100755".to_owned()
+            } else {
+                "100644".to_owned()
+            };
+            by_path.insert(
+                norm_path.to_owned(),
+                ChangedFileEntry {
+                    status,
+                    mode: norm_mode,
+                    path: norm_path.to_owned(),
+                },
+            );
+        }
+        let cleaned = diff_section.trim_start_matches(['\r', '\n']);
+        unified_diff = (!cleaned.trim().is_empty()).then(|| cleaned.to_owned());
+    } else if stdout.contains("diff --git ") {
+        for line in stdout.lines() {
+            if let Some(rest) = line.strip_prefix("diff --git ")
+                && let Some((_a, b)) = rest.split_once(' ')
+                && let Some(rel) = b.strip_prefix("b/")
+            {
+                let norm = rel.trim().trim_matches('/');
+                if validate_live_rel_path(norm).is_ok() {
+                    by_path.insert(
+                        norm.to_owned(),
+                        ChangedFileEntry {
+                            status: 'M',
+                            mode: "100644".to_owned(),
+                            path: norm.to_owned(),
+                        },
+                    );
+                }
+            }
+        }
+        unified_diff = Some(stdout.to_owned());
+    } else {
+        unified_diff = None;
+    }
+
+    CapturedWorkspaceDiff {
+        changed_files: by_path.into_values().collect(),
+        unified_diff,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn materialize_attempt_commit_in_pack_store(
+    store: &SqliteForgeStore,
+    pack_store: &PackStore,
+    mabox: &dyn MaboxPublicApiClient,
+    repo_id: &str,
+    sandbox_id: &str,
+    attempt_id: &str,
+    harness: &str,
+    issue_ref: &str,
+    base_sha: &str,
+    changed_files: &[ChangedFileEntry],
+    now_ms: u64,
+) -> Result<String, CompanionError> {
+    let existing_objects = GitGateway::load_repo_objects(store, pack_store, repo_id)
+        .await
+        .map_err(CompanionError::GitGateway)?;
+    let base_in_pack = parse_oid_hex(base_sha).is_ok_and(|oid| existing_objects.contains_key(&oid));
+    let mut tree_files = if base_in_pack {
+        let base_oid = parse_oid_hex(base_sha).map_err(CompanionError::GitGateway)?;
+        flatten_commit_tree(&existing_objects, &base_oid).map_err(CompanionError::GitGateway)?
+    } else {
+        BTreeMap::new()
+    };
+
+    let mut new_blobs: Vec<GitObject> = Vec::new();
+    let mut tree_mutated = false;
+    for entry in changed_files {
+        if entry.status == 'D' {
+            if tree_files.remove(&entry.path).is_some() {
+                tree_mutated = true;
+            }
+            continue;
+        }
+        let guest_path = format!("/workspace/{}", entry.path);
+        match mabox.read_dormant_file(sandbox_id, &guest_path).await {
+            Ok(bytes) => {
+                let blob = GitObject::blob(bytes);
+                let blob_oid = blob.oid();
+                tree_files.insert(entry.path.clone(), (entry.mode.clone(), blob_oid));
+                new_blobs.push(blob);
+                tree_mutated = true;
+            }
+            Err(err) if err.status == Some(501) => {}
+            Err(err) => return Err(CompanionError::MaboxApi(err)),
+        }
+    }
+
+    let (root_tree, tree_objs) = build_tree_hierarchy_from_files(&tree_files);
+    let mut parents = Vec::new();
+    if base_sha != ZERO_OID && parse_oid_hex(base_sha).is_ok() {
+        parents.push(base_sha.to_owned());
+    }
+    let unix_secs = now_ms / 1_000;
+    let author = format!("mabox-git {harness} <agent@mabox.local> {unix_secs} +0000");
+    let message = format!(
+        "Attempt {attempt_id} ({harness}) for {issue_ref}\n\nMabox-Attempt: {attempt_id}\n"
+    );
+    let commit = build_commit_object(&root_tree.oid_hex(), &parents, &author, &author, &message);
+    let commit_oid_hex = commit.oid_hex();
+
+    // Only persist the commit pack into `PackStore` when grounded in a real
+    // `PackStore` base commit or real materialized workspace blobs (never shadow a
+    // GitHub-only mirror's manifests with an empty synthetic tree).
+    if !base_in_pack && !tree_mutated {
+        return Ok(commit_oid_hex);
+    }
+
+    let mut pack_objects = Vec::new();
+    let mut seen_oids: BTreeSet<[u8; 20]> = BTreeSet::new();
+    for obj in new_blobs
+        .into_iter()
+        .chain(tree_objs)
+        .chain(std::iter::once(commit))
+    {
+        let oid = obj.oid();
+        if !existing_objects.contains_key(&oid) && seen_oids.insert(oid) {
+            pack_objects.push(obj);
+        }
+    }
+    if pack_objects.is_empty() {
+        pack_objects.push(root_tree);
+    }
+
+    let pack_bytes = build_packfile_v2(&pack_objects).map_err(CompanionError::GitGateway)?;
+    let stored = pack_store
+        .put_pack(&pack_bytes, false)
+        .await
+        .map_err(|e| CompanionError::GitGateway(GitGatewayError::PackStore(e)))?;
+
+    let attempt_ref = format!("refs/mabox/attempts/{attempt_id}");
+    let expected_oid = store
+        .get_git_ref(repo_id, &attempt_ref)
+        .map_err(CompanionError::Store)?
+        .map(|r| r.oid);
+    let _ = store
+        .cas_update_git_ref(
+            repo_id,
+            &attempt_ref,
+            expected_oid.as_deref(),
+            &commit_oid_hex,
+            &stored.pack_cas_ref,
+            now_ms,
+        )
+        .map_err(CompanionError::Store)?;
+
+    Ok(commit_oid_hex)
+}
+
+fn extract_wrangler_redirect_target(raw_redirect: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(raw_redirect).ok()?;
+    let rel = val.get("configPath")?.as_str()?;
+    let mut stack: Vec<&str> = vec![".wrangler", "deploy"];
+    for seg in rel.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop()?;
+            }
+            other => stack.push(other),
+        }
+    }
+    (!stack.is_empty()).then(|| stack.join("/"))
 }

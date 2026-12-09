@@ -80,13 +80,20 @@ impl MaboxPublicApiClient for MockMabox {
     ) -> mabox_git::mabox_api::BoxFuture<'_, Result<ExecCommandResponse, MaboxApiError>> {
         Box::pin(async move {
             let exit_code = i32::from(req.sandbox_id.contains("gemini"));
+            let is_diff_probe = req
+                .command
+                .iter()
+                .any(|arg| arg.contains("__MABOX_DIFF_SEP__"));
+            let stdout = if is_diff_probe && exit_code == 0 {
+                "M\t100644\tsrc/cart.rs\n__MABOX_DIFF_SEP__\ndiff --git a/src/cart.rs b/src/cart.rs\n--- a/src/cart.rs\n+++ b/src/cart.rs\n@@ -1 +1 @@\n-let total = 1.0;\n+let total_cents = 100;\n".to_owned()
+            } else if exit_code == 0 {
+                "all tests passed".to_owned()
+            } else {
+                "assertion failed".to_owned()
+            };
             Ok(ExecCommandResponse {
                 exit_code,
-                stdout: if exit_code == 0 {
-                    "all tests passed".to_owned()
-                } else {
-                    "assertion failed".to_owned()
-                },
+                stdout,
                 stderr: String::new(),
                 attestation: Some(ExecutionAttestation {
                     attestation_id: format!("att-{}", req.sandbox_id),
@@ -576,6 +583,7 @@ async fn all_frontend_read_and_bake_endpoints_return_expected_schemas() {
             sync_mode: MirrorSyncMode::Bidirectional,
             default_branch: None,
             bake_now: true,
+            local_only: false,
         })
         .await
         .expect("register mirror");
@@ -588,7 +596,7 @@ async fn all_frontend_read_and_bake_endpoints_return_expected_schemas() {
             "refs/heads/feature/demo",
             None,
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "git/packs/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.pack",
+            "cas://empty/meta",
             1_700_000_000_000,
         )
         .expect("seed feature ref");
@@ -602,6 +610,8 @@ async fn all_frontend_read_and_bake_endpoints_return_expected_schemas() {
             prompt: Some("Fix cart total rounding".to_owned()),
             pr_number: Some(42),
             owner: Some("alice".to_owned()),
+            solve_cmd: None,
+            verify_cmd: None,
         })
         .await
         .expect("run issue");

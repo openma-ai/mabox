@@ -3434,6 +3434,71 @@ async fn execute_data_rpc_dispatch<T: ControlTransport>(
                     status: 409,
                     message,
                 }
+            } else if let Some(dormant) = ctx.dormant_handler.as_ref()
+                && dormant
+                    .status(&dispatch.sandbox)
+                    .is_ok_and(|snap| snap.state == DormantLocalState::Dormant)
+            {
+                if require_live_smoke {
+                    DataRpcResultPayload::Error {
+                        status: 422,
+                        message: "live smoke probe requires Running sandbox (sandbox is Dormant)"
+                            .to_owned(),
+                    }
+                } else {
+                    let shard = Arc::clone(
+                        &ctx.shards[worker_shard_index(&dispatch.sandbox, ctx.shards.len())],
+                    );
+                    let storage = {
+                        let guard = shard.lock().await;
+                        ctx.layer_store
+                            .clone()
+                            .or_else(|| guard.agent().runtime().shared_storage())
+                    };
+                    match dormant.resolve_dormant_workdir(&dispatch.sandbox, fence_token, &workdir)
+                    {
+                        Ok(host_workdir) => {
+                            let cas_store = storage.unwrap_or_else(|| {
+                                mabox_storage::LayerStore::new(
+                                    host_workdir.parent().unwrap_or(&host_workdir).join("cas"),
+                                )
+                            });
+                            match tokio::task::spawn_blocking(move || {
+                                crate::promote::distill_isolate_from_host_dir(
+                                    &host_workdir,
+                                    &cas_store,
+                                    &manifest_path,
+                                )
+                            })
+                            .await
+                            {
+                                Ok(Ok(artifact)) => {
+                                    DataRpcResultPayload::DistilledIsolate(Box::new(artifact))
+                                }
+                                Ok(Err((status, message))) => {
+                                    DataRpcResultPayload::Error { status, message }
+                                }
+                                Err(err) => DataRpcResultPayload::Error {
+                                    status: 500,
+                                    message: format!("dormant distill task panicked: {err}"),
+                                },
+                            }
+                        }
+                        Err(err) => {
+                            let status = match &err {
+                                crate::DormantHandlerError::NotFound(_) => 404,
+                                crate::DormantHandlerError::StaleFence { .. }
+                                | crate::DormantHandlerError::WakingInProgress(_)
+                                | crate::DormantHandlerError::NotDormant { .. } => 409,
+                                _ => 400,
+                            };
+                            DataRpcResultPayload::Error {
+                                status,
+                                message: err.to_string(),
+                            }
+                        }
+                    }
+                }
             } else {
                 let prep = if let (Some(entry), Some(storage)) = (
                     ctx.lookup_fast_handle(&dispatch.sandbox),

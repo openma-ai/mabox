@@ -2383,13 +2383,19 @@ mod tests {
         assert!(cp.checkpoint_id.contains("verified-attempt"));
 
         // 7. Real Dormant 0-VM-boot /fs write, /fs/list, /fs read & virtual refs/live/* synthesis.
+        let dormant_sb = format!(
+            "sb-dormant-contract-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        );
+        let _dormant_cleanup = TempDir(env::temp_dir().join("dormant").join(&dormant_sb));
         let dormant_create: Value = raw_client
             .post_json(
                 "/v1/command",
                 &json!({
                     "op": "create",
                     "tenant": "default",
-                    "sandbox": "sb-dormant-contract",
+                    "sandbox": &dormant_sb,
                     "spec": {
                         "image_ref": "/rootfs.ext4",
                         "vcpu_count": 1,
@@ -2412,7 +2418,7 @@ mod tests {
                 &json!({
                     "op": "assign",
                     "tenant": "default",
-                    "sandbox": "sb-dormant-contract",
+                    "sandbox": &dormant_sb,
                     "node_id": "auto",
                     "expected_revision": dormant_rev,
                     "idempotency_key": "dormant-assign-contract"
@@ -2430,7 +2436,7 @@ mod tests {
                     &json!({
                         "op": "get",
                         "tenant": "default",
-                        "sandbox": "sb-dormant-contract"
+                        "sandbox": &dormant_sb
                     }),
                 )
                 .await
@@ -2450,7 +2456,7 @@ mod tests {
         let http = reqwest::Client::new();
         let put_resp = http
             .put(format!(
-                "{endpoint}/v1/sandboxes/sb-dormant-contract/fs?tenant=default&path=%2Fworkspace%2Fsrc%2Fcalc.sh&create_parents=true"
+                "{endpoint}/v1/sandboxes/{dormant_sb}/fs?tenant=default&path=%2Fworkspace%2Fsrc%2Fcalc.sh&create_parents=true"
             ))
             .header("x-mabox-tenant", "default")
             .body("#!/bin/sh\necho 5\n")
@@ -2462,7 +2468,7 @@ mod tests {
         // Synthesize refs/live/agent-1 through real HttpMaboxPublicApiClient::list_dormant_upper + read_dormant_file!
         let live = synthesize_live_ref(
             &git_mabox,
-            "sb-dormant-contract",
+            &dormant_sb,
             "agent-1",
             "/workspace",
             None,
@@ -2480,7 +2486,7 @@ mod tests {
                 &json!({
                     "op": "get",
                     "tenant": "default",
-                    "sandbox": "sb-dormant-contract"
+                    "sandbox": &dormant_sb
                 }),
             )
             .await
@@ -2496,6 +2502,157 @@ mod tests {
             .await
             .expect("probe stdio route");
         assert_eq!(stdio_no_upgrade.status().as_u16(), 426);
+
+        // 9. Verify HarnessCatalog resolution via HttpMaboxPublicApiClient::resolve_harness_command
+        //    and ForgeCompanion::deploy_change --mode isolate grounding Tier-2 manifests into
+        //    /workspace/.mabox/output/manifest.json on real ControlServer!
+        let harness_cas = format!("cas://{}", "a".repeat(64));
+        let _: Value = raw_client
+            .post_json(
+                "/v1/harnesses",
+                &json!({
+                    "id": "codex",
+                    "version": "1.0.0",
+                    "artifacts_by_arch": {
+                        "linux/amd64": harness_cas,
+                        "linux/arm64": harness_cas
+                    },
+                    "override_paths": ["/usr/local/bin/codex"],
+                    "acp_command": ["codex-acp"]
+                }),
+            )
+            .await
+            .expect("register harness");
+        assert_eq!(
+            git_mabox
+                .resolve_harness_command("codex")
+                .await
+                .expect("resolve harness"),
+            Some(vec!["codex-acp".to_owned()])
+        );
+        assert_eq!(
+            git_mabox
+                .resolve_harness_command("does-not-exist")
+                .await
+                .expect("missing harness returns None"),
+            None
+        );
+
+        // Write a Tier-2 Next.js OpenNext build output into the Dormant sandbox via
+        // HttpMaboxPublicApiClient::write_sandbox_file (NO `.mabox/output/manifest.json` yet!).
+        git_mabox
+            .write_sandbox_file(
+                &dormant_sb,
+                "/workspace/.open-next/worker.js",
+                b"export default { fetch() { return new Response(\"ok\"); } };\n",
+            )
+            .await
+            .expect("write worker.js");
+        git_mabox
+            .write_sandbox_file(
+                &dormant_sb,
+                "/workspace/.open-next/assets/app.js",
+                b"console.log('asset');\n",
+            )
+            .await
+            .expect("write asset");
+
+        // Drive ForgeCompanion::deploy_change(--mode isolate, distill_input: None) against real ControlServer!
+        let forge_store = Arc::new(mabox_git::SqliteForgeStore::open_in_memory().expect("store"));
+        let forge_cas = Arc::new(mabox_git::InMemoryCasStore::new());
+        let forge_gh = Arc::new(
+            mabox_git::HttpGitHubApiClient::new("http://127.0.0.1:9", None).expect("gh client"),
+        );
+        let companion = mabox_git::ForgeCompanion::new(
+            Arc::clone(&forge_store),
+            Arc::new(git_mabox.clone()),
+            forge_gh,
+            forge_cas,
+            "preview.mabox.local",
+            None,
+        );
+        let now_ms = unix_now_ms();
+        forge_store
+            .upsert_mirror(&mabox_git::GitHubMirror {
+                repo_id: "acme/edge-app".to_owned(),
+                owner: "acme".to_owned(),
+                repo: "edge-app".to_owned(),
+                default_branch: "main".to_owned(),
+                sync_mode: mabox_git::MirrorSyncMode::PullOnly,
+                current_main_sha: Some("1111111111111111111111111111111111111111".to_owned()),
+                current_main_template_id: Some("tmpl-edge-1".to_owned()),
+                last_synced_at_ms: now_ms,
+                created_at_ms: now_ms,
+            })
+            .expect("upsert mirror");
+        forge_store
+            .upsert_change(&mabox_git::ChangeRecord {
+                change_id: "chg-isolate-1".to_owned(),
+                repo_id: "acme/edge-app".to_owned(),
+                parent_change_id: None,
+                intent_id: None,
+                pr_number: None,
+                head_commit_sha: "2222222222222222222222222222222222222222".to_owned(),
+                base_commit_sha: "1111111111111111111111111111111111111111".to_owned(),
+                conflict_state: mabox_git::ConflictState::Clean,
+                status: mabox_git::ChangeStatus::Ready,
+                staged_effects: Vec::new(),
+                updated_at_ms: now_ms,
+            })
+            .expect("upsert change");
+        forge_store
+            .upsert_change_binding(&mabox_git::ChangeBinding {
+                change_id: "chg-isolate-1".to_owned(),
+                commit_sha: "2222222222222222222222222222222222222222".to_owned(),
+                base_template_id: "tmpl-edge-1".to_owned(),
+                sandbox_id: Some(dormant_sb.clone()),
+                harness_ref: Some("codex".to_owned()),
+                verified_checkpoint_id: None,
+                preview_service_id: None,
+                preview_revision_id: None,
+                preview_url: None,
+                attestation_sig: None,
+                attestation: None,
+                updated_at_ms: now_ms,
+            })
+            .expect("upsert binding");
+
+        let deployed = companion
+            .deploy_change(
+                "chg-isolate-1",
+                mabox_git::DeployChangeRequest {
+                    prod: true,
+                    canary_pct: None,
+                    mode: mabox_git::DeployMode::Isolate,
+                    domain: Some("edge-app.preview.mabox.local".to_owned()),
+                    distill_input: None,
+                },
+            )
+            .await
+            .expect("deploy_change --mode isolate must translate Tier-2 OpenNext, materialize manifest, and promote cleanly");
+        assert_eq!(deployed.promotion.mode, PromoteMode::Isolate);
+        assert!(
+            deployed
+                .promotion
+                .artifact_cas_digest
+                .as_deref()
+                .is_some_and(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit())),
+            "expected real 64-hex SHA-256 CAS bundle digest from ControlServer distill, got {:?}",
+            deployed.promotion.artifact_cas_digest
+        );
+        assert_eq!(
+            deployed.distill.as_ref().map(|d| d.tier),
+            Some(mabox_git::DistillTier::Tier2OpenNext)
+        );
+        // Confirm `/workspace/.mabox/output/manifest.json` was materialized inside the sandbox.
+        let materialized = git_mabox
+            .read_dormant_file(&dormant_sb, "/workspace/.mabox/output/manifest.json")
+            .await
+            .expect("read materialized output manifest");
+        let materialized_json: Value =
+            serde_json::from_slice(&materialized).expect("parse materialized manifest");
+        assert_eq!(materialized_json["bundle_root"], ".open-next");
+        assert_eq!(materialized_json["entry"], "worker.js");
 
         running.shutdown().await;
     }

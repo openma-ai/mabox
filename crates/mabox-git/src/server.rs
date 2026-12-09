@@ -3,6 +3,9 @@
 //!
 //! Exposes:
 //! - `GET  /healthz`
+//! - `GET  /v1/spaces`
+//! - `POST /v1/spaces`
+//! - `POST /v1/spaces/{owner}/{repo}/bake`
 //! - `GET  /v1/mirrors`
 //! - `POST /v1/mirrors`
 //! - `POST /v1/mirrors/{owner}/{repo}/bake`
@@ -296,6 +299,30 @@ async fn dispatch_request(
                 "ui_enabled": !options.ui_disabled && options.ui_dir.as_deref().is_some_and(|d| d.join("index.html").is_file()),
             }),
         );
+    }
+
+    if method == Method::GET && path == "/v1/spaces" {
+        return match companion.list_mirror_views() {
+            Ok(spaces) => json_response(StatusCode::OK, &json!({ "spaces": spaces })),
+            Err(err) => companion_error_response(&err),
+        };
+    }
+
+    if method == Method::POST && path == "/v1/spaces" {
+        let mut parsed: RegisterMirrorRequest = match serde_json::from_slice(&body_bytes) {
+            Ok(v) => v,
+            Err(err) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    &format!("invalid space request JSON: {err}"),
+                );
+            }
+        };
+        parsed.local_only = true;
+        return match companion.register_mirror(parsed).await {
+            Ok(resp) => json_response(StatusCode::CREATED, &resp),
+            Err(err) => companion_error_response(&err),
+        };
     }
 
     if method == Method::GET && path == "/v1/mirrors" {
@@ -787,7 +814,9 @@ fn smart_http_response(resp: SmartHttpResponse) -> Response<Full<Bytes>> {
 }
 
 fn parse_mirror_bake_route(path: &str) -> Option<(String, String)> {
-    let rest = path.strip_prefix("/v1/mirrors/")?;
+    let rest = path
+        .strip_prefix("/v1/mirrors/")
+        .or_else(|| path.strip_prefix("/v1/spaces/"))?;
     let trimmed = rest.strip_suffix("/bake")?;
     let (owner, repo) = trimmed.split_once('/')?;
     if owner.is_empty() || repo.is_empty() || repo.contains('/') {

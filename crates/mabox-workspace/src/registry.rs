@@ -3,9 +3,11 @@
 //! Stored strictly outside the host repository so `git status` stays clean.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -13,8 +15,12 @@ use crate::WorkspaceError;
 use crate::config::repo_id;
 
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+static LOCK_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn unique_sibling_tmp_path(path: &Path) -> PathBuf {
+const STATE_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+const STATE_LOCK_STALE_AFTER: Duration = Duration::from_secs(30);
+
+pub(crate) fn unique_sibling_tmp_path(path: &Path) -> PathBuf {
     let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let file_name = path.file_name().map_or_else(
         || "state.json".to_owned(),
@@ -27,17 +33,169 @@ fn unique_sibling_tmp_path(path: &Path) -> PathBuf {
     }
 }
 
-fn atomic_write_bytes(path: &Path, encoded: &[u8]) -> Result<(), WorkspaceError> {
-    if let Some(parent) = path.parent() {
+pub(crate) fn atomic_rename_replace(src: &Path, dst: &Path) -> Result<(), WorkspaceError> {
+    #[cfg(windows)]
+    {
+        for attempt in 0..8u32 {
+            match fs::rename(src, dst) {
+                Ok(()) => return Ok(()),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AlreadyExists
+                    ) && attempt < 7 =>
+                {
+                    std::thread::sleep(Duration::from_millis(5 * u64::from(attempt + 1)));
+                }
+                Err(err) => return Err(WorkspaceError::Io(err)),
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(src, dst)?;
+        Ok(())
+    }
+}
+
+pub(crate) fn atomic_write_bytes(path: &Path, encoded: &[u8]) -> Result<(), WorkspaceError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)?;
     }
     let tmp = unique_sibling_tmp_path(path);
-    fs::write(&tmp, encoded)?;
-    if let Err(err) = fs::rename(&tmp, path) {
+    if let Err(err) = fs::write(&tmp, encoded) {
         let _ = fs::remove_file(&tmp);
         return Err(err.into());
     }
+    if let Err(err) = atomic_rename_replace(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
     Ok(())
+}
+
+/// Cross-process advisory lockfile guard (`OpenOptions::create_new`).
+///
+/// Only removes the lockfile on [`Drop`] if it still holds our unique owner
+/// token, preventing a stalled holder from ever unlinking a newer process's
+/// lock after stale reclamation.
+#[derive(Debug)]
+pub(crate) struct FileLockGuard {
+    path: PathBuf,
+    token: String,
+}
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        if fs::read_to_string(&self.path).is_ok_and(|content| content == self.token) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Acquires an exclusive cross-process lockfile at `lock_path` using a
+/// monotonic [`Instant`] deadline, short jittered backoff (5–25 ms), and stale
+/// lock reclamation for locks older than `stale_after`.
+pub(crate) fn acquire_file_lock<F>(
+    lock_path: &Path,
+    wait_timeout: Duration,
+    stale_after: Duration,
+    timeout_err: F,
+) -> Result<FileLockGuard, WorkspaceError>
+where
+    F: FnOnce(&Path) -> WorkspaceError,
+{
+    if let Some(parent) = lock_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let deadline = Instant::now() + wait_timeout;
+    let mut attempt: u32 = 0;
+    #[cfg(windows)]
+    let mut perm_denied_retries: u32 = 0;
+
+    loop {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(lock_path)
+        {
+            Ok(mut file) => {
+                let seq = LOCK_SEQ.fetch_add(1, Ordering::Relaxed);
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let token = format!("pid={} seq={seq} ts={ts}\n", std::process::id());
+                if let Err(err) = file.write_all(token.as_bytes()) {
+                    let _ = fs::remove_file(lock_path);
+                    return Err(WorkspaceError::Io(err));
+                }
+                return Ok(FileLockGuard {
+                    path: lock_path.to_path_buf(),
+                    token,
+                });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                match fs::metadata(lock_path) {
+                    Ok(meta) => {
+                        if let Ok(modified) = meta.modified()
+                            && modified.elapsed().is_ok_and(|age| age > stale_after)
+                        {
+                            let _ = fs::remove_file(lock_path);
+                            continue;
+                        }
+                    }
+                    Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {
+                        continue;
+                    }
+                    Err(_) => {}
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(timeout_err(lock_path));
+                }
+                let base_ms = match attempt {
+                    0 => 5,
+                    1 => 8,
+                    2 => 12,
+                    3 => 16,
+                    _ => 20,
+                };
+                let jitter_ms = LOCK_SEQ.fetch_add(1, Ordering::Relaxed) % 6;
+                let sleep_dur = Duration::from_millis(base_ms + jitter_ms).min(deadline - now);
+                attempt = attempt.saturating_add(1);
+                std::thread::sleep(sleep_dur);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if Instant::now() >= deadline {
+                    return Err(timeout_err(lock_path));
+                }
+                if let Some(parent) = lock_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            #[cfg(windows)]
+            Err(err)
+                if err.kind() == std::io::ErrorKind::PermissionDenied
+                    && perm_denied_retries < 10 =>
+            {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(WorkspaceError::Io(err));
+                }
+                perm_denied_retries += 1;
+                std::thread::sleep(Duration::from_millis(5).min(deadline - now));
+            }
+            Err(err) => return Err(WorkspaceError::Io(err)),
+        }
+    }
 }
 
 /// Current JSON schema version for `state.json`.
@@ -102,10 +260,11 @@ impl BaseDiskMeta {
     ///
     /// Returns an error if the file exists but cannot be parsed.
     pub fn load(path: &Path) -> Result<Option<Self>, WorkspaceError> {
-        if !path.is_file() {
-            return Ok(None);
-        }
-        let raw = fs::read_to_string(path)?;
+        let raw = match fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(WorkspaceError::Io(err)),
+        };
         let parsed: Self = serde_json::from_str(&raw).map_err(|e| {
             WorkspaceError::Registry(format!(
                 "corrupt base disk metadata {}: {e}",
@@ -245,6 +404,13 @@ impl WorktreeRegistry {
         Self::project_dir(worktrees_root, repo_root).join("state.json")
     }
 
+    /// Returns the cross-process lockfile path (`<project_dir>/state.lock`)
+    /// protecting read-modify-write updates to `state.json`.
+    #[must_use]
+    pub fn state_lock_path(worktrees_root: &Path, repo_root: &Path) -> PathBuf {
+        Self::project_dir(worktrees_root, repo_root).join("state.lock")
+    }
+
     /// Loads the registry for `repo_root` if it exists, or returns a fresh one.
     ///
     /// # Errors
@@ -257,14 +423,17 @@ impl WorktreeRegistry {
         tenant: &str,
     ) -> Result<Self, WorkspaceError> {
         let path = Self::state_path(worktrees_root, repo_root);
-        if !path.exists() {
-            return Ok(Self::new(
-                repo_root.to_path_buf(),
-                endpoint.to_owned(),
-                tenant.to_owned(),
-            ));
-        }
-        let raw = fs::read_to_string(&path)?;
+        let raw = match fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::new(
+                    repo_root.to_path_buf(),
+                    endpoint.to_owned(),
+                    tenant.to_owned(),
+                ));
+            }
+            Err(err) => return Err(WorkspaceError::Io(err)),
+        };
         let mut parsed: Self = serde_json::from_str(&raw).map_err(|error| {
             WorkspaceError::Registry(format!(
                 "corrupt worktree registry {}: {error}",
@@ -287,6 +456,45 @@ impl WorktreeRegistry {
             .map_err(|error| WorkspaceError::Registry(format!("encode registry: {error}")))?;
         atomic_write_bytes(&path, &encoded)?;
         Ok(path)
+    }
+
+    /// Acquires `<project_dir>/state.lock`, reloads the latest `state.json`,
+    /// runs `f(&mut registry)`, atomically persists the updated registry on
+    /// `Ok`, and releases `state.lock`.
+    ///
+    /// Callers must keep `f` fast and purely in-memory (never hold `state.lock`
+    /// across git commands, disk clones, VM boots, or HTTP RPCs).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if acquiring the lock times out, loading/saving fails,
+    /// or `f` returns an error (in which case `state.json` is not modified).
+    pub fn update_locked<T, F>(
+        worktrees_root: &Path,
+        repo_root: &Path,
+        endpoint: &str,
+        tenant: &str,
+        f: F,
+    ) -> Result<T, WorkspaceError>
+    where
+        F: FnOnce(&mut Self) -> Result<T, WorkspaceError>,
+    {
+        let lock_path = Self::state_lock_path(worktrees_root, repo_root);
+        let _lock = acquire_file_lock(
+            &lock_path,
+            STATE_LOCK_WAIT_TIMEOUT,
+            STATE_LOCK_STALE_AFTER,
+            |p| {
+                WorkspaceError::Registry(format!(
+                    "timed out waiting for worktree registry lock {}",
+                    p.display()
+                ))
+            },
+        )?;
+        let mut registry = Self::load(worktrees_root, repo_root, endpoint, tenant)?;
+        let out = f(&mut registry)?;
+        let _ = registry.save(worktrees_root)?;
+        Ok(out)
     }
 
     /// Scans `worktrees_root` and loads every project registry on disk.
@@ -390,6 +598,142 @@ mod tests {
             .expect("load valid json")
             .expect("meta exists");
         assert!(loaded.checked_out_commit.starts_with("commit-"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn sample_record(name: &str) -> WorktreeRecord {
+        WorktreeRecord {
+            name: name.to_owned(),
+            sandbox_id: None,
+            state: WorktreeState::Staged,
+            parent_worktree: None,
+            base_spec: "HEAD".to_owned(),
+            base_commit: "0000000000000000000000000000000000000001".to_owned(),
+            guest_base_commit: None,
+            mount_path: "/repo".to_owned(),
+            mode: WorktreeMode::LocalShadow,
+            template: None,
+            vcpu_count: None,
+            memory_mib: None,
+            frozen_lowerdir: None,
+            disk_image: None,
+            host_delta_patch: None,
+            pending_checkout_commit: None,
+            stage_dir: None,
+            hide_paths: Vec::new(),
+            allow_hosts: Vec::new(),
+            allow_private_ips: false,
+            steps: Vec::new(),
+            last_checkpoint_id: None,
+            last_activity_unix_ms: 1,
+            created_at_unix_ms: 1,
+        }
+    }
+
+    #[test]
+    fn stale_state_lock_is_reclaimed_and_drop_only_removes_owned_lock() {
+        let base = std::env::temp_dir().join(format!(
+            "mabox-ws-registry-stale-lock-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let worktrees_root = base.join("worktrees");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        fs::create_dir_all(&worktrees_root).expect("mkdir worktrees");
+
+        let lock_path = WorktreeRegistry::state_lock_path(&worktrees_root, &repo);
+        fs::create_dir_all(lock_path.parent().expect("lock parent")).expect("mkdir project dir");
+        {
+            let mut stale = fs::File::create(&lock_path).expect("create stale lock");
+            stale
+                .write_all(b"pid=999999 seq=0 ts=1\n")
+                .expect("write stale lock");
+            stale
+                .set_modified(SystemTime::now() - Duration::from_secs(60))
+                .expect("backdate stale lock");
+        }
+
+        WorktreeRegistry::update_locked(
+            &worktrees_root,
+            &repo,
+            "http://127.0.0.1:1",
+            "default",
+            |reg| {
+                reg.worktrees
+                    .insert("reclaimed".to_owned(), sample_record("reclaimed"));
+                Ok(())
+            },
+        )
+        .expect("update_locked must reclaim stale state.lock");
+
+        assert!(
+            !lock_path.exists(),
+            "state.lock must be removed after update_locked completes"
+        );
+        let loaded =
+            WorktreeRegistry::load(&worktrees_root, &repo, "http://127.0.0.1:1", "default")
+                .expect("load registry");
+        assert!(loaded.worktrees.contains_key("reclaimed"));
+
+        // Verify Drop refuses to delete another owner's lock if the file was replaced.
+        let guard = acquire_file_lock(
+            &lock_path,
+            Duration::from_secs(2),
+            Duration::from_secs(30),
+            |p| WorkspaceError::Registry(format!("timeout {}", p.display())),
+        )
+        .expect("acquire lock");
+        fs::write(&lock_path, b"pid=42 seq=999999 ts=999999\n").expect("replace lock token");
+        drop(guard);
+        assert!(
+            lock_path.exists(),
+            "dropping stale guard must not unlink another owner's lock"
+        );
+        let _ = fs::remove_file(&lock_path);
+
+        // Verify a fresh lock held by another thread blocks until release and preserves updates.
+        let held = acquire_file_lock(
+            &lock_path,
+            Duration::from_secs(2),
+            Duration::from_secs(30),
+            |p| WorkspaceError::Registry(format!("timeout {}", p.display())),
+        )
+        .expect("acquire fresh lock");
+        let wt_clone = worktrees_root.clone();
+        let repo_clone = repo.clone();
+        let waiter = std::thread::spawn(move || {
+            WorktreeRegistry::update_locked(
+                &wt_clone,
+                &repo_clone,
+                "http://127.0.0.1:1",
+                "default",
+                |reg| {
+                    reg.worktrees
+                        .insert("after-wait".to_owned(), sample_record("after-wait"));
+                    Ok(())
+                },
+            )
+            .expect("waiter update_locked succeeds after holder releases");
+        });
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(
+            !WorktreeRegistry::load(&worktrees_root, &repo, "http://127.0.0.1:1", "default")
+                .expect("load while locked")
+                .worktrees
+                .contains_key("after-wait"),
+            "waiter must not mutate state.json while fresh lock is held"
+        );
+        drop(held);
+        waiter.join().expect("join waiter");
+
+        let final_reg =
+            WorktreeRegistry::load(&worktrees_root, &repo, "http://127.0.0.1:1", "default")
+                .expect("load final registry");
+        assert!(final_reg.worktrees.contains_key("reclaimed"));
+        assert!(final_reg.worktrees.contains_key("after-wait"));
+        assert!(!lock_path.exists());
+
         let _ = fs::remove_dir_all(&base);
     }
 }

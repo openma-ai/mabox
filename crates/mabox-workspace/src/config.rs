@@ -262,10 +262,11 @@ impl WorkspaceConfig {
     /// Returns an error if the config file exists but cannot be read or parsed.
     pub fn load_from_repo(repo_root: &Path) -> Result<Self, WorkspaceError> {
         let path = repo_root.join(WORKSPACE_CONFIG_REL_PATH);
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        let raw = fs::read_to_string(&path)?;
+        let raw = match fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => return Err(WorkspaceError::Io(err)),
+        };
         parse_workspace_toml(&raw)
     }
 
@@ -276,13 +277,8 @@ impl WorkspaceConfig {
     /// Returns an error if directories cannot be created or the file cannot be written.
     pub fn save_to_repo(&self, repo_root: &Path) -> Result<PathBuf, WorkspaceError> {
         let path = repo_root.join(WORKSPACE_CONFIG_REL_PATH);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let content = render_workspace_toml(self);
-        let tmp = path.with_extension("toml.tmp");
-        fs::write(&tmp, content)?;
-        fs::rename(&tmp, &path)?;
+        crate::registry::atomic_write_bytes(&path, content.as_bytes())?;
         Ok(path)
     }
 }
@@ -882,4 +878,64 @@ fn split_top_level(input: &str, sep: char) -> Vec<&str> {
     }
     parts.push(&input[start..]);
     parts
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Barrier};
+
+    use super::*;
+
+    #[test]
+    fn concurrent_save_to_repo_never_collides_and_leaves_valid_toml() {
+        let base =
+            std::env::temp_dir().join(format!("mabox-ws-config-concurrent-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("mkdir repo");
+
+        let threads = 12;
+        let barrier = Arc::new(Barrier::new(threads));
+        let handles: Vec<_> = (0..threads)
+            .map(|i| {
+                let repo = base.clone();
+                let b = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    b.wait();
+                    for j in 0..10 {
+                        let mut cfg = WorkspaceConfig::default();
+                        cfg.runtime.idle_evict_secs =
+                            u64::try_from(100 + i * 10 + j).unwrap_or(100);
+                        cfg.template = Some(format!("tmpl-{i}-{j}"));
+                        cfg.save_to_repo(&repo)
+                            .expect("concurrent save_to_repo must never fail with ENOENT");
+                    }
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().expect("join thread");
+        }
+
+        let loaded = WorkspaceConfig::load_from_repo(&base).expect("valid workspace.toml on disk");
+        assert!(
+            loaded
+                .template
+                .as_deref()
+                .is_some_and(|t| t.starts_with("tmpl-"))
+        );
+
+        let mabox_dir = base.join(".mabox");
+        let leftovers: Vec<_> = fs::read_dir(&mabox_dir)
+            .expect("read .mabox")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no leftover temp files expected in .mabox: {leftovers:?}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

@@ -1167,11 +1167,39 @@ impl ArtifactBackend for PeerFallbackBackend {
         remote.remove_blob(digest)
     }
 
+    fn remove_blobs_batch(&self, digests: &[Digest]) -> Result<usize, StorageError> {
+        let Some(remote) = &self.remote else {
+            return Ok(0);
+        };
+        remote.remove_blobs_batch(digests)
+    }
+
     fn list_blobs(&self) -> Result<Vec<BlobRef>, StorageError> {
         match &self.remote {
             Some(remote) => remote.list_blobs(),
             None => Ok(Vec::new()),
         }
+    }
+
+    fn list_blobs_with_metadata(&self) -> Result<Vec<crate::BlobMeta>, StorageError> {
+        match &self.remote {
+            Some(remote) => remote.list_blobs_with_metadata(),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn publish_raw_blob_stream(
+        &self,
+        digest: &Digest,
+        reader: Box<dyn std::io::Read + Send>,
+        expected_bytes: u64,
+    ) -> Result<BlobRef, StorageError> {
+        let Some(remote) = &self.remote else {
+            return Err(StorageError::Backend(
+                "peer-only backend has no upstream remote store for publish_raw_blob_stream".into(),
+            ));
+        };
+        remote.publish_raw_blob_stream(digest, reader, expected_bytes)
     }
 
     fn list_pending_manifests(&self) -> Result<Vec<CheckpointManifest>, StorageError> {

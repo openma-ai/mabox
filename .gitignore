@@ -9,6 +9,8 @@
 # Web console build output and dependencies
 console/node_modules/
 console/dist/
+git-console/node_modules/
+git-console/dist/
 
 # Lean 4 Lake build cache
 formal/lean/.lake/

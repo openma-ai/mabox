@@ -23,8 +23,8 @@ use crate::distill::{
 };
 use crate::domain::{
     Attempt, AttemptStatus, CapabilityLevel, ChangeBinding, ChangeRecord, ChangeStatus,
-    ConflictState, DomainError, GitHubMirror, Grant, Intent, MirrorSyncMode, Principal,
-    StagedEffect, TrajectoryRecord, deterministic_uuid, parse_repo_slug,
+    ConflictState, DomainError, ExecutionAttestation, GitHubMirror, GitWalEntry, Grant, Intent,
+    MirrorSyncMode, Principal, StagedEffect, TrajectoryRecord, deterministic_uuid, parse_repo_slug,
 };
 use crate::git_gateway::{
     AdvertisedRef, GitGateway, GitGatewayError, GitObject, GitService, ReceivePackOutcome,
@@ -41,10 +41,10 @@ use crate::mabox_api::{
     PromoteSandboxRequest, PromoteSandboxResponse, UpsertServiceRequest,
 };
 use crate::merge_queue::{
-    CasCommitIntent, ForgeChangeNode, ForgeMergeQueueFsm, MergeQueueError, SpeculativeForkPlan,
-    VerificationFreshness,
+    CasCommitIntent, ForgeChangeNode, ForgeMergeQueueFsm, MergeQueueError, SpeculationPhase,
+    SpeculativeForkPlan, VerificationFreshness,
 };
-use crate::pack_store::{DEFAULT_HOT_CACHE_MAX_BYTES, PackStore};
+use crate::pack_store::{DEFAULT_HOT_CACHE_MAX_BYTES, HotCacheStats, PackStore};
 use crate::store::{RepoPolicy, SqliteForgeStore, StoreError};
 use crate::trajectory::{
     AgentTracePointer, CasBlobStore, EntireSessionPointer, ExecutableTrajectory, HumanFeedback,
@@ -251,6 +251,143 @@ pub struct WebhookOutcome {
     pub evidence_comment_url: Option<String>,
 }
 
+/// Enriched GitHub mirror view returned by `GET /v1/mirrors` and bake responses.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MirrorView {
+    #[serde(flatten)]
+    pub mirror: GitHubMirror,
+    pub github_repo: String,
+    pub main_template_id: Option<String>,
+    pub last_main_commit: Option<String>,
+    pub updated_at_unix_ms: u64,
+}
+
+impl MirrorView {
+    /// Projects a [`GitHubMirror`] into an API-ready [`MirrorView`].
+    #[must_use]
+    pub fn from_mirror(mirror: GitHubMirror) -> Self {
+        let github_repo = format!("github.com/{}/{}", mirror.owner, mirror.repo);
+        let main_template_id = mirror.current_main_template_id.clone();
+        let last_main_commit = mirror.current_main_sha.clone();
+        let updated_at_unix_ms = mirror.last_synced_at_ms;
+        Self {
+            mirror,
+            github_repo,
+            main_template_id,
+            last_main_commit,
+            updated_at_unix_ms,
+        }
+    }
+}
+
+/// Optional request body for `POST /v1/mirrors/{owner}/{repo}/bake`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BakeMirrorRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
+}
+
+/// Response payload for `POST /v1/mirrors/{owner}/{repo}/bake`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BakeMirrorResponse {
+    pub mirror: MirrorView,
+    pub bake: BakeResult,
+}
+
+/// Summary row returned by `GET /v1/changes`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ChangeListItem {
+    #[serde(flatten)]
+    pub change: ChangeRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<ChangeBinding>,
+    #[serde(default)]
+    pub bindings: Vec<ChangeBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation: Option<ExecutionAttestation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_ref: Option<String>,
+    #[serde(default)]
+    pub attempts: Vec<Attempt>,
+}
+
+/// Summary row returned by `GET /v1/trajectories`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TrajectorySummary {
+    #[serde(flatten)]
+    pub record: TrajectoryRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_id: Option<String>,
+    pub attempts_count: usize,
+    pub passed_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_harness: Option<String>,
+    pub has_human_feedback: bool,
+}
+
+/// One speculative `CoW` chain (`main+MR1`, `main+MR1+MR2`, ...) in the merge queue.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SpeculativeChainView {
+    pub speculation_id: u64,
+    pub label: String,
+    pub base_main_oid: String,
+    pub base_main_version: u64,
+    pub base_template_id: String,
+    pub included_changes: Vec<String>,
+    pub phase: SpeculationPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_merged_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
+}
+
+/// Per-repository snapshot of the Speculative `CoW` Merge Queue (`GET /v1/merge-queue`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RepoMergeQueueView {
+    pub repo_id: String,
+    pub default_branch: String,
+    pub main_head_oid: String,
+    pub main_ref_version: u64,
+    pub golden_template_id: String,
+    pub max_speculative_depth: usize,
+    pub queued_changes: Vec<ForgeChangeNode>,
+    pub speculative_chains: Vec<SpeculativeChainView>,
+    pub evicted_changes: Vec<String>,
+}
+
+/// Top-level response for `GET /v1/merge-queue`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MergeQueueSnapshot {
+    pub queues: Vec<RepoMergeQueueView>,
+}
+
+/// Single Git ref entry returned by `GET /v1/repos/{owner}/{repo}/refs`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RepoRefView {
+    pub ref_name: String,
+    pub oid: String,
+    pub version: u64,
+    pub category: String,
+    pub is_virtual: bool,
+}
+
+/// Response for `GET /v1/repos/{owner}/{repo}/refs`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RepoRefsResponse {
+    pub repo_id: String,
+    pub refs: Vec<RepoRefView>,
+}
+
+/// Response for `GET /v1/repos/{owner}/{repo}/wal`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RepoWalResponse {
+    pub repo_id: String,
+    pub wal: Vec<GitWalEntry>,
+    pub pack_cache: HotCacheStats,
+}
+
 /// Full trajectory inspection response (`GET /v1/trajectories/{id}`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TrajectoryDetail {
@@ -265,6 +402,16 @@ pub struct ChangeDetail {
     pub change: ChangeRecord,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<ChangeBinding>,
+    #[serde(default)]
+    pub bindings: Vec<ChangeBinding>,
+    #[serde(default)]
+    pub attempts: Vec<Attempt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation: Option<ExecutionAttestation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_diff: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trajectory: Option<TrajectoryRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -389,6 +536,92 @@ impl ForgeCompanion {
         self.store.list_mirrors().map_err(CompanionError::Store)
     }
 
+    /// Lists all registered GitHub mirrors projected with UI-friendly aliases.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompanionError::Store`] on database failure.
+    pub fn list_mirror_views(&self) -> Result<Vec<MirrorView>, CompanionError> {
+        Ok(self
+            .store
+            .list_mirrors()
+            .map_err(CompanionError::Store)?
+            .into_iter()
+            .map(MirrorView::from_mirror)
+            .collect())
+    }
+
+    /// Triggers an incremental `main` Golden Snapshot bake for a registered mirror.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompanionError`] if the repo slug is invalid, the mirror is
+    /// not registered, no target commit SHA can be resolved, or baking fails.
+    pub async fn bake_mirror(
+        &self,
+        owner: &str,
+        repo: &str,
+        commit_sha: Option<&str>,
+    ) -> Result<BakeMirrorResponse, CompanionError> {
+        let (clean_owner, clean_repo) =
+            parse_repo_slug(&format!("{owner}/{repo}")).map_err(CompanionError::Domain)?;
+        let repo_id = format!("{clean_owner}/{clean_repo}");
+        let mirror = self
+            .store
+            .get_mirror(&repo_id)
+            .map_err(CompanionError::Store)?
+            .ok_or_else(|| {
+                CompanionError::NotFound(format!("mirror {repo_id:?} not registered"))
+            })?;
+
+        let target_sha = if let Some(sha) = commit_sha.map(str::trim).filter(|s| !s.is_empty()) {
+            sha.to_owned()
+        } else if let Ok(info) = self
+            .github
+            .fetch_repo_info(&mirror.owner, &mirror.repo)
+            .await
+            && !info.head_sha.is_empty()
+        {
+            info.head_sha
+        } else if let Some(sha) = mirror.current_main_sha.clone() {
+            sha
+        } else {
+            let main_ref = format!("refs/heads/{}", mirror.default_branch);
+            self.store
+                .get_git_ref(&repo_id, &main_ref)
+                .map_err(CompanionError::Store)?
+                .map(|r| r.oid)
+                .ok_or_else(|| {
+                    CompanionError::BadRequest(format!(
+                        "unable to resolve target commit SHA for mirror {repo_id}"
+                    ))
+                })?
+        };
+
+        let now_ms = current_unix_ms();
+        let bake = bake_main_golden_snapshot(
+            &self.store,
+            self.mabox.as_ref(),
+            self.github.as_ref(),
+            &mirror,
+            &target_sha,
+            now_ms,
+        )
+        .await
+        .map_err(CompanionError::Baker)?;
+
+        let fresh_mirror = self
+            .store
+            .get_mirror(&repo_id)
+            .map_err(CompanionError::Store)?
+            .unwrap_or(mirror);
+
+        Ok(BakeMirrorResponse {
+            mirror: MirrorView::from_mirror(fresh_mirror),
+            bake,
+        })
+    }
+
     /// Lists changes optionally filtered by `repo_id`.
     ///
     /// # Errors
@@ -398,6 +631,49 @@ impl ForgeCompanion {
         self.store
             .list_changes(repo_id)
             .map_err(CompanionError::Store)
+    }
+
+    /// Lists changes enriched with bindings, preview URL, attestation, and attempts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompanionError::Store`] on database failure.
+    pub fn list_change_views(
+        &self,
+        repo_id: Option<&str>,
+    ) -> Result<Vec<ChangeListItem>, CompanionError> {
+        let changes = self
+            .store
+            .list_changes(repo_id)
+            .map_err(CompanionError::Store)?;
+        let mut out = Vec::with_capacity(changes.len());
+        for change in changes {
+            let bindings = self
+                .store
+                .list_bindings_for_change(&change.change_id)
+                .map_err(CompanionError::Store)?;
+            let binding = bindings.first().cloned();
+            let preview_url = binding.as_ref().and_then(|b| b.preview_url.clone());
+            let attestation = binding.as_ref().and_then(|b| b.attestation.clone());
+            let harness_ref = binding.as_ref().and_then(|b| b.harness_ref.clone());
+            let attempts = match &change.intent_id {
+                Some(intent_id) => self
+                    .store
+                    .list_attempts_for_intent(intent_id)
+                    .map_err(CompanionError::Store)?,
+                None => Vec::new(),
+            };
+            out.push(ChangeListItem {
+                change,
+                binding,
+                bindings,
+                preview_url,
+                attestation,
+                harness_ref,
+                attempts,
+            });
+        }
+        Ok(out)
     }
 
     /// Registers a GitHub repository shadow mirror and optionally bakes its
@@ -1622,17 +1898,42 @@ impl ForgeCompanion {
         })
     }
 
-    /// Inspects a change along with its latest binding, trajectory, and compact `refs/notes/mabox`.
+    /// Inspects a change along with its bindings, attempts, preview URL, attestation,
+    /// staged patch diff, trajectory, and compact `refs/notes/mabox`.
     ///
     /// # Errors
     ///
     /// Returns [`CompanionError::NotFound`] if the change does not exist.
     pub fn get_change_detail(&self, change_ref: &str) -> Result<ChangeDetail, CompanionError> {
         let change = self.resolve_change(change_ref)?;
-        let binding = self
+        let bindings = self
             .store
-            .get_latest_binding(&change.change_id)
+            .list_bindings_for_change(&change.change_id)
             .map_err(CompanionError::Store)?;
+        let binding = bindings.first().cloned();
+        let attempts = match &change.intent_id {
+            Some(intent_id) => self
+                .store
+                .list_attempts_for_intent(intent_id)
+                .map_err(CompanionError::Store)?,
+            None => Vec::new(),
+        };
+        let preview_url = binding.as_ref().and_then(|b| b.preview_url.clone());
+        let attestation = binding.as_ref().and_then(|b| b.attestation.clone());
+        let patch_diff = change
+            .staged_effects
+            .iter()
+            .find_map(|effect| match effect {
+                StagedEffect::GitPatch {
+                    patch_cas_ref: Some(cas_ref),
+                    ..
+                } => self
+                    .cas
+                    .get_blob(cas_ref)
+                    .ok()
+                    .and_then(|bytes| String::from_utf8(bytes).ok()),
+                _ => None,
+            });
         let trajectory = self
             .store
             .get_latest_trajectory_for_change(&change.change_id)
@@ -1644,8 +1945,269 @@ impl ForgeCompanion {
         Ok(ChangeDetail {
             change,
             binding,
+            bindings,
+            attempts,
+            preview_url,
+            attestation,
+            patch_diff,
             trajectory,
             git_note,
+        })
+    }
+
+    /// Lists persisted trajectories with summary metadata (`GET /v1/trajectories`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompanionError::Store`] on database failure.
+    pub fn list_trajectories(
+        &self,
+        repo_id_filter: Option<&str>,
+    ) -> Result<Vec<TrajectorySummary>, CompanionError> {
+        let records = self
+            .store
+            .list_trajectories(None)
+            .map_err(CompanionError::Store)?;
+        let mut out = Vec::with_capacity(records.len());
+        for record in records {
+            let change = self
+                .store
+                .get_change(&record.change_id)
+                .map_err(CompanionError::Store)?;
+            let repo_id = change.as_ref().map(|c| c.repo_id.clone());
+            if let Some(filter) = repo_id_filter
+                && repo_id.as_deref() != Some(filter)
+            {
+                continue;
+            }
+            let (attempts_count, passed_count, selected_harness) =
+                summarize_attempts_json(&record.attempts_summary_json, &record.harness_ref);
+            let has_human_feedback = record.human_diff_cas_ref.is_some();
+            out.push(TrajectorySummary {
+                record,
+                repo_id,
+                attempts_count,
+                passed_count,
+                selected_harness,
+                has_human_feedback,
+            });
+        }
+        out.reverse();
+        Ok(out)
+    }
+
+    /// Returns a snapshot of the Speculative `CoW` Merge Queue (`GET /v1/merge-queue`),
+    /// including queued changes, speculative chains (`main+MR1`, `main+MR1+MR2`, ...),
+    /// evicted failures, and Per-Ref CAS `main` OID/version.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompanionError`] on store or lock failure.
+    pub fn get_merge_queue_snapshot(
+        &self,
+        repo_id_filter: Option<&str>,
+    ) -> Result<MergeQueueSnapshot, CompanionError> {
+        let mirrors = self.store.list_mirrors().map_err(CompanionError::Store)?;
+        let active_fsms: BTreeMap<String, ForgeMergeQueueFsm> = {
+            let guard = self
+                .merge_queues
+                .lock()
+                .map_err(|_| CompanionError::BadRequest("merge queue mutex poisoned".to_owned()))?;
+            guard.clone()
+        };
+
+        let mut seen_repos = BTreeMap::new();
+        for (repo_id, fsm) in active_fsms {
+            if let Some(filter) = repo_id_filter
+                && repo_id != filter
+            {
+                continue;
+            }
+            let view = build_repo_merge_queue_view(&fsm);
+            seen_repos.insert(repo_id, view);
+        }
+
+        for mirror in mirrors {
+            if let Some(filter) = repo_id_filter
+                && mirror.repo_id != filter
+            {
+                continue;
+            }
+            if seen_repos.contains_key(&mirror.repo_id) {
+                continue;
+            }
+            let main_ref_name = format!("refs/heads/{}", mirror.default_branch);
+            let main_ref = self
+                .store
+                .get_git_ref(&mirror.repo_id, &main_ref_name)
+                .map_err(CompanionError::Store)?;
+            let main_oid = main_ref
+                .as_ref()
+                .map(|r| r.oid.clone())
+                .or_else(|| mirror.current_main_sha.clone())
+                .unwrap_or_else(|| ZERO_OID.to_owned());
+            let main_ver = main_ref.as_ref().map_or(0, |r| r.version);
+            let repo_changes = self
+                .store
+                .list_changes(Some(&mirror.repo_id))
+                .map_err(CompanionError::Store)?;
+            let queued_changes: Vec<ForgeChangeNode> = repo_changes
+                .iter()
+                .filter(|c| c.status == ChangeStatus::Queued)
+                .map(|c| ForgeChangeNode {
+                    change_id: c.change_id.clone(),
+                    repo_id: c.repo_id.clone(),
+                    parent_change_id: c.parent_change_id.clone(),
+                    head_commit_sha: c.head_commit_sha.clone(),
+                    base_commit_sha: c.base_commit_sha.clone(),
+                    conflict_state: c.conflict_state,
+                    status: c.status,
+                    freshness: VerificationFreshness::Current,
+                    revision: 1,
+                    review_comments: Vec::new(),
+                    binding_ref: None,
+                    attestation_sig: None,
+                })
+                .collect();
+
+            seen_repos.insert(
+                mirror.repo_id.clone(),
+                RepoMergeQueueView {
+                    repo_id: mirror.repo_id,
+                    default_branch: mirror.default_branch,
+                    main_head_oid: main_oid,
+                    main_ref_version: main_ver,
+                    golden_template_id: mirror.current_main_template_id.unwrap_or_default(),
+                    max_speculative_depth: crate::merge_queue::DEFAULT_MAX_SPECULATIVE_DEPTH,
+                    queued_changes,
+                    speculative_chains: Vec::new(),
+                    evicted_changes: Vec::new(),
+                },
+            );
+        }
+
+        Ok(MergeQueueSnapshot {
+            queues: seen_repos.into_values().collect(),
+        })
+    }
+
+    /// Lists all Per-Ref CAS refs plus virtual `refs/live/*`, projected `refs/changes/*`,
+    /// and `refs/notes/mabox` for `{owner}/{repo}` (`GET /v1/repos/{owner}/{repo}/refs`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompanionError`] on invalid repo slug or store error.
+    pub async fn list_repo_refs(
+        &self,
+        owner: &str,
+        repo: &str,
+    ) -> Result<RepoRefsResponse, CompanionError> {
+        let (clean_owner, clean_repo) =
+            parse_repo_slug(&format!("{owner}/{repo}")).map_err(CompanionError::Domain)?;
+        let repo_id = format!("{clean_owner}/{clean_repo}");
+
+        let persisted = self
+            .store
+            .list_git_refs(&repo_id)
+            .map_err(CompanionError::Store)?;
+        let mut by_name: BTreeMap<String, RepoRefView> = BTreeMap::new();
+        for rec in persisted {
+            let category = classify_git_ref(&rec.ref_name).to_owned();
+            by_name.insert(
+                rec.ref_name.clone(),
+                RepoRefView {
+                    ref_name: rec.ref_name,
+                    oid: rec.oid,
+                    version: rec.version,
+                    category,
+                    is_virtual: false,
+                },
+            );
+        }
+
+        // Project refs/changes/<id>/head & refs/notes/mabox from Forge state when not already persisted.
+        let changes = self
+            .store
+            .list_changes(Some(&repo_id))
+            .map_err(CompanionError::Store)?;
+        let mut latest_note_oid: Option<String> = None;
+        for change in changes {
+            let ref_name = format!("refs/changes/{}/head", change.change_id);
+            by_name
+                .entry(ref_name.clone())
+                .or_insert_with(|| RepoRefView {
+                    ref_name,
+                    oid: change.head_commit_sha.clone(),
+                    version: 1,
+                    category: "changes".to_owned(),
+                    is_virtual: false,
+                });
+            if latest_note_oid.is_none()
+                && self
+                    .store
+                    .get_latest_trajectory_for_change(&change.change_id)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            {
+                latest_note_oid = Some(change.head_commit_sha);
+            }
+        }
+        if let Some(note_oid) = latest_note_oid {
+            by_name
+                .entry("refs/notes/mabox".to_owned())
+                .or_insert(RepoRefView {
+                    ref_name: "refs/notes/mabox".to_owned(),
+                    oid: note_oid,
+                    version: 1,
+                    category: "notes".to_owned(),
+                    is_virtual: false,
+                });
+        }
+
+        // Synthesize virtual read-only `refs/live/*` (0 VM boot).
+        for live in self.synthesize_repo_live_refs(&repo_id).await {
+            by_name.insert(
+                live.ref_name.clone(),
+                RepoRefView {
+                    ref_name: live.ref_name,
+                    oid: live.commit_oid,
+                    version: 0,
+                    category: "live".to_owned(),
+                    is_virtual: true,
+                },
+            );
+        }
+
+        Ok(RepoRefsResponse {
+            repo_id,
+            refs: by_name.into_values().collect(),
+        })
+    }
+
+    /// Lists immutable `git_wal` entries and CHBL hot pack cache telemetry for
+    /// `{owner}/{repo}` (`GET /v1/repos/{owner}/{repo}/wal`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompanionError`] on invalid repo slug or store error.
+    pub fn list_repo_wal(
+        &self,
+        owner: &str,
+        repo: &str,
+    ) -> Result<RepoWalResponse, CompanionError> {
+        let (clean_owner, clean_repo) =
+            parse_repo_slug(&format!("{owner}/{repo}")).map_err(CompanionError::Domain)?;
+        let repo_id = format!("{clean_owner}/{clean_repo}");
+        let wal = self
+            .store
+            .list_git_wal(&repo_id)
+            .map_err(CompanionError::Store)?;
+        let pack_cache = self.pack_store.cache_stats();
+        Ok(RepoWalResponse {
+            repo_id,
+            wal,
+            pack_cache,
         })
     }
 
@@ -2485,6 +3047,120 @@ fn sanitize_dns(raw: &str) -> String {
         "app".to_owned()
     } else {
         shortened.to_owned()
+    }
+}
+
+fn summarize_attempts_json(raw: &str, fallback_harness: &str) -> (usize, usize, Option<String>) {
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return (1, 0, Some(fallback_harness.to_owned()));
+    };
+    let attempts_count = items.len();
+    let mut passed_count = 0usize;
+    let mut selected_harness: Option<String> = None;
+    for item in &items {
+        let status = item.get("status").and_then(serde_json::Value::as_str);
+        let verified_bool = item
+            .get("verified")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let exit_zero = item
+            .get("exit_code")
+            .and_then(serde_json::Value::as_i64)
+            .is_some_and(|code| code == 0);
+        if matches!(status, Some("selected" | "verified")) || verified_bool || exit_zero {
+            passed_count += 1;
+        }
+        if status == Some("selected")
+            && let Some(h) = item.get("harness").and_then(serde_json::Value::as_str)
+        {
+            selected_harness = Some(h.to_owned());
+        }
+    }
+    if selected_harness.is_none() && !fallback_harness.is_empty() {
+        selected_harness = Some(fallback_harness.to_owned());
+    }
+    (attempts_count, passed_count, selected_harness)
+}
+
+fn build_repo_merge_queue_view(fsm: &ForgeMergeQueueFsm) -> RepoMergeQueueView {
+    let queued_changes: Vec<ForgeChangeNode> = fsm
+        .queue
+        .iter()
+        .filter_map(|id| fsm.changes.get(id).cloned())
+        .collect();
+
+    let mut slot_labels: BTreeMap<String, String> = BTreeMap::new();
+    for (idx, id) in fsm.queue.iter().enumerate() {
+        slot_labels.insert(id.clone(), format!("MR{}", idx + 1));
+    }
+
+    let mut speculative_chains = Vec::with_capacity(fsm.speculations.len());
+    let mut evicted_changes = Vec::new();
+    for run in fsm.speculations.values() {
+        let included_changes: Vec<String> = run
+            .plan
+            .included_changes
+            .iter()
+            .map(|(cid, _)| cid.clone())
+            .collect();
+        let chain_parts: Vec<String> = included_changes
+            .iter()
+            .enumerate()
+            .map(|(idx, cid)| {
+                slot_labels
+                    .get(cid)
+                    .cloned()
+                    .unwrap_or_else(|| format!("MR{}", idx + 1))
+            })
+            .collect();
+        let label = if chain_parts.is_empty() {
+            fsm.default_branch.clone()
+        } else {
+            format!("{}+{}", fsm.default_branch, chain_parts.join("+"))
+        };
+        if run.phase == SpeculationPhase::Failed
+            && let Some((culprit, _)) = run.plan.included_changes.last()
+            && !evicted_changes.iter().any(|c| c == culprit)
+        {
+            evicted_changes.push(culprit.clone());
+        }
+        speculative_chains.push(SpeculativeChainView {
+            speculation_id: run.plan.speculation_id,
+            label,
+            base_main_oid: run.plan.base_main_oid.clone(),
+            base_main_version: run.plan.base_main_version,
+            base_template_id: run.plan.base_template_id.clone(),
+            included_changes,
+            phase: run.phase,
+            candidate_merged_oid: run.candidate_merged_oid.clone(),
+            failure_reason: run.failure_reason.clone(),
+        });
+    }
+
+    RepoMergeQueueView {
+        repo_id: fsm.repo_id.clone(),
+        default_branch: fsm.default_branch.clone(),
+        main_head_oid: fsm.main_head_oid.clone(),
+        main_ref_version: fsm.main_ref_version,
+        golden_template_id: fsm.golden_template_id.clone(),
+        max_speculative_depth: fsm.max_speculative_depth,
+        queued_changes,
+        speculative_chains,
+        evicted_changes,
+    }
+}
+
+fn classify_git_ref(ref_name: &str) -> &'static str {
+    if ref_name.starts_with("refs/heads/") {
+        "heads"
+    } else if ref_name.starts_with("refs/changes/") {
+        "changes"
+    } else if ref_name.starts_with("refs/live/") {
+        "live"
+    } else if ref_name.starts_with("refs/notes/") {
+        "notes"
+    } else {
+        "other"
     }
 }
 

@@ -1,0 +1,201 @@
+/* Mabox Console — Obsidian Pitch-Black Palette & OpenMA Linear-Density Geometry
+ *
+ * Inherited shell/table/detail skeleton geometry from openma's console,
+ * re-skinned in pitch-black obsidian luminance steps with monochrome chalk
+ * primary controls and crisp semantic telemetry accents.
+ */
+
+:root {
+  color-scheme: light;
+
+  /* Motion tokens */
+  --dur-quick: 110ms;
+  --dur-base: 160ms;
+  --dur-slow: 220ms;
+  --ease-soft: cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  /* Light fallback palette (monochrome architectural) */
+  --brand: #111114;
+  --brand-hover: #24242b;
+  --brand-subtle: rgba(17, 17, 20, 0.07);
+  --brand-fg: #fafafa;
+
+  --bg: #ffffff;
+  --bg-sidebar: #f4f4f6;
+  --bg-surface: #f1f1f4;
+  --bg-elevated: #ffffff;
+  --bg-overlay: rgba(8, 8, 12, 0.36);
+
+  --fg: #111114;
+  --fg-muted: #52525c;
+  --fg-subtle: #6b6b76;
+
+  --border: #e3e3e8;
+  --border-strong: #c8c8d2;
+
+  --success: #15803d;
+  --success-subtle: rgba(21, 128, 61, 0.1);
+  --warning: #b45309;
+  --warning-subtle: rgba(180, 83, 9, 0.1);
+  --danger: #dc2626;
+  --danger-subtle: rgba(220, 38, 38, 0.1);
+  --info: #2563eb;
+  --info-subtle: rgba(37, 99, 235, 0.1);
+  --accent-steel: #3f3f46;
+  --accent-steel-subtle: rgba(63, 63, 70, 0.1);
+
+  /* OpenMA Linear-density geometry tokens */
+  --console-pad-xs: 6px;
+  --console-pad-sm: 8px;
+  --console-pad-md: 10px;
+  --console-pad-lg: 12px;
+  --console-pad-xl: 18px;
+  --console-pad-2xl: 24px;
+  --console-gap-3xs: 3px;
+  --console-gap-2xs: 4px;
+  --console-gap-xs: 5px;
+  --console-gap-sm: 6px;
+  --console-gap-md: 7px;
+  --console-gap-lg: 8px;
+  --console-gap-xl: 9px;
+  --console-gap-2xl: 10px;
+  --console-radius-sm: 6px;
+  --console-radius-md: 7px;
+  --console-radius-row: 8px;
+  --console-radius-card: 10px;
+  --console-radius-popover: 12px;
+  --console-radius-pill: 999px;
+
+  /* Product type scale */
+  --console-type-label: 11px;
+  --console-type-body: 12.5px;
+  --console-type-ui: 14px;
+  --console-type-section: 17px;
+  --console-type-title: 24px;
+  --console-type-kpi: 32px;
+
+  --density-unit: 1px;
+  --type-line: calc(var(--density-unit) * 18);
+  --shell-top-h: calc(var(--density-unit) * 44);
+  --sidebar-row-h: calc(var(--type-line) + var(--density-unit) * 10);
+  --sidebar-pill-gap: var(--density-unit);
+  --sidebar-section-gap: var(--console-pad-md);
+  --list-toolbar-h: calc(var(--density-unit) * 44);
+  --list-toolbar-pad-top: var(--console-pad-lg);
+  --list-toolbar-pad-bottom: var(--console-gap-2xs);
+  --table-head-h: calc(var(--density-unit) * 28);
+  --data-row-h: calc(var(--density-unit) * 38);
+  --data-row-gap: 4px;
+  --data-head-body-gap: var(--console-gap-lg);
+  --control-h: calc(var(--type-line) + var(--density-unit) * 10);
+  --chip-h: 26px;
+  --filter-chip-max-w: 240px;
+  --filter-chip-clear-w: 20px;
+  --switch-w: 34px;
+  --switch-h: 19px;
+  --switch-thumb-size: 13px;
+  --switch-inset: 2px;
+  --switch-thumb-bg: #050506;
+
+  --shell-stage-gap: var(--console-pad-sm);
+  --shell-route-radius: var(--console-radius-card);
+  --sidebar-preview-radius: var(--console-radius-sm);
+  --shell-header-bottom: calc(var(--shell-stage-gap) + var(--shell-top-h));
+  --sidebar-preview-top: calc(var(--shell-header-bottom) - var(--sidebar-preview-radius));
+  --sidebar-preview-left: calc(var(--shell-stage-gap) - var(--sidebar-preview-radius));
+  --sidebar-preview-bottom: max(0px, calc(var(--shell-stage-gap) - var(--sidebar-preview-radius)));
+  --sidebar-preview-dim: rgb(0 0 0 / 50%);
+  --shell-sidebar-w: 236px;
+  --shell-sidebar-min-w: 216px;
+  --shell-sidebar-max-w: 310px;
+  --shell-slot-size: 18px;
+  --sidebar-frame-inset: var(--console-pad-sm);
+  --sidebar-row-inset: var(--console-pad-sm);
+  --sidebar-track-gap: var(--console-gap-xl);
+  --list-frame-inset: var(--console-pad-lg);
+  --list-content-inset: var(--list-frame-inset);
+  --topbar-gap: var(--console-gap-lg);
+  --shell-restore-icon: 15px;
+  --detail-frame-inset: 32px;
+  --detail-rail-w: 340px;
+  --detail-layout-gap: var(--console-pad-2xl);
+  --detail-action-strip-h: 44px;
+  --dashboard-frame-inset: var(--console-pad-2xl);
+  --dashboard-kpi-h: 106px;
+  --menu-action-row-h: 34px;
+  --scroll-fade-size: var(--console-pad-2xl);
+
+  --surface-stage: var(--bg-sidebar);
+  --surface-route: var(--bg);
+  --surface-overlay: var(--bg-elevated);
+  --surface-row-hover: color-mix(in srgb, var(--fg) 4%, var(--surface-stage));
+  --surface-row-selected: color-mix(in srgb, var(--fg) 8%, var(--surface-stage));
+  --data-row-bg: color-mix(in srgb, var(--fg) 2.2%, var(--surface-route));
+  --border-chrome: color-mix(in srgb, var(--border) 82%, transparent);
+  --pill-bg: var(--surface-route);
+  --pill-border: color-mix(in srgb, var(--border) 94%, transparent);
+  --pill-hover-bg: color-mix(in srgb, var(--fg) 4%, var(--surface-route));
+  --pill-hover-border: var(--border-strong);
+  --pill-active-bg: color-mix(in srgb, var(--fg) 8%, var(--surface-route));
+  --pill-active-border: var(--border-strong);
+  --shadow-pill: 0 1px 1px rgb(0 0 0 / 0.04);
+  --shadow-pill-active: inset 0 1px 1px rgb(0 0 0 / 0.06);
+  --pill-shadow: var(--shadow-pill);
+  --pill-active-shadow: var(--shadow-pill-active);
+  --shadow-route: 0 1px 2px rgb(0 0 0 / 0.04), 0 10px 30px rgb(0 0 0 / 0.04);
+  --shadow-overlay: 0 22px 70px rgb(0 0 0 / 0.18), 0 2px 8px rgb(0 0 0 / 0.08);
+  --shadow-popover: 0 1px 2px rgb(0 0 0 / 0.1), 0 16px 40px rgb(0 0 0 / 0.12);
+}
+
+/* Pitch-black obsidian theme (default) */
+.dark {
+  color-scheme: dark;
+
+  --brand: #f2f2f5;
+  --brand-hover: #ffffff;
+  --brand-subtle: rgba(255, 255, 255, 0.08);
+  --brand-fg: #050506;
+
+  --bg-sidebar: #040405;
+  --bg: #08080a;
+  --bg-surface: #0f0f12;
+  --bg-elevated: #131317;
+  --bg-overlay: rgba(0, 0, 0, 0.78);
+
+  --fg: #f2f2f5;
+  --fg-muted: #9494a0;
+  --fg-subtle: #72727e;
+
+  --border: #1a1a20;
+  --border-strong: #2c2c36;
+  --border-chrome: rgba(255, 255, 255, 0.075);
+
+  --success: #34d399;
+  --success-subtle: rgba(52, 211, 153, 0.11);
+  --warning: #fbbf24;
+  --warning-subtle: rgba(251, 191, 36, 0.11);
+  --danger: #f87171;
+  --danger-subtle: rgba(248, 113, 113, 0.12);
+  --info: #60a5fa;
+  --info-subtle: rgba(96, 165, 250, 0.11);
+  --accent-steel: #a1a1aa;
+  --accent-steel-subtle: rgba(161, 161, 170, 0.12);
+
+  --surface-stage: var(--bg-sidebar);
+  --surface-route: var(--bg);
+  --surface-overlay: var(--bg-elevated);
+  --surface-row-hover: rgba(255, 255, 255, 0.045);
+  --surface-row-selected: rgba(255, 255, 255, 0.085);
+  --data-row-bg: #0d0d10;
+  --pill-bg: #0e0e12;
+  --pill-border: rgba(255, 255, 255, 0.09);
+  --pill-hover-bg: #15151b;
+  --pill-hover-border: rgba(255, 255, 255, 0.16);
+  --pill-active-bg: #1a1a22;
+  --pill-active-border: rgba(255, 255, 255, 0.22);
+  --shadow-pill: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 1px 2px rgba(0, 0, 0, 0.5);
+  --shadow-pill-active: inset 0 1px 2px rgba(0, 0, 0, 0.6);
+  --shadow-route: inset 0 1px 0 rgba(255, 255, 255, 0.03), 0 20px 50px rgba(0, 0, 0, 0.72);
+  --shadow-overlay: 0 28px 90px rgba(0, 0, 0, 0.88), 0 0 0 1px rgba(255, 255, 255, 0.07);
+  --shadow-popover: 0 18px 48px rgba(0, 0, 0, 0.82), 0 0 0 1px rgba(255, 255, 255, 0.07);
+}

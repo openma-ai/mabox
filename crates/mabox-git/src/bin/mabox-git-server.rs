@@ -14,7 +14,7 @@ use std::sync::Arc;
 use mabox_git::{
     ChblPackCache, DEFAULT_HOT_CACHE_MAX_BYTES, ForgeCompanion, HttpGitHubApiClient,
     HttpMaboxPublicApiClient, HttpS3ObjectCasStore, LocalDirCasStore, LocalFsObjectCasStore,
-    ObjectCasStore, PackStore, SqliteForgeStore, server,
+    ObjectCasStore, PackStore, ServerOptions, SqliteForgeStore, detect_local_ui_dir, server,
 };
 
 struct ServerConfig {
@@ -32,9 +32,12 @@ struct ServerConfig {
     cas_prefix: String,
     cas_token: Option<String>,
     pack_cache_max_bytes: u64,
+    ui_dir: Option<PathBuf>,
+    ui_disabled: bool,
 }
 
 impl ServerConfig {
+    #[allow(clippy::too_many_lines)]
     fn from_env_and_args() -> Result<Self, String> {
         let mut addr_str =
             env::var("MABOX_GIT_ADDR").unwrap_or_else(|_| "127.0.0.1:8090".to_owned());
@@ -70,6 +73,8 @@ impl ServerConfig {
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(DEFAULT_HOT_CACHE_MAX_BYTES);
+        let mut ui_dir = detect_local_ui_dir();
+        let mut ui_disabled = false;
 
         let args: Vec<String> = env::args().skip(1).collect();
         let mut i = 0;
@@ -77,7 +82,7 @@ impl ServerConfig {
             match args[i].as_str() {
                 "-h" | "--help" => {
                     println!(
-                        "mabox-git-server — RFC-0003 Phase 1 GitHub Shadow Companion\n\n\
+                        "mabox-git-server — RFC-0003 AI-First Forge, Git Gateway & Web UI Host\n\n\
                          OPTIONS\n\
                            --addr ADDR                Listen address (env: MABOX_GIT_ADDR, default 127.0.0.1:8090)\n\
                            --mabox-endpoint URL       mabox public HTTP API endpoint (env: MABOX_ENDPOINT, default http://127.0.0.1:8080)\n\
@@ -87,7 +92,9 @@ impl ServerConfig {
                            --github-token TOKEN       GitHub token (env: GITHUB_TOKEN)\n\
                            --webhook-secret SECRET    GitHub webhook HMAC-SHA256 secret (env: MABOX_GIT_WEBHOOK_SECRET)\n\
                            --state-dir DIR            Local SQLite + CAS state directory (env: MABOX_GIT_STATE_DIR)\n\
-                           --edge-domain DOMAIN       Base preview domain (env: MABOX_GIT_EDGE_DOMAIN, default preview.mabox.local)"
+                           --edge-domain DOMAIN       Base preview domain (env: MABOX_GIT_EDGE_DOMAIN, default preview.mabox.local)\n\
+                           --ui-dir DIR               Static git-console/dist directory (env: MABOX_GIT_UI_DIR, auto-discovered)\n\
+                           --no-ui                    Disable static Web UI hosting and landing page"
                     );
                     std::process::exit(0);
                 }
@@ -106,6 +113,15 @@ impl ServerConfig {
                     state_dir = PathBuf::from(next_arg(&args, &mut i, "--state-dir")?);
                 }
                 "--edge-domain" => edge_domain = next_arg(&args, &mut i, "--edge-domain")?,
+                "--ui-dir" => {
+                    ui_dir = Some(PathBuf::from(next_arg(&args, &mut i, "--ui-dir")?));
+                    ui_disabled = false;
+                }
+                "--no-ui" => {
+                    ui_dir = None;
+                    ui_disabled = true;
+                    i += 1;
+                }
                 other => return Err(format!("unknown option {other:?} (run --help)")),
             }
         }
@@ -129,6 +145,8 @@ impl ServerConfig {
             cas_prefix,
             cas_token,
             pack_cache_max_bytes,
+            ui_dir,
+            ui_disabled,
         })
     }
 }
@@ -150,6 +168,7 @@ fn default_state_dir() -> PathBuf {
 }
 
 #[tokio::main]
+#[allow(clippy::too_many_lines)]
 async fn main() -> ExitCode {
     let cfg = match ServerConfig::from_env_and_args() {
         Ok(c) => c,
@@ -238,14 +257,26 @@ async fn main() -> ExitCode {
         .with_tenant(cfg.mabox_tenant),
     );
 
+    let ui_status = if cfg.ui_disabled {
+        "disabled (--no-ui)".to_owned()
+    } else if let Some(dir) = &cfg.ui_dir {
+        format!("enabled ({})", dir.display())
+    } else {
+        "landing fallback (build git-console/dist or pass --ui-dir)".to_owned()
+    };
     eprintln!(
-        "mabox-git-server listening on http://{} (mabox={}, state={})",
+        "mabox-git-server listening on http://{} (mabox={}, state={}, ui={})",
         cfg.addr,
         cfg.mabox_endpoint,
-        cfg.state_dir.display()
+        cfg.state_dir.display(),
+        ui_status
     );
 
-    if let Err(err) = server::serve_addr(cfg.addr, companion).await {
+    let server_opts = ServerOptions {
+        ui_dir: cfg.ui_dir,
+        ui_disabled: cfg.ui_disabled,
+    };
+    if let Err(err) = server::serve_addr_with_options(cfg.addr, companion, server_opts).await {
         eprintln!("mabox-git-server: {err}");
         return ExitCode::from(1);
     }

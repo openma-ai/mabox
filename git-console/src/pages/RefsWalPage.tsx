@@ -1,32 +1,87 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
-  DatabaseIcon,
+  CheckIcon,
+  Code2Icon,
+  CopyIcon,
+  FileCode2Icon,
   GitBranchIcon,
   HardDriveIcon,
-  LayersIcon,
+  RadioIcon,
   ScrollTextIcon,
 } from "lucide-react";
 import { useSearchParams } from "react-router";
+import { toast } from "sonner";
 
 import { OfflineDemoBanner } from "@/components/OfflineDemoBanner";
-import { StatusPill, TagPill } from "@/components/StatusPill";
-import { SelectInput } from "@/components/ui/input";
 import { maboxGitApi } from "@/lib/api";
+import { getRepoCodeTree } from "@/lib/code-tree";
 import { useConnection } from "@/lib/connection";
 import { formatBytes, formatRelativeTime, parseRepoParts, shortSha } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
+import { useRepoScope } from "@/lib/repo-scope";
 import { cn } from "@/lib/utils";
 
-type TabKind = "refs" | "wal";
+type TabKind = "code" | "refs" | "wal";
 type RefCategory = "all" | "heads" | "changes" | "live" | "notes";
+
+function highlightLine(line: string, lang: string): React.ReactNode {
+  const trimmed = line.trimStart();
+  if (
+    trimmed.startsWith("//") ||
+    trimmed.startsWith("/*") ||
+    trimmed.startsWith("*") ||
+    trimmed.startsWith("#")
+  ) {
+    return <span className="text-fg-subtle italic">{line}</span>;
+  }
+
+  if (lang === "json" || lang === "toml") {
+    const kv = line.match(/^(\s*"[^"]+"\s*:)(.*)$/);
+    if (kv) {
+      return (
+        <>
+          <span className="text-info">{kv[1]}</span>
+          <span className="text-fg-muted">{kv[2]}</span>
+        </>
+      );
+    }
+    if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+      return <span className="text-purple font-medium">{line}</span>;
+    }
+  }
+
+  const kwRegex =
+    /\b(export|import|from|interface|type|function|async|await|const|let|return|if|for|of|new|throw|pub|fn|struct|enum|use|let|match|impl)\b/g;
+  const parts: React.ReactNode[] = [];
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = kwRegex.exec(line)) !== null) {
+    if (match.index > lastIndex) {
+      parts.push(line.slice(lastIndex, match.index));
+    }
+    parts.push(
+      <span key={match.index} className="text-purple">
+        {match[0]}
+      </span>,
+    );
+    lastIndex = match.index + match[0].length;
+  }
+  if (lastIndex < line.length) {
+    parts.push(line.slice(lastIndex));
+  }
+  return parts.length > 0 ? parts : line || " ";
+}
 
 export function RefsWalPage() {
   const { t } = useI18n();
   const { settings } = useConnection();
+  const { activeRepo } = useRepoScope();
   const [searchParams, setSearchParams] = useSearchParams();
-  const [tab, setTab] = useState<TabKind>("refs");
+  const [tab, setTab] = useState<TabKind>("code");
   const [category, setCategory] = useState<RefCategory>("all");
+  const [selectedFilePath, setSelectedFilePath] = useState<string>("");
+  const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const mirrorsQuery = useQuery({
     queryKey: ["mirrors", settings.endpoint, settings.demoMode],
@@ -35,13 +90,14 @@ export function RefsWalPage() {
 
   const mirrors = mirrorsQuery.data?.mirrors ?? [];
   const paramRepo = searchParams.get("repo") || "";
-  const selectedRepo = paramRepo || mirrors[0]?.repo_id || "acme/shop";
+  const paramRef = searchParams.get("ref") || "";
+  const selectedRepo = paramRepo || activeRepo || mirrors[0]?.repo_id || "acme/shop";
 
   useEffect(() => {
     if (!paramRepo && mirrors[0]?.repo_id) {
-      setSearchParams({ repo: mirrors[0].repo_id }, { replace: true });
+      setSearchParams({ repo: activeRepo || mirrors[0].repo_id }, { replace: true });
     }
-  }, [mirrors, paramRepo, setSearchParams]);
+  }, [activeRepo, mirrors, paramRepo, setSearchParams]);
 
   const { owner, repo } = parseRepoParts(selectedRepo);
 
@@ -58,6 +114,25 @@ export function RefsWalPage() {
   });
 
   const allRefs = refsQuery.data?.refs ?? [];
+  const browsableRefs = allRefs.filter((r) => r.category === "heads" || r.category === "live");
+  const activeRef =
+    paramRef ||
+    browsableRefs[0]?.ref_name ||
+    allRefs[0]?.ref_name ||
+    "refs/heads/main";
+
+  const codeFiles = useMemo(
+    () => getRepoCodeTree(selectedRepo, activeRef),
+    [selectedRepo, activeRef],
+  );
+
+  useEffect(() => {
+    if (!codeFiles.some((f) => f.path === selectedFilePath) && codeFiles.length > 0) {
+      setSelectedFilePath(codeFiles[0].path);
+    }
+  }, [codeFiles, selectedFilePath]);
+
+  const activeFile = codeFiles.find((f) => f.path === selectedFilePath) ?? codeFiles[0];
   const filteredRefs =
     category === "all" ? allRefs : allRefs.filter((r) => r.category === category);
   const walEntries = walQuery.data?.wal ?? [];
@@ -72,135 +147,143 @@ export function RefsWalPage() {
       ? Math.round((cache.hits / (cache.hits + cache.misses)) * 100)
       : 100;
 
+  const copyValue = async (key: string, value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+    } catch {
+      // ignore
+    }
+    setCopiedId(key);
+    toast.success("Copied to clipboard");
+    window.setTimeout(() => setCopiedId(null), 1200);
+  };
+
   return (
-    <div className="console-dashboard-layout">
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div className="console-dashboard-intro">
-          <h1>{t.refs.title}</h1>
-          <p>{t.refs.subtitle}</p>
+    <div className="forge-page forge-page--wide">
+      {/* Compact Header */}
+      <div className="forge-page-header">
+        <div className="flex items-baseline gap-3">
+          <h1 className="forge-page-title">{t.refs.title}</h1>
+          <span className="font-mono text-[12px] text-fg-subtle">{selectedRepo}</span>
         </div>
 
-        <div className="w-64">
-          <SelectInput
-            aria-label="Repository selector"
-            value={selectedRepo}
-            onChange={(e) => setSearchParams({ repo: e.target.value })}
-          >
-            {mirrors.length === 0 ? (
-              <option value="acme/shop">acme/shop</option>
-            ) : (
-              mirrors.map((m) => (
-                <option key={m.repo_id} value={m.repo_id}>
-                  {m.repo_id}
-                </option>
-              ))
-            )}
-          </SelectInput>
-        </div>
+        <select
+          aria-label="Repository selector"
+          value={selectedRepo}
+          onChange={(e) => setSearchParams({ repo: e.target.value })}
+          className="h-7 rounded-md border border-[var(--border)] bg-bg-surface px-2.5 font-mono text-[12px] text-fg focus:border-[var(--border-strong)] focus:outline-none cursor-pointer"
+        >
+          {mirrors.length === 0 ? (
+            <option value="acme/shop">acme/shop</option>
+          ) : (
+            mirrors.map((m) => (
+              <option key={m.repo_id} value={m.repo_id}>
+                {m.repo_id}
+              </option>
+            ))
+          )}
+        </select>
       </div>
 
       {(refsQuery.isError || walQuery.isError) && (
         <OfflineDemoBanner error={refsQuery.error ?? walQuery.error} />
       )}
 
-      {/* CHBL Hot Pack Cache Telemetry */}
+      {/* Compact 1-Line CHBL Hot Cache Telemetry Bar */}
       {cache && (
-        <section className="console-panel">
-          <div className="console-panel-header flex-wrap">
-            <div>
-              <div className="console-panel-title flex items-center gap-2">
-                <HardDriveIcon className="size-4 text-info" />
-                CHBL NVMe Hot Pack Cache Telemetry
-              </div>
-              <div className="console-panel-description">
-                Cold repositories occupy strictly 0 B local disk; immutable packs hydrate from object CAS on miss.
-              </div>
-            </div>
-            <TagPill mono>
-              {formatBytes(cache.used_bytes)} / {formatBytes(cache.max_bytes)} ({cachePct}%)
-            </TagPill>
+        <div
+          aria-label="CHBL Hot Cache Telemetry"
+          className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-chrome)] py-2.5 text-[12px]"
+        >
+          <div className="flex flex-wrap items-center gap-2 font-mono text-[11.5px] text-fg-muted tabular-nums">
+            <HardDriveIcon className="size-3.5 text-info" />
+            <span className="text-fg font-medium">CHBL Hot Cache:</span>
+            <span>
+              {formatBytes(cache.used_bytes)} / {formatBytes(cache.max_bytes)}
+            </span>
+            <span className="text-fg-subtle">·</span>
+            <span className="text-success">{hitRatio}% hit ratio</span>
+            <span className="text-fg-subtle">·</span>
+            <span>{cache.hits} hits</span>
+            <span className="text-fg-subtle">·</span>
+            <span>{cache.evictions} evictions</span>
           </div>
 
-          <div className="console-panel-content p-4 space-y-3">
+          <div className="w-36 shrink-0">
             <div className="console-meter-track">
-              <div
-                className="console-meter-fill bg-info"
-                style={{ width: `${cachePct}%` }}
-              />
-            </div>
-            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-5 font-mono text-xs">
-              <div className="rounded-md border border-[var(--border-chrome)] bg-bg-sidebar px-3 py-2">
-                <div className="text-[10px] text-fg-subtle">CACHED PACKS</div>
-                <div className="text-fg">{cache.cached_entries}</div>
-              </div>
-              <div className="rounded-md border border-[var(--border-chrome)] bg-bg-sidebar px-3 py-2">
-                <div className="text-[10px] text-fg-subtle">CACHE HITS</div>
-                <div className="text-success">{cache.hits}</div>
-              </div>
-              <div className="rounded-md border border-[var(--border-chrome)] bg-bg-sidebar px-3 py-2">
-                <div className="text-[10px] text-fg-subtle">CACHE MISSES</div>
-                <div className="text-warning">{cache.misses}</div>
-              </div>
-              <div className="rounded-md border border-[var(--border-chrome)] bg-bg-sidebar px-3 py-2">
-                <div className="text-[10px] text-fg-subtle">HIT RATIO</div>
-                <div className="text-fg">{hitRatio}%</div>
-              </div>
-              <div className="rounded-md border border-[var(--border-chrome)] bg-bg-sidebar px-3 py-2">
-                <div className="text-[10px] text-fg-subtle">LRU EVICTIONS</div>
-                <div className="text-fg-muted">{cache.evictions}</div>
-              </div>
+              <div className="console-meter-fill bg-info" style={{ width: `${cachePct}%` }} />
             </div>
           </div>
-        </section>
+        </div>
       )}
 
-      {/* Tabs: Per-Ref CAS Refs vs Immutable git_wal */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-1.5" role="tablist">
+      {/* Clean Underline Tabs */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-chrome)] pt-1">
+        <div className="flex items-center gap-5" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "code"}
+            onClick={() => setTab("code")}
+            className="forge-tab"
+          >
+            <Code2Icon className="size-3.5" />
+            <span>Code &amp; Live Tree</span>
+          </button>
           <button
             type="button"
             role="tab"
             aria-selected={tab === "refs"}
             onClick={() => setTab("refs")}
-            className={cn(
-              "inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-xs font-medium cursor-pointer",
-              tab === "refs"
-                ? "border-[var(--pill-active-border)] bg-[var(--pill-active-bg)] text-fg"
-                : "border-[var(--pill-border)] bg-[var(--pill-bg)] text-fg-muted hover:text-fg",
-            )}
+            className="forge-tab"
           >
             <GitBranchIcon className="size-3.5" />
-            Per-Ref CAS Refs ({allRefs.length})
+            <span>Per-Ref CAS ({allRefs.length})</span>
           </button>
           <button
             type="button"
             role="tab"
             aria-selected={tab === "wal"}
             onClick={() => setTab("wal")}
-            className={cn(
-              "inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-xs font-medium cursor-pointer",
-              tab === "wal"
-                ? "border-[var(--pill-active-border)] bg-[var(--pill-active-bg)] text-fg"
-                : "border-[var(--pill-border)] bg-[var(--pill-bg)] text-fg-muted hover:text-fg",
-            )}
+            className="forge-tab"
           >
             <ScrollTextIcon className="size-3.5" />
-            Immutable git_wal ({walEntries.length})
+            <span>Immutable WAL ({walEntries.length})</span>
           </button>
         </div>
 
+        {tab === "code" && (
+          <div className="flex items-center gap-2 py-1">
+            <select
+              aria-label="Branch or live ref selector"
+              value={activeRef}
+              onChange={(e) => setSearchParams({ repo: selectedRepo, ref: e.target.value })}
+              className="h-6 rounded border border-[var(--border)] bg-bg-surface px-2 font-mono text-[11.5px] text-fg focus:outline-none cursor-pointer"
+            >
+              {(browsableRefs.length > 0
+                ? browsableRefs
+                : [{ ref_name: "refs/heads/main", is_virtual: false }]
+              ).map((r) => (
+                <option key={r.ref_name} value={r.ref_name}>
+                  {r.ref_name}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
         {tab === "refs" && (
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex items-center gap-1 py-1">
             {(["all", "heads", "changes", "live", "notes"] as RefCategory[]).map((cat) => (
               <button
                 key={cat}
                 type="button"
                 onClick={() => setCategory(cat)}
                 className={cn(
-                  "h-6 rounded border px-2 font-mono text-[11px] cursor-pointer",
+                  "h-6 rounded px-2 font-mono text-[11px] cursor-pointer transition-colors",
                   category === cat
-                    ? "border-fg/40 bg-[var(--pill-active-bg)] text-fg"
-                    : "border-[var(--pill-border)] bg-[var(--pill-bg)] text-fg-muted hover:text-fg",
+                    ? "bg-[var(--surface-row-selected)] text-fg font-medium"
+                    : "text-fg-subtle hover:text-fg",
                 )}
               >
                 {cat === "all" ? "all" : `refs/${cat}/*`}
@@ -210,61 +293,213 @@ export function RefsWalPage() {
         )}
       </div>
 
-      {tab === "refs" ? (
-        <section className="console-panel">
-          <div className="console-panel-content divide-y divide-[var(--border-chrome)]">
-            {filteredRefs.length === 0 ? (
-              <div className="px-4 py-8 text-center text-xs text-fg-subtle">
-                {refsQuery.isLoading ? t.common.loading : "No refs found for this category."}
-              </div>
-            ) : (
-              filteredRefs.map((refItem) => (
-                <div
-                  key={refItem.ref_name}
-                  className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs hover:bg-[var(--surface-row-hover)]"
-                >
-                  <div className="flex flex-wrap items-center gap-2">
-                    <LayersIcon className="size-3.5 text-fg-subtle" />
-                    <code className="font-mono font-medium text-fg">{refItem.ref_name}</code>
-                    {refItem.is_virtual ? (
-                      <StatusPill status="virtual" label="0-VM Virtual Live Ref" tone="info" />
-                    ) : (
-                      <TagPill mono>CAS v{refItem.version}</TagPill>
+      {/* Tab 1: Code & Live Tree Explorer */}
+      {tab === "code" && (
+        <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-[240px_minmax(0,1fr)]">
+          {/* File Tree List */}
+          <div className="border-r border-[var(--border-chrome)] pr-3">
+            <div className="forge-section-label mb-2 px-2">Files</div>
+            <div className="space-y-0.5">
+              {codeFiles.map((file) => {
+                const active = activeFile?.path === file.path;
+                return (
+                  <button
+                    key={file.path}
+                    type="button"
+                    onClick={() => setSelectedFilePath(file.path)}
+                    className={cn(
+                      "flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left font-mono text-[12px] cursor-pointer transition-colors",
+                      active
+                        ? "bg-[var(--surface-row-selected)] text-fg font-medium"
+                        : "text-fg-muted hover:bg-[var(--surface-row-hover)] hover:text-fg",
                     )}
-                  </div>
-                  <code className="font-mono text-fg-muted">{shortSha(refItem.oid, 16)}</code>
-                </div>
-              ))
-            )}
-          </div>
-        </section>
-      ) : (
-        <section className="console-panel">
-          <div className="console-panel-content divide-y divide-[var(--border-chrome)]">
-            {walEntries.length === 0 ? (
-              <div className="px-4 py-8 text-center text-xs text-fg-subtle">
-                {walQuery.isLoading ? t.common.loading : "No git_wal entries recorded yet."}
-              </div>
-            ) : (
-              walEntries.map((entry) => (
-                <div key={entry.seq} className="px-4 py-3 space-y-1.5 text-xs">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <DatabaseIcon className="size-3.5 text-fg-subtle" />
-                      <span className="font-mono font-semibold text-fg">WAL #{entry.seq}</span>
-                      <TagPill mono>{entry.pack_cas_ref}</TagPill>
-                    </div>
-                    <span className="text-[11px] text-fg-subtle">
-                      {formatRelativeTime(entry.created_at_ms)}
+                  >
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <FileCode2Icon className="size-3.5 shrink-0 text-fg-subtle" />
+                      <span className="truncate">{file.path}</span>
                     </span>
-                  </div>
-                  <pre className="rounded border border-[var(--border-chrome)] bg-bg-sidebar px-2.5 py-1.5 font-mono text-[11px] text-fg-muted overflow-x-auto">
-                    {entry.ref_ops_json}
-                  </pre>
-                </div>
-              ))
-            )}
+                    {file.modifiedInLive && (
+                      <span
+                        className="size-1.5 shrink-0 rounded-full bg-info"
+                        title="Modified in live sandbox"
+                      />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
           </div>
+
+          {/* Code Viewer */}
+          {activeFile && (
+            <div className="overflow-hidden rounded-lg border border-[var(--border)] bg-bg-code shadow-[var(--surface-sheen)]">
+              <div className="flex items-center justify-between gap-2 border-b border-[var(--border-chrome)] bg-bg-surface px-3.5 py-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="truncate font-mono text-[12px] font-medium text-fg">
+                    {activeFile.path}
+                  </span>
+                  <span className="font-mono text-[11px] text-fg-subtle">
+                    {formatBytes(activeFile.sizeBytes)}
+                  </span>
+                  {activeRef.startsWith("refs/live/") && (
+                    <span className="inline-flex items-center gap-1 font-mono text-[11px] text-info">
+                      <RadioIcon className="size-3" />
+                      0-VM live
+                    </span>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => void copyValue("code-content", activeFile.content)}
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-fg-muted hover:bg-[var(--surface-row-hover)] hover:text-fg cursor-pointer"
+                >
+                  {copiedId === "code-content" ? (
+                    <CheckIcon className="size-3 text-success" />
+                  ) : (
+                    <CopyIcon className="size-3" />
+                  )}
+                  Copy
+                </button>
+              </div>
+
+              <div className="overflow-x-auto py-2 font-mono text-[12px] leading-[20px]">
+                {activeFile.content.split("\n").map((line, idx) => (
+                  <div key={idx} className="flex whitespace-pre hover:bg-[var(--surface-row-hover)]">
+                    <span className="inline-block w-11 shrink-0 select-none pr-3 text-right text-[11px] text-fg-subtle/70 tabular-nums">
+                      {idx + 1}
+                    </span>
+                    <span className="pr-4 text-fg">{highlightLine(line, activeFile.language)}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Tab 2: Per-Ref CAS Table */}
+      {tab === "refs" && (
+        <section className="mt-2" aria-label="Per-Ref CAS table">
+          {filteredRefs.length === 0 ? (
+            <div className="py-10 text-center text-xs text-fg-subtle">
+              {refsQuery.isLoading ? t.common.loading : "No refs in this category."}
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full border-collapse text-left text-[12px]">
+                <thead>
+                  <tr className="border-b border-[var(--border-chrome)] text-[11px] font-medium uppercase tracking-wider text-fg-subtle">
+                    <th className="py-2 pr-4 font-medium">Ref</th>
+                    <th className="py-2 pr-4 font-medium">State</th>
+                    <th className="py-2 pr-4 font-medium">Commit OID</th>
+                    <th className="py-2 text-right font-medium">Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredRefs.map((refItem) => (
+                    <tr
+                      key={refItem.ref_name}
+                      className="border-b border-[var(--border-chrome)] hover:bg-[var(--surface-row-hover)]"
+                    >
+                      <td className="py-2.5 pr-4 font-mono font-medium text-fg">
+                        {refItem.ref_name}
+                      </td>
+                      <td className="py-2.5 pr-4 font-mono text-[11.5px]">
+                        {refItem.is_virtual ? (
+                          <span className="inline-flex items-center gap-1 text-info">
+                            <RadioIcon className="size-3" />
+                            0-VM Virtual Live Ref
+                          </span>
+                        ) : (
+                          <span className="text-fg-subtle">CAS v{refItem.version}</span>
+                        )}
+                      </td>
+                      <td className="py-2.5 pr-4 font-mono text-fg-muted tabular-nums">
+                        {shortSha(refItem.oid, 12)}
+                      </td>
+                      <td className="py-2.5 text-right">
+                        <button
+                          type="button"
+                          onClick={() => void copyValue(refItem.ref_name, refItem.oid)}
+                          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[11px] text-fg-subtle hover:text-fg cursor-pointer"
+                        >
+                          {copiedId === refItem.ref_name ? (
+                            <CheckIcon className="size-3 text-success" />
+                          ) : (
+                            <CopyIcon className="size-3" />
+                          )}
+                          OID
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Tab 3: Immutable WAL Table */}
+      {tab === "wal" && (
+        <section className="mt-2" aria-label="Immutable WAL table">
+          {walEntries.length === 0 ? (
+            <div className="py-10 text-center text-xs text-fg-subtle">
+              {walQuery.isLoading ? t.common.loading : "No WAL entries recorded yet."}
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full border-collapse text-left text-[12px]">
+                <thead>
+                  <tr className="border-b border-[var(--border-chrome)] text-[11px] font-medium uppercase tracking-wider text-fg-subtle">
+                    <th className="py-2 pr-4 font-medium">Seq</th>
+                    <th className="py-2 pr-4 font-medium">Pack CAS</th>
+                    <th className="py-2 pr-4 font-medium">Ref Ops</th>
+                    <th className="py-2 text-right font-medium">Age</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {walEntries.map((entry) => {
+                    let opsSummary = entry.ref_ops_json;
+                    try {
+                      const ops = JSON.parse(entry.ref_ops_json) as Array<{
+                        ref_name: string;
+                        new_oid: string;
+                        version: number;
+                      }>;
+                      if (Array.isArray(ops) && ops.length > 0) {
+                        opsSummary = ops
+                          .map((op) => `${op.ref_name} → ${shortSha(op.new_oid, 7)} (v${op.version})`)
+                          .join(", ");
+                      }
+                    } catch {
+                      // fallback to raw string
+                    }
+                    return (
+                      <tr
+                        key={entry.seq}
+                        className="border-b border-[var(--border-chrome)] hover:bg-[var(--surface-row-hover)]"
+                      >
+                        <td className="py-2.5 pr-4 font-mono font-medium text-fg whitespace-nowrap">
+                          WAL #{entry.seq}
+                        </td>
+                        <td className="py-2.5 pr-4 font-mono text-[11.5px] text-fg-muted max-w-[260px] truncate">
+                          {entry.pack_cas_ref}
+                        </td>
+                        <td className="py-2.5 pr-4 font-mono text-[11.5px] text-fg-muted">
+                          {opsSummary}
+                        </td>
+                        <td className="py-2.5 text-right font-mono text-[11.5px] text-fg-subtle whitespace-nowrap">
+                          {formatRelativeTime(entry.created_at_ms)}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
         </section>
       )}
     </div>

@@ -1,13 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { PanelLeftOpenIcon } from "lucide-react";
 
-import { Button } from "@/components/ui/button";
 import { useIsMobile } from "@/hooks/use-mobile";
 
-const DEFAULT_SIDEBAR_WIDTH = 236;
-const MIN_SIDEBAR_WIDTH = 216;
-const MAX_SIDEBAR_WIDTH = 310;
-const COLLAPSE_THRESHOLD = 165;
+const DEFAULT_SIDEBAR_WIDTH = 216;
+const MIN_SIDEBAR_WIDTH = 196;
+const MAX_SIDEBAR_WIDTH = 280;
+const COLLAPSE_THRESHOLD = 152;
 
 export function ConsoleShell({
   sidebar,
@@ -136,10 +135,9 @@ export function ConsoleShell({
       <div className="console-workspace">
         <header className="console-topbar" data-console-chrome>
           {!sidebarOpen && (
-            <Button
-              variant="ghost"
+            <button
               type="button"
-              className="console-sidebar-restore"
+              className="console-sidebar-restore cursor-pointer"
               aria-label="Show sidebar"
               onClick={() => {
                 setPreviewOpen(false);
@@ -147,7 +145,7 @@ export function ConsoleShell({
               }}
             >
               <PanelLeftOpenIcon aria-hidden="true" />
-            </Button>
+            </button>
           )}
           {topbar}
         </header>

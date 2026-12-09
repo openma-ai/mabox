@@ -121,6 +121,7 @@ pub struct PeerServerMetricsSnapshot {
     pub active_connections: usize,
     pub writeback_puts: u64,
     pub writeback_prunes: u64,
+    pub zero_copy_bytes_sent: u64,
 }
 
 /// Lock-free runtime counters for the Peer CAS server.
@@ -141,6 +142,7 @@ pub struct PeerServerMetrics {
     active_connections: AtomicUsize,
     writeback_puts: AtomicU64,
     writeback_prunes: AtomicU64,
+    zero_copy_bytes_sent: AtomicU64,
 }
 
 impl PeerServerMetrics {
@@ -163,6 +165,7 @@ impl PeerServerMetrics {
             active_connections: self.active_connections.load(Ordering::Relaxed),
             writeback_puts: self.writeback_puts.load(Ordering::Relaxed),
             writeback_prunes: self.writeback_prunes.load(Ordering::Relaxed),
+            zero_copy_bytes_sent: self.zero_copy_bytes_sent.load(Ordering::Relaxed),
         }
     }
 }
@@ -718,7 +721,29 @@ fn read_bounded_line<R: BufRead>(
     Ok(len)
 }
 
-fn handle_http_connection<S: Read + Write>(
+trait PeerStreamIo: Read + Write {
+    fn try_raw_tcp_fd(&self) -> Option<i32> {
+        None
+    }
+}
+
+impl PeerStreamIo for TcpStream {
+    #[cfg(target_os = "linux")]
+    fn try_raw_tcp_fd(&self) -> Option<i32> {
+        use std::os::fd::AsRawFd;
+        Some(self.as_raw_fd())
+    }
+}
+
+impl PeerStreamIo for rustls::StreamOwned<rustls::ServerConnection, TcpStream> {}
+
+fn peer_zero_copy_enabled() -> bool {
+    mabox_ublk::is_zero_copy_sendfile_supported()
+        && !std::env::var("MABOX_PEER_DISABLE_ZERO_COPY")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn handle_http_connection<S: PeerStreamIo>(
     stream: S,
     state: &SharedPeerServerState,
     is_tls: bool,
@@ -756,7 +781,7 @@ fn handle_http_connection<S: Read + Write>(
     Ok(())
 }
 
-fn handle_parsed_request<S: Read + Write>(
+fn handle_parsed_request<S: PeerStreamIo>(
     reader: &mut BufReader<S>,
     req: &ParsedHttpRequest,
     state: &SharedPeerServerState,
@@ -1057,7 +1082,7 @@ fn connection_header_value(keep_alive: bool) -> &'static str {
     if keep_alive { "keep-alive" } else { "close" }
 }
 
-fn serve_file_response<S: Write>(
+fn serve_file_response<S: PeerStreamIo>(
     stream: &mut S,
     state: &SharedPeerServerState,
     path: &Path,
@@ -1080,6 +1105,7 @@ fn serve_file_response<S: Write>(
     };
     let file_len = file.metadata()?.len();
     let conn = connection_header_value(keep_alive);
+    let allow_zc = state.bandwidth_limiter.is_none() && peer_zero_copy_enabled();
 
     if let Some(raw_range) = range_header {
         let Some((start, end_inclusive)) = parse_byte_range(raw_range, file_len) else {
@@ -1087,7 +1113,6 @@ fn serve_file_response<S: Write>(
             return Ok(keep_alive);
         };
         let length = end_inclusive - start + 1;
-        file.seek(SeekFrom::Start(start))?;
         let header = format!(
             "HTTP/1.1 206 Partial Content\r\n\
              Content-Type: application/octet-stream\r\n\
@@ -1097,7 +1122,25 @@ fn serve_file_response<S: Write>(
              Connection: {conn}\r\n\r\n"
         );
         stream.write_all(header.as_bytes())?;
-        let sent = stream_file_bytes(&mut file, stream, length, state.bandwidth_limiter.as_ref())?;
+        let sent = if allow_zc
+            && length >= 4096
+            && let Some(tcp_fd) = stream.try_raw_tcp_fd()
+        {
+            stream.flush()?;
+            if let Ok(n) = mabox_ublk::zero_copy_send_file_range(&file, tcp_fd, start, length) {
+                state
+                    .metrics
+                    .zero_copy_bytes_sent
+                    .fetch_add(n, Ordering::Relaxed);
+                n
+            } else {
+                file.seek(SeekFrom::Start(start))?;
+                stream_file_bytes(&mut file, stream, length, None)?
+            }
+        } else {
+            file.seek(SeekFrom::Start(start))?;
+            stream_file_bytes(&mut file, stream, length, state.bandwidth_limiter.as_ref())?
+        };
         stream.flush()?;
         state.metrics.ranges_served.fetch_add(1, Ordering::Relaxed);
         state.metrics.bytes_sent.fetch_add(sent, Ordering::Relaxed);
@@ -1112,12 +1155,28 @@ fn serve_file_response<S: Write>(
          Connection: {conn}\r\n\r\n"
     );
     stream.write_all(header.as_bytes())?;
-    let sent = stream_file_bytes(
-        &mut file,
-        stream,
-        file_len,
-        state.bandwidth_limiter.as_ref(),
-    )?;
+    let sent = if allow_zc
+        && file_len >= 4096
+        && let Some(tcp_fd) = stream.try_raw_tcp_fd()
+    {
+        stream.flush()?;
+        if let Ok(n) = mabox_ublk::zero_copy_send_file_range(&file, tcp_fd, 0, file_len) {
+            state
+                .metrics
+                .zero_copy_bytes_sent
+                .fetch_add(n, Ordering::Relaxed);
+            n
+        } else {
+            stream_file_bytes(&mut file, stream, file_len, None)?
+        }
+    } else {
+        stream_file_bytes(
+            &mut file,
+            stream,
+            file_len,
+            state.bandwidth_limiter.as_ref(),
+        )?
+    };
     stream.flush()?;
     state.metrics.blobs_served.fetch_add(1, Ordering::Relaxed);
     state.metrics.bytes_sent.fetch_add(sent, Ordering::Relaxed);
@@ -1175,7 +1234,7 @@ fn parse_requested_finite_range(raw: &str) -> Option<(u64, u64)> {
 }
 
 #[allow(clippy::too_many_lines)]
-fn handle_blob_request<S: Write>(
+fn handle_blob_request<S: PeerStreamIo>(
     stream: &mut S,
     state: &SharedPeerServerState,
     raw_digest: &str,

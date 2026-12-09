@@ -288,6 +288,7 @@ async fn three_node_quorum_wal_commit_archival_purge_fencing_and_rpo0_recovery()
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn three_node_raft_leader_kill_and_wiped_node_rebuild_preserves_rpo0() {
     let mut cluster = ThreeNodeCluster::start(1).await;
     let client = cluster.client();

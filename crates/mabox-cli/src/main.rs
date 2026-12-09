@@ -8,6 +8,7 @@
 mod acp_proxy;
 mod apple_routing;
 mod dev_server;
+mod duck_cli;
 mod git_cli;
 mod http_client;
 mod local_attach;
@@ -333,6 +334,7 @@ async fn dispatch_cli(raw_args: &[String]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         "worktree" | "wt" => worktree::cmd_worktree(&mut globals, args).await,
+        "duck" => duck_cli::cmd_duck(&mut globals, args).await,
         "git" => git_cli::cmd_git(&mut globals, args).await,
         "inspect" => {
             cmd_inspect(&mut globals, args).await?;

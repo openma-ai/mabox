@@ -1,0 +1,26 @@
+# Minimal zero-config .mabox/duck.toml example (RFC-0005 §6.1)
+
+[lake]
+name = "analytics"
+endpoint = "https://s3.us-east-1.amazonaws.com"
+bucket = "my-org-data-lake"
+# Optional Vault secret reference kept strictly on the host mabox-vfs layer (zero keys in sandbox):
+credential_ref = "vault://org-s3-lake"
+# Optional sibling read-only mount for #116 Serverless LanceDB over the same OSS bucket & NVMe cache:
+enable_shared_lance_prefix = true
+
+[catalog]
+# Use "embedded" for zero-cloud local dev or "postgres" for #90 HA PG over #87 private mesh:
+mode = "postgres"
+postgres_mesh_host = "ducklake-pg.internal"
+postgres_port = 5432
+postgres_database = "ducklake_analytics"
+data_inlining_row_limit = 1000
+
+[compute]
+# Orthogonal Pareto-frontier parameters (container = L1, gvisor = L2, micro_vm = L3):
+isolation_class = "container"
+vcpu = 4
+memory_mib = 4096
+idle_pause_ms = 60000
+allow_udf_python = false

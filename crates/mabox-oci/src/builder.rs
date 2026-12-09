@@ -2,7 +2,7 @@
 //! rootfs directory and/or `ext4` filesystem image.
 
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::PathBuf;
 
 use sha2::{Digest as ShaDigest, Sha256};
@@ -91,65 +91,72 @@ pub async fn build_rootfs_from_oci(request: &OciBuildRequest) -> Result<BuiltOci
         .pull_image(&source, &request.platform, &effective_auth)
         .await?;
 
-    let rootfs_dir = request.output_dir.join("rootfs");
-    if rootfs_dir.exists() {
-        fs::remove_dir_all(&rootfs_dir)?;
-    }
-    fs::create_dir_all(&rootfs_dir)?;
+    let output_dir = request.output_dir.clone();
+    let guest_agent_bin = request.guest_agent_bin.clone();
+    let pack_ext4 = request.pack_ext4;
+    let ext4_options = request.ext4_options.clone();
+    let pack_erofs = request.pack_erofs;
+    let erofs_options = request.erofs_options.clone();
 
-    let unpack_report = unpack_oci_layers(&pulled.layers, &rootfs_dir)?;
-    inject_mabox_guest_runtime(
-        &rootfs_dir,
-        request.guest_agent_bin.as_deref(),
-        &pulled.config,
-    )?;
+    tokio::task::spawn_blocking(move || -> Result<BuiltOciRootfs, OciError> {
+        let rootfs_dir = output_dir.join("rootfs");
+        if rootfs_dir.exists() {
+            fs::remove_dir_all(&rootfs_dir)?;
+        }
+        fs::create_dir_all(&rootfs_dir)?;
 
-    let (ext4_path, ext4_bytes, ext4_sha256) = if request.pack_ext4 {
-        let out_ext4 = request.output_dir.join("rootfs.ext4");
-        let packed = pack_ext4_rootfs(&rootfs_dir, &out_ext4, &request.ext4_options)?;
-        let digest = sha256_file(&packed.path)?;
-        (Some(packed.path), Some(packed.size_bytes), Some(digest))
-    } else {
-        (None, None, None)
-    };
+        let unpack_report = unpack_oci_layers(&pulled.layers, &rootfs_dir)?;
+        inject_mabox_guest_runtime(&rootfs_dir, guest_agent_bin.as_deref(), &pulled.config)?;
 
-    let (erofs_path, erofs_bytes, erofs_sha256) = if request.pack_erofs {
-        let out_erofs = request.output_dir.join("rootfs.erofs");
-        let packed = pack_erofs_rootfs(&rootfs_dir, &out_erofs, &request.erofs_options)?;
-        (
-            Some(packed.path),
-            Some(packed.size_bytes),
-            Some(packed.sha256),
-        )
-    } else {
-        (None, None, None)
-    };
+        let (ext4_path, ext4_bytes, ext4_sha256) = if pack_ext4 {
+            let out_ext4 = output_dir.join("rootfs.ext4");
+            let packed = pack_ext4_rootfs(&rootfs_dir, &out_ext4, &ext4_options)?;
+            let digest = sha256_file(&packed.path)?;
+            (Some(packed.path), Some(packed.size_bytes), Some(digest))
+        } else {
+            (None, None, None)
+        };
 
-    let all_layers_cached = pulled.layers.iter().all(|l| l.cache_hit);
-    let layer_digests = pulled.layers.into_iter().map(|l| l.digest).collect();
+        let (erofs_path, erofs_bytes, erofs_sha256) = if pack_erofs {
+            let out_erofs = output_dir.join("rootfs.erofs");
+            let packed = pack_erofs_rootfs(&rootfs_dir, &out_erofs, &erofs_options)?;
+            (
+                Some(packed.path),
+                Some(packed.size_bytes),
+                Some(packed.sha256),
+            )
+        } else {
+            (None, None, None)
+        };
 
-    Ok(BuiltOciRootfs {
-        source_ref: pulled.source_ref,
-        resolved_manifest_digest: pulled.resolved_manifest_digest,
-        config_digest: pulled.config_digest,
-        config: pulled.config,
-        layer_digests,
-        unpack_report,
-        rootfs_dir,
-        ext4_path,
-        ext4_bytes,
-        ext4_sha256,
-        erofs_path,
-        erofs_bytes,
-        erofs_sha256,
-        all_layers_cached,
+        let all_layers_cached = pulled.layers.iter().all(|l| l.cache_hit);
+        let layer_digests = pulled.layers.into_iter().map(|l| l.digest).collect();
+
+        Ok(BuiltOciRootfs {
+            source_ref: pulled.source_ref,
+            resolved_manifest_digest: pulled.resolved_manifest_digest,
+            config_digest: pulled.config_digest,
+            config: pulled.config,
+            layer_digests,
+            unpack_report,
+            rootfs_dir,
+            ext4_path,
+            ext4_bytes,
+            ext4_sha256,
+            erofs_path,
+            erofs_bytes,
+            erofs_sha256,
+            all_layers_cached,
+        })
     })
+    .await
+    .map_err(|err| OciError::Io(io::Error::other(format!("oci build join: {err}"))))?
 }
 
 fn sha256_file(path: &PathBuf) -> Result<String, OciError> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
-    let mut buf = vec![0_u8; 64 * 1024];
+    let mut buf = vec![0_u8; 256 * 1024];
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {

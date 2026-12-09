@@ -1,0 +1,148 @@
+// First-Principles ILVM v0.5 specification: Cached KV CAS + Edge-Triggered Watch Client.
+//
+// Universal client-server laws (applies to Patroni DCS adapter and any CAS+watch client):
+//   1. Key-version domain separation: an absent key has version `Absent` (never the
+//      cluster-wide monotonic log index).
+//   2. Invalidate-before-mutate: local cache MUST be marked stale BEFORE any mutating
+//      CAS so `Ambiguous(applied=true)` or `Cancel(applied=true)` forces a fresh read
+//      instead of silent version drift.
+//   3. Edge-triggered watch conservation: exiting a watch cycle (normal or error)
+//      MUST clear the wakeup latch so zero-change periods cannot busy-spin.
+
+module kv_client_cas_watch version 1
+
+type KeyVersion = enum { Absent, V1 }
+type WatchState = enum { Idle, Notifying, PendingWake }
+
+state KvCasWatchClient {
+  server_key_ver: KeyVersion = Absent,
+  cached_key_ver: KeyVersion = Absent,
+  cache_fresh: bool = true,
+  create_confirmed: bool = false,
+  cas_version_mismatch: bool = false,
+  watch_state: WatchState = Idle,
+  wake_latch: bool = false,
+  consecutive_unawaited_wakes: u64 = 0,
+}
+
+effects {
+  readonly read_key_state() -> ();
+  mutating cas_create_if_absent() -> ()
+    apply { server_key_ver = V1; };
+  mutating push_watch_event() -> ()
+    apply { wake_latch = true; };
+  readonly wait_watch_turn() -> ();
+}
+
+invariant INV_ABSENT_KEY_VERSION_DOMAIN "When key is absent on server, client MUST report Absent (version 0), never a non-zero cluster index" {
+  server_key_ver == Absent => cached_key_ver == Absent
+}
+
+invariant INV_FRESH_CACHE_EXACT "When client cache is fresh, cached_key_ver equals authoritative server_key_ver" {
+  cache_fresh == true => cached_key_ver == server_key_ver
+}
+
+invariant INV_CREATE_CONFIRMED_AUTHORITATIVE "Client confirms creation ONLY after server_key_ver actually transitioned to V1" {
+  create_confirmed == true => (server_key_ver == V1 && cached_key_ver == V1)
+}
+
+invariant INV_NO_CAS_VERSION_MISMATCH "Client never issues create_if_absent with a non-Absent expected version" {
+  cas_version_mismatch == false
+}
+
+invariant INV_WATCH_LATCH_CLEARED_WHEN_IDLE "Idle watch loop MUST NEVER retain a stale wake_latch (prevents busy-spin across normal and error exits)" {
+  watch_state == Idle => wake_latch == false
+}
+
+invariant INV_WATCH_PENDING_HAS_LATCH "PendingWake state corresponds to an actual asserted wake_latch" {
+  watch_state == PendingWake => wake_latch == true
+}
+
+invariant INV_NO_UNBOUNDED_BUSY_SPIN "Consecutive unawaited wakeups without a new server event stay strictly bounded (<= 1)" {
+  consecutive_unawaited_wakes <= 1
+}
+
+eventually strong_fair LIVE_CREATE_CONVERGES "Under fair RPC delivery, absent key eventually converges to server_key_ver == V1" {
+  server_key_ver == Absent ~> server_key_ver == V1
+}
+
+eventually strong_fair LIVE_WATCH_DRAINS "Every pending wakeup drains back to Idle with wake_latch cleared" {
+  watch_state == PendingWake ~> (watch_state == Idle && wake_latch == false)
+}
+
+flow refresh_cache() {
+  @read_server
+  perform read_key_state() on {
+    Rejected | Ambiguous => {
+      return Err("read_err");
+    }
+  };
+  cached_key_ver = server_key_ver;
+  if server_key_ver == V1 {
+    create_confirmed = true;
+  }
+  cache_fresh = true;
+  return Ok();
+}
+
+flow create_absent_key() requires cache_fresh == true && server_key_ver == Absent {
+  if cached_key_ver != Absent {
+    cas_version_mismatch = true;
+    return Err("cas_409_mismatch");
+  }
+  // Invalidate local cache BEFORE mutating RPC so Ambiguous(applied=true) and
+  // Cancel(applied=true) force refresh_cache() before any retry.
+  cache_fresh = false;
+
+  @cas_create
+  perform cas_create_if_absent() on {
+    Rejected | Ambiguous => {
+      return Err("cas_uncertain");
+    }
+  };
+  cached_key_ver = server_key_ver;
+  create_confirmed = true;
+  cache_fresh = true;
+  return Ok();
+}
+
+flow external_change_notify() {
+  watch_state = Notifying;
+  @push_evt
+  perform push_watch_event() on {
+    Rejected | Ambiguous => {
+      if wake_latch {
+        watch_state = PendingWake;
+      } else {
+        watch_state = Idle;
+      }
+      return Err("notify_uncertain");
+    }
+  };
+  watch_state = PendingWake;
+  return Ok();
+}
+
+flow watch_step() {
+  if wake_latch {
+    consecutive_unawaited_wakes = consecutive_unawaited_wakes + 1;
+  } else {
+    consecutive_unawaited_wakes = 0;
+  }
+
+  @wait_watch
+  perform wait_watch_turn() on {
+    Rejected | Ambiguous => {
+      // Clear wake latch in `finally:` even on transient transport/DCS errors.
+      wake_latch = false;
+      watch_state = Idle;
+      consecutive_unawaited_wakes = 0;
+      return Err("watch_err_backoff");
+    }
+  };
+
+  wake_latch = false;
+  watch_state = Idle;
+  consecutive_unawaited_wakes = 0;
+  return Ok();
+}

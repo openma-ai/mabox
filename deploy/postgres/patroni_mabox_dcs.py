@@ -18,6 +18,7 @@ Features:
 from __future__ import annotations
 
 import json
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -30,7 +31,6 @@ try:
         AbstractDCS,
         Cluster,
         ClusterConfig,
-        DCSError,
         Failover,
         Leader,
         Member,
@@ -38,6 +38,8 @@ try:
         SyncState,
         TimelineHistory,
     )
+    from patroni.exceptions import DCSError  # type: ignore[import-not-found]
+
     HAS_PATRONI = True
 except ImportError:  # pragma: no cover - fallback for standalone unit testing
     HAS_PATRONI = False
@@ -189,6 +191,7 @@ except ImportError:  # pragma: no cover - fallback for standalone unit testing
             self._loop_wait: float = float(config.get("loop_wait", 10))
             self._cluster: Optional[Cluster] = None
             self._last_seen: float = 0.0
+            self.event = threading.Event()
 
         @property
         def name(self) -> str:
@@ -310,12 +313,23 @@ def _normalize_endpoints(config: Dict[str, Any]) -> List[str]:
 class MaboxDCS(AbstractDCS):
     """Patroni `AbstractDCS` implementation targeting Active-Standby `mabox-dcs`."""
 
-    def __init__(self, config: Dict[str, Any]) -> None:
+    def __init__(self, config: Dict[str, Any], mpp: Any = None) -> None:
         normalized_cfg = dict(config)
         normalized_cfg.setdefault("ttl", DEFAULT_TTL)
         normalized_cfg.setdefault("loop_wait", DEFAULT_LOOP_WAIT)
         normalized_cfg.setdefault("retry_timeout", DEFAULT_RETRY_TIMEOUT)
-        super().__init__(normalized_cfg)
+        if HAS_PATRONI:
+            if mpp is None:
+                from patroni.postgresql.mpp import Null  # type: ignore[import-not-found]
+
+                mpp = Null({})
+            super().__init__(normalized_cfg, mpp)
+            self._scope: str = str(normalized_cfg["scope"])
+            self._ttl: int = int(normalized_cfg["ttl"])
+            self._retry_timeout: float = float(normalized_cfg["retry_timeout"])
+            self._loop_wait: float = float(normalized_cfg["loop_wait"])
+        else:
+            super().__init__(normalized_cfg)
         self._endpoints: List[str] = _normalize_endpoints(normalized_cfg)
         self._active_idx: int = 0
         self._request_timeout: float = float(normalized_cfg.get("request_timeout", 5.0))
@@ -324,22 +338,51 @@ class MaboxDCS(AbstractDCS):
         self._last_published_failsafe: Optional[Tuple[int, str]] = None
 
     @property
+    def name(self) -> str:
+        return str(self._name)
+
+    @property
+    def scope(self) -> str:
+        return str(self._scope)
+
+    @property
+    def ttl(self) -> int:
+        return int(self._ttl)
+
+    def set_ttl(self, ttl: int) -> bool:
+        ttl_int = int(ttl)
+        if ttl_int != self._ttl:
+            self._ttl = ttl_int
+            return True
+        return False
+
+    def set_retry_timeout(self, retry_timeout: float) -> None:
+        self._retry_timeout = float(retry_timeout)
+
+    @property
     def loop_wait(self) -> float:
         return float(getattr(self, "_loop_wait", DEFAULT_LOOP_WAIT))
 
     def set_loop_wait(self, loop_wait: float) -> None:
         self._loop_wait = max(1.0, float(loop_wait))
 
-    def reload_config(self, config: Dict[str, Any]) -> None:
+    def reload_config(self, config: Any) -> None:
         """Apply Patroni dynamic DCS configuration updates (ttl, loop_wait, retry_timeout, endpoints)."""
         if "ttl" in config:
             self.set_ttl(int(config["ttl"]))
         if "loop_wait" in config:
             self.set_loop_wait(float(config["loop_wait"]))
+            if HAS_PATRONI and hasattr(self, "_set_loop_wait"):
+                self._set_loop_wait(int(config["loop_wait"]))
         if "retry_timeout" in config:
             self.set_retry_timeout(float(config["retry_timeout"]))
-        if any(k in config for k in ("endpoints", "hosts", "host")):
-            new_endpoints = _normalize_endpoints(config)
+        dcs_section = config
+        if isinstance(config, dict) or hasattr(config, "get"):
+            nested = config.get("mabox_dcs") or config.get("maboxdcs")
+            if isinstance(nested, dict):
+                dcs_section = nested
+        if any(k in dcs_section for k in ("endpoints", "hosts", "host")):
+            new_endpoints = _normalize_endpoints(dcs_section)
             if new_endpoints:
                 current_active = self.active_endpoint
                 self._endpoints = new_endpoints
@@ -396,6 +439,13 @@ class MaboxDCS(AbstractDCS):
                     status = int(resp.getcode())
                     raw = resp.read()
                     parsed = json.loads(raw.decode("utf-8")) if raw else {}
+                    if isinstance(parsed, dict) and "cluster_index" in parsed:
+                        try:
+                            self._last_cluster_index = max(
+                                self._last_cluster_index, int(parsed["cluster_index"])
+                            )
+                        except (TypeError, ValueError):
+                            pass
                     self._remember_active(base_url)
                     return status, parsed
             except urllib.error.HTTPError as exc:
@@ -476,7 +526,7 @@ class MaboxDCS(AbstractDCS):
         sync_obj = (
             SyncState.from_node(int(sync_node["version"]), str(sync_node["value"]))
             if sync_node
-            else SyncState.empty(self._last_cluster_index)
+            else (SyncState.empty(None) if HAS_PATRONI else SyncState.empty(0))
         )
 
         failover_node = snap.get("failover")
@@ -523,7 +573,13 @@ class MaboxDCS(AbstractDCS):
             raise MaboxDCSError(f"unexpected cluster snapshot payload: {type(data)!r}")
         return self._build_cluster_from_snapshot(data)
 
-    def _load_cluster(self, path: str, loader: Callable[[Any], Cluster]) -> Cluster:
+    def _postgresql_cluster_loader(self, path: Any) -> Cluster:
+        return self._cluster_loader(path)
+
+    def _mpp_cluster_loader(self, path: Any) -> Dict[int, Cluster]:
+        return {}
+
+    def _load_cluster(self, path: str, loader: Callable[[Any], Any]) -> Any:
         status, data = self._request("GET", self._cluster_path())
         if status != 200:
             raise MaboxDCSError(f"failed to load cluster snapshot: HTTP {status} {data}")
@@ -557,8 +613,17 @@ class MaboxDCS(AbstractDCS):
         )
         return status == 200 and bool(data.get("acquired", False))
 
-    def write_failsafe(self, value: str) -> bool:
-        """Persist Patroni `failsafe_mode` member REST API map to `mabox-dcs`."""
+    def take_leader(self) -> bool:
+        """Unconditionally claim leadership (used by Patroni switchover / forced promotion)."""
+        self._last_published_failsafe = None
+        status, _ = self._request(
+            "PUT",
+            self._kv_path("leader"),
+            {"value": self.name, "owner": self.name, "ttl_ms": self._ttl_ms()},
+        )
+        return status == 200
+
+    def _write_failsafe(self, value: str) -> bool:
         status, _ = self._request(
             "PUT",
             self._kv_path("failsafe"),
@@ -568,14 +633,22 @@ class MaboxDCS(AbstractDCS):
             self._last_published_failsafe = None
         return status == 200
 
+    def write_failsafe(self, value: Union[str, Dict[str, str]]) -> bool:
+        """Persist Patroni `failsafe_mode` member REST API map to `mabox-dcs`."""
+        if isinstance(value, dict):
+            if HAS_PATRONI:
+                super().write_failsafe(value)
+                return True
+            return self._write_failsafe(json.dumps(value, sort_keys=True))
+        return self._write_failsafe(value)
+
     def delete_failsafe(self) -> bool:
         """Remove Patroni `failsafe` key when disabling failsafe mode or resetting cluster."""
         self._last_published_failsafe = None
         status, _ = self._request("DELETE", self._kv_path("failsafe"))
         return status in (200, 404)
 
-    def write_status(self, value: str) -> bool:
-        """Persist Patroni cluster `status` JSON (`optime`, `slots`, `retain_slots`)."""
+    def _write_status(self, value: str) -> bool:
         status, _ = self._request(
             "PUT",
             self._kv_path("status"),
@@ -583,20 +656,47 @@ class MaboxDCS(AbstractDCS):
         )
         return status == 200
 
+    def write_status(self, value: Union[str, Dict[str, Any]]) -> bool:
+        """Persist Patroni cluster `status` JSON (`optime`, `slots`, `retain_slots`)."""
+        if isinstance(value, dict):
+            if HAS_PATRONI:
+                super().write_status(value)
+                return True
+            return self._write_status(json.dumps(value, sort_keys=True))
+        return self._write_status(value)
+
+    def _write_leader_optime(self, last_lsn: str) -> bool:
+        return self._write_status(json.dumps({"optime": _parse_lsn(last_lsn)}, sort_keys=True))
+
     def write_leader_optime(self, last_lsn: Union[int, str]) -> bool:
         """Publish primary WAL LSN (`optime`) for synchronous standby & `pg_rewind` safety."""
-        return self.write_status(json.dumps({"optime": _parse_lsn(last_lsn)}, sort_keys=True))
+        parsed = _parse_lsn(last_lsn)
+        if HAS_PATRONI:
+            super().write_leader_optime(parsed)
+            return True
+        return self._write_leader_optime(str(parsed))
+
+    @staticmethod
+    def _extract_leader_version(leader: Any) -> Optional[int]:
+        if leader is None:
+            return None
+        ver = getattr(leader, "version", None)
+        if ver is None:
+            ver = getattr(leader, "index", None)
+        if ver is None and hasattr(leader, "leader") and leader.leader is not None:
+            ver = getattr(leader.leader, "version", None)
+            if ver is None:
+                ver = getattr(leader.leader, "index", None)
+        return int(ver) if ver is not None else None
 
     def _update_leader(
         self,
         leader: Union[Leader, Cluster],
-        last_lsn: Optional[Union[int, str]],
+        last_lsn: Optional[Union[int, str]] = None,
         slots: Optional[Dict[str, int]] = None,
         failsafe: Optional[Dict[str, str]] = None,
     ) -> bool:
-        expected_version = getattr(leader, "index", None)
-        if expected_version is None and hasattr(leader, "leader") and leader.leader is not None:
-            expected_version = getattr(leader.leader, "index", None)
+        expected_version = self._extract_leader_version(leader)
         body: Dict[str, Any] = {
             "owner": self.name,
             "value": self.name,
@@ -618,12 +718,12 @@ class MaboxDCS(AbstractDCS):
                 status_payload["optime"] = _parse_lsn(last_lsn)
             if slots is not None:
                 status_payload["slots"] = slots
-            self.write_status(json.dumps(status_payload, sort_keys=True))
+            self._write_status(json.dumps(status_payload, sort_keys=True))
         if failsafe is not None:
             encoded_failsafe = json.dumps(failsafe, sort_keys=True)
             prev_ver = expected_version if expected_version is not None else -1
             if self._last_published_failsafe != (int(prev_ver), encoded_failsafe):
-                if self.write_failsafe(encoded_failsafe):
+                if self._write_failsafe(encoded_failsafe):
                     self._last_published_failsafe = (new_leader_version, encoded_failsafe)
             else:
                 self._last_published_failsafe = (new_leader_version, encoded_failsafe)
@@ -636,19 +736,26 @@ class MaboxDCS(AbstractDCS):
         slots: Optional[Dict[str, int]] = None,
         failsafe: Optional[Dict[str, str]] = None,
     ) -> bool:
+        if HAS_PATRONI:
+            parsed_lsn = _parse_lsn(last_lsn) if last_lsn is not None else None
+            return super().update_leader(cluster, parsed_lsn, slots=slots, failsafe=failsafe)
         return self._update_leader(cluster, last_lsn, slots=slots, failsafe=failsafe)
+
+    def _delete_leader(self, leader: Optional[Leader]) -> bool:
+        self._last_published_failsafe = None
+        body: Dict[str, Any] = {"owner": self.name}
+        expected_version = self._extract_leader_version(leader)
+        if expected_version is not None:
+            body["expected_version"] = expected_version
+        status, data = self._request("POST", self._cluster_path("/leader/release"), body)
+        return status == 200 and bool(data.get("released", False))
 
     def delete_leader(
         self, leader: Optional[Leader] = None, last_lsn: Optional[Union[int, str]] = None
     ) -> bool:
-        self._last_published_failsafe = None
         if last_lsn is not None:
             self.write_leader_optime(last_lsn)
-        body: Dict[str, Any] = {"owner": self.name}
-        if leader is not None and getattr(leader, "index", None) is not None:
-            body["expected_version"] = int(leader.index)
-        status, data = self._request("POST", self._cluster_path("/leader/release"), body)
-        return status == 200 and bool(data.get("released", False))
+        return self._delete_leader(leader)
 
     def touch_member(self, data: Dict[str, Any]) -> bool:
         status, _ = self._request(
@@ -670,30 +777,68 @@ class MaboxDCS(AbstractDCS):
         )
         return status in (200, 404)
 
-    def set_config_value(self, value: str, index: Optional[int] = None) -> bool:
+    def set_config_value(
+        self,
+        value: str,
+        index: Optional[Any] = None,
+        *,
+        version: Optional[Any] = None,
+    ) -> bool:
+        expected = version if version is not None else index
         body: Dict[str, Any] = {"value": value}
-        if index is not None:
-            body["expected_version"] = int(index)
+        if expected is not None:
+            body["expected_version"] = int(expected)
         status, _ = self._request("PUT", self._kv_path("config"), body)
         return status == 200
 
-    def set_failover_value(self, value: str, index: Optional[int] = None) -> bool:
+    def set_failover_value(
+        self,
+        value: str,
+        index: Optional[Any] = None,
+        *,
+        version: Optional[Any] = None,
+    ) -> bool:
+        expected = version if version is not None else index
         body: Dict[str, Any] = {"value": value}
-        if index is not None:
-            body["expected_version"] = int(index)
+        if expected is not None:
+            body["expected_version"] = int(expected)
         status, _ = self._request("PUT", self._kv_path("failover"), body)
         return status == 200
 
-    def set_sync_state_value(self, value: str, index: Optional[int] = None) -> bool:
+    def set_sync_state_value(
+        self,
+        value: str,
+        index: Optional[Any] = None,
+        *,
+        version: Optional[Any] = None,
+    ) -> Union[int, bool]:
+        expected = version if version is not None else index
         body: Dict[str, Any] = {"value": value}
-        if index is not None:
-            body["expected_version"] = int(index)
-        status, _ = self._request("PUT", self._kv_path("sync"), body)
-        return status == 200
+        if expected is not None:
+            expected_int = int(expected)
+            if expected_int == 0:
+                body["create_only"] = True
+            else:
+                body["expected_version"] = expected_int
+        status, data = self._request("PUT", self._kv_path("sync"), body)
+        if status != 200:
+            return False
+        rec = data.get("record") if isinstance(data, dict) else None
+        if isinstance(rec, dict) and rec.get("version") is not None:
+            return int(rec["version"])
+        if isinstance(data, dict) and data.get("version") is not None:
+            return int(data["version"])
+        return 1
 
-    def delete_sync_state(self, index: Optional[int] = None) -> bool:
+    def delete_sync_state(
+        self,
+        index: Optional[Any] = None,
+        *,
+        version: Optional[Any] = None,
+    ) -> bool:
+        expected = version if version is not None else index
         body: Optional[Dict[str, Any]] = (
-            {"expected_version": int(index)} if index is not None else None
+            {"expected_version": int(expected)} if expected is not None else None
         )
         status, _ = self._request("DELETE", self._kv_path("sync"), body)
         return status in (200, 404)
@@ -707,19 +852,40 @@ class MaboxDCS(AbstractDCS):
         status, _ = self._request("DELETE", self._cluster_path())
         return status == 200
 
-    def watch(self, leader_version: Optional[int], timeout: float) -> bool:
-        wait_ms = max(0, int(float(timeout) * 1000))
-        wait_index = self._last_cluster_index
-        if wait_index == 0 and leader_version is not None:
-            wait_index = int(leader_version)
-        query = urllib.parse.urlencode({"wait_index": wait_index, "wait_ms": wait_ms})
-        status, data = self._request(
-            "GET",
-            self._cluster_path(f"/watch?{query}"),
-            timeout=max(self._request_timeout, float(timeout) + 2.0),
-        )
-        if status != 200:
-            return False
-        if "cluster_index" in data:
-            self._last_cluster_index = int(data["cluster_index"])
-        return bool(data.get("changed", False))
+    def watch(self, leader_version: Optional[Any], timeout: float) -> bool:
+        try:
+            if hasattr(self, "event") and self.event.is_set():
+                return True
+            if HAS_PATRONI and leader_version is None:
+                return super().watch(None, timeout)
+            wait_ms = max(0, int(float(timeout) * 1000))
+            wait_index = self._last_cluster_index
+            if wait_index == 0 and leader_version is not None:
+                wait_index = int(leader_version)
+            query = urllib.parse.urlencode({"wait_index": wait_index, "wait_ms": wait_ms})
+            try:
+                status, data = self._request(
+                    "GET",
+                    self._cluster_path(f"/watch?{query}"),
+                    timeout=max(self._request_timeout, float(timeout) + 2.0),
+                )
+            except MaboxDCSError:
+                if HAS_PATRONI:
+                    return super().watch(None, timeout)
+                return False
+            if status != 200:
+                if HAS_PATRONI:
+                    return super().watch(None, timeout)
+                return False
+            if "cluster_index" in data:
+                self._last_cluster_index = int(data["cluster_index"])
+            return bool(data.get("changed", False))
+        finally:
+            if hasattr(self, "event"):
+                self.event.clear()
+
+
+# Patroni's dynamic_loader.find_class_in_module matches `cls.__name__.lower() == module_name`.
+# Exporting `Mabox_DCS` alongside `MaboxDCS` enables auto-discovery whether installed as
+# `patroni/dcs/mabox_dcs.py` (`mabox_dcs:`) or `patroni/dcs/maboxdcs.py` (`maboxdcs:`).
+Mabox_DCS = MaboxDCS

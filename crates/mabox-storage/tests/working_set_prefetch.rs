@@ -831,3 +831,106 @@ fn scattered_512mib_wan_simulation_directed_working_set_outperforms_blind_offset
         "directed restore should populate the majority of hot chunks from the working-set blob: {directed_stats:?}"
     );
 }
+
+#[test]
+fn post_working_set_completion_restores_full_demand_lookahead_coalescing() {
+    let tmp = TempDir::new("ws-lookahead-restore");
+    let remote_root = tmp.path().join("remote");
+    let raw_remote: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(
+        FilesystemObjectStore::new(remote_root),
+    ));
+    let wan = Arc::new(WanSimulatedBackend::new(
+        Arc::clone(&raw_remote),
+        Duration::ZERO,
+        u64::MAX,
+    ));
+
+    let node1 = LayerStore::with_backend(
+        tmp.path().join("node1"),
+        LayerStoreConfig::default(),
+        Arc::clone(&raw_remote),
+    )
+    .with_chunked_lazy_memory(true);
+
+    // 16 MiB guest memory = 64 non-zero 256 KiB chunks.
+    let total_chunks = 64_usize;
+    let chunk_bytes = usize::try_from(DEFAULT_MEMORY_CHUNK_BYTES).expect("chunk_bytes");
+    let mut mem = vec![0_u8; total_chunks * chunk_bytes];
+    for c in 0..total_chunks {
+        let base = c * chunk_bytes;
+        for off in (0..chunk_bytes).step_by(64) {
+            let v = ((c as u64).wrapping_mul(131) ^ (off as u64)).to_le_bytes();
+            mem[base + off..base + off + 8].copy_from_slice(&v);
+        }
+    }
+    let rootfs = tmp.path().join("rootfs.ext4");
+    let vmstate = tmp.path().join("vmstate.snap");
+    let mem_path = tmp.path().join("mem.snap");
+    fs::write(&rootfs, b"rootfs").expect("write rootfs");
+    fs::write(&vmstate, b"vmstate").expect("write vmstate");
+    fs::write(&mem_path, &mem).expect("write mem");
+
+    let base_blob = node1.put_file(&rootfs).expect("put base");
+    let _cp = node1
+        .commit_checkpoint(
+            "sb-la",
+            "cp-1",
+            &base_blob.digest,
+            &rootfs,
+            &vmstate,
+            &mem_path,
+        )
+        .expect("commit");
+    // Attach working set covering only chunks 0..2; chunks 32..40 remain cold.
+    let manifest = node1
+        .pack_and_attach_checkpoint_working_set(
+            "sb-la",
+            "cp-1",
+            &[0, 1],
+            &[0, 4096],
+            4 * 1024 * 1024,
+            &[],
+            None,
+            0,
+        )
+        .expect("attach working set");
+
+    let cold_node = LayerStore::with_backend(
+        tmp.path().join("node2"),
+        LayerStoreConfig::default(),
+        Arc::clone(&wan) as Arc<dyn ArtifactBackend>,
+    )
+    .with_chunked_lazy_memory(true)
+    .with_remote_prefetch_chunks(8);
+
+    let view = cold_node
+        .open_memory_snapshot_view(&manifest)
+        .expect("open lazy view");
+
+    // Wait for the tiny working-set prefetch stream to finish cleanly.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while view.is_prefetch_active() {
+        assert!(Instant::now() < deadline, "working-set prefetch timed out");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // Bug #5 regression: once `!is_prefetch_active()`, reading cold chunk 32 MUST
+    // restore full `prefetch_chunks` (8) look-ahead coalescing into 1 Range-GET,
+    // NOT stay permanently clamped to `min(2)`!
+    let gets_before = wan.range_gets.load(Ordering::SeqCst);
+    let mut page = vec![0_u8; 4096];
+    let _ = view
+        .read_at(32 * u64::from(DEFAULT_MEMORY_CHUNK_BYTES), &mut page)
+        .expect("read chunk 32");
+    assert_eq!(wan.range_gets.load(Ordering::SeqCst) - gets_before, 1);
+
+    // Chunks 33..=40 (next 8 chunks) MUST already be cached from that single coalesced Range-GET!
+    for c in 33_u64..=40 {
+        let off = c * u64::from(DEFAULT_MEMORY_CHUNK_BYTES);
+        assert!(
+            view.is_range_cached(off, 4096),
+            "post-working-set demand fault must coalesce full prefetch_chunks (chunk {c} missed)"
+        );
+    }
+    assert_eq!(wan.range_gets.load(Ordering::SeqCst) - gets_before, 1);
+}

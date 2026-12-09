@@ -821,6 +821,63 @@ class TestPatroniMaboxDCS(unittest.TestCase):
                 "s3://mabox-ctrl-wal/prod",
             )
 
+    def test_patroni4_compat_absent_sync_cas_and_watch_clears_event(self) -> None:
+        from patroni_mabox_dcs import Mabox_DCS
+
+        self.assertIs(Mabox_DCS, MaboxDCS)
+        srv, state, base_url = _start_mock_active_server()
+        try:
+            dcs = Mabox_DCS(
+                {
+                    "endpoints": [base_url],
+                    "scope": "pg-prod",
+                    "name": "pg1",
+                    "ttl": 20,
+                    "retry_timeout": 5,
+                    "loop_wait": 1,
+                },
+                mpp=None,
+            )
+            self.assertEqual(dcs.scope, "pg-prod")
+            self.assertEqual(dcs.name, "pg1")
+
+            # Advance cluster_index > 0 by initializing and acquiring leader while /sync is absent.
+            self.assertTrue(dcs.initialize(create_new=True, sysid="777"))
+            self.assertTrue(dcs.attempt_to_acquire_leader())
+            self.assertGreater(state.cluster_index, 0)
+
+            # Bug #3 regression: absent /sync MUST report version 0 / None, NEVER last_cluster_index!
+            cluster = dcs.get_cluster()
+            self.assertIn(cluster.sync.index, (None, 0))
+            self.assertNotEqual(cluster.sync.index, state.cluster_index)
+            sync_ver = dcs.set_sync_state_value(
+                json.dumps({"leader": "pg1", "sync_standby": "pg2"}),
+                version=cluster.sync.index,
+            )
+            self.assertIsInstance(sync_ver, int)
+            self.assertGreater(sync_ver, 0)
+
+            # Bug #4 regression: watch() MUST clear self.event in finally: on normal return AND on error.
+            dcs.event.set()
+            self.assertTrue(dcs.watch(1, 0.05))
+            self.assertFalse(dcs.event.is_set())
+
+            orig_req = dcs._request
+
+            def _boom(*args: Any, **kwargs: Any) -> Any:
+                dcs.event.set()
+                raise MaboxDCSError("simulated outage")
+
+            dcs._request = _boom  # type: ignore[method-assign]
+            try:
+                self.assertFalse(dcs.watch(1, 0.05))
+                self.assertFalse(dcs.event.is_set())
+            finally:
+                dcs._request = orig_req  # type: ignore[method-assign]
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

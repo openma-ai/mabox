@@ -207,7 +207,17 @@ impl DcsCoordinator {
                 warn!(node_id = %self.config.node_id, error = %err, "dcs coordinator tick error");
             }
             let sleep_ms = match self.engine.phase() {
-                DcsNodePhase::Active => self.config.timing.renew_interval_ms,
+                DcsNodePhase::Active => {
+                    let remaining_ms = self
+                        .engine
+                        .local_lease_deadline_ms()
+                        .saturating_sub(self.clock.now_mono_ms());
+                    self.config
+                        .timing
+                        .renew_interval_ms
+                        .min(remaining_ms / 2)
+                        .max(50)
+                }
                 _ => self.config.standby_poll_interval_ms,
             };
             tokio::select! {
@@ -377,10 +387,82 @@ impl DcsCoordinator {
                             return Ok(DcsNodePhase::Passive);
                         }
 
+                        // Refresh the OSS epoch lease immediately after SlateDB finishes
+                        // opening (which can take several seconds on real cloud R2/OSS)
+                        // so Active begins serving with a full monotonic lease window.
+                        let refresh_mono = self.clock.now_mono_ms();
+                        let refresh_unix = self.clock.now_unix_ms();
+                        let refreshed_lease = DcsLeaderLeaseObject {
+                            epoch: target_epoch,
+                            node_id: self.config.node_id.clone(),
+                            advertise_url: self.config.advertise_url.clone(),
+                            lease_until_unix_ms: refresh_unix
+                                .saturating_add(self.config.timing.lease_ttl_ms),
+                            updated_unix_ms: refresh_unix,
+                        };
+                        let refreshed_payload = serde_json::to_vec(&refreshed_lease)
+                            .map_err(|e| DcsError::Storage(e.to_string()))?;
+                        if let Err(err) = self
+                            .object_store
+                            .put_opts(
+                                &ObjectPath::from(epoch_key.as_str()),
+                                Bytes::from(refreshed_payload).into(),
+                                PutOptions::from(PutMode::Overwrite),
+                            )
+                            .await
+                        {
+                            warn!(
+                                node_id = %self.config.node_id,
+                                epoch = target_epoch,
+                                error = %err,
+                                "post-open OSS lease refresh failed; stepping down"
+                            );
+                            let _ = db.close().await;
+                            self.apply_fsm_event(DcsTakeoverEvent::SlateDbOpenFailed {
+                                epoch: target_epoch,
+                            })
+                            .await;
+                            self.engine.set_phase_non_serving(DcsNodePhase::Passive);
+                            return Ok(DcsNodePhase::Passive);
+                        }
+                        if let Ok(Some(higher)) = self.find_higher_epoch(target_epoch).await {
+                            warn!(
+                                node_id = %self.config.node_id,
+                                epoch = target_epoch,
+                                higher_epoch = higher,
+                                "higher OSS epoch appeared during post-open refresh; stepping down"
+                            );
+                            let _ = db.close().await;
+                            self.apply_fsm_event(DcsTakeoverEvent::TriggerStepDown {
+                                observed_higher_epoch: Some(higher),
+                            })
+                            .await;
+                            self.apply_fsm_event(DcsTakeoverEvent::SlateDbClosed).await;
+                            self.engine.set_phase_non_serving(DcsNodePhase::Passive);
+                            return Ok(DcsNodePhase::Passive);
+                        }
+                        let effective_deadline =
+                            compute_local_lease_deadline_ms(refresh_mono, self.config.timing);
+                        let effective_mono = self.clock.now_mono_ms();
+                        if effective_mono >= effective_deadline {
+                            warn!(
+                                node_id = %self.config.node_id,
+                                epoch = target_epoch,
+                                "post-open lease deadline already elapsed; stepping down"
+                            );
+                            let _ = db.close().await;
+                            self.apply_fsm_event(DcsTakeoverEvent::SlateDbOpenFailed {
+                                epoch: target_epoch,
+                            })
+                            .await;
+                            self.engine.set_phase_non_serving(DcsNodePhase::Passive);
+                            return Ok(DcsNodePhase::Passive);
+                        }
+
                         let effects = self
                             .apply_fsm_event(DcsTakeoverEvent::SlateDbOpened {
                                 epoch: target_epoch,
-                                local_lease_deadline_ms: local_deadline,
+                                local_lease_deadline_ms: effective_deadline,
                             })
                             .await;
                         if effects.iter().any(|e| {
@@ -389,14 +471,14 @@ impl DcsCoordinator {
                             self.engine.install_active_db(
                                 db,
                                 target_epoch,
-                                takeover_mono,
-                                local_deadline,
+                                effective_mono,
+                                effective_deadline,
                                 self.config.advertise_url.clone(),
                             );
                             info!(
                                 node_id = %self.config.node_id,
                                 epoch = target_epoch,
-                                local_lease_deadline_ms = local_deadline,
+                                local_lease_deadline_ms = effective_deadline,
                                 "mabox-dcs promoted to Active"
                             );
                             self.prune_old_epochs(target_epoch).await;

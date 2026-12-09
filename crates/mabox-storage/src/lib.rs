@@ -1708,18 +1708,17 @@ impl LazyChunkedMemory {
             }
 
             let primary = &self.chunks[chunk_idx];
-            // When a directed working-set profile is active, avoid blind
-            // sequential look-ahead across cold neighboring chunks while the
-            // contiguous working-set stream is still warming the cache.
-            let lookahead_chunks = if self.has_working_set.load(Ordering::Acquire) {
-                if self.is_prefetch_active() {
+            // While a directed working-set stream is actively warming the cache,
+            // avoid blind sequential look-ahead across cold neighboring chunks.
+            // Once the working-set stream finishes, restore full `prefetch_chunks`
+            // coalescing so any post-warmup demand fault avoids tiny uncoalesced
+            // object-store Range-GET amplification.
+            let lookahead_chunks =
+                if self.has_working_set.load(Ordering::Acquire) && self.is_prefetch_active() {
                     0
                 } else {
-                    self.prefetch_chunks.min(2)
-                }
-            } else {
-                self.prefetch_chunks
-            };
+                    self.prefetch_chunks
+                };
             let mut claimed = Vec::with_capacity(1 + lookahead_chunks);
             claimed.push(chunk_idx);
             let mut prev_end = primary.blob_offset + u64::from(primary.blob_len);

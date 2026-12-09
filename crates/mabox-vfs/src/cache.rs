@@ -6,8 +6,9 @@
 //! require prior backend authorization verification before any cached chunk can
 //! be served to a tenant.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -21,10 +22,14 @@ use crate::VfsError;
 
 static CHUNK_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Minimum permitted read cache chunk size (`4 KiB`, prevents zero/sub-page chunking).
+pub const MIN_CACHE_CHUNK_BYTES: usize = 4 * 1024;
 /// Default read cache chunk size (`256 KiB`, aligned with `mabox-storage`).
 pub const DEFAULT_CACHE_CHUNK_BYTES: usize = 256 * 1024;
 /// Default `NVMe` chunk cache byte ceiling (`1 GiB`).
 pub const DEFAULT_CACHE_MAX_DISK_BYTES: u64 = 1024 * 1024 * 1024;
+/// Default maximum cached metadata / negative-dentry entries retained in host RAM.
+pub const DEFAULT_MAX_METADATA_ENTRIES: usize = 65_536;
 
 /// Configuration for [`TenantReadCache`].
 #[derive(Clone, Debug)]
@@ -33,6 +38,9 @@ pub struct VfsCacheConfig {
     pub chunk_size_bytes: usize,
     pub max_disk_bytes: u64,
     pub metadata_ttl: Duration,
+    /// Maximum positive/negative metadata entries retained in host RAM before
+    /// FIFO eviction prevents negative-dentry storms from exhausting host RAM.
+    pub max_metadata_entries: usize,
     /// Optional unified host `NVMe` cache budget shared with `mabox-storage::LayerStore`
     /// (Issue #85). When attached, `TenantReadCache` dynamically shares the full
     /// host `NVMe` ceiling without static capacity partitioning.
@@ -48,6 +56,7 @@ impl VfsCacheConfig {
             chunk_size_bytes: DEFAULT_CACHE_CHUNK_BYTES,
             max_disk_bytes: DEFAULT_CACHE_MAX_DISK_BYTES,
             metadata_ttl: Duration::from_secs(5),
+            max_metadata_entries: DEFAULT_MAX_METADATA_ENTRIES,
             nvme_budget: None,
         }
     }
@@ -139,12 +148,17 @@ struct ChunkIndexEntry {
     disk_path: PathBuf,
 }
 
+type MetadataKey = (String, String, String, String);
+
 #[derive(Debug)]
 struct CacheState {
     /// Pure Sans-I/O tenant/prefix authorization table (`INV-SEC1`).
     auth: TenantScopeAuthTable,
     /// `(tenant_id, endpoint_hash, bucket, object_key)` -> timed metadata / negative dentry.
-    metadata: HashMap<(String, String, String, String), TimedMetadata>,
+    metadata: HashMap<MetadataKey, TimedMetadata>,
+    /// Insertion FIFO queue bounding `metadata` against 404 negative-dentry storms.
+    metadata_order: VecDeque<MetadataKey>,
+    max_metadata_entries: usize,
     /// `digest_hex` -> chunk disk record.
     chunks: HashMap<String, ChunkIndexEntry>,
     /// Pure Sans-I/O bounded-capacity LRU & exact disk-byte accounting FSM.
@@ -152,10 +166,12 @@ struct CacheState {
 }
 
 impl CacheState {
-    fn new(max_disk_bytes: u64) -> Self {
+    fn new(max_disk_bytes: u64, max_metadata_entries: usize) -> Self {
         Self {
             auth: TenantScopeAuthTable::default(),
             metadata: HashMap::new(),
+            metadata_order: VecDeque::new(),
+            max_metadata_entries: max_metadata_entries.max(1),
             chunks: HashMap::new(),
             lru_index: TenantChunkLruState::new(max_disk_bytes),
         }
@@ -213,30 +229,42 @@ impl TenantReadCache {
     /// # Errors
     ///
     /// Returns [`VfsError::Io`] if the cache directory cannot be created.
-    pub fn new(config: VfsCacheConfig) -> Result<Self, VfsError> {
+    pub fn new(mut config: VfsCacheConfig) -> Result<Self, VfsError> {
+        config.chunk_size_bytes = config.chunk_size_bytes.max(MIN_CACHE_CHUNK_BYTES);
+        config.max_metadata_entries = config.max_metadata_entries.max(1);
         fs::create_dir_all(&config.cache_dir)?;
         let nvme_budget = config.nvme_budget.clone();
         let max_disk_bytes = nvme_budget
             .as_ref()
             .map_or(config.max_disk_bytes, |b| b.total_capacity_bytes());
-        let state = Arc::new(Mutex::new(CacheState::new(max_disk_bytes)));
+        let state = Arc::new(Mutex::new(CacheState::new(
+            max_disk_bytes,
+            config.max_metadata_entries,
+        )));
         if let Some(budget) = &nvme_budget {
             let weak_state = Arc::downgrade(&state);
             budget.register_reclaimer(
                 NvmeCacheDomain::VfsChunks,
                 Arc::new(move |reclaim_bytes| {
                     let state = weak_state.upgrade()?;
-                    let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
-                    let target_limit = guard
-                        .lru_index
-                        .total_disk_bytes
-                        .saturating_sub(reclaim_bytes);
-                    for evicted_digest in guard.lru_index.evict_to_limit(target_limit) {
-                        if let Some(entry) = guard.chunks.remove(&evicted_digest) {
-                            let _ = fs::remove_file(&entry.disk_path);
+                    let (evicted_paths, remaining_bytes) = {
+                        let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+                        let target_limit = guard
+                            .lru_index
+                            .total_disk_bytes
+                            .saturating_sub(reclaim_bytes);
+                        let mut paths = Vec::new();
+                        for evicted_digest in guard.lru_index.evict_to_limit(target_limit) {
+                            if let Some(entry) = guard.chunks.remove(&evicted_digest) {
+                                paths.push(entry.disk_path);
+                            }
                         }
+                        (paths, guard.lru_index.total_disk_bytes)
+                    };
+                    for path in evicted_paths {
+                        let _ = fs::remove_file(&path);
                     }
-                    Some(guard.lru_index.total_disk_bytes)
+                    Some(remaining_bytes)
                 }),
             );
             budget.set_usage_only(NvmeCacheDomain::VfsChunks, 0);
@@ -409,18 +437,58 @@ impl TenantReadCache {
         value: CachedMetadata,
     ) {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.metadata.insert(
-            (
-                tenant_id.to_owned(),
-                endpoint_hash.to_owned(),
-                bucket.to_owned(),
-                object_key.to_owned(),
-            ),
-            TimedMetadata {
-                value,
-                inserted_at: Instant::now(),
-            },
+        let key = (
+            tenant_id.to_owned(),
+            endpoint_hash.to_owned(),
+            bucket.to_owned(),
+            object_key.to_owned(),
         );
+        let is_new = guard
+            .metadata
+            .insert(
+                key.clone(),
+                TimedMetadata {
+                    value,
+                    inserted_at: Instant::now(),
+                },
+            )
+            .is_none();
+        if is_new {
+            guard.metadata_order.push_back(key);
+            while guard.metadata.len() > guard.max_metadata_entries {
+                let Some(oldest) = guard.metadata_order.pop_front() else {
+                    break;
+                };
+                guard.metadata.remove(&oldest);
+            }
+            // Compact stale queue entries if many keys were removed via TTL/invalidation.
+            let max_queue = guard.max_metadata_entries.saturating_mul(2);
+            if guard.metadata_order.len() > max_queue {
+                let state = &mut *guard;
+                state
+                    .metadata_order
+                    .retain(|k| state.metadata.contains_key(k));
+            }
+        }
+    }
+
+    fn prune_missing_chunk(&self, digest: &str, missing_path: &Path) {
+        let updated_bytes = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let still_same_entry = guard
+                .chunks
+                .get(digest)
+                .is_some_and(|entry| entry.disk_path == missing_path);
+            if !still_same_entry {
+                return;
+            }
+            let _ = guard.chunks.remove(digest);
+            let _ = guard.lru_index.remove(&digest.to_owned());
+            guard.lru_index.total_disk_bytes
+        };
+        if let Some(budget) = &self.nvme_budget {
+            budget.set_usage_only(NvmeCacheDomain::VfsChunks, updated_bytes);
+        }
     }
 
     /// Reads a cached chunk from local `NVMe` if present AND (when `require_auth`
@@ -428,8 +496,31 @@ impl TenantReadCache {
     /// already been verified.
     #[must_use]
     pub fn get_chunk(&self, key: &TenantChunkKey, require_auth: bool) -> Option<Vec<u8>> {
-        let path = self.chunk_path_if_authorized(key, require_auth)?;
-        fs::read(&path).ok()
+        let digest = key.digest_hex();
+        let disk_path = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if require_auth
+                && !guard.auth.is_authorized(
+                    &key.tenant_id,
+                    &key.endpoint_hash,
+                    &key.bucket,
+                    &key.object_key,
+                )
+            {
+                return None;
+            }
+            let disk_path = guard.chunks.get(&digest)?.disk_path.clone();
+            let _ = guard.lru_index.touch(&digest);
+            disk_path
+        };
+        match fs::read(&disk_path) {
+            Ok(bytes) => Some(bytes),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                self.prune_missing_chunk(&digest, &disk_path);
+                None
+            }
+            Err(_) => None,
+        }
     }
 
     /// Attempts to satisfy a local `NVMe` 256 KiB chunk cache miss from the
@@ -486,29 +577,26 @@ impl TenantReadCache {
         require_auth: bool,
     ) -> Option<PathBuf> {
         let digest = key.digest_hex();
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if require_auth
-            && !guard.auth.is_authorized(
-                &key.tenant_id,
-                &key.endpoint_hash,
-                &key.bucket,
-                &key.object_key,
-            )
-        {
-            return None;
-        }
-        let disk_path = guard.chunks.get(&digest)?.disk_path.clone();
-        if !disk_path.is_file() {
-            let _ = guard.chunks.remove(&digest);
-            let _ = guard.lru_index.remove(&digest);
-            let updated_bytes = guard.lru_index.total_disk_bytes;
-            drop(guard);
-            if let Some(budget) = &self.nvme_budget {
-                budget.set_usage_only(NvmeCacheDomain::VfsChunks, updated_bytes);
+        let disk_path = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if require_auth
+                && !guard.auth.is_authorized(
+                    &key.tenant_id,
+                    &key.endpoint_hash,
+                    &key.bucket,
+                    &key.object_key,
+                )
+            {
+                return None;
             }
+            let disk_path = guard.chunks.get(&digest)?.disk_path.clone();
+            let _ = guard.lru_index.touch(&digest);
+            disk_path
+        };
+        if !disk_path.is_file() {
+            self.prune_missing_chunk(&digest, &disk_path);
             return None;
         }
-        let _ = guard.lru_index.touch(&digest);
         Some(disk_path)
     }
 
@@ -526,19 +614,16 @@ impl TenantReadCache {
             return None;
         }
         let normalized = digest_hex.to_ascii_lowercase();
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let disk_path = guard.chunks.get(&normalized)?.disk_path.clone();
+        let disk_path = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let disk_path = guard.chunks.get(&normalized)?.disk_path.clone();
+            let _ = guard.lru_index.touch(&normalized);
+            disk_path
+        };
         if !disk_path.is_file() {
-            let _ = guard.chunks.remove(&normalized);
-            let _ = guard.lru_index.remove(&normalized);
-            let updated_bytes = guard.lru_index.total_disk_bytes;
-            drop(guard);
-            if let Some(budget) = &self.nvme_budget {
-                budget.set_usage_only(NvmeCacheDomain::VfsChunks, updated_bytes);
-            }
+            self.prune_missing_chunk(&normalized, &disk_path);
             return None;
         }
-        let _ = guard.lru_index.touch(&normalized);
         Some(disk_path)
     }
 
@@ -552,8 +637,10 @@ impl TenantReadCache {
         let shard = &digest[..2];
         let shard_dir = self.config.cache_dir.join(shard);
         fs::create_dir_all(&shard_dir)?;
-        let disk_path = shard_dir.join(format!("{digest}.chunk"));
         let seq = CHUNK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        // Unique per-generation chunk path prevents lock-free `unlink(2)` after
+        // eviction from ever racing with a concurrent re-insertion of the same digest.
+        let disk_path = shard_dir.join(format!("{digest}.{}.{seq}.chunk", std::process::id()));
         let tmp_path = shard_dir.join(format!("{digest}.{}.{seq}.tmp", std::process::id()));
         if let Err(err) = fs::write(&tmp_path, data) {
             let _ = fs::remove_file(&tmp_path);
@@ -565,9 +652,10 @@ impl TenantReadCache {
         }
 
         let size_bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
-        let used_after_put = {
+        let (used_after_put, evicted_paths) = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.chunks.insert(
+            let mut paths = Vec::new();
+            if let Some(prev) = guard.chunks.insert(
                 digest.clone(),
                 ChunkIndexEntry {
                     digest: digest.clone(),
@@ -577,27 +665,36 @@ impl TenantReadCache {
                     object_key: key.object_key.clone(),
                     disk_path: disk_path.clone(),
                 },
-            );
+            ) {
+                paths.push(prev.disk_path);
+            }
             for oldest in guard.lru_index.put(digest, size_bytes) {
                 if let Some(evicted) = guard.chunks.remove(&oldest) {
-                    let _ = fs::remove_file(&evicted.disk_path);
+                    paths.push(evicted.disk_path);
                 }
             }
-            guard.lru_index.total_disk_bytes
+            (guard.lru_index.total_disk_bytes, paths)
         };
+        for path in evicted_paths {
+            let _ = fs::remove_file(&path);
+        }
         if let Some(budget) = &self.nvme_budget {
             let effective_limit =
                 budget.record_usage_and_reclaim(NvmeCacheDomain::VfsChunks, used_after_put);
             if used_after_put > effective_limit {
-                let updated_bytes = {
+                let (updated_bytes, budget_evicted_paths) = {
                     let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut paths = Vec::new();
                     for oldest in guard.lru_index.evict_to_limit(effective_limit) {
                         if let Some(evicted) = guard.chunks.remove(&oldest) {
-                            let _ = fs::remove_file(&evicted.disk_path);
+                            paths.push(evicted.disk_path);
                         }
                     }
-                    guard.lru_index.total_disk_bytes
+                    (guard.lru_index.total_disk_bytes, paths)
                 };
+                for path in budget_evicted_paths {
+                    let _ = fs::remove_file(&path);
+                }
                 budget.set_usage_only(NvmeCacheDomain::VfsChunks, updated_bytes);
             }
         }
@@ -617,42 +714,52 @@ impl TenantReadCache {
         prefix: Option<&str>,
     ) -> (u64, u64) {
         let norm_prefix = prefix.map_or("", |p| p.trim_start_matches('/'));
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (evicted_meta, evicted_chunks, evicted_paths, updated_bytes) = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
 
-        let before_meta = guard.metadata.len();
-        guard.metadata.retain(|(t, ep, b, key), _| {
-            if t != tenant_id || ep != endpoint_hash || b != bucket {
-                return true;
-            }
-            if norm_prefix.is_empty() {
-                return false;
-            }
-            !key.starts_with(norm_prefix)
-        });
-        let evicted_meta =
-            u64::try_from(before_meta.saturating_sub(guard.metadata.len())).unwrap_or(u64::MAX);
+            let before_meta = guard.metadata.len();
+            guard.metadata.retain(|(t, ep, b, key), _| {
+                if t != tenant_id || ep != endpoint_hash || b != bucket {
+                    return true;
+                }
+                if norm_prefix.is_empty() {
+                    return false;
+                }
+                !key.starts_with(norm_prefix)
+            });
+            let evicted_meta =
+                u64::try_from(before_meta.saturating_sub(guard.metadata.len())).unwrap_or(u64::MAX);
 
-        let to_evict: Vec<String> = guard
-            .chunks
-            .values()
-            .filter(|entry| {
-                entry.tenant_id == tenant_id
-                    && entry.endpoint_hash == endpoint_hash
-                    && entry.bucket == bucket
-                    && (norm_prefix.is_empty() || entry.object_key.starts_with(norm_prefix))
-            })
-            .map(|entry| entry.digest.clone())
-            .collect();
-        let mut evicted_chunks = 0_u64;
-        for digest in to_evict {
-            let _ = guard.lru_index.remove(&digest);
-            if let Some(entry) = guard.chunks.remove(&digest) {
-                let _ = fs::remove_file(&entry.disk_path);
-                evicted_chunks = evicted_chunks.saturating_add(1);
+            let to_evict: Vec<String> = guard
+                .chunks
+                .values()
+                .filter(|entry| {
+                    entry.tenant_id == tenant_id
+                        && entry.endpoint_hash == endpoint_hash
+                        && entry.bucket == bucket
+                        && (norm_prefix.is_empty() || entry.object_key.starts_with(norm_prefix))
+                })
+                .map(|entry| entry.digest.clone())
+                .collect();
+            let mut evicted_chunks = 0_u64;
+            let mut paths = Vec::with_capacity(to_evict.len());
+            for digest in to_evict {
+                let _ = guard.lru_index.remove(&digest);
+                if let Some(entry) = guard.chunks.remove(&digest) {
+                    paths.push(entry.disk_path);
+                    evicted_chunks = evicted_chunks.saturating_add(1);
+                }
             }
+            (
+                evicted_meta,
+                evicted_chunks,
+                paths,
+                guard.lru_index.total_disk_bytes,
+            )
+        };
+        for path in evicted_paths {
+            let _ = fs::remove_file(&path);
         }
-        let updated_bytes = guard.lru_index.total_disk_bytes;
-        drop(guard);
         if let Some(budget) = &self.nvme_budget {
             budget.set_usage_only(NvmeCacheDomain::VfsChunks, updated_bytes);
         }
@@ -855,5 +962,62 @@ mod tests {
         assert!(guard.lru_index.check_invariants().is_ok());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chunk_size_zero_is_clamped_and_metadata_cache_is_bounded() {
+        let dir = temp_cache_dir("bounds");
+        let mut cfg = VfsCacheConfig::new(&dir);
+        cfg.chunk_size_bytes = 0;
+        cfg.max_metadata_entries = 16;
+        let cache = TenantReadCache::new(cfg).unwrap();
+        assert_eq!(cache.chunk_size_bytes(), MIN_CACHE_CHUNK_BYTES);
+
+        let ep_hash = hash_endpoint("https://s3.example.com");
+        for i in 0..64_u32 {
+            cache.put_metadata(
+                "t1",
+                &ep_hash,
+                "b1",
+                &format!("missing-{i}.txt"),
+                CachedMetadata::Negative,
+            );
+        }
+        let guard = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            guard.metadata.len() <= 16,
+            "metadata map must stay bounded at max_metadata_entries=16, got {}",
+            guard.metadata.len()
+        );
+        drop(guard);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn indexed_lru_scales_sublinearly_at_10k_entries() {
+        let mut lru = TenantChunkLruState::<String>::new(u64::MAX);
+        let keys: Vec<String> = (0..10_000_u32).map(|i| format!("{i:064x}")).collect();
+        let started = Instant::now();
+        for key in &keys {
+            let evicted = lru.put(key.clone(), 4096);
+            assert_eq!(evicted.len(), 0);
+        }
+        for key in &keys {
+            assert!(lru.touch(key));
+        }
+        let elapsed = started.elapsed();
+        assert_eq!(lru.lru.len(), 10_000);
+        assert_eq!(lru.total_disk_bytes, 10_000 * 4096);
+        assert_eq!(lru.lru.front(), Some(&keys[0]));
+        assert_eq!(lru.lru.back(), Some(&keys[9_999]));
+        assert!(lru.check_invariants().is_ok());
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "10k put + 10k touch must complete far faster than O(N^2), took {elapsed:?}"
+        );
+        eprintln!(
+            "[wave1-bench] TenantChunkLruState 10k put + 10k touch: {:.2} ms",
+            elapsed.as_secs_f64() * 1000.0
+        );
     }
 }

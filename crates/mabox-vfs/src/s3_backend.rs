@@ -5,10 +5,25 @@
 
 use std::collections::HashMap;
 use std::env;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use mabox_control::{ObjectStoreAddressingStyle, ObjectStoreMountConfig};
 use tokio::runtime::Runtime;
+
+fn shared_s3_runtime() -> Result<Arc<Runtime>, VfsError> {
+    static SHARED_RUNTIME: OnceLock<Result<Arc<Runtime>, String>> = OnceLock::new();
+    match SHARED_RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("mabox-vfs-s3")
+            .build()
+            .map(Arc::new)
+            .map_err(|err| format!("tokio runtime: {err}"))
+    }) {
+        Ok(rt) => Ok(Arc::clone(rt)),
+        Err(msg) => Err(VfsError::BackendIo(msg.clone())),
+    }
+}
 
 use crate::VfsError;
 use crate::backend::{ListPage, MultipartUploadHandle, ObjectMeta, UploadedPart, VfsObjectStore};
@@ -212,9 +227,7 @@ impl S3ObjectStore {
         } else {
             bucket
         };
-        let runtime = Arc::new(
-            Runtime::new().map_err(|err| VfsError::BackendIo(format!("tokio runtime: {err}")))?,
-        );
+        let runtime = shared_s3_runtime()?;
         Ok(Self {
             endpoint: validated.normalized_url,
             bucket_name: config.bucket.clone(),

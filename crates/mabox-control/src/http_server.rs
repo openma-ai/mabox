@@ -6536,21 +6536,21 @@ impl ControlServer {
             Ok(p) => p,
             Err(err) => return HttpResponse::error(err.status_code(), err.message()),
         };
-        let command_op = if method == "POST" && route_path == "/v1/command" {
-            serde_json::from_slice::<Value>(body)
-                .ok()
-                .and_then(|v| v.get("op").and_then(Value::as_str).map(str::to_owned))
+        let command_peek = if method == "POST" && route_path == "/v1/command" && !body.is_empty() {
+            serde_json::from_slice::<CommandRoutePeek<'_>>(body).ok()
         } else {
             None
         };
-        if let Err(err) = authorize_route(&principal, method, route_path, command_op.as_deref()) {
+        let command_op = command_peek.as_ref().and_then(|p| p.op.as_deref());
+        if let Err(err) = authorize_route(&principal, method, route_path, command_op) {
             return HttpResponse::error(err.status_code(), err.message());
         }
         if method == "GET" && route_path == "/metrics" {
             return self.handle_get_metrics_async().await;
         }
         if self.runtime.rate_limiter.is_enabled() && is_rate_limited_route(method, route_path) {
-            let rl_tenant = extract_rate_limit_tenant(&principal, query, body);
+            let rl_tenant =
+                extract_rate_limit_tenant(&principal, query, body, command_peek.as_ref());
             if let Err(exceeded) = self.runtime.rate_limiter.check_and_consume(&rl_tenant) {
                 return HttpResponse::rate_limited(exceeded.to_string(), exceeded.retry_after_ms);
             }
@@ -10310,7 +10310,7 @@ impl ControlServer {
         if method == "POST"
             && route_path == "/v1/node/poll"
             && status == 200
-            && serde_json::from_slice::<NodePollRequest>(body).is_ok_and(|req| req.preempting)
+            && serde_json::from_slice::<PollPreemptingPeek>(body).is_ok_and(|req| req.preempting)
         {
             return true;
         }
@@ -11292,10 +11292,45 @@ fn is_rate_limited_route(method: &str, route_path: &str) -> bool {
     true
 }
 
+/// Lightweight streaming peek for `POST /v1/command` authorization and tenant
+/// rate-limit extraction without building a full `serde_json::Value` DOM tree
+/// (Issue #149 Wave 1).
+#[derive(Deserialize)]
+struct CommandRoutePeek<'a> {
+    #[serde(default, borrow)]
+    op: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    tenant: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    child_tenant: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    source_tenant: Option<std::borrow::Cow<'a, str>>,
+}
+
+impl CommandRoutePeek<'_> {
+    fn rate_limit_tenant(&self) -> Option<&str> {
+        self.tenant
+            .as_deref()
+            .or(self.child_tenant.as_deref())
+            .or(self.source_tenant.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+}
+
+/// Lightweight streaming peek for `POST /v1/node/poll` preemption detection
+/// without deserializing full `NodePollRequest` vectors a second time.
+#[derive(Deserialize)]
+struct PollPreemptingPeek {
+    #[serde(default)]
+    preempting: bool,
+}
+
 fn extract_rate_limit_tenant(
     principal: &AuthPrincipal,
     query: Option<&str>,
     body: &[u8],
+    preparsed: Option<&CommandRoutePeek<'_>>,
 ) -> String {
     if let Some(bound) = principal.bound_tenant() {
         return bound.to_owned();
@@ -11303,15 +11338,15 @@ fn extract_rate_limit_tenant(
     if let Some(q_tenant) = parse_query_string(query, "tenant") {
         return q_tenant;
     }
+    if let Some(peek) = preparsed {
+        if let Some(t) = peek.rate_limit_tenant() {
+            return t.to_owned();
+        }
+        return "default".to_owned();
+    }
     if !body.is_empty()
-        && let Ok(val) = serde_json::from_slice::<Value>(body)
-        && let Some(t) = val
-            .get("tenant")
-            .or_else(|| val.get("child_tenant"))
-            .or_else(|| val.get("source_tenant"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        && let Ok(peek) = serde_json::from_slice::<CommandRoutePeek<'_>>(body)
+        && let Some(t) = peek.rate_limit_tenant()
     {
         return t.to_owned();
     }

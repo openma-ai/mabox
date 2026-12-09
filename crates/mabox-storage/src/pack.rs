@@ -2313,6 +2313,22 @@ fn verify_partition_bytes(
     }
     if let Some(expected_part) = &span.partition_sha256 {
         verify_slice_digest(bytes, expected_part)?;
+        // Whole-partition SHA-256 cryptographically covers every inline item
+        // byte in `[span.offset..span.offset + span.len)`; validate item bounds
+        // without hashing every byte a second time (Issue #149 Wave 1).
+        for item in items {
+            if item.external_ref.is_some() {
+                continue;
+            }
+            let rel_start = usize::try_from(item.offset - span.offset)
+                .map_err(|_| StorageError::Backend("item relative offset overflow".into()))?;
+            let rel_len = usize::try_from(item.len)
+                .map_err(|_| StorageError::Backend("item length overflow".into()))?;
+            if bytes.get(rel_start..rel_start + rel_len).is_none() {
+                return Err(StorageError::Backend("partition buffer truncated".into()));
+            }
+        }
+        return Ok(());
     }
     for item in items {
         if item.external_ref.is_some() {

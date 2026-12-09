@@ -33,6 +33,9 @@ const DEFAULT_PEER_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_REQUEST_HEADER_BYTES: usize = 16 * 1024;
 const MAX_REQUEST_HEADERS: usize = 64;
+const MAX_KEEP_ALIVE_REQUESTS_PER_CONN: usize = 1024;
+const MAX_ACCEPT_THREADS_FLOOR: usize = 32;
+const MAX_ACCEPT_THREADS_CEIL: usize = 1024;
 
 /// Configuration for the node-local read-only Peer CAS HTTP/HTTPS server.
 #[derive(Clone)]
@@ -100,6 +103,8 @@ pub struct PeerServerMetricsSnapshot {
     pub upstream_fetches: u64,
     pub upstream_coalesced_waits: u64,
     pub range_cache_hits: u64,
+    pub connections_accepted: u64,
+    pub active_connections: usize,
 }
 
 /// Lock-free runtime counters for the Peer CAS server.
@@ -116,6 +121,8 @@ pub struct PeerServerMetrics {
     upstream_fetches: AtomicU64,
     upstream_coalesced_waits: AtomicU64,
     range_cache_hits: AtomicU64,
+    connections_accepted: AtomicU64,
+    active_connections: AtomicUsize,
 }
 
 impl PeerServerMetrics {
@@ -134,6 +141,8 @@ impl PeerServerMetrics {
             upstream_fetches: self.upstream_fetches.load(Ordering::Relaxed),
             upstream_coalesced_waits: self.upstream_coalesced_waits.load(Ordering::Relaxed),
             range_cache_hits: self.range_cache_hits.load(Ordering::Relaxed),
+            connections_accepted: self.connections_accepted.load(Ordering::Relaxed),
+            active_connections: self.active_connections.load(Ordering::Relaxed),
         }
     }
 }
@@ -293,9 +302,11 @@ struct SharedPeerServerState {
     allow_insecure_no_auth: bool,
     allow_upstream_fetch: bool,
     max_concurrent_transfers: usize,
+    max_connections: usize,
     io_timeout: Duration,
     bandwidth_limiter: Option<BandwidthLimiter>,
     metrics: Arc<PeerServerMetrics>,
+    shutdown: Arc<AtomicBool>,
     in_flight_upstream: Mutex<HashMap<UpstreamFetchKey, Arc<InFlightUpstreamSlot>>>,
 }
 
@@ -379,6 +390,44 @@ impl Drop for TransferPermit {
     }
 }
 
+struct ConnectionPermit {
+    metrics: Arc<PeerServerMetrics>,
+}
+
+impl ConnectionPermit {
+    fn try_acquire(metrics: &Arc<PeerServerMetrics>, limit: usize) -> Option<Self> {
+        let mut current = metrics.active_connections.load(Ordering::Acquire);
+        loop {
+            if current >= limit {
+                metrics.throttled_429.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            match metrics.active_connections.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    metrics.connections_accepted.fetch_add(1, Ordering::Relaxed);
+                    return Some(Self {
+                        metrics: Arc::clone(metrics),
+                    });
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        self.metrics
+            .active_connections
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Starts the background read-only Peer CAS HTTP/HTTPS server serving `storage`.
 ///
 /// Fails closed if neither `auth_token` nor `tls_server_config` is configured
@@ -410,6 +459,11 @@ pub fn start_peer_artifact_server(
     } else {
         "http"
     };
+    let max_concurrent_transfers = config.max_concurrent_transfers.max(1);
+    let max_connections = max_concurrent_transfers
+        .saturating_mul(4)
+        .clamp(MAX_ACCEPT_THREADS_FLOOR, MAX_ACCEPT_THREADS_CEIL)
+        .max(max_concurrent_transfers);
     let metrics = Arc::new(PeerServerMetrics::default());
     let shutdown = Arc::new(AtomicBool::new(false));
     let shared = Arc::new(SharedPeerServerState {
@@ -420,13 +474,15 @@ pub fn start_peer_artifact_server(
         tls_client_auth_required: config.tls_client_auth_required,
         allow_insecure_no_auth: config.allow_insecure_no_auth,
         allow_upstream_fetch: config.allow_upstream_fetch,
-        max_concurrent_transfers: config.max_concurrent_transfers.max(1),
+        max_concurrent_transfers,
+        max_connections,
         io_timeout: config.io_timeout.max(Duration::from_millis(100)),
         bandwidth_limiter: config
             .max_bandwidth_bytes_per_sec
             .filter(|&bps| bps > 0)
             .map(BandwidthLimiter::new),
         metrics: Arc::clone(&metrics),
+        shutdown: Arc::clone(&shutdown),
         in_flight_upstream: Mutex::new(HashMap::new()),
     });
 
@@ -438,15 +494,32 @@ pub fn start_peer_artifact_server(
                 if accept_shutdown.load(Ordering::Acquire) {
                     break;
                 }
-                let Ok(stream) = incoming else {
+                let Ok(mut stream) = incoming else {
+                    continue;
+                };
+                // Enforce bounded OS thread admission BEFORE spawning so connection
+                // floods can never exhaust host threads (Issue #149 Wave 1).
+                let Some(conn_permit) =
+                    ConnectionPermit::try_acquire(&shared.metrics, shared.max_connections)
+                else {
+                    if shared.tls_server_config.is_none() {
+                        let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
+                        let _ = write_throttled_response(&mut stream);
+                    }
+                    drop(stream);
                     continue;
                 };
                 let state = Arc::clone(&shared);
-                let _ = thread::Builder::new()
+                if thread::Builder::new()
                     .name("mabox-peer-conn".to_owned())
                     .spawn(move || {
+                        let _permit = conn_permit;
                         let _ = handle_connection(stream, &state);
-                    });
+                    })
+                    .is_err()
+                {
+                    // `conn_permit` is dropped automatically when spawn fails.
+                }
             }
         })?;
 
@@ -467,11 +540,10 @@ fn handle_connection(stream: TcpStream, state: &SharedPeerServerState) -> io::Re
     if let Some(tls_cfg) = &state.tls_server_config {
         let conn = rustls::ServerConnection::new(Arc::clone(tls_cfg))
             .map_err(|err| io::Error::other(format!("peer TLS server init failed: {err}")))?;
-        let mut tls_stream = rustls::StreamOwned::new(conn, stream);
-        handle_http_request(&mut tls_stream, state, true)
+        let tls_stream = rustls::StreamOwned::new(conn, stream);
+        handle_http_connection(tls_stream, state, true)
     } else {
-        let mut plain = stream;
-        handle_http_request(&mut plain, state, false)
+        handle_http_connection(stream, state, false)
     }
 }
 
@@ -480,14 +552,14 @@ struct ParsedHttpRequest {
     path: String,
     authorization: Option<String>,
     range: Option<String>,
+    keep_alive: bool,
 }
 
-fn read_http_request<S: Read>(stream: &mut S) -> io::Result<Option<ParsedHttpRequest>> {
-    let mut reader = BufReader::new(stream);
+fn read_http_request<R: BufRead>(reader: &mut R) -> io::Result<Option<ParsedHttpRequest>> {
     let mut request_line = String::new();
     let mut total_bytes = 0_usize;
 
-    let n = read_bounded_line(&mut reader, &mut request_line, MAX_REQUEST_HEADER_BYTES)?;
+    let n = read_bounded_line(reader, &mut request_line, MAX_REQUEST_HEADER_BYTES)?;
     if n == 0 {
         return Ok(None);
     }
@@ -503,6 +575,8 @@ fn read_http_request<S: Read>(stream: &mut S) -> io::Result<Option<ParsedHttpReq
     let raw_target = parts
         .next()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing HTTP target"))?;
+    let http_version = parts.next().unwrap_or("HTTP/1.1");
+    let is_http_1_0 = http_version.eq_ignore_ascii_case("HTTP/1.0");
     let path = raw_target
         .split_once('?')
         .map_or(raw_target, |(path_only, _)| path_only)
@@ -510,10 +584,12 @@ fn read_http_request<S: Read>(stream: &mut S) -> io::Result<Option<ParsedHttpReq
 
     let mut authorization = None;
     let mut range = None;
+    let mut connection_close = false;
+    let mut connection_keep_alive = false;
     for _ in 0..MAX_REQUEST_HEADERS {
         let mut line = String::new();
         let remaining = MAX_REQUEST_HEADER_BYTES.saturating_sub(total_bytes);
-        let read = read_bounded_line(&mut reader, &mut line, remaining)?;
+        let read = read_bounded_line(reader, &mut line, remaining)?;
         if read == 0 {
             break;
         }
@@ -523,19 +599,32 @@ fn read_http_request<S: Read>(stream: &mut S) -> io::Result<Option<ParsedHttpReq
             break;
         }
         if let Some((name, value)) = trimmed.split_once(':') {
-            if name.eq_ignore_ascii_case("authorization") {
-                authorization = Some(value.trim().to_owned());
-            } else if name.eq_ignore_ascii_case("range") {
-                range = Some(value.trim().to_owned());
+            let key = name.trim();
+            let val = value.trim();
+            if key.eq_ignore_ascii_case("authorization") {
+                authorization = Some(val.to_owned());
+            } else if key.eq_ignore_ascii_case("range") {
+                range = Some(val.to_owned());
+            } else if key.eq_ignore_ascii_case("connection") {
+                for token in val.split(',').map(str::trim) {
+                    if token.eq_ignore_ascii_case("close") {
+                        connection_close = true;
+                    } else if token.eq_ignore_ascii_case("keep-alive") {
+                        connection_keep_alive = true;
+                    }
+                }
             }
         }
     }
+
+    let keep_alive = !connection_close && (!is_http_1_0 || connection_keep_alive);
 
     Ok(Some(ParsedHttpRequest {
         method,
         path,
         authorization,
         range,
+        keep_alive,
     }))
 }
 
@@ -579,46 +668,96 @@ fn read_bounded_line<R: BufRead>(
     Ok(len)
 }
 
-fn handle_http_request<S: Read + Write>(
-    stream: &mut S,
+fn handle_http_connection<S: Read + Write>(
+    stream: S,
     state: &SharedPeerServerState,
     is_tls: bool,
 ) -> io::Result<()> {
-    let Some(req) = read_http_request(stream)? else {
-        return Ok(());
-    };
+    let mut reader = BufReader::new(stream);
+    for req_idx in 0..MAX_KEEP_ALIVE_REQUESTS_PER_CONN {
+        if state.shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        let req = match read_http_request(&mut reader) {
+            Ok(Some(req)) => req,
+            Ok(None) => break,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::BrokenPipe
+                ) =>
+            {
+                break;
+            }
+            Err(err) => return Err(err),
+        };
+        let keep_alive = req.keep_alive
+            && req_idx + 1 < MAX_KEEP_ALIVE_REQUESTS_PER_CONN
+            && !state.shutdown.load(Ordering::Acquire);
+        let continue_conn =
+            handle_parsed_request(reader.get_mut(), &req, state, is_tls, keep_alive)?;
+        if !continue_conn {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn handle_parsed_request<S: Write>(
+    stream: &mut S,
+    req: &ParsedHttpRequest,
+    state: &SharedPeerServerState,
+    is_tls: bool,
+    keep_alive: bool,
+) -> io::Result<bool> {
     state.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
 
     if req.path == "/healthz" {
         if req.method != "GET" {
-            return write_simple_response(stream, 405, "Method Not Allowed", "method not allowed");
+            write_simple_response(
+                stream,
+                405,
+                "Method Not Allowed",
+                "method not allowed",
+                false,
+            )?;
+            return Ok(false);
         }
-        return write_json_response(stream, 200, "OK", br#"{"status":"ok"}"#);
+        write_json_response(stream, 200, "OK", br#"{"status":"ok"}"#, keep_alive)?;
+        return Ok(keep_alive);
     }
 
     if req.method != "GET" {
-        return write_simple_response(
+        write_simple_response(
             stream,
             405,
             "Method Not Allowed",
             "peer CAS endpoint is strictly read-only",
-        );
+            false,
+        )?;
+        return Ok(false);
     }
 
-    if !is_authorized(&req, state, is_tls) {
+    if !is_authorized(req, state, is_tls) {
         state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
-        return write_simple_response(stream, 401, "Unauthorized", "unauthorized");
+        write_simple_response(stream, 401, "Unauthorized", "unauthorized", false)?;
+        return Ok(false);
     }
 
     if let Some(raw_digest) = req.path.strip_prefix("/v1/peer/blobs/") {
-        return handle_blob_request(stream, state, raw_digest, req.range.as_deref());
+        return handle_blob_request(stream, state, raw_digest, req.range.as_deref(), keep_alive);
     }
 
     if let Some(rest) = req.path.strip_prefix("/v1/peer/manifests/") {
-        return handle_manifest_request(stream, state, rest);
+        return handle_manifest_request(stream, state, rest, keep_alive);
     }
 
-    write_simple_response(stream, 404, "Not Found", "not found")
+    write_simple_response(stream, 404, "Not Found", "not found", keep_alive)?;
+    Ok(keep_alive)
 }
 
 fn is_authorized(req: &ParsedHttpRequest, state: &SharedPeerServerState, is_tls: bool) -> bool {
@@ -694,24 +833,38 @@ where
     outcome
 }
 
+fn connection_header_value(keep_alive: bool) -> &'static str {
+    if keep_alive { "keep-alive" } else { "close" }
+}
+
 fn serve_file_response<S: Write>(
     stream: &mut S,
     state: &SharedPeerServerState,
     path: &Path,
     range_header: Option<&str>,
-) -> io::Result<()> {
+    keep_alive: bool,
+) -> io::Result<bool> {
     let mut file = match File::open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return write_simple_response(stream, 404, "Not Found", "blob not present on peer");
+            write_simple_response(
+                stream,
+                404,
+                "Not Found",
+                "blob not present on peer",
+                keep_alive,
+            )?;
+            return Ok(keep_alive);
         }
         Err(err) => return Err(err),
     };
     let file_len = file.metadata()?.len();
+    let conn = connection_header_value(keep_alive);
 
     if let Some(raw_range) = range_header {
         let Some((start, end_inclusive)) = parse_byte_range(raw_range, file_len) else {
-            return write_range_not_satisfiable(stream, file_len);
+            write_range_not_satisfiable(stream, file_len, keep_alive)?;
+            return Ok(keep_alive);
         };
         let length = end_inclusive - start + 1;
         file.seek(SeekFrom::Start(start))?;
@@ -721,14 +874,14 @@ fn serve_file_response<S: Write>(
              Accept-Ranges: bytes\r\n\
              Content-Range: bytes {start}-{end_inclusive}/{file_len}\r\n\
              Content-Length: {length}\r\n\
-             Connection: close\r\n\r\n"
+             Connection: {conn}\r\n\r\n"
         );
         stream.write_all(header.as_bytes())?;
         let sent = stream_file_bytes(&mut file, stream, length, state.bandwidth_limiter.as_ref())?;
         stream.flush()?;
         state.metrics.ranges_served.fetch_add(1, Ordering::Relaxed);
         state.metrics.bytes_sent.fetch_add(sent, Ordering::Relaxed);
-        return Ok(());
+        return Ok(keep_alive);
     }
 
     let header = format!(
@@ -736,7 +889,7 @@ fn serve_file_response<S: Write>(
          Content-Type: application/octet-stream\r\n\
          Accept-Ranges: bytes\r\n\
          Content-Length: {file_len}\r\n\
-         Connection: close\r\n\r\n"
+         Connection: {conn}\r\n\r\n"
     );
     stream.write_all(header.as_bytes())?;
     let sent = stream_file_bytes(
@@ -748,7 +901,7 @@ fn serve_file_response<S: Write>(
     stream.flush()?;
     state.metrics.blobs_served.fetch_add(1, Ordering::Relaxed);
     state.metrics.bytes_sent.fetch_add(sent, Ordering::Relaxed);
-    Ok(())
+    Ok(keep_alive)
 }
 
 fn serve_range_slice_bytes<S: Write>(
@@ -756,19 +909,22 @@ fn serve_range_slice_bytes<S: Write>(
     state: &SharedPeerServerState,
     start: u64,
     bytes: &[u8],
-) -> io::Result<()> {
+    keep_alive: bool,
+) -> io::Result<bool> {
     let length = bytes.len() as u64;
     if length == 0 {
-        return write_range_not_satisfiable(stream, 0);
+        write_range_not_satisfiable(stream, 0, keep_alive)?;
+        return Ok(keep_alive);
     }
     let end_inclusive = start.saturating_add(length - 1);
+    let conn = connection_header_value(keep_alive);
     let header = format!(
         "HTTP/1.1 206 Partial Content\r\n\
          Content-Type: application/octet-stream\r\n\
          Accept-Ranges: bytes\r\n\
          Content-Range: bytes {start}-{end_inclusive}/*\r\n\
          Content-Length: {length}\r\n\
-         Connection: close\r\n\r\n"
+         Connection: {conn}\r\n\r\n"
     );
     stream.write_all(header.as_bytes())?;
     let mut cursor = io::Cursor::new(bytes);
@@ -781,7 +937,7 @@ fn serve_range_slice_bytes<S: Write>(
     stream.flush()?;
     state.metrics.ranges_served.fetch_add(1, Ordering::Relaxed);
     state.metrics.bytes_sent.fetch_add(sent, Ordering::Relaxed);
-    Ok(())
+    Ok(keep_alive)
 }
 
 fn parse_requested_finite_range(raw: &str) -> Option<(u64, u64)> {
@@ -804,19 +960,22 @@ fn handle_blob_request<S: Write>(
     state: &SharedPeerServerState,
     raw_digest: &str,
     range_header: Option<&str>,
-) -> io::Result<()> {
+    keep_alive: bool,
+) -> io::Result<bool> {
     let Ok(digest) = Digest::parse(raw_digest) else {
-        return write_simple_response(stream, 400, "Bad Request", "invalid blob digest");
+        write_simple_response(stream, 400, "Bad Request", "invalid blob digest", false)?;
+        return Ok(false);
     };
 
     let Some(_permit) = TransferPermit::try_acquire(&state.metrics, state.max_concurrent_transfers)
     else {
-        return write_throttled_response(stream);
+        write_throttled_response(stream)?;
+        return Ok(false);
     };
 
     // 1. Local full CAS object hit.
     if let Some(path) = state.storage.local_object_path(&digest) {
-        return serve_file_response(stream, state, &path, range_header);
+        return serve_file_response(stream, state, &path, range_header, keep_alive);
     }
 
     // 2. Local cached peer byte-range hit (Tier-2 `CacheOnly` range cache).
@@ -831,7 +990,7 @@ fn handle_blob_request<S: Write>(
             .metrics
             .range_cache_hits
             .fetch_add(1, Ordering::Relaxed);
-        return serve_range_slice_bytes(stream, state, start, &bytes);
+        return serve_range_slice_bytes(stream, state, start, &bytes, keep_alive);
     }
 
     // 3. Local tenant-scoped VFS chunk cache hit (`SHA-256(tenant_id, endpoint_hash, ...)`).
@@ -842,12 +1001,19 @@ fn handle_blob_request<S: Write>(
             .metrics
             .range_cache_hits
             .fetch_add(1, Ordering::Relaxed);
-        return serve_file_response(stream, state, &chunk_path, range_header);
+        return serve_file_response(stream, state, &chunk_path, range_header, keep_alive);
     }
 
     // 4. Compute workers strictly fail closed on local miss (never amplify upstream fetches).
     if !state.allow_upstream_fetch {
-        return write_simple_response(stream, 404, "Not Found", "blob not present on peer");
+        write_simple_response(
+            stream,
+            404,
+            "Not Found",
+            "blob not present on peer",
+            keep_alive,
+        )?;
+        return Ok(keep_alive);
     }
 
     // 5. Tier-2 `CacheOnly` singleflight-coalesced upstream fetch.
@@ -858,7 +1024,8 @@ fn handle_blob_request<S: Write>(
             .checked_sub(start)
             .and_then(|d| d.checked_add(1));
         let Some(length) = length else {
-            return write_range_not_satisfiable(stream, 0);
+            write_range_not_satisfiable(stream, 0, keep_alive)?;
+            return Ok(keep_alive);
         };
         let key = UpstreamFetchKey::BlobRange {
             digest: digest.clone(),
@@ -879,19 +1046,30 @@ fn handle_blob_request<S: Write>(
         });
         return match outcome {
             UpstreamFetchOutcome::RangeBytes(bytes) => {
-                serve_range_slice_bytes(stream, state, start, &bytes)
+                serve_range_slice_bytes(stream, state, start, &bytes, keep_alive)
             }
             UpstreamFetchOutcome::NotFound => {
-                write_simple_response(stream, 404, "Not Found", "blob not found upstream")
+                write_simple_response(
+                    stream,
+                    404,
+                    "Not Found",
+                    "blob not found upstream",
+                    keep_alive,
+                )?;
+                Ok(keep_alive)
             }
             UpstreamFetchOutcome::Failed
             | UpstreamFetchOutcome::BlobPath(_)
-            | UpstreamFetchOutcome::ManifestBytes(_) => write_simple_response(
-                stream,
-                502,
-                "Bad Gateway",
-                "upstream peer range fetch failed",
-            ),
+            | UpstreamFetchOutcome::ManifestBytes(_) => {
+                write_simple_response(
+                    stream,
+                    502,
+                    "Bad Gateway",
+                    "upstream peer range fetch failed",
+                    false,
+                )?;
+                Ok(false)
+            }
         };
     }
 
@@ -907,37 +1085,59 @@ fn handle_blob_request<S: Write>(
     });
     match outcome {
         UpstreamFetchOutcome::BlobPath(path) => {
-            serve_file_response(stream, state, &path, range_header)
+            serve_file_response(stream, state, &path, range_header, keep_alive)
         }
         UpstreamFetchOutcome::NotFound => {
-            write_simple_response(stream, 404, "Not Found", "blob not found upstream")
+            write_simple_response(
+                stream,
+                404,
+                "Not Found",
+                "blob not found upstream",
+                keep_alive,
+            )?;
+            Ok(keep_alive)
         }
         UpstreamFetchOutcome::Failed
         | UpstreamFetchOutcome::RangeBytes(_)
-        | UpstreamFetchOutcome::ManifestBytes(_) => write_simple_response(
-            stream,
-            502,
-            "Bad Gateway",
-            "upstream peer blob fetch failed",
-        ),
+        | UpstreamFetchOutcome::ManifestBytes(_) => {
+            write_simple_response(
+                stream,
+                502,
+                "Bad Gateway",
+                "upstream peer blob fetch failed",
+                false,
+            )?;
+            Ok(false)
+        }
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn handle_manifest_request<S: Write>(
     stream: &mut S,
     state: &SharedPeerServerState,
     rest: &str,
-) -> io::Result<()> {
+    keep_alive: bool,
+) -> io::Result<bool> {
     let Some((sandbox_id, checkpoint_id)) = rest.split_once('/') else {
-        return write_simple_response(stream, 400, "Bad Request", "invalid manifest path");
+        write_simple_response(stream, 400, "Bad Request", "invalid manifest path", false)?;
+        return Ok(false);
     };
     if !is_safe_path_component(sandbox_id) || !is_safe_path_component(checkpoint_id) {
-        return write_simple_response(stream, 400, "Bad Request", "invalid manifest component");
+        write_simple_response(
+            stream,
+            400,
+            "Bad Request",
+            "invalid manifest component",
+            false,
+        )?;
+        return Ok(false);
     }
 
     let Some(_permit) = TransferPermit::try_acquire(&state.metrics, state.max_concurrent_transfers)
     else {
-        return write_throttled_response(stream);
+        write_throttled_response(stream)?;
+        return Ok(false);
     };
 
     match state
@@ -948,7 +1148,7 @@ fn handle_manifest_request<S: Write>(
             if let Some(limiter) = &state.bandwidth_limiter {
                 limiter.acquire(bytes.len());
             }
-            write_json_response(stream, 200, "OK", &bytes)?;
+            write_json_response(stream, 200, "OK", &bytes, keep_alive)?;
             state
                 .metrics
                 .manifests_served
@@ -957,7 +1157,7 @@ fn handle_manifest_request<S: Write>(
                 .metrics
                 .bytes_sent
                 .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-            Ok(())
+            Ok(keep_alive)
         }
         Ok(None) if state.allow_upstream_fetch => {
             let key = UpstreamFetchKey::Manifest {
@@ -979,7 +1179,7 @@ fn handle_manifest_request<S: Write>(
                     if let Some(limiter) = &state.bandwidth_limiter {
                         limiter.acquire(bytes.len());
                     }
-                    write_json_response(stream, 200, "OK", &bytes)?;
+                    write_json_response(stream, 200, "OK", &bytes, keep_alive)?;
                     state
                         .metrics
                         .manifests_served
@@ -988,31 +1188,62 @@ fn handle_manifest_request<S: Write>(
                         .metrics
                         .bytes_sent
                         .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                    Ok(())
+                    Ok(keep_alive)
                 }
                 UpstreamFetchOutcome::NotFound => {
-                    write_simple_response(stream, 404, "Not Found", "manifest not found upstream")
+                    write_simple_response(
+                        stream,
+                        404,
+                        "Not Found",
+                        "manifest not found upstream",
+                        keep_alive,
+                    )?;
+                    Ok(keep_alive)
                 }
                 UpstreamFetchOutcome::Failed
                 | UpstreamFetchOutcome::BlobPath(_)
-                | UpstreamFetchOutcome::RangeBytes(_) => write_simple_response(
-                    stream,
-                    502,
-                    "Bad Gateway",
-                    "upstream peer manifest fetch failed",
-                ),
+                | UpstreamFetchOutcome::RangeBytes(_) => {
+                    write_simple_response(
+                        stream,
+                        502,
+                        "Bad Gateway",
+                        "upstream peer manifest fetch failed",
+                        false,
+                    )?;
+                    Ok(false)
+                }
             }
         }
-        Ok(None) => write_simple_response(stream, 404, "Not Found", "manifest not present on peer"),
-        Err(StorageError::InvalidPathComponent(_)) => {
-            write_simple_response(stream, 400, "Bad Request", "invalid manifest identifier")
+        Ok(None) => {
+            write_simple_response(
+                stream,
+                404,
+                "Not Found",
+                "manifest not present on peer",
+                keep_alive,
+            )?;
+            Ok(keep_alive)
         }
-        Err(_) => write_simple_response(
-            stream,
-            500,
-            "Internal Server Error",
-            "failed to read local manifest",
-        ),
+        Err(StorageError::InvalidPathComponent(_)) => {
+            write_simple_response(
+                stream,
+                400,
+                "Bad Request",
+                "invalid manifest identifier",
+                false,
+            )?;
+            Ok(false)
+        }
+        Err(_) => {
+            write_simple_response(
+                stream,
+                500,
+                "Internal Server Error",
+                "failed to read local manifest",
+                false,
+            )?;
+            Ok(false)
+        }
     }
 }
 
@@ -1087,13 +1318,15 @@ fn write_simple_response<W: Write>(
     status: u16,
     reason: &str,
     message: &str,
+    keep_alive: bool,
 ) -> io::Result<()> {
     let body = format!("{message}\n");
+    let conn = connection_header_value(keep_alive);
     let header = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: text/plain; charset=utf-8\r\n\
          Content-Length: {}\r\n\
-         Connection: close\r\n\r\n",
+         Connection: {conn}\r\n\r\n",
         body.len()
     );
     writer.write_all(header.as_bytes())?;
@@ -1116,14 +1349,19 @@ fn write_throttled_response<W: Write>(writer: &mut W) -> io::Result<()> {
     writer.flush()
 }
 
-fn write_range_not_satisfiable<W: Write>(writer: &mut W, file_len: u64) -> io::Result<()> {
+fn write_range_not_satisfiable<W: Write>(
+    writer: &mut W,
+    file_len: u64,
+    keep_alive: bool,
+) -> io::Result<()> {
     let body = b"range not satisfiable\n";
+    let conn = connection_header_value(keep_alive);
     let header = format!(
         "HTTP/1.1 416 Range Not Satisfiable\r\n\
          Content-Type: text/plain; charset=utf-8\r\n\
          Content-Range: bytes */{file_len}\r\n\
          Content-Length: {}\r\n\
-         Connection: close\r\n\r\n",
+         Connection: {conn}\r\n\r\n",
         body.len()
     );
     writer.write_all(header.as_bytes())?;
@@ -1136,12 +1374,14 @@ fn write_json_response<W: Write>(
     status: u16,
     reason: &str,
     body: &[u8],
+    keep_alive: bool,
 ) -> io::Result<()> {
+    let conn = connection_header_value(keep_alive);
     let header = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: application/json\r\n\
          Content-Length: {}\r\n\
-         Connection: close\r\n\r\n",
+         Connection: {conn}\r\n\r\n",
         body.len()
     );
     writer.write_all(header.as_bytes())?;
@@ -1893,6 +2133,82 @@ mod tests {
         );
 
         server_a.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peer_http_keep_alive_reuses_connections_and_inline_sha256_verifies() {
+        let dir = temp_dir("keep-alive-pool");
+        let store_server = Arc::new(LayerStore::new(dir.join("server")));
+        let payload: Vec<u8> = (0..(2 * 1024 * 1024))
+            .map(|i| u8::try_from((i * 31 + 7) % 251).unwrap_or(0))
+            .collect();
+        let src = dir.join("blob-2m.bin");
+        fs::write(&src, &payload).expect("write 2m blob");
+        let blob = store_server.put_file_local_only(&src).expect("put blob");
+
+        let mut server = start_peer_artifact_server(
+            Arc::clone(&store_server),
+            PeerServerConfig {
+                listen_addr: "127.0.0.1:0".to_owned(),
+                auth_token: Some("ka-tok".to_owned()),
+                ..PeerServerConfig::default()
+            },
+        )
+        .expect("start peer server");
+
+        let hints = PeerHintDirectory::default();
+        hints.register_blob_peers(&blob.digest, &[server.base_url()]);
+        let backend = PeerFallbackBackend::new(
+            None,
+            hints,
+            PeerClientConfig {
+                auth_token: Some("ka-tok".to_owned()),
+                ..PeerClientConfig::default()
+            },
+        );
+
+        // 32 consecutive 64 KiB Range-GETs should reuse 1 persistent HTTP/1.1 connection.
+        for chunk_idx in 0..32_u64 {
+            let offset = chunk_idx * (64 * 1024);
+            let expected = &payload
+                [usize::try_from(offset).unwrap()..usize::try_from(offset + 64 * 1024).unwrap()];
+            let got = backend
+                .fetch_blob_range_verified(&blob.digest, offset, 64 * 1024, &mut |bytes| {
+                    if bytes == expected {
+                        Ok(())
+                    } else {
+                        Err(StorageError::Backend("range byte mismatch".into()))
+                    }
+                })
+                .expect("range fetch");
+            assert_eq!(got, expected);
+        }
+
+        // Full blob fetch also reuses the pooled connection and verifies SHA-256 inline.
+        let full_dst = dir.join("fetched-2m.bin");
+        let fetched = backend
+            .fetch_blob(&blob.digest, &full_dst)
+            .expect("full blob fetch");
+        assert_eq!(fetched.digest, blob.digest);
+        assert_eq!(fetched.bytes, payload.len() as u64);
+        assert_eq!(fs::read(&full_dst).expect("read fetched"), payload);
+
+        let client_stats = backend.stats();
+        let server_stats = server.metrics().snapshot();
+        assert!(
+            client_stats.peer_connection_reuses >= 31,
+            "expected >= 31 keep-alive reuses across 33 requests, got {}",
+            client_stats.peer_connection_reuses
+        );
+        assert!(
+            server_stats.connections_accepted <= 2,
+            "expected <= 2 TCP connections accepted for 33 sequential keep-alive requests, got {}",
+            server_stats.connections_accepted
+        );
+        assert_eq!(server_stats.requests_total, 33);
+
+        server.shutdown();
         let _ = fs::remove_dir_all(&dir);
     }
 }

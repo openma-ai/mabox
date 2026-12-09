@@ -13,7 +13,7 @@
 //!   single-item verified `206 Range` reads and whole-partition single-Range
 //!   batch prefetch via [`SealedPackRangeReader`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -294,6 +294,54 @@ type PartitionSpanGroup = Vec<(
     Vec<(String, ExchangeRangeEntry)>,
 )>;
 
+/// Default maximum host RAM retained by [`SealedPackVirtualFsPlugin`]'s
+/// in-memory verified item cache (`128 MiB`).
+pub const DEFAULT_SEALED_PACK_PREFETCH_MAX_BYTES: usize = 128 * 1024 * 1024;
+
+#[derive(Debug)]
+struct BoundedPrefetchCache {
+    entries: HashMap<String, Arc<[u8]>>,
+    order: VecDeque<String>,
+    total_bytes: usize,
+    max_bytes: usize,
+}
+
+impl BoundedPrefetchCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            total_bytes: 0,
+            max_bytes,
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<Arc<[u8]>> {
+        self.entries.get(key).map(Arc::clone)
+    }
+
+    fn insert(&mut self, key: String, bytes: Arc<[u8]>) {
+        let len = bytes.len();
+        if self.max_bytes == 0 || len > self.max_bytes {
+            return;
+        }
+        if let Some(prev) = self.entries.insert(key.clone(), bytes) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.len());
+        } else {
+            self.order.push_back(key);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(len);
+        while self.total_bytes > self.max_bytes {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+            }
+        }
+    }
+}
+
 /// Strictly read-only (`-EROFS`) zero-credential VFS plugin presenting sealed
 /// CAS pack partitions into downstream sandboxes via verified Range-GETs.
 ///
@@ -301,7 +349,7 @@ type PartitionSpanGroup = Vec<(
 /// - When `partition_filter` is `None`, files appear at `/<partition_key>/<item_key>`.
 /// - Calling [`Self::prefetch_partition`] pulls an entire contiguous partition
 ///   in a single HTTP `206 Range` call per pack blob and caches verified items
-///   in memory for zero-RTT guest reads.
+///   as zero-copy `Arc<[u8]>` buffers under a bounded byte cap for zero-RTT guest reads.
 #[derive(Debug)]
 pub struct SealedPackVirtualFsPlugin {
     plugin_id: String,
@@ -311,7 +359,7 @@ pub struct SealedPackVirtualFsPlugin {
     items: BTreeMap<String, ExchangeRangeEntry>,
     partitions: BTreeMap<String, PartitionSpanGroup>,
     reader: Arc<dyn SealedPackRangeReader>,
-    prefetched: Mutex<HashMap<String, Vec<u8>>>,
+    prefetched: Mutex<BoundedPrefetchCache>,
 }
 
 impl SealedPackVirtualFsPlugin {
@@ -397,8 +445,31 @@ impl SealedPackVirtualFsPlugin {
             items,
             partitions,
             reader,
-            prefetched: Mutex::new(HashMap::new()),
+            prefetched: Mutex::new(BoundedPrefetchCache::new(
+                DEFAULT_SEALED_PACK_PREFETCH_MAX_BYTES,
+            )),
         })
+    }
+
+    /// Overrides the maximum in-memory prefetch cache byte ceiling for this mount.
+    #[must_use]
+    pub fn with_max_prefetched_bytes(self, max_bytes: usize) -> Self {
+        {
+            let mut cache = self
+                .prefetched
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            cache.max_bytes = max_bytes;
+            while cache.total_bytes > cache.max_bytes {
+                let Some(oldest) = cache.order.pop_front() else {
+                    break;
+                };
+                if let Some(removed) = cache.entries.remove(&oldest) {
+                    cache.total_bytes = cache.total_bytes.saturating_sub(removed.len());
+                }
+            }
+        }
+        self
     }
 
     /// Returns the bound tenant identifier.
@@ -457,7 +528,7 @@ impl SealedPackVirtualFsPlugin {
                 .unwrap_or_else(PoisonError::into_inner);
             for (vpath, entry) in virtual_entries {
                 if let Some(bytes) = by_item_key.remove(&entry.item_key) {
-                    cache.insert(vpath.clone(), bytes);
+                    cache.insert(vpath.clone(), Arc::<[u8]>::from(bytes));
                     loaded = loaded.saturating_add(1);
                 }
             }
@@ -511,12 +582,12 @@ impl VirtualFsPlugin for SealedPackVirtualFsPlugin {
             )));
         }
         // Fast path: already verified via `prefetch_partition` or prior read.
+        // Clones only an `Arc<[u8]>` handle (O(1), zero full-file copy).
         if let Some(cached) = self
             .prefetched
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(key)
-            .cloned()
         {
             return Ok(slice_bytes(&cached, offset, len));
         }
@@ -537,7 +608,7 @@ impl VirtualFsPlugin for SealedPackVirtualFsPlugin {
         self.prefetched
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(key.to_owned(), verified);
+            .insert(key.to_owned(), Arc::<[u8]>::from(verified));
         Ok(out)
     }
 
@@ -959,6 +1030,37 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, VfsError::ReadOnlyFs(_)));
+
+        // Bounded prefetch cache (`Arc<[u8]>`) evicts oldest entries cleanly and
+        // serves repeated sliced reads without redundant origin range reads.
+        let bounded_plugin = SealedPackVirtualFsPlugin::new(
+            &ranges,
+            Arc::clone(&reader) as Arc<dyn SealedPackRangeReader>,
+            None,
+        )
+        .unwrap()
+        .with_max_prefetched_bytes(item0.len() + item1.len());
+        assert_eq!(bounded_plugin.prefetch_partition("p0").unwrap(), 2);
+        let calls_before = reader.item_range_calls.load(Ordering::SeqCst);
+        for offset in (0..item0.len()).step_by(4) {
+            let chunk = bounded_plugin
+                .read("p0/i0.txt", offset as u64, 4)
+                .expect("cached sliced read");
+            assert_eq!(chunk, &item0[offset..(offset + 4).min(item0.len())]);
+        }
+        assert_eq!(
+            reader.item_range_calls.load(Ordering::SeqCst),
+            calls_before,
+            "repeated sliced reads of prefetched item must hit Arc<[u8]> cache with 0 origin reads"
+        );
+        // Reading p1/j0.txt exceeds the tight byte cap and evicts older cached entries.
+        assert_eq!(bounded_plugin.read("p1/j0.txt", 0, 1024).unwrap(), item2);
+        let cache_guard = bounded_plugin
+            .prefetched
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        assert!(cache_guard.total_bytes <= item0.len() + item1.len());
+        drop(cache_guard);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

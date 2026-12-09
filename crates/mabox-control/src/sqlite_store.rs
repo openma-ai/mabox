@@ -33,6 +33,7 @@ use mabox_core::fsm::persistence::{
 use rusqlite::{Connection, OpenFlags, params};
 use serde_json::Value;
 use tokio::sync::mpsc::{self, UnboundedSender};
+use tokio::sync::oneshot;
 
 use crate::autoscaler::PersistedAutoscalerState;
 use crate::lsm_store::{LsmDurability, LsmMeta, LsmStore, Ordered};
@@ -457,14 +458,30 @@ impl CommitWaiter {
     }
 }
 
+enum CommitResponder {
+    Sync(Arc<CommitWaiter>),
+    Async(oneshot::Sender<bool>),
+}
+
+impl CommitResponder {
+    fn settle(self, event: CommitWaiterEvent) {
+        match self {
+            Self::Sync(waiter) => waiter.settle(event),
+            Self::Async(tx) => {
+                let _ = tx.send(event == CommitWaiterEvent::CompleteOk);
+            }
+        }
+    }
+}
+
 enum WriterCommand {
     Commit {
         ops: Vec<SqliteOp>,
-        waiter: Arc<CommitWaiter>,
+        responder: CommitResponder,
     },
     Flush {
         meta: LsmMeta,
-        waiter: Arc<CommitWaiter>,
+        responder: CommitResponder,
     },
     Shutdown {
         meta: LsmMeta,
@@ -544,7 +561,7 @@ impl SqliteDriver {
         let waiter = Arc::new(CommitWaiter::new());
         tx.send(WriterCommand::Commit {
             ops,
-            waiter: Arc::clone(&waiter),
+            responder: CommitResponder::Sync(Arc::clone(&waiter)),
         })
         .map_err(|_| StoreError::Backend("sqlite writer channel closed".into()))?;
         if waiter.wait() == CommitWaiterPhase::Succeeded {
@@ -556,6 +573,33 @@ impl SqliteDriver {
         }
     }
 
+    /// Asynchronously submits `ops` to the SQLite group-commit writer thread
+    /// and awaits completion via `tokio::sync::oneshot` without parking any OS
+    /// or Tokio worker thread (Issue #149 Wave 1).
+    #[allow(dead_code)]
+    pub(crate) async fn commit_ops_async(&self, ops: Vec<SqliteOp>) -> Result<(), StoreError> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let Some(tx) = self.writer_tx.as_ref() else {
+            return Err(StoreError::Backend(
+                "sqlite writer thread is already shut down".into(),
+            ));
+        };
+        let (done_tx, done_rx) = oneshot::channel();
+        tx.send(WriterCommand::Commit {
+            ops,
+            responder: CommitResponder::Async(done_tx),
+        })
+        .map_err(|_| StoreError::Backend("sqlite writer channel closed".into()))?;
+        match done_rx.await {
+            Ok(true) => Ok(()),
+            Ok(false) | Err(_) => Err(StoreError::Backend(
+                "sqlite group-commit transaction failed".into(),
+            )),
+        }
+    }
+
     pub(crate) fn flush_meta(&self, meta: LsmMeta) -> Result<(), StoreError> {
         let Some(tx) = self.writer_tx.as_ref() else {
             return Ok(());
@@ -563,7 +607,7 @@ impl SqliteDriver {
         let waiter = Arc::new(CommitWaiter::new());
         tx.send(WriterCommand::Flush {
             meta,
-            waiter: Arc::clone(&waiter),
+            responder: CommitResponder::Sync(Arc::clone(&waiter)),
         })
         .map_err(|_| StoreError::Backend("sqlite writer channel closed".into()))?;
         if waiter.wait() == CommitWaiterPhase::Succeeded {
@@ -572,6 +616,27 @@ impl SqliteDriver {
             Err(StoreError::Backend(
                 "sqlite metadata flush and WAL checkpoint failed".into(),
             ))
+        }
+    }
+
+    /// Asynchronously flushes metadata and runs `PRAGMA wal_checkpoint(TRUNCATE)`
+    /// via `tokio::sync::oneshot` without parking any Tokio worker thread.
+    #[allow(dead_code)]
+    pub(crate) async fn flush_meta_async(&self, meta: LsmMeta) -> Result<(), StoreError> {
+        let Some(tx) = self.writer_tx.as_ref() else {
+            return Ok(());
+        };
+        let (done_tx, done_rx) = oneshot::channel();
+        tx.send(WriterCommand::Flush {
+            meta,
+            responder: CommitResponder::Async(done_tx),
+        })
+        .map_err(|_| StoreError::Backend("sqlite writer channel closed".into()))?;
+        match done_rx.await {
+            Ok(true) => Ok(()),
+            Ok(false) | Err(_) => Err(StoreError::Backend(
+                "sqlite metadata flush and WAL checkpoint failed".into(),
+            )),
         }
     }
 
@@ -1502,8 +1567,8 @@ fn flush_meta_and_checkpoint(
 
 fn abort_writer_command(cmd: WriterCommand) {
     match cmd {
-        WriterCommand::Commit { waiter, .. } | WriterCommand::Flush { waiter, .. } => {
-            waiter.settle(CommitWaiterEvent::AbortOnShutdownOrDrop);
+        WriterCommand::Commit { responder, .. } | WriterCommand::Flush { responder, .. } => {
+            responder.settle(CommitWaiterEvent::AbortOnShutdownOrDrop);
         }
         WriterCommand::Shutdown { .. } => {}
     }
@@ -1511,18 +1576,18 @@ fn abort_writer_command(cmd: WriterCommand) {
 
 struct WriterLoopShutdownGuard<'a> {
     rx: &'a mut mpsc::UnboundedReceiver<WriterCommand>,
-    pending_waiters: Vec<Arc<CommitWaiter>>,
+    pending_responders: Vec<CommitResponder>,
     deferred: Option<WriterCommand>,
 }
 
 impl Drop for WriterLoopShutdownGuard<'_> {
     fn drop(&mut self) {
         // Close the receiver first, then fail-fast settle every in-flight,
-        // deferred, or queued waiter so no caller thread can ever stay parked
-        // permanently on shutdown or writer unwind (Bug #29 fix).
+        // deferred, or queued waiter so no caller thread or async task can
+        // ever stay parked permanently on shutdown or writer unwind (Bug #29 fix).
         self.rx.close();
-        for waiter in self.pending_waiters.drain(..) {
-            waiter.settle(CommitWaiterEvent::AbortOnShutdownOrDrop);
+        for responder in self.pending_responders.drain(..) {
+            responder.settle(CommitWaiterEvent::AbortOnShutdownOrDrop);
         }
         if let Some(cmd) = self.deferred.take() {
             abort_writer_command(cmd);
@@ -1536,7 +1601,7 @@ impl Drop for WriterLoopShutdownGuard<'_> {
 fn run_writer_loop(conn: &Connection, rx: &mut mpsc::UnboundedReceiver<WriterCommand>) {
     let mut guard = WriterLoopShutdownGuard {
         rx,
-        pending_waiters: Vec::with_capacity(64),
+        pending_responders: Vec::with_capacity(64),
         deferred: None,
     };
 
@@ -1562,17 +1627,17 @@ fn run_writer_loop(conn: &Connection, rx: &mut mpsc::UnboundedReceiver<WriterCom
         };
 
         match first {
-            WriterCommand::Commit { ops, waiter } => {
+            WriterCommand::Commit { ops, responder } => {
                 pending_batches.clear();
-                guard.pending_waiters.clear();
+                guard.pending_responders.clear();
                 pending_batches.push(ops);
-                guard.pending_waiters.push(waiter);
+                guard.pending_responders.push(responder);
 
                 while pending_batches.len() < MAX_GROUP_COMMIT_BATCH {
                     match guard.rx.try_recv() {
-                        Ok(WriterCommand::Commit { ops, waiter }) => {
+                        Ok(WriterCommand::Commit { ops, responder }) => {
                             pending_batches.push(ops);
-                            guard.pending_waiters.push(waiter);
+                            guard.pending_responders.push(responder);
                         }
                         Ok(other) => {
                             guard.deferred = Some(other);
@@ -1587,17 +1652,17 @@ fn run_writer_loop(conn: &Connection, rx: &mut mpsc::UnboundedReceiver<WriterCom
                 } else {
                     CommitWaiterEvent::CompleteErr
                 };
-                for waiter in guard.pending_waiters.drain(..) {
-                    waiter.settle(event);
+                for responder in guard.pending_responders.drain(..) {
+                    responder.settle(event);
                 }
             }
-            WriterCommand::Flush { meta, waiter } => {
+            WriterCommand::Flush { meta, responder } => {
                 let event = if flush_meta_and_checkpoint(conn, &mut stmts, &meta).is_ok() {
                     CommitWaiterEvent::CompleteOk
                 } else {
                     CommitWaiterEvent::CompleteErr
                 };
-                waiter.settle(event);
+                responder.settle(event);
             }
             WriterCommand::Shutdown { meta } => {
                 let _ = flush_meta_and_checkpoint(conn, &mut stmts, &meta);
@@ -3051,20 +3116,26 @@ mod tests {
         });
 
         let trailing_waiter = Arc::new(CommitWaiter::new());
+        let (async_tx, async_rx) = oneshot::channel();
         tx.send(WriterCommand::Shutdown {
             meta: LsmMeta::default(),
         })
         .expect("send shutdown");
-        // Enqueue a commit waiter behind Shutdown (raced before channel close).
+        // Enqueue both sync and async commit responders behind Shutdown (raced before channel close).
         let _ = tx.send(WriterCommand::Commit {
             ops: Vec::new(),
-            waiter: Arc::clone(&trailing_waiter),
+            responder: CommitResponder::Sync(Arc::clone(&trailing_waiter)),
+        });
+        let _ = tx.send(WriterCommand::Commit {
+            ops: Vec::new(),
+            responder: CommitResponder::Async(async_tx),
         });
         drop(tx);
         writer.join().expect("writer exits cleanly");
 
-        // Bug #29 regression: queued waiter after Shutdown MUST settle Failed
-        // immediately rather than deadlocking in thread::park().
+        // Bug #29 regression: queued sync and async responders after Shutdown MUST
+        // settle Failed immediately rather than deadlocking or hanging.
         assert_eq!(trailing_waiter.wait(), CommitWaiterPhase::Failed);
+        assert_eq!(async_rx.blocking_recv(), Ok(false));
     }
 }

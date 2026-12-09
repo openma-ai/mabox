@@ -34,7 +34,7 @@ use crate::{
     OperationListPage, OperationRef, PersistedEdge, PersistedExecResult, PersistedOperation,
     PersistedSandbox, PruneStats, RebalanceConfig, RebalanceExecutionReport, SandboxKey,
     SandboxListFilter, SandboxListPage, SandboxPolicy, SandboxRecord, SchedulerStrategy,
-    SqliteDurability, SqliteStore, StoreError, TemplateBuildEvent, TemplateRecord,
+    SqliteStore, StoreError, TemplateBuildEvent, TemplateRecord,
 };
 
 const LEGACY_REPO_CHANNEL_CAPACITY: usize = 1024;
@@ -1495,7 +1495,7 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, ControlError> + Send + 'static,
 {
-    if buffered {
+    if buffered || tokio::runtime::Handle::try_current().is_err() {
         op()
     } else {
         tokio::task::spawn_blocking(op).await.map_err(|error| {
@@ -1511,7 +1511,7 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, StoreError> + Send + 'static,
 {
-    if buffered {
+    if buffered || tokio::runtime::Handle::try_current().is_err() {
         op()
     } else {
         tokio::task::spawn_blocking(op).await.map_err(|error| {
@@ -2872,10 +2872,6 @@ impl ControlRepository for SqliteStore {
         request: &'a CreateRequest,
         policy: &'a SandboxPolicy,
     ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            let result = self.create_with_policy(request, policy);
-            return Box::pin(std::future::ready(result));
-        }
         let store = self.clone();
         let request = request.clone();
         let policy = policy.clone();
@@ -2891,10 +2887,6 @@ impl ControlRepository for SqliteStore {
         capacity_memory_mib: u64,
         now_unix_ms: u64,
     ) -> RepoFuture<'a, Result<(), ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            let result = self.heartbeat(node, capacity_cpu, capacity_memory_mib, now_unix_ms);
-            return Box::pin(std::future::ready(result));
-        }
         let store = self.clone();
         let node = node.clone();
         Box::pin(run_embedded_write(false, move || {
@@ -2909,10 +2901,6 @@ impl ControlRepository for SqliteStore {
         expected_revision: u64,
         idempotency_key: &'a IdempotencyKey,
     ) -> RepoFuture<'a, Result<NodeCommand, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            let result = self.assign_node(key, node, expected_revision, idempotency_key);
-            return Box::pin(std::future::ready(result));
-        }
         let store = self.clone();
         let key = key.clone();
         let node = node.clone();
@@ -2929,12 +2917,6 @@ impl ControlRepository for SqliteStore {
         expected_revision: u64,
         idempotency_key: &'a IdempotencyKey,
     ) -> RepoFuture<'a, Result<NodeCommand, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            let result = self
-                .as_embedded()
-                .restore(key, node, expected_revision, idempotency_key);
-            return Box::pin(std::future::ready(result));
-        }
         let store = self.as_embedded().clone();
         let key = key.clone();
         let node = node.clone();
@@ -2953,17 +2935,6 @@ impl ControlRepository for SqliteStore {
         desired: DesiredState,
         command_kind: &'a NodeCommandKind,
     ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            let result = self.request_node_command(
-                key,
-                expected_revision,
-                idempotency_key,
-                kind,
-                desired,
-                command_kind,
-            );
-            return Box::pin(std::future::ready(result));
-        }
         let store = self.clone();
         let key = key.clone();
         let idem = idempotency_key.clone();
@@ -2978,10 +2949,6 @@ impl ControlRepository for SqliteStore {
         key: &'a SandboxKey,
         event: &'a NodeEvent,
     ) -> RepoFuture<'a, Result<SandboxRecord, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            let result = self.apply_node_event(key, event);
-            return Box::pin(std::future::ready(result));
-        }
         let store = self.clone();
         let key = key.clone();
         let event = event.clone();
@@ -2997,10 +2964,6 @@ impl ControlRepository for SqliteStore {
         idempotency_key: &'a IdempotencyKey,
         request: &'a ExecRequest,
     ) -> RepoFuture<'a, Result<ExecOperationRef, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            let result = self.exec(key, expected_revision, idempotency_key, request);
-            return Box::pin(std::future::ready(result));
-        }
         let store = self.clone();
         let key = key.clone();
         let idem = idempotency_key.clone();
@@ -3015,10 +2978,6 @@ impl ControlRepository for SqliteStore {
         key: &'a SandboxKey,
         result: &'a NodeExecResult,
     ) -> RepoFuture<'a, Result<ExecRecord, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            let res = self.apply_node_exec_result(key, result);
-            return Box::pin(std::future::ready(res));
-        }
         let store = self.clone();
         let key = key.clone();
         let result = result.clone();
@@ -3034,10 +2993,6 @@ impl ControlRepository for SqliteStore {
         idempotency_key: &'a IdempotencyKey,
         now_unix_ms: u64,
     ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            let result = self.fork(source, child, idempotency_key, now_unix_ms);
-            return Box::pin(std::future::ready(result));
-        }
         let store = self.clone();
         let source = source.clone();
         let child = child.clone();
@@ -3054,10 +3009,6 @@ impl ControlRepository for SqliteStore {
         extension_ms: u64,
         now_unix_ms: u64,
     ) -> RepoFuture<'a, Result<SandboxRecord, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            let result = self.renew_lease(key, expected_revision, extension_ms, now_unix_ms);
-            return Box::pin(std::future::ready(result));
-        }
         let store = self.clone();
         let key = key.clone();
         Box::pin(run_embedded_write(false, move || {
@@ -3071,10 +3022,6 @@ impl ControlRepository for SqliteStore {
         network: &'a crate::NetworkPolicy,
         now_unix_ms: u64,
     ) -> RepoFuture<'a, Result<SandboxRecord, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            let result = self.update_sandbox_network_policy(key, network, now_unix_ms);
-            return Box::pin(std::future::ready(result));
-        }
         let store = self.clone();
         let key = key.clone();
         let network = network.clone();
@@ -3093,18 +3040,6 @@ impl ControlRepository for SqliteStore {
         operation_id: Option<&'a str>,
         details: &'a Value,
     ) -> RepoFuture<'a, Result<AuditEvent, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            let result = self.record_audit(
-                tenant,
-                sandbox,
-                action,
-                actor,
-                at_unix_ms,
-                operation_id,
-                details,
-            );
-            return Box::pin(std::future::ready(result));
-        }
         let store = self.clone();
         let tenant = tenant.to_owned();
         let sandbox = sandbox.to_owned();
@@ -3129,10 +3064,6 @@ impl ControlRepository for SqliteStore {
         &'a self,
         node: &'a NodeId,
     ) -> RepoFuture<'a, Result<u64, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            let result = self.reconcile_node_restart(node);
-            return Box::pin(std::future::ready(result));
-        }
         let store = self.clone();
         let node = node.clone();
         Box::pin(run_embedded_write(false, move || {
@@ -3146,10 +3077,6 @@ impl ControlRepository for SqliteStore {
         reattached: &'a [crate::ReattachedSandbox],
         at_unix_ms: u64,
     ) -> RepoFuture<'a, Result<crate::ReattachReconciliationReport, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            let result = self.reconcile_node_reattach(node, reattached, at_unix_ms);
-            return Box::pin(std::future::ready(result));
-        }
         let store = self.clone();
         let node = node.clone();
         let reattached = reattached.to_vec();
@@ -3163,10 +3090,6 @@ impl ControlRepository for SqliteStore {
         node: &'a NodeId,
         preserved_sandboxes: &'a HashSet<String>,
     ) -> RepoFuture<'a, Result<NodeRestartReconcileReport, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            let result = self.reconcile_node_restart_preserving(node, preserved_sandboxes);
-            return Box::pin(std::future::ready(result));
-        }
         let store = self.clone();
         let node = node.clone();
         let preserved = preserved_sandboxes.clone();
@@ -3192,10 +3115,6 @@ impl ControlRepository for SqliteStore {
         &self,
         now_unix_ms: u64,
     ) -> RepoFuture<'_, Result<Vec<OperationRef>, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            let result = self.as_embedded().reconcile_autopause(now_unix_ms);
-            return Box::pin(std::future::ready(result));
-        }
         let store = self.as_embedded().clone();
         Box::pin(run_embedded_write(false, move || {
             store.reconcile_autopause(now_unix_ms)
@@ -3206,10 +3125,6 @@ impl ControlRepository for SqliteStore {
         &self,
         now_unix_ms: u64,
     ) -> RepoFuture<'_, Result<Vec<OperationRef>, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            let result = self.as_embedded().reconcile_expired_leases(now_unix_ms);
-            return Box::pin(std::future::ready(result));
-        }
         let store = self.as_embedded().clone();
         Box::pin(run_embedded_write(false, move || {
             store.reconcile_expired_leases(now_unix_ms)
@@ -3221,10 +3136,6 @@ impl ControlRepository for SqliteStore {
         config: &'a DefragConfig,
         dry_run: bool,
     ) -> RepoFuture<'a, Result<DefragExecutionReport, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            let result = self.execute_defrag_step(config, dry_run);
-            return Box::pin(std::future::ready(result));
-        }
         let store = self.clone();
         let config = *config;
         Box::pin(run_embedded_write(false, move || {
@@ -3239,10 +3150,6 @@ impl ControlRepository for SqliteStore {
         max_rows: u64,
     ) -> RepoFuture<'_, Result<PruneStats, StoreError>> {
         let max_rows = usize::try_from(max_rows).unwrap_or(1_000);
-        if self.durability() == SqliteDurability::Buffered {
-            let result = self.prune_history(audit_before_unix_ms, ops_before_unix_ms, max_rows);
-            return Box::pin(std::future::ready(result));
-        }
         let store = self.clone();
         Box::pin(run_embedded_store_write(false, move || {
             store.prune_history(audit_before_unix_ms, ops_before_unix_ms, max_rows)
@@ -3255,10 +3162,6 @@ impl ControlRepository for SqliteStore {
         metrics: NodeHeartbeatMetrics,
         now_unix_ms: u64,
     ) -> RepoFuture<'a, Result<(), ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            let result = self.heartbeat_with_metrics(node, metrics, now_unix_ms);
-            return Box::pin(std::future::ready(result));
-        }
         let store = self.clone();
         let node = node.clone();
         Box::pin(run_embedded_write(false, move || {
@@ -3271,10 +3174,6 @@ impl ControlRepository for SqliteStore {
         config: &'a RebalanceConfig,
         dry_run: bool,
     ) -> RepoFuture<'a, Result<RebalanceExecutionReport, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            let result = self.execute_rebalance_step(config, dry_run);
-            return Box::pin(std::future::ready(result));
-        }
         let store = self.clone();
         let config = *config;
         Box::pin(run_embedded_write(false, move || {
@@ -3287,10 +3186,6 @@ impl ControlRepository for SqliteStore {
         key: &'a SandboxKey,
         expected_revision: u64,
     ) -> RepoFuture<'a, Result<u64, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            let result = self.queue_pending_assignment(key, expected_revision);
-            return Box::pin(std::future::ready(result));
-        }
         let store = self.clone();
         let key = key.clone();
         Box::pin(run_embedded_write(false, move || {
@@ -3304,11 +3199,6 @@ impl ControlRepository for SqliteStore {
         now_unix_ms: u64,
         max_heartbeat_age_ms: u64,
     ) -> RepoFuture<'_, Result<Vec<(NodeId, NodeCommand)>, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            let result =
-                self.claim_pending_assignments(strategy, now_unix_ms, max_heartbeat_age_ms);
-            return Box::pin(std::future::ready(result));
-        }
         let store = self.clone();
         Box::pin(run_embedded_write(false, move || {
             store.claim_pending_assignments(strategy, now_unix_ms, max_heartbeat_age_ms)
@@ -3321,10 +3211,6 @@ impl ControlRepository for SqliteStore {
         now_unix_ms: u64,
         lease_ttl_ms: u64,
     ) -> RepoFuture<'a, Result<Option<BTreeMap<String, u64>>, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            let result = self.try_acquire_autoscaler_lease(holder, now_unix_ms, lease_ttl_ms);
-            return Box::pin(std::future::ready(result));
-        }
         let store = self.clone();
         let holder = holder.to_owned();
         Box::pin(run_embedded_write(false, move || {
@@ -3338,10 +3224,6 @@ impl ControlRepository for SqliteStore {
         idle_since_ms: &'a BTreeMap<String, u64>,
         release_lease: bool,
     ) -> RepoFuture<'a, Result<(), ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            let result = self.commit_autoscaler_state(holder, idle_since_ms, release_lease);
-            return Box::pin(std::future::ready(result));
-        }
         let store = self.clone();
         let holder = holder.to_owned();
         let idle = idle_since_ms.clone();
@@ -3365,11 +3247,6 @@ impl ControlRepository for SqliteStore {
         now_unix_ms: u64,
         policy_override: Option<&'a SandboxPolicy>,
     ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            let result =
-                self.fork_with_policy(source, child, idempotency_key, now_unix_ms, policy_override);
-            return Box::pin(std::future::ready(result));
-        }
         let store = self.clone();
         let source = source.clone();
         let child = child.clone();
@@ -3390,9 +3267,6 @@ impl ControlRepository for SqliteStore {
         &'a self,
         record: &'a TemplateRecord,
     ) -> RepoFuture<'a, Result<TemplateRecord, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            return Box::pin(std::future::ready(self.upsert_template(record)));
-        }
         let store = self.clone();
         let record = record.clone();
         Box::pin(run_embedded_write(false, move || {
@@ -3422,11 +3296,6 @@ impl ControlRepository for SqliteStore {
         tenant: &'a str,
         id_or_alias: &'a str,
     ) -> RepoFuture<'a, Result<Option<TemplateRecord>, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            return Box::pin(std::future::ready(
-                self.delete_template(tenant, id_or_alias),
-            ));
-        }
         let store = self.clone();
         let tenant = tenant.to_owned();
         let id_or_alias = id_or_alias.to_owned();
@@ -3442,14 +3311,6 @@ impl ControlRepository for SqliteStore {
         max_claims: usize,
         now_unix_ms: u64,
     ) -> RepoFuture<'a, Result<Vec<NodeTemplateBuildDispatch>, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            return Box::pin(std::future::ready(self.claim_pending_template_builds(
-                node_id,
-                pool,
-                max_claims,
-                now_unix_ms,
-            )));
-        }
         let store = self.clone();
         let node_id = node_id.to_owned();
         let pool = pool.to_owned();
@@ -3462,9 +3323,6 @@ impl ControlRepository for SqliteStore {
         &'a self,
         event: &'a TemplateBuildEvent,
     ) -> RepoFuture<'a, Result<TemplateRecord, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            return Box::pin(std::future::ready(self.apply_template_build_event(event)));
-        }
         let store = self.clone();
         let event = event.clone();
         Box::pin(run_embedded_write(false, move || {
@@ -3480,15 +3338,6 @@ impl ControlRepository for SqliteStore {
         idempotency_key: &'a IdempotencyKey,
         checkpoint_id: Option<&'a str>,
     ) -> RepoFuture<'a, Result<NodeCommand, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            return Box::pin(std::future::ready(self.restore_checkpoint(
-                key,
-                node,
-                expected_revision,
-                idempotency_key,
-                checkpoint_id,
-            )));
-        }
         let store = self.clone();
         let key = key.clone();
         let node = node.clone();
@@ -3514,16 +3363,6 @@ impl ControlRepository for SqliteStore {
         checkpoint_id: Option<&'a str>,
         options: &'a crate::RestoreOptions,
     ) -> RepoFuture<'a, Result<NodeCommand, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            return Box::pin(std::future::ready(self.restore_checkpoint_with_options(
-                key,
-                node,
-                expected_revision,
-                idempotency_key,
-                checkpoint_id,
-                options,
-            )));
-        }
         let store = self.clone();
         let key = key.clone();
         let node = node.clone();
@@ -3551,16 +3390,6 @@ impl ControlRepository for SqliteStore {
         policy_override: Option<&'a SandboxPolicy>,
         checkpoint_id: Option<&'a str>,
     ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            return Box::pin(std::future::ready(self.fork_from_checkpoint(
-                source,
-                child,
-                idempotency_key,
-                now_unix_ms,
-                policy_override,
-                checkpoint_id,
-            )));
-        }
         let store = self.clone();
         let source = source.clone();
         let child = child.clone();
@@ -3589,17 +3418,6 @@ impl ControlRepository for SqliteStore {
         checkpoint_id: Option<&'a str>,
         options: &'a crate::RestoreOptions,
     ) -> RepoFuture<'a, Result<OperationRef, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            return Box::pin(std::future::ready(self.fork_from_checkpoint_with_options(
-                source,
-                child,
-                idempotency_key,
-                now_unix_ms,
-                policy_override,
-                checkpoint_id,
-                options,
-            )));
-        }
         let store = self.clone();
         let source = source.clone();
         let child = child.clone();
@@ -3624,9 +3442,6 @@ impl ControlRepository for SqliteStore {
         &'a self,
         record: &'a CheckpointRecord,
     ) -> RepoFuture<'a, Result<CheckpointRecord, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            return Box::pin(std::future::ready(self.upsert_checkpoint(record)));
-        }
         let store = self.clone();
         let record = record.clone();
         Box::pin(run_embedded_write(false, move || {
@@ -3664,14 +3479,6 @@ impl ControlRepository for SqliteStore {
         checkpoint_id: &'a str,
         now_unix_ms: u64,
     ) -> RepoFuture<'a, Result<CheckpointRecord, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            return Box::pin(std::future::ready(self.request_delete_checkpoint(
-                tenant,
-                sandbox,
-                checkpoint_id,
-                now_unix_ms,
-            )));
-        }
         let store = self.clone();
         let tenant = tenant.to_owned();
         let sandbox = sandbox.to_owned();
@@ -3695,11 +3502,6 @@ impl ControlRepository for SqliteStore {
         &'a self,
         event: &'a CheckpointDeleteEvent,
     ) -> RepoFuture<'a, Result<Option<CheckpointRecord>, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            return Box::pin(std::future::ready(
-                self.apply_checkpoint_delete_event(event),
-            ));
-        }
         let store = self.clone();
         let event = event.clone();
         Box::pin(run_embedded_write(false, move || {
@@ -3711,11 +3513,6 @@ impl ControlRepository for SqliteStore {
         &'a self,
         event: &'a crate::CheckpointDurabilityEvent,
     ) -> RepoFuture<'a, Result<Option<CheckpointRecord>, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            return Box::pin(std::future::ready(
-                self.apply_checkpoint_durability_event(event),
-            ));
-        }
         let store = self.clone();
         let event = event.clone();
         Box::pin(run_embedded_write(false, move || {
@@ -3727,9 +3524,6 @@ impl ControlRepository for SqliteStore {
         &'a self,
         record: &'a ApiKeyRecord,
     ) -> RepoFuture<'a, Result<ApiKeyRecord, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            return Box::pin(std::future::ready(self.create_api_key(record)));
-        }
         let store = self.clone();
         let record = record.clone();
         Box::pin(run_embedded_write(false, move || {
@@ -3756,9 +3550,6 @@ impl ControlRepository for SqliteStore {
         key_id: &'a str,
         now_unix_ms: u64,
     ) -> RepoFuture<'a, Result<Option<ApiKeyRecord>, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            return Box::pin(std::future::ready(self.revoke_api_key(key_id, now_unix_ms)));
-        }
         let store = self.clone();
         let key_id = key_id.to_owned();
         Box::pin(run_embedded_write(false, move || {
@@ -3774,15 +3565,6 @@ impl ControlRepository for SqliteStore {
         deadline_unix_ms: Option<u64>,
         now_unix_ms: u64,
     ) -> RepoFuture<'a, Result<crate::NodeCapacityView, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            return Box::pin(std::future::ready(self.set_node_lifecycle_state(
-                node,
-                state,
-                reason,
-                deadline_unix_ms,
-                now_unix_ms,
-            )));
-        }
         let store = self.clone();
         let node = node.clone();
         Box::pin(run_embedded_write(false, move || {
@@ -3794,9 +3576,6 @@ impl ControlRepository for SqliteStore {
         &'a self,
         report: &'a crate::EmergencyCheckpointReport,
     ) -> RepoFuture<'a, Result<SandboxRecord, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            return Box::pin(std::future::ready(self.apply_emergency_checkpoint(report)));
-        }
         let store = self.clone();
         let report = report.clone();
         Box::pin(run_embedded_write(false, move || {
@@ -3808,9 +3587,6 @@ impl ControlRepository for SqliteStore {
         &'a self,
         manifest: &'a crate::ReleaseManifest,
     ) -> RepoFuture<'a, Result<crate::ReleaseManifest, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            return Box::pin(std::future::ready(self.register_release(manifest)));
-        }
         let store = self.clone();
         let manifest = manifest.clone();
         Box::pin(run_embedded_write(false, move || {
@@ -3833,9 +3609,6 @@ impl ControlRepository for SqliteStore {
         &'a self,
         rollout: &'a crate::RolloutRecord,
     ) -> RepoFuture<'a, Result<crate::RolloutRecord, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            return Box::pin(std::future::ready(self.create_rollout(rollout)));
-        }
         let store = self.clone();
         let rollout = rollout.clone();
         Box::pin(run_embedded_write(false, move || {
@@ -3861,9 +3634,6 @@ impl ControlRepository for SqliteStore {
         &'a self,
         rollout: &'a crate::RolloutRecord,
     ) -> RepoFuture<'a, Result<crate::RolloutRecord, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            return Box::pin(std::future::ready(self.update_rollout(rollout)));
-        }
         let store = self.clone();
         let rollout = rollout.clone();
         Box::pin(run_embedded_write(false, move || {
@@ -3875,9 +3645,6 @@ impl ControlRepository for SqliteStore {
         &'a self,
         request: &'a crate::CreateExchangeRequest,
     ) -> RepoFuture<'a, Result<crate::ExchangeRecord, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            return Box::pin(std::future::ready(self.create_exchange(request)));
-        }
         let store = self.clone();
         let request = request.clone();
         Box::pin(run_embedded_write(false, move || {
@@ -3906,9 +3673,6 @@ impl ControlRepository for SqliteStore {
         &'a self,
         request: &'a crate::SealPackRequest,
     ) -> RepoFuture<'a, Result<crate::ExchangeRecord, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            return Box::pin(std::future::ready(self.seal_exchange_pack(request)));
-        }
         let store = self.clone();
         let request = request.clone();
         Box::pin(run_embedded_write(false, move || {
@@ -3920,9 +3684,6 @@ impl ControlRepository for SqliteStore {
         &'a self,
         request: &'a crate::CommitBarrierRequest,
     ) -> RepoFuture<'a, Result<crate::ExchangeRecord, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            return Box::pin(std::future::ready(self.commit_exchange_barrier(request)));
-        }
         let store = self.clone();
         let request = request.clone();
         Box::pin(run_embedded_write(false, move || {
@@ -3943,13 +3704,6 @@ impl ControlRepository for SqliteStore {
         exchange_id: &'a str,
         now_unix_ms: u64,
     ) -> RepoFuture<'a, Result<Option<crate::ExchangeRecord>, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            return Box::pin(std::future::ready(self.drop_exchange(
-                tenant,
-                exchange_id,
-                now_unix_ms,
-            )));
-        }
         let store = self.clone();
         let tenant = tenant.to_owned();
         let exchange_id = exchange_id.to_owned();
@@ -3962,9 +3716,6 @@ impl ControlRepository for SqliteStore {
         &'a self,
         request: &'a crate::CreatePrivateNetworkRequest,
     ) -> RepoFuture<'a, Result<crate::PrivateNetworkRecord, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            return Box::pin(std::future::ready(self.create_private_network(request)));
-        }
         let store = self.clone();
         let request = request.clone();
         Box::pin(run_embedded_write(false, move || {
@@ -3994,11 +3745,6 @@ impl ControlRepository for SqliteStore {
         tenant: &'a str,
         network_id: &'a str,
     ) -> RepoFuture<'a, Result<Option<crate::PrivateNetworkRecord>, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            return Box::pin(std::future::ready(
-                self.delete_private_network(tenant, network_id),
-            ));
-        }
         let store = self.clone();
         let tenant = tenant.to_owned();
         let network_id = network_id.to_owned();
@@ -4011,9 +3757,6 @@ impl ControlRepository for SqliteStore {
         &'a self,
         request: &'a crate::ClonePrivateNetworkRequest,
     ) -> RepoFuture<'a, Result<crate::PrivateNetworkRecord, ControlError>> {
-        if self.durability() == SqliteDurability::Buffered {
-            return Box::pin(std::future::ready(self.clone_private_network(request)));
-        }
         let store = self.clone();
         let request = request.clone();
         Box::pin(run_embedded_write(false, move || {

@@ -2435,18 +2435,22 @@ impl LsmStore {
         batch.put_node(&node.0, persisted.as_ref())?;
         let mut touched_reverts: Vec<SandboxRevertEntry> = Vec::new();
         if !recent_activity.is_empty() {
-            let touched: HashSet<&str> = recent_activity.iter().map(String::as_str).collect();
+            let id_g = self.inner.sandbox_ids.pin();
             let sb_g = self.inner.sandboxes.pin();
-            let target_keys: Vec<SandboxKey> = sb_g
-                .iter()
-                .filter(|(_, entry)| {
-                    entry.item.observed == SandboxStateWire::Running
-                        && entry.item.assigned_node.as_deref() == Some(node.0.as_str())
-                        && touched.contains(entry.item.sandbox.as_str())
-                        && entry.item.last_activity_unix_ms < now_unix_ms
-                })
-                .map(|(k, _)| k.clone())
-                .collect();
+            let mut seen_keys = HashSet::with_capacity(recent_activity.len());
+            let mut target_keys: Vec<SandboxKey> = Vec::with_capacity(recent_activity.len());
+            for sb_id in recent_activity {
+                if let Some(key) = id_g.get(sb_id.as_str())
+                    && seen_keys.insert(key.clone())
+                    && sb_g.get(key).is_some_and(|entry| {
+                        entry.item.observed == SandboxStateWire::Running
+                            && entry.item.assigned_node.as_deref() == Some(node.0.as_str())
+                            && entry.item.last_activity_unix_ms < now_unix_ms
+                    })
+                {
+                    target_keys.push(key.clone());
+                }
+            }
             for key in target_keys {
                 let res = sb_g.compute(key.clone(), |entry| match entry {
                     Some((_, current))
@@ -5998,11 +6002,12 @@ impl LsmStore {
     /// Looks up a persisted sandbox by globally unique `sandbox_id` for ingress routing.
     #[must_use]
     pub fn find_sandbox_by_id(&self, sandbox_id: &str) -> Option<PersistedSandbox> {
-        let guard = self.inner.sandboxes.pin();
-        guard
-            .iter()
-            .find(|(_, entry)| entry.item.sandbox == sandbox_id)
-            .map(|(_, entry)| entry.item.clone())
+        let key = self.inner.sandbox_ids.pin().get(sandbox_id)?.clone();
+        self.inner
+            .sandboxes
+            .pin()
+            .get(&key)
+            .map(|entry| entry.item.clone())
     }
 
     /// Lock-free `reconcile_autopause`.

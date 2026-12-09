@@ -1,7 +1,9 @@
 //! Pure Sans-I/O Tenant-Isolated VFS Read Cache Auth & Bounded LRU Eviction FSM
 //! (`mabox-vfs/src/cache.rs`, `INV-SEC1`).
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cmp::Ordering as CmpOrdering;
+use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
 
 use crate::fsm::{PureStateMachine, StepOutcome};
 
@@ -91,6 +93,267 @@ impl TenantScopeAuthTable {
     }
 }
 
+#[derive(Clone, Debug)]
+struct LruNode<K> {
+    key: K,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Slab-backed intrusive doubly-linked LRU queue with an index map for
+/// `O(log N)` lookup + `O(1)` in-place unlink/relink (zero `O(N)` scans or
+/// shifts, zero `unsafe`).
+///
+/// Equality, ordering, and hashing are defined strictly over the canonical LRU
+/// sequence from oldest (`front`) to newest (`back`) so exhaustive BFS model
+/// checkers (`bfs_verify`) explore the exact same finite state space regardless
+/// of internal slab slot allocation history.
+#[derive(Clone, Debug)]
+pub struct IndexedLruQueue<K: Ord> {
+    nodes: Vec<Option<LruNode<K>>>,
+    free_slots: Vec<usize>,
+    positions: BTreeMap<K, usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    len: usize,
+}
+
+/// Forward iterator from oldest (LRU front) to newest (MRU back) over an
+/// [`IndexedLruQueue`].
+pub struct IndexedLruIter<'a, K: Ord> {
+    nodes: &'a [Option<LruNode<K>>],
+    current: Option<usize>,
+    remaining: usize,
+}
+
+impl<'a, K: Ord> Iterator for IndexedLruIter<'a, K> {
+    type Item = &'a K;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let idx = self.current?;
+        let node = self.nodes.get(idx)?.as_ref()?;
+        self.current = node.next;
+        self.remaining -= 1;
+        Some(&node.key)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl<K: Ord> ExactSizeIterator for IndexedLruIter<'_, K> {}
+
+impl<K: Ord> Default for IndexedLruQueue<K> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K: Ord> IndexedLruQueue<K> {
+    /// Creates an empty LRU queue.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            nodes: Vec::new(),
+            free_slots: Vec::new(),
+            positions: BTreeMap::new(),
+            head: None,
+            tail: None,
+            len: 0,
+        }
+    }
+
+    /// Number of entries currently in the queue.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` iff the queue contains zero entries.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Returns the oldest (LRU) key without removing it.
+    #[must_use]
+    pub fn front(&self) -> Option<&K> {
+        let idx = self.head?;
+        self.nodes.get(idx)?.as_ref().map(|node| &node.key)
+    }
+
+    /// Returns the newest (MRU) key without removing it.
+    #[must_use]
+    pub fn back(&self) -> Option<&K> {
+        let idx = self.tail?;
+        self.nodes.get(idx)?.as_ref().map(|node| &node.key)
+    }
+
+    /// Iterates keys from oldest (LRU front) to newest (MRU back).
+    #[must_use]
+    pub fn iter(&self) -> IndexedLruIter<'_, K> {
+        IndexedLruIter {
+            nodes: &self.nodes,
+            current: self.head,
+            remaining: self.len,
+        }
+    }
+
+    fn unlink_slot(&mut self, idx: usize) -> Option<K> {
+        let node = self.nodes.get_mut(idx)?.take()?;
+        if let Some(prev_idx) = node.prev {
+            if let Some(prev) = self.nodes[prev_idx].as_mut() {
+                prev.next = node.next;
+            }
+        } else {
+            self.head = node.next;
+        }
+        if let Some(next_idx) = node.next {
+            if let Some(next) = self.nodes[next_idx].as_mut() {
+                next.prev = node.prev;
+            }
+        } else {
+            self.tail = node.prev;
+        }
+        self.len = self.len.saturating_sub(1);
+        self.free_slots.push(idx);
+        Some(node.key)
+    }
+
+    fn alloc_tail_slot(&mut self, key: K) -> usize {
+        let idx = if let Some(slot) = self.free_slots.pop() {
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(None);
+            slot
+        };
+        let prev = self.tail;
+        self.nodes[idx] = Some(LruNode {
+            key,
+            prev,
+            next: None,
+        });
+        if let Some(prev_idx) = prev {
+            if let Some(prev_node) = self.nodes[prev_idx].as_mut() {
+                prev_node.next = Some(idx);
+            }
+        } else {
+            self.head = Some(idx);
+        }
+        self.tail = Some(idx);
+        self.len = self.len.saturating_add(1);
+        idx
+    }
+
+    /// Appends `key` to the MRU tail in `O(log N)` index + `O(1)` list time.
+    pub fn push_back(&mut self, key: K)
+    where
+        K: Clone,
+    {
+        let idx = self.alloc_tail_slot(key.clone());
+        self.positions.insert(key, idx);
+    }
+
+    /// Removes and returns the oldest (LRU front) key in `O(log N)` index + `O(1)` list time.
+    pub fn pop_front(&mut self) -> Option<K> {
+        let head_idx = self.head?;
+        let key = self.unlink_slot(head_idx)?;
+        if self.positions.get(&key).copied() == Some(head_idx) {
+            self.positions.remove(&key);
+        }
+        Some(key)
+    }
+
+    /// Promotes an existing `key` to the MRU tail in-place without reallocating
+    /// or cloning `key`. Returns `true` iff `key` was present in the queue.
+    pub fn move_to_back(&mut self, key: &K) -> bool {
+        let Some(&idx) = self.positions.get(key) else {
+            return false;
+        };
+        if self.tail == Some(idx) {
+            return true;
+        }
+        let Some((prev, next)) = self
+            .nodes
+            .get(idx)
+            .and_then(Option::as_ref)
+            .map(|n| (n.prev, n.next))
+        else {
+            self.positions.remove(key);
+            return false;
+        };
+        if let Some(prev_idx) = prev {
+            if let Some(prev_node) = self.nodes[prev_idx].as_mut() {
+                prev_node.next = next;
+            }
+        } else {
+            self.head = next;
+        }
+        if let Some(next_idx) = next {
+            if let Some(next_node) = self.nodes[next_idx].as_mut() {
+                next_node.prev = prev;
+            }
+        }
+        let old_tail = self.tail;
+        if let Some(tail_idx) = old_tail
+            && let Some(tail_node) = self.nodes[tail_idx].as_mut()
+        {
+            tail_node.next = Some(idx);
+        }
+        if let Some(node) = self.nodes[idx].as_mut() {
+            node.prev = old_tail;
+            node.next = None;
+        }
+        if self.head.is_none() {
+            self.head = Some(idx);
+        }
+        self.tail = Some(idx);
+        true
+    }
+
+    /// Removes `key` from the queue in `O(log N)` index + `O(1)` list time.
+    pub fn remove_key(&mut self, key: &K) -> bool {
+        let Some(idx) = self.positions.remove(key) else {
+            return false;
+        };
+        self.unlink_slot(idx).is_some()
+    }
+}
+
+impl<K: Ord + PartialEq> PartialEq for IndexedLruQueue<K> {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len && self.iter().eq(other.iter())
+    }
+}
+
+impl<K: Ord + Eq> Eq for IndexedLruQueue<K> {}
+
+impl<K: Ord> PartialOrd for IndexedLruQueue<K> {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<K: Ord> Ord for IndexedLruQueue<K> {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        self.iter().cmp(other.iter())
+    }
+}
+
+impl<K: Ord + Hash> Hash for IndexedLruQueue<K> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.len.hash(state);
+        for key in self.iter() {
+            key.hash(state);
+        }
+    }
+}
+
 /// Pure Sans-I/O bounded-capacity LRU chunk index embedded in
 /// `mabox-vfs/src/cache.rs`'s `TenantReadCache`.
 ///
@@ -101,7 +364,7 @@ impl TenantScopeAuthTable {
 pub struct TenantChunkLruState<K: Ord> {
     pub max_disk_bytes: u64,
     pub sizes: BTreeMap<K, u64>,
-    pub lru: VecDeque<K>,
+    pub lru: IndexedLruQueue<K>,
     pub total_disk_bytes: u64,
 }
 
@@ -112,7 +375,7 @@ impl<K: Ord + Clone> TenantChunkLruState<K> {
         Self {
             max_disk_bytes,
             sizes: BTreeMap::new(),
-            lru: VecDeque::new(),
+            lru: IndexedLruQueue::new(),
             total_disk_bytes: 0,
         }
     }
@@ -125,10 +388,9 @@ impl<K: Ord + Clone> TenantChunkLruState<K> {
             self.total_disk_bytes = self.total_disk_bytes.saturating_sub(prev_size);
         }
         self.total_disk_bytes = self.total_disk_bytes.saturating_add(size_bytes);
-        if let Some(pos) = self.lru.iter().position(|k| k == &key) {
-            self.lru.remove(pos);
+        if !self.lru.move_to_back(&key) {
+            self.lru.push_back(key);
         }
-        self.lru.push_back(key);
 
         let mut evicted = Vec::new();
         while self.total_disk_bytes > self.max_disk_bytes && self.sizes.len() > 1 {
@@ -148,10 +410,9 @@ impl<K: Ord + Clone> TenantChunkLruState<K> {
         if !self.sizes.contains_key(key) {
             return false;
         }
-        if let Some(pos) = self.lru.iter().position(|k| k == key) {
-            self.lru.remove(pos);
+        if !self.lru.move_to_back(key) {
+            self.lru.push_back(key.clone());
         }
-        self.lru.push_back(key.clone());
         true
     }
 
@@ -160,9 +421,7 @@ impl<K: Ord + Clone> TenantChunkLruState<K> {
     pub fn remove(&mut self, key: &K) -> Option<u64> {
         let removed_size = self.sizes.remove(key)?;
         self.total_disk_bytes = self.total_disk_bytes.saturating_sub(removed_size);
-        if let Some(pos) = self.lru.iter().position(|k| k == key) {
-            self.lru.remove(pos);
-        }
+        let _ = self.lru.remove_key(key);
         Some(removed_size)
     }
 

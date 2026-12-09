@@ -1,13 +1,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mabox_control::{
-    CheckpointRef, ControlPlane, ControlStore, CreateRequest, ExecRequest, IdempotencyKey,
-    MemoryStore, NodeEvent, NodeExecResult, NodeId, SandboxKey, SandboxPolicy, SandboxStateWire,
-    SqliteDurability, SqliteStore,
+    CheckpointRef, ControlPlane, ControlRepository, ControlStore, CreateRequest, ExecRequest,
+    IdempotencyKey, MemoryStore, NodeEvent, NodeExecResult, NodeHeartbeatMetrics, NodeId,
+    SandboxKey, SandboxPolicy, SandboxStateWire, SqliteDurability, SqliteStore,
 };
 use mabox_core::{SandboxId, SandboxSpec};
 
@@ -261,5 +262,165 @@ fn sqlite_store_parallel_8_thread_group_commit_has_zero_busy_errors() {
     let reopened = SqliteStore::open(&db_path).expect("reopen after parallel writes");
     assert_eq!(reopened.active_sandbox_count("acme"), 200);
     drop(reopened);
+    cleanup_db(&db_path);
+}
+
+#[test]
+fn lsm_store_o1_sandbox_id_lookup_and_heartbeat_recent_activity() {
+    let db_path = temp_db_path("o1-sandbox-id");
+    let store = SqliteStore::open(&db_path).expect("open sqlite");
+    let node = NodeId::new("node-o1").expect("node");
+    store.heartbeat(&node, 64, 131_072, 1_000).expect("hb");
+
+    let policy = SandboxPolicy::default();
+    let spec = sample_spec();
+    let mut running_keys = Vec::new();
+    for idx in 0..500_usize {
+        let name = format!("sb-idx-{idx}");
+        let key = SandboxKey::new("acme", SandboxId::new(name.clone()).expect("id")).expect("key");
+        let op = store
+            .create_with_policy(
+                &CreateRequest {
+                    key: key.clone(),
+                    spec: spec.clone(),
+                    idempotency_key: IdempotencyKey::new(format!("idem-{idx}")).expect("idem"),
+                    now_unix_ms: 2_000 + idx as u64,
+                },
+                &policy,
+            )
+            .expect("create");
+        if idx < 4 {
+            let cmd = store
+                .assign_node(
+                    &key,
+                    &node,
+                    op.sandbox.revision,
+                    &IdempotencyKey::new(format!("assign-{idx}")).expect("idem"),
+                )
+                .expect("assign");
+            store
+                .apply_node_event(
+                    &key,
+                    &NodeEvent {
+                        operation_id: cmd.operation_id,
+                        sandbox: name,
+                        generation: cmd.generation,
+                        fence_token: cmd.fence_token,
+                        observed: SandboxStateWire::Running,
+                        checkpoint: None,
+                        error: None,
+                        attestation: None,
+                    },
+                )
+                .expect("running");
+            running_keys.push(key);
+        }
+    }
+
+    // Verify O(1) `find_sandbox_by_id` across all 500 sandboxes.
+    let lookup_started = Instant::now();
+    for idx in 0..500_usize {
+        let id = format!("sb-idx-{idx}");
+        let found = store
+            .find_sandbox_by_id(&id)
+            .expect("sandbox must be found via sandbox_ids index");
+        assert_eq!(found.sandbox, id);
+    }
+    assert!(store.find_sandbox_by_id("sb-absent").is_none());
+    let lookup_us = lookup_started.elapsed().as_micros();
+
+    // Verify O(|recent_activity|) heartbeat updates ONLY the 2 touched running sandboxes.
+    let touched = vec![
+        "sb-idx-0".to_owned(),
+        "sb-idx-2".to_owned(),
+        "sb-idx-999".to_owned(),
+    ];
+    store
+        .heartbeat_with_metrics(
+            &node,
+            NodeHeartbeatMetrics {
+                capacity_cpu: 64,
+                capacity_memory_mib: 131_072,
+                recent_activity_sandboxes: touched,
+                ..NodeHeartbeatMetrics::default()
+            },
+            9_999,
+        )
+        .expect("heartbeat with recent activity");
+
+    assert_eq!(
+        store
+            .find_sandbox_by_id("sb-idx-0")
+            .unwrap()
+            .last_activity_unix_ms,
+        9_999
+    );
+    assert_eq!(
+        store
+            .find_sandbox_by_id("sb-idx-1")
+            .unwrap()
+            .last_activity_unix_ms,
+        2_001
+    );
+    assert_eq!(
+        store
+            .find_sandbox_by_id("sb-idx-2")
+            .unwrap()
+            .last_activity_unix_ms,
+        9_999
+    );
+    eprintln!("[wave1-bench] LsmStore 500x find_sandbox_by_id (O(1) index): {lookup_us} us");
+
+    drop(store);
+    cleanup_db(&db_path);
+}
+
+#[test]
+fn sqlite_buffered_repository_writes_do_not_starve_tokio_workers() {
+    let db_path = temp_db_path("async-no-starve");
+    let store = Arc::new(SqliteStore::open(&db_path).expect("open default buffered sqlite"));
+    assert_eq!(store.durability(), SqliteDurability::Buffered);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("build 2-worker tokio runtime");
+
+    rt.block_on(async {
+        let probe_started = Instant::now();
+        let probe = tokio::spawn(async move {
+            for _ in 0..10 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            probe_started.elapsed()
+        });
+
+        let mut writers = Vec::with_capacity(64);
+        for i in 0..64_u64 {
+            let repo = Arc::clone(&store);
+            writers.push(tokio::spawn(async move {
+                let node = NodeId::new(format!("async-node-{}", i % 8)).expect("node");
+                ControlRepository::heartbeat(repo.as_ref(), &node, 16, 32_768, 5_000 + i)
+                    .await
+                    .expect("async buffered sqlite heartbeat");
+            }));
+        }
+
+        for h in writers {
+            h.await.expect("writer task join");
+        }
+        let probe_elapsed = probe.await.expect("probe join");
+        eprintln!(
+            "[wave1-bench] 64 concurrent SqliteDurability::Buffered writes on 2-worker Tokio: timer probe elapsed {:.2} ms",
+            probe_elapsed.as_secs_f64() * 1000.0
+        );
+        assert!(
+            probe_elapsed < Duration::from_secs(2),
+            "async timer probe must not be starved by buffered sqlite writes, took {probe_elapsed:?}"
+        );
+    });
+
+    drop(store);
     cleanup_db(&db_path);
 }

@@ -5375,7 +5375,8 @@ impl ControlServer {
                     | DataRpcResultPayload::MountInvalidate(_)
                     | DataRpcResultPayload::MountAttach { .. }
                     | DataRpcResultPayload::MountDetach { .. }
-                    | DataRpcResultPayload::EgressProxyUpdated { .. },
+                    | DataRpcResultPayload::EgressProxyUpdated { .. }
+                    | DataRpcResultPayload::DistilledIsolate(_),
                 )) => {
                     return HttpResponse::error(
                         502,
@@ -6938,6 +6939,16 @@ impl ControlServer {
         {
             return self
                 .handle_live_disk_snapshot_rest_async(sandbox_id, query, body, &principal)
+                .await;
+        }
+        if method == "POST"
+            && let Some(rest) = route_path.strip_prefix("/v1/sandboxes/")
+            && let Some(sandbox_id) = rest.strip_suffix("/promote")
+            && !sandbox_id.is_empty()
+            && !sandbox_id.contains('/')
+        {
+            return self
+                .handle_promote_sandbox_async(sandbox_id, query, body, &principal)
                 .await;
         }
         if let Some(rest) = route_path.strip_prefix("/v1/sandboxes/")
@@ -9179,6 +9190,841 @@ impl ControlServer {
         {
             Ok(updated) => HttpResponse::json(200, &updated),
             Err(err) => error_response(err),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn handle_promote_sandbox_async(
+        &self,
+        sandbox_id: &str,
+        query: Option<&str>,
+        body: &[u8],
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        #[derive(Deserialize)]
+        struct PromoteSandboxHttpBody {
+            #[serde(default)]
+            tenant: Option<String>,
+            service_id: String,
+            #[serde(default)]
+            mode: crate::PromoteMode,
+            #[serde(default)]
+            revision_id: Option<String>,
+            #[serde(default)]
+            canary_percent: Option<u8>,
+            #[serde(default)]
+            manifest_path: Option<String>,
+            #[serde(default)]
+            workdir: Option<String>,
+            #[serde(default = "default_promote_port")]
+            port: u16,
+            #[serde(default)]
+            domains: Vec<String>,
+            #[serde(default)]
+            pool: Option<String>,
+            #[serde(default)]
+            auth_mode: crate::ServiceAuthMode,
+            #[serde(default)]
+            min_isolation: Option<crate::IsolationClass>,
+            #[serde(default)]
+            policy: Option<SandboxPolicy>,
+            #[serde(default)]
+            scaling: Option<crate::ServiceScalingPolicy>,
+            #[serde(default)]
+            health_check: Option<crate::ServiceHealthCheck>,
+            #[serde(default)]
+            checkpoint_id: Option<String>,
+            #[serde(default)]
+            smoke_timeout_ms: Option<u64>,
+            #[serde(default)]
+            require_live_smoke: bool,
+            #[serde(default)]
+            wait_ms: Option<u64>,
+        }
+        const fn default_promote_port() -> u16 {
+            crate::DEFAULT_SERVICE_PORT
+        }
+        #[derive(Serialize)]
+        struct PromoteSandboxResponse {
+            mode: crate::PromoteMode,
+            tenant: String,
+            sandbox_id: String,
+            template_id: String,
+            service: crate::ServiceRecord,
+            revision: crate::ServiceRevision,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            distill: Option<crate::DistilledIsolateArtifact>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            checkpoint: Option<crate::GoldenSnapshotRef>,
+        }
+
+        let req: PromoteSandboxHttpBody = match serde_json::from_slice(body) {
+            Ok(val) => val,
+            Err(error) => {
+                return HttpResponse::error(400, format!("invalid promote payload: {error}"));
+            }
+        };
+        let requested_tenant = req
+            .tenant
+            .clone()
+            .or_else(|| parse_query_string(query, "tenant"));
+        let tenant = match resolve_request_tenant(principal, requested_tenant.as_deref()) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        let caller_scope = match mabox_core::fsm::TenantScope::new(&tenant) {
+            Ok(scope) => scope,
+            Err(err) => return HttpResponse::error(400, err.to_string()),
+        };
+        if let Err(err) = crate::validate_service_id(&req.service_id) {
+            return error_response(err);
+        }
+        if req.port == 0 {
+            return HttpResponse::error(400, "promote port must be > 0");
+        }
+        if let Some(pct) = req.canary_percent
+            && pct > 100
+        {
+            return HttpResponse::error(400, format!("canary_percent must be 0..=100, got {pct}"));
+        }
+
+        // Strict tenant ownership enforcement via `TenantScoped<PersistedSandbox>`:
+        // tenant A can never promote tenant B's sandbox.
+        let sandbox = match self.repo.find_sandbox_by_id(sandbox_id).await {
+            Ok(Some(sb)) => {
+                let owner_scope = match mabox_core::fsm::TenantScope::new(&sb.tenant) {
+                    Ok(s) => s,
+                    Err(err) => return HttpResponse::error(500, err.to_string()),
+                };
+                match mabox_core::fsm::TenantScoped::new(owner_scope, sb).into_inner(&caller_scope)
+                {
+                    Ok(owned) => owned,
+                    Err(_) => {
+                        return HttpResponse::error(
+                            403,
+                            format!(
+                                "cross-tenant access denied: tenant {tenant:?} does not own sandbox {sandbox_id:?}"
+                            ),
+                        );
+                    }
+                }
+            }
+            Ok(None) => return HttpResponse::error(404, "sandbox not found"),
+            Err(err) => return error_response(ControlError::Store(err)),
+        };
+
+        let now = unix_now_ms();
+        let existing_service = self.runtime.services.get_service(&tenant, &req.service_id);
+        let existing_rev_count = self
+            .runtime
+            .services
+            .list_revisions(&tenant, &req.service_id)
+            .len();
+        let revision_id = match req.revision_id.as_deref().map(str::trim) {
+            Some(id) if !id.is_empty() => id.to_owned(),
+            _ => format!("rev-{}-{now}", existing_rev_count.saturating_add(1)),
+        };
+        if let Err(err) = crate::validate_revision_id(&revision_id) {
+            return error_response(err);
+        }
+
+        // Fail-closed pre-flight check on canary split BEFORE triggering any
+        // worker distillation or checkpoint seal so invalid splits do zero work.
+        let existing_traffic_pairs: Vec<(String, u8)> =
+            existing_service.as_ref().map_or_default(|svc| {
+                svc.traffic
+                    .iter()
+                    .map(|t| (t.revision_id.clone(), t.weight))
+                    .collect()
+            });
+        if let Err(err) = crate::compute_promote_traffic_split(
+            &existing_traffic_pairs,
+            &revision_id,
+            req.canary_percent,
+        ) {
+            return HttpResponse::error(400, err.to_string());
+        }
+
+        let target_pool = req
+            .pool
+            .as_deref()
+            .map(crate::normalize_pool_id)
+            .map(str::to_owned)
+            .or_else(|| existing_service.as_ref().map(|svc| svc.pool.clone()))
+            .unwrap_or_else(|| sandbox.policy.pool.clone());
+        let replace_domains = !req.domains.is_empty();
+        let mut domains = req.domains;
+        if domains.is_empty() && existing_service.is_none() {
+            let base = self.config.preview_domain.trim().trim_start_matches('.');
+            let suffix = if base.is_empty() { "mabox.local" } else { base };
+            domains.push(format!("{}.{}.{}", req.service_id, tenant, suffix));
+        }
+        if !domains.is_empty()
+            && let Err(err) =
+                self.runtime
+                    .services
+                    .validate_domains_available(&tenant, &req.service_id, &domains)
+        {
+            return error_response(err);
+        }
+
+        let raw_template_id = format!("promote-{}-{}", req.service_id, revision_id);
+        let template_id = if raw_template_id.len() <= 128 {
+            raw_template_id
+        } else {
+            raw_template_id[..128].to_owned()
+        };
+        if let Err(err) = crate::validate_template_id(&template_id) {
+            return error_response(err);
+        }
+
+        let wait_ms = req
+            .wait_ms
+            .or_else(|| parse_wait_ms_opt(query))
+            .unwrap_or(DEFAULT_DATA_RPC_TIMEOUT_MS)
+            .clamp(1_000, 120_000);
+
+        match req.mode {
+            crate::PromoteMode::Isolate => {
+                if !matches!(
+                    sandbox.observed,
+                    SandboxStateWire::Running | SandboxStateWire::Dormant
+                ) {
+                    return HttpResponse::error(
+                        409,
+                        format!(
+                            "sandbox {sandbox_id} must be Running or Dormant for mode=\"isolate\" promotion (observed={:?})",
+                            sandbox.observed
+                        ),
+                    );
+                }
+                let Some(node_id) = sandbox.assigned_node.clone() else {
+                    return HttpResponse::error(
+                        409,
+                        format!("sandbox {sandbox_id} has no assigned worker node"),
+                    );
+                };
+
+                let manifest_path = match req.manifest_path.as_deref() {
+                    Some(raw) => match crate::validate_manifest_path(raw) {
+                        Ok(norm) => norm,
+                        Err(err) => return HttpResponse::error(400, err.to_string()),
+                    },
+                    None => crate::DEFAULT_OUTPUT_MANIFEST_PATH.to_owned(),
+                };
+                let workdir = req
+                    .workdir
+                    .or_else(|| sandbox.policy.template_workdir.clone())
+                    .unwrap_or_else(|| "/workspace".to_owned());
+                if !workdir.starts_with('/')
+                    || workdir.as_bytes().contains(&0)
+                    || workdir.split('/').any(|s| s == "..")
+                {
+                    return HttpResponse::error(
+                        400,
+                        format!("workdir must be a clean absolute path without '..': {workdir:?}"),
+                    );
+                }
+                let smoke_timeout_ms = req
+                    .smoke_timeout_ms
+                    .unwrap_or(crate::DEFAULT_SMOKE_CHECK_TIMEOUT_MS)
+                    .clamp(
+                        crate::MIN_SMOKE_CHECK_TIMEOUT_MS,
+                        crate::MAX_SMOKE_CHECK_TIMEOUT_MS,
+                    );
+
+                let pending = self.runtime.data_rpcs.enqueue(
+                    &node_id,
+                    tenant.clone(),
+                    sandbox_id.to_owned(),
+                    SandboxDataRpcKind::DistillIsolate {
+                        workdir,
+                        manifest_path,
+                        smoke_timeout_ms,
+                        require_live_smoke: req.require_live_smoke,
+                        max_bundle_bytes: crate::DEFAULT_MAX_DISTILL_BUNDLE_BYTES,
+                        max_assets_bytes: crate::DEFAULT_MAX_DISTILL_ASSETS_BYTES,
+                        fence_token: sandbox.fence_token,
+                    },
+                    None,
+                );
+                self.runtime.metrics.inc_data_rpc();
+                self.runtime.record_direct_activity(&node_id, sandbox_id);
+                self.runtime.notify_node_data_rpc(&node_id);
+
+                let distilled = match tokio::time::timeout(
+                    Duration::from_millis(wait_ms),
+                    pending.result_rx,
+                )
+                .await
+                {
+                    Ok(Ok(DataRpcResultPayload::DistilledIsolate(artifact))) => *artifact,
+                    Ok(Ok(DataRpcResultPayload::Error { status, message })) => {
+                        return HttpResponse::error(
+                            if status == 0 { 400 } else { status },
+                            message,
+                        );
+                    }
+                    Ok(Ok(_)) => {
+                        return HttpResponse::error(
+                            502,
+                            "unexpected payload returned by worker for DistillIsolate RPC",
+                        );
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        self.runtime.data_rpcs.cleanup(&pending.rpc_id);
+                        return HttpResponse::error(
+                            504,
+                            format!(
+                                "timed out waiting for worker {node_id} to distill sandbox {sandbox_id}"
+                            ),
+                        );
+                    }
+                };
+
+                // Re-validate manifest & smoke check result fail-closed on control plane.
+                if let Err(err) = distilled.manifest.validate() {
+                    return HttpResponse::error(400, err.to_string());
+                }
+                if !distilled.smoke_check.passed {
+                    return HttpResponse::error(
+                        422,
+                        format!(
+                            "in-sandbox smoke check failed: {}",
+                            distilled.smoke_check.detail
+                        ),
+                    );
+                }
+
+                // Target isolation: L0 Isolate by default, or hardened nested L3/L2
+                // isolate per ADR-014 §1.4 when `min_isolation` is specified.
+                let effective_min_class = req
+                    .min_isolation
+                    .or_else(|| req.policy.as_ref().map(|p| p.isolation.min_class))
+                    .unwrap_or(crate::IsolationClass::Isolate);
+
+                // Register immutable Ready L0 template pointing to the distilled CAS bundle.
+                let bundle_cas_ref = format!("cas://{}", distilled.bundle_cas_digest);
+                let mut artifacts_by_format = BTreeMap::new();
+                artifacts_by_format.insert(
+                    distilled.manifest.runtime.artifact_format_key().to_owned(),
+                    distilled.bundle_cas_digest.clone(),
+                );
+                if let Some(assets_digest) = &distilled.assets_cas_digest {
+                    artifacts_by_format.insert("assets".to_owned(), assets_digest.clone());
+                }
+                let template_record = TemplateRecord {
+                    tenant: tenant.clone(),
+                    template_id: template_id.clone(),
+                    alias: None,
+                    version: 1,
+                    status: TemplateStatus::Ready,
+                    base_template_id: None,
+                    spec: TemplateSpec {
+                        base_image: bundle_cas_ref.clone(),
+                        base_template_id: None,
+                        isolation_class: Some(effective_min_class),
+                        steps: Vec::new(),
+                        vcpu_count: 1,
+                        memory_mib: 128,
+                        disk_size_mib: None,
+                        arch: match std::env::consts::ARCH {
+                            "aarch64" => "arm64".to_owned(),
+                            _ => "amd64".to_owned(),
+                        },
+                        pool: target_pool.clone(),
+                        build_network_allowed_hosts: Vec::new(),
+                        registry_auth_ref: None,
+                        bake_snapshot: false,
+                        profile: None,
+                        harness: None,
+                        auto_prewarm: false,
+                        prewarm_replicas: None,
+                        gpu_count: 0,
+                    },
+                    resolved_oci_digest: Some(format!("sha256:{}", distilled.bundle_cas_digest)),
+                    rootfs_digest: Some(distilled.bundle_cas_digest.clone()),
+                    erofs_digest: None,
+                    erofs_chunk_index_digest: None,
+                    canonical_rootfs_digest: Some(distilled.bundle_cas_digest.clone()),
+                    artifacts_by_format,
+                    golden_snapshot: None,
+                    golden_snapshots_by_compat: BTreeMap::new(),
+                    golden_vcpu_count: None,
+                    golden_memory_mib: None,
+                    golden_tap_enabled: None,
+                    golden_gpu_compat: None,
+                    init_path: None,
+                    oci_metadata: crate::TemplateOciMetadata::default(),
+                    cache_key: None,
+                    assigned_builder_node: None,
+                    build_logs: vec![format!(
+                        "distilled {} ({} bytes, {} file(s)) from sandbox {sandbox_id}",
+                        distilled.manifest.runtime.as_str(),
+                        distilled.bundle_bytes,
+                        distilled.bundle_file_count,
+                    )],
+                    error: None,
+                    created_unix_ms: now,
+                    updated_unix_ms: now,
+                };
+                if let Err(err) = self.repo.upsert_template(&template_record).await {
+                    return error_response(err);
+                }
+
+                let required_caps = if effective_min_class == crate::IsolationClass::Isolate {
+                    vec![
+                        crate::RuntimeCapability::InvokeHttp,
+                        crate::RuntimeCapability::SubCoreCpu,
+                    ]
+                } else {
+                    vec![crate::RuntimeCapability::InvokeHttp]
+                };
+                let target_isolation = crate::IsolationRequirement {
+                    min_class: effective_min_class,
+                    max_class: req.policy.as_ref().and_then(|p| p.isolation.max_class),
+                    upgrade_policy: req
+                        .policy
+                        .as_ref()
+                        .map_or(crate::IsolationUpgradePolicy::AutoUpgrade, |p| {
+                            p.isolation.upgrade_policy
+                        }),
+                    required_capabilities: required_caps,
+                };
+
+                let mut prod_policy = req.policy.unwrap_or_default();
+                prod_policy.harness = None;
+                prod_policy.resolved_harness = None;
+                prod_policy
+                    .mounts
+                    .retain(|m| m.kind != crate::MountKind::Shadow);
+                prod_policy.ephemeral = false;
+                prod_policy.lazy_compute = false;
+                prod_policy.autopause.enabled = false;
+                prod_policy.pool.clone_from(&target_pool);
+                prod_policy.template = Some(template_id.clone());
+                prod_policy.isolation = target_isolation.clone();
+                if effective_min_class == crate::IsolationClass::Isolate
+                    && prod_policy.cpu_millicores.is_none()
+                {
+                    prod_policy.cpu_millicores = Some(250);
+                }
+                prod_policy.labels.insert(
+                    "mabox.promoted_from_sandbox".to_owned(),
+                    sandbox_id.to_owned(),
+                );
+                prod_policy
+                    .labels
+                    .insert("mabox.promote_mode".to_owned(), "isolate".to_owned());
+                prod_policy.labels.insert(
+                    "mabox.isolate_runtime".to_owned(),
+                    distilled.manifest.runtime.as_str().to_owned(),
+                );
+                prod_policy.labels.insert(
+                    "mabox.isolate_entry".to_owned(),
+                    distilled.manifest.entry.clone(),
+                );
+                prod_policy.labels.insert(
+                    "mabox.isolate_bundle_format".to_owned(),
+                    if distilled.bundle_is_tar {
+                        "tar".to_owned()
+                    } else {
+                        "single_file".to_owned()
+                    },
+                );
+                if effective_min_class > crate::IsolationClass::Isolate {
+                    prod_policy
+                        .labels
+                        .insert("mabox.isolate_nested".to_owned(), "true".to_owned());
+                }
+                if let Some(compat_date) = &distilled.manifest.compat_date {
+                    prod_policy
+                        .labels
+                        .insert("mabox.isolate_compat_date".to_owned(), compat_date.clone());
+                }
+                if let Some(assets_digest) = &distilled.assets_cas_digest {
+                    prod_policy.labels.insert(
+                        "mabox.assets_cas_ref".to_owned(),
+                        format!("cas://{assets_digest}"),
+                    );
+                }
+                if !distilled.manifest.routes.is_empty()
+                    && let Ok(routes_json) = serde_json::to_string(&distilled.manifest.routes)
+                {
+                    prod_policy
+                        .labels
+                        .insert("mabox.output_routes_json".to_owned(), routes_json);
+                }
+
+                let mut rev = crate::ServiceRevision {
+                    tenant: tenant.clone(),
+                    service_id: req.service_id.clone(),
+                    revision_id,
+                    template_id: template_id.clone(),
+                    port: req.port,
+                    spec: crate::PersistedSpec {
+                        image_ref: bundle_cas_ref,
+                        vcpu_count: 1,
+                        memory_mib: 128,
+                        hard_ttl_ms: None,
+                        lease_ttl_ms: None,
+                        renewal_window_ms: 10_000,
+                    },
+                    policy: prod_policy,
+                    scaling: req.scaling.unwrap_or_default(),
+                    health_check: req
+                        .health_check
+                        .unwrap_or(crate::ServiceHealthCheck::Tcp { port: req.port }),
+                    connection_parking: crate::ConnectionParkingConfig::default(),
+                    status: crate::ServiceRevisionStatus::Active,
+                    created_unix_ms: now,
+                };
+                if let Err(err) =
+                    self.validate_and_apply_service_revision_defaults(&mut rev, &target_pool)
+                {
+                    return error_response(err);
+                }
+
+                let svc_defaults = crate::ServiceRecord {
+                    tenant: tenant.clone(),
+                    service_id: req.service_id,
+                    pool: target_pool,
+                    domains,
+                    traffic: Vec::new(),
+                    auth_mode: req.auth_mode,
+                    default_isolation: target_isolation,
+                    private_network_id: None,
+                    default_anti_affinity: None,
+                    route_version: 1,
+                    created_unix_ms: now,
+                    updated_unix_ms: now,
+                };
+                match self.runtime.services.promote_revision_with_traffic(
+                    &caller_scope,
+                    svc_defaults,
+                    rev,
+                    req.canary_percent,
+                    replace_domains,
+                    now,
+                ) {
+                    Ok((service, revision)) => HttpResponse::json(
+                        200,
+                        PromoteSandboxResponse {
+                            mode: crate::PromoteMode::Isolate,
+                            tenant,
+                            sandbox_id: sandbox_id.to_owned(),
+                            template_id,
+                            service,
+                            revision,
+                            distill: Some(distilled),
+                            checkpoint: None,
+                        },
+                    ),
+                    Err(err) => error_response(err),
+                }
+            }
+            crate::PromoteMode::Service => {
+                if !matches!(
+                    sandbox.observed,
+                    SandboxStateWire::Running | SandboxStateWire::Paused
+                ) {
+                    return HttpResponse::error(
+                        409,
+                        format!(
+                            "sandbox {sandbox_id} must be Running or Paused for mode=\"service\" promotion (observed={:?})",
+                            sandbox.observed
+                        ),
+                    );
+                }
+
+                // Sanitize dev harness/Shadow mounts & swap to production policy
+                // while strictly forbidding silent IsolationClass downgrades.
+                let mut prod_policy = match crate::sanitize_policy_for_service_promotion(
+                    &sandbox.policy,
+                    req.policy.as_ref(),
+                ) {
+                    Ok(p) => p,
+                    Err(err) => return error_response(err),
+                };
+                if let Some(requested_min) = req.min_isolation {
+                    if requested_min < sandbox.policy.isolation.min_class {
+                        return HttpResponse::error(
+                            400,
+                            format!(
+                                "cannot silently downgrade isolation class from {:?} to {requested_min:?} in mode=\"service\"",
+                                sandbox.policy.isolation.min_class
+                            ),
+                        );
+                    }
+                    prod_policy.isolation.min_class = requested_min;
+                }
+
+                let checkpoint_id = match req.checkpoint_id.as_deref().map(str::trim) {
+                    Some(id) if !id.is_empty() => id.to_owned(),
+                    _ => {
+                        let raw = format!("promote-{revision_id}");
+                        if raw.len() <= 64 {
+                            raw
+                        } else {
+                            raw[..64].to_owned()
+                        }
+                    }
+                };
+                if let Err(err) = validate_checkpoint_id(&checkpoint_id) {
+                    return error_response(err);
+                }
+
+                // Reuse an existing Ready checkpoint O(1) when already sealed on
+                // this sandbox for this tenant; otherwise seal a clean production
+                // checkpoint now (`LiveDiskSnapshot` when Running, `Snapshot` when Paused).
+                let existing_ready_cp = match self
+                    .repo
+                    .get_checkpoint(&tenant, sandbox_id, &checkpoint_id)
+                    .await
+                {
+                    Ok(Some(cp)) if cp.status == CheckpointStatus::Active => Some(cp),
+                    Ok(_) => None,
+                    Err(err) => return error_response(err),
+                };
+
+                if existing_ready_cp.is_none() {
+                    let key = match make_key(&tenant, sandbox_id) {
+                        Ok(k) => k,
+                        Err(err) => return error_response(err),
+                    };
+                    if let Err(resp) = check_storage_quota(
+                        self.repo.as_ref(),
+                        self.audit_store.as_ref(),
+                        &self.config,
+                        &tenant,
+                        0,
+                    )
+                    .await
+                    {
+                        return resp;
+                    }
+                    let idem_key = match IdempotencyKey::new(format!(
+                        "promote-seal-{sandbox_id}-{checkpoint_id}-{now}"
+                    )) {
+                        Ok(k) => k,
+                        Err(err) => return error_response(err),
+                    };
+                    let mut cp_meta = BTreeMap::new();
+                    cp_meta.insert("mabox.promote_mode".to_owned(), "service".to_owned());
+                    cp_meta.insert(
+                        "mabox.promoted_to_service".to_owned(),
+                        req.service_id.clone(),
+                    );
+                    cp_meta.insert("mabox.promoted_revision".to_owned(), revision_id.clone());
+
+                    let (op_kind, desired_state, cmd_kind) = match sandbox.observed {
+                        SandboxStateWire::Running => (
+                            OperationKind::LiveDiskSnapshot,
+                            DesiredState::Running,
+                            NodeCommandKind::LiveDiskSnapshot {
+                                checkpoint_id: checkpoint_id.clone(),
+                                metadata: cp_meta,
+                            },
+                        ),
+                        SandboxStateWire::Paused => (
+                            OperationKind::Snapshot,
+                            DesiredState::Paused,
+                            NodeCommandKind::Snapshot {
+                                checkpoint_id: checkpoint_id.clone(),
+                            },
+                        ),
+                        _ => unreachable!("checked above"),
+                    };
+
+                    let op = match self
+                        .repo
+                        .request_node_command(
+                            &key,
+                            sandbox.revision,
+                            &idem_key,
+                            op_kind,
+                            desired_state,
+                            &cmd_kind,
+                        )
+                        .await
+                    {
+                        Ok(op) => op,
+                        Err(err) => return error_response(err),
+                    };
+                    if let Some(node) = &op.sandbox.assigned_node {
+                        self.runtime.notify_node(node.as_str());
+                    }
+                    match self
+                        .wait_for_operation_async(&op.operation_id, wait_ms)
+                        .await
+                    {
+                        Ok(Some((done_op, _))) if done_op.phase == OperationPhase::Succeeded => {}
+                        Ok(Some((done_op, _))) if done_op.phase == OperationPhase::Failed => {
+                            return HttpResponse::error(
+                                502,
+                                done_op.error.unwrap_or_else(|| {
+                                    "production checkpoint seal failed on worker".to_owned()
+                                }),
+                            );
+                        }
+                        Ok(_) => {
+                            return HttpResponse::error(
+                                504,
+                                format!(
+                                    "timed out waiting for production checkpoint {checkpoint_id:?} seal on sandbox {sandbox_id}"
+                                ),
+                            );
+                        }
+                        Err(err) => return error_response(err),
+                    }
+                }
+
+                let golden_ref = crate::GoldenSnapshotRef::new(sandbox_id, &checkpoint_id);
+                let template_record = TemplateRecord {
+                    tenant: tenant.clone(),
+                    template_id: template_id.clone(),
+                    alias: None,
+                    version: 1,
+                    status: TemplateStatus::Ready,
+                    base_template_id: None,
+                    spec: TemplateSpec {
+                        base_image: sandbox.spec.image_ref.clone(),
+                        base_template_id: None,
+                        isolation_class: Some(prod_policy.isolation.min_class),
+                        steps: Vec::new(),
+                        vcpu_count: sandbox.spec.vcpu_count.max(1),
+                        memory_mib: sandbox.spec.memory_mib.max(128),
+                        disk_size_mib: prod_policy.disk_size_mib,
+                        arch: match std::env::consts::ARCH {
+                            "aarch64" => "arm64".to_owned(),
+                            _ => "amd64".to_owned(),
+                        },
+                        pool: target_pool.clone(),
+                        build_network_allowed_hosts: Vec::new(),
+                        registry_auth_ref: None,
+                        bake_snapshot: true,
+                        profile: prod_policy.profile.clone(),
+                        harness: None,
+                        auto_prewarm: false,
+                        prewarm_replicas: None,
+                        gpu_count: prod_policy.gpu_count,
+                    },
+                    resolved_oci_digest: None,
+                    rootfs_digest: None,
+                    erofs_digest: prod_policy.template_erofs_digest.clone(),
+                    erofs_chunk_index_digest: None,
+                    canonical_rootfs_digest: None,
+                    artifacts_by_format: BTreeMap::new(),
+                    golden_snapshot: Some(golden_ref.clone()),
+                    golden_snapshots_by_compat: BTreeMap::new(),
+                    golden_vcpu_count: Some(sandbox.spec.vcpu_count.max(1)),
+                    golden_memory_mib: Some(sandbox.spec.memory_mib.max(128)),
+                    golden_tap_enabled: Some(prod_policy.network.uses_tap_networking()),
+                    golden_gpu_compat: None,
+                    init_path: prod_policy.template_init_path.clone(),
+                    oci_metadata: crate::TemplateOciMetadata::default(),
+                    cache_key: None,
+                    assigned_builder_node: None,
+                    build_logs: vec![format!(
+                        "promoted checkpoint {checkpoint_id} from sandbox {sandbox_id} (isolation={:?})",
+                        prod_policy.isolation.min_class,
+                    )],
+                    error: None,
+                    created_unix_ms: now,
+                    updated_unix_ms: now,
+                };
+                if let Err(err) = self.repo.upsert_template(&template_record).await {
+                    return error_response(err);
+                }
+
+                prod_policy.pool.clone_from(&target_pool);
+                prod_policy.template = Some(template_id.clone());
+                prod_policy.template_snapshot = Some(golden_ref.clone());
+                prod_policy.labels.insert(
+                    "mabox.promoted_from_sandbox".to_owned(),
+                    sandbox_id.to_owned(),
+                );
+                prod_policy
+                    .labels
+                    .insert("mabox.promote_mode".to_owned(), "service".to_owned());
+                prod_policy.labels.insert(
+                    "mabox.promoted_checkpoint_id".to_owned(),
+                    checkpoint_id.clone(),
+                );
+
+                // Scale-to-Zero by default (`min_replicas = 0`).
+                let scaling = req.scaling.unwrap_or_else(|| crate::ServiceScalingPolicy {
+                    min_replicas: 0,
+                    ..crate::ServiceScalingPolicy::default()
+                });
+                let default_isolation = prod_policy.isolation.clone();
+                let mut rev = crate::ServiceRevision {
+                    tenant: tenant.clone(),
+                    service_id: req.service_id.clone(),
+                    revision_id,
+                    template_id: template_id.clone(),
+                    port: req.port,
+                    spec: crate::PersistedSpec {
+                        image_ref: sandbox.spec.image_ref.clone(),
+                        vcpu_count: sandbox.spec.vcpu_count.max(1),
+                        memory_mib: sandbox.spec.memory_mib.max(128),
+                        hard_ttl_ms: None,
+                        lease_ttl_ms: None,
+                        renewal_window_ms: 10_000,
+                    },
+                    policy: prod_policy,
+                    scaling,
+                    health_check: req
+                        .health_check
+                        .unwrap_or(crate::ServiceHealthCheck::Tcp { port: req.port }),
+                    connection_parking: crate::ConnectionParkingConfig::default(),
+                    status: crate::ServiceRevisionStatus::Active,
+                    created_unix_ms: now,
+                };
+                if let Err(err) =
+                    self.validate_and_apply_service_revision_defaults(&mut rev, &target_pool)
+                {
+                    return error_response(err);
+                }
+
+                let svc_defaults = crate::ServiceRecord {
+                    tenant: tenant.clone(),
+                    service_id: req.service_id,
+                    pool: target_pool,
+                    domains,
+                    traffic: Vec::new(),
+                    auth_mode: req.auth_mode,
+                    default_isolation,
+                    private_network_id: None,
+                    default_anti_affinity: None,
+                    route_version: 1,
+                    created_unix_ms: now,
+                    updated_unix_ms: now,
+                };
+                match self.runtime.services.promote_revision_with_traffic(
+                    &caller_scope,
+                    svc_defaults,
+                    rev,
+                    req.canary_percent,
+                    replace_domains,
+                    now,
+                ) {
+                    Ok((service, revision)) => HttpResponse::json(
+                        200,
+                        PromoteSandboxResponse {
+                            mode: crate::PromoteMode::Service,
+                            tenant,
+                            sandbox_id: sandbox_id.to_owned(),
+                            template_id,
+                            service,
+                            revision,
+                            distill: None,
+                            checkpoint: Some(golden_ref),
+                        },
+                    ),
+                    Err(err) => error_response(err),
+                }
+            }
         }
     }
 
@@ -26302,5 +27148,435 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn sandbox_promote_api_covers_isolate_distill_canary_service_mode_and_tenant_isolation() {
+        use crate::{
+            ControlStoreRepository, DataRpcResultPayload, DistilledIsolateArtifact,
+            NodeCommandKind, OutputManifest, OutputRuntime, PromoteRoute, PromoteRouteTarget,
+            SandboxDataRpcKind, SmokeCheckMode, SmokeCheckReport,
+        };
+        use serde_json::Value;
+        use std::time::Duration;
+
+        let repo = Arc::new(
+            ControlStoreRepository::spawn("memory", crate::MemoryStore::default()).expect("repo"),
+        );
+        let server = Arc::new(ControlServer::from_repository(repo).expect("server"));
+        let now = crate::unix_now_ms();
+        let hb = serde_json::to_vec(&serde_json::json!({
+            "op": "heartbeat",
+            "node_id": "node-promo-1",
+            "capacity_cpu": 8,
+            "capacity_memory_mib": 16384,
+            "now_unix_ms": now
+        }))
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/command", None, &hb)
+                .await
+                .status,
+            200
+        );
+
+        // Helper: create a sandbox on node-promo-1 and transition it to Running.
+        let create_running_sandbox = |srv: Arc<ControlServer>,
+                                      tenant: &'static str,
+                                      sb_id: &'static str,
+                                      iso: crate::IsolationClass,
+                                      with_dev_harness: bool| async move {
+            let mut policy = serde_json::json!({
+                "isolation": { "min_class": iso },
+                "mounts": [
+                    {
+                        "name": "dev-shadow",
+                        "kind": "shadow",
+                        "mount_path": "/workspace",
+                        "source": "/tmp/local-dev"
+                    }
+                ]
+            });
+            if with_dev_harness {
+                policy["harness"] = serde_json::json!(format!("cas://{}", "c".repeat(64)));
+            }
+            let create = serde_json::to_vec(&serde_json::json!({
+                "op": "create",
+                "tenant": tenant,
+                "sandbox": sb_id,
+                "idempotency_key": format!("create-{tenant}-{sb_id}"),
+                "now_unix_ms": crate::unix_now_ms(),
+                "spec": {
+                    "image_ref": "/rootfs.ext4",
+                    "vcpu_count": 2,
+                    "memory_mib": 512,
+                    "renewal_window_ms": 10000
+                },
+                "policy": policy,
+            }))
+            .unwrap();
+            let c_resp = srv
+                .dispatch_async("POST", "/v1/command", None, &create)
+                .await;
+            assert_eq!(
+                c_resp.status,
+                200,
+                "create {sb_id}: {}",
+                String::from_utf8_lossy(&c_resp.body)
+            );
+            let c_json: Value = serde_json::from_slice(&c_resp.body).unwrap();
+            let rev = c_json["sandbox"]["revision"].as_u64().unwrap();
+
+            let assign = serde_json::to_vec(&serde_json::json!({
+                "op": "assign",
+                "tenant": tenant,
+                "sandbox": sb_id,
+                "node_id": "node-promo-1",
+                "expected_revision": rev,
+                "idempotency_key": format!("assign-{tenant}-{sb_id}")
+            }))
+            .unwrap();
+            let a_resp = srv
+                .dispatch_async("POST", "/v1/command", None, &assign)
+                .await;
+            assert_eq!(a_resp.status, 200);
+            let a_json: Value = serde_json::from_slice(&a_resp.body).unwrap();
+            let ev = crate::NodeEvent {
+                operation_id: a_json["operation_id"].as_str().unwrap().to_owned(),
+                sandbox: sb_id.to_owned(),
+                observed: crate::SandboxStateWire::Running,
+                generation: a_json["generation"].as_u64().unwrap(),
+                fence_token: a_json["fence_token"].as_u64().unwrap(),
+                checkpoint: None,
+                error: None,
+                attestation: None,
+            };
+            srv.apply_node_event_typed(tenant, sb_id, &ev, None, None)
+                .await
+                .unwrap();
+        };
+
+        create_running_sandbox(
+            Arc::clone(&server),
+            "acme",
+            "sb-l3-web",
+            crate::IsolationClass::MicroVm,
+            true,
+        )
+        .await;
+        create_running_sandbox(
+            Arc::clone(&server),
+            "beta",
+            "sb-beta-1",
+            crate::IsolationClass::MicroVm,
+            false,
+        )
+        .await;
+
+        // Spawn mock worker answering DistillIsolate RPCs & LiveDiskSnapshot commands.
+        let responder = Arc::clone(&server);
+        let worker = tokio::spawn(async move {
+            loop {
+                let out = responder
+                    .poll_node_all_typed(super::TypedNodePoll {
+                        node_id: "node-promo-1".to_owned(),
+                        capacity_cpu: 8,
+                        capacity_memory_mib: 16384,
+                        now_unix_ms: crate::unix_now_ms(),
+                        wait_ms: Some(0),
+                        ..super::TypedNodePoll::default()
+                    })
+                    .await
+                    .expect("poll");
+
+                // 1. Handle DistillIsolate data RPCs.
+                for rpc in out.data_rpcs {
+                    let payload = match rpc.kind {
+                        SandboxDataRpcKind::DistillIsolate { manifest_path, .. } => {
+                            if manifest_path.contains("broken") {
+                                DataRpcResultPayload::Error {
+                                    status: 422,
+                                    message: "smoke check failed: missing module ./missing.js"
+                                        .to_owned(),
+                                }
+                            } else {
+                                DataRpcResultPayload::DistilledIsolate(Box::new(
+                                    DistilledIsolateArtifact {
+                                        manifest: OutputManifest {
+                                            version: 1,
+                                            runtime: OutputRuntime::Workerd,
+                                            bundle_root: "dist/server".to_owned(),
+                                            entry: "index.js".to_owned(),
+                                            assets: Some("dist/client".to_owned()),
+                                            routes: vec![
+                                                PromoteRoute {
+                                                    prefix: "/assets/".to_owned(),
+                                                    target: PromoteRouteTarget::Assets,
+                                                    cache_control: Some(
+                                                        "public, max-age=31536000".to_owned(),
+                                                    ),
+                                                },
+                                                PromoteRoute {
+                                                    prefix: "/".to_owned(),
+                                                    target: PromoteRouteTarget::Entry,
+                                                    cache_control: None,
+                                                },
+                                            ],
+                                            compat_date: Some("2026-01-01".to_owned()),
+                                        },
+                                        bundle_cas_digest: "a".repeat(64),
+                                        bundle_bytes: 16_384,
+                                        bundle_file_count: 3,
+                                        bundle_is_tar: true,
+                                        assets_cas_digest: Some("b".repeat(64)),
+                                        assets_bytes: 8_192,
+                                        assets_file_count: 2,
+                                        stripped_os_files: 1,
+                                        smoke_check: SmokeCheckReport {
+                                            mode: SmokeCheckMode::LiveRuntimeProbe,
+                                            passed: true,
+                                            http_status: Some(200),
+                                            duration_ms: 42,
+                                            detail: "workerd smoke probe returned HTTP 200"
+                                                .to_owned(),
+                                        },
+                                    },
+                                ))
+                            }
+                        }
+                        _ => DataRpcResultPayload::Error {
+                            status: 400,
+                            message: "unexpected rpc".to_owned(),
+                        },
+                    };
+                    let _ = responder.complete_data_rpc_typed(&rpc.rpc_id, payload);
+                }
+
+                // 2. Handle pending LiveDiskSnapshot node commands for mode="service".
+                for item in out.commands {
+                    let cmd = item.request.command;
+                    if let NodeCommandKind::LiveDiskSnapshot { checkpoint_id, .. } = cmd.kind {
+                        let ev = crate::NodeEvent {
+                            operation_id: cmd.operation_id,
+                            sandbox: cmd.sandbox.clone(),
+                            observed: crate::SandboxStateWire::Running,
+                            generation: cmd.generation,
+                            fence_token: cmd.fence_token,
+                            checkpoint: Some(crate::CheckpointRef {
+                                source_sandbox: cmd.sandbox.clone(),
+                                checkpoint_id,
+                            }),
+                            error: None,
+                            attestation: None,
+                        };
+                        let _ = responder
+                            .apply_node_event_typed(&item.tenant, &cmd.sandbox, &ev, None, None)
+                            .await;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+
+        // 1. Cross-tenant promotion MUST fail closed with 403.
+        let cross_tenant_body = serde_json::to_vec(&serde_json::json!({
+            "tenant": "beta",
+            "service_id": "stolen-app",
+            "mode": "isolate"
+        }))
+        .unwrap();
+        let cross_resp = server
+            .dispatch_async(
+                "POST",
+                "/v1/sandboxes/sb-l3-web/promote",
+                None,
+                &cross_tenant_body,
+            )
+            .await;
+        assert_eq!(cross_resp.status, 403);
+
+        // 2. L3 -> L0 Distill promotion (100% initial cutover).
+        let promote_l0 = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "service_id": "shop-web",
+            "mode": "isolate",
+            "revision_id": "rev-l0-1",
+            "domains": ["shop.acme.mabox.dev"]
+        }))
+        .unwrap();
+        let r1 = server
+            .dispatch_async("POST", "/v1/sandboxes/sb-l3-web/promote", None, &promote_l0)
+            .await;
+        assert_eq!(
+            r1.status,
+            200,
+            "promote L0 failed: {}",
+            String::from_utf8_lossy(&r1.body)
+        );
+        let j1: Value = serde_json::from_slice(&r1.body).unwrap();
+        assert_eq!(j1["mode"], "isolate");
+        assert_eq!(j1["revision"]["revision_id"], "rev-l0-1");
+        assert_eq!(
+            j1["revision"]["policy"]["isolation"]["min_class"],
+            "isolate"
+        );
+        assert_eq!(j1["service"]["traffic"][0]["revision_id"], "rev-l0-1");
+        assert_eq!(j1["service"]["traffic"][0]["weight"], 100);
+        assert_eq!(j1["distill"]["bundle_cas_digest"], "a".repeat(64));
+        assert_eq!(j1["distill"]["assets_cas_digest"], "b".repeat(64));
+
+        // Verify Edge route snapshot immediately sees the promoted service.
+        let route_resp = server
+            .dispatch_async(
+                "GET",
+                "/v1/ingress/service-route?host=shop.acme.mabox.dev",
+                None,
+                b"",
+            )
+            .await;
+        assert_eq!(route_resp.status, 200);
+        let route_json: Value = serde_json::from_slice(&route_resp.body).unwrap();
+        assert_eq!(route_json["service_id"], "shop-web");
+        assert_eq!(route_json["route_version"], 1);
+
+        // 3. Failing smoke check fails closed BEFORE shifting traffic or bumping route_version.
+        let bad_smoke = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "service_id": "shop-web",
+            "mode": "isolate",
+            "revision_id": "rev-l0-bad",
+            "manifest_path": ".mabox/output/broken.json",
+            "canary_percent": 10
+        }))
+        .unwrap();
+        let r_bad = server
+            .dispatch_async("POST", "/v1/sandboxes/sb-l3-web/promote", None, &bad_smoke)
+            .await;
+        assert_eq!(r_bad.status, 422);
+        let after_bad = server
+            .runtime
+            .services
+            .get_service("acme", "shop-web")
+            .unwrap();
+        assert_eq!(after_bad.route_version, 1);
+        assert_eq!(after_bad.traffic.len(), 1);
+
+        // 4. Canary L3-nested isolate promotion (ADR-014 §1.4: min_isolation = "micro_vm", 15% canary).
+        let canary_nested = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "service_id": "shop-web",
+            "mode": "isolate",
+            "revision_id": "rev-l0-2",
+            "canary_percent": 15,
+            "min_isolation": "micro_vm"
+        }))
+        .unwrap();
+        let r2 = server
+            .dispatch_async(
+                "POST",
+                "/v1/sandboxes/sb-l3-web/promote",
+                None,
+                &canary_nested,
+            )
+            .await;
+        assert_eq!(
+            r2.status,
+            200,
+            "canary promote failed: {}",
+            String::from_utf8_lossy(&r2.body)
+        );
+        let j2: Value = serde_json::from_slice(&r2.body).unwrap();
+        assert_eq!(
+            j2["revision"]["policy"]["isolation"]["min_class"],
+            "micro_vm"
+        );
+        assert_eq!(
+            j2["revision"]["policy"]["labels"]["mabox.isolate_nested"],
+            "true"
+        );
+        assert_eq!(j2["service"]["route_version"], 2);
+        assert_eq!(j2["service"]["traffic"][0]["weight"], 85);
+        assert_eq!(j2["service"]["traffic"][1]["revision_id"], "rev-l0-2");
+        assert_eq!(j2["service"]["traffic"][1]["weight"], 15);
+
+        // 5. Same-tier mode="service" promotion rejects silent isolation downgrade L3 -> L1.
+        let downgrade_req = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "service_id": "ml-api",
+            "mode": "service",
+            "min_isolation": "container"
+        }))
+        .unwrap();
+        let r_down = server
+            .dispatch_async(
+                "POST",
+                "/v1/sandboxes/sb-l3-web/promote",
+                None,
+                &downgrade_req,
+            )
+            .await;
+        assert_eq!(r_down.status, 400);
+
+        // 6. Same-tier mode="service" seals production checkpoint, strips dev harness & Shadow mount,
+        //    and registers Scale-to-Zero (min_replicas=0) L3 ServiceRevision.
+        let promote_svc = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "service_id": "ml-api",
+            "mode": "service",
+            "revision_id": "rev-ml-1",
+            "port": 9000
+        }))
+        .unwrap();
+        let r3 = server
+            .dispatch_async(
+                "POST",
+                "/v1/sandboxes/sb-l3-web/promote",
+                None,
+                &promote_svc,
+            )
+            .await;
+        assert_eq!(
+            r3.status,
+            200,
+            "promote service failed: {}",
+            String::from_utf8_lossy(&r3.body)
+        );
+        let j3: Value = serde_json::from_slice(&r3.body).unwrap();
+        assert_eq!(j3["mode"], "service");
+        let svc_rev: crate::ServiceRevision =
+            serde_json::from_value(j3["revision"].clone()).expect("parse ServiceRevision");
+        assert_eq!(svc_rev.port, 9000);
+        assert_eq!(svc_rev.scaling.min_replicas, 0);
+        assert_eq!(
+            svc_rev.policy.isolation.min_class,
+            crate::IsolationClass::MicroVm
+        );
+        assert!(svc_rev.policy.harness.is_none());
+        assert!(svc_rev.policy.resolved_harness.is_none());
+        assert_eq!(svc_rev.policy.mounts.len(), 0);
+        assert_eq!(j3["checkpoint"]["source_sandbox"], "sb-l3-web");
+        assert_eq!(j3["checkpoint"]["checkpoint_id"], "promote-rev-ml-1");
+
+        // 7. Tenant beta cannot overwrite acme's custom domain.
+        let hijack_domain = serde_json::to_vec(&serde_json::json!({
+            "tenant": "beta",
+            "service_id": "beta-shop",
+            "mode": "service",
+            "domains": ["shop.acme.mabox.dev"]
+        }))
+        .unwrap();
+        let r_hijack = server
+            .dispatch_async(
+                "POST",
+                "/v1/sandboxes/sb-beta-1/promote",
+                None,
+                &hijack_domain,
+            )
+            .await;
+        assert_eq!(r_hijack.status, 400);
+
+        worker.abort();
     }
 }

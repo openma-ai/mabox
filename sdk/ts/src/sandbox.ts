@@ -32,7 +32,11 @@ import {
   type SandboxPolicyWire,
   type SecretConfig,
 } from "./policy.ts";
-import { ServicesClient } from "./services.ts";
+import {
+  ServicesClient,
+  type PromoteSandboxOptions,
+  type PromoteSandboxResultView,
+} from "./services.ts";
 import type {
   ControlVersionView,
   NodeCapacityView,
@@ -1367,6 +1371,16 @@ export class MaboxClient {
     );
   }
 
+  /**
+   * Promotes a sandbox to a Serverless Service (`POST /v1/sandboxes/{id}/promote`).
+   */
+  async promoteSandbox(
+    sandboxId: string,
+    options: PromoteSandboxOptions,
+  ): Promise<PromoteSandboxResultView> {
+    return this.services.promoteSandbox(sandboxId, options);
+  }
+
   /** Pauses a running rollout (`POST /v1/rollouts/{rollout_id}/pause`). */
   async pauseRollout(rolloutId: string): Promise<RolloutRecord> {
     return this.request<RolloutRecord>(
@@ -1956,6 +1970,11 @@ export class Sandbox {
       sandbox: this.id,
     });
     return this.#record;
+  }
+
+  /** Promotes this sandbox to a Serverless Service (`POST /v1/sandboxes/{id}/promote`). */
+  async promote(options: Omit<PromoteSandboxOptions, "tenant">): Promise<PromoteSandboxResultView> {
+    return this.client.promoteSandbox(this.id, { ...options, tenant: this.tenant });
   }
 
   /**

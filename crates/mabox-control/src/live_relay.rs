@@ -450,6 +450,19 @@ pub enum SandboxDataRpcKind {
         drain_active: bool,
         fence_token: u64,
     },
+    /// Distills an L3 sandbox into a verified L0 isolate CAS artifact according
+    /// to `.mabox/output/manifest.json`, running an in-sandbox smoke check
+    /// before writing any bytes to CAS (RFC-0003 §7, Issue #124).
+    DistillIsolate {
+        workdir: String,
+        manifest_path: String,
+        smoke_timeout_ms: u64,
+        #[serde(default)]
+        require_live_smoke: bool,
+        max_bundle_bytes: u64,
+        max_assets_bytes: u64,
+        fence_token: u64,
+    },
 }
 
 /// One queued control-plane direct binary `fs` / streaming `archive` RPC for a worker.
@@ -514,6 +527,7 @@ pub enum DataRpcResultPayload {
         upstream_proxy_host: Option<String>,
         drained_active: bool,
     },
+    DistilledIsolate(Box<mabox_core::DistilledIsolateArtifact>),
     Error {
         status: u16,
         message: String,

@@ -157,3 +157,116 @@ test("MaboxClient.services covers deploy, list, get, revisions, traffic, replica
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test("MaboxClient.promoteSandbox covers isolate distill canary and same-tier service mode", async () => {
+  const recorded: Array<{ method: string; url: string; body: Record<string, unknown> }> = [];
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const body = raw.length > 0 ? (JSON.parse(raw) as Record<string, unknown>) : {};
+      recorded.push({ method: req.method ?? "", url: req.url ?? "", body });
+      res.setHeader("content-type", "application/json");
+      if (req.method === "POST" && req.url === "/v1/sandboxes/sb-preview-1/promote") {
+        res.end(
+          JSON.stringify({
+            mode: body.mode ?? "isolate",
+            tenant: body.tenant ?? "acme",
+            sandbox_id: "sb-preview-1",
+            template_id: `promote-${String(body.service_id)}-rev-2`,
+            service: {
+              tenant: "acme",
+              service_id: body.service_id,
+              domains: ["shop.acme.apps.mabox.dev"],
+              traffic: [
+                { revision_id: "rev-1", weight: 85 },
+                { revision_id: "rev-2", weight: 15 },
+              ],
+              route_version: 2,
+              created_unix_ms: 1,
+              updated_unix_ms: 2,
+            },
+            revision: {
+              tenant: "acme",
+              service_id: body.service_id,
+              revision_id: "rev-2",
+              template_id: `promote-${String(body.service_id)}-rev-2`,
+              port: Number(body.port ?? 8080),
+              spec: { image_ref: "cas://" + "a".repeat(64), vcpu_count: 1, memory_mib: 128 },
+              status: "active",
+              created_unix_ms: 2,
+            },
+            distill:
+              body.mode === "service"
+                ? null
+                : {
+                    manifest: {
+                      version: 1,
+                      runtime: "workerd",
+                      bundle_root: "dist/server",
+                      entry: "index.js",
+                    },
+                    bundle_cas_digest: "a".repeat(64),
+                    bundle_bytes: 4096,
+                    bundle_file_count: 2,
+                    bundle_is_tar: true,
+                    assets_bytes: 0,
+                    assets_file_count: 0,
+                    stripped_os_files: 0,
+                    smoke_check: {
+                      mode: "live_runtime_probe",
+                      passed: true,
+                      http_status: 200,
+                      duration_ms: 25,
+                      detail: "ok",
+                    },
+                  },
+          }),
+        );
+        return;
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ error: "not found" }));
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  assert(addr && typeof addr === "object");
+
+  try {
+    const client = new MaboxClient({
+      endpoint: `http://127.0.0.1:${addr.port}`,
+      tenant: "acme",
+    });
+
+    const isolateRes = await client.promoteSandbox("sb-preview-1", {
+      serviceId: "shop",
+      mode: "isolate",
+      canaryPercent: 15,
+      manifestPath: ".mabox/output/manifest.json",
+      minIsolation: "micro_vm",
+      requireLiveSmoke: true,
+    });
+    assert.equal(isolateRes.mode, "isolate");
+    assert.equal(isolateRes.service.route_version, 2);
+    assert.equal(isolateRes.distill?.bundle_cas_digest, "a".repeat(64));
+    assert.equal(recorded[0]?.body.canary_percent, 15);
+    assert.equal(recorded[0]?.body.min_isolation, "micro_vm");
+    assert.equal(recorded[0]?.body.require_live_smoke, true);
+
+    const svcRes = await client.services.promoteSandbox("sb-preview-1", {
+      serviceId: "ml-api",
+      mode: "service",
+      checkpointId: "cp-prod-1",
+      port: 9000,
+      scaling: { min_replicas: 0, max_replicas: 8 },
+    });
+    assert.equal(svcRes.mode, "service");
+    assert.equal(recorded[1]?.body.checkpoint_id, "cp-prod-1");
+    assert.equal(recorded[1]?.body.port, 9000);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

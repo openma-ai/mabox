@@ -1258,6 +1258,8 @@ pub(crate) mod tests {
                 "user.email=test@example.com",
                 "-c",
                 "core.hooksPath=/dev/null",
+                "-c",
+                "core.autocrlf=false",
                 "-C",
             ])
             .arg(dir)
@@ -1274,6 +1276,7 @@ pub(crate) mod tests {
 
     fn init_repo(dir: &Path) -> String {
         git(dir, &["init", "-b", "main"]);
+        git(dir, &["config", "core.autocrlf", "false"]);
         fs::create_dir_all(dir.join("src")).expect("mkdir src");
         fs::write(dir.join(".gitignore"), "target/\nnode_modules/\n").expect("write gitignore");
         fs::write(dir.join("README.md"), "# Demo\n").expect("write readme");
@@ -1281,6 +1284,150 @@ pub(crate) mod tests {
         git(dir, &["add", "."]);
         git(dir, &["commit", "-m", "initial commit"]);
         git(dir, &["rev-parse", "HEAD"])
+    }
+
+    /// Formats a host path for safe interpolation inside a POSIX shell script
+    /// (stripping Windows verbatim `\\?\` prefixes and converting `\` to `/`).
+    fn to_posix_shell_path(path: &Path) -> String {
+        let raw = path.to_string_lossy();
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        stripped.replace('\\', "/").trim_end_matches('/').to_owned()
+    }
+
+    #[cfg(windows)]
+    struct WindowsPosixShell {
+        sh_path: PathBuf,
+        path_prefixes: Vec<PathBuf>,
+    }
+
+    #[cfg(windows)]
+    fn resolve_windows_posix_shell() -> &'static WindowsPosixShell {
+        static SHELL: std::sync::OnceLock<WindowsPosixShell> = std::sync::OnceLock::new();
+        SHELL.get_or_init(|| {
+            let mut git_roots: Vec<PathBuf> = Vec::new();
+
+            // 1. Discover the Git for Windows root via `git --exec-path`.
+            if let Ok(out) = Command::new("git").arg("--exec-path").output()
+                && out.status.success()
+            {
+                let raw = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if !raw.is_empty() {
+                    let exec_path = PathBuf::from(raw);
+                    for anc in exec_path.ancestors().take(4) {
+                        git_roots.push(anc.to_path_buf());
+                    }
+                }
+            }
+
+            // 2. Inspect `PATH` entries containing `git.exe`.
+            if let Some(path_os) = std::env::var_os("PATH") {
+                for dir in std::env::split_paths(&path_os) {
+                    if dir.join("git.exe").is_file() {
+                        git_roots.push(dir.clone());
+                        if let Some(parent) = dir.parent() {
+                            git_roots.push(parent.to_path_buf());
+                        }
+                    }
+                }
+            }
+
+            // 3. Standard Git for Windows installation roots.
+            for fallback in [r"C:\Program Files\Git", r"C:\Program Files (x86)\Git"] {
+                git_roots.push(PathBuf::from(fallback));
+            }
+
+            for root in &git_roots {
+                let usr_bin = root.join("usr").join("bin");
+                let bin = root.join("bin");
+                let candidates = [
+                    usr_bin.join("sh.exe"),
+                    bin.join("sh.exe"),
+                    usr_bin.join("bash.exe"),
+                    bin.join("bash.exe"),
+                ];
+                if let Some(sh_path) = candidates.into_iter().find(|p| p.is_file()) {
+                    let mut path_prefixes = Vec::new();
+                    for sub in [
+                        usr_bin,
+                        root.join("mingw64").join("bin"),
+                        root.join("mingw32").join("bin"),
+                        root.join("cmd"),
+                        bin,
+                    ] {
+                        if sub.is_dir() && !path_prefixes.contains(&sub) {
+                            path_prefixes.push(sub);
+                        }
+                    }
+                    return WindowsPosixShell {
+                        sh_path,
+                        path_prefixes,
+                    };
+                }
+            }
+
+            // 4. Last-resort fallback: `sh.exe` or `bash.exe` directly on `PATH`.
+            if let Some(path_os) = std::env::var_os("PATH") {
+                for dir in std::env::split_paths(&path_os) {
+                    for exe in ["sh.exe", "bash.exe"] {
+                        let cand = dir.join(exe);
+                        if cand.is_file() {
+                            return WindowsPosixShell {
+                                sh_path: cand,
+                                path_prefixes: vec![dir],
+                            };
+                        }
+                    }
+                }
+            }
+
+            WindowsPosixShell {
+                sh_path: PathBuf::from("sh"),
+                path_prefixes: Vec::new(),
+            }
+        })
+    }
+
+    #[cfg(windows)]
+    fn build_windows_mock_command(cmd_vec: &mut [String]) -> Command {
+        let shell = resolve_windows_posix_shell();
+        let program: PathBuf = if cmd_vec[0] == "/bin/sh" {
+            // Use non-login `-c` on Windows so MSYS2 `/etc/profile` does not
+            // override `cwd` or add login startup noise.
+            if cmd_vec.get(1).map(String::as_str) == Some("-lc") {
+                cmd_vec[1] = "-c".to_owned();
+            }
+            shell.sh_path.clone()
+        } else {
+            let raw = &cmd_vec[0];
+            let direct = PathBuf::from(raw);
+            if direct.is_absolute() || raw.contains('\\') || raw.contains('/') {
+                direct
+            } else {
+                let exe_name = if raw.to_ascii_lowercase().ends_with(".exe") {
+                    raw.clone()
+                } else {
+                    format!("{raw}.exe")
+                };
+                shell
+                    .path_prefixes
+                    .iter()
+                    .map(|dir| dir.join(&exe_name))
+                    .find(|cand| cand.is_file())
+                    .unwrap_or(direct)
+            }
+        };
+        let mut cmd = Command::new(program);
+        if !shell.path_prefixes.is_empty() {
+            let mut dirs = shell.path_prefixes.clone();
+            if let Some(existing) = std::env::var_os("PATH") {
+                dirs.extend(std::env::split_paths(&existing));
+            }
+            if let Ok(joined) = std::env::join_paths(dirs) {
+                cmd.env("PATH", joined);
+            }
+        }
+        cmd.env("CHERE_INVOKING", "1");
+        cmd
     }
 
     fn copy_dir_all(src: &Path, dst: &Path) {
@@ -1412,14 +1559,32 @@ pub(crate) mod tests {
 
                 let mut cmd_vec = request.command.clone();
                 if cmd_vec.len() >= 3 && cmd_vec[0] == "/bin/sh" {
-                    let tmp_str = tmp_dir.to_string_lossy().into_owned();
-                    let repo_str = sb.repo_dir.to_string_lossy().into_owned();
+                    let tmp_str = to_posix_shell_path(&tmp_dir);
+                    let repo_str = to_posix_shell_path(&sb.repo_dir);
+                    let effective_tmp = if cwd == sb.repo_dir && tmp_str.contains(' ') {
+                        "../tmp".to_owned()
+                    } else {
+                        tmp_str
+                    };
                     cmd_vec[2] = cmd_vec[2]
-                        .replace("/tmp/", &format!("{tmp_str}/"))
+                        .replace("/tmp/", &format!("{effective_tmp}/"))
                         .replace("/repo/", &format!("{repo_str}/"));
+                } else if cmd_vec.first().map(String::as_str) == Some("rm") {
+                    for arg in &mut cmd_vec[1..] {
+                        if arg.starts_with("/repo/") || arg.starts_with("/tmp/") {
+                            *arg = Self::map_guest_path(&sb.root_dir, &sb.repo_dir, arg)
+                                .to_string_lossy()
+                                .into_owned();
+                        }
+                    }
                 }
 
+                #[cfg(windows)]
+                let mut command = build_windows_mock_command(&mut cmd_vec);
+
+                #[cfg(not(windows))]
                 let mut command = Command::new(&cmd_vec[0]);
+
                 command.args(&cmd_vec[1..]).current_dir(&cwd);
                 for (k, v) in &request.env {
                     command.env(k, v);
@@ -2039,7 +2204,7 @@ pub(crate) mod tests {
         let tmp = TestDir::new("security");
         let (_repo, dispatcher) = make_dispatcher(&tmp);
 
-        let _ = call_rpc(
+        let fork_res = call_rpc(
             &dispatcher,
             json!({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -2047,9 +2212,13 @@ pub(crate) mod tests {
             }),
         )
         .await;
+        assert_eq!(
+            fork_res["result"]["isError"], false,
+            "fork sec failed: {fork_res}"
+        );
 
         // Guest writes hidden `.env` secret -> wt_diff and wt_publish MUST fail closed.
-        let _ = call_rpc(
+        let write_env = call_rpc(
             &dispatcher,
             json!({
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",
@@ -2060,6 +2229,11 @@ pub(crate) mod tests {
             }),
         )
         .await;
+        assert_eq!(
+            write_env["result"]["isError"], false,
+            "write .env failed: {write_env}"
+        );
+        assert_eq!(write_env["result"]["structuredContent"]["exit_code"], 0);
 
         let diff_env = call_rpc(
             &dispatcher,
@@ -2090,7 +2264,16 @@ pub(crate) mod tests {
         );
 
         // Remove `.env`, instead plant a symlink pointing into `.git/hooks/pre-commit`.
-        let _ = call_rpc(
+        // On Windows, unprivileged NTFS symlink creation is disabled by default
+        // and MSYS2 `ln -s` copies instead of creating a dangling symlink, so stage
+        // the exact Git mode `120000` symlink directly in the guest index with
+        // `--skip-worktree` (producing the identical `new file mode 120000` diff).
+        #[cfg(not(windows))]
+        let hook_link_cmd = "rm -f .env && ln -s .git/hooks/pre-commit evil-hook-link";
+        #[cfg(windows)]
+        let hook_link_cmd = "rm -f .env && sha=$(printf '%s' '.git/hooks/pre-commit' | git hash-object -w --stdin) && git update-index --add --cacheinfo \"120000,$sha,evil-hook-link\" && git update-index --skip-worktree evil-hook-link";
+
+        let plant_link = call_rpc(
             &dispatcher,
             json!({
                 "jsonrpc": "2.0", "id": 5, "method": "tools/call",
@@ -2098,12 +2281,20 @@ pub(crate) mod tests {
                     "name": "wt_exec",
                     "arguments": {
                         "name": "sec",
-                        "command": "rm -f .env && ln -s .git/hooks/pre-commit evil-hook-link"
+                        "command": hook_link_cmd
                     }
                 }
             }),
         )
         .await;
+        assert_eq!(
+            plant_link["result"]["isError"], false,
+            "plant symlink failed: {plant_link}"
+        );
+        assert_eq!(
+            plant_link["result"]["structuredContent"]["exit_code"], 0,
+            "plant symlink failed: {plant_link}"
+        );
 
         let diff_hook = call_rpc(
             &dispatcher,
@@ -2155,7 +2346,7 @@ pub(crate) mod tests {
         let tmp = TestDir::new("verify-fail");
         let (_repo, dispatcher) = make_dispatcher(&tmp);
 
-        let _ = call_rpc(
+        let fork_dst = call_rpc(
             &dispatcher,
             json!({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -2163,7 +2354,11 @@ pub(crate) mod tests {
             }),
         )
         .await;
-        let _ = call_rpc(
+        assert_eq!(
+            fork_dst["result"]["isError"], false,
+            "fork dst failed: {fork_dst}"
+        );
+        let fork_src = call_rpc(
             &dispatcher,
             json!({
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",
@@ -2171,8 +2366,12 @@ pub(crate) mod tests {
             }),
         )
         .await;
+        assert_eq!(
+            fork_src["result"]["isError"], false,
+            "fork src failed: {fork_src}"
+        );
         // Break the `grep -q 'val' src/lib.rs` check in `src`.
-        let _ = call_rpc(
+        let edit_src = call_rpc(
             &dispatcher,
             json!({
                 "jsonrpc": "2.0", "id": 3, "method": "tools/call",
@@ -2186,6 +2385,11 @@ pub(crate) mod tests {
             }),
         )
         .await;
+        assert_eq!(
+            edit_src["result"]["isError"], false,
+            "edit src failed: {edit_src}"
+        );
+        assert_eq!(edit_src["result"]["structuredContent"]["exit_code"], 0);
 
         let res = call_rpc(
             &dispatcher,
@@ -2205,5 +2409,21 @@ pub(crate) mod tests {
         );
         assert_eq!(res["result"]["structuredContent"]["verify_exit_code"], 1);
         assert!(res["result"]["structuredContent"]["verify_output"].is_string());
+    }
+
+    #[test]
+    fn to_posix_shell_path_normalizes_windows_separators_and_verbatim_prefix() {
+        assert_eq!(
+            to_posix_shell_path(Path::new(r"\\?\C:\Users\runneradmin\AppData\Local\Temp\")),
+            "C:/Users/runneradmin/AppData/Local/Temp"
+        );
+        assert_eq!(
+            to_posix_shell_path(Path::new(r"C:\work\mock\tmp")),
+            "C:/work/mock/tmp"
+        );
+        assert_eq!(
+            to_posix_shell_path(Path::new("/tmp/mabox-test/")),
+            "/tmp/mabox-test"
+        );
     }
 }

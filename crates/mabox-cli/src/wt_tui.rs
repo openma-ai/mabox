@@ -1513,6 +1513,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn tui_execute_effect_dispatches_refresh_diff_merge_publish_rollback_and_rm() {
         use std::collections::BTreeMap;
 
@@ -1529,7 +1530,7 @@ mod tests {
         opts_b.eager = true;
         engine.fork(opts_b).await.expect("fork agent-b");
 
-        let _ = engine
+        let edit_a = engine
             .exec(
                 "agent-a",
                 &[
@@ -1543,12 +1544,13 @@ mod tests {
             )
             .await
             .expect("edit agent-a");
+        assert_eq!(edit_a.exit_code, 0, "stderr: {}", edit_a.stderr_lossy());
         let _ = engine
             .step("agent-a", "step 1", false)
             .await
             .expect("step agent-a");
 
-        let _ = engine
+        let edit_b = engine
             .exec(
                 "agent-b",
                 &[
@@ -1562,6 +1564,7 @@ mod tests {
             )
             .await
             .expect("edit agent-b");
+        assert_eq!(edit_b.exit_code, 0, "stderr: {}", edit_b.stderr_lossy());
 
         let mut state = TuiState::new("repo", false);
         execute_effect(&engine, &mut state, TuiEffect::RefreshList).await;

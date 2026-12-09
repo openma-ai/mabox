@@ -6720,134 +6720,8 @@ impl ControlState {
     /// registered node. Paused, stopped, and failed sandboxes do not consume active
     /// runtime slots (especially with `evict_on_pause`).
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn node_capacities(&self) -> Vec<NodeCapacityView> {
-        // (allocated_cpu, allocated_cpu_millicores, allocated_memory_mib, allocated_gpus, active_sandboxes, drain_blocking_sandboxes)
-        let mut usage: HashMap<&str, (u32, u64, u64, u32, u64, u64)> = HashMap::new();
-        for sandbox in &self.sandboxes {
-            let Some(node_id) = sandbox.assigned_node.as_deref() else {
-                continue;
-            };
-            let active_resources = matches!(
-                sandbox.observed,
-                SandboxStateWire::Creating | SandboxStateWire::Running | SandboxStateWire::Stopping
-            );
-            let blocks_drain = sandbox_blocks_node_drain(sandbox);
-            if !active_resources && !blocks_drain {
-                continue;
-            }
-            let entry = usage.entry(node_id).or_insert((0, 0, 0, 0, 0, 0));
-            if active_resources {
-                entry.0 = entry.0.saturating_add(u32::from(sandbox.spec.vcpu_count));
-                entry.1 = entry
-                    .1
-                    .saturating_add(u64::from(sandbox.effective_cpu_millicores()));
-                entry.2 = entry.2.saturating_add(u64::from(sandbox.spec.memory_mib));
-                entry.3 = entry.3.saturating_add(u32::from(sandbox.policy.gpu_count));
-                entry.4 = entry.4.saturating_add(1);
-            }
-            if blocks_drain {
-                entry.5 = entry.5.saturating_add(1);
-            }
-        }
-        self.nodes
-            .iter()
-            .map(|node| {
-                let (
-                    allocated_cpu,
-                    allocated_cpu_millicores,
-                    allocated_memory_mib,
-                    allocated_gpus,
-                    active_sandboxes,
-                    drain_blocking_sandboxes,
-                ) = usage
-                    .get(node.id.as_str())
-                    .copied()
-                    .unwrap_or((0, 0, 0, 0, 0, 0));
-                let physical_cpu = if node.physical_cpu > 0 {
-                    node.physical_cpu
-                } else {
-                    node.capacity_cpu
-                };
-                let physical_memory_mib = if node.physical_memory_mib > 0 {
-                    node.physical_memory_mib
-                } else {
-                    node.capacity_memory_mib
-                };
-                let capacity_cpu_millicores = if node.capacity_cpu_millicores > 0 {
-                    node.capacity_cpu_millicores
-                } else {
-                    u64::from(node.capacity_cpu).saturating_mul(1_000)
-                };
-                let physical_cpu_millicores = u64::from(physical_cpu).saturating_mul(1_000);
-                let overcommitted = (physical_cpu_millicores > 0
-                    && allocated_cpu_millicores > physical_cpu_millicores)
-                    || (physical_memory_mib > 0 && allocated_memory_mib > physical_memory_mib);
-                let isolation_classes = normalize_isolation_classes(node.isolation_classes.clone());
-                let capabilities = normalize_runtime_capabilities(node.capabilities.clone());
-                NodeCapacityView {
-                    id: node.id.clone(),
-                    pool: node.pool_id().to_owned(),
-                    availability_zone: node.availability_zone.clone(),
-                    role: node.role,
-                    last_heartbeat_unix_ms: node.last_heartbeat_unix_ms,
-                    capacity_cpu: node.capacity_cpu,
-                    capacity_memory_mib: node.capacity_memory_mib,
-                    physical_cpu,
-                    physical_memory_mib,
-                    host_memory_used_pct: node.host_memory_used_pct,
-                    host_cpu_used_pct: node.host_cpu_used_pct,
-                    preempting: node.preempting,
-                    active_ingress_count: node.active_ingress_sandboxes.len(),
-                    allocated_cpu,
-                    allocated_memory_mib,
-                    available_cpu: node.capacity_cpu.saturating_sub(allocated_cpu),
-                    available_memory_mib: node
-                        .capacity_memory_mib
-                        .saturating_sub(allocated_memory_mib),
-                    active_sandboxes,
-                    overcommitted,
-                    schedulable: !node.role.is_cache_only()
-                        && (node.capacity_cpu > 0 || capacity_cpu_millicores > 0)
-                        && node.capacity_memory_mib > 0
-                        && !node.preempting
-                        && node.lifecycle_state.is_schedulable(),
-                    cached_artifacts: node.cached_artifacts.clone(),
-                    peer_advertise_addr: node.peer_advertise_addr.clone(),
-                    mesh_advertise_addr: node.mesh_advertise_addr.clone(),
-                    release_id: node.release_id.clone(),
-                    agent_version: node.agent_version.clone(),
-                    supported_compat_classes: node.supported_compat_classes.clone(),
-                    lifecycle_state: if node.lifecycle_state == NodeLifecycleState::Draining
-                        && drain_blocking_sandboxes == 0
-                    {
-                        NodeLifecycleState::Drained
-                    } else {
-                        node.lifecycle_state
-                    },
-                    drain_reason: node.drain_reason.clone(),
-                    drain_deadline_unix_ms: node.drain_deadline_unix_ms,
-                    reattach_capable: node.reattach_capable,
-                    isolation_classes,
-                    capabilities,
-                    capacity_cpu_millicores,
-                    allocated_cpu_millicores,
-                    available_cpu_millicores: capacity_cpu_millicores
-                        .saturating_sub(allocated_cpu_millicores),
-                    capacity_gpus: node.capacity_gpus,
-                    allocated_gpus,
-                    available_gpus: node.capacity_gpus.saturating_sub(allocated_gpus),
-                    gpu_model: node.gpu_model.clone(),
-                    gpu_vram_mib: node.gpu_vram_mib,
-                    cuda_driver_version: node.cuda_driver_version.clone(),
-                    gpu_arch: node.gpu_arch.clone(),
-                    cuda_checkpoint_available: node.cuda_checkpoint_available,
-                    trusted_tenant_scope: node.trusted_tenant_scope.clone(),
-                    host_zram: node.host_zram.clone(),
-                    attestation_public_key: node.attestation_public_key.clone(),
-                }
-            })
-            .collect()
+        compute_node_capacities(&self.nodes, &self.sandboxes)
     }
 
     /// Computes [`Self::node_capacities`] and overlays any live optimistic
@@ -7006,7 +6880,7 @@ impl ControlState {
     /// Collects active peer placements in the same `(tenant, anti_affinity_key)`
     /// group, optionally excluding `exclude_sandbox` itself.
     #[must_use]
-    pub(crate) fn active_anti_affinity_peers(
+    pub fn active_anti_affinity_peers(
         &self,
         tenant: &str,
         anti_affinity_key: &str,
@@ -7119,7 +6993,7 @@ impl ControlState {
     /// precomputed `capacities` slice to avoid repeated `O(N)` capacity scans
     /// in batch placement loops.
     #[must_use]
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     pub fn select_node_for_requirements_from_capacities(
         &self,
         capacities: &[NodeCapacityView],
@@ -7130,257 +7004,19 @@ impl ControlState {
         pool: Option<&str>,
         preferred_artifacts: &[String],
     ) -> Option<NodeCapacityView> {
-        let target_pool = pool.map(normalize_pool_id);
-        let need_millicores = u64::from(req.cpu_millicores);
         let existing_peers = req.anti_affinity.map(|aa| {
             self.active_anti_affinity_peers(req.tenant, aa.normalized_key(), req.exclude_sandbox)
         });
-        let candidates = capacities.iter().filter_map(|node| {
-            if !node.schedulable {
-                return None;
-            }
-            if let Some(expected_pool) = target_pool
-                && node.pool != expected_pool
-            {
-                return None;
-            }
-            if max_heartbeat_age_ms > 0
-                && now_unix_ms.saturating_sub(node.last_heartbeat_unix_ms) > max_heartbeat_age_ms
-            {
-                return None;
-            }
-            let spread_penalty =
-                if let (Some(aa), Some(peers)) = (req.anti_affinity, existing_peers.as_deref()) {
-                    match mabox_core::fsm::postgres_ha::evaluate_anti_affinity_candidate(
-                        aa,
-                        &node.id,
-                        node.availability_zone.as_deref(),
-                        placement_role_from_node_role(node.role),
-                        peers,
-                    ) {
-                        mabox_core::fsm::postgres_ha::AntiAffinityDecision::Eligible {
-                            spread_penalty,
-                        } => spread_penalty,
-                        mabox_core::fsm::postgres_ha::AntiAffinityDecision::Rejected(_) => {
-                            return None;
-                        }
-                    }
-                } else {
-                    mabox_core::fsm::postgres_ha::AntiAffinityPenalty::default()
-                };
-            let matched_class = node.match_isolation_and_resources(req)?;
-            Some((node, matched_class, spread_penalty))
-        });
-        let fits_comfort = |node: &NodeCapacityView| -> bool {
-            let physical_millicores = u64::from(node.physical_cpu).saturating_mul(1_000);
-            let cpu_comfort = if physical_millicores > 0 {
-                node.allocated_cpu_millicores
-                    .saturating_add(need_millicores)
-                    <= physical_millicores
-            } else {
-                node.available_cpu_millicores >= need_millicores
-            };
-            cpu_comfort
-                && node.allocated_memory_mib.saturating_add(req.memory_mib)
-                    <= node.physical_memory_mib
-        };
-        let affinity_rank = |node: &NodeCapacityView| -> usize {
-            if preferred_artifacts.is_empty() || node.cached_artifacts.is_empty() {
-                return 0;
-            }
-            for (idx, wanted) in preferred_artifacts.iter().enumerate() {
-                if node.cached_artifacts.iter().any(|cached| cached == wanted) {
-                    return preferred_artifacts.len().saturating_sub(idx);
-                }
-            }
-            0
-        };
-        let primary_artifact = preferred_artifacts.first().map(String::as_str);
-        let chbl_score = |node: &NodeCapacityView| -> u64 {
-            primary_artifact.map_or(0, |key| hrw_affinity_score(key, &node.id))
-        };
-        let is_cool = |node: &NodeCapacityView| -> bool {
-            node.host_memory_used_pct < 75 && node.host_cpu_used_pct < 75
-        };
-        let chosen = match strategy {
-            SchedulerStrategy::LeastLoaded => candidates.max_by(
-                |(left, left_class, left_penalty), (right, right_class, right_penalty)| {
-                    let left_comfort = fits_comfort(left);
-                    let right_comfort = fits_comfort(right);
-                    let left_affinity = affinity_rank(left);
-                    let right_affinity = affinity_rank(right);
-                    let left_chbl_bound = left_comfort && is_cool(left);
-                    let right_chbl_bound = right_comfort && is_cool(right);
-                    let left_hrw = chbl_score(left);
-                    let right_hrw = chbl_score(right);
-                    right_class
-                        .cmp(left_class)
-                        .then_with(|| right_penalty.cmp(left_penalty))
-                        .then_with(|| left_comfort.cmp(&right_comfort))
-                        .then_with(|| {
-                            if left_comfort {
-                                left_affinity
-                                    .cmp(&right_affinity)
-                                    .then_with(|| left_chbl_bound.cmp(&right_chbl_bound))
-                                    .then_with(|| {
-                                        if left_chbl_bound && primary_artifact.is_some() {
-                                            left_hrw.cmp(&right_hrw)
-                                        } else {
-                                            std::cmp::Ordering::Equal
-                                        }
-                                    })
-                                    .then_with(|| {
-                                        right.host_memory_used_pct.cmp(&left.host_memory_used_pct)
-                                    })
-                                    .then_with(|| {
-                                        right.host_cpu_used_pct.cmp(&left.host_cpu_used_pct)
-                                    })
-                            } else {
-                                right
-                                    .host_memory_used_pct
-                                    .cmp(&left.host_memory_used_pct)
-                                    .then_with(|| {
-                                        right.host_cpu_used_pct.cmp(&left.host_cpu_used_pct)
-                                    })
-                                    .then_with(|| left_affinity.cmp(&right_affinity))
-                                    .then_with(|| left_hrw.cmp(&right_hrw))
-                            }
-                        })
-                        .then_with(|| left.available_memory_mib.cmp(&right.available_memory_mib))
-                        .then_with(|| {
-                            left.available_cpu_millicores
-                                .cmp(&right.available_cpu_millicores)
-                        })
-                        .then_with(|| right.id.cmp(&left.id))
-                },
-            ),
-            SchedulerStrategy::MostLoaded => candidates.max_by(
-                |(left, left_class, left_penalty), (right, right_class, right_penalty)| {
-                    let left_comfort = fits_comfort(left);
-                    let right_comfort = fits_comfort(right);
-                    let left_affinity = affinity_rank(left);
-                    let right_affinity = affinity_rank(right);
-                    let left_chbl_bound = left_comfort && is_cool(left);
-                    let right_chbl_bound = right_comfort && is_cool(right);
-                    let left_hrw = chbl_score(left);
-                    let right_hrw = chbl_score(right);
-                    let left_active = left.active_sandboxes > 0;
-                    let right_active = right.active_sandboxes > 0;
-                    right_class
-                        .cmp(left_class)
-                        .then_with(|| right_penalty.cmp(left_penalty))
-                        .then_with(|| left_comfort.cmp(&right_comfort))
-                        .then_with(|| {
-                            if left_comfort {
-                                left_affinity
-                                    .cmp(&right_affinity)
-                                    .then_with(|| left_chbl_bound.cmp(&right_chbl_bound))
-                                    .then_with(|| {
-                                        if left_chbl_bound && primary_artifact.is_some() {
-                                            left_hrw.cmp(&right_hrw)
-                                        } else {
-                                            std::cmp::Ordering::Equal
-                                        }
-                                    })
-                                    .then_with(|| left_active.cmp(&right_active))
-                                    .then_with(|| {
-                                        right.available_memory_mib.cmp(&left.available_memory_mib)
-                                    })
-                                    .then_with(|| {
-                                        right
-                                            .available_cpu_millicores
-                                            .cmp(&left.available_cpu_millicores)
-                                    })
-                            } else {
-                                right
-                                    .host_memory_used_pct
-                                    .cmp(&left.host_memory_used_pct)
-                                    .then_with(|| {
-                                        right.host_cpu_used_pct.cmp(&left.host_cpu_used_pct)
-                                    })
-                                    .then_with(|| left_affinity.cmp(&right_affinity))
-                                    .then_with(|| left_hrw.cmp(&right_hrw))
-                                    .then_with(|| {
-                                        left.available_memory_mib.cmp(&right.available_memory_mib)
-                                    })
-                                    .then_with(|| {
-                                        left.available_cpu_millicores
-                                            .cmp(&right.available_cpu_millicores)
-                                    })
-                            }
-                        })
-                        .then_with(|| right.id.cmp(&left.id))
-                },
-            ),
-            SchedulerStrategy::DensePack => candidates.max_by(
-                |(left, left_class, left_penalty), (right, right_class, right_penalty)| {
-                    let left_cool = is_cool(left);
-                    let right_cool = is_cool(right);
-                    let left_affinity = affinity_rank(left);
-                    let right_affinity = affinity_rank(right);
-                    let left_hrw = chbl_score(left);
-                    let right_hrw = chbl_score(right);
-                    let left_active = left.active_sandboxes > 0;
-                    let right_active = right.active_sandboxes > 0;
-                    right_class
-                        .cmp(left_class)
-                        .then_with(|| right_penalty.cmp(left_penalty))
-                        .then_with(|| left_cool.cmp(&right_cool))
-                        .then_with(|| {
-                            if left_cool {
-                                left_affinity
-                                    .cmp(&right_affinity)
-                                    .then_with(|| {
-                                        if primary_artifact.is_some() {
-                                            left_hrw.cmp(&right_hrw)
-                                        } else {
-                                            std::cmp::Ordering::Equal
-                                        }
-                                    })
-                                    .then_with(|| left_active.cmp(&right_active))
-                                    .then_with(|| {
-                                        right.available_memory_mib.cmp(&left.available_memory_mib)
-                                    })
-                                    .then_with(|| {
-                                        right
-                                            .available_cpu_millicores
-                                            .cmp(&left.available_cpu_millicores)
-                                    })
-                                    .then_with(|| {
-                                        right.host_cpu_used_pct.cmp(&left.host_cpu_used_pct)
-                                    })
-                                    .then_with(|| {
-                                        right.host_memory_used_pct.cmp(&left.host_memory_used_pct)
-                                    })
-                            } else {
-                                let left_peak =
-                                    left.host_cpu_used_pct.max(left.host_memory_used_pct);
-                                let right_peak =
-                                    right.host_cpu_used_pct.max(right.host_memory_used_pct);
-                                right_peak
-                                    .cmp(&left_peak)
-                                    .then_with(|| {
-                                        right.host_cpu_used_pct.cmp(&left.host_cpu_used_pct)
-                                    })
-                                    .then_with(|| {
-                                        right.host_memory_used_pct.cmp(&left.host_memory_used_pct)
-                                    })
-                                    .then_with(|| left_affinity.cmp(&right_affinity))
-                                    .then_with(|| left_hrw.cmp(&right_hrw))
-                                    .then_with(|| {
-                                        left.available_memory_mib.cmp(&right.available_memory_mib)
-                                    })
-                                    .then_with(|| {
-                                        left.available_cpu_millicores
-                                            .cmp(&right.available_cpu_millicores)
-                                    })
-                            }
-                        })
-                        .then_with(|| right.id.cmp(&left.id))
-                },
-            ),
-        };
-        chosen.map(|(node, _, _)| node.clone())
+        select_node_for_requirements_from_capacities_and_peers(
+            capacities,
+            existing_peers.as_deref(),
+            req,
+            now_unix_ms,
+            max_heartbeat_age_ms,
+            strategy,
+            pool,
+            preferred_artifacts,
+        )
     }
 
     /// Selects a schedulable fresh node able to fit `(vcpu_count, memory_mib)` using
@@ -7404,6 +7040,583 @@ impl ControlState {
             }
         }
         updated
+    }
+}
+
+/// Aggregated active resource accounting for one node:
+/// `(allocated_cpu, allocated_cpu_millicores, allocated_memory_mib, allocated_gpus, active_sandboxes, drain_blocking_sandboxes)`.
+pub(crate) type NodeResourceUsage = (u32, u64, u64, u32, u64, u64);
+
+/// Projects one [`PersistedNode`] plus its pre-aggregated [`NodeResourceUsage`]
+/// into a [`NodeCapacityView`].
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub(crate) fn build_node_capacity_view(
+    node: &PersistedNode,
+    usage: NodeResourceUsage,
+) -> NodeCapacityView {
+    let (
+        allocated_cpu,
+        allocated_cpu_millicores,
+        allocated_memory_mib,
+        allocated_gpus,
+        active_sandboxes,
+        drain_blocking_sandboxes,
+    ) = usage;
+    let physical_cpu = if node.physical_cpu > 0 {
+        node.physical_cpu
+    } else {
+        node.capacity_cpu
+    };
+    let physical_memory_mib = if node.physical_memory_mib > 0 {
+        node.physical_memory_mib
+    } else {
+        node.capacity_memory_mib
+    };
+    let capacity_cpu_millicores = if node.capacity_cpu_millicores > 0 {
+        node.capacity_cpu_millicores
+    } else {
+        u64::from(node.capacity_cpu).saturating_mul(1_000)
+    };
+    let physical_cpu_millicores = u64::from(physical_cpu).saturating_mul(1_000);
+    let overcommitted = (physical_cpu_millicores > 0
+        && allocated_cpu_millicores > physical_cpu_millicores)
+        || (physical_memory_mib > 0 && allocated_memory_mib > physical_memory_mib);
+    let isolation_classes = normalize_isolation_classes(node.isolation_classes.clone());
+    let capabilities = normalize_runtime_capabilities(node.capabilities.clone());
+    NodeCapacityView {
+        id: node.id.clone(),
+        pool: node.pool_id().to_owned(),
+        availability_zone: node.availability_zone.clone(),
+        role: node.role,
+        last_heartbeat_unix_ms: node.last_heartbeat_unix_ms,
+        capacity_cpu: node.capacity_cpu,
+        capacity_memory_mib: node.capacity_memory_mib,
+        physical_cpu,
+        physical_memory_mib,
+        host_memory_used_pct: node.host_memory_used_pct,
+        host_cpu_used_pct: node.host_cpu_used_pct,
+        preempting: node.preempting,
+        active_ingress_count: node.active_ingress_sandboxes.len(),
+        allocated_cpu,
+        allocated_memory_mib,
+        available_cpu: node.capacity_cpu.saturating_sub(allocated_cpu),
+        available_memory_mib: node
+            .capacity_memory_mib
+            .saturating_sub(allocated_memory_mib),
+        active_sandboxes,
+        overcommitted,
+        schedulable: !node.role.is_cache_only()
+            && (node.capacity_cpu > 0 || capacity_cpu_millicores > 0)
+            && node.capacity_memory_mib > 0
+            && !node.preempting
+            && node.lifecycle_state.is_schedulable(),
+        cached_artifacts: node.cached_artifacts.clone(),
+        peer_advertise_addr: node.peer_advertise_addr.clone(),
+        mesh_advertise_addr: node.mesh_advertise_addr.clone(),
+        release_id: node.release_id.clone(),
+        agent_version: node.agent_version.clone(),
+        supported_compat_classes: node.supported_compat_classes.clone(),
+        lifecycle_state: if node.lifecycle_state == NodeLifecycleState::Draining
+            && drain_blocking_sandboxes == 0
+        {
+            NodeLifecycleState::Drained
+        } else {
+            node.lifecycle_state
+        },
+        drain_reason: node.drain_reason.clone(),
+        drain_deadline_unix_ms: node.drain_deadline_unix_ms,
+        reattach_capable: node.reattach_capable,
+        isolation_classes,
+        capabilities,
+        capacity_cpu_millicores,
+        allocated_cpu_millicores,
+        available_cpu_millicores: capacity_cpu_millicores.saturating_sub(allocated_cpu_millicores),
+        capacity_gpus: node.capacity_gpus,
+        allocated_gpus,
+        available_gpus: node.capacity_gpus.saturating_sub(allocated_gpus),
+        gpu_model: node.gpu_model.clone(),
+        gpu_vram_mib: node.gpu_vram_mib,
+        cuda_driver_version: node.cuda_driver_version.clone(),
+        gpu_arch: node.gpu_arch.clone(),
+        cuda_checkpoint_available: node.cuda_checkpoint_available,
+        trusted_tenant_scope: node.trusted_tenant_scope.clone(),
+        host_zram: node.host_zram.clone(),
+        attestation_public_key: node.attestation_public_key.clone(),
+    }
+}
+
+/// Computes oversubscription-aware node capacity views directly from borrowed
+/// node and sandbox iterators without materializing a full [`ControlState`].
+#[must_use]
+pub fn compute_node_capacities<'a, N, S>(nodes: N, sandboxes: S) -> Vec<NodeCapacityView>
+where
+    N: IntoIterator<Item = &'a PersistedNode>,
+    S: IntoIterator<Item = &'a PersistedSandbox>,
+{
+    let mut usage: HashMap<&'a str, NodeResourceUsage> = HashMap::new();
+    for sandbox in sandboxes {
+        let Some(node_id) = sandbox.assigned_node.as_deref() else {
+            continue;
+        };
+        let active_resources = matches!(
+            sandbox.observed,
+            SandboxStateWire::Creating | SandboxStateWire::Running | SandboxStateWire::Stopping
+        );
+        let blocks_drain = sandbox_blocks_node_drain(sandbox);
+        if !active_resources && !blocks_drain {
+            continue;
+        }
+        let entry = usage.entry(node_id).or_insert((0, 0, 0, 0, 0, 0));
+        if active_resources {
+            entry.0 = entry.0.saturating_add(u32::from(sandbox.spec.vcpu_count));
+            entry.1 = entry
+                .1
+                .saturating_add(u64::from(sandbox.effective_cpu_millicores()));
+            entry.2 = entry.2.saturating_add(u64::from(sandbox.spec.memory_mib));
+            entry.3 = entry.3.saturating_add(u32::from(sandbox.policy.gpu_count));
+            entry.4 = entry.4.saturating_add(1);
+        }
+        if blocks_drain {
+            entry.5 = entry.5.saturating_add(1);
+        }
+    }
+    nodes
+        .into_iter()
+        .map(|node| {
+            let node_usage = usage
+                .get(node.id.as_str())
+                .copied()
+                .unwrap_or((0, 0, 0, 0, 0, 0));
+            build_node_capacity_view(node, node_usage)
+        })
+        .collect()
+}
+
+/// Pure scheduler selection over precomputed `capacities` and optional
+/// anti-affinity `existing_peers`, requiring zero full [`ControlState`] load.
+#[must_use]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn select_node_for_requirements_from_capacities_and_peers(
+    capacities: &[NodeCapacityView],
+    existing_peers: Option<&[mabox_core::fsm::postgres_ha::PlacedPeer]>,
+    req: &SchedulingRequirements<'_>,
+    now_unix_ms: u64,
+    max_heartbeat_age_ms: u64,
+    strategy: SchedulerStrategy,
+    pool: Option<&str>,
+    preferred_artifacts: &[String],
+) -> Option<NodeCapacityView> {
+    let target_pool = pool.map(normalize_pool_id);
+    let need_millicores = u64::from(req.cpu_millicores);
+    let candidates = capacities.iter().filter_map(|node| {
+        if !node.schedulable {
+            return None;
+        }
+        if let Some(expected_pool) = target_pool
+            && node.pool != expected_pool
+        {
+            return None;
+        }
+        if max_heartbeat_age_ms > 0
+            && now_unix_ms.saturating_sub(node.last_heartbeat_unix_ms) > max_heartbeat_age_ms
+        {
+            return None;
+        }
+        let spread_penalty = if let (Some(aa), Some(peers)) = (req.anti_affinity, existing_peers) {
+            match mabox_core::fsm::postgres_ha::evaluate_anti_affinity_candidate(
+                aa,
+                &node.id,
+                node.availability_zone.as_deref(),
+                placement_role_from_node_role(node.role),
+                peers,
+            ) {
+                mabox_core::fsm::postgres_ha::AntiAffinityDecision::Eligible { spread_penalty } => {
+                    spread_penalty
+                }
+                mabox_core::fsm::postgres_ha::AntiAffinityDecision::Rejected(_) => {
+                    return None;
+                }
+            }
+        } else {
+            mabox_core::fsm::postgres_ha::AntiAffinityPenalty::default()
+        };
+        let matched_class = node.match_isolation_and_resources(req)?;
+        Some((node, matched_class, spread_penalty))
+    });
+    let fits_comfort = |node: &NodeCapacityView| -> bool {
+        let physical_millicores = u64::from(node.physical_cpu).saturating_mul(1_000);
+        let cpu_comfort = if physical_millicores > 0 {
+            node.allocated_cpu_millicores
+                .saturating_add(need_millicores)
+                <= physical_millicores
+        } else {
+            node.available_cpu_millicores >= need_millicores
+        };
+        cpu_comfort
+            && node.allocated_memory_mib.saturating_add(req.memory_mib) <= node.physical_memory_mib
+    };
+    let affinity_rank = |node: &NodeCapacityView| -> usize {
+        if preferred_artifacts.is_empty() || node.cached_artifacts.is_empty() {
+            return 0;
+        }
+        for (idx, wanted) in preferred_artifacts.iter().enumerate() {
+            if node.cached_artifacts.iter().any(|cached| cached == wanted) {
+                return preferred_artifacts.len().saturating_sub(idx);
+            }
+        }
+        0
+    };
+    let primary_artifact = preferred_artifacts.first().map(String::as_str);
+    let chbl_score = |node: &NodeCapacityView| -> u64 {
+        primary_artifact.map_or(0, |key| hrw_affinity_score(key, &node.id))
+    };
+    let is_cool = |node: &NodeCapacityView| -> bool {
+        node.host_memory_used_pct < 75 && node.host_cpu_used_pct < 75
+    };
+    let chosen = match strategy {
+        SchedulerStrategy::LeastLoaded => candidates.max_by(
+            |(left, left_class, left_penalty), (right, right_class, right_penalty)| {
+                let left_comfort = fits_comfort(left);
+                let right_comfort = fits_comfort(right);
+                let left_affinity = affinity_rank(left);
+                let right_affinity = affinity_rank(right);
+                let left_chbl_bound = left_comfort && is_cool(left);
+                let right_chbl_bound = right_comfort && is_cool(right);
+                let left_hrw = chbl_score(left);
+                let right_hrw = chbl_score(right);
+                right_class
+                    .cmp(left_class)
+                    .then_with(|| right_penalty.cmp(left_penalty))
+                    .then_with(|| left_comfort.cmp(&right_comfort))
+                    .then_with(|| {
+                        if left_comfort {
+                            left_affinity
+                                .cmp(&right_affinity)
+                                .then_with(|| left_chbl_bound.cmp(&right_chbl_bound))
+                                .then_with(|| {
+                                    if left_chbl_bound && primary_artifact.is_some() {
+                                        left_hrw.cmp(&right_hrw)
+                                    } else {
+                                        std::cmp::Ordering::Equal
+                                    }
+                                })
+                                .then_with(|| {
+                                    right.host_memory_used_pct.cmp(&left.host_memory_used_pct)
+                                })
+                                .then_with(|| right.host_cpu_used_pct.cmp(&left.host_cpu_used_pct))
+                        } else {
+                            right
+                                .host_memory_used_pct
+                                .cmp(&left.host_memory_used_pct)
+                                .then_with(|| right.host_cpu_used_pct.cmp(&left.host_cpu_used_pct))
+                                .then_with(|| left_affinity.cmp(&right_affinity))
+                                .then_with(|| left_hrw.cmp(&right_hrw))
+                        }
+                    })
+                    .then_with(|| left.available_memory_mib.cmp(&right.available_memory_mib))
+                    .then_with(|| {
+                        left.available_cpu_millicores
+                            .cmp(&right.available_cpu_millicores)
+                    })
+                    .then_with(|| right.id.cmp(&left.id))
+            },
+        ),
+        SchedulerStrategy::MostLoaded => candidates.max_by(
+            |(left, left_class, left_penalty), (right, right_class, right_penalty)| {
+                let left_comfort = fits_comfort(left);
+                let right_comfort = fits_comfort(right);
+                let left_affinity = affinity_rank(left);
+                let right_affinity = affinity_rank(right);
+                let left_chbl_bound = left_comfort && is_cool(left);
+                let right_chbl_bound = right_comfort && is_cool(right);
+                let left_hrw = chbl_score(left);
+                let right_hrw = chbl_score(right);
+                let left_active = left.active_sandboxes > 0;
+                let right_active = right.active_sandboxes > 0;
+                right_class
+                    .cmp(left_class)
+                    .then_with(|| right_penalty.cmp(left_penalty))
+                    .then_with(|| left_comfort.cmp(&right_comfort))
+                    .then_with(|| {
+                        if left_comfort {
+                            left_affinity
+                                .cmp(&right_affinity)
+                                .then_with(|| left_chbl_bound.cmp(&right_chbl_bound))
+                                .then_with(|| {
+                                    if left_chbl_bound && primary_artifact.is_some() {
+                                        left_hrw.cmp(&right_hrw)
+                                    } else {
+                                        std::cmp::Ordering::Equal
+                                    }
+                                })
+                                .then_with(|| left_active.cmp(&right_active))
+                                .then_with(|| {
+                                    right.available_memory_mib.cmp(&left.available_memory_mib)
+                                })
+                                .then_with(|| {
+                                    right
+                                        .available_cpu_millicores
+                                        .cmp(&left.available_cpu_millicores)
+                                })
+                        } else {
+                            right
+                                .host_memory_used_pct
+                                .cmp(&left.host_memory_used_pct)
+                                .then_with(|| right.host_cpu_used_pct.cmp(&left.host_cpu_used_pct))
+                                .then_with(|| left_affinity.cmp(&right_affinity))
+                                .then_with(|| left_hrw.cmp(&right_hrw))
+                                .then_with(|| {
+                                    left.available_memory_mib.cmp(&right.available_memory_mib)
+                                })
+                                .then_with(|| {
+                                    left.available_cpu_millicores
+                                        .cmp(&right.available_cpu_millicores)
+                                })
+                        }
+                    })
+                    .then_with(|| right.id.cmp(&left.id))
+            },
+        ),
+        SchedulerStrategy::DensePack => candidates.max_by(
+            |(left, left_class, left_penalty), (right, right_class, right_penalty)| {
+                let left_cool = is_cool(left);
+                let right_cool = is_cool(right);
+                let left_affinity = affinity_rank(left);
+                let right_affinity = affinity_rank(right);
+                let left_hrw = chbl_score(left);
+                let right_hrw = chbl_score(right);
+                let left_active = left.active_sandboxes > 0;
+                let right_active = right.active_sandboxes > 0;
+                right_class
+                    .cmp(left_class)
+                    .then_with(|| right_penalty.cmp(left_penalty))
+                    .then_with(|| left_cool.cmp(&right_cool))
+                    .then_with(|| {
+                        if left_cool {
+                            left_affinity
+                                .cmp(&right_affinity)
+                                .then_with(|| {
+                                    if primary_artifact.is_some() {
+                                        left_hrw.cmp(&right_hrw)
+                                    } else {
+                                        std::cmp::Ordering::Equal
+                                    }
+                                })
+                                .then_with(|| left_active.cmp(&right_active))
+                                .then_with(|| {
+                                    right.available_memory_mib.cmp(&left.available_memory_mib)
+                                })
+                                .then_with(|| {
+                                    right
+                                        .available_cpu_millicores
+                                        .cmp(&left.available_cpu_millicores)
+                                })
+                                .then_with(|| right.host_cpu_used_pct.cmp(&left.host_cpu_used_pct))
+                                .then_with(|| {
+                                    right.host_memory_used_pct.cmp(&left.host_memory_used_pct)
+                                })
+                        } else {
+                            let left_peak = left.host_cpu_used_pct.max(left.host_memory_used_pct);
+                            let right_peak =
+                                right.host_cpu_used_pct.max(right.host_memory_used_pct);
+                            right_peak
+                                .cmp(&left_peak)
+                                .then_with(|| right.host_cpu_used_pct.cmp(&left.host_cpu_used_pct))
+                                .then_with(|| {
+                                    right.host_memory_used_pct.cmp(&left.host_memory_used_pct)
+                                })
+                                .then_with(|| left_affinity.cmp(&right_affinity))
+                                .then_with(|| left_hrw.cmp(&right_hrw))
+                                .then_with(|| {
+                                    left.available_memory_mib.cmp(&right.available_memory_mib)
+                                })
+                                .then_with(|| {
+                                    left.available_cpu_millicores
+                                        .cmp(&right.available_cpu_millicores)
+                                })
+                        }
+                    })
+                    .then_with(|| right.id.cmp(&left.id))
+            },
+        ),
+    };
+    chosen.map(|(node, _, _)| node.clone())
+}
+
+/// Same-AZ healthy peer artifact server lookup over precomputed
+/// [`NodeCapacityView`] records without loading full [`ControlState`].
+#[must_use]
+pub fn healthy_peer_addrs_for_artifact_in_az_from_capacities(
+    nodes: &[NodeCapacityView],
+    artifact_key: &str,
+    pool: &str,
+    target_az: Option<&str>,
+    exclude_node_id: Option<&str>,
+    now_unix_ms: u64,
+    max_heartbeat_age_ms: u64,
+) -> Vec<String> {
+    let target_pool = normalize_pool_id(pool);
+    let mut out = Vec::new();
+    for node in nodes {
+        if exclude_node_id == Some(node.id.as_str())
+            || node.pool != target_pool
+            || !availability_zones_compatible_for_peer_cache(
+                target_az,
+                node.availability_zone.as_deref(),
+            )
+            || matches!(
+                node.lifecycle_state,
+                NodeLifecycleState::Drained | NodeLifecycleState::Retired
+            )
+        {
+            continue;
+        }
+        if max_heartbeat_age_ms > 0
+            && now_unix_ms.saturating_sub(node.last_heartbeat_unix_ms) > max_heartbeat_age_ms
+        {
+            continue;
+        }
+        if let Some(addr) = node.peer_advertise_addr.as_deref()
+            && node.cached_artifacts.iter().any(|k| k == artifact_key)
+            && !out.iter().any(|existing: &String| existing == addr)
+        {
+            out.push(addr.to_owned());
+            if out.len() >= MAX_PEER_HINTS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Resolves same-AZ peer cache hints for a `Start` dispatch strictly from
+/// `nodes` and an optional point-looked-up `sandbox` record without loading
+/// full [`ControlState`].
+#[must_use]
+pub fn resolve_start_peer_hints_from_nodes(
+    nodes: &[PersistedNode],
+    sandbox: Option<&PersistedSandbox>,
+    target_node_id: &str,
+    dispatch: &NodeDispatch,
+    profiles: Option<&ProfileCatalog>,
+    now_unix_ms: u64,
+    max_heartbeat_age_ms: u64,
+) -> Vec<String> {
+    if !matches!(dispatch.request.command.kind, NodeCommandKind::Start) {
+        return Vec::new();
+    }
+    let target_node = nodes.iter().find(|node| node.id == target_node_id);
+    let target_pool = target_node.map_or_else(
+        || normalize_pool_id(&dispatch.request.spec.policy.pool),
+        PersistedNode::pool_id,
+    );
+    let target_az = target_node.and_then(|node| node.availability_zone.as_deref());
+
+    let mut desired_keys = Vec::new();
+    let mut push_key = |key: String| {
+        if !desired_keys.contains(&key) {
+            desired_keys.push(key);
+        }
+    };
+    if let Some(sb) = sandbox {
+        for key in sandbox_preferred_artifacts(sb, None, profiles) {
+            push_key(key);
+        }
+    } else {
+        if let Some(golden) = &dispatch.request.spec.policy.template_snapshot {
+            push_key(format_checkpoint_affinity_key(
+                &golden.source_sandbox,
+                &golden.checkpoint_id,
+            ));
+        }
+        if let Some(cas_key) = format_cas_affinity_key(&dispatch.request.spec.image_ref) {
+            push_key(cas_key);
+        }
+    }
+
+    let mut out = Vec::new();
+    rank_peer_hints_from_nodes(
+        nodes,
+        target_node_id,
+        target_pool,
+        target_az,
+        &desired_keys,
+        now_unix_ms,
+        max_heartbeat_age_ms,
+        &mut out,
+    );
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rank_peer_hints_from_nodes(
+    nodes: &[PersistedNode],
+    target_node_id: &str,
+    target_pool: &str,
+    target_az: Option<&str>,
+    desired_keys: &[String],
+    now_unix_ms: u64,
+    max_heartbeat_age_ms: u64,
+    out: &mut Vec<String>,
+) {
+    if desired_keys.is_empty() || out.len() >= MAX_PEER_HINTS {
+        return;
+    }
+    let mut ranked: Vec<(usize, bool, u64, &str, &str)> = nodes
+        .iter()
+        .filter_map(|node| {
+            if node.id == target_node_id || node.pool_id() != target_pool {
+                return None;
+            }
+            if !availability_zones_compatible_for_peer_cache(
+                target_az,
+                node.availability_zone.as_deref(),
+            ) {
+                return None;
+            }
+            if matches!(
+                node.lifecycle_state,
+                NodeLifecycleState::Drained | NodeLifecycleState::Retired
+            ) {
+                return None;
+            }
+            if max_heartbeat_age_ms > 0
+                && now_unix_ms.saturating_sub(node.last_heartbeat_unix_ms) > max_heartbeat_age_ms
+            {
+                return None;
+            }
+            let addr = node.peer_advertise_addr.as_deref()?;
+            let matches = desired_keys
+                .iter()
+                .filter(|key| node.cached_artifacts.iter().any(|cached| cached == *key))
+                .count();
+            if matches == 0 {
+                return None;
+            }
+            Some((
+                matches,
+                !node.preempting && node.lifecycle_state == NodeLifecycleState::Active,
+                node.capacity_memory_mib,
+                node.id.as_str(),
+                addr,
+            ))
+        })
+        .collect();
+
+    ranked.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then_with(|| right.1.cmp(&left.1))
+            .then_with(|| right.2.cmp(&left.2))
+            .then_with(|| left.3.cmp(right.3))
+    });
+
+    for (_, _, _, _, addr) in ranked {
+        if out.len() < MAX_PEER_HINTS && !out.iter().any(|existing| existing == addr) {
+            out.push(addr.to_owned());
+        }
     }
 }
 
@@ -7830,66 +8043,16 @@ impl ControlState {
             }
         }
 
-        if desired_keys.is_empty() || out.len() >= MAX_PEER_HINTS {
-            return out;
-        }
-
-        let mut ranked: Vec<(usize, bool, u64, &str, &str)> = self
-            .nodes
-            .iter()
-            .filter_map(|node| {
-                if node.id == target_node_id || node.pool_id() != target_pool {
-                    return None;
-                }
-                // Strictly same-AZ for all ordinary cache-acceleration peer hints.
-                if !availability_zones_compatible_for_peer_cache(
-                    target_az,
-                    node.availability_zone.as_deref(),
-                ) {
-                    return None;
-                }
-                if matches!(
-                    node.lifecycle_state,
-                    NodeLifecycleState::Drained | NodeLifecycleState::Retired
-                ) {
-                    return None;
-                }
-                if max_heartbeat_age_ms > 0
-                    && now_unix_ms.saturating_sub(node.last_heartbeat_unix_ms)
-                        > max_heartbeat_age_ms
-                {
-                    return None;
-                }
-                let addr = node.peer_advertise_addr.as_deref()?;
-                let matches = desired_keys
-                    .iter()
-                    .filter(|key| node.cached_artifacts.iter().any(|cached| cached == *key))
-                    .count();
-                if matches == 0 {
-                    return None;
-                }
-                Some((
-                    matches,
-                    !node.preempting && node.lifecycle_state == NodeLifecycleState::Active,
-                    node.capacity_memory_mib,
-                    node.id.as_str(),
-                    addr,
-                ))
-            })
-            .collect();
-
-        ranked.sort_by(|left, right| {
-            right
-                .0
-                .cmp(&left.0)
-                .then_with(|| right.1.cmp(&left.1))
-                .then_with(|| right.2.cmp(&left.2))
-                .then_with(|| left.3.cmp(right.3))
-        });
-
-        for (_, _, _, _, addr) in ranked {
-            push_unique(&mut out, addr.to_owned());
-        }
+        rank_peer_hints_from_nodes(
+            &self.nodes,
+            target_node_id,
+            target_pool,
+            target_az,
+            &desired_keys,
+            now_unix_ms,
+            max_heartbeat_age_ms,
+            &mut out,
+        );
         out
     }
 

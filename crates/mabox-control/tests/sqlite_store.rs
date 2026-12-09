@@ -424,3 +424,113 @@ fn sqlite_buffered_repository_writes_do_not_starve_tokio_workers() {
     drop(store);
     cleanup_db(&db_path);
 }
+
+#[test]
+fn narrow_repository_projections_match_load_state_bit_for_bit() {
+    use mabox_control::{NodeHeartbeatMetrics, tenant_allocated_disk_mib};
+    use mabox_core::AntiAffinityPolicy;
+
+    let db_path = temp_db_path("narrow-proj-parity");
+    let store = SqliteStore::open(&db_path).expect("open sqlite");
+
+    for (idx, az) in ["az-a", "az-b", "az-c"].iter().enumerate() {
+        let nid = NodeId::new(format!("proj-node-{idx}")).expect("nid");
+        store
+            .heartbeat_with_metrics(
+                &nid,
+                NodeHeartbeatMetrics {
+                    availability_zone: Some((*az).to_owned()),
+                    capacity_cpu: 16,
+                    capacity_memory_mib: 16_384,
+                    physical_cpu: 8,
+                    physical_memory_mib: 8_192,
+                    capacity_gpus: 2,
+                    ..NodeHeartbeatMetrics::default()
+                },
+                10_000 + idx as u64,
+            )
+            .expect("hb");
+    }
+
+    let spec = sample_spec();
+    for idx in 0..6_u32 {
+        let tenant = if idx < 4 { "acme" } else { "beta" };
+        let name = format!("sb-proj-{idx}");
+        let key = SandboxKey::new(tenant, SandboxId::new(name.clone()).expect("id")).expect("key");
+        let mut policy = SandboxPolicy {
+            disk_size_mib: Some(512 * (idx + 1)),
+            ..SandboxPolicy::default()
+        };
+        if idx < 2 {
+            policy.anti_affinity = Some(AntiAffinityPolicy::hard_az("pg-cluster:proj"));
+        }
+        let op = store
+            .create_with_policy(
+                &CreateRequest {
+                    key: key.clone(),
+                    spec: spec.clone(),
+                    idempotency_key: IdempotencyKey::new(format!("proj-cr-{idx}")).expect("idem"),
+                    now_unix_ms: 11_000 + u64::from(idx),
+                },
+                &policy,
+            )
+            .expect("create");
+        let nid = NodeId::new(format!("proj-node-{}", idx % 3)).expect("nid");
+        let cmd = store
+            .assign_node(
+                &key,
+                &nid,
+                op.sandbox.revision,
+                &IdempotencyKey::new(format!("proj-as-{idx}")).expect("idem"),
+            )
+            .expect("assign");
+        if idx == 3 {
+            // Transition one acme sandbox to Stopped so disk quota exclusion is verified.
+            store
+                .apply_node_event(
+                    &key,
+                    &NodeEvent {
+                        operation_id: cmd.operation_id,
+                        sandbox: name,
+                        generation: cmd.generation,
+                        fence_token: cmd.fence_token,
+                        observed: SandboxStateWire::Stopped,
+                        checkpoint: None,
+                        error: None,
+                        attestation: None,
+                    },
+                )
+                .expect("stop");
+        }
+    }
+
+    let full = store.load_state().expect("load_state");
+    assert_eq!(store.node_capacities(), full.node_capacities());
+    assert_eq!(store.list_nodes(), full.nodes);
+    assert_eq!(
+        store.get_node("proj-node-1"),
+        full.nodes.iter().find(|n| n.id == "proj-node-1").cloned()
+    );
+    assert_eq!(store.get_node("nonexistent-node"), None);
+    assert_eq!(
+        store.tenant_allocated_disk_mib("acme"),
+        tenant_allocated_disk_mib(&full, "acme")
+    );
+    assert_eq!(
+        store.tenant_allocated_disk_mib("beta"),
+        tenant_allocated_disk_mib(&full, "beta")
+    );
+    let mut narrow_peers = store.active_anti_affinity_peers("acme", "pg-cluster:proj", None);
+    let mut full_peers = full.active_anti_affinity_peers("acme", "pg-cluster:proj", None);
+    narrow_peers.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+    full_peers.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+    assert_eq!(narrow_peers, full_peers);
+    assert_eq!(narrow_peers.len(), 2);
+
+    let excl_peers = store.active_anti_affinity_peers("acme", "pg-cluster:proj", Some("sb-proj-0"));
+    assert_eq!(excl_peers.len(), 1);
+    assert_eq!(excl_peers[0].node_id, "proj-node-1");
+
+    drop(store);
+    cleanup_db(&db_path);
+}

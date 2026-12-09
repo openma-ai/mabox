@@ -351,6 +351,57 @@ pub trait ControlRepository: Send + Sync + fmt::Debug {
         sandbox_id: &'a str,
     ) -> RepoFuture<'a, Result<Option<PersistedSandbox>, StoreError>>;
 
+    /// Narrow read projection returning oversubscription-aware node capacity
+    /// views without loading unrelated tables (operations, audits, templates, etc.).
+    fn node_capacities(&self) -> RepoFuture<'_, Result<Vec<crate::NodeCapacityView>, StoreError>> {
+        Box::pin(async move { Ok(self.load_state().await?.node_capacities()) })
+    }
+
+    /// Narrow read projection returning all registered nodes in insertion order.
+    fn list_nodes(&self) -> RepoFuture<'_, Result<Vec<crate::PersistedNode>, StoreError>> {
+        Box::pin(async move { Ok(self.load_state().await?.nodes) })
+    }
+
+    /// Narrow O(1) lookup of a single registered node by `node_id`.
+    fn get_node<'a>(
+        &'a self,
+        node_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::PersistedNode>, StoreError>> {
+        Box::pin(async move {
+            Ok(self
+                .load_state()
+                .await?
+                .nodes
+                .into_iter()
+                .find(|n| n.id == node_id))
+        })
+    }
+
+    /// Narrow read projection summing non-`Stopped` allocated disk MiB for `tenant`.
+    fn tenant_allocated_disk_mib<'a>(
+        &'a self,
+        tenant: &'a str,
+    ) -> RepoFuture<'a, Result<u64, StoreError>> {
+        Box::pin(async move {
+            let state = self.load_state().await?;
+            Ok(crate::tenant_allocated_disk_mib(&state, tenant))
+        })
+    }
+
+    /// Narrow read projection returning active anti-affinity peers in
+    /// `(tenant, anti_affinity_key)` without materializing full [`ControlState`].
+    fn active_anti_affinity_peers<'a>(
+        &'a self,
+        tenant: &'a str,
+        anti_affinity_key: &'a str,
+        exclude_sandbox: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<mabox_core::fsm::postgres_ha::PlacedPeer>, StoreError>> {
+        Box::pin(async move {
+            let state = self.load_state().await?;
+            Ok(state.active_anti_affinity_peers(tenant, anti_affinity_key, exclude_sandbox))
+        })
+    }
+
     /// Persists or updates a dynamic edge-proxy heartbeat when backed by a
     /// shared multi-replica database (PostgreSQL).
     fn upsert_edge<'a>(
@@ -1044,6 +1095,37 @@ impl ControlRepository for NormalizedPostgresStore {
         sandbox_id: &'a str,
     ) -> RepoFuture<'a, Result<Option<PersistedSandbox>, StoreError>> {
         Box::pin(self.find_sandbox_by_id_async(sandbox_id))
+    }
+
+    fn node_capacities(&self) -> RepoFuture<'_, Result<Vec<crate::NodeCapacityView>, StoreError>> {
+        Box::pin(self.node_capacities_async())
+    }
+
+    fn list_nodes(&self) -> RepoFuture<'_, Result<Vec<crate::PersistedNode>, StoreError>> {
+        Box::pin(self.list_nodes_async())
+    }
+
+    fn get_node<'a>(
+        &'a self,
+        node_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::PersistedNode>, StoreError>> {
+        Box::pin(self.get_node_async(node_id))
+    }
+
+    fn tenant_allocated_disk_mib<'a>(
+        &'a self,
+        tenant: &'a str,
+    ) -> RepoFuture<'a, Result<u64, StoreError>> {
+        Box::pin(self.tenant_allocated_disk_mib_async(tenant))
+    }
+
+    fn active_anti_affinity_peers<'a>(
+        &'a self,
+        tenant: &'a str,
+        anti_affinity_key: &'a str,
+        exclude_sandbox: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<mabox_core::fsm::postgres_ha::PlacedPeer>, StoreError>> {
+        Box::pin(self.active_anti_affinity_peers_async(tenant, anti_affinity_key, exclude_sandbox))
     }
 
     fn upsert_edge<'a>(
@@ -2083,6 +2165,43 @@ impl ControlRepository for LsmStore {
         sandbox_id: &'a str,
     ) -> RepoFuture<'a, Result<Option<PersistedSandbox>, StoreError>> {
         Box::pin(std::future::ready(Ok(self.find_sandbox_by_id(sandbox_id))))
+    }
+
+    fn node_capacities(&self) -> RepoFuture<'_, Result<Vec<crate::NodeCapacityView>, StoreError>> {
+        Box::pin(std::future::ready(Ok(self.node_capacities())))
+    }
+
+    fn list_nodes(&self) -> RepoFuture<'_, Result<Vec<crate::PersistedNode>, StoreError>> {
+        Box::pin(std::future::ready(Ok(self.list_nodes())))
+    }
+
+    fn get_node<'a>(
+        &'a self,
+        node_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::PersistedNode>, StoreError>> {
+        Box::pin(std::future::ready(Ok(self.get_node(node_id))))
+    }
+
+    fn tenant_allocated_disk_mib<'a>(
+        &'a self,
+        tenant: &'a str,
+    ) -> RepoFuture<'a, Result<u64, StoreError>> {
+        Box::pin(std::future::ready(Ok(
+            self.tenant_allocated_disk_mib(tenant)
+        )))
+    }
+
+    fn active_anti_affinity_peers<'a>(
+        &'a self,
+        tenant: &'a str,
+        anti_affinity_key: &'a str,
+        exclude_sandbox: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<mabox_core::fsm::postgres_ha::PlacedPeer>, StoreError>> {
+        Box::pin(std::future::ready(Ok(self.active_anti_affinity_peers(
+            tenant,
+            anti_affinity_key,
+            exclude_sandbox,
+        ))))
     }
 
     fn fork_with_policy<'a>(
@@ -3237,6 +3356,43 @@ impl ControlRepository for SqliteStore {
         sandbox_id: &'a str,
     ) -> RepoFuture<'a, Result<Option<PersistedSandbox>, StoreError>> {
         Box::pin(std::future::ready(Ok(self.find_sandbox_by_id(sandbox_id))))
+    }
+
+    fn node_capacities(&self) -> RepoFuture<'_, Result<Vec<crate::NodeCapacityView>, StoreError>> {
+        Box::pin(std::future::ready(Ok(self.node_capacities())))
+    }
+
+    fn list_nodes(&self) -> RepoFuture<'_, Result<Vec<crate::PersistedNode>, StoreError>> {
+        Box::pin(std::future::ready(Ok(self.list_nodes())))
+    }
+
+    fn get_node<'a>(
+        &'a self,
+        node_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::PersistedNode>, StoreError>> {
+        Box::pin(std::future::ready(Ok(self.get_node(node_id))))
+    }
+
+    fn tenant_allocated_disk_mib<'a>(
+        &'a self,
+        tenant: &'a str,
+    ) -> RepoFuture<'a, Result<u64, StoreError>> {
+        Box::pin(std::future::ready(Ok(
+            self.tenant_allocated_disk_mib(tenant)
+        )))
+    }
+
+    fn active_anti_affinity_peers<'a>(
+        &'a self,
+        tenant: &'a str,
+        anti_affinity_key: &'a str,
+        exclude_sandbox: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<mabox_core::fsm::postgres_ha::PlacedPeer>, StoreError>> {
+        Box::pin(std::future::ready(Ok(self.active_anti_affinity_peers(
+            tenant,
+            anti_affinity_key,
+            exclude_sandbox,
+        ))))
     }
 
     fn fork_with_policy<'a>(

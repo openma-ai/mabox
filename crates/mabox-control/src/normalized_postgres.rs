@@ -2742,6 +2742,226 @@ impl NormalizedPostgresStore {
         ))
     }
 
+    /// Narrow 1-table SQL projection returning all registered nodes in insertion order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on DB query failure.
+    pub async fn list_nodes_async(&self) -> Result<Vec<PersistedNode>, StoreError> {
+        let client = self.get_client().await?;
+        let stmt = client
+            .prepare_cached(
+                "SELECT node_id, last_heartbeat_unix_ms, capacity_cpu, capacity_memory_mib, \
+                        physical_cpu, physical_memory_mib, host_memory_used_pct, host_cpu_used_pct, \
+                        preempting, pool, active_ingress_sandboxes, cached_artifacts, release_id, \
+                        agent_version, supported_compat_classes, lifecycle_state, drain_reason, \
+                        drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, isolation_classes, capabilities, \
+                        capacity_cpu_millicores, capacity_gpus, gpu_model, gpu_vram_mib, \
+                        cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, availability_zone, node_role, host_zram, mesh_advertise_addr, attestation_public_key \
+                 FROM mabox_nodes ORDER BY insert_order ASC",
+            )
+            .await
+            .map_err(backend_err)?;
+        let rows = client.query(&stmt, &[]).await.map_err(backend_err)?;
+        let mut nodes = Vec::with_capacity(rows.len());
+        for row in &rows {
+            nodes.push(decode_node(row)?);
+        }
+        Ok(nodes)
+    }
+
+    /// Narrow O(1) primary-key lookup of a single registered node by `node_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on DB query failure.
+    pub async fn get_node_async(&self, node_id: &str) -> Result<Option<PersistedNode>, StoreError> {
+        let client = self.get_client().await?;
+        let stmt = client
+            .prepare_cached(
+                "SELECT node_id, last_heartbeat_unix_ms, capacity_cpu, capacity_memory_mib, \
+                        physical_cpu, physical_memory_mib, host_memory_used_pct, host_cpu_used_pct, \
+                        preempting, pool, active_ingress_sandboxes, cached_artifacts, release_id, \
+                        agent_version, supported_compat_classes, lifecycle_state, drain_reason, \
+                        drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, isolation_classes, capabilities, \
+                        capacity_cpu_millicores, capacity_gpus, gpu_model, gpu_vram_mib, \
+                        cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, availability_zone, node_role, host_zram, mesh_advertise_addr, attestation_public_key \
+                 FROM mabox_nodes WHERE node_id = $1",
+            )
+            .await
+            .map_err(backend_err)?;
+        let Some(row) = client
+            .query_opt(&stmt, &[&node_id])
+            .await
+            .map_err(backend_err)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(decode_node(&row)?))
+    }
+
+    /// Narrow 2-table SQL projection computing [`crate::NodeCapacityView`]
+    /// without scanning operations, audit events, idempotency, checkpoints,
+    /// templates, or terminal sandboxes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on DB query failure.
+    pub async fn node_capacities_async(&self) -> Result<Vec<crate::NodeCapacityView>, StoreError> {
+        let client = self.get_client().await?;
+        let nodes_stmt = client
+            .prepare_cached(
+                "SELECT node_id, last_heartbeat_unix_ms, capacity_cpu, capacity_memory_mib, \
+                        physical_cpu, physical_memory_mib, host_memory_used_pct, host_cpu_used_pct, \
+                        preempting, pool, active_ingress_sandboxes, cached_artifacts, release_id, \
+                        agent_version, supported_compat_classes, lifecycle_state, drain_reason, \
+                        drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, isolation_classes, capabilities, \
+                        capacity_cpu_millicores, capacity_gpus, gpu_model, gpu_vram_mib, \
+                        cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, availability_zone, node_role, host_zram, mesh_advertise_addr, attestation_public_key \
+                 FROM mabox_nodes ORDER BY insert_order ASC",
+            )
+            .await
+            .map_err(backend_err)?;
+        let node_rows = client.query(&nodes_stmt, &[]).await.map_err(backend_err)?;
+        let mut nodes = Vec::with_capacity(node_rows.len());
+        for row in &node_rows {
+            nodes.push(decode_node(row)?);
+        }
+
+        let sb_stmt = client
+            .prepare_cached(
+                "SELECT assigned_node, observed, spec, policy, (checkpoint IS NOT NULL) \
+                 FROM mabox_sandboxes \
+                 WHERE assigned_node IS NOT NULL \
+                   AND observed NOT IN ('Stopped', 'Failed')",
+            )
+            .await
+            .map_err(backend_err)?;
+        let sb_rows = client.query(&sb_stmt, &[]).await.map_err(backend_err)?;
+        let mut usage: std::collections::HashMap<String, crate::NodeResourceUsage> =
+            std::collections::HashMap::new();
+        for row in &sb_rows {
+            let node_id: String = row.try_get(0).map_err(backend_err)?;
+            let observed_str: String = row.try_get(1).map_err(backend_err)?;
+            let observed = str_to_sandbox_state(&observed_str)?;
+            let spec: Json<PersistedSpec> = row.try_get(2).map_err(backend_err)?;
+            let policy: Json<SandboxPolicy> = row.try_get(3).map_err(backend_err)?;
+            let has_checkpoint: bool = row.try_get(4).map_err(backend_err)?;
+            let active_resources = matches!(
+                observed,
+                SandboxStateWire::Creating | SandboxStateWire::Running | SandboxStateWire::Stopping
+            );
+            let blocks_drain = mabox_core::fsm::rollout::is_sandbox_blocking_node_delete(
+                observed.into(),
+                has_checkpoint,
+            );
+            if !active_resources && !blocks_drain {
+                continue;
+            }
+            let entry = usage.entry(node_id).or_insert((0, 0, 0, 0, 0, 0));
+            if active_resources {
+                let effective_millicores = policy
+                    .0
+                    .cpu_millicores
+                    .unwrap_or_else(|| u32::from(spec.0.vcpu_count).saturating_mul(1_000));
+                entry.0 = entry.0.saturating_add(u32::from(spec.0.vcpu_count));
+                entry.1 = entry.1.saturating_add(u64::from(effective_millicores));
+                entry.2 = entry.2.saturating_add(u64::from(spec.0.memory_mib));
+                entry.3 = entry.3.saturating_add(u32::from(policy.0.gpu_count));
+                entry.4 = entry.4.saturating_add(1);
+            }
+            if blocks_drain {
+                entry.5 = entry.5.saturating_add(1);
+            }
+        }
+        Ok(nodes
+            .iter()
+            .map(|node| {
+                let node_usage = usage.get(&node.id).copied().unwrap_or((0, 0, 0, 0, 0, 0));
+                crate::build_node_capacity_view(node, node_usage)
+            })
+            .collect())
+    }
+
+    /// Narrow 1-query SQL sum of non-`Stopped` allocated disk MiB for `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on DB query failure.
+    pub async fn tenant_allocated_disk_mib_async(&self, tenant: &str) -> Result<u64, StoreError> {
+        let client = self.get_client().await?;
+        let stmt = client
+            .prepare_cached(
+                "SELECT COALESCE(SUM(COALESCE((policy->>'disk_size_mib')::bigint, 0)), 0)::bigint \
+                 FROM mabox_sandboxes \
+                 WHERE tenant_id = $1 AND observed <> 'Stopped'",
+            )
+            .await
+            .map_err(backend_err)?;
+        let total: i64 = client
+            .query_one(&stmt, &[&tenant])
+            .await
+            .map_err(backend_err)?
+            .try_get(0)
+            .map_err(backend_err)?;
+        Ok(u64::try_from(total.max(0)).unwrap_or(0))
+    }
+
+    /// Narrow 1-query SQL projection returning active anti-affinity peers in
+    /// `(tenant, anti_affinity_key)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on DB query failure.
+    pub async fn active_anti_affinity_peers_async(
+        &self,
+        tenant: &str,
+        anti_affinity_key: &str,
+        exclude_sandbox: Option<&str>,
+    ) -> Result<Vec<mabox_core::fsm::postgres_ha::PlacedPeer>, StoreError> {
+        let normalized_key = anti_affinity_key.trim();
+        let client = self.get_client().await?;
+        let stmt = client
+            .prepare_cached(
+                "SELECT s.sandbox_id, s.assigned_node, s.policy, n.availability_zone \
+                 FROM mabox_sandboxes s \
+                 LEFT JOIN mabox_nodes n ON n.node_id = s.assigned_node \
+                 WHERE s.tenant_id = $1 \
+                   AND s.assigned_node IS NOT NULL \
+                   AND s.observed IN ('Creating', 'Running', 'Stopping', 'Dormant') \
+                   AND s.policy ? 'anti_affinity'",
+            )
+            .await
+            .map_err(backend_err)?;
+        let rows = client.query(&stmt, &[&tenant]).await.map_err(backend_err)?;
+        let mut peers = Vec::new();
+        for row in &rows {
+            let sandbox_id: String = row.try_get(0).map_err(backend_err)?;
+            if exclude_sandbox == Some(sandbox_id.as_str()) {
+                continue;
+            }
+            let node_id: String = row.try_get(1).map_err(backend_err)?;
+            let policy: Json<SandboxPolicy> = row.try_get(2).map_err(backend_err)?;
+            let Some(peer_key) = policy
+                .0
+                .anti_affinity
+                .as_ref()
+                .map(mabox_core::AntiAffinityPolicy::normalized_key)
+            else {
+                continue;
+            };
+            if peer_key != normalized_key {
+                continue;
+            }
+            let az: Option<String> = row.try_get(3).map_err(backend_err)?;
+            peers.push(mabox_core::fsm::postgres_ha::PlacedPeer {
+                node_id,
+                availability_zone: az,
+            });
+        }
+        Ok(peers)
+    }
+
     /// Drops an exchange by `(tenant, exchange_id)` in PostgreSQL.
     ///
     /// # Errors

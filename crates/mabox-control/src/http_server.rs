@@ -10902,34 +10902,36 @@ fn parse_rebalance_request(
     Ok((cfg, req.dry_run))
 }
 
-fn handle_schedule_on_state(
-    state: &crate::ControlState,
-    runtime: &ServerRuntime,
+struct ParsedScheduleInput {
+    req: ScheduleRequest,
+    strategy: SchedulerStrategy,
+    now: u64,
+    max_age: u64,
+    isolation: crate::IsolationRequirement,
+    preferred: Vec<String>,
+}
+
+fn parse_schedule_input(
     config: &ServerConfig,
     body: &[u8],
-) -> HttpResponse {
-    let req = match serde_json::from_slice::<ScheduleRequest>(body) {
-        Ok(req) => req,
-        Err(error) => {
-            return HttpResponse::error(400, format!("invalid schedule request: {error}"));
-        }
-    };
+) -> Result<ParsedScheduleInput, HttpResponse> {
+    let req = serde_json::from_slice::<ScheduleRequest>(body)
+        .map_err(|error| HttpResponse::error(400, format!("invalid schedule request: {error}")))?;
     let strategy = match req.strategy.as_deref() {
-        Some(raw) => match SchedulerStrategy::parse(Some(raw)) {
-            Ok(strategy) => strategy,
-            Err(error) => return HttpResponse::error(400, error),
-        },
+        Some(raw) => {
+            SchedulerStrategy::parse(Some(raw)).map_err(|error| HttpResponse::error(400, error))?
+        }
         None => config.scheduler_strategy,
     };
     let now = req.now_unix_ms.unwrap_or_else(unix_now_ms);
     let max_age = req.max_heartbeat_age_ms.unwrap_or(60_000);
     if let Err(err) = req.isolation.validate() {
-        return HttpResponse::error(400, err);
+        return Err(HttpResponse::error(400, err));
     }
     if let Some(aa) = req.anti_affinity.as_ref()
         && let Err(err) = aa.validate()
     {
-        return HttpResponse::error(400, err);
+        return Err(HttpResponse::error(400, err));
     }
     let mut isolation = req.isolation.clone();
     if req.gpu_count > 0
@@ -10950,7 +10952,7 @@ fn handle_schedule_on_state(
             .required_capabilities
             .push(crate::RuntimeCapability::SubCoreCpu);
     }
-    let mut preferred = req.preferred_artifacts;
+    let mut preferred = req.preferred_artifacts.clone();
     if let Some(raw) = req.affinity_key.as_deref()
         && let Some(key) = crate::format_task_affinity_key(raw)
         && !preferred.contains(&key)
@@ -10966,37 +10968,85 @@ fn handle_schedule_on_state(
             preferred.push(key);
         }
     }
-    let sched_req = crate::SchedulingRequirements {
-        tenant: req
-            .tenant
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(crate::DEFAULT_TENANT),
-        cpu_millicores: req
-            .cpu_millicores
-            .unwrap_or_else(|| req.vcpu_count.saturating_mul(1_000)),
-        memory_mib: req.memory_mib,
-        gpu_count: req.gpu_count,
-        gpu_model: req.gpu_model.as_deref(),
-        min_cuda_driver: req.min_cuda_driver.as_deref(),
-        isolation,
-        required_compat_class: req.required_compat_class.as_deref(),
-        gpu_checkpoint_compat: None,
-        cloud_policy: config.cloud_isolation_policy.as_ref(),
-        anti_affinity: req.anti_affinity.as_ref(),
-        exclude_sandbox: None,
-    };
-    let node = state.select_node_for_requirements_with_in_flight(
-        &sched_req,
+    Ok(ParsedScheduleInput {
+        req,
+        strategy,
         now,
         max_age,
-        strategy,
-        req.pool.as_deref(),
-        &preferred,
-        Some(&runtime.in_flight_affinity),
+        isolation,
+        preferred,
+    })
+}
+
+async fn handle_schedule_async(
+    repo: &dyn ControlRepository,
+    runtime: &ServerRuntime,
+    config: &ServerConfig,
+    body: &[u8],
+) -> HttpResponse {
+    let parsed = match parse_schedule_input(config, body) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let tenant = parsed
+        .req
+        .tenant
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(crate::DEFAULT_TENANT);
+    let sched_req = crate::SchedulingRequirements {
+        tenant,
+        cpu_millicores: parsed
+            .req
+            .cpu_millicores
+            .unwrap_or_else(|| parsed.req.vcpu_count.saturating_mul(1_000)),
+        memory_mib: parsed.req.memory_mib,
+        gpu_count: parsed.req.gpu_count,
+        gpu_model: parsed.req.gpu_model.as_deref(),
+        min_cuda_driver: parsed.req.min_cuda_driver.as_deref(),
+        isolation: parsed.isolation,
+        required_compat_class: parsed.req.required_compat_class.as_deref(),
+        gpu_checkpoint_compat: None,
+        cloud_policy: config.cloud_isolation_policy.as_ref(),
+        anti_affinity: parsed.req.anti_affinity.as_ref(),
+        exclude_sandbox: None,
+    };
+    let mut capacities = match repo.node_capacities().await {
+        Ok(c) => c,
+        Err(error) => return error_response(ControlError::Store(error)),
+    };
+    runtime
+        .in_flight_affinity
+        .apply_to_node_capacities(&mut capacities, parsed.now);
+    let existing_peers = if let Some(aa) = sched_req.anti_affinity {
+        match repo
+            .active_anti_affinity_peers(sched_req.tenant, aa.normalized_key(), None)
+            .await
+        {
+            Ok(peers) => Some(peers),
+            Err(error) => return error_response(ControlError::Store(error)),
+        }
+    } else {
+        None
+    };
+    let node = crate::select_node_for_requirements_from_capacities_and_peers(
+        &capacities,
+        existing_peers.as_deref(),
+        &sched_req,
+        parsed.now,
+        parsed.max_age,
+        parsed.strategy,
+        parsed.req.pool.as_deref(),
+        &parsed.preferred,
     );
-    HttpResponse::json(200, ScheduleResponse { strategy, node })
+    HttpResponse::json(
+        200,
+        ScheduleResponse {
+            strategy: parsed.strategy,
+            node,
+        },
+    )
 }
 
 const MAX_BATCH_PREWARM_ITEMS: usize = 256;
@@ -11030,12 +11080,15 @@ async fn handle_nodes_batch_prewarm(
     };
     let pool =
         crate::normalize_pool_id(req.pool.as_deref().unwrap_or(crate::DEFAULT_POOL_ID)).to_owned();
-    let state = match repo.load_state().await {
-        Ok(s) => s,
+    let base_nodes = match repo.node_capacities().await {
+        Ok(n) => n,
         Err(error) => return error_response(ControlError::Store(error)),
     };
     let now_ms = unix_now_ms();
-    let nodes = state.node_capacities_with_in_flight(Some(&runtime.in_flight_affinity), now_ms);
+    let mut nodes = base_nodes.clone();
+    runtime
+        .in_flight_affinity
+        .apply_to_node_capacities(&mut nodes, now_ms);
     let max_heartbeat_age_ms = if nodes
         .iter()
         .any(|n| n.last_heartbeat_unix_ms >= 1_000_000_000_000)
@@ -11176,7 +11229,8 @@ async fn handle_nodes_batch_prewarm(
                         .iter()
                         .find(|n| n.id == *node_id)
                         .and_then(|n| n.availability_zone.as_deref());
-                    state.healthy_peer_addrs_for_artifact_in_az(
+                    crate::healthy_peer_addrs_for_artifact_in_az_from_capacities(
+                        &base_nodes,
                         cas_key,
                         &pool,
                         target_az,
@@ -12556,19 +12610,11 @@ async fn dispatch_repository_async(
             }
             Err(error) => error_response(ControlError::Store(error)),
         },
-        ("GET", "/v1/nodes") => match repo.load_state().await {
-            Ok(state) => HttpResponse::json(
-                200,
-                NodesView {
-                    nodes: state.node_capacities(),
-                },
-            ),
+        ("GET", "/v1/nodes") => match repo.node_capacities().await {
+            Ok(nodes) => HttpResponse::json(200, NodesView { nodes }),
             Err(error) => error_response(ControlError::Store(error)),
         },
-        ("POST", "/v1/schedule") => match repo.load_state().await {
-            Ok(state) => handle_schedule_on_state(&state, runtime, config, body),
-            Err(error) => error_response(ControlError::Store(error)),
-        },
+        ("POST", "/v1/schedule") => handle_schedule_async(repo, runtime, config, body).await,
         ("POST", "/v1/nodes/defrag") => {
             match parse_defrag_request(body, config.migration_transport) {
                 Ok((defrag_cfg, dry_run)) => {
@@ -13664,8 +13710,7 @@ async fn command_repository_async(
                 && config.max_tenant_disk_mib.is_some()
                 && let Some(requested_disk_mib) = policy.disk_size_mib
             {
-                let state = repo.load_state().await?;
-                let allocated = tenant_allocated_disk_mib(&state, &tenant);
+                let allocated = repo.tenant_allocated_disk_mib(&tenant).await?;
                 config.check_tenant_disk_quota(
                     &tenant,
                     allocated,
@@ -14618,10 +14663,7 @@ async fn record_builder_template_affinity_async(
     let Ok(node_id) = NodeId::new(builder_node_id.to_owned()) else {
         return;
     };
-    let Ok(state) = repo.load_state().await else {
-        return;
-    };
-    let Some(existing) = state.nodes.iter().find(|n| n.id == builder_node_id) else {
+    let Ok(Some(existing)) = repo.get_node(builder_node_id).await else {
         return;
     };
     let mut merged = existing.cached_artifacts.clone();
@@ -14693,7 +14735,7 @@ async fn maybe_auto_prewarm_template_async(
     if template.status != TemplateStatus::Ready {
         return;
     }
-    let Ok(state) = repo.load_state().await else {
+    let Ok(nodes) = repo.node_capacities().await else {
         return;
     };
     let heat = runtime
@@ -14702,7 +14744,7 @@ async fn maybe_auto_prewarm_template_async(
     let plan = crate::plan_template_prewarm(
         template,
         None,
-        &state.node_capacities(),
+        &nodes,
         now_unix_ms,
         60_000,
         heat,
@@ -14757,10 +14799,9 @@ async fn maybe_auto_prewarm_for_joining_node_async(
     let Ok(templates) = repo.list_templates(None).await else {
         return;
     };
-    let Ok(state) = repo.load_state().await else {
+    let Ok(nodes) = repo.node_capacities().await else {
         return;
     };
-    let nodes = state.node_capacities();
     let mut ranked: Vec<(usize, bool, TemplateRecord)> = templates
         .into_iter()
         .filter(|t| t.status == TemplateStatus::Ready && t.pool() == pool)
@@ -14835,15 +14876,46 @@ async fn attach_peer_hints_to_commands(
     if !needs_enrichment {
         return;
     }
-    let Ok(state) = repo.load_state().await else {
-        return;
-    };
     let effective_now = if now_unix_ms > 0 {
         now_unix_ms
     } else {
         unix_now_ms()
     };
     let max_age_ms = if effective_now > 0 { 60_000 } else { 0 };
+    let needs_full_migration_state = commands.iter().any(|dispatch| {
+        matches!(
+            dispatch.request.command.kind,
+            NodeCommandKind::Restore { .. } | NodeCommandKind::Snapshot { .. }
+        )
+    });
+    if !needs_full_migration_state {
+        let Ok(nodes) = repo.list_nodes().await else {
+            return;
+        };
+        for dispatch in commands.iter_mut() {
+            if matches!(dispatch.request.command.kind, NodeCommandKind::Start) {
+                let sandbox = repo
+                    .find_sandbox_by_id(&dispatch.request.command.sandbox)
+                    .await
+                    .ok()
+                    .flatten()
+                    .filter(|sb| sb.tenant == dispatch.tenant);
+                dispatch.request.peer_hints = crate::resolve_start_peer_hints_from_nodes(
+                    &nodes,
+                    sandbox.as_ref(),
+                    target_node_id,
+                    dispatch,
+                    Some(&config.profiles),
+                    effective_now,
+                    max_age_ms,
+                );
+            }
+        }
+        return;
+    }
+    let Ok(state) = repo.load_state().await else {
+        return;
+    };
     for dispatch in commands.iter_mut() {
         state.enrich_dispatch_for_peer_migration(
             target_node_id,

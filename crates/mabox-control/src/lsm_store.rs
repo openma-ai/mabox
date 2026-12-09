@@ -1795,6 +1795,114 @@ impl LsmStore {
         self.inner.flush_all()
     }
 
+    /// Lock-free narrow projection computing [`crate::NodeCapacityView`] directly
+    /// from `nodes` and `sandboxes` `papaya` tables without cloning sandboxes or
+    /// loading operations, audit events, idempotency, checkpoints, or templates.
+    #[must_use]
+    pub fn node_capacities(&self) -> Vec<crate::NodeCapacityView> {
+        let node_guard = self.inner.nodes.pin();
+        let mut ordered_nodes: Vec<(u64, &PersistedNode)> = node_guard
+            .values()
+            .map(|entry| (entry.order, &entry.item))
+            .collect();
+        ordered_nodes.sort_by_key(|(order, _)| *order);
+        let sb_guard = self.inner.sandboxes.pin();
+        crate::compute_node_capacities(
+            ordered_nodes.into_iter().map(|(_, node)| node),
+            sb_guard.values().map(|entry| &entry.item),
+        )
+    }
+
+    /// Lock-free narrow projection returning all registered [`PersistedNode`]
+    /// records in insertion order without loading any other tables.
+    #[must_use]
+    pub fn list_nodes(&self) -> Vec<PersistedNode> {
+        let node_guard = self.inner.nodes.pin();
+        let mut ordered_nodes: Vec<(u64, PersistedNode)> = node_guard
+            .values()
+            .map(|entry| (entry.order, entry.item.clone()))
+            .collect();
+        ordered_nodes.sort_by_key(|(order, _)| *order);
+        ordered_nodes.into_iter().map(|(_, node)| node).collect()
+    }
+
+    /// O(1) lock-free lookup of a single [`PersistedNode`] by `node_id`.
+    #[must_use]
+    pub fn get_node(&self, node_id: &str) -> Option<PersistedNode> {
+        self.inner
+            .nodes
+            .pin()
+            .get(node_id)
+            .map(|entry| entry.item.clone())
+    }
+
+    /// Lock-free zero-allocation sum of non-`Stopped` allocated disk MiB for
+    /// `tenant`, matching [`crate::tenant_allocated_disk_mib`].
+    #[must_use]
+    pub fn tenant_allocated_disk_mib(&self, tenant: &str) -> u64 {
+        self.inner
+            .sandboxes
+            .pin()
+            .values()
+            .filter(|entry| {
+                entry.item.tenant == tenant && entry.item.observed != SandboxStateWire::Stopped
+            })
+            .map(|entry| u64::from(entry.item.policy.disk_size_mib.unwrap_or(0)))
+            .sum()
+    }
+
+    /// Lock-free narrow projection returning active anti-affinity peers in
+    /// `(tenant, anti_affinity_key)` without materializing [`ControlState`].
+    #[must_use]
+    pub fn active_anti_affinity_peers(
+        &self,
+        tenant: &str,
+        anti_affinity_key: &str,
+        exclude_sandbox: Option<&str>,
+    ) -> Vec<mabox_core::fsm::postgres_ha::PlacedPeer> {
+        let normalized_key = anti_affinity_key.trim();
+        let node_guard = self.inner.nodes.pin();
+        self.inner
+            .sandboxes
+            .pin()
+            .values()
+            .filter_map(|entry| {
+                let sb = &entry.item;
+                if sb.tenant != tenant {
+                    return None;
+                }
+                if exclude_sandbox == Some(sb.sandbox.as_str()) {
+                    return None;
+                }
+                if !matches!(
+                    sb.observed,
+                    SandboxStateWire::Creating
+                        | SandboxStateWire::Running
+                        | SandboxStateWire::Stopping
+                        | SandboxStateWire::Dormant
+                ) {
+                    return None;
+                }
+                let node_id = sb.assigned_node.as_deref()?;
+                let peer_key = sb
+                    .policy
+                    .anti_affinity
+                    .as_ref()
+                    .map(mabox_core::AntiAffinityPolicy::normalized_key)?;
+                if peer_key != normalized_key {
+                    return None;
+                }
+                let az = node_guard
+                    .get(node_id)
+                    .and_then(|n| n.item.availability_zone.clone());
+                Some(mabox_core::fsm::postgres_ha::PlacedPeer {
+                    node_id: node_id.to_owned(),
+                    availability_zone: az,
+                })
+            })
+            .collect()
+    }
+
     /// Loads a snapshot of the complete control-plane state from the lock-free
     /// in-memory tables sorted in deterministic insertion order.
     ///

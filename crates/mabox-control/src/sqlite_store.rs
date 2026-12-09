@@ -2870,6 +2870,43 @@ impl SqliteStore {
     pub fn find_sandbox_by_id(&self, sandbox_id: &str) -> Option<PersistedSandbox> {
         self.inner.find_sandbox_by_id(sandbox_id)
     }
+
+    /// Lock-free narrow node capacity projection without loading full state.
+    #[must_use]
+    pub fn node_capacities(&self) -> Vec<crate::NodeCapacityView> {
+        self.inner.node_capacities()
+    }
+
+    /// Lock-free narrow projection returning all registered nodes.
+    #[must_use]
+    pub fn list_nodes(&self) -> Vec<crate::PersistedNode> {
+        self.inner.list_nodes()
+    }
+
+    /// O(1) lock-free lookup of a single registered node by `node_id`.
+    #[must_use]
+    pub fn get_node(&self, node_id: &str) -> Option<crate::PersistedNode> {
+        self.inner.get_node(node_id)
+    }
+
+    /// Lock-free zero-allocation sum of non-`Stopped` allocated disk MiB for `tenant`.
+    #[must_use]
+    pub fn tenant_allocated_disk_mib(&self, tenant: &str) -> u64 {
+        self.inner.tenant_allocated_disk_mib(tenant)
+    }
+
+    /// Lock-free narrow projection returning active anti-affinity peers in
+    /// `(tenant, anti_affinity_key)`.
+    #[must_use]
+    pub fn active_anti_affinity_peers(
+        &self,
+        tenant: &str,
+        anti_affinity_key: &str,
+        exclude_sandbox: Option<&str>,
+    ) -> Vec<mabox_core::fsm::postgres_ha::PlacedPeer> {
+        self.inner
+            .active_anti_affinity_peers(tenant, anti_affinity_key, exclude_sandbox)
+    }
 }
 
 impl ControlStore for SqliteStore {

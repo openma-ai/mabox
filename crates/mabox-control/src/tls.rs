@@ -2,9 +2,11 @@
 //! loading, and peer client certificate identity extraction for
 //! `mabox-control-server`, `mabox-node-agent`, and `mabox` CLI.
 
+use std::collections::HashMap;
 use std::env;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::SystemTime;
 
 use openssl::nid::Nid;
 use openssl::x509::X509;
@@ -107,11 +109,73 @@ impl TlsServerOptions {
 
 /// Client-side TLS / mTLS configuration (`MABOX_TLS_CA_FILE`,
 /// `MABOX_TLS_CLIENT_CERT_FILE`, `MABOX_TLS_CLIENT_KEY_FILE`).
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
 pub struct TlsClientOptions {
     pub ca_file: Option<PathBuf>,
     pub client_cert_file: Option<PathBuf>,
     pub client_key_file: Option<PathBuf>,
+}
+
+/// Metadata fingerprint of a PEM file used to invalidate cached `ClientConfig`
+/// instances and pooled TLS sessions automatically when certificates rotate on disk.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct FileFingerprint {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+/// Cache key identifying an exact [`TlsClientOptions`] configuration plus the
+/// current on-disk fingerprints of any configured PEM files.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct TlsClientCacheKey {
+    options: TlsClientOptions,
+    ca: Option<FileFingerprint>,
+    client_cert: Option<FileFingerprint>,
+    client_key: Option<FileFingerprint>,
+}
+
+const MAX_CACHED_CLIENT_CONFIGS: usize = 64;
+
+static DEFAULT_CLIENT_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+static CLIENT_CONFIG_CACHE: OnceLock<RwLock<HashMap<TlsClientCacheKey, Arc<ClientConfig>>>> =
+    OnceLock::new();
+
+fn stat_file_fingerprint(path: &Path) -> Result<FileFingerprint, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|err| format!("failed to stat PEM file {}: {err}", path.display()))?;
+    Ok(FileFingerprint {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    })
+}
+
+pub(crate) fn tls_client_cache_key(opts: &TlsClientOptions) -> Result<TlsClientCacheKey, String> {
+    if opts.client_cert_file.is_some() ^ opts.client_key_file.is_some() {
+        return Err(
+            "client_cert_file and client_key_file must both be specified for mTLS".to_owned(),
+        );
+    }
+    let ca = opts
+        .ca_file
+        .as_deref()
+        .map(stat_file_fingerprint)
+        .transpose()?;
+    let client_cert = opts
+        .client_cert_file
+        .as_deref()
+        .map(stat_file_fingerprint)
+        .transpose()?;
+    let client_key = opts
+        .client_key_file
+        .as_deref()
+        .map(stat_file_fingerprint)
+        .transpose()?;
+    Ok(TlsClientCacheKey {
+        options: opts.clone(),
+        ca,
+        client_cert,
+        client_key,
+    })
 }
 
 impl TlsClientOptions {
@@ -217,13 +281,47 @@ pub fn build_rustls_server_config(opts: &TlsServerOptions) -> Result<Arc<ServerC
     Ok(Arc::new(cfg))
 }
 
-/// Builds a native `rustls` [`ClientConfig`] honoring custom CA bundles and
-/// optional mTLS client certificate + private key authentication.
+/// Builds (or returns a cached) native `rustls` [`ClientConfig`] honoring
+/// custom CA bundles and optional mTLS client certificate + private key
+/// authentication.
+///
+/// File-backed configurations are automatically invalidated if the underlying
+/// PEM file size or modification timestamp changes on disk.
 ///
 /// # Errors
 ///
 /// Returns an error if CA or client cert/key files cannot be read or parsed.
 pub fn build_rustls_client_config(opts: &TlsClientOptions) -> Result<Arc<ClientConfig>, String> {
+    if opts.ca_file.is_none() && opts.client_cert_file.is_none() && opts.client_key_file.is_none() {
+        if let Some(cached) = DEFAULT_CLIENT_CONFIG.get() {
+            return Ok(Arc::clone(cached));
+        }
+        let built = build_rustls_client_config_uncached(opts)?;
+        let _ = DEFAULT_CLIENT_CONFIG.set(Arc::clone(&built));
+        return Ok(built);
+    }
+
+    let key = tls_client_cache_key(opts)?;
+    let cache = CLIENT_CONFIG_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = cache.read()
+        && let Some(existing) = guard.get(&key)
+    {
+        return Ok(Arc::clone(existing));
+    }
+
+    let built = build_rustls_client_config_uncached(opts)?;
+    if let Ok(mut guard) = cache.write() {
+        if guard.len() >= MAX_CACHED_CLIENT_CONFIGS {
+            guard.clear();
+        }
+        guard.insert(key, Arc::clone(&built));
+    }
+    Ok(built)
+}
+
+fn build_rustls_client_config_uncached(
+    opts: &TlsClientOptions,
+) -> Result<Arc<ClientConfig>, String> {
     install_rustls_crypto_provider();
     let mut roots = RootCertStore::empty();
     if let Some(ca_path) = &opts.ca_file {
@@ -542,6 +640,49 @@ mod tests {
         assert!(peer.matches_node_id("worker-mtls-1"));
         assert!(!peer.matches_node_id("other-worker"));
         assert!(rogue_rejected, "rogue client cert must be rejected by mTLS");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn client_config_cache_reuses_arc_and_invalidates_on_file_rotation() {
+        // Default webpki_roots config hits the lock-free OnceLock fast path.
+        let def1 = build_rustls_client_config(&TlsClientOptions::default()).expect("default 1");
+        let def2 = build_rustls_client_config(&TlsClientOptions::default()).expect("default 2");
+        assert!(Arc::ptr_eq(&def1, &def2));
+
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-tls-cache-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("epoch")
+                .as_nanos()
+        ));
+        let pki = test_pki::generate(&dir, "worker-cache-1");
+        let opts = TlsClientOptions {
+            ca_file: Some(pki.ca_cert_path.clone()),
+            client_cert_file: Some(pki.client_cert_path.clone()),
+            client_key_file: Some(pki.client_key_path.clone()),
+        };
+
+        let first = build_rustls_client_config(&opts).expect("first build");
+        let second = build_rustls_client_config(&opts).expect("cached build");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "unchanged PEM files must reuse cached ClientConfig Arc"
+        );
+
+        // Rotate CA bundle by appending a trailing newline (changes file length).
+        let mut ca_bytes = std::fs::read(&pki.ca_cert_path).expect("read ca");
+        ca_bytes.push(b'\n');
+        std::fs::write(&pki.ca_cert_path, &ca_bytes).expect("rewrite ca");
+
+        let rotated = build_rustls_client_config(&opts).expect("rebuilt after rotation");
+        assert!(
+            !Arc::ptr_eq(&first, &rotated),
+            "rotated PEM file must invalidate cached ClientConfig"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

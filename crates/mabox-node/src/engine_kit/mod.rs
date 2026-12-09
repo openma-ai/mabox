@@ -64,6 +64,7 @@ pub use net_pool::{
     EGRESS_FENCED_MARKER_FILENAME, VethPoolBackend, VethPoolConfig, VethSlotAttachment,
     VethSlotPool, VethSlotPoolStats, parse_orphan_veth_slot_ids,
 };
+pub(crate) use oci_rootfs::ChunkedTarWriter;
 pub use oci_rootfs::{
     UpperdirSnapshotManifest, attach_erofs_fscache_lowerdir, attach_lazy_oci_vfs_lowerdir,
     clone_tree_cow, copy_tree_cow_with_hides, discover_static_pause_bin,

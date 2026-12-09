@@ -163,6 +163,16 @@ impl UblkProviderStats {
         self.remote_misses_total.fetch_add(count, Ordering::Relaxed);
     }
 
+    #[cfg(test)]
+    pub(crate) fn read_ops_total(&self) -> u64 {
+        self.read_ops_total.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cache_hits_total(&self) -> u64 {
+        self.cache_hits_total.load(Ordering::Relaxed)
+    }
+
     /// Renders Prometheus `0.0.4` metrics combining monotonic counters with live lease gauges.
     #[must_use]
     #[allow(clippy::too_many_lines)]

@@ -961,6 +961,71 @@ fn run_ip(args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
+fn run_ip_batch(netns: Option<&str>, force: bool, script: &str) -> Result<(), String> {
+    let mut cmd = Command::new("ip");
+    if let Some(ns) = netns {
+        cmd.args(["-n", ns]);
+    }
+    if force {
+        cmd.arg("-force");
+    }
+    cmd.args(["-batch", "-"]);
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("spawn ip -batch - (netns={netns:?}): {err}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(script.as_bytes())
+            .map_err(|err| format!("write ip -batch - script: {err}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|err| format!("wait ip -batch -: {err}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "ip -batch - (netns={netns:?}) failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+fn render_veth_host_ip_batch(slot: &PrewarmedSlot, host_cidr: &str) -> String {
+    format!(
+        "netns add {}\n\
+link add {} type veth peer name {} netns {}\n\
+addr add {host_cidr} dev {}\n\
+link set dev {} up\n",
+        slot.netns_name,
+        slot.host_veth,
+        slot.container_veth,
+        slot.netns_name,
+        slot.host_veth,
+        slot.host_veth
+    )
+}
+
+fn render_veth_netns_ip_batch(slot: &PrewarmedSlot, container_cidr: &str, gw: &str) -> String {
+    format!(
+        "link set lo up\n\
+link set {} name eth0\n\
+addr add {container_cidr} dev eth0\n\
+link set dev eth0 up\n\
+route add default via {gw} dev eth0\n",
+        slot.container_veth
+    )
+}
+
+fn render_veth_teardown_ip_batch(slot: &PrewarmedSlot) -> String {
+    format!(
+        "link del dev {}\nnetns delete {}\n",
+        slot.host_veth, slot.netns_name
+    )
+}
+
 fn apply_nft_ruleset(ruleset: &str) -> Result<(), String> {
     let mut child = Command::new("nft")
         .args(["-f", "-"])
@@ -991,62 +1056,22 @@ fn provision_linux_veth_slot(slot: &PrewarmedSlot) -> Result<(), String> {
     let container_cidr = format!("{}/30", slot.container_ip);
     let gw = slot.host_ip.to_string();
 
-    // Defensively clear any leftover netns/veth from a previous crash.
-    let _ = run_ip(&["link", "del", &slot.host_veth]);
-    let _ = run_ip(&["netns", "delete", &slot.netns_name]);
+    // Only spawn cleanup if a leftover netns/veth actually exists from a prior crash.
+    #[cfg(target_os = "linux")]
+    let has_leftover = Path::new(&format!("/sys/class/net/{}", slot.host_veth)).exists()
+        || slot.netns_path.exists()
+        || Path::new(&format!("/run/netns/{}", slot.netns_name)).exists();
+    #[cfg(not(target_os = "linux"))]
+    let has_leftover = true;
+    if has_leftover {
+        teardown_linux_veth_slot(slot);
+    }
 
     let res: Result<(), String> = (|| {
-        run_ip(&["netns", "add", &slot.netns_name])?;
-        run_ip(&[
-            "link",
-            "add",
-            &slot.host_veth,
-            "type",
-            "veth",
-            "peer",
-            "name",
-            &slot.container_veth,
-        ])?;
-        run_ip(&[
-            "link",
-            "set",
-            &slot.container_veth,
-            "netns",
-            &slot.netns_name,
-        ])?;
-        run_ip(&["addr", "add", &host_cidr, "dev", &slot.host_veth])?;
-        run_ip(&["link", "set", &slot.host_veth, "up"])?;
-        run_ip(&["-n", &slot.netns_name, "link", "set", "lo", "up"])?;
-        run_ip(&[
-            "-n",
-            &slot.netns_name,
-            "link",
-            "set",
-            &slot.container_veth,
-            "name",
-            "eth0",
-        ])?;
-        run_ip(&[
-            "-n",
-            &slot.netns_name,
-            "addr",
-            "add",
-            &container_cidr,
-            "dev",
-            "eth0",
-        ])?;
-        run_ip(&["-n", &slot.netns_name, "link", "set", "eth0", "up"])?;
-        run_ip(&[
-            "-n",
-            &slot.netns_name,
-            "route",
-            "add",
-            "default",
-            "via",
-            &gw,
-            "dev",
-            "eth0",
-        ])?;
+        let host_batch = render_veth_host_ip_batch(slot, &host_cidr);
+        run_ip_batch(None, false, &host_batch)?;
+        let netns_batch = render_veth_netns_ip_batch(slot, &container_cidr, &gw);
+        run_ip_batch(Some(&slot.netns_name), false, &netns_batch)?;
         Ok(())
     })();
     if let Err(err) = res {
@@ -1153,8 +1178,8 @@ pub fn parse_orphan_veth_slot_ids(
 }
 
 fn teardown_linux_veth_slot(slot: &PrewarmedSlot) {
-    let _ = run_ip(&["link", "del", &slot.host_veth]);
-    let _ = run_ip(&["netns", "delete", &slot.netns_name]);
+    let batch = render_veth_teardown_ip_batch(slot);
+    let _ = run_ip_batch(None, true, &batch);
 }
 
 #[cfg(test)]

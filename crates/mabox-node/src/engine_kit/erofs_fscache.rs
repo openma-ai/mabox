@@ -8,6 +8,8 @@
 //! and `ErofsDomainLeaseFsm`, `INV-S14`). Zero `unsafe` code.
 
 use std::collections::BTreeMap;
+#[cfg(target_os = "linux")]
+use std::collections::HashMap;
 use std::env;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -838,12 +840,14 @@ fn close_kernel_anon_fd(raw_fd: i32) {
     let _ = nix::unistd::close(KernelOwnedAnonFd(raw_fd));
 }
 
-/// Safe (`unsafe`-free) Linux `/dev/cachefiles` transport using `/proc/self/fd/<fd>`
-/// for sparse backing writes and `nix::unistd::close` for fd teardown.
+/// Safe (`unsafe`-free) Linux `/dev/cachefiles` transport using cached
+/// `/proc/self/fd/<fd>` handles for sparse backing writes and
+/// `nix::unistd::close` for fd teardown.
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub struct LinuxCachefilesTransport {
     dev: Mutex<Option<File>>,
+    opened_backing_fds: Mutex<HashMap<u32, Arc<File>>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -860,6 +864,7 @@ impl LinuxCachefilesTransport {
             .open("/dev/cachefiles")?;
         Ok(Self {
             dev: Mutex::new(Some(file)),
+            opened_backing_fds: Mutex::new(HashMap::new()),
         })
     }
 
@@ -906,13 +911,31 @@ impl CachefilesTransport for LinuxCachefilesTransport {
         data: &[u8],
     ) -> Result<(), String> {
         use std::os::unix::fs::FileExt;
-        let path = format!("/proc/self/fd/{anon_fd}");
-        let file = OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .map_err(|err| format!("open {path}: {err}"))?;
+        let cached = {
+            let guard = self
+                .opened_backing_fds
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.get(&anon_fd).cloned()
+        };
+        let file = if let Some(hit) = cached {
+            hit
+        } else {
+            let path = format!("/proc/self/fd/{anon_fd}");
+            let opened = Arc::new(
+                OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .map_err(|err| format!("open {path}: {err}"))?,
+            );
+            let mut guard = self
+                .opened_backing_fds
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(guard.entry(anon_fd).or_insert_with(|| Arc::clone(&opened)))
+        };
         file.write_all_at(data, offset)
-            .map_err(|err| format!("pwrite {path} at {offset}: {err}"))
+            .map_err(|err| format!("pwrite /proc/self/fd/{anon_fd} at {offset}: {err}"))
     }
 
     fn finish_read(
@@ -931,12 +954,26 @@ impl CachefilesTransport for LinuxCachefilesTransport {
     }
 
     fn close_anon_fd(&self, _object_id: u32, anon_fd: u32) {
+        {
+            let mut guard = self
+                .opened_backing_fds
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.remove(&anon_fd);
+        }
         if let Ok(raw_fd) = i32::try_from(anon_fd) {
             close_kernel_anon_fd(raw_fd);
         }
     }
 
     fn close_device(&self) {
+        {
+            let mut guard = self
+                .opened_backing_fds
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.clear();
+        }
         let mut guard = self.dev.lock().unwrap_or_else(PoisonError::into_inner);
         guard.take();
     }
@@ -1747,18 +1784,15 @@ impl SharedErofsMountManager {
             ErofsMountMode::LinuxKernelFscache => {
                 #[cfg(target_os = "linux")]
                 {
-                    let opts = format!("ro,fsid={fsid},domain_id={}", self.domain_id);
-                    let output = std::process::Command::new("mount")
-                        .args(["-t", "erofs", "none", "-o", &opts])
-                        .arg(lower_dir)
-                        .output()
-                        .map_err(|err| format!("spawn mount -t erofs fscache: {err}"))?;
-                    if !output.status.success() {
-                        return Err(format!(
-                            "mount -t erofs -o {opts} failed: {}",
-                            String::from_utf8_lossy(&output.stderr).trim()
-                        ));
-                    }
+                    let opts = format!("fsid={fsid},domain_id={}", self.domain_id);
+                    nix::mount::mount(
+                        Some("none"),
+                        lower_dir,
+                        Some("erofs"),
+                        nix::mount::MsFlags::MS_RDONLY,
+                        Some(opts.as_str()),
+                    )
+                    .map_err(|err| format!("mount -t erofs -o ro,{opts} failed: {err}"))?;
                     let _ = backing;
                     Ok(())
                 }
@@ -1794,10 +1828,7 @@ impl SharedErofsMountManager {
             ErofsMountMode::LinuxKernelFscache => {
                 #[cfg(target_os = "linux")]
                 {
-                    let _ = std::process::Command::new("umount")
-                        .arg("-l")
-                        .arg(lower_dir)
-                        .status();
+                    let _ = nix::mount::umount2(lower_dir, nix::mount::MntFlags::MNT_DETACH);
                 }
                 #[cfg(not(target_os = "linux"))]
                 let _ = lower_dir;

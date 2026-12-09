@@ -4,9 +4,10 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -17,6 +18,8 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue, WWW_AUTHENT
 use reqwest::{Client, Response, StatusCode};
 use serde::Deserialize;
 use sha2::{Digest as ShaDigest, Sha256};
+use tokio::sync::{RwLock, Semaphore, mpsc};
+use tokio::task::JoinSet;
 
 use crate::{
     OciError, OciImageConfig, OciImageRef, OciPlatform, OciSource, base64_decode, base64_encode,
@@ -33,6 +36,9 @@ const ACCEPT_MANIFEST_HEADERS: &str = concat!(
 const MEDIA_OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
 const MEDIA_DOCKER_MANIFEST_LIST: &str =
     "application/vnd.docker.distribution.manifest.list.v2+json";
+const MAX_CONCURRENT_LAYER_PULLS: usize = 6;
+const BLOB_IO_BUFFER_BYTES: usize = 256 * 1024;
+const BLOB_STREAM_CHANNEL_CAPACITY: usize = 16;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -261,7 +267,14 @@ impl OciRegistryClient {
     ) -> Result<PulledOciImage, OciError> {
         match source {
             OciSource::LocalLayout { path, selector } => {
-                Self::pull_local_layout(path, selector.as_deref(), platform)
+                let layout_dir = path.clone();
+                let selector = selector.clone();
+                let platform = platform.clone();
+                tokio::task::spawn_blocking(move || {
+                    Self::pull_local_layout(&layout_dir, selector.as_deref(), &platform)
+                })
+                .await
+                .map_err(|err| OciError::Io(io::Error::other(format!("layout pull join: {err}"))))?
             }
             OciSource::Registry(image_ref) => {
                 self.pull_remote_registry(image_ref, platform, auth).await
@@ -341,13 +354,14 @@ impl OciRegistryClient {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn pull_remote_registry(
         &self,
         image_ref: &OciImageRef,
         platform: &OciPlatform,
         auth: &RegistryAuth,
     ) -> Result<PulledOciImage, OciError> {
-        let mut bearer_token: Option<String> = None;
+        let bearer_token: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
         let manifest_url = format!(
             "{}://{}/v2/{}/manifests/{}",
             image_ref.scheme(),
@@ -356,7 +370,7 @@ impl OciRegistryClient {
             image_ref.reference.as_str()
         );
         let (mut manifest_bytes, mut content_type, mut manifest_digest) = self
-            .fetch_manifest_bytes(&manifest_url, auth, &mut bearer_token)
+            .fetch_manifest_bytes(&manifest_url, auth, &bearer_token)
             .await?;
         if let crate::OciReferenceKind::Digest(pinned) = &image_ref.reference {
             verify_bytes_sha256(&manifest_bytes, pinned)?;
@@ -381,7 +395,7 @@ impl OciRegistryClient {
                 selected.digest
             );
             let (bytes, ct, _) = self
-                .fetch_manifest_bytes(&platform_url, auth, &mut bearer_token)
+                .fetch_manifest_bytes(&platform_url, auth, &bearer_token)
                 .await?;
             verify_bytes_sha256(&bytes, &selected.digest)?;
             manifest_bytes = bytes;
@@ -392,27 +406,89 @@ impl OciRegistryClient {
 
         let manifest: OciManifest = serde_json::from_slice(&manifest_bytes)?;
         let config_path = self
-            .ensure_remote_blob(image_ref, &manifest.config.digest, auth, &mut bearer_token)
+            .ensure_remote_blob(
+                image_ref,
+                &manifest.config.digest,
+                manifest.config.size,
+                auth,
+                &bearer_token,
+            )
             .await?;
-        let config_bytes = fs::read(&config_path.0)?;
+        let config_file_path = config_path.0;
+        let config_bytes = tokio::task::spawn_blocking(move || fs::read(&config_file_path))
+            .await
+            .map_err(|err| OciError::Io(io::Error::other(format!("config read join: {err}"))))??;
         let config = parse_oci_config_json(&config_bytes)?;
 
-        let mut layers = Vec::with_capacity(manifest.layers.len());
-        for desc in &manifest.layers {
-            let (path, size_bytes, cache_hit) = self
-                .ensure_remote_blob(image_ref, &desc.digest, auth, &mut bearer_token)
-                .await?;
-            layers.push(PulledLayer {
-                digest: desc.digest.clone(),
-                media_type: desc
-                    .media_type
-                    .clone()
-                    .unwrap_or_else(|| "application/vnd.oci.image.layer.v1.tar+gzip".to_owned()),
-                path,
-                size_bytes,
-                cache_hit,
-            });
-        }
+        let layer_count = manifest.layers.len();
+        let layers = if layer_count <= 1 {
+            let mut single = Vec::with_capacity(layer_count);
+            for desc in &manifest.layers {
+                let (path, size_bytes, cache_hit) = self
+                    .ensure_remote_blob(image_ref, &desc.digest, desc.size, auth, &bearer_token)
+                    .await?;
+                single.push(PulledLayer {
+                    digest: desc.digest.clone(),
+                    media_type: desc.media_type.clone().unwrap_or_else(|| {
+                        "application/vnd.oci.image.layer.v1.tar+gzip".to_owned()
+                    }),
+                    path,
+                    size_bytes,
+                    cache_hit,
+                });
+            }
+            single
+        } else {
+            let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_LAYER_PULLS));
+            let mut join_set = JoinSet::new();
+            for (idx, desc) in manifest.layers.into_iter().enumerate() {
+                let client = self.clone();
+                let img = image_ref.clone();
+                let auth_cloned = auth.clone();
+                let token = Arc::clone(&bearer_token);
+                let sem_cloned = Arc::clone(&sem);
+                join_set.spawn(async move {
+                    let _permit = sem_cloned.acquire_owned().await.map_err(|err| {
+                        OciError::Io(io::Error::other(format!("layer pull semaphore: {err}")))
+                    })?;
+                    let (path, size_bytes, cache_hit) = client
+                        .ensure_remote_blob(&img, &desc.digest, desc.size, &auth_cloned, &token)
+                        .await?;
+                    Ok::<(usize, PulledLayer), OciError>((
+                        idx,
+                        PulledLayer {
+                            digest: desc.digest,
+                            media_type: desc.media_type.unwrap_or_else(|| {
+                                "application/vnd.oci.image.layer.v1.tar+gzip".to_owned()
+                            }),
+                            path,
+                            size_bytes,
+                            cache_hit,
+                        },
+                    ))
+                });
+            }
+
+            let mut ordered: Vec<Option<PulledLayer>> = vec![None; layer_count];
+            while let Some(joined) = join_set.join_next().await {
+                match joined {
+                    Ok(Ok((idx, layer))) => {
+                        ordered[idx] = Some(layer);
+                    }
+                    Ok(Err(err)) => {
+                        join_set.abort_all();
+                        return Err(err);
+                    }
+                    Err(err) => {
+                        join_set.abort_all();
+                        return Err(OciError::Io(io::Error::other(format!(
+                            "concurrent layer pull task failed: {err}"
+                        ))));
+                    }
+                }
+            }
+            ordered.into_iter().flatten().collect()
+        };
 
         Ok(PulledOciImage {
             source_ref: image_ref.canonical_ref(),
@@ -427,7 +503,7 @@ impl OciRegistryClient {
         &self,
         url: &str,
         auth: &RegistryAuth,
-        bearer_token: &mut Option<String>,
+        bearer_token: &Arc<RwLock<Option<String>>>,
     ) -> Result<(Vec<u8>, Option<String>, String), OciError> {
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static(ACCEPT_MANIFEST_HEADERS));
@@ -464,18 +540,51 @@ impl OciRegistryClient {
         &self,
         image_ref: &OciImageRef,
         digest: &str,
+        expected_size: Option<u64>,
         auth: &RegistryAuth,
-        bearer_token: &mut Option<String>,
+        bearer_token: &Arc<RwLock<Option<String>>>,
     ) -> Result<(PathBuf, u64, bool), OciError> {
-        let hex = parse_sha256_hex(digest)?;
+        let hex = parse_sha256_hex(digest)?.to_owned();
         let blob_dir = self.cache_dir.join("blobs").join("sha256");
-        fs::create_dir_all(&blob_dir)?;
-        let final_path = blob_dir.join(hex);
-        if final_path.is_file() {
-            if let Ok(size) = verify_file_sha256(&final_path, digest) {
-                return Ok((final_path, size, true));
+        let final_path = blob_dir.join(&hex);
+
+        // Offload cache directory creation and warm CAS hit check to the
+        // blocking pool so Tokio async workers are never stalled.
+        let warm_check_dir = blob_dir.clone();
+        let warm_check_path = final_path.clone();
+        let warm_digest = digest.to_owned();
+        if let Some(size) = tokio::task::spawn_blocking(move || -> Result<Option<u64>, OciError> {
+            fs::create_dir_all(&warm_check_dir)?;
+            let Ok(meta) = fs::metadata(&warm_check_path) else {
+                return Ok(None);
+            };
+            if !meta.is_file() {
+                return Ok(None);
             }
-            let _ = fs::remove_file(&final_path);
+            // Every blob inside `<cache_dir>/blobs/sha256/<hex>` is published
+            // exclusively via streaming SHA-256 verification + atomic rename.
+            // When the OCI descriptor carries an explicit positive byte length
+            // and the cached file matches it, trust the immutable CAS entry in
+            // O(1) stat(2) instead of re-hashing multi-GB layers every pull.
+            if let Some(exp) = expected_size
+                && exp > 0
+            {
+                if meta.len() == exp {
+                    return Ok(Some(meta.len()));
+                }
+                let _ = fs::remove_file(&warm_check_path);
+                return Ok(None);
+            }
+            if let Ok(verified_size) = verify_file_sha256(&warm_check_path, &warm_digest) {
+                return Ok(Some(verified_size));
+            }
+            let _ = fs::remove_file(&warm_check_path);
+            Ok(None)
+        })
+        .await
+        .map_err(|err| OciError::Io(io::Error::other(format!("cache probe join: {err}"))))??
+        {
+            return Ok((final_path, size, true));
         }
 
         let blob_url = format!(
@@ -490,40 +599,40 @@ impl OciRegistryClient {
 
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let temp_path = blob_dir.join(format!(".{hex}.{}.{seq}.tmp", std::process::id()));
-        let mut file = File::create(&temp_path)?;
-        let mut hasher = Sha256::new();
-        let mut total_bytes = 0_u64;
+        let (tx, rx) = mpsc::channel(BLOB_STREAM_CHANNEL_CAPACITY);
+        let writer_handle = spawn_blob_writer(temp_path, final_path.clone(), digest.to_owned(), rx);
 
-        let stream_res: Result<(), OciError> = async {
-            while let Some(chunk) = resp.chunk().await.map_err(|err| OciError::Registry {
-                status: None,
-                message: format!("blob stream interrupted for {digest}: {err}"),
-            })? {
-                hasher.update(&chunk);
-                file.write_all(&chunk)?;
-                total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+        let mut stream_err: Option<OciError> = None;
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if tx.send(Some(chunk)).await.is_err() {
+                        // Writer exited early (e.g. disk error); retrieve its exact error below.
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    let _ = tx.send(None).await;
+                    break;
+                }
+                Err(err) => {
+                    stream_err = Some(OciError::Registry {
+                        status: None,
+                        message: format!("blob stream interrupted for {digest}: {err}"),
+                    });
+                    break;
+                }
             }
-            file.flush()?;
-            Ok(())
         }
-        .await;
+        drop(tx);
 
-        if let Err(err) = stream_res {
-            drop(file);
-            let _ = fs::remove_file(&temp_path);
+        let writer_res = writer_handle
+            .await
+            .map_err(|err| OciError::Io(io::Error::other(format!("blob writer join: {err}"))))?;
+        if let Some(err) = stream_err {
             return Err(err);
         }
-        drop(file);
-
-        let actual = format!("sha256:{}", hex_encode(&hasher.finalize()));
-        if verify_oci_digest_match(digest, &actual).is_err() {
-            let _ = fs::remove_file(&temp_path);
-            return Err(OciError::DigestMismatch {
-                expected: digest.to_owned(),
-                actual,
-            });
-        }
-        fs::rename(&temp_path, &final_path)?;
+        let total_bytes = writer_res?;
         Ok((final_path, total_bytes, false))
     }
 
@@ -551,15 +660,9 @@ impl OciRegistryClient {
         );
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static(ACCEPT_MANIFEST_HEADERS));
-        let mut bearer_token = None;
+        let bearer_token = Arc::new(RwLock::new(None));
         let resp = self
-            .send_authed_request(
-                reqwest::Method::HEAD,
-                &url,
-                headers,
-                auth,
-                &mut bearer_token,
-            )
+            .send_authed_request(reqwest::Method::HEAD, &url, headers, auth, &bearer_token)
             .await?;
         if let Some(digest) = resp
             .headers()
@@ -592,7 +695,7 @@ impl OciRegistryClient {
         url: &str,
         extra_headers: HeaderMap,
         auth: &RegistryAuth,
-        bearer_token: &mut Option<String>,
+        bearer_token: &Arc<RwLock<Option<String>>>,
     ) -> Result<Response, OciError> {
         self.send_authed_request(reqwest::Method::GET, url, extra_headers, auth, bearer_token)
             .await
@@ -604,13 +707,14 @@ impl OciRegistryClient {
         url: &str,
         extra_headers: HeaderMap,
         auth: &RegistryAuth,
-        bearer_token: &mut Option<String>,
+        bearer_token: &Arc<RwLock<Option<String>>>,
     ) -> Result<Response, OciError> {
+        let initial_token = bearer_token.read().await.clone();
         let mut req = self
             .client
             .request(method.clone(), url)
             .headers(extra_headers.clone());
-        if let Some(tok) = bearer_token.as_deref() {
+        if let Some(tok) = initial_token.as_deref() {
             req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
         } else if let Some(auth_hdr) = auth.authorization_header() {
             req = req.header(AUTHORIZATION, auth_hdr);
@@ -626,25 +730,33 @@ impl OciRegistryClient {
                 .get(WWW_AUTHENTICATE)
                 .and_then(|v| v.to_str().ok())
                 .map(ToOwned::to_owned);
-            if let Some(hdr) = challenge
-                && let Some(token) = self.exchange_bearer_token(url, &hdr, auth).await?
-            {
-                *bearer_token = Some(token.clone());
-                let retry = self
-                    .client
-                    .request(method.clone(), url)
-                    .headers(extra_headers)
-                    .header(AUTHORIZATION, format!("Bearer {token}"))
-                    .send()
-                    .await
-                    .map_err(|err| OciError::Registry {
-                        status: None,
-                        message: format!(
-                            "{method} {url} retry failed: {}",
-                            format_reqwest_error(&err)
-                        ),
-                    })?;
-                return check_response_status(url, retry).await;
+            if let Some(hdr) = challenge {
+                let latest = bearer_token.read().await.clone();
+                let refreshed = if latest.is_some() && latest != initial_token {
+                    latest
+                } else if let Some(token) = self.exchange_bearer_token(url, &hdr, auth).await? {
+                    *bearer_token.write().await = Some(token.clone());
+                    Some(token)
+                } else {
+                    None
+                };
+                if let Some(token) = refreshed {
+                    let retry = self
+                        .client
+                        .request(method.clone(), url)
+                        .headers(extra_headers)
+                        .header(AUTHORIZATION, format!("Bearer {token}"))
+                        .send()
+                        .await
+                        .map_err(|err| OciError::Registry {
+                            status: None,
+                            message: format!(
+                                "{method} {url} retry failed: {}",
+                                format_reqwest_error(&err)
+                            ),
+                        })?;
+                    return check_response_status(url, retry).await;
+                }
             }
         }
         check_response_status(url, resp).await
@@ -1046,6 +1158,8 @@ struct OciDescriptor {
     media_type: Option<String>,
     digest: String,
     #[serde(default)]
+    size: Option<u64>,
+    #[serde(default)]
     platform: Option<OciDescriptorPlatform>,
     #[serde(default)]
     annotations: BTreeMap<String, String>,
@@ -1214,10 +1328,77 @@ fn verify_bytes_sha256(bytes: &[u8], expected: &str) -> Result<(), OciError> {
     Ok(())
 }
 
+fn spawn_blob_writer<B: AsRef<[u8]> + Send + 'static>(
+    temp_path: PathBuf,
+    final_path: PathBuf,
+    expected_digest: String,
+    mut rx: mpsc::Receiver<Option<B>>,
+) -> tokio::task::JoinHandle<Result<u64, OciError>> {
+    tokio::task::spawn_blocking(move || {
+        let file = File::create(&temp_path)?;
+        let mut writer = BufWriter::with_capacity(BLOB_IO_BUFFER_BYTES, file);
+        let mut hasher = Sha256::new();
+        let mut total_bytes = 0_u64;
+        let mut completed = false;
+
+        let write_res: Result<(), OciError> = (|| {
+            while let Some(msg) = rx.blocking_recv() {
+                if let Some(chunk) = msg {
+                    let bytes = chunk.as_ref();
+                    hasher.update(bytes);
+                    writer.write_all(bytes)?;
+                    total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+                } else {
+                    completed = true;
+                    break;
+                }
+            }
+            if completed {
+                writer.flush()?;
+            }
+            Ok(())
+        })();
+
+        drop(writer);
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&temp_path);
+            return Err(err);
+        }
+        if !completed {
+            let _ = fs::remove_file(&temp_path);
+            return Err(OciError::Registry {
+                status: None,
+                message: format!("blob stream ended before EOF for {expected_digest}"),
+            });
+        }
+
+        let actual = format!("sha256:{}", hex_encode(&hasher.finalize()));
+        if verify_oci_digest_match(&expected_digest, &actual).is_err() {
+            let _ = fs::remove_file(&temp_path);
+            return Err(OciError::DigestMismatch {
+                expected: expected_digest,
+                actual,
+            });
+        }
+        if let Err(err) = fs::rename(&temp_path, &final_path) {
+            // Concurrent identical blob publication on Windows may race on rename.
+            if fs::metadata(&final_path)
+                .is_ok_and(|meta| meta.is_file() && meta.len() == total_bytes)
+            {
+                let _ = fs::remove_file(&temp_path);
+            } else {
+                let _ = fs::remove_file(&temp_path);
+                return Err(err.into());
+            }
+        }
+        Ok(total_bytes)
+    })
+}
+
 fn verify_file_sha256(path: &Path, expected: &str) -> Result<u64, OciError> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
-    let mut buf = vec![0_u8; 64 * 1024];
+    let mut buf = vec![0_u8; BLOB_IO_BUFFER_BYTES];
     let mut total = 0_u64;
     loop {
         let n = file.read(&mut buf)?;
@@ -1610,6 +1791,152 @@ mod tests {
             .is_ok(),
             "HTTPS->HTTPS public CDN redirect must remain allowed"
         );
+
+        server_task.abort();
+        let _ = fs::remove_dir_all(&cache);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn pulls_six_layers_concurrently_preserving_order_and_revalidates_truncated_cache() {
+        use std::sync::atomic::AtomicUsize;
+
+        let mut layer_blobs = Vec::new();
+        let mut layer_descriptors = Vec::new();
+        for idx in 0..6_u8 {
+            let payload = vec![b'A' + idx; 32 * 1024];
+            let digest = format!("sha256:{}", hex_encode(&Sha256::digest(&payload)));
+            layer_descriptors.push(serde_json::json!({
+                "mediaType": "application/vnd.oci.image.layer.v1.tar",
+                "digest": digest,
+                "size": payload.len()
+            }));
+            layer_blobs.push((digest, payload));
+        }
+
+        let config_bytes = serde_json::to_vec(&serde_json::json!({
+            "architecture": "amd64",
+            "os": "linux",
+            "config": { "Cmd": ["/bin/true"] }
+        }))
+        .expect("config");
+        let config_digest = format!("sha256:{}", hex_encode(&Sha256::digest(&config_bytes)));
+        let manifest_bytes = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": config_digest,
+                "size": config_bytes.len()
+            },
+            "layers": layer_descriptors
+        }))
+        .expect("manifest");
+        let manifest_digest = format!("sha256:{}", hex_encode(&Sha256::digest(&manifest_bytes)));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+
+        let blobs_map: Arc<BTreeMap<String, Vec<u8>>> = Arc::new(
+            std::iter::once((config_digest.clone(), config_bytes.clone()))
+                .chain(layer_blobs.iter().cloned())
+                .collect(),
+        );
+        let srv_manifest = Arc::new(manifest_bytes);
+        let srv_manifest_digest = Arc::new(manifest_digest);
+        let srv_in_flight = Arc::clone(&in_flight);
+        let srv_max = Arc::clone(&max_in_flight);
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let blobs = Arc::clone(&blobs_map);
+                let manifest = Arc::clone(&srv_manifest);
+                let m_digest = Arc::clone(&srv_manifest_digest);
+                let cur = Arc::clone(&srv_in_flight);
+                let max = Arc::clone(&srv_max);
+                tokio::spawn(async move {
+                    let mut req_buf = vec![0_u8; 4096];
+                    let n = stream.read(&mut req_buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req_text = String::from_utf8_lossy(&req_buf[..n]);
+                    let path = req_text
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/");
+                    if path.contains("/manifests/") {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.oci.image.manifest.v1+json\r\nDocker-Content-Digest: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            m_digest,
+                            manifest.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.write_all(&manifest).await;
+                    } else if let Some((_, digest)) = path.rsplit_once("/blobs/")
+                        && let Some(body) = blobs.get(digest)
+                    {
+                        if body.len() >= 32 * 1024 {
+                            let active = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                            max.fetch_max(active, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                            cur.fetch_sub(1, Ordering::SeqCst);
+                        }
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.write_all(body).await;
+                    }
+                });
+            }
+        });
+
+        let cache = std::env::temp_dir().join(format!(
+            "mabox-oci-concurrent-test-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let client = OciRegistryClient::new(&cache).expect("client");
+        let source = OciSource::parse(&format!("{addr}/org/multi:v1")).expect("source");
+        let platform = OciPlatform::linux_for_arch("amd64").expect("platform");
+
+        let pulled = client
+            .pull_image(&source, &platform, &RegistryAuth::Anonymous)
+            .await
+            .expect("concurrent pull");
+        assert_eq!(pulled.layers.len(), 6);
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) >= 3,
+            "expected concurrent layer downloads, observed max_in_flight={}",
+            max_in_flight.load(Ordering::SeqCst)
+        );
+        for (idx, (expected_digest, _)) in layer_blobs.iter().enumerate() {
+            assert_eq!(&pulled.layers[idx].digest, expected_digest);
+            assert!(!pulled.layers[idx].cache_hit);
+        }
+
+        // Truncate layer 2 on disk: size check must detect corruption, evict, and re-pull it
+        // while keeping the remaining 5 layers as warm O(1) stat cache hits.
+        fs::write(&pulled.layers[2].path, b"corrupt-short").expect("truncate layer 2");
+        let second = client
+            .pull_image(&source, &platform, &RegistryAuth::Anonymous)
+            .await
+            .expect("warm + self-heal pull");
+        for (idx, layer) in second.layers.iter().enumerate() {
+            assert_eq!(&layer.digest, &layer_blobs[idx].0);
+            assert_eq!(layer.cache_hit, idx != 2);
+            assert_eq!(layer.size_bytes, 32 * 1024);
+        }
 
         server_task.abort();
         let _ = fs::remove_dir_all(&cache);

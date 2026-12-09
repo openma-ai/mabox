@@ -295,6 +295,20 @@ pub trait CowBlockDevice: Send + Sync {
     ///
     /// Returns an I/O error on out-of-bounds access or overlay update failure.
     fn discard(&self, offset: u64, len: u64) -> io::Result<()>;
+
+    /// Hints whether reading `[offset..offset + len)` is guaranteed to hit
+    /// local storage (overlay or local POSIX base) without blocking on remote
+    /// object-store I/O.
+    fn is_local_fast_read(&self, _offset: u64, _len: usize) -> bool {
+        false
+    }
+
+    /// Hints whether writing `[offset..offset + len)` can complete directly
+    /// against the local overlay without fetching clean blocks from remote
+    /// object storage for partial-block read-modify-write.
+    fn is_local_fast_write(&self, _offset: u64, _len: usize) -> bool {
+        false
+    }
 }
 
 /// Telemetry snapshot for [`PosixBaseReadCache`].
@@ -307,16 +321,11 @@ pub struct PosixBaseReadCacheStats {
     pub cached_bytes: usize,
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct BaseCacheKey {
-    file_id: String,
-    page_index: u64,
-}
-
 #[derive(Default)]
 struct BaseReadCacheInner {
-    pages: HashMap<BaseCacheKey, Arc<Vec<u8>>>,
-    order: VecDeque<BaseCacheKey>,
+    pages: HashMap<Arc<str>, HashMap<u64, Arc<Vec<u8>>>>,
+    order: VecDeque<(Arc<str>, u64)>,
+    cached_pages: usize,
     cached_bytes: usize,
 }
 
@@ -325,7 +334,7 @@ struct BaseReadCacheInner {
 pub struct PosixBaseReadCache {
     page_bytes: usize,
     max_bytes: usize,
-    inner: Mutex<BaseReadCacheInner>,
+    inner: RwLock<BaseReadCacheInner>,
     hits: AtomicU64,
     misses: AtomicU64,
     evictions: AtomicU64,
@@ -350,7 +359,7 @@ impl PosixBaseReadCache {
         Self {
             page_bytes,
             max_bytes,
-            inner: Mutex::new(BaseReadCacheInner::default()),
+            inner: RwLock::new(BaseReadCacheInner::default()),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
@@ -368,13 +377,13 @@ impl PosixBaseReadCache {
     pub fn stats(&self) -> PosixBaseReadCacheStats {
         let guard = self
             .inner
-            .lock()
+            .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         PosixBaseReadCacheStats {
             hits: self.hits.load(Ordering::Relaxed),
             misses: self.misses.load(Ordering::Relaxed),
             evictions: self.evictions.load(Ordering::Relaxed),
-            cached_pages: guard.pages.len(),
+            cached_pages: guard.cached_pages,
             cached_bytes: guard.cached_bytes,
         }
     }
@@ -383,7 +392,7 @@ impl PosixBaseReadCache {
     /// serving aligned `page_bytes` chunks from the bounded shared cache.
     fn read_exact_at<F>(
         &self,
-        file_id: &str,
+        file_id: &Arc<str>,
         logical_bytes: u64,
         offset: u64,
         buf: &mut [u8],
@@ -404,16 +413,18 @@ impl PosixBaseReadCache {
             let in_page_off = usize::try_from(cursor - page_start).unwrap_or(0);
             let take = (page_len - in_page_off).min(buf.len() - dst_pos);
 
-            let key = BaseCacheKey {
-                file_id: file_id.to_owned(),
-                page_index,
-            };
+            // Shared read-lock hit path: zero key allocation and zero `Arc<str>`
+            // refcount traffic across concurrent readers.
             let cached = {
                 let guard = self
                     .inner
-                    .lock()
+                    .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.pages.get(&key).cloned()
+                guard
+                    .pages
+                    .get(file_id.as_ref())
+                    .and_then(|file_pages| file_pages.get(&page_index))
+                    .cloned()
             };
             let page = if let Some(hit) = cached {
                 self.hits.fetch_add(1, Ordering::Relaxed);
@@ -425,20 +436,37 @@ impl PosixBaseReadCache {
                 let arc = Arc::new(raw);
                 let mut guard = self
                     .inner
-                    .lock()
+                    .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if !guard.pages.contains_key(&key) {
+                let already_present = guard
+                    .pages
+                    .get(file_id.as_ref())
+                    .is_some_and(|file_pages| file_pages.contains_key(&page_index));
+                if !already_present {
                     while guard.cached_bytes.saturating_add(page_len) > self.max_bytes
-                        && let Some(evicted_key) = guard.order.pop_front()
+                        && let Some((evicted_file, evicted_page)) = guard.order.pop_front()
                     {
-                        if let Some(old) = guard.pages.remove(&evicted_key) {
-                            guard.cached_bytes = guard.cached_bytes.saturating_sub(old.len());
+                        let removed_len = guard.pages.get_mut(&evicted_file).and_then(|m| {
+                            let old = m.remove(&evicted_page)?;
+                            Some((old.len(), m.is_empty()))
+                        });
+                        if let Some((old_len, empty)) = removed_len {
+                            if empty {
+                                guard.pages.remove(&evicted_file);
+                            }
+                            guard.cached_pages = guard.cached_pages.saturating_sub(1);
+                            guard.cached_bytes = guard.cached_bytes.saturating_sub(old_len);
                             self.evictions.fetch_add(1, Ordering::Relaxed);
                         }
                     }
+                    guard.cached_pages = guard.cached_pages.saturating_add(1);
                     guard.cached_bytes = guard.cached_bytes.saturating_add(page_len);
-                    guard.pages.insert(key.clone(), Arc::clone(&arc));
-                    guard.order.push_back(key);
+                    guard
+                        .pages
+                        .entry(Arc::clone(file_id))
+                        .or_default()
+                        .insert(page_index, Arc::clone(&arc));
+                    guard.order.push_back((Arc::clone(file_id), page_index));
                 }
                 arc
             };
@@ -464,7 +492,7 @@ impl PosixBaseReadCache {
         if logical_bytes == 0 || max_bytes == 0 {
             return Ok(0);
         }
-        let file_id = format!("{}:{logical_bytes}", canonical.display());
+        let file_id: Arc<str> = Arc::from(format!("{}:{logical_bytes}", canonical.display()));
         let to_warm = usize::try_from(logical_bytes.min(max_bytes as u64)).unwrap_or(0);
         let mut scratch = vec![0_u8; to_warm];
         self.read_exact_at(&file_id, logical_bytes, 0, &mut scratch, |off, dst| {
@@ -495,7 +523,7 @@ impl PosixBaseReadCache {
         if logical_bytes == 0 {
             return Ok(0);
         }
-        let file_id = format!("{}:{logical_bytes}", canonical.display());
+        let file_id: Arc<str> = Arc::from(format!("{}:{logical_bytes}", canonical.display()));
         let chunk_size = u64::from(chunk_bytes);
         let budget = max_bytes.min(self.max_bytes);
         let mut warmed = 0_usize;
@@ -563,7 +591,7 @@ pub struct LazyCowRootfsStats {
 
 struct LocalPosixBase {
     base_path: PathBuf,
-    file_id: String,
+    file_id: Arc<str>,
     logical_bytes: u64,
     #[cfg(unix)]
     file: Arc<File>,
@@ -587,7 +615,7 @@ impl LocalPosixBase {
                 "CoW base rootfs image must be non-empty",
             ));
         }
-        let file_id = format!("{}:{logical_bytes}", canonical.display());
+        let file_id: Arc<str> = Arc::from(format!("{}:{logical_bytes}", canonical.display()));
         Ok(Self {
             base_path: base_path.to_path_buf(),
             file_id,
@@ -794,6 +822,41 @@ impl OverlayFile {
             f.seek(SeekFrom::Start(offset))?;
             f.write_all(data)
         }
+    }
+
+    fn write_zeros_at(&self, offset: u64, len: u64) -> io::Result<()> {
+        const ZERO_BUF_LEN: usize = 64 * 1024;
+        static ZEROS: [u8; ZERO_BUF_LEN] = [0_u8; ZERO_BUF_LEN];
+        let mut cursor = offset;
+        let mut remaining = len;
+        while remaining > 0 {
+            let chunk = usize::try_from(remaining.min(ZERO_BUF_LEN as u64)).unwrap_or(ZERO_BUF_LEN);
+            self.write_all_at(cursor, &ZEROS[..chunk])?;
+            cursor += chunk as u64;
+            remaining -= chunk as u64;
+        }
+        Ok(())
+    }
+
+    fn punch_hole_or_zero(&self, offset: u64, len: u64) -> io::Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let file = self
+                .file
+                .as_ref()
+                .ok_or_else(|| io::Error::other("overlay file closed"))?;
+            match crate::linux_ublk::punch_hole(file, offset, len) {
+                Ok(()) => return Ok(()),
+                Err(err)
+                    if err.kind() == io::ErrorKind::Unsupported
+                        || matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOSYS)) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        self.write_zeros_at(offset, len)
     }
 
     fn sync_data(&self) -> io::Result<()> {
@@ -1394,6 +1457,62 @@ fn is_bit_set(bitmap: &[u64], block: usize) -> bool {
     let word = block / 64;
     let bit = 1_u64 << (block % 64);
     bitmap.get(word).is_some_and(|w| (*w & bit) != 0)
+}
+
+#[inline]
+const fn word_bitmask(
+    word_idx: usize,
+    first_word: usize,
+    last_word: usize,
+    first_block: usize,
+    last_block: usize,
+) -> u64 {
+    let start_bit = if word_idx == first_word {
+        first_block % 64
+    } else {
+        0
+    };
+    let end_bit = if word_idx == last_word {
+        last_block % 64
+    } else {
+        63
+    };
+    let width = end_bit - start_bit + 1;
+    if width == 64 {
+        u64::MAX
+    } else {
+        ((1_u64 << width) - 1) << start_bit
+    }
+}
+
+fn all_blocks_dirty_in_chain_locked(
+    guard: &OverlayChainState,
+    first_block: usize,
+    last_block: usize,
+) -> bool {
+    let first_word = first_block / 64;
+    let last_word = last_block / 64;
+    for word_idx in first_word..=last_word {
+        let mask = word_bitmask(word_idx, first_word, last_word, first_block, last_block);
+        let mut covered = guard
+            .active
+            .dirty_bitmap
+            .get(word_idx)
+            .copied()
+            .unwrap_or(0);
+        if (covered & mask) != mask {
+            for layer in &guard.sealed {
+                covered |= layer.dirty_bitmap.get(word_idx).copied().unwrap_or(0);
+                if (covered & mask) == mask {
+                    break;
+                }
+            }
+        }
+        if (covered & mask) != mask {
+            return false;
+        }
+    }
+    true
 }
 
 fn coalesce_bitmap_extents(
@@ -2091,35 +2210,144 @@ impl LazyCowRootfsDevice {
     }
 
     fn set_active_block_dirty(&self, block: usize) {
+        self.set_active_blocks_dirty_range(block, block);
+    }
+
+    fn set_active_blocks_dirty_range(&self, first_block: usize, last_block: usize) {
+        if first_block > last_block {
+            return;
+        }
         let mut guard = self
             .shared
             .chain
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let word = block / 64;
-        let bit = 1_u64 << (block % 64);
-        let was_dirty_anywhere = is_bit_set(&guard.active.dirty_bitmap, block)
-            || guard
-                .sealed
-                .iter()
-                .any(|layer| is_bit_set(&layer.dirty_bitmap, block));
-        if let Some(slot) = guard.active.dirty_bitmap.get_mut(word)
-            && (*slot & bit) == 0
-        {
-            *slot |= bit;
-            guard.active.dirty_blocks = guard.active.dirty_blocks.saturating_add(1);
-            if !was_dirty_anywhere {
-                self.dirty_block_count.fetch_add(1, Ordering::Relaxed);
+        let first_word = first_block / 64;
+        let last_word = last_block / 64;
+        let mut added_active = 0_u64;
+        let mut added_global = 0_u64;
+        for word_idx in first_word..=last_word {
+            let mask = word_bitmask(word_idx, first_word, last_word, first_block, last_block);
+            let Some(old_active) = guard.active.dirty_bitmap.get(word_idx).copied() else {
+                continue;
+            };
+            let newly_active = mask & !old_active;
+            if newly_active == 0 {
+                continue;
             }
+            guard.active.dirty_bitmap[word_idx] = old_active | newly_active;
+            added_active = added_active.saturating_add(u64::from(newly_active.count_ones()));
+            let sealed_union = guard.sealed.iter().fold(0_u64, |acc, layer| {
+                acc | layer.dirty_bitmap.get(word_idx).copied().unwrap_or(0)
+            });
+            let newly_global = newly_active & !sealed_union;
+            added_global = added_global.saturating_add(u64::from(newly_global.count_ones()));
+        }
+        if added_active > 0 {
+            guard.active.dirty_blocks = guard.active.dirty_blocks.saturating_add(added_active);
+        }
+        if added_global > 0 {
+            self.dirty_block_count
+                .fetch_add(added_global, Ordering::Relaxed);
         }
     }
 
-    fn zero_overlay_block(&self, active_file: &OverlayFile, block: usize) -> io::Result<()> {
-        let offset = (block as u64) * (COW_BLOCK_BYTES as u64);
-        let len = (self.shared.logical_bytes - offset).min(COW_BLOCK_BYTES as u64);
-        let len_usize = usize::try_from(len).unwrap_or(COW_BLOCK_BYTES);
-        let zeros = [0_u8; COW_BLOCK_BYTES];
-        active_file.write_all_at(offset, &zeros[..len_usize])
+    fn write_partial_block(
+        &self,
+        active_file: &OverlayFile,
+        block: usize,
+        in_block_off: usize,
+        slice: &[u8],
+    ) -> io::Result<()> {
+        let block_start = (block as u64) * (COW_BLOCK_BYTES as u64);
+        let block_len = self.block_len(block);
+        let (already_dirty_in_active, sealed_source) = {
+            let guard = self
+                .shared
+                .chain
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let in_active = is_bit_set(&guard.active.dirty_bitmap, block);
+            let sealed = if in_active {
+                None
+            } else {
+                Self::resolve_sealed_block_locked(&guard, block)
+            };
+            (in_active, sealed)
+        };
+
+        if already_dirty_in_active {
+            active_file.write_all_at(block_start + (in_block_off as u64), slice)?;
+        } else {
+            // Partial write into a block not yet dirty in active `gen_N`:
+            // fetch full 4 KiB from the newest sealed generation covering
+            // this block (or shared `base`), merge written slice, write full
+            // 4 KiB to active `gen_N`, then flip active dirty bit.
+            if sealed_source.is_none()
+                && let Some(recorder) = &self.working_set_recorder
+            {
+                recorder.record_range(block_start, block_len as u64);
+            }
+            let mut merged = [0_u8; COW_BLOCK_BYTES];
+            if let Some(sealed_file) = sealed_source {
+                sealed_file.read_exact_at(block_start, &mut merged[..block_len])?;
+            } else {
+                self.shared
+                    .base
+                    .read_exact_at(block_start, &mut merged[..block_len])?;
+            }
+            merged[in_block_off..in_block_off + slice.len()].copy_from_slice(slice);
+            active_file.write_all_at(block_start, &merged[..block_len])?;
+            self.set_active_block_dirty(block);
+        }
+        Ok(())
+    }
+
+    fn discard_partial_block(
+        &self,
+        active_file: &OverlayFile,
+        block: usize,
+        in_block_off: usize,
+        take: usize,
+    ) -> io::Result<()> {
+        let block_start = (block as u64) * (COW_BLOCK_BYTES as u64);
+        let block_len = self.block_len(block);
+        let (already_dirty_in_active, sealed_source) = {
+            let guard = self
+                .shared
+                .chain
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let in_active = is_bit_set(&guard.active.dirty_bitmap, block);
+            let sealed = if in_active {
+                None
+            } else {
+                Self::resolve_sealed_block_locked(&guard, block)
+            };
+            (in_active, sealed)
+        };
+        if already_dirty_in_active {
+            let zeros = [0_u8; COW_BLOCK_BYTES];
+            active_file.write_all_at(block_start + (in_block_off as u64), &zeros[..take])?;
+        } else {
+            if sealed_source.is_none()
+                && let Some(recorder) = &self.working_set_recorder
+            {
+                recorder.record_range(block_start, block_len as u64);
+            }
+            let mut merged = [0_u8; COW_BLOCK_BYTES];
+            if let Some(sealed_file) = sealed_source {
+                sealed_file.read_exact_at(block_start, &mut merged[..block_len])?;
+            } else {
+                self.shared
+                    .base
+                    .read_exact_at(block_start, &mut merged[..block_len])?;
+            }
+            merged[in_block_off..in_block_off + take].fill(0);
+            active_file.write_all_at(block_start, &merged[..block_len])?;
+            self.set_active_block_dirty(block);
+        }
+        Ok(())
     }
 
     fn ensure_bounds(&self, offset: u64, len: u64) -> io::Result<u64> {
@@ -2278,59 +2506,55 @@ impl CowBlockDevice for LazyCowRootfsDevice {
         let mut cursor = offset;
         let mut src_pos = 0_usize;
 
-        while cursor < end {
-            let block = usize::try_from(cursor / block_size)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "block index overflow"))?;
-            let block_start = (block as u64) * block_size;
-            let block_len = self.block_len(block);
-            let in_block_off = usize::try_from(cursor - block_start).unwrap_or(0);
-            let take = (block_len - in_block_off).min(data.len() - src_pos);
-            let is_full_block = in_block_off == 0 && take == block_len;
+        // Phase 1: optional leading unaligned / sub-block partial write.
+        let first_block = usize::try_from(cursor / block_size)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "block index overflow"))?;
+        let first_block_len = self.block_len(first_block);
+        let first_in_block = usize::try_from(cursor % block_size).unwrap_or(0);
+        let first_take = (first_block_len - first_in_block).min(data.len());
+        if first_in_block != 0 || first_take < first_block_len {
+            self.write_partial_block(
+                &active_file,
+                first_block,
+                first_in_block,
+                &data[..first_take],
+            )?;
+            cursor += first_take as u64;
+            src_pos += first_take;
+        }
 
-            let (already_dirty_in_active, sealed_source) = {
-                let guard = self
-                    .shared
-                    .chain
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let in_active = is_bit_set(&guard.active.dirty_bitmap, block);
-                let sealed = if in_active || is_full_block {
-                    None
-                } else {
-                    Self::resolve_sealed_block_locked(&guard, block)
-                };
-                (in_active, sealed)
-            };
-
-            if is_full_block || already_dirty_in_active {
-                active_file.write_all_at(cursor, &data[src_pos..src_pos + take])?;
+        // Phase 2: coalesced contiguous full-block interior run (1 `pwrite64`
+        // syscall + 1 word-level bitmap update instead of N per-4KiB loops).
+        if cursor < end {
+            let rem = end - cursor;
+            let full_bytes = if end == self.shared.logical_bytes {
+                rem
             } else {
-                // Partial write into a block not yet dirty in active `gen_N`:
-                // fetch full 4 KiB from the newest sealed generation covering
-                // this block (or shared `base`), merge written slice, write full
-                // 4 KiB to active `gen_N`, then flip active dirty bit.
-                if sealed_source.is_none()
-                    && let Some(recorder) = &self.working_set_recorder
-                {
-                    recorder.record_range(block_start, block_len as u64);
-                }
-                let mut merged = [0_u8; COW_BLOCK_BYTES];
-                if let Some(sealed_file) = sealed_source {
-                    sealed_file.read_exact_at(block_start, &mut merged[..block_len])?;
-                } else {
-                    self.shared
-                        .base
-                        .read_exact_at(block_start, &mut merged[..block_len])?;
-                }
-                merged[in_block_off..in_block_off + take]
-                    .copy_from_slice(&data[src_pos..src_pos + take]);
-                active_file.write_all_at(block_start, &merged[..block_len])?;
+                (rem / block_size) * block_size
+            };
+            if full_bytes > 0 {
+                let full_usize = usize::try_from(full_bytes).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "write length overflow")
+                })?;
+                let first_full = usize::try_from(cursor / block_size).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "block index overflow")
+                })?;
+                let last_full =
+                    usize::try_from((cursor + full_bytes - 1) / block_size).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "block index overflow")
+                    })?;
+                active_file.write_all_at(cursor, &data[src_pos..src_pos + full_usize])?;
+                self.set_active_blocks_dirty_range(first_full, last_full);
+                cursor += full_bytes;
+                src_pos += full_usize;
             }
-            if !already_dirty_in_active {
-                self.set_active_block_dirty(block);
-            }
-            cursor += take as u64;
-            src_pos += take;
+        }
+
+        // Phase 3: optional trailing sub-block partial write.
+        if cursor < end {
+            let tail_block = usize::try_from(cursor / block_size)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "block index overflow"))?;
+            self.write_partial_block(&active_file, tail_block, 0, &data[src_pos..])?;
         }
 
         self.writes.fetch_add(1, Ordering::Relaxed);
@@ -2373,58 +2597,111 @@ impl CowBlockDevice for LazyCowRootfsDevice {
 
         let block_size = COW_BLOCK_BYTES as u64;
         let mut cursor = offset;
-        while cursor < end {
-            let block = usize::try_from(cursor / block_size)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "block index overflow"))?;
-            let block_start = (block as u64) * block_size;
-            let block_len = self.block_len(block);
-            let in_block_off = usize::try_from(cursor - block_start).unwrap_or(0);
-            let take = (block_len - in_block_off)
-                .min(usize::try_from(end - cursor).unwrap_or(COW_BLOCK_BYTES));
-            let is_full_block = in_block_off == 0 && take == block_len;
 
-            if is_full_block {
-                self.zero_overlay_block(&active_file, block)?;
-                self.set_active_block_dirty(block);
-            } else {
-                let (already_dirty_in_active, sealed_source) = {
-                    let guard = self
-                        .shared
-                        .chain
-                        .read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let in_active = is_bit_set(&guard.active.dirty_bitmap, block);
-                    let sealed = if in_active {
-                        None
-                    } else {
-                        Self::resolve_sealed_block_locked(&guard, block)
-                    };
-                    (in_active, sealed)
-                };
-                if already_dirty_in_active {
-                    let zeros = [0_u8; COW_BLOCK_BYTES];
-                    active_file.write_all_at(cursor, &zeros[..take])?;
-                } else {
-                    if let Some(recorder) = &self.working_set_recorder {
-                        recorder.record_range(block_start, block_len as u64);
-                    }
-                    let mut merged = [0_u8; COW_BLOCK_BYTES];
-                    if let Some(sealed_file) = sealed_source {
-                        sealed_file.read_exact_at(block_start, &mut merged[..block_len])?;
-                    } else {
-                        self.shared
-                            .base
-                            .read_exact_at(block_start, &mut merged[..block_len])?;
-                    }
-                    merged[in_block_off..in_block_off + take].fill(0);
-                    active_file.write_all_at(block_start, &merged[..block_len])?;
-                    self.set_active_block_dirty(block);
-                }
-            }
-            cursor += take as u64;
+        // Phase 1: optional leading sub-block partial discard.
+        let first_block = usize::try_from(cursor / block_size)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "block index overflow"))?;
+        let first_block_len = self.block_len(first_block);
+        let first_in_block = usize::try_from(cursor % block_size).unwrap_or(0);
+        let first_take = (first_block_len - first_in_block)
+            .min(usize::try_from(end - cursor).unwrap_or(COW_BLOCK_BYTES));
+        if first_in_block != 0 || first_take < first_block_len {
+            self.discard_partial_block(&active_file, first_block, first_in_block, first_take)?;
+            cursor += first_take as u64;
         }
+
+        // Phase 2: coalesced contiguous full-block discard via sparse hole punch
+        // (`FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE` on Linux) + 1 bitmap
+        // range update so discarded blocks reclaim physical NVMe space while
+        // still masking non-zero base blocks as exact zeros.
+        if cursor < end {
+            let rem = end - cursor;
+            let full_bytes = if end == self.shared.logical_bytes {
+                rem
+            } else {
+                (rem / block_size) * block_size
+            };
+            if full_bytes > 0 {
+                let first_full = usize::try_from(cursor / block_size).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "block index overflow")
+                })?;
+                let last_full =
+                    usize::try_from((cursor + full_bytes - 1) / block_size).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "block index overflow")
+                    })?;
+                active_file.punch_hole_or_zero(cursor, full_bytes)?;
+                self.set_active_blocks_dirty_range(first_full, last_full);
+                cursor += full_bytes;
+            }
+        }
+
+        // Phase 3: optional trailing sub-block partial discard.
+        if cursor < end {
+            let tail_block = usize::try_from(cursor / block_size)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "block index overflow"))?;
+            let tail_len = usize::try_from(end - cursor).unwrap_or(0);
+            if tail_len > 0 {
+                self.discard_partial_block(&active_file, tail_block, 0, tail_len)?;
+            }
+        }
+
         self.discards.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    fn is_local_fast_read(&self, offset: u64, len: usize) -> bool {
+        if len == 0 {
+            return true;
+        }
+        if matches!(self.shared.base, CowBaseSource::LocalPosix(_)) {
+            return true;
+        }
+        let Ok(end) = self.ensure_bounds(offset, len as u64) else {
+            return false;
+        };
+        let block_size = COW_BLOCK_BYTES as u64;
+        let Ok(first_block) = usize::try_from(offset / block_size) else {
+            return false;
+        };
+        let Ok(last_block) = usize::try_from((end - 1) / block_size) else {
+            return false;
+        };
+        let guard = self
+            .shared
+            .chain
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        all_blocks_dirty_in_chain_locked(&guard, first_block, last_block)
+    }
+
+    fn is_local_fast_write(&self, offset: u64, len: usize) -> bool {
+        if len == 0 {
+            return true;
+        }
+        if matches!(self.shared.base, CowBaseSource::LocalPosix(_)) {
+            return true;
+        }
+        let Ok(end) = self.ensure_bounds(offset, len as u64) else {
+            return false;
+        };
+        let block_size = COW_BLOCK_BYTES as u64;
+        let aligned_start = offset.is_multiple_of(block_size);
+        let aligned_end = end.is_multiple_of(block_size) || end == self.shared.logical_bytes;
+        if aligned_start && aligned_end {
+            return true;
+        }
+        let Ok(first_block) = usize::try_from(offset / block_size) else {
+            return false;
+        };
+        let Ok(last_block) = usize::try_from((end - 1) / block_size) else {
+            return false;
+        };
+        let guard = self
+            .shared
+            .chain
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        all_blocks_dirty_in_chain_locked(&guard, first_block, last_block)
     }
 }
 
@@ -3875,5 +4152,208 @@ mod tests {
             "warmed local POSIX base cache must serve all hot rootfs chunks with 0 misses"
         );
         local_dev.remove_overlay_file();
+    }
+
+    #[test]
+    fn coalesced_write_and_discard_preserve_unaligned_and_sub_block_tail_semantics() {
+        let dir = TestDir::new("mabox-ublk-coalesce-write-discard");
+        let root = dir.path();
+        // Non-4KiB-multiple logical size: 70 full blocks + 1808-byte tail block (288,528 B).
+        let logical_bytes = 70 * COW_BLOCK_BYTES + 1808;
+        let mut expected = vec![0xA5_u8; logical_bytes];
+        let base_path = root.join("base.ext4");
+        fs::write(&base_path, &expected).expect("write base");
+
+        let dev = LazyCowRootfsDevice::from_local_file(&base_path, root.join("cow.overlay"))
+            .expect("create cow device");
+        assert!(dev.is_local_fast_read(0, 64 * 1024));
+        assert!(dev.is_local_fast_write(0, 64 * 1024));
+
+        // 1. Unaligned write spanning leading partial block (0), 65 full interior
+        //    blocks (1..=65, crossing a 64-bit bitmap word boundary!), and
+        //    trailing partial block (66) -> 67 dirty blocks total.
+        let write_off = 1234_usize;
+        let write_len = 66 * COW_BLOCK_BYTES + 500;
+        let payload: Vec<u8> = (0..write_len)
+            .map(|i| u8::try_from((i * 7 + 3) % 251).expect("u8"))
+            .collect();
+        dev.write_at(write_off as u64, &payload)
+            .expect("unaligned multi-word write");
+        expected[write_off..write_off + write_len].copy_from_slice(&payload);
+        assert_eq!(dev.stats().dirty_blocks, 67);
+
+        // 2. Aligned write reaching the exact sub-4KiB tail of the file (blocks 68..=70;
+        //    block 67 remains clean in base -> 70 dirty blocks total).
+        let tail_off = 68 * COW_BLOCK_BYTES;
+        let tail_payload = vec![0x5C_u8; logical_bytes - tail_off];
+        dev.write_at(tail_off as u64, &tail_payload)
+            .expect("aligned write to sub-block tail");
+        expected[tail_off..].copy_from_slice(&tail_payload);
+        assert_eq!(dev.stats().dirty_blocks, 70);
+
+        let mut got = vec![0_u8; logical_bytes];
+        dev.read_at(0, &mut got).expect("read after writes");
+        assert_eq!(got, expected);
+
+        // 3. Unaligned discard covering partial block 2, full blocks 3..=67
+        //    (including block 67 which was still clean in base with 0xA5!), and
+        //    partial block 68.
+        let discard_off = 2 * COW_BLOCK_BYTES + 777;
+        let discard_len = 66 * COW_BLOCK_BYTES;
+        dev.discard(discard_off as u64, discard_len as u64)
+            .expect("coalesced unaligned discard");
+        expected[discard_off..discard_off + discard_len].fill(0);
+
+        dev.read_at(0, &mut got).expect("read after discard");
+        assert_eq!(got, expected);
+        assert_eq!(dev.stats().dirty_blocks, 71);
+
+        // 4. Full-block discard over the remaining sub-4KiB tail block masks base bytes cleanly.
+        let tail_discard_off = 69 * COW_BLOCK_BYTES;
+        dev.discard(
+            tail_discard_off as u64,
+            (logical_bytes - tail_discard_off) as u64,
+        )
+        .expect("tail discard");
+        expected[tail_discard_off..].fill(0);
+        dev.read_at(0, &mut got).expect("read after tail discard");
+        assert_eq!(got, expected);
+
+        dev.remove_overlay_file();
+    }
+
+    #[test]
+    fn posix_base_read_cache_handles_concurrent_shared_reads_and_eviction() {
+        let dir = TestDir::new("mabox-ublk-posix-cache-rwlock");
+        let root = dir.path();
+        let base_path = root.join("base.ext4");
+        // 8 pages of 64 KiB = 512 KiB; cache bounded to 4 pages (256 KiB).
+        let mut data = vec![0_u8; 8 * 64 * 1024];
+        for page in 0..8_usize {
+            let start = page * 64 * 1024;
+            data[start..start + 64 * 1024].fill(u8::try_from(page + 1).expect("u8"));
+        }
+        fs::write(&base_path, &data).expect("write base");
+
+        let cache = Arc::new(PosixBaseReadCache::new(4 * 64 * 1024, 64 * 1024));
+        let dev = Arc::new(
+            LazyCowRootfsDevice::from_local_file_cached(
+                &base_path,
+                root.join("cow.overlay"),
+                Some(Arc::clone(&cache)),
+            )
+            .expect("cached dev"),
+        );
+
+        // Warm first 4 pages so concurrent readers hit the shared RwLock read path.
+        let mut warm_buf = vec![0_u8; 4 * 64 * 1024];
+        dev.read_at(0, &mut warm_buf).expect("warm read");
+        assert_eq!(cache.stats().cached_pages, 4);
+        let misses_after_warm = cache.stats().misses;
+
+        let mut threads = Vec::new();
+        for tid in 0..8_usize {
+            let d = Arc::clone(&dev);
+            threads.push(std::thread::spawn(move || {
+                let mut buf = vec![0_u8; 4096];
+                for iter in 0..32_usize {
+                    let page = (tid + iter) % 4;
+                    d.read_at((page * 64 * 1024 + 512) as u64, &mut buf)
+                        .expect("concurrent warm read");
+                    assert_eq!(buf, vec![u8::try_from(page + 1).expect("u8"); 4096]);
+                }
+            }));
+        }
+        for handle in threads {
+            handle.join().expect("reader thread");
+        }
+        assert_eq!(cache.stats().misses, misses_after_warm);
+        assert!(cache.stats().hits >= 8 * 32);
+
+        // Reading pages 4..8 triggers FIFO eviction and maintains exact byte/page caps.
+        let mut cold_buf = vec![0_u8; 4 * 64 * 1024];
+        dev.read_at(4 * 64 * 1024, &mut cold_buf)
+            .expect("evicting read");
+        assert_eq!(cold_buf, data[4 * 64 * 1024..]);
+        let stats = cache.stats();
+        assert_eq!(stats.cached_pages, 4);
+        assert_eq!(stats.cached_bytes, 4 * 64 * 1024);
+        assert_eq!(stats.evictions, 4);
+
+        dev.remove_overlay_file();
+    }
+
+    #[test]
+    fn coalesced_dirty_range_dedups_sealed_blocks_and_remote_fast_hints_gate_clean_reads() {
+        let dir = TestDir::new("mabox-ublk-sealed-dedup-hints");
+        let root = dir.path();
+        let remote_dir = root.join("remote");
+        let store_dir = root.join("store");
+        fs::create_dir_all(&remote_dir).expect("mkdir remote");
+        fs::create_dir_all(&store_dir).expect("mkdir store");
+
+        let backend: Arc<dyn ArtifactBackend> = Arc::new(ObjectArtifactBackend::new(
+            FilesystemObjectStore::new(&remote_dir),
+        ));
+        let store = LayerStore::with_backend(
+            &store_dir,
+            LayerStoreConfig::default(),
+            Arc::clone(&backend),
+        )
+        .with_chunked_lazy_rootfs(true)
+        .with_rootfs_chunk_min_bytes(256 * 1024);
+        let base_bytes = vec![0x33_u8; 512 * 1024];
+        let base_path = root.join("base.ext4");
+        fs::write(&base_path, &base_bytes).expect("write base");
+        let base_blob = store.put_file(&base_path).expect("put base");
+        let _idx = store
+            .build_and_publish_rootfs_chunk_index(&base_blob.digest)
+            .expect("publish rootfs index")
+            .expect("some index");
+
+        let lazy = store
+            .open_lazy_rootfs(&base_blob.digest)
+            .expect("open lazy")
+            .expect("some lazy");
+        let dev = LazyCowRootfsDevice::new(lazy, root.join("sb.overlay")).expect("create lazy cow");
+
+        // Clean remote blocks are NOT local fast reads, while aligned full-block
+        // writes ARE local fast writes (zero remote RMW required).
+        assert!(!dev.is_local_fast_read(0, 16 * 1024));
+        assert!(dev.is_local_fast_write(0, 16 * 1024));
+        assert!(!dev.is_local_fast_write(512, 1024));
+
+        // Write blocks 0..16 (64 KiB), roll generation -> blocks 0..16 become sealed.
+        dev.write_at(0, &vec![0x77_u8; 16 * COW_BLOCK_BYTES])
+            .expect("write gen0");
+        assert_eq!(dev.stats().dirty_blocks, 16);
+        assert!(dev.is_local_fast_read(0, 16 * COW_BLOCK_BYTES));
+        assert!(!dev.is_local_fast_read(0, 17 * COW_BLOCK_BYTES));
+
+        let _rolled = dev.roll_generation().expect("roll gen0");
+        assert!(dev.is_local_fast_read(0, 16 * COW_BLOCK_BYTES));
+
+        // Overlapping coalesced write across sealed blocks 8..16 + fresh blocks 16..24
+        // must only add 8 newly-dirty global blocks (total 24, never 32!).
+        dev.write_at(
+            (8 * COW_BLOCK_BYTES) as u64,
+            &vec![0x88_u8; 16 * COW_BLOCK_BYTES],
+        )
+        .expect("overlapping write gen1");
+        assert_eq!(dev.stats().dirty_blocks, 24);
+        assert!(dev.is_local_fast_read(0, 24 * COW_BLOCK_BYTES));
+
+        let mut verify = vec![0_u8; 24 * COW_BLOCK_BYTES];
+        dev.read_at(0, &mut verify).expect("verify merged chain");
+        assert_eq!(
+            &verify[..8 * COW_BLOCK_BYTES],
+            &vec![0x77_u8; 8 * COW_BLOCK_BYTES]
+        );
+        assert_eq!(
+            &verify[8 * COW_BLOCK_BYTES..],
+            &vec![0x88_u8; 16 * COW_BLOCK_BYTES]
+        );
+
+        dev.remove_overlay_file();
     }
 }

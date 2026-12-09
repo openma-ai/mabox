@@ -1,0 +1,176 @@
+// First-Principles ILVM v0.6 specification: Linux `mm/readahead.c`-isomorphic
+// Sequentiality Ramp & OSS BDP-Adaptive Demand Coalescing (ADR-021).
+//
+// Eliminates ad-hoc `if has_working_set && is_prefetch_active()` patches via
+// one unified kernel-isomorphic policy:
+//   1. `INV_RANDOM_NEVER_PREFETCHES`: Any non-adjacent random jump fault
+//      (`offset > 0 && chunk != expected_next`) immediately resets `ramp_level = 0`
+//      and fetches ONLY the faulted chunk (`Zero` look-ahead) — zero wasted
+//      read amplification and zero bandwidth contention with working-set replay.
+//   2. `INV_WINDOW_BOUNDED_BY_BDP_TIER`: Chosen look-ahead window NEVER exceeds
+//      the calibrated OSS BDP ceiling (`UltraFastExpress <= Tight2`,
+//      `StandardRegional <= Moderate8`, `HighLatencyCloud | Warmup <= Wide16`).
+//   3. `INV_SEQUENTIAL_REACHES_BDP_CEILING`: Consecutive sequential faults
+//      monotonically ramp `ramp_level` (`0 -> 1 -> 2 -> 3`) and saturate at
+//      full BDP coalescing (`Wide16` on R2, `Moderate8` on S3/GCS, `Tight2`
+//      on S3 Express) — making post-prefetch `.min(2)` degradation impossible.
+//   4. `INV_SEQ_REQUIRES_PRIOR_FAULT`: A sequential continuation fault can only
+//      occur after at least one prior fault established `expected_next`.
+//   5. `INV_BDP_CALIBRATION_MONOTONIC`: Once BDP telemetry calibrates out of
+//      `Warmup`, `oss_tier` never regresses back to `Warmup`.
+//   6. `INV_FAULT_ACK_SOUNDNESS`: Returning `Ok` from any fault flow requires
+//      the corresponding mutating Range-GET effect to have actually applied.
+
+module demand_readahead_bdp version 1
+
+type AccessMode = enum { Cold, Random, Sequential }
+type AccessPattern = enum { NoneYet, StartOfFile, RandomJump, SequentialHit }
+type OssTier = enum { Warmup, UltraFastExpress, StandardRegional, HighLatencyCloud }
+type LookaheadWindow = enum { Zero, Tight2, Moderate8, Wide16 }
+
+state DemandReadaheadFsm {
+  mode: AccessMode = Cold,
+  ramp_level: u64 = 0,
+  oss_tier: OssTier = Warmup,
+  bdp_calibrated: bool = false,
+  last_access: AccessPattern = NoneYet,
+  last_window: LookaheadWindow = Zero,
+  last_tier_at_fault: OssTier = Warmup,
+  seq_had_prior: bool = true,
+  init_applied: bool = false,
+  init_acked: bool = false,
+  random_applied: bool = false,
+  random_acked: bool = false,
+  seq_applied: bool = false,
+  seq_acked: bool = false,
+}
+
+effects {
+  mutating fetch_init_range(window: LookaheadWindow) -> ()
+    apply {
+      mode = Sequential;
+      ramp_level = 1;
+      last_access = StartOfFile;
+      last_window = window;
+      last_tier_at_fault = oss_tier;
+      init_applied = true;
+    };
+
+  mutating fetch_random_range() -> ()
+    apply {
+      mode = Random;
+      ramp_level = 0;
+      last_access = RandomJump;
+      last_window = Zero;
+      last_tier_at_fault = oss_tier;
+      random_applied = true;
+    };
+
+  mutating fetch_seq_range(next_ramp: u64, window: LookaheadWindow) -> ()
+    apply {
+      seq_had_prior = mode != Cold;
+      mode = Sequential;
+      ramp_level = next_ramp;
+      last_access = SequentialHit;
+      last_window = window;
+      last_tier_at_fault = oss_tier;
+      seq_applied = true;
+    };
+}
+
+invariant INV_RANDOM_NEVER_PREFETCHES "Random jump faults MUST reset ramp_level to 0 and issue Zero look-ahead (zero wasted read amplification)" {
+  (last_access == RandomJump => (last_window == Zero && mode == Random && ramp_level == 0)) &&
+  (mode == Random => ramp_level == 0) &&
+  ramp_level <= 3
+}
+
+invariant INV_WINDOW_BOUNDED_BY_BDP_TIER "Look-ahead window MUST never exceed the OSS BDP ceiling for the active latency tier" {
+  (last_tier_at_fault == UltraFastExpress => (last_window == Zero || last_window == Tight2)) &&
+  (last_tier_at_fault == StandardRegional => last_window != Wide16)
+}
+
+invariant INV_SEQUENTIAL_REACHES_BDP_CEILING "Sequential faults MUST ramp monotonically and saturate at full BDP coalescing without .min(2) pinning" {
+  (last_access == SequentialHit => (mode == Sequential && ramp_level >= 1 && last_window != Zero)) &&
+  ((last_access == SequentialHit && ramp_level == 3 && (last_tier_at_fault == HighLatencyCloud || last_tier_at_fault == Warmup)) => last_window == Wide16) &&
+  ((last_access == SequentialHit && ramp_level >= 2 && last_tier_at_fault == StandardRegional) => last_window == Moderate8) &&
+  ((last_access == SequentialHit && ramp_level >= 1 && last_tier_at_fault == UltraFastExpress) => last_window == Tight2)
+}
+
+invariant INV_SEQ_REQUIRES_PRIOR_FAULT "Sequential continuation fault can only follow an established prior fault position" {
+  seq_had_prior == true
+}
+
+invariant INV_BDP_CALIBRATION_MONOTONIC "Once BDP telemetry calibrates out of Warmup, oss_tier never regresses to Warmup" {
+  bdp_calibrated == true => oss_tier != Warmup
+}
+
+invariant INV_FAULT_ACK_SOUNDNESS "Acknowledging init, random, or sequential demand fault requires its mutating Range-GET to have applied" {
+  (init_acked == true => init_applied == true) &&
+  (random_acked == true => random_applied == true) &&
+  (seq_acked == true => seq_applied == true)
+}
+
+eventually strong_fair LIVE_SEQUENTIAL_SATURATES_OR_RESETS "Under fair progress, an active sequential scan either reaches full ramp_level == 3 or resets cleanly on random jump" {
+  (mode == Sequential && ramp_level < 3) ~> (ramp_level == 3 || mode == Random)
+}
+
+// Calibrate OSS latency tier from observed Range-GET EWMA telemetry.
+flow calibrate_oss_tier(next_tier: OssTier) requires next_tier != Warmup {
+  oss_tier = next_tier;
+  bdp_calibrated = true;
+  return Ok();
+}
+
+// Start-of-file fault (`offset == 0`, Linux `mm/readahead.c` `index == 0` rule):
+// starts directly in Sequential mode at `ramp_level = 1` (`Tight2`, valid for all tiers).
+flow fault_start_of_file() {
+  @fetch_init
+  perform fetch_init_range(Tight2) on {
+    Rejected | Ambiguous => {
+      return Err("init_fetch_failed");
+    }
+  };
+  init_acked = true;
+  return Ok();
+}
+
+// Random jump fault (`offset > 0 && chunk_idx != expected_next`):
+// ALWAYS resets `ramp_level = 0` and issues `Zero` look-ahead (1 chunk only).
+flow fault_random_jump() {
+  @fetch_random
+  perform fetch_random_range() on {
+    Rejected | Ambiguous => {
+      return Err("random_fetch_failed");
+    }
+  };
+  random_acked = true;
+  return Ok();
+}
+
+// Sequential continuation fault (`chunk_idx == expected_next`):
+// exponentially ramps `ramp_level` (`0 -> 1 -> 2 -> 3`) capped by OSS BDP tier.
+flow fault_sequential_next() requires mode != Cold {
+  let next_ramp = if ramp_level < 3 { ramp_level + 1 } else { 3 };
+  let chosen = if oss_tier == UltraFastExpress {
+    Tight2
+  } else {
+    if oss_tier == StandardRegional {
+      if next_ramp >= 2 { Moderate8 } else { Tight2 }
+    } else {
+      if next_ramp >= 3 {
+        Wide16
+      } else {
+        if next_ramp == 2 { Moderate8 } else { Tight2 }
+      }
+    }
+  };
+
+  @fetch_seq
+  perform fetch_seq_range(next_ramp, chosen) on {
+    Rejected | Ambiguous => {
+      return Err("seq_fetch_failed");
+    }
+  };
+  seq_acked = true;
+  return Ok();
+}

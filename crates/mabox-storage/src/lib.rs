@@ -5,6 +5,7 @@
 //! service, so a fresh node can restore a checkpoint without sharing a local
 //! filesystem with the previous node.
 
+pub mod bdp;
 pub mod compat;
 pub mod dormant;
 pub mod ext4_reader;
@@ -12,6 +13,16 @@ pub mod pack;
 pub mod peer;
 pub mod upload_queue;
 pub mod working_set;
+pub use bdp::{
+    CdnReadConfig, CdnReadStatsSnapshot, CdnReadThroughObjectStore,
+    DEFAULT_BDP_BW_MIN_SAMPLE_BYTES, DEFAULT_BDP_MIN_TTFB_SAMPLES,
+    DEFAULT_BDP_TTFB_MAX_SAMPLE_BYTES, DEFAULT_MAX_ADAPTIVE_LOOKAHEAD_CHUNKS,
+    DEFAULT_MAX_ADAPTIVE_PACK_BYTES, DEFAULT_MIN_ADAPTIVE_LOOKAHEAD_CHUNKS,
+    DEFAULT_MIN_ADAPTIVE_PACK_BYTES, DEFAULT_WIRE_CHUNK_BYTES, DemandReadaheadState,
+    DemandReadaheadTracker, MAX_ADAPTIVE_LOOKAHEAD_CHUNKS_CEILING, MAX_ADAPTIVE_PACK_BYTES_CEILING,
+    MIN_ADAPTIVE_PACK_BYTES_FLOOR, OssBdpPolicy, OssBdpSnapshot, OssBdpTelemetry, OssLatencyTier,
+    compute_adaptive_lookahead_chunks, compute_adaptive_pack_target_bytes,
+};
 pub use compat::{
     DEFAULT_RETAINED_RUNTIME_SLOTS, RuntimeArtifactSlot, RuntimeCompatFingerprint,
     RuntimeSlotRegistry, compute_file_sha256, detect_host_virtualization_tier,
@@ -35,12 +46,17 @@ pub use ext4_reader::{
 };
 pub use mabox_core::{CheckpointKind, NvmeCacheDomain, SharedNvmeCacheBudget};
 pub use pack::{
-    CoalescedPackSink, CoalescedPackSinkConfig, CoalescedPackSinkStats, DEFAULT_PACK_FLUSH_WINDOW,
-    DEFAULT_PACK_MAX_BYTES, DEFAULT_PACK_MAX_ITEMS, DEFAULT_PACK_MAX_OPEN_EXCHANGES,
-    DEFAULT_PACK_MAX_TOTAL_STAGED_BYTES, ExchangeSinkOptions, PACK_MANIFEST_SCHEMA_VERSION,
-    PackDurabilityMode, PackIndex, PackItemEntry, PackManifest, PackPartitionSpan, SealedPack,
-    StageItemOutcome, read_pack_item_verified, read_pack_partition_verified,
-    read_partition_span_verified, validate_pack_manifest,
+    ChainedPartitionReader, CoalescedPackSink, CoalescedPackSinkConfig, CoalescedPackSinkStats,
+    CompactedPackResult, DEFAULT_PACK_COMPACTION_MAX_LIVE_RATIO,
+    DEFAULT_PACK_COMPACTION_MIN_DEAD_BYTES, DEFAULT_PACK_DEDUP_MIN_ITEM_BYTES,
+    DEFAULT_PACK_FLUSH_WINDOW, DEFAULT_PACK_MAX_BYTES, DEFAULT_PACK_MAX_ITEMS,
+    DEFAULT_PACK_MAX_OPEN_EXCHANGES, DEFAULT_PACK_MAX_TOTAL_STAGED_BYTES, ExchangeSinkOptions,
+    ExternalItemRef, PACK_MANIFEST_SCHEMA_VERSION, PackCompactionDecision, PackCompactionFetchMode,
+    PackCompactionPolicy, PackDurabilityMode, PackIndex, PackItemDedupIndex, PackItemEntry,
+    PackManifest, PackPartitionSpan, PackTtlCohort, SealedPack, StageItemOutcome,
+    compact_pack_adaptive, compact_pack_range_only, evaluate_pack_compaction,
+    read_pack_item_verified, read_pack_partition_verified, read_partition_span_verified,
+    select_compaction_fetch_mode, validate_pack_manifest,
 };
 pub use peer::{
     CacheNodeEndpoint, DEFAULT_PEER_SHARD_CHUNK_BYTES, PeerClientConfig, PeerFallbackBackend,
@@ -940,7 +956,6 @@ struct LazyChunkedMemory {
     prefetch_done_lock: Mutex<()>,
     prefetch_done_cv: Condvar,
     active_prefetch_workers: AtomicUsize,
-    has_working_set: AtomicBool,
     started_working_sets: Mutex<BTreeSet<String>>,
     cancel_prefetch: AtomicBool,
     remote: Arc<dyn ArtifactBackend>,
@@ -956,6 +971,9 @@ struct LazyChunkedMemory {
     demand_range_fetches: AtomicU64,
     working_set_chunks_loaded: AtomicU64,
     working_set_blob_fetches: AtomicU64,
+    bdp: OssBdpTelemetry,
+    bdp_policy: OssBdpPolicy,
+    readahead: DemandReadaheadTracker,
 }
 
 impl fmt::Debug for LazyChunkedMemory {
@@ -985,7 +1003,9 @@ impl LazyChunkedMemory {
         chunk_index: &MemoryChunkIndex,
         remote: Arc<dyn ArtifactBackend>,
         prefetch_chunks: usize,
+        bdp_policy: OssBdpPolicy,
     ) -> Result<Self, StorageError> {
+        let sanitized_policy = bdp_policy.sanitized();
         fs::create_dir_all(lazy_cache_dir).map_err(StorageError::Io)?;
         let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let cache_path = lazy_cache_dir.join(format!(
@@ -1019,7 +1039,6 @@ impl LazyChunkedMemory {
             prefetch_done_lock: Mutex::new(()),
             prefetch_done_cv: Condvar::new(),
             active_prefetch_workers: AtomicUsize::new(0),
-            has_working_set: AtomicBool::new(false),
             started_working_sets: Mutex::new(BTreeSet::new()),
             cancel_prefetch: AtomicBool::new(false),
             remote,
@@ -1035,6 +1054,9 @@ impl LazyChunkedMemory {
             demand_range_fetches: AtomicU64::new(0),
             working_set_chunks_loaded: AtomicU64::new(0),
             working_set_blob_fetches: AtomicU64::new(0),
+            bdp: OssBdpTelemetry::with_policy(sanitized_policy),
+            bdp_policy: sanitized_policy,
+            readahead: DemandReadaheadTracker::new(),
         })
     }
 
@@ -1184,7 +1206,6 @@ impl LazyChunkedMemory {
                 return;
             }
         }
-        self.has_working_set.store(true, Ordering::Release);
         self.active_prefetch_workers.fetch_add(1, Ordering::AcqRel);
         let worker_guard = PrefetchWorkerGuard {
             mem: Arc::clone(self),
@@ -1557,6 +1578,7 @@ impl LazyChunkedMemory {
             committed_count: 0,
         };
         let mut decoded_chunks: Vec<(usize, Vec<u8>)> = Vec::with_capacity(claimed.len());
+        let fetch_started = Instant::now();
         let _wire_bytes = self.remote.fetch_blob_range_verified(
             &self.chunked_blob_digest,
             batch_offset,
@@ -1572,6 +1594,7 @@ impl LazyChunkedMemory {
                 Ok(())
             },
         )?;
+        self.bdp.record_transfer(batch_len, fetch_started.elapsed());
         self.remote_range_fetches.fetch_add(1, Ordering::Relaxed);
         self.remote_bytes_fetched
             .fetch_add(batch_len, Ordering::Relaxed);
@@ -1737,18 +1760,12 @@ impl LazyChunkedMemory {
             }
 
             let primary = &self.chunks[chunk_idx];
-            // When a directed working-set profile is active, avoid blind
-            // sequential look-ahead across cold neighboring chunks while the
-            // contiguous working-set stream is still warming the cache.
-            let lookahead_chunks = if self.has_working_set.load(Ordering::Acquire) {
-                if self.is_prefetch_active() {
-                    0
-                } else {
-                    self.prefetch_chunks.min(2)
-                }
-            } else {
-                self.prefetch_chunks
-            };
+            // Unified Linux `mm/readahead.c`-isomorphic demand look-ahead capped
+            // by observed OSS BDP (`ADR-021`, `demand_readahead_bdp.ilvm`):
+            // random jumps fetch only the faulted chunk (`0` look-ahead), while
+            // contiguous sequential scans ramp exponentially up to `bdp_ceiling`.
+            let bdp_ceiling = self.bdp_demand_lookahead_ceiling();
+            let lookahead_chunks = self.readahead.on_demand_miss(chunk_idx, bdp_ceiling);
             let mut claimed = Vec::with_capacity(1 + lookahead_chunks);
             claimed.push(chunk_idx);
             let mut prev_end = primary.blob_offset + u64::from(primary.blob_len);
@@ -1786,6 +1803,9 @@ impl LazyChunkedMemory {
                 claimed.push(next_idx);
                 prev_end += next_len;
             }
+            let last_claimed = *claimed.last().unwrap_or(&chunk_idx);
+            self.readahead
+                .record_batch_end(self.next_non_zero_chunk_after(last_claimed));
 
             let batch_offset = primary.blob_offset;
             let batch_len = prev_end - batch_offset;
@@ -1817,6 +1837,7 @@ impl LazyChunkedMemory {
             committed_count: 0,
         };
         let mut decoded_chunks: Vec<(usize, Vec<u8>)> = Vec::with_capacity(claimed.len());
+        let fetch_started = Instant::now();
         let _wire_bytes = self.remote.fetch_blob_range_verified(
             &self.chunked_blob_digest,
             batch_offset,
@@ -1832,6 +1853,7 @@ impl LazyChunkedMemory {
                 Ok(())
             },
         )?;
+        self.bdp.record_transfer(batch_len, fetch_started.elapsed());
         self.remote_range_fetches.fetch_add(1, Ordering::Relaxed);
         self.demand_range_fetches.fetch_add(1, Ordering::Relaxed);
         self.remote_bytes_fetched
@@ -1855,6 +1877,23 @@ impl LazyChunkedMemory {
                 .fetch_add((claimed.len() - 1) as u64, Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    fn bdp_demand_lookahead_ceiling(&self) -> usize {
+        let snap = self.bdp.snapshot();
+        self.bdp_policy.effective_lookahead_ceiling(
+            &snap,
+            self.prefetch_chunks,
+            DEFAULT_WIRE_CHUNK_BYTES,
+        )
+    }
+
+    fn next_non_zero_chunk_after(&self, last_idx: usize) -> Option<usize> {
+        ((last_idx + 1)..self.chunks.len()).find(|&idx| self.chunks[idx].blob_len > 0)
+    }
+
+    fn bdp_snapshot(&self) -> OssBdpSnapshot {
+        self.bdp.snapshot()
     }
 }
 
@@ -2096,6 +2135,16 @@ impl MemorySnapshotView {
     #[must_use]
     pub fn working_set(&self) -> Option<&WorkingSetProfile> {
         self.working_set.as_ref()
+    }
+
+    /// Returns the live OSS Bandwidth-Delay Product telemetry snapshot for
+    /// lazy-remote base memory views, or `None` when backed by a local file.
+    #[must_use]
+    pub fn bdp_snapshot(&self) -> Option<OssBdpSnapshot> {
+        match &self.base_source {
+            BaseMemorySource::Local(_) => None,
+            BaseMemorySource::LazyRemote(lazy) => Some(lazy.bdp_snapshot()),
+        }
     }
 
     /// Returns `true` if reading `[offset, offset + len)` can be satisfied
@@ -3299,8 +3348,52 @@ pub trait ObjectStore: Send + Sync + fmt::Debug {
     /// Deletes one object. Missing objects are treated as already deleted.
     fn delete(&self, key: &str) -> Result<(), StorageError>;
 
+    /// Deletes multiple objects in one batched request where supported by the
+    /// underlying object store (for example, S3/R2 `DeleteObjects` at up to
+    /// 1,000 keys per XML request). Returns the number of keys processed.
+    fn delete_batch(&self, keys: &[String]) -> Result<usize, StorageError> {
+        for key in keys {
+            self.delete(key)?;
+        }
+        Ok(keys.len())
+    }
+
     /// Lists object keys below a prefix.
     fn list(&self, prefix: &str) -> Result<Vec<String>, StorageError>;
+
+    /// Lists objects below a prefix together with byte size and last-modified
+    /// timestamp when available from the listing RPC without extra `HEAD` calls.
+    fn list_with_metadata(&self, prefix: &str) -> Result<Vec<ObjectMetaEntry>, StorageError> {
+        Ok(self
+            .list(prefix)?
+            .into_iter()
+            .map(|key| ObjectMetaEntry {
+                key,
+                size_bytes: 0,
+                last_modified_unix_ms: None,
+            })
+            .collect())
+    }
+}
+
+/// Object listing entry carrying optional server-side size and modification
+/// timestamp (`ListObjectsV2` `LastModified` / GCS `update_time` / filesystem
+/// `mtime`) with zero extra per-object `HEAD` RPCs.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ObjectMetaEntry {
+    pub key: String,
+    pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_modified_unix_ms: Option<u64>,
+}
+
+/// Content-addressed blob metadata returned by [`ArtifactBackend::list_blobs_with_metadata`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BlobMeta {
+    pub digest: Digest,
+    pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_modified_unix_ms: Option<u64>,
 }
 
 /// Transparent zstd transport for an [`ObjectStore`].
@@ -3683,6 +3776,20 @@ impl<S: ObjectStore> ObjectStore for CompressedObjectStore<S> {
         }
     }
 
+    fn delete_batch(&self, keys: &[String]) -> Result<usize, StorageError> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let mut expanded = Vec::with_capacity(keys.len().saturating_mul(2));
+        for key in keys {
+            validate_object_key(key)?;
+            expanded.push(Self::compressed_key(key));
+            expanded.push(key.clone());
+        }
+        let _ = self.inner.delete_batch(&expanded)?;
+        Ok(keys.len())
+    }
+
     fn list(&self, prefix: &str) -> Result<Vec<String>, StorageError> {
         validate_object_key_prefix(prefix)?;
         let compressed = self
@@ -3696,6 +3803,24 @@ impl<S: ObjectStore> ObjectStore for CompressedObjectStore<S> {
         keys.sort();
         keys.dedup();
         Ok(keys)
+    }
+
+    fn list_with_metadata(&self, prefix: &str) -> Result<Vec<ObjectMetaEntry>, StorageError> {
+        validate_object_key_prefix(prefix)?;
+        let mut by_key: BTreeMap<String, ObjectMetaEntry> = BTreeMap::new();
+        for mut entry in self
+            .inner
+            .list_with_metadata(&Self::compressed_prefix(prefix))?
+        {
+            if let Some(logical) = entry.key.strip_prefix(Self::KEY_PREFIX).map(str::to_owned) {
+                entry.key = logical;
+                merge_object_meta(&mut by_key, entry);
+            }
+        }
+        for entry in self.inner.list_with_metadata(prefix)? {
+            merge_object_meta(&mut by_key, entry);
+        }
+        Ok(by_key.into_values().collect())
     }
 }
 
@@ -3819,6 +3944,13 @@ impl ObjectStore for FilesystemObjectStore {
         }
     }
 
+    fn delete_batch(&self, keys: &[String]) -> Result<usize, StorageError> {
+        for key in keys {
+            self.delete(key)?;
+        }
+        Ok(keys.len())
+    }
+
     fn list(&self, prefix: &str) -> Result<Vec<String>, StorageError> {
         validate_object_key_prefix(prefix)?;
         let root = self.root.join(prefix);
@@ -3826,6 +3958,15 @@ impl ObjectStore for FilesystemObjectStore {
         list_files(&self.root, &root, &mut keys)?;
         keys.sort();
         Ok(keys)
+    }
+
+    fn list_with_metadata(&self, prefix: &str) -> Result<Vec<ObjectMetaEntry>, StorageError> {
+        validate_object_key_prefix(prefix)?;
+        let root = self.root.join(prefix);
+        let mut entries = Vec::new();
+        list_files_with_metadata(&self.root, &root, &mut entries)?;
+        entries.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(entries)
     }
 }
 
@@ -4539,6 +4680,39 @@ impl ObjectStore for S3ObjectStore {
         })
     }
 
+    fn delete_batch(&self, keys: &[String]) -> Result<usize, StorageError> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let mut objects = Vec::with_capacity(keys.len());
+        for key in keys {
+            validate_object_key(key)?;
+            objects.push(s3::serde_types::ObjectIdentifier::new(key.clone()));
+        }
+        let expected_count = objects.len();
+        let bucket = Arc::clone(&self.bucket);
+        self.runtime.block_on(async move {
+            let result = bucket
+                .delete_objects(objects)
+                .await
+                .map_err(|error| StorageError::Backend(error.to_string()))?;
+            let real_errors: Vec<String> = result
+                .errors
+                .into_iter()
+                .filter(|err| err.code != "NoSuchKey")
+                .map(|err| format!("{}: {} ({})", err.key, err.code, err.message))
+                .collect();
+            if !real_errors.is_empty() {
+                return Err(StorageError::Backend(format!(
+                    "S3 batch delete reported {} error(s): {}",
+                    real_errors.len(),
+                    real_errors.join("; ")
+                )));
+            }
+            Ok(expected_count)
+        })
+    }
+
     fn list(&self, prefix: &str) -> Result<Vec<String>, StorageError> {
         validate_object_key_prefix(prefix)?;
         let bucket = Arc::clone(&self.bucket);
@@ -4557,6 +4731,32 @@ impl ObjectStore for S3ObjectStore {
         })?;
         keys.sort();
         Ok(keys)
+    }
+
+    fn list_with_metadata(&self, prefix: &str) -> Result<Vec<ObjectMetaEntry>, StorageError> {
+        validate_object_key_prefix(prefix)?;
+        let bucket = Arc::clone(&self.bucket);
+        let prefix = prefix.to_owned();
+        let mut entries: Vec<ObjectMetaEntry> = self.runtime.block_on(async move {
+            let pages = bucket
+                .list(prefix, None)
+                .await
+                .map_err(|error| StorageError::Backend(error.to_string()))?;
+            Ok::<_, StorageError>(
+                pages
+                    .into_iter()
+                    .flat_map(|page| {
+                        page.contents.into_iter().map(|object| ObjectMetaEntry {
+                            key: object.key,
+                            size_bytes: object.size,
+                            last_modified_unix_ms: parse_rfc3339_unix_ms(&object.last_modified),
+                        })
+                    })
+                    .collect(),
+            )
+        })?;
+        entries.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(entries)
     }
 }
 
@@ -5065,6 +5265,52 @@ impl ObjectStore for GcsObjectStore {
         })
     }
 
+    fn delete_batch(&self, keys: &[String]) -> Result<usize, StorageError> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let validated: Vec<String> = keys
+            .iter()
+            .map(|k| Self::object_name(k).map(str::to_owned))
+            .collect::<Result<_, _>>()?;
+        let total = validated.len();
+        let client = self.control.clone();
+        let bucket = self.bucket.clone();
+        self.runtime.block_on(async move {
+            const MAX_CONCURRENT_GCS_DELETES: usize = 16;
+            let mut set: tokio::task::JoinSet<Result<(), StorageError>> =
+                tokio::task::JoinSet::new();
+            for key in validated {
+                while set.len() >= MAX_CONCURRENT_GCS_DELETES {
+                    if let Some(joined) = set.join_next().await {
+                        joined.map_err(|e| {
+                            StorageError::Backend(format!("GCS delete join: {e}"))
+                        })??;
+                    }
+                }
+                let client = client.clone();
+                let bucket = bucket.clone();
+                set.spawn(async move {
+                    match client
+                        .delete_object()
+                        .set_bucket(bucket)
+                        .set_object(key)
+                        .send()
+                        .await
+                    {
+                        Ok(()) => Ok(()),
+                        Err(error) if Self::is_not_found(&error) => Ok(()),
+                        Err(error) => Err(StorageError::Backend(error.to_string())),
+                    }
+                });
+            }
+            while let Some(joined) = set.join_next().await {
+                joined.map_err(|e| StorageError::Backend(format!("GCS delete join: {e}")))??;
+            }
+            Ok(total)
+        })
+    }
+
     fn list(&self, prefix: &str) -> Result<Vec<String>, StorageError> {
         validate_object_key_prefix(prefix)?;
         let client = self.control.clone();
@@ -5085,6 +5331,38 @@ impl ObjectStore for GcsObjectStore {
         })?;
         keys.sort();
         Ok(keys)
+    }
+
+    fn list_with_metadata(&self, prefix: &str) -> Result<Vec<ObjectMetaEntry>, StorageError> {
+        validate_object_key_prefix(prefix)?;
+        let client = self.control.clone();
+        let bucket = self.bucket.clone();
+        let prefix = prefix.to_owned();
+        let mut entries = self.runtime.block_on(async move {
+            let mut items = client
+                .list_objects()
+                .set_parent(bucket)
+                .set_prefix(prefix)
+                .by_item();
+            let mut entries = Vec::new();
+            while let Some(item) = items.next().await {
+                let object = item.map_err(|error| StorageError::Backend(error.to_string()))?;
+                let ts = object.update_time.or(object.create_time);
+                let last_modified_unix_ms = ts.and_then(|t| {
+                    let secs = u64::try_from(t.seconds()).ok()?;
+                    let nanos = u64::try_from(t.nanos()).ok()?;
+                    Some(secs.saturating_mul(1_000).saturating_add(nanos / 1_000_000))
+                });
+                entries.push(ObjectMetaEntry {
+                    key: object.name,
+                    size_bytes: u64::try_from(object.size).unwrap_or(0),
+                    last_modified_unix_ms,
+                });
+            }
+            Ok::<_, StorageError>(entries)
+        })?;
+        entries.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(entries)
     }
 }
 
@@ -5259,11 +5537,35 @@ pub trait ArtifactBackend: Send + Sync + fmt::Debug {
     /// already deleted.
     fn remove_blob(&self, digest: &Digest) -> Result<(), StorageError>;
 
+    /// Removes multiple content-addressed blobs in one batched call where the
+    /// underlying store supports bulk deletion (such as S3 `DeleteObjects`).
+    /// Returns the number of blob digests processed.
+    fn remove_blobs_batch(&self, digests: &[Digest]) -> Result<usize, StorageError> {
+        for digest in digests {
+            self.remove_blob(digest)?;
+        }
+        Ok(digests.len())
+    }
+
     /// Lists remote content-addressed blobs for mark-and-sweep GC.
     ///
     /// Remote backends that derive digests directly from object keys without
     /// downloading blob payloads may return `bytes: 0`.
     fn list_blobs(&self) -> Result<Vec<BlobRef>, StorageError>;
+
+    /// Lists remote content-addressed blobs together with size and server-side
+    /// last-modified timestamps for cross-node grace-window GC (`ADR-021`).
+    fn list_blobs_with_metadata(&self) -> Result<Vec<BlobMeta>, StorageError> {
+        Ok(self
+            .list_blobs()?
+            .into_iter()
+            .map(|blob| BlobMeta {
+                digest: blob.digest,
+                bytes: blob.bytes,
+                last_modified_unix_ms: None,
+            })
+            .collect())
+    }
 
     /// Lists manifests being published but not committed yet. These entries
     /// are retained by remote GC to close the upload/manifest race window.
@@ -5284,6 +5586,32 @@ pub trait ArtifactBackend: Send + Sync + fmt::Debug {
         expected_bytes: u64,
     ) -> Result<BlobRef, StorageError> {
         self.publish_verified_blob(digest, source, expected_bytes)
+    }
+
+    /// Streams an immutable raw CAS blob directly from `reader` without writing
+    /// an intermediate merged file when the underlying store supports streaming
+    /// uploads (`ADR-021` zero-copy pack streaming).
+    fn publish_raw_blob_stream(
+        &self,
+        digest: &Digest,
+        mut reader: Box<dyn Read + Send>,
+        expected_bytes: u64,
+    ) -> Result<BlobRef, StorageError> {
+        let temporary = temporary_file("raw-stream")?;
+        let result = (|| {
+            let mut out = File::create(&temporary).map_err(StorageError::Io)?;
+            let copied = io::copy(&mut reader, &mut out).map_err(StorageError::Io)?;
+            out.sync_all().map_err(StorageError::Io)?;
+            drop(out);
+            if copied != expected_bytes {
+                return Err(StorageError::Backend(format!(
+                    "raw stream length mismatch for {digest}: copied {copied} != expected {expected_bytes}"
+                )));
+            }
+            self.publish_raw_blob(digest, &temporary, expected_bytes)
+        })();
+        let _ = fs::remove_file(&temporary);
+        result
     }
 
     /// Publishes a sidecar [`RootfsChunkIndex`] for cross-node lazy rootfs.
@@ -5603,6 +5931,18 @@ impl<S: ObjectStore> ArtifactBackend for ObjectArtifactBackend<S> {
         self.store.delete(&blob_key(digest))
     }
 
+    fn remove_blobs_batch(&self, digests: &[Digest]) -> Result<usize, StorageError> {
+        if digests.is_empty() {
+            return Ok(0);
+        }
+        let mut keys = Vec::with_capacity(digests.len());
+        for digest in digests {
+            self.invalidate_known_remote(digest);
+            keys.push(blob_key(digest));
+        }
+        self.store.delete_batch(&keys)
+    }
+
     fn list_blobs(&self) -> Result<Vec<BlobRef>, StorageError> {
         let mut digests = BTreeSet::new();
         for key in self.store.list("blobs/sha256/")? {
@@ -5612,6 +5952,28 @@ impl<S: ObjectStore> ArtifactBackend for ObjectArtifactBackend<S> {
             .into_iter()
             .map(|digest| BlobRef { digest, bytes: 0 })
             .collect())
+    }
+
+    fn list_blobs_with_metadata(&self) -> Result<Vec<BlobMeta>, StorageError> {
+        let mut by_digest: BTreeMap<Digest, BlobMeta> = BTreeMap::new();
+        for entry in self.store.list_with_metadata("blobs/sha256/")? {
+            let digest = digest_from_blob_key(&entry.key)?;
+            by_digest
+                .entry(digest.clone())
+                .and_modify(|existing| {
+                    existing.bytes = existing.bytes.max(entry.size_bytes);
+                    existing.last_modified_unix_ms = newest_timestamp(
+                        existing.last_modified_unix_ms,
+                        entry.last_modified_unix_ms,
+                    );
+                })
+                .or_insert(BlobMeta {
+                    digest,
+                    bytes: entry.size_bytes,
+                    last_modified_unix_ms: entry.last_modified_unix_ms,
+                });
+        }
+        Ok(by_digest.into_values().collect())
     }
 
     fn list_pending_manifests(&self) -> Result<Vec<CheckpointManifest>, StorageError> {
@@ -5674,6 +6036,47 @@ impl<S: ObjectStore> ArtifactBackend for ObjectArtifactBackend<S> {
             precompression_attempted: false,
             raw_transport: true,
         })
+    }
+
+    fn publish_raw_blob_stream(
+        &self,
+        digest: &Digest,
+        reader: Box<dyn Read + Send>,
+        expected_bytes: u64,
+    ) -> Result<BlobRef, StorageError> {
+        if self.known_remote_bytes(digest) == Some(expected_bytes) {
+            return Ok(BlobRef {
+                digest: digest.clone(),
+                bytes: expected_bytes,
+            });
+        }
+        let key = blob_key(digest);
+        if self.store.contains(&key)? {
+            self.mark_known_remote(digest, expected_bytes);
+            return Ok(BlobRef {
+                digest: digest.clone(),
+                bytes: expected_bytes,
+            });
+        }
+        match self.store.put_reader(&key, reader) {
+            Ok(written) if written == expected_bytes => {
+                self.mark_known_remote(digest, expected_bytes);
+                Ok(BlobRef {
+                    digest: digest.clone(),
+                    bytes: expected_bytes,
+                })
+            }
+            Ok(written) => {
+                self.invalidate_known_remote(digest);
+                Err(StorageError::Backend(format!(
+                    "streaming raw upload length mismatch for {digest}: uploaded {written} != expected {expected_bytes}"
+                )))
+            }
+            Err(error) => {
+                self.invalidate_known_remote(digest);
+                Err(error)
+            }
+        }
     }
 
     fn publish_rootfs_chunk_index(&self, index: &RootfsChunkIndex) -> Result<(), StorageError> {
@@ -5831,6 +6234,21 @@ pub struct GcReport {
     pub retained_blobs: u64,
 }
 
+/// Result of one cross-node grace-aware remote GC pass (`ADR-021`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RemoteGcReport {
+    pub scanned_blobs: u64,
+    pub deleted_blobs: u64,
+    pub retained_blobs: u64,
+    /// Unreferenced blobs kept because their `last_modified_unix_ms` was still
+    /// inside `gc_grace` (or unavailable while `gc_grace > 0`), preventing
+    /// cross-node concurrent upload vs GC races.
+    pub skipped_within_grace: u64,
+    /// `true` when the pass used an authoritative live set (`O(delta)`) and
+    /// skipped enumerating and downloading remote manifests (`0` manifest GETs).
+    pub manifest_gets_avoided: bool,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 struct RefIndex {
     blobs: BTreeMap<Digest, u64>,
@@ -5868,6 +6286,7 @@ pub struct LayerStore {
     memory_chunk_bytes: u32,
     remote_prefetch_chunks: usize,
     remote_eager_prefetch_mib: Option<usize>,
+    bdp_policy: OssBdpPolicy,
     remote: Option<Arc<dyn ArtifactBackend>>,
     clone_backend: Arc<dyn WritableCloneBackend>,
     clone_stats: Arc<DiskCloneStats>,
@@ -6037,6 +6456,7 @@ impl LayerStore {
             memory_chunk_bytes: DEFAULT_MEMORY_CHUNK_BYTES,
             remote_prefetch_chunks: DEFAULT_REMOTE_PREFETCH_CHUNKS,
             remote_eager_prefetch_mib: None,
+            bdp_policy: OssBdpPolicy::default(),
             remote: None,
             clone_backend: Arc::new(ReflinkWritableCloneBackend::with_cross_fs_cache_dir(
                 cross_fs_cache,
@@ -6107,6 +6527,7 @@ impl LayerStore {
             memory_chunk_bytes: DEFAULT_MEMORY_CHUNK_BYTES,
             remote_prefetch_chunks: DEFAULT_REMOTE_PREFETCH_CHUNKS,
             remote_eager_prefetch_mib: None,
+            bdp_policy: OssBdpPolicy::default(),
             remote: Some(remote),
             clone_backend: Arc::new(ReflinkWritableCloneBackend::with_cross_fs_cache_dir(
                 cross_fs_cache,
@@ -6198,6 +6619,21 @@ impl LayerStore {
     pub fn with_remote_prefetch_chunks(mut self, chunks: usize) -> Self {
         self.remote_prefetch_chunks = chunks;
         self
+    }
+
+    /// Configures the bounded OSS BDP telemetry and adaptive coalescing policy
+    /// (`ADR-021`, Issue #145 Phase 1). Pass [`OssBdpPolicy::disabled`] to pin
+    /// demand coalescing to static `remote_prefetch_chunks` for OFF-vs-ON ablations.
+    #[must_use]
+    pub fn with_bdp_policy(mut self, policy: OssBdpPolicy) -> Self {
+        self.bdp_policy = policy.sanitized();
+        self
+    }
+
+    /// Returns the active sanitized [`OssBdpPolicy`] for this store.
+    #[must_use]
+    pub const fn bdp_policy(&self) -> OssBdpPolicy {
+        self.bdp_policy
     }
 
     /// Configures the compressed wire budget (in MiB) eagerly pre-warmed by
@@ -7633,6 +8069,84 @@ impl LayerStore {
     /// Returns an error when the source is not a regular file or import fails.
     pub fn put_file_local_only(&self, source: &Path) -> Result<BlobRef, StorageError> {
         self.put_file_unlocked_with_remote(source, false)
+    }
+
+    /// Commits a byte stream into local immutable CAS in a **single pass**
+    /// (streaming write + inline SHA-256 + atomic rename) without writing an
+    /// intermediate merged temporary file (`ADR-021`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] on local staging or atomic commit I/O failures.
+    pub fn put_stream_local_only(&self, reader: &mut dyn Read) -> Result<BlobRef, StorageError> {
+        self.ensure_layout()?;
+        let temp = self.temp_path("stream-blob")?;
+        let write_result = (|| -> Result<(Digest, u64), StorageError> {
+            let mut output = File::create(&temp).map_err(StorageError::Io)?;
+            let (digest, bytes) = with_io_buf(|buffer| {
+                let mut hasher = Sha256::new();
+                let mut bytes = 0_u64;
+                loop {
+                    let read = reader.read(buffer).map_err(StorageError::Io)?;
+                    if read == 0 {
+                        break;
+                    }
+                    let slice = &buffer[..read];
+                    output.write_all(slice).map_err(StorageError::Io)?;
+                    hasher.update(slice);
+                    bytes = bytes.saturating_add(read as u64);
+                }
+                Ok::<_, StorageError>((Digest(hex_encode(&hasher.finalize())), bytes))
+            })?;
+            if !self.object_path(&digest).is_file() {
+                output.sync_all().map_err(StorageError::Io)?;
+            }
+            Ok((digest, bytes))
+        })();
+        let (digest, bytes) = match write_result {
+            Ok(pair) => pair,
+            Err(error) => {
+                let _ = fs::remove_file(&temp);
+                return Err(error);
+            }
+        };
+        let object = self.object_path(&digest);
+        if object.is_file() {
+            touch_object_mtime(&object);
+            let _ = fs::remove_file(&temp);
+        } else {
+            Self::commit_object(&temp, &object)?;
+        }
+        if self.has_remote() {
+            self.promote_hot_without_eviction(&digest)?;
+        } else {
+            self.promote_hot_with_protected(&digest, &[])?;
+        }
+        self.record_verified(&digest, &object, bytes);
+        Ok(BlobRef { digest, bytes })
+    }
+
+    /// Streams an immutable raw blob directly to the configured writable remote
+    /// backend without staging an extra merged file when streaming upload is
+    /// supported (`ADR-021`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if remote streaming upload fails.
+    pub fn publish_raw_stream_remote(
+        &self,
+        digest: &Digest,
+        reader: Box<dyn Read + Send>,
+        expected_bytes: u64,
+    ) -> Result<bool, StorageError> {
+        let Some(remote) = self.writable_remote() else {
+            return Ok(false);
+        };
+        let _ = remote.publish_raw_blob_stream(digest, reader, expected_bytes)?;
+        if self.object_path(digest).is_file() {
+            self.promote_hot_with_protected(digest, &[])?;
+        }
+        Ok(true)
     }
 
     /// Publishes an already-committed local CAS blob to the configured writable
@@ -12271,6 +12785,7 @@ impl LayerStore {
             chunk_index,
             Arc::clone(remote),
             prefetch_chunks,
+            self.bdp_policy,
         )?);
         let selected = match guard.try_insert(key.clone(), Arc::clone(&candidate)) {
             Ok(_) => {
@@ -13960,11 +14475,69 @@ impl LayerStore {
         Ok(report)
     }
 
-    fn gc_remote_unlocked(&self, report: &mut GcReport) -> Result<(), StorageError> {
+    /// Runs mark-and-sweep GC against the remote artifact backend with an
+    /// explicit cross-node grace window (`self.config.gc_grace`) and batched
+    /// `DeleteObjects` sweeping (`ADR-021`).
+    ///
+    /// Any unreferenced remote blob whose server-side `last_modified_unix_ms`
+    /// is newer than `now - self.config.gc_grace` (or unavailable while
+    /// `gc_grace > 0`) is conservatively retained (`skipped_within_grace`) so
+    /// concurrent uploads from peer nodes cannot be raced.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when another non-stale GC is active or remote listing,
+    /// deletion, or local reference inspection fails.
+    pub fn gc_remote_at(&self, now: SystemTime) -> Result<RemoteGcReport, StorageError> {
+        self.ensure_layout()?;
+        let _guard = GcGuard::try_acquire(&self.gc_active, &self.root, self.config.gc_grace)?;
         let Some(remote) = self.writable_remote() else {
-            return Ok(());
+            return Ok(RemoteGcReport::default());
         };
         let mut live = BTreeSet::new();
+        self.collect_remote_manifest_roots(remote, &mut live)?;
+        self.collect_local_fence_roots(now, &mut live)?;
+        self.collect_remote_rootfs_chunk_roots(remote, &mut live)?;
+        sweep_remote_blobs_with_grace(remote, &live, now, self.config.gc_grace, false)
+    }
+
+    /// Runs `$O(\Delta)$` remote GC using an authoritative cluster live digest
+    /// set (for example from a control plane or `mabox-dcs`), avoiding `$O(M)$`
+    /// remote manifest enumeration and downloads (**0 manifest GETs**), while
+    /// enforcing the cross-node grace window and batched `DeleteObjects`
+    /// deletion (`ADR-021`).
+    ///
+    /// Local manifests, local pins, and active exchange pins are unioned into
+    /// `authoritative_live` as a conservative local fence.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when another non-stale GC is active or remote blob
+    /// listing/deletion fails.
+    pub fn gc_remote_with_authoritative_live_set(
+        &self,
+        authoritative_live: &BTreeSet<Digest>,
+        now: SystemTime,
+    ) -> Result<RemoteGcReport, StorageError> {
+        self.ensure_layout()?;
+        let _guard = GcGuard::try_acquire(&self.gc_active, &self.root, self.config.gc_grace)?;
+        let Some(remote) = self.writable_remote() else {
+            return Ok(RemoteGcReport {
+                manifest_gets_avoided: true,
+                ..RemoteGcReport::default()
+            });
+        };
+        let mut live = authoritative_live.clone();
+        self.collect_local_fence_roots(now, &mut live)?;
+        sweep_remote_blobs_with_grace(remote, &live, now, self.config.gc_grace, true)
+    }
+
+    fn collect_remote_manifest_roots(
+        &self,
+        remote: &Arc<dyn ArtifactBackend>,
+        live: &mut BTreeSet<Digest>,
+    ) -> Result<(), StorageError> {
+        let _ = self;
         for manifest in remote
             .list_manifests()?
             .into_iter()
@@ -13972,6 +14545,14 @@ impl LayerStore {
         {
             live.extend(manifest_digests(&manifest));
         }
+        Ok(())
+    }
+
+    fn collect_local_fence_roots(
+        &self,
+        now: SystemTime,
+        live: &mut BTreeSet<Digest>,
+    ) -> Result<(), StorageError> {
         // Keep local references until the remote commit has been observed.
         for path in self.manifest_paths()?.into_iter().chain(self.pin_paths()?) {
             let raw = match fs::read(&path) {
@@ -13989,6 +14570,16 @@ impl LayerStore {
                 live.extend(manifest_digests(&manifest));
             }
         }
+        live.extend(self.load_active_exchange_pin_digests(now));
+        Ok(())
+    }
+
+    fn collect_remote_rootfs_chunk_roots(
+        &self,
+        remote: &Arc<dyn ArtifactBackend>,
+        live: &mut BTreeSet<Digest>,
+    ) -> Result<(), StorageError> {
+        let _ = self;
         for rootfs_index in remote.list_rootfs_chunk_indices()? {
             if live.contains(&rootfs_index.rootfs_digest) {
                 live.insert(rootfs_index.chunk_index.chunked_blob.digest.clone());
@@ -14000,15 +14591,29 @@ impl LayerStore {
                 }
             }
         }
-        live.extend(self.load_active_exchange_pin_digests(SystemTime::now()));
+        Ok(())
+    }
+
+    fn gc_remote_unlocked(&self, report: &mut GcReport) -> Result<(), StorageError> {
+        let Some(remote) = self.writable_remote() else {
+            return Ok(());
+        };
+        let mut live = BTreeSet::new();
+        self.collect_remote_manifest_roots(remote, &mut live)?;
+        self.collect_local_fence_roots(SystemTime::now(), &mut live)?;
+        self.collect_remote_rootfs_chunk_roots(remote, &mut live)?;
+        let mut dead = Vec::new();
         for blob in remote.list_blobs()? {
             report.scanned_blobs += 1;
             if live.contains(&blob.digest) {
                 report.retained_blobs += 1;
             } else {
-                remote.remove_blob(&blob.digest)?;
-                report.deleted_blobs += 1;
+                dead.push(blob.digest);
             }
+        }
+        if !dead.is_empty() {
+            let deleted = remote.remove_blobs_batch(&dead)?;
+            report.deleted_blobs += u64::try_from(deleted).unwrap_or(u64::MAX);
         }
         Ok(())
     }
@@ -15022,6 +15627,13 @@ impl ArtifactBackend for LayerStore {
         }
     }
 
+    fn remove_blobs_batch(&self, digests: &[Digest]) -> Result<usize, StorageError> {
+        for digest in digests {
+            self.remove_blob(digest)?;
+        }
+        Ok(digests.len())
+    }
+
     fn list_blobs(&self) -> Result<Vec<BlobRef>, StorageError> {
         self.object_paths()?
             .into_iter()
@@ -15029,6 +15641,26 @@ impl ArtifactBackend for LayerStore {
                 let digest = digest_from_object_path(&path)?;
                 let bytes = fs::metadata(path).map_err(StorageError::Io)?.len();
                 Ok(BlobRef { digest, bytes })
+            })
+            .collect()
+    }
+
+    fn list_blobs_with_metadata(&self) -> Result<Vec<BlobMeta>, StorageError> {
+        self.object_paths()?
+            .into_iter()
+            .map(|path| {
+                let digest = digest_from_object_path(&path)?;
+                let meta = fs::metadata(path).map_err(StorageError::Io)?;
+                let last_modified_unix_ms = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .and_then(|d| u64::try_from(d.as_millis()).ok());
+                Ok(BlobMeta {
+                    digest,
+                    bytes: meta.len(),
+                    last_modified_unix_ms,
+                })
             })
             .collect()
     }
@@ -15225,6 +15857,194 @@ fn list_files(root: &Path, directory: &Path, keys: &mut Vec<String>) -> Result<(
         }
     }
     Ok(())
+}
+
+fn list_files_with_metadata(
+    root: &Path,
+    directory: &Path,
+    entries: &mut Vec<ObjectMetaEntry>,
+) -> Result<(), StorageError> {
+    if !directory.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(directory).map_err(StorageError::Io)? {
+        let path = entry.map_err(StorageError::Io)?.path();
+        if path.is_dir() {
+            list_files_with_metadata(root, &path, entries)?;
+        } else if path.is_file() {
+            let relative = path
+                .strip_prefix(root)
+                .map_err(|_| StorageError::InvalidPath(path.clone()))?
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            let meta = fs::metadata(&path).map_err(StorageError::Io)?;
+            let last_modified_unix_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .and_then(|d| u64::try_from(d.as_millis()).ok());
+            entries.push(ObjectMetaEntry {
+                key: relative,
+                size_bytes: meta.len(),
+                last_modified_unix_ms,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn newest_timestamp(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+fn merge_object_meta(map: &mut BTreeMap<String, ObjectMetaEntry>, entry: ObjectMetaEntry) {
+    map.entry(entry.key.clone())
+        .and_modify(|existing| {
+            existing.size_bytes = existing.size_bytes.max(entry.size_bytes);
+            existing.last_modified_unix_ms =
+                newest_timestamp(existing.last_modified_unix_ms, entry.last_modified_unix_ms);
+        })
+        .or_insert(entry);
+}
+
+fn sweep_remote_blobs_with_grace(
+    remote: &Arc<dyn ArtifactBackend>,
+    live: &BTreeSet<Digest>,
+    now: SystemTime,
+    gc_grace: Duration,
+    manifest_gets_avoided: bool,
+) -> Result<RemoteGcReport, StorageError> {
+    let now_ms = u64::try_from(now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis()))
+        .unwrap_or(u64::MAX);
+    let grace_ms = u64::try_from(gc_grace.as_millis()).unwrap_or(u64::MAX);
+    let cutoff_ms = now_ms.saturating_sub(grace_ms);
+
+    let mut report = RemoteGcReport {
+        manifest_gets_avoided,
+        ..RemoteGcReport::default()
+    };
+    let mut dead = Vec::new();
+    for blob in remote.list_blobs_with_metadata()? {
+        report.scanned_blobs += 1;
+        if live.contains(&blob.digest) {
+            report.retained_blobs += 1;
+            continue;
+        }
+        if grace_ms > 0 {
+            let within_grace = match blob.last_modified_unix_ms {
+                Some(modified_ms) => modified_ms > cutoff_ms,
+                // Fail closed: if `gc_grace > 0` and remote cannot prove blob
+                // age, do not delete an object that could be in flight.
+                None => true,
+            };
+            if within_grace {
+                report.retained_blobs += 1;
+                report.skipped_within_grace += 1;
+                continue;
+            }
+        }
+        dead.push(blob.digest);
+    }
+    if !dead.is_empty() {
+        let deleted = remote.remove_blobs_batch(&dead)?;
+        report.deleted_blobs = u64::try_from(deleted).unwrap_or(u64::MAX);
+    }
+    Ok(report)
+}
+
+/// Parses an ISO-8601 / RFC 3339 timestamp string (as returned by S3/R2
+/// `ListObjectsV2` `LastModified`, e.g. `"2026-04-19T12:34:56.789Z"`) into
+/// Unix epoch milliseconds with zero external dependencies.
+#[must_use]
+pub fn parse_rfc3339_unix_ms(input: &str) -> Option<u64> {
+    let s = input.trim();
+    if s.len() < 20 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || (bytes[10] != b'T' && bytes[10] != b't' && bytes[10] != b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: u32 = s[5..7].parse().ok()?;
+    let day: u32 = s[8..10].parse().ok()?;
+    let hour: u32 = s[11..13].parse().ok()?;
+    let minute: u32 = s[14..16].parse().ok()?;
+    let second: u32 = s[17..19].parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+
+    let mut rest = &s[19..];
+    let mut millis: u64 = 0;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        if frac_len == 0 {
+            return None;
+        }
+        let frac = &after_dot[..frac_len];
+        let mut digits = [0_u8; 3];
+        for (idx, d) in digits.iter_mut().enumerate() {
+            if let Some(b) = frac.as_bytes().get(idx) {
+                *d = b - b'0';
+            }
+        }
+        millis = u64::from(digits[0]) * 100 + u64::from(digits[1]) * 10 + u64::from(digits[2]);
+        rest = &after_dot[frac_len..];
+    }
+
+    let tz_offset_secs: i64 = if rest.eq_ignore_ascii_case("Z") {
+        0
+    } else if rest.len() == 6 && (rest.starts_with('+') || rest.starts_with('-')) {
+        let sign = if rest.starts_with('+') { 1_i64 } else { -1_i64 };
+        if rest.as_bytes()[3] != b':' {
+            return None;
+        }
+        let tz_h: i64 = rest[1..3].parse().ok()?;
+        let tz_m: i64 = rest[4..6].parse().ok()?;
+        if tz_h > 23 || tz_m > 59 {
+            return None;
+        }
+        sign * (tz_h * 3600 + tz_m * 60)
+    } else {
+        return None;
+    };
+
+    // Howard Hinnant's civil-to-days algorithm (exact for all proleptic Gregorian dates).
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400; // [0, 399]
+    let m = i64::from(month);
+    let d = i64::from(day);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    let days_since_epoch = era * 146_097 + doe - 719_468;
+
+    let secs = days_since_epoch
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))?
+        .checked_sub(tz_offset_secs)?;
+    if secs < 0 {
+        return None;
+    }
+    u64::try_from(secs)
+        .ok()?
+        .checked_mul(1_000)?
+        .checked_add(millis)
 }
 
 fn file_blob_ref(source: &Path) -> Result<BlobRef, StorageError> {

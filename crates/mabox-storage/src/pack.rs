@@ -12,11 +12,11 @@
 //! `PeerFallbackBackend::fetch_blob_range_verified` + `upload_queue.rs` data
 //! plane with zero new P2P protocols.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -27,8 +27,9 @@ use mabox_core::fsm::checkpoint::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ArtifactBackend, BlobRef, CheckpointUploadManager, Digest, LayerStore, PendingRemoteUpload,
-    Sha256, StorageError, hex_encode,
+    ArtifactBackend, BlobRef, CheckpointUploadManager, DEFAULT_BDP_MIN_TTFB_SAMPLES, Digest,
+    LayerStore, OssBdpPolicy, OssBdpSnapshot, OssBdpTelemetry, PendingRemoteUpload, Sha256,
+    StorageError, hex_encode,
 };
 
 /// Current schema version for [`PackManifest`].
@@ -43,9 +44,265 @@ pub const DEFAULT_PACK_MAX_OPEN_EXCHANGES: usize = 64;
 pub const DEFAULT_PACK_MAX_TOTAL_STAGED_BYTES: u64 = 512 * 1024 * 1024;
 /// Default flush window before an open exchange is eligible for periodic sealing.
 pub const DEFAULT_PACK_FLUSH_WINDOW: Duration = Duration::from_secs(5);
+/// Default minimum item size (`4 KiB`) eligible for cross-pack item-SHA256 dedup (`ADR-021`).
+pub const DEFAULT_PACK_DEDUP_MIN_ITEM_BYTES: u64 = 4 * 1024;
+/// Default maximum live-byte ratio (`0.35`) below which Range-only pack compaction
+/// is Pareto-improving (rewrite amplification `<= 0.54x`; `ADR-021`).
+pub const DEFAULT_PACK_COMPACTION_MAX_LIVE_RATIO: f64 = 0.35;
+/// Default minimum dead bytes (`4 MiB`) required before paying one compaction `PUT` (`ADR-021`).
+pub const DEFAULT_PACK_COMPACTION_MIN_DEAD_BYTES: u64 = 4 * 1024 * 1024;
 
-const STREAM_COPY_BUF_BYTES: usize = 64 * 1024;
 static PACK_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Generational lifecycle cohort for coalesced Pack Blobs (`ADR-021`).
+///
+/// Separating short-lived artifacts from long-lived artifacts prevents
+/// ephemeral items from pinning durable packs and enables `$O(1)` cloud bucket
+/// lifecycle expiration per cohort prefix.
+#[derive(
+    Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PackTtlCohort {
+    /// Short-lived artifacts (`<= 1 hour`, e.g. RL trajectories / scratch).
+    Ephemeral1h,
+    /// Session-scoped artifacts (`> 1 hour` and `<= 24 hours`).
+    Session24h,
+    /// Long-lived / no-TTL artifacts (`> 24 hours` or `None`).
+    #[default]
+    LongLived,
+}
+
+impl PackTtlCohort {
+    /// Upper TTL boundary for [`Self::Ephemeral1h`] (`1 hour` in milliseconds).
+    pub const ONE_HOUR_MS: u64 = 3_600_000;
+    /// Upper TTL boundary for [`Self::Session24h`] (`24 hours` in milliseconds).
+    pub const TWENTY_FOUR_HOURS_MS: u64 = 86_400_000;
+
+    /// Classifies an optional exchange TTL into its generational cohort.
+    #[must_use]
+    pub const fn from_ttl_ms(ttl_ms: Option<u64>) -> Self {
+        match ttl_ms {
+            Some(ms) if ms <= Self::ONE_HOUR_MS => Self::Ephemeral1h,
+            Some(ms) if ms <= Self::TWENTY_FOUR_HOURS_MS => Self::Session24h,
+            _ => Self::LongLived,
+        }
+    }
+
+    /// Returns the cloud bucket lifecycle prefix associated with this cohort.
+    #[must_use]
+    pub const fn storage_prefix(self) -> &'static str {
+        match self {
+            Self::Ephemeral1h => "ephemeral",
+            Self::Session24h => "session",
+            Self::LongLived => "long-lived",
+        }
+    }
+}
+
+/// Content-addressed cross-pack Range pointer for deduplicated items (`ADR-021`).
+///
+/// When a staged item's `item_sha256` already exists in a previously sealed
+/// pack within the **same `(tenant_id, ttl_cohort)`**, the new pack omits
+/// duplicating the payload bytes and records this verified byte-range pointer.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ExternalItemRef {
+    pub pack_digest: Digest,
+    pub offset: u64,
+    pub len: u64,
+}
+
+type DedupMap = BTreeMap<(String, PackTtlCohort, Digest), ExternalItemRef>;
+
+/// Shared handle receiving `(partition_key, partition_sha256, partition_bytes)`
+/// entries as [`ChainedPartitionReader`] finishes each partition segment.
+pub type CompletedPartitionDigests = Arc<Mutex<Vec<(String, Digest, u64)>>>;
+
+/// Process-local, tenant- and cohort-isolated item-SHA256 deduplication index (`ADR-021`).
+///
+/// Entries are strictly keyed by `(tenant_id, ttl_cohort, item_sha256)` so:
+/// 1. Tenants can never observe or share each other's artifact bytes, and
+/// 2. Long-lived packs can never hold dangling pointers into short-lived
+///    ephemeral packs.
+#[derive(Clone, Debug, Default)]
+pub struct PackItemDedupIndex {
+    inner: Arc<Mutex<DedupMap>>,
+}
+
+impl PackItemDedupIndex {
+    /// Creates an empty [`PackItemDedupIndex`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Looks up an existing verified Range pointer for `(tenant_id, ttl_cohort, item_sha256)`.
+    #[must_use]
+    pub fn lookup(
+        &self,
+        tenant_id: &str,
+        ttl_cohort: PackTtlCohort,
+        item_sha256: &Digest,
+    ) -> Option<ExternalItemRef> {
+        let key = (tenant_id.to_owned(), ttl_cohort, item_sha256.clone());
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .cloned()
+    }
+
+    /// Records every inline item from a sealed [`PackManifest`] under its
+    /// `(tenant_id, ttl_cohort)` scope.
+    pub fn record_manifest(&self, manifest: &PackManifest) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        for item in &manifest.items {
+            if item.external_ref.is_some() || item.len == 0 {
+                continue;
+            }
+            let key = (
+                manifest.tenant_id.clone(),
+                manifest.ttl_cohort,
+                item.item_sha256.clone(),
+            );
+            guard.entry(key).or_insert_with(|| ExternalItemRef {
+                pack_digest: manifest.pack_digest.clone(),
+                offset: item.offset,
+                len: item.len,
+            });
+        }
+    }
+
+    /// Removes all index pointers referencing `pack_digest` (for example after
+    /// compaction or GC retires an old pack).
+    pub fn evict_pack(&self, pack_digest: &Digest) -> usize {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = guard.len();
+        guard.retain(|_, ext| ext.pack_digest != *pack_digest);
+        before.saturating_sub(guard.len())
+    }
+
+    /// Returns the number of indexed deduplication entries.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// Returns `true` when the deduplication index is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Zero-copy sequential reader chaining ordered per-partition staging files
+/// into one contiguous byte stream while computing per-partition SHA-256
+/// digests on the fly (`ADR-021`).
+///
+/// Eliminates the double-copy local `.pack-seal-*.blob` temporary file when
+/// sealing packs into local CAS or streaming directly to `ObjectStore::put_reader`.
+pub struct ChainedPartitionReader {
+    segments: Vec<(String, PathBuf, u64)>,
+    current_idx: usize,
+    current_file: Option<File>,
+    current_hasher: Option<Sha256>,
+    current_bytes_read: u64,
+    completed: CompletedPartitionDigests,
+}
+
+impl std::fmt::Debug for ChainedPartitionReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChainedPartitionReader")
+            .field("segment_count", &self.segments.len())
+            .field("current_idx", &self.current_idx)
+            .field("current_bytes_read", &self.current_bytes_read)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ChainedPartitionReader {
+    /// Creates a chained reader over `(partition_key, staging_path, expected_bytes)`
+    /// tuples together with a handle receiving verified per-partition SHA-256 digests
+    /// as each segment completes.
+    #[must_use]
+    pub fn new(segments: Vec<(String, PathBuf, u64)>) -> (Self, CompletedPartitionDigests) {
+        let completed = Arc::new(Mutex::new(Vec::with_capacity(segments.len())));
+        (
+            Self {
+                segments,
+                current_idx: 0,
+                current_file: None,
+                current_hasher: None,
+                current_bytes_read: 0,
+                completed: Arc::clone(&completed),
+            },
+            completed,
+        )
+    }
+
+    fn finish_current_segment(&mut self) -> io::Result<()> {
+        let (part_key, _, expected) = &self.segments[self.current_idx];
+        if self.current_bytes_read != *expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "partition {part_key:?} staged file size mismatch: read {} != expected {expected}",
+                    self.current_bytes_read
+                ),
+            ));
+        }
+        let hasher = self.current_hasher.take().unwrap_or_else(Sha256::new);
+        let digest = Digest(hex_encode(&hasher.finalize()));
+        self.completed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((part_key.clone(), digest, self.current_bytes_read));
+        self.current_file = None;
+        self.current_bytes_read = 0;
+        self.current_idx += 1;
+        Ok(())
+    }
+}
+
+impl Read for ChainedPartitionReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.current_idx >= self.segments.len() {
+                return Ok(0);
+            }
+            if self.current_file.is_none() {
+                let (_, path, expected) = &self.segments[self.current_idx];
+                self.current_hasher = Some(Sha256::new());
+                self.current_bytes_read = 0;
+                if *expected == 0 {
+                    self.finish_current_segment()?;
+                    continue;
+                }
+                let file = File::open(path)?;
+                self.current_file = Some(file);
+            }
+            let n = match self.current_file.as_mut() {
+                Some(file) => file.read(buf)?,
+                None => 0,
+            };
+            if n == 0 {
+                self.finish_current_segment()?;
+                continue;
+            }
+            if let Some(hasher) = self.current_hasher.as_mut() {
+                hasher.update(&buf[..n]);
+            }
+            self.current_bytes_read = self.current_bytes_read.saturating_add(n as u64);
+            return Ok(n);
+        }
+    }
+}
 
 /// Durability mode for a coalesced artifact pack exchange.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -82,6 +339,19 @@ pub struct PackItemEntry {
     pub item_sha256: Digest,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub producer_sandbox: Option<String>,
+    /// Present when this item's payload is deduplicated against an existing
+    /// sealed pack in the same `(tenant_id, ttl_cohort)` (`ADR-021`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_ref: Option<ExternalItemRef>,
+}
+
+impl PackItemEntry {
+    /// Returns the logical item byte length, whether stored inline in this pack
+    /// or referenced via [`ExternalItemRef`].
+    #[must_use]
+    pub fn logical_len(&self) -> u64 {
+        self.external_ref.as_ref().map_or(self.len, |ext| ext.len)
+    }
 }
 
 /// Compact offset index for a single immutable CAS Pack Blob.
@@ -107,6 +377,9 @@ pub struct PackManifest {
     pub writer_fence: u64,
     #[serde(default)]
     pub durability: PackDurabilityMode,
+    /// Generational lifecycle cohort derived from exchange TTL (`ADR-021`).
+    #[serde(default)]
+    pub ttl_cohort: PackTtlCohort,
     pub pack_digest: Digest,
     pub total_bytes: u64,
     /// Partition byte spans keyed by `partition_key` (`offset..offset+len` is
@@ -177,6 +450,7 @@ impl PackManifest {
 /// # Errors
 ///
 /// Returns [`StorageError::Backend`] on any structural violation.
+#[allow(clippy::too_many_lines)]
 pub fn validate_pack_manifest(manifest: &PackManifest) -> Result<(), StorageError> {
     if manifest.schema_version != PACK_MANIFEST_SCHEMA_VERSION {
         return Err(StorageError::Backend(format!(
@@ -230,6 +504,26 @@ pub fn validate_pack_manifest(manifest: &PackManifest) -> Result<(), StorageErro
                 ))
             })?;
         let span_end = span.offset + span.len;
+        if let Some(ext) = &item.external_ref {
+            if item.len != 0 {
+                return Err(StorageError::Backend(format!(
+                    "deduplicated item {:?} with external_ref must have inline len == 0, got {}",
+                    item.item_key, item.len
+                )));
+            }
+            if ext.len == 0 {
+                return Err(StorageError::Backend(format!(
+                    "deduplicated item {:?} external_ref must have len > 0",
+                    item.item_key
+                )));
+            }
+            if ext.offset.checked_add(ext.len).is_none() {
+                return Err(StorageError::Backend(format!(
+                    "deduplicated item {:?} external_ref range overflow",
+                    item.item_key
+                )));
+            }
+        }
         let item_end = item.offset.checked_add(item.len).ok_or_else(|| {
             StorageError::Backend(format!("item {:?} offset overflow", item.item_key))
         })?;
@@ -336,6 +630,10 @@ pub struct CoalescedPackSinkStats {
     pub sealed_packs_total: u64,
     pub sealed_items_total: u64,
     pub sealed_bytes_total: u64,
+    /// Items whose payload bytes were deduplicated via `PackItemDedupIndex`.
+    pub dedup_hit_items_total: u64,
+    /// Payload bytes avoided locally and remotely via item-SHA256 deduplication.
+    pub dedup_saved_bytes_total: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -345,6 +643,7 @@ struct StagedItemMeta {
     len: u64,
     item_sha256: Digest,
     producer_sandbox: Option<String>,
+    external_ref: Option<ExternalItemRef>,
 }
 
 #[derive(Debug)]
@@ -359,6 +658,7 @@ struct OpenExchangeState {
     tenant_id: String,
     exchange_id: String,
     durability: PackDurabilityMode,
+    ttl_cohort: PackTtlCohort,
     writer_fence: u64,
     ttl_ms: Option<u64>,
     expires_at_unix_ms: Option<u64>,
@@ -380,12 +680,15 @@ struct SinkInnerState {
     sealed_packs_total: u64,
     sealed_items_total: u64,
     sealed_bytes_total: u64,
+    dedup_hit_items_total: u64,
+    dedup_saved_bytes_total: u64,
 }
 
 struct DetachedBatch {
     tenant_id: String,
     exchange_id: String,
     durability: PackDurabilityMode,
+    ttl_cohort: PackTtlCohort,
     writer_fence: u64,
     expires_at_unix_ms: Option<u64>,
     pack_seq: u64,
@@ -402,6 +705,10 @@ pub struct CoalescedPackSink {
     config: CoalescedPackSinkConfig,
     staging_root: PathBuf,
     state: Arc<Mutex<SinkInnerState>>,
+    bdp: Option<Arc<OssBdpTelemetry>>,
+    bdp_policy: OssBdpPolicy,
+    dedup_index: Option<Arc<PackItemDedupIndex>>,
+    dedup_min_item_bytes: u64,
 }
 
 impl std::fmt::Debug for CoalescedPackSink {
@@ -432,7 +739,56 @@ impl CoalescedPackSink {
             config,
             staging_root,
             state: Arc::new(Mutex::new(SinkInnerState::default())),
+            bdp: None,
+            bdp_policy: OssBdpPolicy::default(),
+            dedup_index: None,
+            dedup_min_item_bytes: DEFAULT_PACK_DEDUP_MIN_ITEM_BYTES,
         }
+    }
+
+    /// Attaches live OSS BDP telemetry so the sink dynamically tunes its
+    /// effective auto-seal byte target (`ADR-021`) without static presets.
+    #[must_use]
+    pub fn with_bdp_telemetry(mut self, bdp: Arc<OssBdpTelemetry>) -> Self {
+        self.bdp = Some(bdp);
+        self
+    }
+
+    /// Configures the bounded [`OssBdpPolicy`] governing adaptive pack target
+    /// sizing (pass [`OssBdpPolicy::disabled`] to lock to `config.max_pack_bytes`).
+    #[must_use]
+    pub fn with_bdp_policy(mut self, policy: OssBdpPolicy) -> Self {
+        self.bdp_policy = policy.sanitized();
+        self
+    }
+
+    /// Returns the active sanitized [`OssBdpPolicy`] for this sink.
+    #[must_use]
+    pub const fn bdp_policy(&self) -> OssBdpPolicy {
+        self.bdp_policy
+    }
+
+    /// Attaches a tenant- and cohort-scoped [`PackItemDedupIndex`] so duplicate
+    /// items of at least `min_item_bytes` store compact [`ExternalItemRef`]
+    /// Range pointers instead of duplicating bytes across packs (`ADR-021`).
+    #[must_use]
+    pub fn with_item_dedup(mut self, dedup: Arc<PackItemDedupIndex>, min_item_bytes: u64) -> Self {
+        self.dedup_index = Some(dedup);
+        self.dedup_min_item_bytes = min_item_bytes;
+        self
+    }
+
+    /// Returns the effective auto-seal byte target, adapting smoothly to
+    /// calibrated OSS Bandwidth-Delay Product when `bdp_policy.auto_bdp` is
+    /// enabled and always staying bounded by `config.max_pack_bytes`.
+    #[must_use]
+    pub fn effective_max_pack_bytes(&self) -> u64 {
+        let hard_cap = self.config.max_pack_bytes;
+        let Some(bdp) = &self.bdp else {
+            return hard_cap;
+        };
+        let snap = bdp.snapshot();
+        self.bdp_policy.effective_pack_target_bytes(&snap, hard_cap)
     }
 
     /// Returns the underlying [`LayerStore`].
@@ -458,6 +814,8 @@ impl CoalescedPackSink {
             sealed_packs_total: guard.sealed_packs_total,
             sealed_items_total: guard.sealed_items_total,
             sealed_bytes_total: guard.sealed_bytes_total,
+            dedup_hit_items_total: guard.dedup_hit_items_total,
+            dedup_saved_bytes_total: guard.dedup_saved_bytes_total,
         }
     }
 
@@ -490,12 +848,14 @@ impl CoalescedPackSink {
         }
         let now_ms = unix_now_ms();
         let expires_at_unix_ms = opts.ttl_ms.map(|ttl| now_ms.saturating_add(ttl));
+        let ttl_cohort = PackTtlCohort::from_ttl_ms(opts.ttl_ms);
         guard.exchanges.insert(
             key,
             OpenExchangeState {
                 tenant_id: opts.tenant_id,
                 exchange_id: opts.exchange_id,
                 durability: opts.durability,
+                ttl_cohort,
                 writer_fence: opts.writer_fence,
                 ttl_ms: opts.ttl_ms,
                 expires_at_unix_ms,
@@ -545,13 +905,26 @@ impl CoalescedPackSink {
             .map_err(|_| StorageError::Backend("staged item length overflow".into()))?;
         let key = (tenant_id.to_owned(), exchange_id.to_owned());
 
+        let effective_max_pack_bytes = self.effective_max_pack_bytes();
+
         let detached_for_autoseal = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let exchange_exists = guard.exchanges.contains_key(&key);
-            let (cur_bytes, cur_items, cur_fence) = match guard.exchanges.get(&key) {
-                Some(ex) => (ex.staged_bytes, ex.staged_items, ex.writer_fence),
-                None => (0, 0, 0),
+            let (cur_bytes, cur_items, cur_fence, ttl_cohort) = match guard.exchanges.get(&key) {
+                Some(ex) => (
+                    ex.staged_bytes,
+                    ex.staged_items,
+                    ex.writer_fence,
+                    ex.ttl_cohort,
+                ),
+                None => (0, 0, 0, PackTtlCohort::LongLived),
             };
+            let dedup_hit = self
+                .dedup_index
+                .as_ref()
+                .filter(|_| item_len > 0 && item_len >= self.dedup_min_item_bytes)
+                .and_then(|idx| idx.lookup(tenant_id, ttl_cohort, &item_sha256));
+            let staged_delta_bytes = if dedup_hit.is_some() { 0 } else { item_len };
             let next_fence =
                 evaluate_exchange_writer_fence(cur_fence, writer_fence).map_err(map_fsm_err)?;
             let decision = evaluate_pack_stage_admission(
@@ -560,8 +933,8 @@ impl CoalescedPackSink {
                 exchange_exists,
                 cur_bytes,
                 cur_items,
-                item_len,
-                self.config.max_pack_bytes,
+                staged_delta_bytes,
+                effective_max_pack_bytes,
                 self.config.max_pack_items,
                 guard.total_staged_bytes,
                 self.config.max_total_staged_bytes,
@@ -575,6 +948,7 @@ impl CoalescedPackSink {
                         tenant_id: tenant_id.to_owned(),
                         exchange_id: exchange_id.to_owned(),
                         durability: PackDurabilityMode::Durable,
+                        ttl_cohort: PackTtlCohort::LongLived,
                         writer_fence: next_fence,
                         ttl_ms: None,
                         expires_at_unix_ms: None,
@@ -611,18 +985,33 @@ impl CoalescedPackSink {
             None
         };
 
-        // Append item bytes sequentially to the per-partition NVMe staging file.
+        // Append item bytes sequentially to the per-partition NVMe staging file
+        // (or record a zero-byte ExternalItemRef pointer on a same-tenant,
+        // same-cohort item-SHA256 dedup hit).
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         // Re-check quota after dropping lock for auto-seal in case concurrent writers raced.
-        let (cur_bytes, cur_items, cur_fence) = guard
+        let (cur_bytes, cur_items, cur_fence, ttl_cohort) = guard
             .exchanges
             .get(&key)
-            .map(|ex| (ex.staged_bytes, ex.staged_items, ex.writer_fence))
+            .map(|ex| {
+                (
+                    ex.staged_bytes,
+                    ex.staged_items,
+                    ex.writer_fence,
+                    ex.ttl_cohort,
+                )
+            })
             .ok_or_else(|| {
                 StorageError::Backend(format!(
                     "exchange {tenant_id}/{exchange_id} was dropped during write"
                 ))
             })?;
+        let dedup_ref = self
+            .dedup_index
+            .as_ref()
+            .filter(|_| item_len > 0 && item_len >= self.dedup_min_item_bytes)
+            .and_then(|idx| idx.lookup(tenant_id, ttl_cohort, &item_sha256));
+        let staged_delta_bytes = if dedup_ref.is_some() { 0 } else { item_len };
         let next_fence =
             evaluate_exchange_writer_fence(cur_fence, writer_fence).map_err(map_fsm_err)?;
         let recheck = evaluate_pack_stage_admission(
@@ -631,8 +1020,8 @@ impl CoalescedPackSink {
             true,
             cur_bytes,
             cur_items,
-            item_len,
-            self.config.max_pack_bytes,
+            staged_delta_bytes,
+            effective_max_pack_bytes,
             self.config.max_pack_items,
             guard.total_staged_bytes,
             self.config.max_total_staged_bytes,
@@ -684,29 +1073,37 @@ impl CoalescedPackSink {
                 items: Vec::new(),
             });
 
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&part_buf.path)
-            .map_err(StorageError::Io)?;
-        file.write_all(data).map_err(StorageError::Io)?;
-
         let local_offset = part_buf.bytes;
-        part_buf.bytes = part_buf.bytes.saturating_add(item_len);
+        let is_dedup_hit = dedup_ref.is_some();
+        if !is_dedup_hit {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&part_buf.path)
+                .map_err(StorageError::Io)?;
+            file.write_all(data).map_err(StorageError::Io)?;
+            part_buf.bytes = part_buf.bytes.saturating_add(item_len);
+        }
+
         part_buf.items.push(StagedItemMeta {
             item_key: item_key.to_owned(),
             local_offset,
-            len: item_len,
+            len: staged_delta_bytes,
             item_sha256,
             producer_sandbox: producer_sandbox.map(ToOwned::to_owned),
+            external_ref: dedup_ref,
         });
 
-        ex.staged_bytes = ex.staged_bytes.saturating_add(item_len);
+        ex.staged_bytes = ex.staged_bytes.saturating_add(staged_delta_bytes);
         ex.staged_items = ex.staged_items.saturating_add(1);
         let staged_bytes = ex.staged_bytes;
         let staged_items = ex.staged_items;
-        guard.total_staged_bytes = guard.total_staged_bytes.saturating_add(item_len);
+        guard.total_staged_bytes = guard.total_staged_bytes.saturating_add(staged_delta_bytes);
         guard.total_staged_items = guard.total_staged_items.saturating_add(1);
+        if is_dedup_hit {
+            guard.dedup_hit_items_total = guard.dedup_hit_items_total.saturating_add(1);
+            guard.dedup_saved_bytes_total = guard.dedup_saved_bytes_total.saturating_add(item_len);
+        }
 
         Ok(StageItemOutcome {
             staged_bytes,
@@ -861,47 +1258,43 @@ impl CoalescedPackSink {
 
     #[allow(clippy::too_many_lines)]
     fn finalize_detached_batch(&self, batch: &DetachedBatch) -> Result<SealedPack, StorageError> {
-        fs::create_dir_all(&self.staging_root).map_err(StorageError::Io)?;
-        let seq = PACK_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let temp_pack_path = self.staging_root.join(format!(
-            ".pack-seal-{}-{}-{seq}.blob",
-            std::process::id(),
-            batch.pack_seq
-        ));
-
         let build_result = (|| -> Result<(PackManifest, BlobRef), StorageError> {
-            let mut out = File::create(&temp_pack_path).map_err(StorageError::Io)?;
-            let mut pack_hasher = Sha256::new();
+            // Zero-copy single-pass seal (ADR-021): chain ordered per-partition
+            // staging files directly into `LayerStore::put_stream_local_only`
+            // while computing per-partition SHA-256 digests on the fly — zero
+            // merged `.pack-seal-*.blob` temporary copy and zero second hash pass!
+            let segments: Vec<(String, PathBuf, u64)> = batch
+                .partitions
+                .iter()
+                .map(|(part_key, part_buf)| {
+                    (part_key.clone(), part_buf.path.clone(), part_buf.bytes)
+                })
+                .collect();
+            let (mut reader, completed_digests) = ChainedPartitionReader::new(segments);
+            let blob = self.store.put_stream_local_only(&mut reader)?;
+
+            let part_digests: BTreeMap<String, (Digest, u64)> = completed_digests
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .map(|(k, d, len)| (k.clone(), (d.clone(), *len)))
+                .collect();
+
             let mut cursor = 0_u64;
             let mut partitions_map = BTreeMap::new();
             let mut all_items = Vec::new();
-            let mut copy_buf = vec![0_u8; STREAM_COPY_BUF_BYTES];
-
             for (partition_key, part_buf) in &batch.partitions {
                 let part_start = cursor;
-                let mut part_hasher = Sha256::new();
-                let mut copied = 0_u64;
-                if part_buf.path.is_file() {
-                    let mut src = File::open(&part_buf.path).map_err(StorageError::Io)?;
-                    loop {
-                        let n = src.read(&mut copy_buf).map_err(StorageError::Io)?;
-                        if n == 0 {
-                            break;
-                        }
-                        let chunk = &copy_buf[..n];
-                        out.write_all(chunk).map_err(StorageError::Io)?;
-                        pack_hasher.update(chunk);
-                        part_hasher.update(chunk);
-                        copied = copied.saturating_add(n as u64);
-                    }
-                }
+                let (part_digest, copied) = part_digests
+                    .get(partition_key)
+                    .cloned()
+                    .unwrap_or_else(|| (Digest::from_bytes(&[]), 0_u64));
                 if copied != part_buf.bytes {
                     return Err(StorageError::Backend(format!(
-                        "partition {partition_key:?} staged file size mismatch: copied {copied} != expected {}",
+                        "partition {partition_key:?} streamed size mismatch: {copied} != expected {}",
                         part_buf.bytes
                     )));
                 }
-                let part_digest = Digest(hex_encode(&part_hasher.finalize()));
                 cursor = cursor
                     .checked_add(copied)
                     .ok_or_else(|| StorageError::Backend("pack total_bytes overflow".into()))?;
@@ -914,6 +1307,7 @@ impl CoalescedPackSink {
                         len: item.len,
                         item_sha256: item.item_sha256.clone(),
                         producer_sandbox: item.producer_sandbox.clone(),
+                        external_ref: item.external_ref.clone(),
                     });
                 }
 
@@ -929,20 +1323,11 @@ impl CoalescedPackSink {
                 );
             }
 
-            out.flush().map_err(StorageError::Io)?;
-            drop(out);
-
-            let expected_digest = Digest(hex_encode(&pack_hasher.finalize()));
-            // Commit strictly to local immutable CAS (`objects/sha256/...`) first
-            // so `peer_server.rs` can immediately serve HTTP `206 Range` requests
-            // before any remote OSS upload completes (and with zero OSS PUTs in
-            // `Ephemeral` mode).
-            let blob = self.store.put_file_local_only(&temp_pack_path)?;
-            if blob.digest != expected_digest {
-                return Err(StorageError::CorruptBlob {
-                    expected: expected_digest,
-                    actual: blob.digest,
-                });
+            if cursor != blob.bytes {
+                return Err(StorageError::Backend(format!(
+                    "pack streamed total_bytes mismatch: cursor {cursor} != blob.bytes {}",
+                    blob.bytes
+                )));
             }
 
             let short = &blob.digest.as_str()[..12];
@@ -954,6 +1339,7 @@ impl CoalescedPackSink {
                 pack_id,
                 writer_fence: batch.writer_fence,
                 durability: batch.durability,
+                ttl_cohort: batch.ttl_cohort,
                 pack_digest: blob.digest.clone(),
                 total_bytes: cursor,
                 partitions: partitions_map,
@@ -965,21 +1351,31 @@ impl CoalescedPackSink {
             Ok((manifest, blob))
         })();
 
-        // Always remove temp pack file and consumed partition staging files.
-        let _ = fs::remove_file(&temp_pack_path);
+        // Always remove consumed partition staging files.
         for part_buf in batch.partitions.values() {
             let _ = fs::remove_file(&part_buf.path);
         }
 
         let (manifest, blob) = build_result?;
 
-        // Pin the sealed pack digest in LayerStore's reference-derived GC pins.
+        // Pin the sealed pack digest AND any referenced external dedup base pack
+        // digests under this exchange's GC pin so referenced packs stay live.
+        let mut pin_digests = BTreeSet::new();
+        pin_digests.insert(blob.digest.clone());
+        for item in &manifest.items {
+            if let Some(ext) = &item.external_ref {
+                pin_digests.insert(ext.pack_digest.clone());
+            }
+        }
+        let pin_vec: Vec<Digest> = pin_digests.into_iter().collect();
         let pin_id = exchange_pin_id(&manifest.tenant_id, &manifest.exchange_id);
-        self.store.pin_exchange_pack(
-            &pin_id,
-            std::slice::from_ref(&blob.digest),
-            manifest.expires_at_unix_ms,
-        )?;
+        self.store
+            .pin_exchange_pack(&pin_id, &pin_vec, manifest.expires_at_unix_ms)?;
+
+        // Update the tenant+cohort dedup index with newly sealed inline items.
+        if let Some(dedup) = &self.dedup_index {
+            dedup.record_manifest(&manifest);
+        }
 
         // Handle explicit durability tier:
         // - `Ephemeral`: zero remote OSS PUTs; reclaimed via pin drop or TTL GC.
@@ -1030,18 +1426,22 @@ pub fn read_pack_item_verified(
     pack_digest: &Digest,
     item: &PackItemEntry,
 ) -> Result<Vec<u8>, StorageError> {
-    if item.len == 0 {
+    let (target_digest, offset, len) = match &item.external_ref {
+        Some(ext) => (&ext.pack_digest, ext.offset, ext.len),
+        None => (pack_digest, item.offset, item.len),
+    };
+    if len == 0 {
         verify_slice_digest(&[], &item.item_sha256)?;
         return Ok(Vec::new());
     }
     if let Some(store) = local_store
-        && let Some(local_path) = store.local_object_path(pack_digest)
-        && let Ok(bytes) = read_local_range(&local_path, item.offset, item.len)
+        && let Some(local_path) = store.local_object_path(target_digest)
+        && let Ok(bytes) = read_local_range(&local_path, offset, len)
         && verify_slice_digest(&bytes, &item.item_sha256).is_ok()
     {
         return Ok(bytes);
     }
-    backend.fetch_blob_range_verified(pack_digest, item.offset, item.len, &mut |bytes| {
+    backend.fetch_blob_range_verified(target_digest, offset, len, &mut |bytes| {
         verify_slice_digest(bytes, &item.item_sha256)
     })
 }
@@ -1084,6 +1484,7 @@ pub fn read_pack_partition_verified(
 ///
 /// Returns [`StorageError`] on out-of-bounds items, transport failure, or
 /// SHA-256 mismatch.
+#[allow(clippy::too_many_lines)]
 pub fn read_partition_span_verified(
     local_store: Option<&LayerStore>,
     backend: &dyn ArtifactBackend,
@@ -1123,8 +1524,104 @@ pub fn read_partition_span_verified(
         })?
     };
 
+    // Coalesce cross-pack `external_ref` items by `(ext.pack_digest, contiguous offset)`
+    // so N deduplicated items referencing adjacent spans in a base pack resolve in
+    // 1 verified Range-GET instead of N serial round-trips (ADR-021).
+    let mut external_by_pack: BTreeMap<&Digest, Vec<(usize, &PackItemEntry, &ExternalItemRef)>> =
+        BTreeMap::new();
+    for (idx, item) in items.iter().enumerate() {
+        if let Some(ext) = &item.external_ref {
+            external_by_pack
+                .entry(&ext.pack_digest)
+                .or_default()
+                .push((idx, item, ext));
+        }
+    }
+    let mut resolved_external: Vec<Option<Vec<u8>>> = vec![None; items.len()];
+    for (ext_digest, mut group) in external_by_pack {
+        group.sort_by_key(|(_, _, ext)| ext.offset);
+        let mut g_idx = 0_usize;
+        while g_idx < group.len() {
+            let (_, _, first_ext) = group[g_idx];
+            let run_start = first_ext.offset;
+            let mut run_end = first_ext
+                .offset
+                .checked_add(first_ext.len)
+                .ok_or_else(|| StorageError::Backend("external_ref range overflow".into()))?;
+            let mut run_members = vec![group[g_idx]];
+            g_idx += 1;
+            while g_idx < group.len() {
+                let (_, _, next_ext) = group[g_idx];
+                // Coalesce both contiguous (`next.offset == run_end`) and
+                // identical/overlapping (`next.offset < run_end`) external_refs!
+                if next_ext.offset > run_end {
+                    break;
+                }
+                let next_end = next_ext
+                    .offset
+                    .checked_add(next_ext.len)
+                    .ok_or_else(|| StorageError::Backend("external_ref range overflow".into()))?;
+                run_end = run_end.max(next_end);
+                run_members.push(group[g_idx]);
+                g_idx += 1;
+            }
+            let run_len = run_end.saturating_sub(run_start);
+            let verify_ext_run = |wire: &[u8]| -> Result<(), StorageError> {
+                let wire_len = u64::try_from(wire.len())
+                    .map_err(|_| StorageError::Backend("external_ref span len overflow".into()))?;
+                if wire_len != run_len {
+                    return Err(StorageError::Backend(format!(
+                        "external_ref range returned {wire_len} bytes, expected {run_len}"
+                    )));
+                }
+                for &(_, it, ext) in &run_members {
+                    let rel = usize::try_from(ext.offset - run_start).map_err(|_| {
+                        StorageError::Backend("external_ref rel offset overflow".into())
+                    })?;
+                    let len = usize::try_from(ext.len).map_err(|_| {
+                        StorageError::Backend("external_ref item len overflow".into())
+                    })?;
+                    let slice = wire.get(rel..rel + len).ok_or_else(|| {
+                        StorageError::Backend("external_ref buffer truncated".into())
+                    })?;
+                    verify_slice_digest(slice, &it.item_sha256)?;
+                }
+                Ok(())
+            };
+            let span_bytes = if let Some(store) = local_store
+                && let Some(local_path) = store.local_object_path(ext_digest)
+                && let Ok(bytes) = read_local_range(&local_path, run_start, run_len)
+                && verify_ext_run(&bytes).is_ok()
+            {
+                bytes
+            } else {
+                backend.fetch_blob_range_verified(ext_digest, run_start, run_len, &mut |wire| {
+                    verify_ext_run(wire)
+                })?
+            };
+            for &(orig_idx, _, ext) in &run_members {
+                let rel = usize::try_from(ext.offset - run_start).map_err(|_| {
+                    StorageError::Backend("external_ref rel offset overflow".into())
+                })?;
+                let len = usize::try_from(ext.len)
+                    .map_err(|_| StorageError::Backend("external_ref item len overflow".into()))?;
+                resolved_external[orig_idx] = Some(span_bytes[rel..rel + len].to_vec());
+            }
+        }
+    }
+
     let mut out = Vec::with_capacity(items.len());
-    for item in items {
+    for (idx, item) in items.iter().enumerate() {
+        if item.external_ref.is_some() {
+            let bytes = resolved_external[idx].take().ok_or_else(|| {
+                StorageError::Backend(format!(
+                    "missing resolved external_ref for item {:?}",
+                    item.item_key
+                ))
+            })?;
+            out.push((item.clone(), bytes));
+            continue;
+        }
         let rel_start = usize::try_from(item.offset - span.offset)
             .map_err(|_| StorageError::Backend("item relative offset overflow".into()))?;
         let rel_len = usize::try_from(item.len)
@@ -1140,6 +1637,654 @@ pub fn read_partition_span_verified(
         out.push((item.clone(), slice.to_vec()));
     }
     Ok(out)
+}
+
+/// Policy parameters governing closed-form Range-only pack compaction (`ADR-021`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PackCompactionPolicy {
+    /// Compact only when `live_bytes / total_bytes < max_live_ratio`
+    /// (default `0.35`, bounding rewrite amplification `live / dead <= 0.54x`).
+    pub max_live_ratio: f64,
+    /// Minimum reclaimable dead bytes before paying one remote compaction `PUT`
+    /// (default `4 MiB`).
+    pub min_dead_bytes: u64,
+}
+
+impl Default for PackCompactionPolicy {
+    fn default() -> Self {
+        Self {
+            max_live_ratio: DEFAULT_PACK_COMPACTION_MAX_LIVE_RATIO,
+            min_dead_bytes: DEFAULT_PACK_COMPACTION_MIN_DEAD_BYTES,
+        }
+    }
+}
+
+impl PackCompactionPolicy {
+    /// Returns the bounded, deterministic compaction policy for a generational
+    /// [`PackTtlCohort`] (`ADR-021`):
+    /// - [`PackTtlCohort::Ephemeral1h`]: `None` (never compact; bucket TTL
+    ///   lifecycle expires the pack for free within 1 hour).
+    /// - [`PackTtlCohort::Session24h`]: stricter threshold (`max_live_ratio = 0.25`,
+    ///   `min_dead_bytes = 16 MiB`).
+    /// - [`PackTtlCohort::LongLived`]: default Pareto threshold (`0.35`, `4 MiB`).
+    #[must_use]
+    pub const fn for_cohort(cohort: PackTtlCohort) -> Option<Self> {
+        match cohort {
+            PackTtlCohort::Ephemeral1h => None,
+            PackTtlCohort::Session24h => Some(Self {
+                max_live_ratio: 0.25,
+                min_dead_bytes: 16 * 1024 * 1024,
+            }),
+            PackTtlCohort::LongLived => Some(Self {
+                max_live_ratio: DEFAULT_PACK_COMPACTION_MAX_LIVE_RATIO,
+                min_dead_bytes: DEFAULT_PACK_COMPACTION_MIN_DEAD_BYTES,
+            }),
+        }
+    }
+}
+
+/// Read strategy chosen by pack compaction when fetching surviving items from
+/// the old Pack Blob (`ADR-021`). Both modes verify every surviving item's
+/// `item_sha256` and produce bit-identical compacted packs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PackCompactionFetchMode {
+    /// Fetch only surviving inline byte spans via coalesced (4-way parallel)
+    /// HTTP `206 Range-GET`s, skipping dead byte gaps completely.
+    RangeOnly,
+    /// Fetch the entire old Pack Blob in 1 single HTTP `GET` and filter
+    /// surviving items in memory (strictly faster & cheaper when many tiny
+    /// fragmented spans would cost more RTTs than downloading the dead gap).
+    FullGetFilter,
+}
+
+const COMPACTION_MIN_CLAMPED_BDP_BYTES: u64 = 512 * 1024;
+const COMPACTION_DEFAULT_BDP_BYTES: u64 = 1024 * 1024;
+const COMPACTION_MAX_CLAMPED_BDP_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Closed-form, hard-clamped selector deciding whether pack compaction should
+/// read surviving spans via [`PackCompactionFetchMode::RangeOnly`] or 1 single
+/// [`PackCompactionFetchMode::FullGetFilter`] (`ADR-021`).
+///
+/// Range-only beats 1 full GET in wall-clock time iff:
+/// `dead_bytes > (ceil(span_count / concurrency) - 1) * clamp(L * B, 512 KiB, 4 MiB)`.
+#[must_use]
+pub fn select_compaction_fetch_mode(
+    span_count: usize,
+    concurrency: usize,
+    dead_bytes: u64,
+    bdp: Option<&OssBdpSnapshot>,
+) -> PackCompactionFetchMode {
+    if span_count <= 1 {
+        return PackCompactionFetchMode::RangeOnly;
+    }
+    let workers = concurrency.max(1);
+    let extra_rounds = span_count.div_ceil(workers).saturating_sub(1);
+    if extra_rounds == 0 {
+        return PackCompactionFetchMode::RangeOnly;
+    }
+    let clamped_bdp = bdp
+        .filter(|s| s.is_calibrated(DEFAULT_BDP_MIN_TTFB_SAMPLES))
+        .map_or(COMPACTION_DEFAULT_BDP_BYTES, |s| {
+            s.bdp_bytes().clamp(
+                COMPACTION_MIN_CLAMPED_BDP_BYTES,
+                COMPACTION_MAX_CLAMPED_BDP_BYTES,
+            )
+        });
+    let threshold = u64::try_from(extra_rounds)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(clamped_bdp);
+    if dead_bytes > threshold {
+        PackCompactionFetchMode::RangeOnly
+    } else {
+        PackCompactionFetchMode::FullGetFilter
+    }
+}
+
+/// Closed-form Pareto compaction evaluation for one Pack Blob (`ADR-021`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PackCompactionDecision {
+    pub should_compact: bool,
+    pub total_bytes: u64,
+    pub live_bytes: u64,
+    pub dead_bytes: u64,
+    pub live_ratio: f64,
+    /// Rewrite amplification (`live_bytes / dead_bytes`); `f64::INFINITY` when `dead_bytes == 0`.
+    pub rewrite_amplification: f64,
+}
+
+/// Evaluates the closed-form Pareto compaction condition (`ADR-021` §3.4):
+/// compact iff `live_bytes > 0`, `dead_bytes >= policy.min_dead_bytes`, and
+/// `live_bytes / total_bytes < policy.max_live_ratio`.
+///
+/// Packs with `live_bytes == 0` return `should_compact: false` because they
+/// should be reclaimed directly via grace-window GC without writing an empty pack.
+#[must_use]
+pub fn evaluate_pack_compaction(
+    total_bytes: u64,
+    live_bytes: u64,
+    policy: &PackCompactionPolicy,
+) -> PackCompactionDecision {
+    let clamped_live = live_bytes.min(total_bytes);
+    let dead_bytes = total_bytes.saturating_sub(clamped_live);
+    if total_bytes == 0 {
+        return PackCompactionDecision {
+            should_compact: false,
+            total_bytes: 0,
+            live_bytes: 0,
+            dead_bytes: 0,
+            live_ratio: 0.0,
+            rewrite_amplification: 0.0,
+        };
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let live_ratio = (clamped_live as f64) / (total_bytes as f64);
+    #[allow(clippy::cast_precision_loss)]
+    let rewrite_amplification = if dead_bytes == 0 {
+        f64::INFINITY
+    } else {
+        (clamped_live as f64) / (dead_bytes as f64)
+    };
+    let should_compact = clamped_live > 0
+        && dead_bytes >= policy.min_dead_bytes
+        && live_ratio < policy.max_live_ratio;
+    PackCompactionDecision {
+        should_compact,
+        total_bytes,
+        live_bytes: clamped_live,
+        dead_bytes,
+        live_ratio,
+        rewrite_amplification,
+    }
+}
+
+/// Outcome of one live pack compaction (`ADR-021`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompactedPackResult {
+    pub new_pack: SealedPack,
+    pub old_pack_digest: Digest,
+    pub decision: PackCompactionDecision,
+    /// Fetch strategy executed when reading surviving items from `old_manifest`.
+    pub fetch_mode: PackCompactionFetchMode,
+    /// Exact byte volume fetched from `old_manifest`.
+    pub bytes_read_from_old: u64,
+    /// Number of coalesced Range fetches issued against `old_manifest`
+    /// (`0` when [`PackCompactionFetchMode::FullGetFilter`] fetched the whole blob in 1 GET).
+    pub range_fetches: u64,
+    /// Dead bytes reclaimable once the caller switches references to `new_pack`
+    /// and the remote GC grace window elapses.
+    pub dead_bytes_reclaimed: u64,
+}
+
+const MAX_COMPACTION_CONCURRENT_RANGES: usize = 4;
+
+type CompactionSpanSlot = Mutex<Option<Result<Vec<u8>, StorageError>>>;
+
+struct CompactionSpanPlan<'a> {
+    start: u64,
+    len: u64,
+    items: Vec<&'a PackItemEntry>,
+}
+
+enum CompactionPartitionStep<'a> {
+    External(&'a PackItemEntry),
+    ZeroInline(&'a PackItemEntry),
+    InlineSpan(usize),
+}
+
+/// Compacts a partially dead Pack Blob by reading **only surviving item byte
+/// ranges** via HTTP `206 Range-GET` (coalescing contiguous surviving spans and
+/// skipping dead byte gaps completely) and committing a new immutable Pack Blob
+/// in the exact same `(tenant_id, ttl_cohort)` (`ADR-021`).
+///
+/// Returns `Ok(None)` when [`evaluate_pack_compaction`] determines compaction is
+/// not Pareto-improving. Never deletes `old_manifest.pack_digest` directly;
+/// callers perform atomic manifest cutover and let grace-window GC reclaim the
+/// old pack safely (matching `formal/ilvm/generational_gc_and_compaction.ilvm`).
+///
+/// # Errors
+///
+/// Returns [`StorageError`] on invalid manifest, Range fetch / SHA-256 failure,
+/// or local/remote CAS commit error.
+#[allow(clippy::too_many_lines)]
+pub fn compact_pack_range_only(
+    local_store: &LayerStore,
+    backend: &dyn ArtifactBackend,
+    upload_manager: Option<&Arc<CheckpointUploadManager>>,
+    old_manifest: &PackManifest,
+    surviving_keys: &BTreeSet<(String, String)>,
+    policy: &PackCompactionPolicy,
+) -> Result<Option<CompactedPackResult>, StorageError> {
+    compact_pack_impl(
+        local_store,
+        backend,
+        upload_manager,
+        old_manifest,
+        surviving_keys,
+        policy,
+        true,
+        None,
+    )
+}
+
+/// Compacts a partially dead Pack Blob using bounded, stateless auto-selection
+/// between [`PackCompactionFetchMode::RangeOnly`] and
+/// [`PackCompactionFetchMode::FullGetFilter`] (`ADR-021`).
+///
+/// Automatically skips [`PackTtlCohort::Ephemeral1h`] packs (expired free by
+/// bucket TTL lifecycle), and when reading from remote storage selects
+/// `RangeOnly` vs `FullGetFilter` via [`select_compaction_fetch_mode`] using
+/// hard-clamped `[512 KiB, 4 MiB]` BDP bounds. Both modes verify every
+/// surviving item's `item_sha256` and yield bit-identical compacted packs.
+///
+/// # Errors
+///
+/// Returns [`StorageError`] on invalid manifest, transport / SHA-256 failure,
+/// or local/remote CAS commit error.
+#[allow(clippy::too_many_arguments)]
+pub fn compact_pack_adaptive(
+    local_store: &LayerStore,
+    backend: &dyn ArtifactBackend,
+    upload_manager: Option<&Arc<CheckpointUploadManager>>,
+    old_manifest: &PackManifest,
+    surviving_keys: &BTreeSet<(String, String)>,
+    policy: &PackCompactionPolicy,
+    bdp: Option<&OssBdpSnapshot>,
+) -> Result<Option<CompactedPackResult>, StorageError> {
+    if old_manifest.ttl_cohort == PackTtlCohort::Ephemeral1h {
+        return Ok(None);
+    }
+    compact_pack_impl(
+        local_store,
+        backend,
+        upload_manager,
+        old_manifest,
+        surviving_keys,
+        policy,
+        false,
+        bdp,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn compact_pack_impl(
+    local_store: &LayerStore,
+    backend: &dyn ArtifactBackend,
+    upload_manager: Option<&Arc<CheckpointUploadManager>>,
+    old_manifest: &PackManifest,
+    surviving_keys: &BTreeSet<(String, String)>,
+    policy: &PackCompactionPolicy,
+    force_range_only: bool,
+    bdp: Option<&OssBdpSnapshot>,
+) -> Result<Option<CompactedPackResult>, StorageError> {
+    old_manifest.validate()?;
+
+    let surviving_items: Vec<&PackItemEntry> = old_manifest
+        .items
+        .iter()
+        .filter(|item| {
+            surviving_keys.contains(&(item.partition_key.clone(), item.item_key.clone()))
+        })
+        .collect();
+
+    let inline_live_bytes: u64 = surviving_items
+        .iter()
+        .filter(|item| item.external_ref.is_none())
+        .map(|item| item.len)
+        .fold(0_u64, u64::saturating_add);
+
+    let decision = evaluate_pack_compaction(old_manifest.total_bytes, inline_live_bytes, policy);
+    if !decision.should_compact {
+        return Ok(None);
+    }
+
+    // Group surviving items by partition_key in offset order.
+    let mut by_partition: BTreeMap<String, Vec<&PackItemEntry>> = BTreeMap::new();
+    for item in surviving_items {
+        by_partition
+            .entry(item.partition_key.clone())
+            .or_default()
+            .push(item);
+    }
+    for items in by_partition.values_mut() {
+        items.sort_by_key(|item| item.offset);
+    }
+
+    // Phase 1: Plan maximal contiguous inline surviving spans across every partition
+    // (skipping all dead gaps completely).
+    let mut span_plans: Vec<CompactionSpanPlan<'_>> = Vec::new();
+    let mut part_plans: Vec<(String, usize, Vec<CompactionPartitionStep<'_>>)> =
+        Vec::with_capacity(by_partition.len());
+
+    for (partition_key, items) in by_partition {
+        let item_count = items.len();
+        let mut steps = Vec::new();
+        let mut idx = 0_usize;
+        while idx < items.len() {
+            let item = items[idx];
+            if item.external_ref.is_some() {
+                steps.push(CompactionPartitionStep::External(item));
+                idx += 1;
+                continue;
+            }
+            if item.len == 0 {
+                verify_slice_digest(&[], &item.item_sha256)?;
+                steps.push(CompactionPartitionStep::ZeroInline(item));
+                idx += 1;
+                continue;
+            }
+            let start = item.offset;
+            let mut end = item.offset.saturating_add(item.len);
+            let mut run_items = vec![item];
+            idx += 1;
+            while idx < items.len() {
+                let next = items[idx];
+                if next.external_ref.is_some() || next.len == 0 || next.offset != end {
+                    break;
+                }
+                end = end.saturating_add(next.len);
+                run_items.push(next);
+                idx += 1;
+            }
+            let plan_idx = span_plans.len();
+            span_plans.push(CompactionSpanPlan {
+                start,
+                len: end.saturating_sub(start),
+                items: run_items,
+            });
+            steps.push(CompactionPartitionStep::InlineSpan(plan_idx));
+        }
+        part_plans.push((partition_key, item_count, steps));
+    }
+
+    // Phase 2: Fetch ONLY surviving inline spans with bounded 4-way parallelism
+    // when >= 2 disjoint remote spans exist (cuts scattered high-RTT compaction
+    // latency by up to 4x while still downloading 0 dead bytes).
+    let local_old_path = local_store.local_object_path(&old_manifest.pack_digest);
+    let fetch_mode = if force_range_only || local_old_path.is_some() {
+        PackCompactionFetchMode::RangeOnly
+    } else {
+        select_compaction_fetch_mode(
+            span_plans.len(),
+            MAX_COMPACTION_CONCURRENT_RANGES,
+            decision.dead_bytes,
+            bdp,
+        )
+    };
+
+    let (fetched_spans, bytes_read_from_old, range_fetches): (Vec<Vec<u8>>, u64, u64) =
+        if fetch_mode == PackCompactionFetchMode::FullGetFilter {
+            // Single Full-GET + in-memory verified slice extraction (strictly
+            // dominates many tiny fragmented Range-GETs when dead_bytes <= extra_rounds * BDP).
+            let seq = PACK_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let temp_full = std::env::temp_dir().join(format!(
+                "mabox-compact-full-{}-{seq}.blob",
+                std::process::id()
+            ));
+            let fetch_res = (|| -> Result<(Vec<Vec<u8>>, u64), StorageError> {
+                let blob_ref = backend.fetch_blob(&old_manifest.pack_digest, &temp_full)?;
+                let mut file = File::open(&temp_full).map_err(StorageError::Io)?;
+                let mut out = Vec::with_capacity(span_plans.len());
+                for plan in &span_plans {
+                    let span_len = usize::try_from(plan.len).map_err(|_| {
+                        StorageError::Backend("compaction span len overflow".into())
+                    })?;
+                    let mut buf = vec![0_u8; span_len];
+                    file.seek(SeekFrom::Start(plan.start))
+                        .map_err(StorageError::Io)?;
+                    file.read_exact(&mut buf).map_err(StorageError::Io)?;
+                    for it in &plan.items {
+                        let rel = usize::try_from(it.offset - plan.start).map_err(|_| {
+                            StorageError::Backend("compaction rel offset overflow".into())
+                        })?;
+                        let len = usize::try_from(it.len).map_err(|_| {
+                            StorageError::Backend("compaction item len overflow".into())
+                        })?;
+                        let slice = buf.get(rel..rel + len).ok_or_else(|| {
+                            StorageError::Backend("compaction slice truncated".into())
+                        })?;
+                        verify_slice_digest(slice, &it.item_sha256)?;
+                    }
+                    out.push(buf);
+                }
+                Ok((out, blob_ref.bytes))
+            })();
+            let _ = fs::remove_file(&temp_full);
+            let (spans, full_bytes) = fetch_res?;
+            (spans, full_bytes, 0)
+        } else {
+            let fetch_one_span = |plan: &CompactionSpanPlan<'_>| -> Result<Vec<u8>, StorageError> {
+                let verify_run = |wire: &[u8]| -> Result<(), StorageError> {
+                    let wire_len = u64::try_from(wire.len())
+                        .map_err(|_| StorageError::Backend("compaction range overflow".into()))?;
+                    if wire_len != plan.len {
+                        return Err(StorageError::Backend(format!(
+                            "compaction range returned {wire_len} bytes, expected {}",
+                            plan.len
+                        )));
+                    }
+                    for it in &plan.items {
+                        let rel = usize::try_from(it.offset - plan.start).map_err(|_| {
+                            StorageError::Backend("compaction rel offset overflow".into())
+                        })?;
+                        let len = usize::try_from(it.len).map_err(|_| {
+                            StorageError::Backend("compaction item len overflow".into())
+                        })?;
+                        let slice = wire.get(rel..rel + len).ok_or_else(|| {
+                            StorageError::Backend("compaction slice truncated".into())
+                        })?;
+                        verify_slice_digest(slice, &it.item_sha256)?;
+                    }
+                    Ok(())
+                };
+                if let Some(ref local_path) = local_old_path
+                    && let Ok(bytes) = read_local_range(local_path, plan.start, plan.len)
+                    && verify_run(&bytes).is_ok()
+                {
+                    return Ok(bytes);
+                }
+                backend.fetch_blob_range_verified(
+                    &old_manifest.pack_digest,
+                    plan.start,
+                    plan.len,
+                    &mut |wire| verify_run(wire),
+                )
+            };
+
+            let spans: Vec<Vec<u8>> = if span_plans.len() <= 1 || local_old_path.is_some() {
+                span_plans
+                    .iter()
+                    .map(fetch_one_span)
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                let next_idx = AtomicUsize::new(0);
+                let slots: Vec<CompactionSpanSlot> =
+                    (0..span_plans.len()).map(|_| Mutex::new(None)).collect();
+                let workers = span_plans.len().min(MAX_COMPACTION_CONCURRENT_RANGES);
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        let next_idx = &next_idx;
+                        let slots = &slots;
+                        let span_plans = &span_plans;
+                        let fetch_one_span = &fetch_one_span;
+                        scope.spawn(move || {
+                            loop {
+                                let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                                if i >= span_plans.len() {
+                                    break;
+                                }
+                                let res = fetch_one_span(&span_plans[i]);
+                                *slots[i].lock().unwrap_or_else(PoisonError::into_inner) =
+                                    Some(res);
+                            }
+                        });
+                    }
+                });
+                let mut out = Vec::with_capacity(span_plans.len());
+                for slot in slots {
+                    let res = slot
+                        .into_inner()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .ok_or_else(|| {
+                            StorageError::Backend("missing compaction range result".into())
+                        })??;
+                    out.push(res);
+                }
+                out
+            };
+            let bytes_read: u64 = span_plans
+                .iter()
+                .map(|p| p.len)
+                .fold(0_u64, u64::saturating_add);
+            let fetches = u64::try_from(span_plans.len()).unwrap_or(u64::MAX);
+            (spans, bytes_read, fetches)
+        };
+
+    // Phase 3: Reassemble partitions in deterministic canonical order.
+    let mut new_pack_bytes = Vec::with_capacity(usize::try_from(inline_live_bytes).unwrap_or(0));
+    let mut new_partitions = BTreeMap::new();
+    let mut new_items = Vec::new();
+
+    for (partition_key, item_count, steps) in part_plans {
+        let part_start = u64::try_from(new_pack_bytes.len())
+            .map_err(|_| StorageError::Backend("compacted pack size overflow".into()))?;
+        let mut part_hasher = Sha256::new();
+        let mut part_bytes = 0_u64;
+
+        for step in steps {
+            match step {
+                CompactionPartitionStep::External(item) => {
+                    new_items.push(PackItemEntry {
+                        partition_key: partition_key.clone(),
+                        item_key: item.item_key.clone(),
+                        offset: part_start.saturating_add(part_bytes),
+                        len: 0,
+                        item_sha256: item.item_sha256.clone(),
+                        producer_sandbox: item.producer_sandbox.clone(),
+                        external_ref: item.external_ref.clone(),
+                    });
+                }
+                CompactionPartitionStep::ZeroInline(item) => {
+                    new_items.push(PackItemEntry {
+                        partition_key: partition_key.clone(),
+                        item_key: item.item_key.clone(),
+                        offset: part_start.saturating_add(part_bytes),
+                        len: 0,
+                        item_sha256: item.item_sha256.clone(),
+                        producer_sandbox: item.producer_sandbox.clone(),
+                        external_ref: None,
+                    });
+                }
+                CompactionPartitionStep::InlineSpan(plan_idx) => {
+                    let plan = &span_plans[plan_idx];
+                    let span_bytes = &fetched_spans[plan_idx];
+                    for it in &plan.items {
+                        let rel = usize::try_from(it.offset - plan.start).map_err(|_| {
+                            StorageError::Backend("compaction rel offset overflow".into())
+                        })?;
+                        let len = usize::try_from(it.len).map_err(|_| {
+                            StorageError::Backend("compaction item len overflow".into())
+                        })?;
+                        let slice = &span_bytes[rel..rel + len];
+                        let new_offset = part_start.saturating_add(part_bytes);
+                        new_pack_bytes.extend_from_slice(slice);
+                        part_hasher.update(slice);
+                        part_bytes = part_bytes.saturating_add(it.len);
+                        new_items.push(PackItemEntry {
+                            partition_key: partition_key.clone(),
+                            item_key: it.item_key.clone(),
+                            offset: new_offset,
+                            len: it.len,
+                            item_sha256: it.item_sha256.clone(),
+                            producer_sandbox: it.producer_sandbox.clone(),
+                            external_ref: None,
+                        });
+                    }
+                }
+            }
+        }
+
+        let part_digest = Digest(hex_encode(&part_hasher.finalize()));
+        new_partitions.insert(
+            partition_key.clone(),
+            PackPartitionSpan {
+                partition_key,
+                offset: part_start,
+                len: part_bytes,
+                item_count: u64::try_from(item_count).unwrap_or(u64::MAX),
+                partition_sha256: Some(part_digest),
+            },
+        );
+    }
+
+    let mut cursor = io::Cursor::new(new_pack_bytes);
+    let blob = local_store.put_stream_local_only(&mut cursor)?;
+    let short = &blob.digest.as_str()[..12];
+    let pack_id = format!("compact-{short}");
+    let new_manifest = PackManifest {
+        schema_version: PACK_MANIFEST_SCHEMA_VERSION,
+        tenant_id: old_manifest.tenant_id.clone(),
+        exchange_id: old_manifest.exchange_id.clone(),
+        pack_id,
+        writer_fence: old_manifest.writer_fence.saturating_add(1),
+        durability: old_manifest.durability,
+        ttl_cohort: old_manifest.ttl_cohort,
+        pack_digest: blob.digest.clone(),
+        total_bytes: blob.bytes,
+        partitions: new_partitions,
+        items: new_items,
+        expires_at_unix_ms: old_manifest.expires_at_unix_ms,
+        created_at_unix_ms: unix_now_ms(),
+    };
+    validate_pack_manifest(&new_manifest)?;
+
+    // Pin the new compacted pack BEFORE returning so atomic cutover can never
+    // dangle (ILVM INV-GC-3: NoDanglingCutover).
+    let mut pin_digests = BTreeSet::new();
+    pin_digests.insert(blob.digest.clone());
+    for item in &new_manifest.items {
+        if let Some(ext) = &item.external_ref {
+            pin_digests.insert(ext.pack_digest.clone());
+        }
+    }
+    let pin_vec: Vec<Digest> = pin_digests.into_iter().collect();
+    let pin_id = exchange_pin_id(&new_manifest.tenant_id, &new_manifest.exchange_id);
+    local_store.pin_exchange_pack(&pin_id, &pin_vec, new_manifest.expires_at_unix_ms)?;
+
+    let pending_upload = match new_manifest.durability {
+        PackDurabilityMode::Ephemeral => None,
+        PackDurabilityMode::Durable => {
+            if !local_store.has_remote() {
+                None
+            } else if let Some(uploader) = upload_manager {
+                let owner_id =
+                    sanitize_upload_owner(&new_manifest.tenant_id, &new_manifest.exchange_id);
+                let pending = uploader.enqueue_raw_blob(
+                    &owner_id,
+                    &new_manifest.pack_id,
+                    &blob.digest,
+                    blob.bytes,
+                )?;
+                Some(pending)
+            } else {
+                let _ = local_store.publish_local_raw_blob_remote(&blob.digest)?;
+                None
+            }
+        }
+    };
+
+    Ok(Some(CompactedPackResult {
+        new_pack: SealedPack {
+            manifest: new_manifest,
+            blob,
+            pending_upload,
+        },
+        old_pack_digest: old_manifest.pack_digest.clone(),
+        decision,
+        fetch_mode,
+        bytes_read_from_old,
+        range_fetches,
+        dead_bytes_reclaimed: decision.dead_bytes,
+    }))
 }
 
 fn verify_slice_digest(bytes: &[u8], expected: &Digest) -> Result<(), StorageError> {
@@ -1170,6 +2315,9 @@ fn verify_partition_bytes(
         verify_slice_digest(bytes, expected_part)?;
     }
     for item in items {
+        if item.external_ref.is_some() {
+            continue;
+        }
         let rel_start = usize::try_from(item.offset - span.offset)
             .map_err(|_| StorageError::Backend("item relative offset overflow".into()))?;
         let rel_len = usize::try_from(item.len)
@@ -1214,6 +2362,7 @@ fn detach_exchange_batch(
     let tenant_id = ex.tenant_id.clone();
     let exchange_id = ex.exchange_id.clone();
     let durability = ex.durability;
+    let ttl_cohort = ex.ttl_cohort;
     let expires_at_unix_ms = ex.expires_at_unix_ms;
 
     guard.total_staged_bytes = guard.total_staged_bytes.saturating_sub(staged_bytes);
@@ -1223,6 +2372,7 @@ fn detach_exchange_batch(
         tenant_id,
         exchange_id,
         durability,
+        ttl_cohort,
         writer_fence: next_fence,
         expires_at_unix_ms,
         pack_seq,

@@ -186,6 +186,7 @@ impl SealedPackRangeReader for PeerPackRangeReader {
             len,
             item_sha256,
             producer_sandbox: None,
+            external_ref: None,
         };
         read_pack_item_verified(
             self.local_store.as_ref(),
@@ -233,6 +234,7 @@ impl SealedPackRangeReader for PeerPackRangeReader {
                 len: item.len,
                 item_sha256,
                 producer_sandbox: item.producer_sandbox.clone(),
+                external_ref: None,
             });
         }
         let fetched = read_partition_span_verified(

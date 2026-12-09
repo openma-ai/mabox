@@ -1,0 +1,147 @@
+// First-Principles ILVM v0.5 specification: Cross-Node Safe Batch Remote GC &
+// Range-Only Pack Compaction under Ambient Physical Time (`clock_tick_grace`).
+//
+// Universal safety & liveness invariants:
+//   1. A concurrently uploading peer node's uncommitted blob (age < gc_grace)
+//      MUST NEVER be deleted by another node's GC sweep (`INV_NO_YOUNG_BLOB_DELETED`).
+//   2. A blob still referenced by any committed manifest MUST NEVER be deleted
+//      (`INV_NO_LIVE_BLOB_DELETED`).
+//   3. Range-only Pack Compaction MUST upload `new_pack` and atomically cut over
+//      the manifest BEFORE `old_pack` becomes eligible for GC (`INV_COMPACTION_ATOMIC_CUTOVER`).
+//   4. Under fair GC ticks and ambient grace expiry, every unreferenced old pack
+//      past grace eventually converges to Deleted (`LIVE_DEAD_PACK_RECLAIMED`).
+
+module generational_gc_and_compaction version 1
+
+type BlobState = enum { Absent, Uploading, Committed, Deleted }
+type AgeState = enum { Young, PastGrace }
+type ManifestTarget = enum { NoManifest, OldPack, NewCompactedPack }
+
+state RemoteGcAndCompaction {
+  old_pack: BlobState = Absent,
+  old_pack_age: AgeState = Young,
+  old_uploaded: bool = false,
+  new_pack: BlobState = Absent,
+  new_pack_age: AgeState = Young,
+  new_uploaded: bool = false,
+  manifest_ref: ManifestTarget = NoManifest,
+  ever_deleted_live: bool = false,
+  ever_deleted_young: bool = false,
+  publish_acked: bool = false,
+  compaction_acked: bool = false,
+  sweep_confirmed_deleted: bool = false,
+}
+
+effects {
+  mutating upload_old_pack() -> ()
+    apply { old_pack = Uploading; old_pack_age = Young; old_uploaded = true; };
+  mutating commit_old_manifest() -> ()
+    apply { old_pack = Committed; manifest_ref = OldPack; };
+  mutating stream_compact_new_pack() -> ()
+    apply { new_pack = Uploading; new_pack_age = Young; new_uploaded = true; };
+  mutating cutover_manifest_to_new() -> ()
+    apply { new_pack = Committed; manifest_ref = NewCompactedPack; };
+  mutating batch_delete_old_pack() -> ()
+    apply { old_pack = Deleted; };
+}
+
+invariant INV_NO_LIVE_BLOB_DELETED "GC MUST NEVER delete a pack currently referenced by the committed manifest" {
+  ever_deleted_live == false &&
+  (manifest_ref == OldPack => (old_pack == Committed && old_uploaded == true)) &&
+  (manifest_ref == NewCompactedPack => (new_pack == Committed && new_uploaded == true))
+}
+
+invariant INV_NO_YOUNG_BLOB_DELETED "GC MUST NEVER delete any remote blob younger than gc_grace_window (blocks cross-node upload race)" {
+  ever_deleted_young == false &&
+  (old_pack == Deleted => old_pack_age == PastGrace)
+}
+
+invariant INV_SWEEP_CONFIRMED_ACTUALLY_DELETED "Sweep confirmation MUST ONLY hold after batch_delete_old_pack actually deleted old_pack" {
+  sweep_confirmed_deleted == true => (old_pack == Deleted && manifest_ref != OldPack && old_pack_age == PastGrace)
+}
+
+invariant INV_ACKED_COMMITS_DURABLE "Returning Ok from publish or compaction MUST ONLY happen after manifest_ref actually advanced" {
+  (publish_acked == true => manifest_ref != NoManifest) &&
+  (compaction_acked == true => manifest_ref == NewCompactedPack)
+}
+
+invariant INV_NO_RESURRECTION_AFTER_DELETE "Once old_pack is Deleted, manifest MUST NEVER point back to OldPack" {
+  old_pack == Deleted => manifest_ref != OldPack
+}
+
+eventually strong_fair LIVE_DEAD_PACK_RECLAIMED "Once manifest cuts over to NewCompactedPack and grace elapses, the dead old_pack eventually converges to Deleted" {
+  (manifest_ref == NewCompactedPack && old_pack == Committed && old_pack_age == PastGrace) ~> old_pack == Deleted
+}
+
+// Universal ambient physical time progression (grace window expiration).
+flow clock_tick_grace() {
+  if old_pack == Uploading || old_pack == Committed {
+    old_pack_age = PastGrace;
+  }
+  if new_pack == Uploading || new_pack == Committed {
+    new_pack_age = PastGrace;
+  }
+  return Ok();
+}
+
+// Node B uploads a pack and commits its manifest.
+flow node_b_publish_pack() requires old_pack == Absent && manifest_ref == NoManifest {
+  @put_old
+  perform upload_old_pack() on {
+    Rejected | Ambiguous => {
+      return Err("upload_old_retry");
+    }
+  };
+
+  @commit_old
+  perform commit_old_manifest() on {
+    Rejected | Ambiguous => {
+      return Err("commit_old_uncertain");
+    }
+  };
+  publish_acked = true;
+  return Ok();
+}
+
+// Range-only live compaction: reads ONLY surviving ranges from old_pack,
+// streams into new_pack, and atomically cuts over manifest_ref BEFORE old_pack
+// becomes eligible for GC.
+flow compact_old_to_new() requires manifest_ref == OldPack && old_pack == Committed && new_pack == Absent {
+  @range_compact_put
+  perform stream_compact_new_pack() on {
+    Rejected | Ambiguous => {
+      return Err("compact_upload_failed");
+    }
+  };
+
+  @atomic_cutover
+  perform cutover_manifest_to_new() on {
+    Rejected | Ambiguous => {
+      return Err("cutover_uncertain");
+    }
+  };
+  compaction_acked = true;
+  return Ok();
+}
+
+// Node A remote GC sweeper: MUST enforce BOTH `manifest_ref != OldPack`
+// (authoritative Mark) AND `old_pack_age == PastGrace` (cross-node grace window).
+flow node_a_batch_gc_sweep_old() requires old_pack == Committed && manifest_ref != OldPack && old_pack_age == PastGrace {
+  if manifest_ref == OldPack {
+    ever_deleted_live = true;
+    return Err("refuse_live_delete");
+  }
+  if old_pack_age != PastGrace {
+    ever_deleted_young = true;
+    return Err("refuse_young_delete");
+  }
+
+  @batch_delete_old
+  perform batch_delete_old_pack() on {
+    Rejected | Ambiguous => {
+      return Err("delete_retry_next_sweep");
+    }
+  };
+  sweep_confirmed_deleted = true;
+  return Ok();
+}

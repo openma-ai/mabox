@@ -95,6 +95,8 @@ pub struct ServiceRevisionTarget {
     #[serde(default)]
     pub request_timeout_ms: u64,
     #[serde(default)]
+    pub connection_parking: mabox_core::ConnectionParkingConfig,
+    #[serde(default)]
     pub replicas: Vec<ServiceReplicaTarget>,
 }
 
@@ -494,6 +496,20 @@ impl ServiceRouter {
             .map_or(0, |counter| counter.load(Ordering::Acquire))
     }
 
+    /// Returns whether this revision should emit live activity/demand heartbeats
+    /// for `(active_non_parked, waking)` connections via the pure
+    /// `mabox_core::fsm::tunnel::should_emit_activity_heartbeat` gate.
+    ///
+    /// Parked connections are strictly excluded so backend sandboxes can
+    /// transition cleanly to `SandboxState::Paused`.
+    #[must_use]
+    pub const fn should_report_active_demand(active_non_parked: u32, waking: u32) -> bool {
+        mabox_core::fsm::tunnel::should_emit_activity_heartbeat(
+            active_non_parked as u64,
+            waking as u64,
+        )
+    }
+
     /// Returns a reference to the strictly tenant-scoped upstream Keep-Alive pool.
     #[must_use]
     pub const fn keep_alive_pool(&self) -> &TenantKeepAlivePool<MuxStream> {
@@ -859,6 +875,7 @@ mod tests {
             max_replicas: 4,
             cold_start_timeout_ms: 5_000,
             request_timeout_ms: 5_000,
+            connection_parking: mabox_core::ConnectionParkingConfig::default(),
             replicas: vec![
                 ServiceReplicaTarget {
                     sandbox_id: "sb-rep-1".to_owned(),
@@ -921,6 +938,7 @@ mod tests {
             max_replicas: 1,
             cold_start_timeout_ms: 5_000,
             request_timeout_ms: 5_000,
+            connection_parking: mabox_core::ConnectionParkingConfig::default(),
             replicas: vec![ServiceReplicaTarget {
                 sandbox_id: "sb-cas-1".to_owned(),
                 node_id: Some("worker-1".to_owned()),
@@ -987,6 +1005,7 @@ mod tests {
             max_replicas: 2,
             cold_start_timeout_ms: 5_000,
             request_timeout_ms: 5_000,
+            connection_parking: mabox_core::ConnectionParkingConfig::default(),
             replicas: vec![
                 ServiceReplicaTarget {
                     sandbox_id: "sb-idle-drain".to_owned(),

@@ -23,7 +23,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError, RwLock};
 
-use mabox_core::{AntiAffinityPolicy, IsolationClass, IsolationRequirement};
+use mabox_core::{
+    AntiAffinityPolicy, ConnectionParkingConfig, IsolationClass, IsolationRequirement,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -457,6 +459,8 @@ pub struct ServiceRevision {
     pub scaling: ServiceScalingPolicy,
     #[serde(default)]
     pub health_check: ServiceHealthCheck,
+    #[serde(default, skip_serializing_if = "ConnectionParkingConfig::is_default")]
+    pub connection_parking: ConnectionParkingConfig,
     #[serde(default)]
     pub status: ServiceRevisionStatus,
     pub created_unix_ms: u64,
@@ -489,6 +493,9 @@ impl ServiceRevision {
         self.policy.validate()?;
         self.scaling.validate()?;
         self.health_check.validate()?;
+        self.connection_parking
+            .validate()
+            .map_err(|msg| ControlError::InvalidSpec(msg.to_owned()))?;
         Ok(())
     }
 }
@@ -573,6 +580,8 @@ pub struct ServiceRevisionRoute {
     pub max_replicas: u32,
     pub cold_start_timeout_ms: u64,
     pub request_timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "ConnectionParkingConfig::is_default")]
+    pub connection_parking: ConnectionParkingConfig,
     pub replicas: Vec<ServiceReplicaEndpoint>,
 }
 
@@ -814,6 +823,7 @@ pub struct ReplicaProvisionAction {
     pub spec: PersistedSpec,
     pub policy: SandboxPolicy,
     pub isolation: IsolationRequirement,
+    pub connection_parking: ConnectionParkingConfig,
 }
 
 /// Planned action to transition an excess active replica to `Draining`.
@@ -1350,6 +1360,7 @@ impl ServiceRegistryHub {
                 max_replicas: rev.scaling.max_replicas,
                 cold_start_timeout_ms: rev.scaling.cold_start_timeout_ms,
                 request_timeout_ms: rev.scaling.request_timeout_ms,
+                connection_parking: rev.connection_parking.clone(),
                 replicas,
             });
         }
@@ -1487,6 +1498,31 @@ impl ServiceRegistryHub {
         Some(updated)
     }
 
+    /// Records live (non-parked or waking) activity for one managed replica via
+    /// the pure `mabox_core::fsm::tunnel::should_emit_activity_heartbeat` gate.
+    ///
+    /// Parked connections (`active_non_parked == 0 && waking == 0`) NEVER refresh
+    /// `last_active_unix_ms`, allowing idle replicas to scale down / autopause cleanly.
+    pub fn record_replica_activity(
+        &self,
+        tenant: &str,
+        sandbox_id: &str,
+        active_non_parked: u64,
+        waking: u64,
+        now_unix_ms: u64,
+    ) -> bool {
+        if !mabox_core::fsm::tunnel::should_emit_activity_heartbeat(active_non_parked, waking) {
+            return false;
+        }
+        let mut inner = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        let rep_key = (tenant.to_owned(), sandbox_id.to_owned());
+        let Some(rep) = inner.replicas.get_mut(&rep_key) else {
+            return false;
+        };
+        rep.last_active_unix_ms = rep.last_active_unix_ms.max(now_unix_ms);
+        true
+    }
+
     /// Removes one replica from the registry and increments its parent
     /// service's `route_version`.
     pub fn remove_replica(
@@ -1615,6 +1651,7 @@ impl ServiceRegistryHub {
                     spec: rev.spec.clone(),
                     policy: replica_policy,
                     isolation,
+                    connection_parking: rev.connection_parking.clone(),
                 });
             }
 
@@ -1718,6 +1755,7 @@ mod tests {
                 path: "/healthz".to_owned(),
                 expected_status: 200,
             },
+            connection_parking: ConnectionParkingConfig::default(),
             status: ServiceRevisionStatus::Active,
             created_unix_ms: 1_000,
         }
@@ -2038,5 +2076,72 @@ mod tests {
                 .and_then(|(_, s)| s.parse::<u64>().ok())
                 .is_some_and(|seq| seq > 42)
         }));
+    }
+
+    #[test]
+    fn connection_parking_config_routes_and_parked_idle_activity_gate() {
+        let hub = ServiceRegistryHub::new();
+        let mut rev = sample_revision("acme", "ws-app", "rev-1", ServiceScalingPolicy::default());
+        rev.connection_parking = ConnectionParkingConfig {
+            mode: mabox_core::ConnectionParkingMode::WebsocketHibernation,
+            idle_park_timeout_ms: 5_000,
+            max_wake_buffer_bytes: 32_768,
+            proxy_ws_ping_pong: true,
+            resume_session_header: Some("X-Mabox-Resume-Session".to_owned()),
+        };
+        let _ = hub
+            .upsert_service(
+                sample_service("acme", "ws-app", "ws.acme.apps.mabox.dev"),
+                Some(rev),
+                1_000,
+            )
+            .expect("upsert ws service");
+        hub.upsert_replica(
+            ServiceReplica {
+                tenant: "acme".to_owned(),
+                service_id: "ws-app".to_owned(),
+                revision_id: "rev-1".to_owned(),
+                sandbox_id: "sb-ws-1".to_owned(),
+                node_id: Some("node-1".to_owned()),
+                isolation_class: IsolationClass::MicroVm,
+                health_state: ReplicaHealthState::Ready,
+                created_unix_ms: 1_000,
+                last_active_unix_ms: 1_000,
+            },
+            1_000,
+        )
+        .expect("upsert replica");
+
+        let route = hub
+            .resolve_service_route("ws.acme.apps.mabox.dev")
+            .expect("resolve route");
+        assert_eq!(
+            route.revisions[0].connection_parking.mode,
+            mabox_core::ConnectionParkingMode::WebsocketHibernation
+        );
+        assert_eq!(
+            route.revisions[0].connection_parking.idle_park_timeout_ms,
+            5_000
+        );
+
+        // Parked connections (active=0, waking=0) MUST NOT refresh last_active_unix_ms.
+        assert!(!hub.record_replica_activity("acme", "sb-ws-1", 0, 0, 50_000));
+        let before = hub.list_replicas("acme", "ws-app");
+        assert_eq!(before[0].last_active_unix_ms, 1_000);
+
+        // Incoming wake payload (waking=1) immediately updates last_active_unix_ms.
+        assert!(hub.record_replica_activity("acme", "sb-ws-1", 0, 1, 50_000));
+        let after = hub.list_replicas("acme", "ws-app");
+        assert_eq!(after[0].last_active_unix_ms, 50_000);
+
+        // Invalid parking config is rejected fail-closed.
+        let mut bad_rev =
+            sample_revision("acme", "ws-app", "rev-bad", ServiceScalingPolicy::default());
+        bad_rev.connection_parking = ConnectionParkingConfig {
+            mode: mabox_core::ConnectionParkingMode::Postgres,
+            idle_park_timeout_ms: 0,
+            ..ConnectionParkingConfig::default()
+        };
+        assert!(hub.publish_revision(bad_rev, 2_000).is_err());
     }
 }

@@ -3862,6 +3862,7 @@ fn wave8_multi_pool_edge_proxy_ws_vnc_auto_resume_and_rebalance_oracle() {
                 revision: 2,
                 runtime_generation: 1,
                 fence_token: 1,
+                connection_parking: mabox_proxy::ConnectionParkingConfig::default(),
             },
         );
         resolver.routes.pin().insert(
@@ -3876,6 +3877,7 @@ fn wave8_multi_pool_edge_proxy_ws_vnc_auto_resume_and_rebalance_oracle() {
                 revision: 3,
                 runtime_generation: 1,
                 fence_token: 2,
+                connection_parking: mabox_proxy::ConnectionParkingConfig::default(),
             },
         );
 
@@ -4236,6 +4238,7 @@ fn wave8_multi_pool_edge_proxy_ws_vnc_auto_resume_and_rebalance_oracle() {
                 revision: 5,
                 runtime_generation: 2,
                 fence_token: 4,
+                connection_parking: mabox_proxy::ConnectionParkingConfig::default(),
             },
         );
 
@@ -4467,6 +4470,7 @@ fn wave9_zero_db_edge_dataplane_dynamic_edge_discovery_and_bulk_insert_oracle() 
                 revision: 2,
                 runtime_generation: 1,
                 fence_token: 1,
+                connection_parking: mabox_proxy::ConnectionParkingConfig::default(),
             },
         );
 

@@ -1130,6 +1130,60 @@ fn ws_client_frame_event(frame: &ParsedWsFrame) -> WsParkingEvent {
     }
 }
 
+struct RawWsFrame {
+    fin: bool,
+    opcode: u8,
+    raw: bytes::Bytes,
+}
+
+fn try_decode_ws_frame_zerocopy(
+    buf: &mut BytesMut,
+    max_raw_bytes: usize,
+) -> Result<Option<RawWsFrame>, WsFrameDecodeError> {
+    let Some((header_len, payload_len)) = peek_ws_frame_len(buf)? else {
+        return Ok(None);
+    };
+    let total_bytes =
+        header_len
+            .checked_add(payload_len)
+            .ok_or(WsFrameDecodeError::OversizedFrame {
+                total_bytes: usize::MAX,
+                max_bytes: max_raw_bytes,
+            })?;
+    if total_bytes > max_raw_bytes {
+        return Err(WsFrameDecodeError::OversizedFrame {
+            total_bytes,
+            max_bytes: max_raw_bytes,
+        });
+    }
+    if buf.len() < total_bytes {
+        return Ok(None);
+    }
+    let raw = buf.split_to(total_bytes).freeze();
+    let fin = (raw[0] & 0x80) != 0;
+    let opcode = raw[0] & 0x0F;
+    Ok(Some(RawWsFrame { fin, opcode, raw }))
+}
+
+fn ws_raw_client_frame_event(frame: &RawWsFrame) -> WsParkingEvent {
+    match frame.opcode {
+        0x0 => WsParkingEvent::ClientContinuation {
+            fin: frame.fin,
+            raw_bytes: frame.raw.len(),
+        },
+        0x1 | 0x2 => WsParkingEvent::ClientDataFrame {
+            fin: frame.fin,
+            raw_bytes: frame.raw.len(),
+        },
+        0x9 => WsParkingEvent::ClientPing {
+            raw_bytes: frame.raw.len(),
+        },
+        0xA => WsParkingEvent::ClientPong,
+        // RFC 6455 Close (0x8) or unknown/unsupported opcode fails closed.
+        _ => WsParkingEvent::ClientClose,
+    }
+}
+
 async fn process_active_ws_client_frames(
     fsm: &mut WsParkingState,
     client_buf: &mut BytesMut,
@@ -1137,15 +1191,16 @@ async fn process_active_ws_client_frames(
     idle_deadline: &mut Instant,
     idle_timeout: Duration,
 ) -> bool {
+    let mut wrote_any = false;
     loop {
-        match try_decode_ws_frame(client_buf, MAX_ACTIVE_WS_FRAME_BYTES) {
+        match try_decode_ws_frame_zerocopy(client_buf, MAX_ACTIVE_WS_FRAME_BYTES) {
             Ok(Some(frame)) => {
-                let ev = ws_client_frame_event(&frame);
-                if let Some(up) = upstream.as_deref_mut()
-                    && (up.stream.write_all(&frame.raw).await.is_err()
-                        || up.stream.flush().await.is_err())
-                {
-                    return false;
+                let ev = ws_raw_client_frame_event(&frame);
+                if let Some(up) = upstream.as_deref_mut() {
+                    if up.stream.write_all(&frame.raw).await.is_err() {
+                        return false;
+                    }
+                    wrote_any = true;
                 }
                 match WsParkingFsm::step(fsm, &ev) {
                     Ok(out) => {
@@ -1155,13 +1210,24 @@ async fn process_active_ws_client_frames(
                             *idle_deadline = Instant::now() + idle_timeout;
                         }
                         if fsm.phase == WsParkingPhase::Closed {
+                            if wrote_any && let Some(up) = upstream.as_deref_mut() {
+                                let _ = up.stream.flush().await;
+                            }
                             return false;
                         }
                     }
                     Err(_) => return false,
                 }
             }
-            Ok(None) => return true,
+            Ok(None) => {
+                if wrote_any
+                    && let Some(up) = upstream.as_deref_mut()
+                    && up.stream.flush().await.is_err()
+                {
+                    return false;
+                }
+                return true;
+            }
             Err(_) => return false,
         }
     }
@@ -1174,12 +1240,14 @@ async fn process_active_ws_upstream_frames(
     idle_deadline: &mut Instant,
     idle_timeout: Duration,
 ) -> bool {
+    let mut wrote_any = false;
     loop {
-        match try_decode_ws_frame(upstream_buf, MAX_ACTIVE_WS_FRAME_BYTES) {
+        match try_decode_ws_frame_zerocopy(upstream_buf, MAX_ACTIVE_WS_FRAME_BYTES) {
             Ok(Some(frame)) => {
-                if client.write_all(&frame.raw).await.is_err() || client.flush().await.is_err() {
+                if client.write_all(&frame.raw).await.is_err() {
                     return false;
                 }
+                wrote_any = true;
                 let ev = match frame.opcode {
                     0x0 => Some(WsParkingEvent::ServerContinuation { fin: frame.fin }),
                     0x1 | 0x2 => Some(WsParkingEvent::ServerDataFrame { fin: frame.fin }),
@@ -1194,6 +1262,9 @@ async fn process_active_ws_upstream_frames(
                                 *idle_deadline = Instant::now() + idle_timeout;
                             }
                             if fsm.phase == WsParkingPhase::Closed {
+                                if wrote_any {
+                                    let _ = client.flush().await;
+                                }
                                 return false;
                             }
                         }
@@ -1201,7 +1272,12 @@ async fn process_active_ws_upstream_frames(
                     }
                 }
             }
-            Ok(None) => return true,
+            Ok(None) => {
+                if wrote_any && client.flush().await.is_err() {
+                    return false;
+                }
+                return true;
+            }
             Err(_) => return false,
         }
     }

@@ -162,6 +162,8 @@ struct PollView<'a> {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     artifact_prewarms: Vec<crate::NodeArtifactPrewarmDispatch>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    private_networks: Vec<crate::NodePrivateNetworkSync>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     cache_nodes: Vec<crate::CacheNodeInfo>,
 }
 
@@ -175,6 +177,7 @@ pub struct TypedPollOutcome {
     pub exec_signals: Vec<NodeExecSignalDispatch>,
     pub data_rpcs: Vec<NodeDataRpcDispatch>,
     pub artifact_prewarms: Vec<crate::NodeArtifactPrewarmDispatch>,
+    pub private_networks: Vec<crate::NodePrivateNetworkSync>,
     pub cache_nodes: Vec<crate::CacheNodeInfo>,
 }
 
@@ -1002,6 +1005,8 @@ struct NodePollRequest {
     #[serde(default)]
     peer_advertise_addr: Option<String>,
     #[serde(default)]
+    mesh_advertise_addr: Option<String>,
+    #[serde(default)]
     release_id: String,
     #[serde(default)]
     agent_version: String,
@@ -1064,6 +1069,9 @@ impl NodePollRequest {
             },
             peer_advertise_addr: crate::normalize_peer_advertise_addr(
                 self.peer_advertise_addr.clone(),
+            ),
+            mesh_advertise_addr: crate::normalize_mesh_advertise_addr(
+                self.mesh_advertise_addr.clone(),
             ),
             release_id: self.release_id.clone(),
             agent_version: self.agent_version.clone(),
@@ -2794,6 +2802,7 @@ pub struct TypedNodePoll {
     pub recent_activity_sandboxes: Vec<String>,
     pub cached_artifacts: Vec<String>,
     pub peer_advertise_addr: Option<String>,
+    pub mesh_advertise_addr: Option<String>,
     pub release_id: String,
     pub agent_version: String,
     pub supported_compat_classes: Vec<String>,
@@ -3124,6 +3133,7 @@ impl ControlServer {
             recent_activity_sandboxes: req.recent_activity_sandboxes,
             cached_artifacts: req.cached_artifacts,
             peer_advertise_addr: req.peer_advertise_addr,
+            mesh_advertise_addr: req.mesh_advertise_addr,
             release_id: req.release_id,
             agent_version: req.agent_version,
             supported_compat_classes: req.supported_compat_classes,
@@ -3183,6 +3193,58 @@ impl ControlServer {
     ) -> Result<crate::SandboxRecord, ControlError> {
         let key = make_key(tenant, sandbox)?;
         self.repo.get_public_sandbox(&key).await
+    }
+
+    /// Transparently resumes a `Paused` sandbox attached to `network_id` (for
+    /// East-West private mesh auto-wake in embedded `mabox dev` and in-process
+    /// multi-node clusters), waits up to `wait_ms` for the wake operation to
+    /// settle, and returns the live [`crate::PrivateNetworkEndpoint`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if the sandbox or network does not exist,
+    /// belongs to another network, or fails to resume.
+    pub async fn wake_private_network_sandbox_typed(
+        &self,
+        tenant: &str,
+        sandbox: &str,
+        network_id: &str,
+        wait_ms: u64,
+    ) -> Result<crate::PrivateNetworkEndpoint, ControlError> {
+        let key = make_key(tenant, sandbox)?;
+        let rec = self.repo.get_public_sandbox(&key).await?;
+        if matches!(
+            rec.observed,
+            mabox_core::SandboxState::Paused | mabox_core::SandboxState::Dormant
+        ) {
+            let idem =
+                IdempotencyKey::new(format!("mesh-wake-{tenant}-{sandbox}-rev{}", rec.revision))?;
+            let op = self
+                .repo
+                .request_node_command(
+                    &key,
+                    rec.revision,
+                    &idem,
+                    OperationKind::Resume,
+                    DesiredState::Running,
+                    &NodeCommandKind::Resume,
+                )
+                .await?;
+            if let Some(node) = &op.sandbox.assigned_node {
+                self.runtime.notify_node(node.as_str());
+            }
+            let _ = self
+                .wait_for_operation_async(&op.operation_id, wait_ms)
+                .await?;
+        }
+        let endpoints = self
+            .repo
+            .list_private_network_endpoints(tenant, network_id)
+            .await?;
+        endpoints
+            .into_iter()
+            .find(|ep| ep.sandbox_id == sandbox && ep.service_id.is_none())
+            .ok_or(ControlError::NotFound(key))
     }
 
     /// Commits a worker [`CheckpointDeleteEvent`] directly in-process and wakes
@@ -3409,6 +3471,106 @@ impl ControlServer {
         self.repo
             .drop_exchange(tenant, exchange_id, now_unix_ms)
             .await
+    }
+
+    /// Creates (or idempotently replays) a tenant-scoped `PrivateNetwork` directly in-process.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation failure, overlapping CIDR, or persistence error.
+    pub async fn create_private_network_typed(
+        &self,
+        request: &crate::CreatePrivateNetworkRequest,
+    ) -> Result<crate::PrivateNetworkRecord, ControlError> {
+        self.repo.create_private_network(request).await
+    }
+
+    /// Fetches one tenant-scoped `PrivateNetwork` directly in-process.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on persistence error.
+    pub async fn get_private_network_typed(
+        &self,
+        tenant: &str,
+        network_id: &str,
+    ) -> Result<Option<crate::PrivateNetworkRecord>, ControlError> {
+        self.repo.get_private_network(tenant, network_id).await
+    }
+
+    /// Lists tenant-scoped `PrivateNetwork`s directly in-process.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on persistence error.
+    pub async fn list_private_networks_typed(
+        &self,
+        tenant: Option<&str>,
+    ) -> Result<Vec<crate::PrivateNetworkRecord>, ControlError> {
+        self.repo.list_private_networks(tenant).await
+    }
+
+    /// Deletes a tenant-scoped `PrivateNetwork` directly in-process when no active
+    /// sandboxes or services remain attached.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on attached active resources or persistence error.
+    pub async fn delete_private_network_typed(
+        &self,
+        tenant: &str,
+        network_id: &str,
+    ) -> Result<Option<crate::PrivateNetworkRecord>, ControlError> {
+        let svc_state = self.runtime.services.export_state();
+        crate::ensure_private_network_deletable(tenant, network_id, &[], &svc_state.services)?;
+        self.repo.delete_private_network(tenant, network_id).await
+    }
+
+    /// Clones a tenant-scoped `PrivateNetwork` into a fresh isolated preview network.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing source, conflict, or persistence error.
+    pub async fn clone_private_network_typed(
+        &self,
+        request: &crate::ClonePrivateNetworkRequest,
+    ) -> Result<crate::PrivateNetworkRecord, ControlError> {
+        self.repo.clone_private_network(request).await
+    }
+
+    /// Lists live internal DNS and private IP endpoint bindings (combining
+    /// persisted sandboxes and live `ADR-014` Services) for `(tenant, network_id)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::PrivateNetworkNotFound`] when missing.
+    pub async fn list_private_network_endpoints_typed(
+        &self,
+        tenant: &str,
+        network_id: &str,
+    ) -> Result<Vec<crate::PrivateNetworkEndpoint>, ControlError> {
+        let Some(network) = self.repo.get_private_network(tenant, network_id).await? else {
+            return Err(ControlError::PrivateNetworkNotFound {
+                tenant: tenant.to_owned(),
+                network_id: network_id.to_owned(),
+            });
+        };
+        let state = self.repo.load_state().await?;
+        let svc_state = self.runtime.services.export_state();
+        let mut services = state.services;
+        services.extend(svc_state.services);
+        let mut revisions = state.service_revisions;
+        revisions.extend(svc_state.revisions);
+        let mut replicas = state.service_replicas;
+        replicas.extend(svc_state.replicas);
+        Ok(crate::build_private_network_endpoints(
+            &network,
+            &state.sandboxes,
+            &services,
+            &revisions,
+            &replicas,
+            &state.nodes,
+        ))
     }
 
     /// Commits a node guest-exec result directly in-process with zero JSON
@@ -6447,7 +6609,7 @@ impl ControlServer {
             return HttpResponse::json(200, serde_json::json!({ "services": services }));
         }
         if method == "POST" && route_path == "/v1/services" {
-            return self.handle_upsert_service(body, &principal);
+            return self.handle_upsert_service(body, &principal).await;
         }
         if let Some(rest) = route_path.strip_prefix("/v1/services/") {
             if let Some(service_id) = rest.strip_suffix("/revisions")
@@ -6577,6 +6739,61 @@ impl ControlServer {
                 }
                 if method == "DELETE" {
                     return self.handle_drop_exchange_async(&tenant, rest).await;
+                }
+            }
+        }
+        if method == "GET" && route_path == "/v1/networks" {
+            let tenant = match principal
+                .resolve_list_tenant(parse_query_string(query, "tenant").as_deref())
+            {
+                Ok(t) => t,
+                Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+            };
+            return match self.repo.list_private_networks(tenant.as_deref()).await {
+                Ok(networks) => {
+                    HttpResponse::json(200, serde_json::json!({ "networks": networks }))
+                }
+                Err(error) => error_response(error),
+            };
+        }
+        if method == "POST" && route_path == "/v1/networks" {
+            return self
+                .handle_create_private_network_async(body, &principal)
+                .await;
+        }
+        if let Some(rest) = route_path.strip_prefix("/v1/networks/") {
+            if let Some(network_id) = rest.strip_suffix("/endpoints")
+                && !network_id.is_empty()
+                && !network_id.contains('/')
+                && method == "GET"
+            {
+                return self
+                    .handle_list_private_network_endpoints_async(network_id, query, &principal)
+                    .await;
+            }
+            if let Some(network_id) = rest.strip_suffix("/clone")
+                && !network_id.is_empty()
+                && !network_id.contains('/')
+                && method == "POST"
+            {
+                return self
+                    .handle_clone_private_network_async(network_id, body, &principal)
+                    .await;
+            }
+            if !rest.is_empty() && !rest.contains('/') {
+                let tenant = match principal
+                    .resolve_tenant(parse_query_string(query, "tenant").as_deref())
+                {
+                    Ok(t) => t,
+                    Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+                };
+                if method == "GET" {
+                    return self.handle_get_private_network_async(&tenant, rest).await;
+                }
+                if method == "DELETE" {
+                    return self
+                        .handle_delete_private_network_async(&tenant, rest)
+                        .await;
                 }
             }
         }
@@ -7999,6 +8216,175 @@ impl ControlServer {
         }
     }
 
+    async fn handle_create_private_network_async(
+        &self,
+        body: &[u8],
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        const fn default_auto_wake_true() -> bool {
+            true
+        }
+        #[derive(Deserialize)]
+        struct CreateNetworkHttpBody {
+            #[serde(default)]
+            tenant: Option<String>,
+            network_id: String,
+            #[serde(default)]
+            environment: Option<String>,
+            #[serde(default)]
+            ipv6_prefix: Option<String>,
+            #[serde(default)]
+            ipv4_cidr: Option<String>,
+            #[serde(default)]
+            default_intra_policy: crate::PrivateNetworkPolicyMode,
+            #[serde(default)]
+            intra_rules: Vec<crate::PrivateNetworkL4Rule>,
+            #[serde(default = "default_auto_wake_true")]
+            auto_wake_paused: bool,
+            #[serde(default)]
+            idempotency_key: Option<String>,
+            #[serde(default)]
+            now_unix_ms: Option<u64>,
+        }
+        let parsed: CreateNetworkHttpBody = match serde_json::from_slice(body) {
+            Ok(val) => val,
+            Err(error) => {
+                return HttpResponse::error(
+                    400,
+                    format!("invalid create private network payload: {error}"),
+                );
+            }
+        };
+        let tenant = match resolve_request_tenant(principal, parsed.tenant.as_deref()) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        let req = crate::CreatePrivateNetworkRequest {
+            tenant,
+            network_id: parsed.network_id,
+            environment: parsed.environment,
+            ipv6_prefix: parsed.ipv6_prefix,
+            ipv4_cidr: parsed.ipv4_cidr,
+            default_intra_policy: parsed.default_intra_policy,
+            intra_rules: parsed.intra_rules,
+            auto_wake_paused: parsed.auto_wake_paused,
+            idempotency_key: parsed.idempotency_key,
+            now_unix_ms: parsed.now_unix_ms.unwrap_or_else(unix_now_ms),
+        };
+        match self.repo.create_private_network(&req).await {
+            Ok(network) => HttpResponse::json(200, &network),
+            Err(error) => error_response(error),
+        }
+    }
+
+    async fn handle_get_private_network_async(
+        &self,
+        tenant: &str,
+        network_id: &str,
+    ) -> HttpResponse {
+        if let Err(error) = crate::validate_private_network_id(network_id) {
+            return error_response(error);
+        }
+        match self.repo.get_private_network(tenant, network_id).await {
+            Ok(Some(network)) => HttpResponse::json(200, &network),
+            Ok(None) => HttpResponse::error(404, "private network not found"),
+            Err(error) => error_response(error),
+        }
+    }
+
+    async fn handle_delete_private_network_async(
+        &self,
+        tenant: &str,
+        network_id: &str,
+    ) -> HttpResponse {
+        if let Err(error) = crate::validate_private_network_id(network_id) {
+            return error_response(error);
+        }
+        match self.delete_private_network_typed(tenant, network_id).await {
+            Ok(Some(deleted)) => HttpResponse::json(200, &deleted),
+            Ok(None) => HttpResponse::error(404, "private network not found"),
+            Err(error) => error_response(error),
+        }
+    }
+
+    async fn handle_clone_private_network_async(
+        &self,
+        source_network_id: &str,
+        body: &[u8],
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        #[derive(Deserialize)]
+        struct CloneNetworkHttpBody {
+            #[serde(default)]
+            tenant: Option<String>,
+            target_network_id: String,
+            #[serde(default)]
+            environment: Option<String>,
+            #[serde(default)]
+            idempotency_key: Option<String>,
+            #[serde(default)]
+            now_unix_ms: Option<u64>,
+        }
+        if let Err(error) = crate::validate_private_network_id(source_network_id) {
+            return error_response(error);
+        }
+        let parsed: CloneNetworkHttpBody = match serde_json::from_slice(body) {
+            Ok(val) => val,
+            Err(error) => {
+                return HttpResponse::error(
+                    400,
+                    format!("invalid clone private network payload: {error}"),
+                );
+            }
+        };
+        let tenant = match resolve_request_tenant(principal, parsed.tenant.as_deref()) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        let req = crate::ClonePrivateNetworkRequest {
+            tenant,
+            source_network_id: source_network_id.to_owned(),
+            target_network_id: parsed.target_network_id,
+            environment: parsed.environment,
+            idempotency_key: parsed.idempotency_key,
+            now_unix_ms: parsed.now_unix_ms.unwrap_or_else(unix_now_ms),
+        };
+        match self.repo.clone_private_network(&req).await {
+            Ok(cloned) => HttpResponse::json(200, &cloned),
+            Err(error) => error_response(error),
+        }
+    }
+
+    async fn handle_list_private_network_endpoints_async(
+        &self,
+        network_id: &str,
+        query: Option<&str>,
+        principal: &AuthPrincipal,
+    ) -> HttpResponse {
+        if let Err(error) = crate::validate_private_network_id(network_id) {
+            return error_response(error);
+        }
+        let tenant = match principal.resolve_tenant(parse_query_string(query, "tenant").as_deref())
+        {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::error(err.status_code(), err.message()),
+        };
+        match self
+            .list_private_network_endpoints_typed(&tenant, network_id)
+            .await
+        {
+            Ok(endpoints) => HttpResponse::json(
+                200,
+                serde_json::json!({
+                    "tenant": tenant,
+                    "network_id": network_id,
+                    "endpoints": endpoints,
+                }),
+            ),
+            Err(error) => error_response(error),
+        }
+    }
+
     async fn handle_get_checkpoint_async(
         &self,
         tenant: &str,
@@ -8273,7 +8659,7 @@ impl ControlServer {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn handle_upsert_service(&self, body: &[u8], principal: &AuthPrincipal) -> HttpResponse {
+    async fn handle_upsert_service(&self, body: &[u8], principal: &AuthPrincipal) -> HttpResponse {
         #[derive(Deserialize)]
         struct InitialRevisionInput {
             revision_id: String,
@@ -8317,6 +8703,8 @@ impl ControlServer {
             auth_mode: crate::ServiceAuthMode,
             #[serde(default)]
             default_isolation: crate::IsolationRequirement,
+            #[serde(default)]
+            private_network_id: Option<String>,
             #[serde(default)]
             default_anti_affinity: Option<crate::AntiAffinityPolicy>,
             #[serde(default)]
@@ -8365,6 +8753,21 @@ impl ControlServer {
         {
             return error_response(err);
         }
+        if let Some(net_id) = req.private_network_id.as_deref() {
+            if let Err(err) = crate::validate_private_network_id(net_id) {
+                return error_response(err);
+            }
+            match self.repo.get_private_network(&tenant, net_id).await {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return error_response(ControlError::PrivateNetworkNotFound {
+                        tenant,
+                        network_id: net_id.to_owned(),
+                    });
+                }
+                Err(err) => return error_response(err),
+            }
+        }
         let record = crate::ServiceRecord {
             tenant,
             service_id: req.service_id,
@@ -8373,6 +8776,7 @@ impl ControlServer {
             traffic: req.traffic,
             auth_mode: req.auth_mode,
             default_isolation: req.default_isolation,
+            private_network_id: req.private_network_id,
             default_anti_affinity: req.default_anti_affinity,
             route_version: 1,
             created_unix_ms: now,
@@ -9805,6 +10209,7 @@ fn persisted_node_to_metrics(node: &crate::PersistedNode) -> NodeHeartbeatMetric
         recent_activity_sandboxes: Vec::new(),
         cached_artifacts: node.cached_artifacts.clone(),
         peer_advertise_addr: node.peer_advertise_addr.clone(),
+        mesh_advertise_addr: node.mesh_advertise_addr.clone(),
         release_id: node.release_id.clone(),
         agent_version: node.agent_version.clone(),
         supported_compat_classes: node.supported_compat_classes.clone(),
@@ -11738,6 +12143,7 @@ async fn dispatch_repository_async(
                                 exec_signals: out.exec_signals,
                                 data_rpcs: out.data_rpcs,
                                 artifact_prewarms: out.artifact_prewarms,
+                                private_networks: out.private_networks,
                                 cache_nodes: out.cache_nodes,
                             },
                         )
@@ -13011,6 +13417,7 @@ async fn record_builder_template_affinity_async(
         recent_activity_sandboxes: Vec::new(),
         cached_artifacts: normalized,
         peer_advertise_addr: existing.peer_advertise_addr.clone(),
+        mesh_advertise_addr: existing.mesh_advertise_addr.clone(),
         release_id: existing.release_id.clone(),
         agent_version: existing.agent_version.clone(),
         supported_compat_classes: existing.supported_compat_classes.clone(),
@@ -13404,6 +13811,8 @@ async fn poll_repository_async(
         let exec_signals = runtime.exec_signals.drain_for_node(node.as_str());
         let data_rpcs = runtime.data_rpcs.drain_for_node(node.as_str());
         let artifact_prewarms = runtime.artifact_prewarms.drain_for_node(node.as_str());
+        let private_networks =
+            collect_node_private_network_syncs_async(repo, runtime, node.as_str()).await;
         return Ok(TypedPollOutcome {
             commands,
             execs,
@@ -13412,6 +13821,7 @@ async fn poll_repository_async(
             exec_signals,
             data_rpcs,
             artifact_prewarms,
+            private_networks,
             cache_nodes,
         });
     }
@@ -13491,6 +13901,8 @@ async fn poll_repository_async(
             || !data_rpcs.is_empty()
             || !artifact_prewarms.is_empty()
         {
+            let private_networks =
+                collect_node_private_network_syncs_async(repo, runtime, node.as_str()).await;
             return Ok(TypedPollOutcome {
                 commands,
                 execs,
@@ -13499,6 +13911,7 @@ async fn poll_repository_async(
                 exec_signals,
                 data_rpcs,
                 artifact_prewarms,
+                private_networks,
                 cache_nodes,
             });
         }
@@ -13565,6 +13978,8 @@ async fn poll_repository_async(
     let exec_signals = runtime.exec_signals.drain_for_node(node.as_str());
     let data_rpcs = runtime.data_rpcs.drain_for_node(node.as_str());
     let artifact_prewarms = runtime.artifact_prewarms.drain_for_node(node.as_str());
+    let private_networks =
+        collect_node_private_network_syncs_async(repo, runtime, node.as_str()).await;
     Ok(TypedPollOutcome {
         commands,
         execs,
@@ -13573,8 +13988,44 @@ async fn poll_repository_async(
         exec_signals,
         data_rpcs,
         artifact_prewarms,
+        private_networks,
         cache_nodes,
     })
+}
+
+async fn collect_node_private_network_syncs_async(
+    repo: &dyn ControlRepository,
+    runtime: &ServerRuntime,
+    node_id: &str,
+) -> Vec<crate::NodePrivateNetworkSync> {
+    let Ok(mut syncs) = repo.node_private_network_syncs(node_id).await else {
+        return Vec::new();
+    };
+    if syncs.is_empty() {
+        return syncs;
+    }
+    let svc_state = runtime.services.export_state();
+    if svc_state.services.is_empty() {
+        return syncs;
+    }
+    if let Ok(state) = repo.load_state().await {
+        let mut services = state.services;
+        services.extend(svc_state.services);
+        let mut revisions = state.service_revisions;
+        revisions.extend(svc_state.revisions);
+        let mut replicas = state.service_replicas;
+        replicas.extend(svc_state.replicas);
+        syncs = crate::build_node_private_network_syncs(
+            node_id,
+            &state.private_networks,
+            &state.sandboxes,
+            &services,
+            &revisions,
+            &replicas,
+            &state.nodes,
+        );
+    }
+    syncs
 }
 
 fn exec_body_to_command(request: ExecRequestBody) -> CommandRequest {
@@ -13798,7 +14249,9 @@ fn error_response(error: impl std::fmt::Display) -> HttpResponse {
         || message.contains("does not support required runtime compatibility class")
     {
         409
-    } else if (message.starts_with("node ") || message.starts_with("exchange "))
+    } else if (message.starts_with("node ")
+        || message.starts_with("exchange ")
+        || message.starts_with("private network "))
         && message.ends_with(" was not found")
     {
         404
@@ -24987,5 +25440,204 @@ mod tests {
                 .status,
             404
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn private_network_http_endpoints_enforce_rbac_cloning_and_scoped_node_sync() {
+        let now_ms = crate::unix_now_ms();
+        let dir = std::env::temp_dir().join(format!(
+            "mabox-private-net-http-{}-{now_ms}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let store = crate::SqliteStore::open(dir.join("control.db")).expect("sqlite");
+
+        let (acme_rec, acme_token) = crate::generate_api_key(
+            "k-net-acme",
+            "acme",
+            crate::Role::Tenant,
+            "acme".to_owned(),
+            now_ms,
+            None,
+        )
+        .unwrap();
+        let (beta_rec, beta_token) = crate::generate_api_key(
+            "k-net-beta",
+            "beta",
+            crate::Role::Tenant,
+            "beta".to_owned(),
+            now_ms,
+            None,
+        )
+        .unwrap();
+        let (ro_rec, ro_token) = crate::generate_api_key(
+            "k-net-ro",
+            "acme",
+            crate::Role::ReadOnly,
+            "ro".to_owned(),
+            now_ms,
+            None,
+        )
+        .unwrap();
+        let (builder_rec, builder_token) = crate::generate_api_key(
+            "k-net-builder",
+            "acme",
+            crate::Role::Builder,
+            "builder".to_owned(),
+            now_ms,
+            None,
+        )
+        .unwrap();
+        for rec in [&acme_rec, &beta_rec, &ro_rec, &builder_rec] {
+            store.create_api_key(rec).unwrap();
+        }
+        let mut server = ControlServer::from_repository(Arc::new(store)).expect("server");
+        server.config.api_token = Some("admin-secret".to_owned());
+        server.config.require_api_token = true;
+        server.config.node_registration_token = Some("node-reg-secret".to_owned());
+
+        let acme_auth = format!("Bearer {acme_token}");
+        let beta_auth = format!("Bearer {beta_token}");
+        let ro_auth = format!("Bearer {ro_token}");
+        let builder_auth = format!("Bearer {builder_token}");
+
+        let create_body = serde_json::to_vec(&serde_json::json!({
+            "network_id": "prod-net",
+            "environment": "production",
+            "default_intra_policy": "deny_by_default",
+            "intra_rules": [{
+                "action": "allow",
+                "protocol": "tcp",
+                "port_start": 5432,
+                "port_end": 5432,
+                "from_name": "api",
+                "to_name": "db"
+            }],
+            "auto_wake_paused": true
+        }))
+        .unwrap();
+
+        // Unauthenticated / ReadOnly / Builder denied on POST /v1/networks.
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/networks", None, &create_body)
+                .await
+                .status,
+            401
+        );
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/networks", Some(&ro_auth), &create_body)
+                .await
+                .status,
+            403
+        );
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/networks", Some(&builder_auth), &create_body)
+                .await
+                .status,
+            403
+        );
+
+        // Tenant acme creates prod-net cleanly.
+        let created = server
+            .dispatch_async("POST", "/v1/networks", Some(&acme_auth), &create_body)
+            .await;
+        assert_eq!(created.status, 200);
+        let created_json: serde_json::Value = serde_json::from_slice(&created.body).unwrap();
+        assert_eq!(created_json["network_id"], "prod-net");
+        assert!(
+            created_json["ipv6_prefix"]
+                .as_str()
+                .unwrap()
+                .starts_with("fdaa:")
+        );
+        assert!(
+            created_json["ipv4_cidr"]
+                .as_str()
+                .unwrap()
+                .starts_with("100.")
+        );
+
+        // ReadOnly in acme can GET /v1/networks and /v1/networks/prod-net/endpoints.
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/v1/networks", Some(&ro_auth), b"")
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "GET",
+                    "/v1/networks/prod-net/endpoints",
+                    Some(&ro_auth),
+                    b""
+                )
+                .await
+                .status,
+            200
+        );
+
+        // Cross-tenant beta cannot read, clone, or delete acme's network.
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/v1/networks/prod-net", Some(&beta_auth), b"")
+                .await
+                .status,
+            404
+        );
+        assert_eq!(
+            server
+                .dispatch_async(
+                    "GET",
+                    "/v1/networks/prod-net?tenant=acme",
+                    Some(&beta_auth),
+                    b""
+                )
+                .await
+                .status,
+            403
+        );
+
+        // Clone prod-net -> pr-42-net for preview environment.
+        let clone_body = serde_json::to_vec(&serde_json::json!({
+            "target_network_id": "pr-42-net",
+            "environment": "pr-42"
+        }))
+        .unwrap();
+        let cloned = server
+            .dispatch_async(
+                "POST",
+                "/v1/networks/prod-net/clone",
+                Some(&acme_auth),
+                &clone_body,
+            )
+            .await;
+        assert_eq!(cloned.status, 200);
+        let cloned_json: serde_json::Value = serde_json::from_slice(&cloned.body).unwrap();
+        assert_eq!(cloned_json["cloned_from_network_id"], "prod-net");
+        assert_ne!(cloned_json["ipv6_prefix"], created_json["ipv6_prefix"]);
+        assert_ne!(cloned_json["ipv4_cidr"], created_json["ipv4_cidr"]);
+
+        // Delete empty cloned network cleanly.
+        assert_eq!(
+            server
+                .dispatch_async("DELETE", "/v1/networks/pr-42-net", Some(&acme_auth), b"")
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            server
+                .dispatch_async("GET", "/v1/networks/pr-42-net", Some(&acme_auth), b"")
+                .await
+                .status,
+            404
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

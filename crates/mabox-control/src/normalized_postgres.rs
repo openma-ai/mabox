@@ -944,6 +944,21 @@ impl NormalizedPostgresStore {
             policy
         };
         let client = self.get_client().await?;
+        if let Some(net_id) = policy.network.private_network_id.as_deref() {
+            let exists = client
+                .query_opt(
+                    "SELECT 1 FROM mabox_private_networks WHERE tenant_id = $1 AND network_id = $2",
+                    &[&request.key.tenant, &net_id],
+                )
+                .await
+                .map_err(backend_err)?;
+            if exists.is_none() {
+                return Err(ControlError::PrivateNetworkNotFound {
+                    tenant: request.key.tenant.clone(),
+                    network_id: net_id.to_owned(),
+                });
+            }
+        }
         let ext = self.external_audit_sink();
         normalized_ops::op_create_with_policy(&client, request, policy, ext.as_deref()).await
     }
@@ -2665,7 +2680,7 @@ impl NormalizedPostgresStore {
                         agent_version, supported_compat_classes, lifecycle_state, drain_reason, \
                         drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, isolation_classes, capabilities, \
                         capacity_cpu_millicores, capacity_gpus, gpu_model, gpu_vram_mib, \
-                        cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, availability_zone, node_role, host_zram \
+                        cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, availability_zone, node_role, host_zram, mesh_advertise_addr \
                  FROM mabox_nodes ORDER BY insert_order ASC",
                 &[],
             )
@@ -2702,7 +2717,7 @@ impl NormalizedPostgresStore {
                         agent_version, supported_compat_classes, lifecycle_state, drain_reason, \
                         drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, isolation_classes, capabilities, \
                         capacity_cpu_millicores, capacity_gpus, gpu_model, gpu_vram_mib, \
-                        cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, availability_zone, node_role, host_zram \
+                        cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, availability_zone, node_role, host_zram, mesh_advertise_addr \
                  FROM mabox_nodes \
                  WHERE pool = $1 AND node_role = 'cache_only' \
                  ORDER BY node_id ASC",
@@ -2749,6 +2764,261 @@ impl NormalizedPostgresStore {
             }
             None => Ok(None),
         }
+    }
+
+    /// Creates (or idempotently replays) a tenant-scoped `PrivateNetwork` in PostgreSQL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on validation failure, overlapping CIDR, conflict, or DB error.
+    pub async fn create_private_network_async(
+        &self,
+        request: &crate::CreatePrivateNetworkRequest,
+    ) -> Result<crate::PrivateNetworkRecord, ControlError> {
+        let mut client = self.get_client().await?;
+        let tx = client.transaction().await.map_err(backend_err)?;
+        let rows = tx
+            .query(
+                "SELECT payload FROM mabox_private_networks ORDER BY updated_unix_ms DESC, network_id ASC FOR UPDATE",
+                &[],
+            )
+            .await
+            .map_err(backend_err)?;
+        let mut existing_all = Vec::with_capacity(rows.len());
+        for row in rows {
+            let payload: Json<crate::PrivateNetworkRecord> = row.try_get(0).map_err(backend_err)?;
+            existing_all.push(payload.0);
+        }
+        let (record, created_new) = crate::apply_create_private_network(&existing_all, request)?;
+        if created_new {
+            let updated_i64 = u64_to_i64(record.updated_at_unix_ms, "network.updated_at_unix_ms")?;
+            let payload = Json(&record);
+            let _ = tx
+                .execute(
+                    "INSERT INTO mabox_private_networks \
+                     (tenant_id, network_id, environment, updated_unix_ms, payload) \
+                     VALUES ($1, $2, $3, $4, $5) \
+                     ON CONFLICT (tenant_id, network_id) DO UPDATE SET \
+                       environment = EXCLUDED.environment, \
+                       updated_unix_ms = EXCLUDED.updated_unix_ms, \
+                       payload = EXCLUDED.payload",
+                    &[
+                        &record.tenant,
+                        &record.network_id,
+                        &record.environment,
+                        &updated_i64,
+                        &payload,
+                    ],
+                )
+                .await
+                .map_err(backend_err)?;
+        }
+        tx.commit().await.map_err(backend_err)?;
+        Ok(record)
+    }
+
+    /// Looks up one `PrivateNetwork` by `(tenant, network_id)` in PostgreSQL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on DB error.
+    pub async fn get_private_network_async(
+        &self,
+        tenant: &str,
+        network_id: &str,
+    ) -> Result<Option<crate::PrivateNetworkRecord>, ControlError> {
+        let client = self.get_client().await?;
+        let row = client
+            .query_opt(
+                "SELECT payload FROM mabox_private_networks WHERE tenant_id = $1 AND network_id = $2",
+                &[&tenant, &network_id],
+            )
+            .await
+            .map_err(backend_err)?;
+        match row {
+            Some(r) => {
+                let payload: Json<crate::PrivateNetworkRecord> =
+                    r.try_get(0).map_err(backend_err)?;
+                Ok(Some(payload.0))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Lists `PrivateNetwork`s in PostgreSQL, optionally filtered by `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on DB error.
+    pub async fn list_private_networks_async(
+        &self,
+        tenant: Option<&str>,
+    ) -> Result<Vec<crate::PrivateNetworkRecord>, ControlError> {
+        let client = self.get_client().await?;
+        let rows = if let Some(t) = tenant {
+            client
+                .query(
+                    "SELECT payload FROM mabox_private_networks WHERE tenant_id = $1 \
+                     ORDER BY updated_unix_ms DESC, network_id ASC",
+                    &[&t],
+                )
+                .await
+                .map_err(backend_err)?
+        } else {
+            client
+                .query(
+                    "SELECT payload FROM mabox_private_networks \
+                     ORDER BY updated_unix_ms DESC, network_id ASC",
+                    &[],
+                )
+                .await
+                .map_err(backend_err)?
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let payload: Json<crate::PrivateNetworkRecord> = r.try_get(0).map_err(backend_err)?;
+            out.push(payload.0);
+        }
+        Ok(out)
+    }
+
+    /// Deletes a tenant-scoped `PrivateNetwork` in PostgreSQL if no active sandboxes remain attached.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] when attached sandboxes remain, or DB error.
+    pub async fn delete_private_network_async(
+        &self,
+        tenant: &str,
+        network_id: &str,
+    ) -> Result<Option<crate::PrivateNetworkRecord>, ControlError> {
+        let mut client = self.get_client().await?;
+        let tx = client.transaction().await.map_err(backend_err)?;
+        let Some(existing) = tx
+            .query_opt(
+                "SELECT payload FROM mabox_private_networks WHERE tenant_id = $1 AND network_id = $2 FOR UPDATE",
+                &[&tenant, &network_id],
+            )
+            .await
+            .map_err(backend_err)?
+        else {
+            tx.commit().await.map_err(backend_err)?;
+            return Ok(None);
+        };
+        let record: Json<crate::PrivateNetworkRecord> = existing.try_get(0).map_err(backend_err)?;
+        let sb_sql =
+            format!("SELECT {SELECT_SANDBOX_COLS} FROM mabox_sandboxes WHERE tenant_id = $1");
+        let sb_rows = tx.query(&sb_sql, &[&tenant]).await.map_err(backend_err)?;
+        let mut sandboxes = Vec::with_capacity(sb_rows.len());
+        for row in &sb_rows {
+            sandboxes.push(decode_sandbox(row, 0)?);
+        }
+        crate::ensure_private_network_deletable(tenant, network_id, &sandboxes, &[])?;
+        let _ = tx
+            .execute(
+                "DELETE FROM mabox_private_networks WHERE tenant_id = $1 AND network_id = $2",
+                &[&tenant, &network_id],
+            )
+            .await
+            .map_err(backend_err)?;
+        tx.commit().await.map_err(backend_err)?;
+        Ok(Some(record.0))
+    }
+
+    /// Clones a tenant-scoped `PrivateNetwork` into a fresh isolated `target_network_id` in PostgreSQL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on missing source, conflict, or DB error.
+    pub async fn clone_private_network_async(
+        &self,
+        request: &crate::ClonePrivateNetworkRequest,
+    ) -> Result<crate::PrivateNetworkRecord, ControlError> {
+        let mut client = self.get_client().await?;
+        let tx = client.transaction().await.map_err(backend_err)?;
+        let rows = tx
+            .query(
+                "SELECT payload FROM mabox_private_networks ORDER BY updated_unix_ms DESC, network_id ASC FOR UPDATE",
+                &[],
+            )
+            .await
+            .map_err(backend_err)?;
+        let mut existing_all = Vec::with_capacity(rows.len());
+        for row in rows {
+            let payload: Json<crate::PrivateNetworkRecord> = row.try_get(0).map_err(backend_err)?;
+            existing_all.push(payload.0);
+        }
+        let (record, created_new) = crate::apply_clone_private_network(&existing_all, request)?;
+        if created_new {
+            let updated_i64 = u64_to_i64(record.updated_at_unix_ms, "network.updated_at_unix_ms")?;
+            let payload = Json(&record);
+            let _ = tx
+                .execute(
+                    "INSERT INTO mabox_private_networks \
+                     (tenant_id, network_id, environment, updated_unix_ms, payload) \
+                     VALUES ($1, $2, $3, $4, $5)",
+                    &[
+                        &record.tenant,
+                        &record.network_id,
+                        &record.environment,
+                        &updated_i64,
+                        &payload,
+                    ],
+                )
+                .await
+                .map_err(backend_err)?;
+        }
+        tx.commit().await.map_err(backend_err)?;
+        Ok(record)
+    }
+
+    /// Projects live internal DNS and private IP endpoint bindings for `(tenant, network_id)` in PostgreSQL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::PrivateNetworkNotFound`] when missing or DB error.
+    pub async fn list_private_network_endpoints_async(
+        &self,
+        tenant: &str,
+        network_id: &str,
+    ) -> Result<Vec<crate::PrivateNetworkEndpoint>, ControlError> {
+        let Some(network) = self.get_private_network_async(tenant, network_id).await? else {
+            return Err(ControlError::PrivateNetworkNotFound {
+                tenant: tenant.to_owned(),
+                network_id: network_id.to_owned(),
+            });
+        };
+        let state = self.load_async().await?;
+        Ok(crate::build_private_network_endpoints(
+            &network,
+            &state.sandboxes,
+            &state.services,
+            &state.service_revisions,
+            &state.service_replicas,
+            &state.nodes,
+        ))
+    }
+
+    /// Returns scoped [`crate::NodePrivateNetworkSync`] snapshots strictly for
+    /// networks active on `node_id` in PostgreSQL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on DB error.
+    pub async fn node_private_network_syncs_async(
+        &self,
+        node_id: &str,
+    ) -> Result<Vec<crate::NodePrivateNetworkSync>, ControlError> {
+        let state = self.load_async().await?;
+        Ok(crate::build_node_private_network_syncs(
+            node_id,
+            &state.private_networks,
+            &state.sandboxes,
+            &state.services,
+            &state.service_revisions,
+            &state.service_replicas,
+            &state.nodes,
+        ))
     }
 
     /// Durably marks an unassigned `Creating` sandbox as queued for automatic
@@ -3145,6 +3415,22 @@ impl NormalizedPostgresStore {
         options: &crate::RestoreOptions,
     ) -> Result<OperationRef, ControlError> {
         let client = self.get_client().await?;
+        if let Some(net_id) = policy_override.and_then(|p| p.network.private_network_id.as_deref())
+        {
+            let exists = client
+                .query_opt(
+                    "SELECT 1 FROM mabox_private_networks WHERE tenant_id = $1 AND network_id = $2",
+                    &[&child.tenant, &net_id],
+                )
+                .await
+                .map_err(backend_err)?;
+            if exists.is_none() {
+                return Err(ControlError::PrivateNetworkNotFound {
+                    tenant: child.tenant.clone(),
+                    network_id: net_id.to_owned(),
+                });
+            }
+        }
         let ext = self.external_audit_sink();
         normalized_ops::op_fork_from_checkpoint_with_options(
             &client,
@@ -5126,7 +5412,7 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
                 agent_version, supported_compat_classes, lifecycle_state, drain_reason, \
                 drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, isolation_classes, capabilities, \
                 capacity_cpu_millicores, capacity_gpus, gpu_model, gpu_vram_mib, \
-                cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, availability_zone, node_role, host_zram \
+                cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, availability_zone, node_role, host_zram, mesh_advertise_addr \
          FROM mabox_nodes ORDER BY insert_order ASC",
         decode_node,
     )
@@ -5237,6 +5523,16 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
     )
     .await?;
 
+    let private_networks = query_all(
+        tx,
+        "SELECT payload FROM mabox_private_networks ORDER BY updated_unix_ms DESC, network_id ASC",
+        |row| {
+            let payload: Json<crate::PrivateNetworkRecord> = row.try_get(0).map_err(backend_err)?;
+            Ok(payload.0)
+        },
+    )
+    .await?;
+
     Ok(ControlState {
         version,
         store_revision: meta_rev.max(rev_seq),
@@ -5257,6 +5553,7 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
         service_revisions: Vec::new(),
         service_replicas: Vec::new(),
         exchanges,
+        private_networks,
         next_sequence: meta_seq.max(ctrl_seq),
     })
 }
@@ -5650,6 +5947,7 @@ async fn apply_node_delta(
             .transpose()?;
         let reattach_capable = node.reattach_capable;
         let peer_advertise_addr = node.peer_advertise_addr.as_deref().unwrap_or("");
+        let mesh_advertise_addr = node.mesh_advertise_addr.as_deref().unwrap_or("");
         let normalized_isolation = if node.isolation_classes.is_empty() {
             Vec::new()
         } else {
@@ -5681,8 +5979,8 @@ async fn apply_node_delta(
                      drain_reason, drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, \
                      isolation_classes, capabilities, capacity_cpu_millicores, capacity_gpus, \
                      gpu_model, gpu_vram_mib, cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, \
-                     availability_zone, node_role, host_zram, insert_order\
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34) \
+                     availability_zone, node_role, host_zram, mesh_advertise_addr, insert_order\
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35) \
                  ON CONFLICT (node_id) DO UPDATE SET \
                      last_heartbeat_unix_ms = EXCLUDED.last_heartbeat_unix_ms, \
                      capacity_cpu = EXCLUDED.capacity_cpu, \
@@ -5716,6 +6014,7 @@ async fn apply_node_delta(
                      availability_zone = EXCLUDED.availability_zone, \
                      node_role = EXCLUDED.node_role, \
                      host_zram = EXCLUDED.host_zram, \
+                     mesh_advertise_addr = EXCLUDED.mesh_advertise_addr, \
                      insert_order = EXCLUDED.insert_order",
             )
             .await
@@ -5756,6 +6055,7 @@ async fn apply_node_delta(
                 &availability_zone,
                 &node_role,
                 &host_zram,
+                &mesh_advertise_addr,
                 &insert_order,
             ],
         )
@@ -6075,6 +6375,9 @@ fn decode_node(row: &Row) -> Result<PersistedNode, StoreError> {
         reattach_capable: row.try_get(18).map_err(backend_err)?,
         peer_advertise_addr: crate::normalize_peer_advertise_addr(
             row.try_get::<_, String>(19).ok(),
+        ),
+        mesh_advertise_addr: crate::normalize_mesh_advertise_addr(
+            row.try_get::<_, String>(33).ok(),
         ),
         isolation_classes: row
             .try_get::<_, Json<Vec<crate::IsolationClass>>>(20)

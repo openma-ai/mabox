@@ -123,6 +123,7 @@ impl ControlTransport for InProcessControlTransport {
                 availability_zone: request.availability_zone,
                 role: request.role,
                 host_zram: request.host_zram,
+                mesh_advertise_addr: request.mesh_advertise_addr,
             })
             .await
             .map_err(|error| error.to_string())?;
@@ -136,6 +137,7 @@ impl ControlTransport for InProcessControlTransport {
             data_rpcs: out.data_rpcs,
             artifact_prewarms: out.artifact_prewarms,
             cache_nodes: out.cache_nodes,
+            private_networks: out.private_networks,
         })
     }
 
@@ -414,6 +416,8 @@ impl LiveTestNode {
             drain_strategy: None,
             drain_handoff_timeout: None,
             peer_advertise_addr: Some(peer_advertise_addr),
+            mesh_advertise_addr: None,
+            private_mesh: None,
             peer_hints: Some(peer_hints),
             metrics: None,
             isolation_classes: Vec::new(),

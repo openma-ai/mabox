@@ -39,6 +39,7 @@ pub mod k8s_rollout;
 pub mod live_relay;
 mod lsm_store;
 pub mod migrations;
+pub mod networks;
 mod normalized_ops;
 mod normalized_postgres;
 pub mod observability;
@@ -104,6 +105,17 @@ pub use migrations::{
     MIN_SUPPORTED_SCHEMA_VERSION, MigrationPhase, MigrationStatusReport, SchemaMigration,
     apply_postgres_migrations, apply_sqlite_migrations, check_postgres_migrations,
     check_sqlite_migrations, migration_catalog, validate_migration_catalog,
+};
+pub use networks::{
+    ClonePrivateNetworkRequest, CreatePrivateNetworkRequest, MAX_PRIVATE_NETWORK_L4_RULES,
+    NodePrivateNetworkSync, PRIVATE_MESH_DNS_SUFFIX, PrivateMeshProtocol, PrivateNetworkEndpoint,
+    PrivateNetworkEndpointKind, PrivateNetworkEndpointState, PrivateNetworkL4Rule,
+    PrivateNetworkPolicyMode, PrivateNetworkRecord, PrivateNetworkRuleAction,
+    allocate_ipv4_mesh_cidr, allocate_ipv6_ula_prefix, apply_clone_private_network,
+    apply_create_private_network, build_node_private_network_syncs,
+    build_private_network_endpoints, derive_endpoint_ips, ensure_private_network_deletable,
+    normalize_ipv4_mesh_cidr, normalize_ipv6_ula_prefix, sanitize_dns_label,
+    validate_private_dns_label, validate_private_l4_rule, validate_private_network_id,
 };
 pub use normalized_postgres::{NormalizedPostgresStore, PersistedEdge};
 pub use prewarm::{
@@ -2291,6 +2303,14 @@ const fn is_default_network_mode(mode: &NetworkMode) -> bool {
     matches!(mode, NetworkMode::Airgapped)
 }
 
+const fn default_network_ingress() -> NetworkAction {
+    NetworkAction::Deny
+}
+
+const fn default_network_egress() -> NetworkAction {
+    NetworkAction::Allow
+}
+
 /// Durable host-side upstream proxy chaining intent stored inside [`NetworkPolicy`].
 ///
 /// Credentials (`username_secret_ref`, `password_secret_ref`,
@@ -2709,12 +2729,25 @@ pub fn validate_network_policy(network: &NetworkPolicy) -> Result<(), ControlErr
     if let Some(upstream) = &network.upstream_proxy {
         validate_upstream_proxy_policy(upstream)?;
     }
+    if let Some(net_id) = &network.private_network_id {
+        validate_private_network_id(net_id)?;
+    }
+    if let Some(dns_name) = &network.private_dns_name {
+        validate_private_dns_label(dns_name)?;
+        if network.private_network_id.is_none() {
+            return Err(ControlError::InvalidSpec(
+                "network.private_dns_name requires network.private_network_id to be set".into(),
+            ));
+        }
+    }
     Ok(())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct NetworkPolicy {
+    #[serde(default = "default_network_ingress")]
     pub default_ingress: NetworkAction,
+    #[serde(default = "default_network_egress")]
     pub default_egress: NetworkAction,
     #[serde(default)]
     pub rules: Vec<NetworkRule>,
@@ -2726,6 +2759,15 @@ pub struct NetworkPolicy {
     pub allow_private_ips: bool,
     #[serde(default, skip_serializing_if = "is_default_network_mode")]
     pub mode: NetworkMode,
+    /// Optional tenant-scoped East-West private mesh network ID (`#87`).
+    /// When `None` (default), the sandbox remains completely detached from all
+    /// private mesh networks (fail-closed air-gapped posture).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_network_id: Option<String>,
+    /// Optional internal DNS label within `private_network_id` (defaults to the
+    /// sandbox's DNS-safe name, e.g. `db` -> `db.<network>.internal` & `db.internal`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_dns_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_proxy: Option<UpstreamProxyPolicy>,
 }
@@ -2737,6 +2779,12 @@ impl NetworkPolicy {
     #[must_use]
     pub fn uses_tap_networking(&self) -> bool {
         self.mode == NetworkMode::Tap || !self.rules.is_empty()
+    }
+
+    /// Returns `true` when this sandbox opts into a tenant-scoped private mesh network.
+    #[must_use]
+    pub const fn has_private_network(&self) -> bool {
+        self.private_network_id.is_some()
     }
 }
 
@@ -2750,6 +2798,8 @@ impl Default for NetworkPolicy {
             blocked_hosts: Vec::new(),
             allow_private_ips: false,
             mode: NetworkMode::Airgapped,
+            private_network_id: None,
+            private_dns_name: None,
             upstream_proxy: None,
         }
     }
@@ -4365,6 +4415,7 @@ pub trait ControlStore {
     /// # Errors
     ///
     /// Returns a control or store error when the fast path fails.
+    #[allow(clippy::too_many_lines)]
     fn try_create_with_policy(
         &mut self,
         _request: &CreateRequest,
@@ -5093,6 +5144,7 @@ impl ControlStore for MemoryStore {
         Ok(Some(event))
     }
 
+    #[allow(clippy::too_many_lines)]
     fn try_create_with_policy(
         &mut self,
         request: &CreateRequest,
@@ -5145,6 +5197,18 @@ impl ControlStore for MemoryStore {
         let sandbox_name = request.key.sandbox.as_str();
         if self.indexes.sandbox_by_id.contains_key(sandbox_name) {
             return Err(ControlError::AlreadyExists(request.key.clone()));
+        }
+        if let Some(net_id) = policy.network.private_network_id.as_deref()
+            && !self
+                .state
+                .private_networks
+                .iter()
+                .any(|n| n.tenant == request.key.tenant && n.network_id == net_id)
+        {
+            return Err(ControlError::PrivateNetworkNotFound {
+                tenant: request.key.tenant.clone(),
+                network_id: net_id.to_owned(),
+            });
         }
 
         let sandbox = PersistedSandbox::new(
@@ -5253,6 +5317,7 @@ impl ControlStore for MemoryStore {
             normalize_cached_artifacts(metrics.cached_artifacts)
         };
         let peer_advertise_addr = normalize_peer_advertise_addr(metrics.peer_advertise_addr);
+        let mesh_advertise_addr = normalize_mesh_advertise_addr(metrics.mesh_advertise_addr);
         let availability_zone = normalize_availability_zone(metrics.availability_zone);
         if let Some(&index) = self.indexes.node_by_id.get(&node.0) {
             let existing = &mut self.state.nodes[index];
@@ -5273,6 +5338,9 @@ impl ControlStore for MemoryStore {
             existing.cached_artifacts = cached_artifacts;
             if let Some(addr) = peer_advertise_addr {
                 existing.peer_advertise_addr = Some(addr);
+            }
+            if let Some(addr) = mesh_advertise_addr {
+                existing.mesh_advertise_addr = Some(addr);
             }
             if !metrics.release_id.is_empty() {
                 existing.release_id = metrics.release_id;
@@ -5317,6 +5385,7 @@ impl ControlStore for MemoryStore {
                 active_ingress_sandboxes: metrics.active_ingress_sandboxes,
                 cached_artifacts,
                 peer_advertise_addr,
+                mesh_advertise_addr,
                 release_id: metrics.release_id,
                 agent_version: metrics.agent_version,
                 supported_compat_classes: metrics.supported_compat_classes,
@@ -5504,6 +5573,8 @@ pub struct ControlState {
     pub service_replicas: Vec<ServiceReplica>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exchanges: Vec<ExchangeRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub private_networks: Vec<PrivateNetworkRecord>,
     next_sequence: u64,
 }
 
@@ -5716,6 +5787,26 @@ pub fn normalize_peer_advertise_addr(raw: Option<String>) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
+/// Validates and normalizes an advertised worker encrypted East-West mesh
+/// socket address (`host:port` or `[ipv6]:port`, rejecting control characters
+/// or URL schemes).
+#[must_use]
+pub fn normalize_mesh_advertise_addr(raw: Option<String>) -> Option<String> {
+    let raw = raw?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || !trimmed.contains(':')
+        || trimmed.contains("://")
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 /// Computes a deterministic 64-bit Rendezvous (HRW — Highest Random Weight)
 /// affinity score for `(artifact_key, node_id)`.
 ///
@@ -5907,6 +5998,10 @@ pub struct NodeHeartbeatMetrics {
     /// worker's read-only Peer CAS server, used to populate `peer_hints` for sibling nodes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_advertise_addr: Option<String>,
+    /// Reachable encrypted East-West private mesh listener address (`host:port`)
+    /// advertised by this worker node (`#87`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_advertise_addr: Option<String>,
     /// Immutable release identifier currently running on this worker (ADR-012).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub release_id: String,
@@ -5972,6 +6067,7 @@ impl Default for NodeHeartbeatMetrics {
             recent_activity_sandboxes: Vec::new(),
             cached_artifacts: Vec::new(),
             peer_advertise_addr: None,
+            mesh_advertise_addr: None,
             release_id: String::new(),
             agent_version: String::new(),
             supported_compat_classes: Vec::new(),
@@ -6019,6 +6115,8 @@ pub struct PersistedNode {
     pub cached_artifacts: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_advertise_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_advertise_addr: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub release_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -6185,6 +6283,8 @@ pub struct NodeCapacityView {
     /// Intra-cluster peer artifact server base URL advertised by this node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_advertise_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_advertise_addr: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub release_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -6570,6 +6670,7 @@ impl ControlState {
                         && node.lifecycle_state.is_schedulable(),
                     cached_artifacts: node.cached_artifacts.clone(),
                     peer_advertise_addr: node.peer_advertise_addr.clone(),
+                    mesh_advertise_addr: node.mesh_advertise_addr.clone(),
                     release_id: node.release_id.clone(),
                     agent_version: node.agent_version.clone(),
                     supported_compat_classes: node.supported_compat_classes.clone(),
@@ -9950,6 +10051,10 @@ pub enum ControlError {
         tenant: String,
         exchange_id: String,
     },
+    PrivateNetworkNotFound {
+        tenant: String,
+        network_id: String,
+    },
     NodeNotFound(NodeId),
     IdempotencyConflict,
     RevisionConflict {
@@ -9983,6 +10088,10 @@ impl fmt::Display for ControlError {
                 tenant,
                 exchange_id,
             } => write!(formatter, "exchange {tenant}/{exchange_id} was not found"),
+            Self::PrivateNetworkNotFound { tenant, network_id } => write!(
+                formatter,
+                "private network {tenant}/{network_id} was not found"
+            ),
             Self::NodeNotFound(node) => write!(formatter, "node {node} was not found"),
             Self::IdempotencyConflict => {
                 formatter.write_str("idempotency key was reused with different input")
@@ -10249,6 +10358,7 @@ impl<S: ControlStore> ControlPlane<S> {
     ///
     /// Returns an error for invalid specifications, policies, duplicate
     /// identities, idempotency conflicts, or store failures.
+    #[allow(clippy::too_many_lines)]
     pub fn create_with_policy(
         &mut self,
         request: CreateRequest,
@@ -10319,6 +10429,17 @@ impl<S: ControlStore> ControlPlane<S> {
                 .any(|sandbox| sandbox.sandbox == request.key.sandbox.as_str())
             {
                 return Err(ControlError::AlreadyExists(request.key.clone()));
+            }
+            if let Some(net_id) = policy.network.private_network_id.as_deref()
+                && !state
+                    .private_networks
+                    .iter()
+                    .any(|n| n.tenant == request.key.tenant && n.network_id == net_id)
+            {
+                return Err(ControlError::PrivateNetworkNotFound {
+                    tenant: request.key.tenant.clone(),
+                    network_id: net_id.to_owned(),
+                });
             }
             let sandbox =
                 PersistedSandbox::new(&request.key, &request.spec, request.now_unix_ms, policy);
@@ -10420,6 +10541,7 @@ impl<S: ControlStore> ControlPlane<S> {
             normalize_cached_artifacts(metrics.cached_artifacts)
         };
         let peer_advertise_addr = normalize_peer_advertise_addr(metrics.peer_advertise_addr);
+        let mesh_advertise_addr = normalize_mesh_advertise_addr(metrics.mesh_advertise_addr);
         let availability_zone = normalize_availability_zone(metrics.availability_zone);
         self.mutate(|state| {
             if let Some(existing) = state.nodes.iter_mut().find(|entry| entry.id == node.0) {
@@ -10442,6 +10564,9 @@ impl<S: ControlStore> ControlPlane<S> {
                 existing.cached_artifacts.clone_from(&cached_artifacts);
                 if let Some(addr) = &peer_advertise_addr {
                     existing.peer_advertise_addr = Some(addr.clone());
+                }
+                if let Some(addr) = &mesh_advertise_addr {
+                    existing.mesh_advertise_addr = Some(addr.clone());
                 }
                 if !metrics.release_id.is_empty() {
                     existing.release_id.clone_from(&metrics.release_id);
@@ -10493,6 +10618,7 @@ impl<S: ControlStore> ControlPlane<S> {
                     active_ingress_sandboxes: metrics.active_ingress_sandboxes.clone(),
                     cached_artifacts: cached_artifacts.clone(),
                     peer_advertise_addr: peer_advertise_addr.clone(),
+                    mesh_advertise_addr: mesh_advertise_addr.clone(),
                     release_id: metrics.release_id.clone(),
                     agent_version: metrics.agent_version.clone(),
                     supported_compat_classes: metrics.supported_compat_classes.clone(),
@@ -12536,6 +12662,17 @@ impl<S: ControlStore> ControlPlane<S> {
                 &mut child_record.policy,
                 snapshot_kind,
             )?;
+            if let Some(net_id) = child_record.policy.network.private_network_id.as_deref()
+                && !state
+                    .private_networks
+                    .iter()
+                    .any(|n| n.tenant == child.tenant && n.network_id == net_id)
+            {
+                return Err(ControlError::PrivateNetworkNotFound {
+                    tenant: child.tenant.clone(),
+                    network_id: net_id.to_owned(),
+                });
+            }
             child_record.lease = LeaseRecord::from_spec(&child_record.spec.to_spec()?, now_unix_ms);
             child_record.last_activity_unix_ms = now_unix_ms;
             let public_sandbox = child_record.to_public()?;
@@ -14289,6 +14426,183 @@ impl<S: ControlStore> ControlPlane<S> {
             Ok(())
         })?;
         Ok(removed)
+    }
+
+    /// Creates (or idempotently replays) a tenant-scoped East-West `PrivateNetwork`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] on invalid spec, overlapping CIDR, idempotency
+    /// conflict, or store failure.
+    pub fn create_private_network(
+        &mut self,
+        request: &CreatePrivateNetworkRequest,
+    ) -> Result<PrivateNetworkRecord, ControlError> {
+        let mut out: Option<PrivateNetworkRecord> = None;
+        self.mutate(|state| {
+            let (record, created_new) =
+                apply_create_private_network(&state.private_networks, request)?;
+            if created_new {
+                state.private_networks.push(record.clone());
+            }
+            out = Some(record);
+            Ok(())
+        })?;
+        out.ok_or_else(|| {
+            ControlError::InvalidNodeState("private network creation returned empty record".into())
+        })
+    }
+
+    /// Looks up one `PrivateNetwork` by `(tenant, network_id)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if state cannot be loaded.
+    pub fn get_private_network(
+        &self,
+        tenant: &str,
+        network_id: &str,
+    ) -> Result<Option<PrivateNetworkRecord>, ControlError> {
+        let state = self.state()?;
+        Ok(state
+            .private_networks
+            .into_iter()
+            .find(|n| n.tenant == tenant && n.network_id == network_id))
+    }
+
+    /// Lists `PrivateNetwork`s, optionally filtered by `tenant`, newest updated first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if state cannot be loaded.
+    pub fn list_private_networks(
+        &self,
+        tenant: Option<&str>,
+    ) -> Result<Vec<PrivateNetworkRecord>, ControlError> {
+        let mut out: Vec<PrivateNetworkRecord> = self
+            .state()?
+            .private_networks
+            .into_iter()
+            .filter(|n| tenant.is_none_or(|t| n.tenant == t))
+            .collect();
+        out.sort_by(|a, b| {
+            b.updated_at_unix_ms
+                .cmp(&a.updated_at_unix_ms)
+                .then_with(|| a.network_id.cmp(&b.network_id))
+        });
+        Ok(out)
+    }
+
+    /// Deletes a tenant-scoped `PrivateNetwork` when no active sandboxes or
+    /// services remain attached.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidSpec`] when live members are attached or
+    /// store commit fails.
+    pub fn delete_private_network(
+        &mut self,
+        tenant: &str,
+        network_id: &str,
+    ) -> Result<Option<PrivateNetworkRecord>, ControlError> {
+        let mut removed: Option<PrivateNetworkRecord> = None;
+        self.mutate(|state| {
+            let Some(pos) = state
+                .private_networks
+                .iter()
+                .position(|n| n.tenant == tenant && n.network_id == network_id)
+            else {
+                return Ok(());
+            };
+            ensure_private_network_deletable(
+                tenant,
+                network_id,
+                &state.sandboxes,
+                &state.services,
+            )?;
+            removed = Some(state.private_networks.remove(pos));
+            Ok(())
+        })?;
+        Ok(removed)
+    }
+
+    /// Clones a tenant-scoped `PrivateNetwork` into a fresh isolated
+    /// `target_network_id` (PR preview environment semantics).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::PrivateNetworkNotFound`], [`ControlError::InvalidSpec`],
+    /// or [`ControlError::IdempotencyConflict`].
+    pub fn clone_private_network(
+        &mut self,
+        request: &ClonePrivateNetworkRequest,
+    ) -> Result<PrivateNetworkRecord, ControlError> {
+        let mut out: Option<PrivateNetworkRecord> = None;
+        self.mutate(|state| {
+            let (record, created_new) =
+                apply_clone_private_network(&state.private_networks, request)?;
+            if created_new {
+                state.private_networks.push(record.clone());
+            }
+            out = Some(record);
+            Ok(())
+        })?;
+        out.ok_or_else(|| {
+            ControlError::InvalidNodeState("private network clone returned empty record".into())
+        })
+    }
+
+    /// Lists live internal DNS and private IP endpoint bindings for `(tenant, network_id)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::PrivateNetworkNotFound`] when the network does not exist.
+    pub fn list_private_network_endpoints(
+        &self,
+        tenant: &str,
+        network_id: &str,
+    ) -> Result<Vec<PrivateNetworkEndpoint>, ControlError> {
+        let state = self.state()?;
+        let Some(network) = state
+            .private_networks
+            .iter()
+            .find(|n| n.tenant == tenant && n.network_id == network_id)
+        else {
+            return Err(ControlError::PrivateNetworkNotFound {
+                tenant: tenant.to_owned(),
+                network_id: network_id.to_owned(),
+            });
+        };
+        Ok(build_private_network_endpoints(
+            network,
+            &state.sandboxes,
+            &state.services,
+            &state.service_revisions,
+            &state.service_replicas,
+            &state.nodes,
+        ))
+    }
+
+    /// Returns scoped [`NodePrivateNetworkSync`] snapshots strictly for
+    /// networks active on `node_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] if state cannot be loaded.
+    pub fn node_private_network_syncs(
+        &self,
+        node_id: &str,
+    ) -> Result<Vec<NodePrivateNetworkSync>, ControlError> {
+        let state = self.state()?;
+        Ok(build_node_private_network_syncs(
+            node_id,
+            &state.private_networks,
+            &state.sandboxes,
+            &state.services,
+            &state.service_revisions,
+            &state.service_replicas,
+            &state.nodes,
+        ))
     }
 
     /// Returns healthy same-pool, same-AZ Tier-2 `CacheOnly` nodes for worker

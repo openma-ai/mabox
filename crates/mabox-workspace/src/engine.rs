@@ -23,8 +23,8 @@ use crate::git::{
     create_sparse_disk_image, discover_repo_root, export_commit_delta,
     export_host_working_tree_delta, export_incremental_bundle, fetch_remote_ref,
     freeze_cow_directory, freeze_cow_directory_with_excludes, has_ext4_superblock,
-    host_working_tree_is_dirty, publish_patch_to_host_branch, publish_patch_to_host_working_tree,
-    remove_dir_fast, resolve_commit, supports_file_reflink,
+    host_working_tree_is_dirty, normalize_frozen_git_for_guest, publish_patch_to_host_branch,
+    publish_patch_to_host_working_tree, remove_dir_fast, resolve_commit, supports_file_reflink,
 };
 use crate::patch::{PatchSummary, validate_patch};
 use crate::registry::{
@@ -835,11 +835,13 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                     &effective_hide,
                     &effective_exclude,
                 )?;
+                let normalized_bare = normalize_frozen_git_for_guest(&frozen_lowerdir)?;
 
                 // When branching from an explicit Git ref (e.g. `origin/main` or `HEAD`),
-                // reset ONLY tracked files inside the private frozen CoW directory while
-                // preserving warm ignored dependencies (`node_modules`, `target/`, etc.).
-                if base_spec != "working-tree" {
+                // or when the host repo was bare (no checked-out files yet), reset ONLY
+                // tracked files inside the private frozen CoW directory while preserving
+                // warm ignored dependencies (`node_modules`, `target/`, etc.).
+                if base_spec != "working-tree" || normalized_bare {
                     reset_frozen_dir_to_commit(&frozen_lowerdir, &base_commit)?;
                 }
 
@@ -2374,6 +2376,7 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             hide_paths,
             &effective_exclude,
         )?;
+        let _ = normalize_frozen_git_for_guest(&clean_src)?;
         create_sparse_disk_image(&staging_disk, DEFAULT_BASE_DISK_BYTES)?;
 
         let has_warmup = config.runtime.base_warmup_cmd.is_some();
@@ -2459,6 +2462,7 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             "cd /mnt/base_out; ",
             "git config --global --add safe.directory '*' 2>/dev/null || true; ",
             "if [ -d .git ]; then ",
+            "  git -c safe.directory='*' config --bool core.bare false 2>/dev/null || true; ",
             "  git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.fsync=none reset --hard --quiet \"$MABOX_BASE_COMMIT\"; ",
             "  git -c safe.directory='*' -c core.hooksPath=/dev/null clean -fd --quiet; ",
             "  git -c safe.directory='*' config core.untrackedCache true; ",
@@ -2858,7 +2862,8 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                     &record.hide_paths,
                     &effective_exclude,
                 )?;
-                if record.base_spec != "working-tree" {
+                let normalized_bare = normalize_frozen_git_for_guest(&frozen_lowerdir)?;
+                if record.base_spec != "working-tree" || normalized_bare {
                     reset_frozen_dir_to_commit(&frozen_lowerdir, &record.base_commit)?;
                 }
                 newly_created_lowerdir = Some(frozen_lowerdir.clone());

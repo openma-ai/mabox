@@ -3813,6 +3813,16 @@ impl FirecrackerRuntime {
             .map(ProxyServerHandle::stats)
     }
 
+    /// Returns deduplicated, sorted lowercase egress hostnames observed by the
+    /// sandbox's host-side `mabox-proxy` instance, when active.
+    #[must_use]
+    pub fn observed_egress_hosts(&self, id: &SandboxId) -> Vec<String> {
+        self.sandboxes
+            .get(id)
+            .and_then(|record| record.egress_proxy.as_ref())
+            .map_or_else(Vec::new, ProxyServerHandle::observed_egress_hosts)
+    }
+
     /// Returns the ephemeral PEM-encoded Root CA certificate for the sandbox's
     /// built-in `mabox-proxy` TLS MITM server, when active.
     #[must_use]
@@ -9953,7 +9963,7 @@ where
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PreparedLoopbackExec {
     /// Operation was already completed previously; return the cached result.
-    Replayed(NodeExecResult),
+    Replayed(Box<NodeExecResult>),
     /// Fencing and sandbox state validated; caller may execute `guest_request`
     /// concurrently without holding the node lock, then call
     /// [`LoopbackNode::record_exec_result`].
@@ -10183,6 +10193,7 @@ where
             observed: SandboxStateWire::from(status.state),
             checkpoint,
             error: None,
+            attestation: None,
         };
         insert_bounded(
             &mut self.completed,
@@ -10208,7 +10219,7 @@ where
         request: &NodeExecRequest,
     ) -> Result<PreparedLoopbackExec, LoopbackError<R::Error>> {
         if let Some(result) = self.completed_execs.get(&request.operation_id) {
-            return Ok(PreparedLoopbackExec::Replayed(result.clone()));
+            return Ok(PreparedLoopbackExec::Replayed(Box::new(result.clone())));
         }
         let id = SandboxId::new(request.sandbox.clone())
             .map_err(|error| LoopbackError::InvalidSandboxId(error.to_string()))?;
@@ -10284,6 +10295,7 @@ where
             stderr: output.stderr,
             exit_code: output.exit_code,
             error: None,
+            attestation: None,
         };
         insert_bounded(
             &mut self.completed_execs,

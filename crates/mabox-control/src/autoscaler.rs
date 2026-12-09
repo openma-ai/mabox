@@ -4934,6 +4934,7 @@ mod tests {
                         observed: SandboxStateWire::Running,
                         checkpoint: None,
                         error: None,
+                        attestation: None,
                     },
                     1_500 + idx,
                 )
@@ -5065,6 +5066,7 @@ mod tests {
                         observed: SandboxStateWire::Running,
                         checkpoint: None,
                         error: None,
+                        attestation: None,
                     },
                     1_500,
                 )
@@ -5305,6 +5307,7 @@ mod tests {
                         observed: SandboxStateWire::Running,
                         checkpoint: None,
                         error: None,
+                        attestation: None,
                     },
                     1_500 + idx,
                 )
@@ -6096,6 +6099,7 @@ mod tests {
                         fence_token: cmd.fence_token,
                         checkpoint: None,
                         error: None,
+                        attestation: None,
                     },
                     22_500,
                 )
@@ -6189,6 +6193,7 @@ mod tests {
                     fence_token: cmd2.fence_token,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
                 242_000,
             )
@@ -6294,6 +6299,7 @@ mod tests {
                             observed: SandboxStateWire::Running,
                             checkpoint: None,
                             error: None,
+                            attestation: None,
                         },
                         1_010,
                     )
@@ -6496,6 +6502,7 @@ mod tests {
                         observed: SandboxStateWire::Running,
                         checkpoint: None,
                         error: None,
+                        attestation: None,
                     },
                     1_200,
                 )

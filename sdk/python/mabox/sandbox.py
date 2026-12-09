@@ -518,6 +518,11 @@ class MaboxClient(_BaseClientConfig):
             "POST", f"/v1/sandboxes/{quote(sandbox_id, safe='')}/agent-token", payload
         )
 
+    def get_attestation_public_keys(self, *, node_id: Optional[str] = None) -> Dict[str, Any]:
+        """Fetches active and rotated Ed25519 attestation public keys (`GET /v1/attestations/public-keys`)."""
+        qs = f"?node_id={quote(node_id, safe='')}" if node_id else ""
+        return self.request("GET", f"/v1/attestations/public-keys{qs}")
+
     def list_checkpoints(
         self, *, tenant: Optional[str] = None, sandbox: Optional[str] = None
     ) -> List[Dict[str, Any]]:
@@ -866,6 +871,7 @@ class _SyncControlExecDriver:
                 stdout=bytes(r.get("stdout", [])),
                 stderr=bytes(r.get("stderr", [])),
                 exit_code=int(r.get("exit_code", 0)),
+                attestation=r.get("attestation"),
             )
         if phase == "Failed":
             raise MaboxError(str(res.get("error") or f"exec operation {op_id} failed"))
@@ -894,6 +900,7 @@ class _SyncControlExecDriver:
                     stdout=bytes(r.get("stdout", [])),
                     stderr=bytes(r.get("stderr", [])),
                     exit_code=int(r.get("exit_code", 0)),
+                    attestation=r.get("attestation"),
                 )
             if phase == "Failed":
                 err = res.get("operation", {}).get("error") or res.get("error")
@@ -1329,6 +1336,11 @@ class Sandbox:
         cp = self.pause(checkpoint_id, timeout_ms=timeout_ms)
         self.resume(timeout_ms=timeout_ms)
         return cp
+
+    def get_attestation_public_keys(self, *, node_id: Optional[str] = None) -> Dict[str, Any]:
+        """Fetches active and rotated Ed25519 attestation public keys (`GET /v1/attestations/public-keys`)."""
+        qs = f"?node_id={quote(node_id, safe='')}" if node_id else ""
+        return self.request("GET", f"/v1/attestations/public-keys{qs}")
 
     def list_checkpoints(self) -> List[Dict[str, Any]]:
         return self.client.list_checkpoints(tenant=self.tenant, sandbox=self.id)
@@ -1887,6 +1899,13 @@ class AsyncMaboxClient(_BaseClientConfig):
             "POST", f"/v1/sandboxes/{quote(sandbox_id, safe='')}/agent-token", payload
         )
 
+    async def get_attestation_public_keys(
+        self, *, node_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Fetches active and rotated Ed25519 attestation public keys (`GET /v1/attestations/public-keys`)."""
+        qs = f"?node_id={quote(node_id, safe='')}" if node_id else ""
+        return await self.request("GET", f"/v1/attestations/public-keys{qs}")
+
     async def list_checkpoints(
         self, *, tenant: Optional[str] = None, sandbox: Optional[str] = None
     ) -> List[Dict[str, Any]]:
@@ -2236,6 +2255,7 @@ class _AsyncControlExecDriver:
                 stdout=bytes(r.get("stdout", [])),
                 stderr=bytes(r.get("stderr", [])),
                 exit_code=int(r.get("exit_code", 0)),
+                attestation=r.get("attestation"),
             )
         if phase == "Failed":
             raise MaboxError(str(res.get("error") or f"exec operation {op_id} failed"))
@@ -2264,6 +2284,7 @@ class _AsyncControlExecDriver:
                     stdout=bytes(r.get("stdout", [])),
                     stderr=bytes(r.get("stderr", [])),
                     exit_code=int(r.get("exit_code", 0)),
+                    attestation=r.get("attestation"),
                 )
             if phase == "Failed":
                 err = res.get("operation", {}).get("error") or res.get("error")
@@ -2707,6 +2728,13 @@ class AsyncSandbox:
         cp = await self.pause(checkpoint_id, timeout_ms=timeout_ms)
         await self.resume(timeout_ms=timeout_ms)
         return cp
+
+    async def get_attestation_public_keys(
+        self, *, node_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Fetches active and rotated Ed25519 attestation public keys (`GET /v1/attestations/public-keys`)."""
+        qs = f"?node_id={quote(node_id, safe='')}" if node_id else ""
+        return await self.request("GET", f"/v1/attestations/public-keys{qs}")
 
     async def list_checkpoints(self) -> List[Dict[str, Any]]:
         return await self.client.list_checkpoints(tenant=self.tenant, sandbox=self.id)

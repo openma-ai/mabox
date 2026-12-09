@@ -2196,6 +2196,7 @@ dependencies = [
  "papaya",
  "postgres",
  "postgres-openssl",
+ "ring",
  "rmp-serde",
  "rusqlite",
  "rustls",

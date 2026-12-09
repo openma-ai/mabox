@@ -23,13 +23,15 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mabox_control::{
+    ATTESTATION_SCHEMA_VERSION, AttestationKind, AttestationPublicKey, AttestationSigner,
     CheckpointDeleteEvent, CheckpointDurabilityEvent, CheckpointRef as ControlCheckpointRef,
     CheckpointRemoteState, DataRpcResultPayload, EmergencyCheckpointReport, ExecSignalEvent,
-    MountKind, NodeApplyRequest, NodeCheckpointDeleteDispatch, NodeCommand, NodeCommandKind,
-    NodeDataRpcDispatch, NodeDispatch, NodeEvent, NodeExecDispatch, NodeExecRequest,
-    NodeExecResult, NodeExecSignalDispatch, NodeTemplateBuildDispatch, OutputStream,
-    ProfileCatalog, ReattachedSandbox, SandboxDataRpcKind, SandboxStateWire, TemplateBuildEvent,
-    TemplateStatus, normalize_pool_id,
+    ExecutionAttestationPayload, MountKind, NodeApplyRequest, NodeCheckpointDeleteDispatch,
+    NodeCommand, NodeCommandKind, NodeDataRpcDispatch, NodeDispatch, NodeEvent, NodeExecDispatch,
+    NodeExecRequest, NodeExecResult, NodeExecSignalDispatch, NodeTemplateBuildDispatch,
+    OutputStream, ProfileCatalog, ReattachedSandbox, SandboxDataRpcKind, SandboxStateWire,
+    TemplateBuildEvent, TemplateStatus, compute_command_digest, normalize_egress_hosts,
+    normalize_pool_id,
 };
 use mabox_core::fsm::FenceStamp;
 use mabox_core::fsm::node::{
@@ -131,6 +133,7 @@ pub struct WorkerPollRequest {
     pub cuda_checkpoint_available: bool,
     pub trusted_tenant_scope: Option<String>,
     pub host_zram: Option<HostZramStatus>,
+    pub attestation_public_key: Option<AttestationPublicKey>,
 }
 
 /// Typed poll response returned by a [`ControlTransport`].
@@ -467,6 +470,19 @@ pub struct ShardedWorkerConfig {
     /// Optional outbound Peer CAS client config (auth token / mTLS) for VFS
     /// same-AZ peer chunk read-through.
     pub peer_client_config: Option<mabox_storage::PeerClientConfig>,
+    /// Optional host-only Ed25519 [`AttestationSigner`]. When `None`, the worker
+    /// loads `MABOX_ATTESTATION_SIGNING_KEY_FILE` (if set) or generates an
+    /// ephemeral per-node Ed25519 keypair in host memory on startup.
+    pub attestation_signer: Option<Arc<AttestationSigner>>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SandboxAttestationMeta {
+    tenant: String,
+    isolation_class: String,
+    template_digest: Option<String>,
+    harness_digest: Option<String>,
+    input_checkpoint_id: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -831,6 +847,8 @@ struct WorkerShared<T> {
     dormant_handler: Option<Arc<DormantFsHandler>>,
     vfs_manager: Option<Arc<SandboxVfsManager>>,
     private_mesh: Option<Arc<crate::NodePrivateMeshManager>>,
+    attestation_signer: Option<Arc<AttestationSigner>>,
+    sandbox_attestation_meta: Arc<StdMutex<HashMap<String, SandboxAttestationMeta>>>,
 }
 
 impl<T: Clone> Clone for WorkerShared<T> {
@@ -866,6 +884,8 @@ impl<T: Clone> Clone for WorkerShared<T> {
             dormant_handler: self.dormant_handler.clone(),
             vfs_manager: self.vfs_manager.clone(),
             private_mesh: self.private_mesh.clone(),
+            attestation_signer: self.attestation_signer.clone(),
+            sandbox_attestation_meta: Arc::clone(&self.sandbox_attestation_meta),
         }
     }
 }
@@ -1086,6 +1106,31 @@ pub async fn run_sharded_worker<T: ControlTransport>(
     )
     .await;
 
+    let attestation_signer = if let Some(signer) = config.attestation_signer.clone() {
+        Some(signer)
+    } else {
+        match AttestationSigner::from_env_or_ephemeral(&config.node_id, unix_now_ms()) {
+            Ok(signer) => {
+                tracing::info!(
+                    component = config.log_prefix,
+                    node_id = %config.node_id,
+                    key_id = %signer.key_id(),
+                    "initialized host Ed25519 execution attestation signer"
+                );
+                Some(Arc::new(signer))
+            }
+            Err(error) => {
+                tracing::error!(
+                    component = config.log_prefix,
+                    node_id = %config.node_id,
+                    error = %error,
+                    "failed to initialize host execution attestation signer; signing disabled"
+                );
+                None
+            }
+        }
+    };
+
     let shared = WorkerShared {
         node_id: config.node_id.clone(),
         transport: transport.clone(),
@@ -1117,6 +1162,8 @@ pub async fn run_sharded_worker<T: ControlTransport>(
         dormant_handler: config.dormant_handler.clone(),
         vfs_manager,
         private_mesh: config.private_mesh.clone(),
+        attestation_signer,
+        sandbox_attestation_meta: Arc::new(StdMutex::new(HashMap::new())),
     };
 
     let node_pool = normalize_pool_id(&config.pool).to_owned();
@@ -1518,6 +1565,10 @@ pub async fn run_sharded_worker<T: ControlTransport>(
             cuda_checkpoint_available: config.cuda_checkpoint_available,
             trusted_tenant_scope: config.trusted_tenant_scope.clone(),
             host_zram: latest_host_zram.clone(),
+            attestation_public_key: shared
+                .attestation_signer
+                .as_ref()
+                .map(|signer| signer.public_key()),
         };
 
         let poll_result = if let Some(notify) = &node_notify {
@@ -2544,119 +2595,210 @@ async fn execute_direct_exec_rpc<T: ControlTransport>(
     guest_request: crate::ExecRequest,
 ) {
     let exec_started = Instant::now();
+    let started_at_unix_ms = unix_now_ms();
+    let command_digest = compute_command_digest(
+        &guest_request.program,
+        &guest_request.args,
+        guest_request.cwd.as_deref(),
+    );
     let shard = Arc::clone(&ctx.shards[worker_shard_index(&sandbox_name, ctx.shards.len())]);
     let permit = ctx.exec_sem.clone().acquire_owned().await.ok();
 
-    let result = match SandboxId::new(sandbox_name.clone()) {
-        Err(error) => DataRpcResultPayload::Error {
-            status: 400,
-            message: error.to_string(),
-        },
-        Ok(sandbox_id) => {
-            let mut owned_guard = shard.clone().lock_owned().await;
-            if owned_guard.agent().sandbox_state(&sandbox_id) == Some(SandboxState::Running) {
-                match owned_guard
-                    .agent_mut()
-                    .runtime_mut()
-                    .ensure_slot_resident(&sandbox_id)
-                    .and_then(|_| {
-                        owned_guard
-                            .agent()
-                            .runtime()
-                            .concurrent_exec_handle(&sandbox_id)
-                    }) {
-                    Ok(Some(handle)) => {
-                        drop(owned_guard);
-                        let (chunk_tx, chunk_rx) = mpsc::channel::<(OutputStream, Vec<u8>)>(64);
-                        let (done_tx, done_rx) = oneshot::channel::<()>();
-                        let fwd_transport = ctx.transport.clone();
-                        let fwd_op_id = operation_id.clone();
-                        let chunk_forwarder = tokio::spawn(forward_direct_exec_chunks(
-                            fwd_transport,
-                            fwd_op_id,
-                            chunk_rx,
-                            done_rx,
-                            DIRECT_EXEC_CHUNK_COALESCE_DELAY,
-                        ));
-                        let exec_op_id = operation_id.clone();
-                        let exec_res = tokio::task::spawn_blocking(move || {
-                            let mut on_chunk = |stream: OutputStream, bytes: &[u8]| {
-                                let _ = chunk_tx.blocking_send((stream, bytes.to_vec()));
-                            };
-                            let out = handle.exec_streaming(
-                                &guest_request,
-                                Some(&exec_op_id),
-                                &mut on_chunk,
-                            );
-                            let _ = done_tx.send(());
-                            out
-                        })
-                        .await;
-                        let _ = chunk_forwarder.await;
-                        match exec_res {
-                            Ok(Ok(output)) => DataRpcResultPayload::Exec {
-                                stdout: output.stdout,
-                                stderr: output.stderr,
-                                exit_code: Some(output.exit_code),
-                                error: None,
-                            },
-                            Ok(Err(error)) => DataRpcResultPayload::Exec {
-                                stdout: Vec::new(),
-                                stderr: Vec::new(),
-                                exit_code: None,
-                                error: Some(error.to_string()),
-                            },
-                            Err(error) => DataRpcResultPayload::Exec {
-                                stdout: Vec::new(),
-                                stderr: Vec::new(),
-                                exit_code: None,
-                                error: Some(format!("direct exec task panicked: {error}")),
-                            },
-                        }
-                    }
-                    Ok(None) => {
-                        let exec_res = tokio::task::spawn_blocking(move || {
-                            owned_guard
-                                .agent_mut()
-                                .runtime_mut()
-                                .exec(&sandbox_id, &guest_request)
-                        })
-                        .await;
-                        match exec_res {
-                            Ok(Ok(output)) => DataRpcResultPayload::Exec {
-                                stdout: output.stdout,
-                                stderr: output.stderr,
-                                exit_code: Some(output.exit_code),
-                                error: None,
-                            },
-                            Ok(Err(error)) => DataRpcResultPayload::Exec {
-                                stdout: Vec::new(),
-                                stderr: Vec::new(),
-                                exit_code: None,
-                                error: Some(error.to_string()),
-                            },
-                            Err(error) => DataRpcResultPayload::Exec {
-                                stdout: Vec::new(),
-                                stderr: Vec::new(),
-                                exit_code: None,
-                                error: Some(format!("direct exec task panicked: {error}")),
-                            },
-                        }
-                    }
-                    Err(error) => DataRpcResultPayload::Error {
-                        status: 404,
-                        message: error.to_string(),
-                    },
-                }
-            } else {
+    let (mut result, isolation_class, mut observed_egress_hosts) =
+        match SandboxId::new(sandbox_name.clone()) {
+            Err(error) => (
                 DataRpcResultPayload::Error {
-                    status: 404,
-                    message: format!("sandbox {sandbox_name} is not running on this worker"),
+                    status: 400,
+                    message: error.to_string(),
+                },
+                String::new(),
+                Vec::new(),
+            ),
+            Ok(sandbox_id) => {
+                let mut owned_guard = shard.clone().lock_owned().await;
+                let iso_class = owned_guard
+                    .agent()
+                    .runtime()
+                    .backend_kind()
+                    .isolation_class()
+                    .as_str()
+                    .to_owned();
+                let pre_hosts = owned_guard
+                    .agent()
+                    .runtime()
+                    .observed_egress_hosts(&sandbox_id);
+                if owned_guard.agent().sandbox_state(&sandbox_id) == Some(SandboxState::Running) {
+                    match owned_guard
+                        .agent_mut()
+                        .runtime_mut()
+                        .ensure_slot_resident(&sandbox_id)
+                        .and_then(|_| {
+                            owned_guard
+                                .agent()
+                                .runtime()
+                                .concurrent_exec_handle(&sandbox_id)
+                        }) {
+                        Ok(Some(handle)) => {
+                            drop(owned_guard);
+                            let (chunk_tx, chunk_rx) = mpsc::channel::<(OutputStream, Vec<u8>)>(64);
+                            let (done_tx, done_rx) = oneshot::channel::<()>();
+                            let fwd_transport = ctx.transport.clone();
+                            let fwd_op_id = operation_id.clone();
+                            let chunk_forwarder = tokio::spawn(forward_direct_exec_chunks(
+                                fwd_transport,
+                                fwd_op_id,
+                                chunk_rx,
+                                done_rx,
+                                DIRECT_EXEC_CHUNK_COALESCE_DELAY,
+                            ));
+                            let exec_op_id = operation_id.clone();
+                            let exec_res = tokio::task::spawn_blocking(move || {
+                                let mut on_chunk = |stream: OutputStream, bytes: &[u8]| {
+                                    let _ = chunk_tx.blocking_send((stream, bytes.to_vec()));
+                                };
+                                let out = handle.exec_streaming(
+                                    &guest_request,
+                                    Some(&exec_op_id),
+                                    &mut on_chunk,
+                                );
+                                let _ = done_tx.send(());
+                                out
+                            })
+                            .await;
+                            let _ = chunk_forwarder.await;
+                            let mut hosts = pre_hosts;
+                            {
+                                let guard = shard.lock().await;
+                                hosts.extend(
+                                    guard.agent().runtime().observed_egress_hosts(&sandbox_id),
+                                );
+                            }
+                            let payload = match exec_res {
+                                Ok(Ok(output)) => DataRpcResultPayload::Exec {
+                                    stdout: output.stdout,
+                                    stderr: output.stderr,
+                                    exit_code: Some(output.exit_code),
+                                    error: None,
+                                    attestation: None,
+                                },
+                                Ok(Err(error)) => DataRpcResultPayload::Exec {
+                                    stdout: Vec::new(),
+                                    stderr: Vec::new(),
+                                    exit_code: None,
+                                    error: Some(error.to_string()),
+                                    attestation: None,
+                                },
+                                Err(error) => DataRpcResultPayload::Exec {
+                                    stdout: Vec::new(),
+                                    stderr: Vec::new(),
+                                    exit_code: None,
+                                    error: Some(format!("direct exec task panicked: {error}")),
+                                    attestation: None,
+                                },
+                            };
+                            (payload, iso_class, hosts)
+                        }
+                        Ok(None) => {
+                            let sb_id_for_hosts = sandbox_id.clone();
+                            let (exec_res, post_hosts) = tokio::task::spawn_blocking(move || {
+                                let res = owned_guard
+                                    .agent_mut()
+                                    .runtime_mut()
+                                    .exec(&sandbox_id, &guest_request);
+                                let hosts = owned_guard
+                                    .agent()
+                                    .runtime()
+                                    .observed_egress_hosts(&sb_id_for_hosts);
+                                (res, hosts)
+                            })
+                            .await
+                            .map_or_else(
+                                |error| {
+                                    (
+                                        Err(format!("direct exec task panicked: {error}")),
+                                        Vec::new(),
+                                    )
+                                },
+                                |(res, hosts)| (res.map_err(|e| e.to_string()), hosts),
+                            );
+                            let mut hosts = pre_hosts;
+                            hosts.extend(post_hosts);
+                            let payload = match exec_res {
+                                Ok(output) => DataRpcResultPayload::Exec {
+                                    stdout: output.stdout,
+                                    stderr: output.stderr,
+                                    exit_code: Some(output.exit_code),
+                                    error: None,
+                                    attestation: None,
+                                },
+                                Err(error) => DataRpcResultPayload::Exec {
+                                    stdout: Vec::new(),
+                                    stderr: Vec::new(),
+                                    exit_code: None,
+                                    error: Some(error),
+                                    attestation: None,
+                                },
+                            };
+                            (payload, iso_class, hosts)
+                        }
+                        Err(error) => (
+                            DataRpcResultPayload::Error {
+                                status: 404,
+                                message: error.to_string(),
+                            },
+                            iso_class,
+                            pre_hosts,
+                        ),
+                    }
+                } else {
+                    (
+                        DataRpcResultPayload::Error {
+                            status: 404,
+                            message: format!(
+                                "sandbox {sandbox_name} is not running on this worker"
+                            ),
+                        },
+                        iso_class,
+                        pre_hosts,
+                    )
                 }
             }
-        }
-    };
+        };
     drop(permit);
+    observed_egress_hosts = normalize_egress_hosts(observed_egress_hosts);
+    if let DataRpcResultPayload::Exec {
+        exit_code,
+        error,
+        attestation,
+        ..
+    } = &mut result
+        && let Some(signer) = &ctx.attestation_signer
+    {
+        let meta = snapshot_sandbox_attestation_meta(&ctx, &sandbox_name, None, &isolation_class);
+        let oom_killed =
+            *exit_code == Some(137) || error.as_deref().is_some_and(is_oom_error_message);
+        let payload = ExecutionAttestationPayload {
+            schema_version: ATTESTATION_SCHEMA_VERSION,
+            kind: AttestationKind::Exec,
+            tenant: meta.tenant,
+            sandbox_id: sandbox_name.clone(),
+            node_id: ctx.node_id.clone(),
+            isolation_class: meta.isolation_class,
+            template_digest: meta.template_digest,
+            harness_digest: meta.harness_digest,
+            input_checkpoint_id: meta.input_checkpoint_id,
+            output_checkpoint_id: None,
+            command_digest: Some(command_digest),
+            exit_code: *exit_code,
+            oom_killed,
+            egress_hosts_observed: observed_egress_hosts,
+            started_at_unix_ms,
+            finished_at_unix_ms: unix_now_ms(),
+        };
+        if let Ok(signed) = signer.sign_payload(payload) {
+            *attestation = Some(Box::new(signed));
+        }
+    }
 
     if let Some(metrics) = &ctx.metrics {
         let succeeded = matches!(&result, DataRpcResultPayload::Exec { error: None, .. });
@@ -3512,7 +3654,20 @@ async fn execute_command_dispatch<T: ControlTransport>(
     dispatch: NodeDispatch,
     op_id: String,
 ) {
+    let started_at_unix_ms = unix_now_ms();
     let command = dispatch.request.command.clone();
+    let spec_template_digest = extract_template_digest_from_apply(&dispatch.request);
+    let spec_harness_digest = dispatch
+        .request
+        .spec
+        .policy
+        .resolved_harness
+        .as_ref()
+        .map(|h| h.artifact_ref.clone());
+    let command_input_checkpoint_id = match &command.kind {
+        NodeCommandKind::Restore { checkpoint } => Some(checkpoint.checkpoint_id.clone()),
+        _ => None,
+    };
     if let Some(hints) = &ctx.peer_hints {
         register_dispatch_peer_hints(hints, &dispatch.request, &ctx.profiles);
     }
@@ -3570,6 +3725,18 @@ async fn execute_command_dispatch<T: ControlTransport>(
             let mut node = owned_guard;
             let sandbox_key = dispatch.request.command.sandbox.clone();
             let fence_token = dispatch.request.command.fence_token;
+            let backend_isolation_class = node
+                .agent()
+                .runtime()
+                .backend_kind()
+                .isolation_class()
+                .as_str()
+                .to_owned();
+            let pre_egress_hosts = SandboxId::new(sandbox_key.clone())
+                .ok()
+                .map_or_else(Vec::new, |id| {
+                    node.agent().runtime().observed_egress_hosts(&id)
+                });
 
         let result = (|| {
             // ADR-014 §4: Lazy-compute `Start` materializes zero-compute `Dormant`
@@ -3600,6 +3767,7 @@ async fn execute_command_dispatch<T: ControlTransport>(
                         fence_token,
                         checkpoint: None,
                         error: None,
+                        attestation: None,
                     },
                     SandboxTelemetrySnapshot::default(),
                     false,
@@ -3642,6 +3810,7 @@ async fn execute_command_dispatch<T: ControlTransport>(
                         fence_token,
                         checkpoint: None,
                         error: None,
+                        attestation: None,
                     },
                     SandboxTelemetrySnapshot::default(),
                     false,
@@ -3869,6 +4038,7 @@ async fn execute_command_dispatch<T: ControlTransport>(
                                     fence_token,
                                     checkpoint: None,
                                     error: None,
+                                    attestation: None,
                                 }
                             }
                             Err(err) => failed_event(
@@ -4245,6 +4415,11 @@ async fn execute_command_dispatch<T: ControlTransport>(
         let sandbox_mem_bytes = SandboxId::new(sandbox_key.clone())
             .ok()
             .and_then(|sb_id| node.agent().runtime().sandbox_memory_limit_bytes(&sb_id));
+        let mut observed_egress_hosts = pre_egress_hosts;
+        if let Ok(sb_id) = SandboxId::new(sandbox_key.clone()) {
+            observed_egress_hosts.extend(node.agent().runtime().observed_egress_hosts(&sb_id));
+        }
+        observed_egress_hosts = normalize_egress_hosts(observed_egress_hosts);
         if let Ok(mut fences) = active_fences_for_task.lock() {
             update_active_fence(
                 &mut fences,
@@ -4256,7 +4431,12 @@ async fn execute_command_dispatch<T: ControlTransport>(
             );
         }
         drop(node);
-        (result, sandbox_mem_bytes)
+        (
+            result,
+            sandbox_mem_bytes,
+            observed_egress_hosts,
+            backend_isolation_class,
+        )
     })
     .await
     .unwrap_or_else(|err| {
@@ -4269,12 +4449,72 @@ async fn execute_command_dispatch<T: ControlTransport>(
                 None,
             ),
             None,
+            Vec::new(),
+            String::new(),
         )
     });
     let (
-        (event, telemetry, checkpoint_upload_pending, checkpoint_local_only, restore_outcome),
+        (mut event, telemetry, checkpoint_upload_pending, checkpoint_local_only, restore_outcome),
         sandbox_mem_bytes,
+        observed_egress_hosts,
+        backend_isolation_class,
     ) = lifecycle_out;
+    if matches!(command.kind, NodeCommandKind::Destroy) && event.error.is_none() {
+        if let Ok(mut meta_map) = ctx.sandbox_attestation_meta.lock() {
+            meta_map.remove(&sandbox_name);
+        }
+    } else {
+        update_sandbox_attestation_meta(
+            &ctx.sandbox_attestation_meta,
+            &sandbox_name,
+            &tenant,
+            &backend_isolation_class,
+            spec_template_digest.as_deref(),
+            spec_harness_digest.as_deref(),
+            command_input_checkpoint_id.as_deref(),
+        );
+    }
+    if event.error.is_none()
+        && let Some(cp) = event.checkpoint.as_ref()
+        && let Some(signer) = &ctx.attestation_signer
+    {
+        let meta = snapshot_sandbox_attestation_meta(
+            &ctx,
+            &sandbox_name,
+            Some(&tenant),
+            &backend_isolation_class,
+        );
+        let payload = ExecutionAttestationPayload {
+            schema_version: ATTESTATION_SCHEMA_VERSION,
+            kind: AttestationKind::Checkpoint,
+            tenant: meta.tenant,
+            sandbox_id: sandbox_name.clone(),
+            node_id: ctx.node_id.clone(),
+            isolation_class: meta.isolation_class,
+            template_digest: meta.template_digest,
+            harness_digest: meta.harness_digest,
+            input_checkpoint_id: meta.input_checkpoint_id,
+            output_checkpoint_id: Some(cp.checkpoint_id.clone()),
+            command_digest: None,
+            exit_code: None,
+            oom_killed: false,
+            egress_hosts_observed: observed_egress_hosts,
+            started_at_unix_ms,
+            finished_at_unix_ms: unix_now_ms(),
+        };
+        if let Ok(signed) = signer.sign_payload(payload) {
+            event.attestation = Some(signed);
+        }
+        update_sandbox_attestation_meta(
+            &ctx.sandbox_attestation_meta,
+            &sandbox_name,
+            &tenant,
+            &backend_isolation_class,
+            None,
+            None,
+            Some(&cp.checkpoint_id),
+        );
+    }
     if event.observed == SandboxStateWire::Running {
         observe_sandbox_idle_activity(
             &ctx.idle_reclaim_states,
@@ -4357,22 +4597,40 @@ async fn execute_exec_dispatch<T: ControlTransport>(
     op_id: String,
 ) {
     let exec_started = Instant::now();
+    let started_at_unix_ms = unix_now_ms();
     let tenant = dispatch.tenant.clone();
     let sandbox_name = dispatch.request.sandbox.clone();
+    let command_digest = compute_command_digest(
+        &dispatch.request.request.program,
+        &dispatch.request.request.args,
+        dispatch.request.request.cwd.as_deref(),
+    );
     observe_sandbox_idle_activity(
         &ctx.idle_reclaim_states,
         ctx.idle_reclaim_policy,
         &sandbox_name,
         None,
-        unix_now_ms(),
+        started_at_unix_ms,
     );
     let shard = Arc::clone(&ctx.shards[worker_shard_index(&sandbox_name, ctx.shards.len())]);
     let permit = ctx.exec_sem.clone().acquire_owned().await.ok();
 
     let result = {
         let mut owned_guard = shard.clone().lock_owned().await;
+        let isolation_class = owned_guard
+            .agent()
+            .runtime()
+            .backend_kind()
+            .isolation_class()
+            .as_str()
+            .to_owned();
+        let pre_egress_hosts = SandboxId::new(sandbox_name.clone())
+            .ok()
+            .map_or_else(Vec::new, |id| {
+                owned_guard.agent().runtime().observed_egress_hosts(&id)
+            });
         match owned_guard.prepare_exec(&dispatch.request) {
-            Ok(PreparedLoopbackExec::Replayed(cached)) => cached,
+            Ok(PreparedLoopbackExec::Replayed(cached)) => *cached,
             Ok(PreparedLoopbackExec::Ready {
                 sandbox_id,
                 guest_request,
@@ -4416,8 +4674,28 @@ async fn execute_exec_dispatch<T: ControlTransport>(
                         |inner| inner.map_err(|error| error.to_string()),
                     );
                     let _ = chunk_forwarder.await;
+                    let mut hosts = pre_egress_hosts;
+                    let mut rec_guard = shard.lock().await;
+                    hosts.extend(
+                        rec_guard
+                            .agent()
+                            .runtime()
+                            .observed_egress_hosts(&sandbox_id),
+                    );
+                    let hosts = normalize_egress_hosts(hosts);
                     match exec_res {
                         Ok(output) => {
+                            let attestation = sign_exec_attestation(
+                                &ctx,
+                                &tenant,
+                                &sandbox_name,
+                                &isolation_class,
+                                &command_digest,
+                                Some(output.exit_code),
+                                None,
+                                hosts,
+                                started_at_unix_ms,
+                            );
                             let res = NodeExecResult {
                                 operation_id: req_meta.operation_id.clone(),
                                 sandbox: req_meta.sandbox,
@@ -4428,24 +4706,74 @@ async fn execute_exec_dispatch<T: ControlTransport>(
                                 stderr: output.stderr,
                                 exit_code: output.exit_code,
                                 error: None,
+                                attestation,
                             };
-                            let mut rec_guard = shard.lock().await;
                             rec_guard.record_exec_result(req_meta.operation_id, res.clone());
                             res
                         }
-                        Err(error) => failed_exec_result(&req_meta, error),
+                        Err(error) => {
+                            let mut failed = failed_exec_result(&req_meta, error.clone());
+                            failed.attestation = sign_exec_attestation(
+                                &ctx,
+                                &tenant,
+                                &sandbox_name,
+                                &isolation_class,
+                                &command_digest,
+                                None,
+                                Some(error.as_str()),
+                                hosts,
+                                started_at_unix_ms,
+                            );
+                            failed
+                        }
                     }
                 }
                 Ok(None) => {
                     let request = dispatch.request.clone();
-                    tokio::task::spawn_blocking(move || match owned_guard.exec(&request) {
-                        Ok(res) => res,
-                        Err(error) => failed_exec_result(&request, error.to_string()),
+                    let sb_id_hosts = sandbox_id.clone();
+                    let (mut res, post_hosts) = tokio::task::spawn_blocking(move || {
+                        let out = match owned_guard.exec(&request) {
+                            Ok(res) => res,
+                            Err(error) => failed_exec_result(&request, error.to_string()),
+                        };
+                        let hosts = owned_guard
+                            .agent()
+                            .runtime()
+                            .observed_egress_hosts(&sb_id_hosts);
+                        (out, hosts)
                     })
                     .await
                     .unwrap_or_else(|err| {
-                        failed_exec_result(&dispatch.request, format!("exec task failed: {err}"))
-                    })
+                        (
+                            failed_exec_result(
+                                &dispatch.request,
+                                format!("exec task failed: {err}"),
+                            ),
+                            Vec::new(),
+                        )
+                    });
+                    if res.attestation.is_none() {
+                        let mut hosts = pre_egress_hosts;
+                        hosts.extend(post_hosts);
+                        let hosts = normalize_egress_hosts(hosts);
+                        let exit_opt = res.error.is_none().then_some(res.exit_code);
+                        res.attestation = sign_exec_attestation(
+                            &ctx,
+                            &tenant,
+                            &sandbox_name,
+                            &isolation_class,
+                            &command_digest,
+                            exit_opt,
+                            res.error.as_deref(),
+                            hosts,
+                            started_at_unix_ms,
+                        );
+                        if res.error.is_none() {
+                            let mut rec_guard = shard.lock().await;
+                            rec_guard.record_exec_result(res.operation_id.clone(), res.clone());
+                        }
+                    }
+                    res
                 }
                 Err(error) => failed_exec_result(&dispatch.request, error.to_string()),
             },
@@ -5183,6 +5511,7 @@ fn failed_event_with_state(
         fence_token: command.fence_token,
         checkpoint: None,
         error: Some(message),
+        attestation: None,
     }
 }
 
@@ -5197,7 +5526,131 @@ fn failed_exec_result(request: &NodeExecRequest, message: String) -> NodeExecRes
         stderr: Vec::new(),
         exit_code: -1,
         error: Some(message),
+        attestation: None,
     }
+}
+
+fn extract_template_digest_from_apply(request: &NodeApplyRequest) -> Option<String> {
+    if let Some(explicit) = request
+        .spec
+        .policy
+        .labels
+        .get("mabox.template_digest")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(explicit.to_owned());
+    }
+    let image = request.spec.image_ref.trim();
+    if image.is_empty() {
+        None
+    } else {
+        Some(image.to_owned())
+    }
+}
+
+fn update_sandbox_attestation_meta(
+    store: &StdMutex<HashMap<String, SandboxAttestationMeta>>,
+    sandbox_name: &str,
+    tenant: &str,
+    isolation_class: &str,
+    template_digest: Option<&str>,
+    harness_digest: Option<&str>,
+    input_checkpoint_id: Option<&str>,
+) {
+    let Ok(mut map) = store.lock() else {
+        return;
+    };
+    let entry = map.entry(sandbox_name.to_owned()).or_default();
+    if !tenant.is_empty() {
+        tenant.clone_into(&mut entry.tenant);
+    }
+    if !isolation_class.is_empty() {
+        isolation_class.clone_into(&mut entry.isolation_class);
+    }
+    if let Some(tmpl) = template_digest.filter(|s| !s.is_empty()) {
+        entry.template_digest = Some(tmpl.to_owned());
+    }
+    if let Some(harness) = harness_digest.filter(|s| !s.is_empty()) {
+        entry.harness_digest = Some(harness.to_owned());
+    }
+    if let Some(cp) = input_checkpoint_id.filter(|s| !s.is_empty()) {
+        entry.input_checkpoint_id = Some(cp.to_owned());
+    }
+}
+
+fn snapshot_sandbox_attestation_meta<T>(
+    ctx: &WorkerShared<T>,
+    sandbox_name: &str,
+    fallback_tenant: Option<&str>,
+    fallback_isolation_class: &str,
+) -> SandboxAttestationMeta {
+    let mut meta = ctx
+        .sandbox_attestation_meta
+        .lock()
+        .ok()
+        .and_then(|map| map.get(sandbox_name).cloned())
+        .unwrap_or_default();
+    if meta.tenant.is_empty() {
+        meta.tenant = fallback_tenant
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                ctx.sandbox_tenants
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.get(sandbox_name).cloned())
+            })
+            .unwrap_or_else(|| mabox_control::DEFAULT_TENANT.to_owned());
+    }
+    if meta.isolation_class.is_empty() {
+        meta.isolation_class = if fallback_isolation_class.is_empty() {
+            "unknown".to_owned()
+        } else {
+            fallback_isolation_class.to_owned()
+        };
+    }
+    meta
+}
+
+fn is_oom_error_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("oom") || lower.contains("out of memory")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sign_exec_attestation<T>(
+    ctx: &WorkerShared<T>,
+    tenant: &str,
+    sandbox_name: &str,
+    isolation_class: &str,
+    command_digest: &str,
+    exit_code: Option<i32>,
+    error: Option<&str>,
+    egress_hosts_observed: Vec<String>,
+    started_at_unix_ms: u64,
+) -> Option<mabox_control::SignedExecutionAttestation> {
+    let signer = ctx.attestation_signer.as_ref()?;
+    let meta = snapshot_sandbox_attestation_meta(ctx, sandbox_name, Some(tenant), isolation_class);
+    let oom_killed = exit_code == Some(137) || error.is_some_and(is_oom_error_message);
+    let payload = ExecutionAttestationPayload {
+        schema_version: ATTESTATION_SCHEMA_VERSION,
+        kind: AttestationKind::Exec,
+        tenant: meta.tenant,
+        sandbox_id: sandbox_name.to_owned(),
+        node_id: ctx.node_id.clone(),
+        isolation_class: meta.isolation_class,
+        template_digest: meta.template_digest,
+        harness_digest: meta.harness_digest,
+        input_checkpoint_id: meta.input_checkpoint_id,
+        output_checkpoint_id: None,
+        command_digest: Some(command_digest.to_owned()),
+        exit_code,
+        oom_killed,
+        egress_hosts_observed,
+        started_at_unix_ms,
+        finished_at_unix_ms: unix_now_ms(),
+    };
+    signer.sign_payload(payload).ok()
 }
 
 fn unix_now_ms() -> u64 {
@@ -5454,6 +5907,7 @@ mod tests {
             private_mesh: None,
             vfs_manager: None,
             peer_client_config: None,
+            attestation_signer: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -5650,6 +6104,7 @@ mod tests {
             private_mesh: None,
             vfs_manager: None,
             peer_client_config: None,
+            attestation_signer: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -5805,6 +6260,7 @@ mod tests {
             private_mesh: None,
             vfs_manager: None,
             peer_client_config: None,
+            attestation_signer: None,
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -5985,6 +6441,7 @@ mod tests {
             private_mesh: None,
             vfs_manager: None,
             peer_client_config: None,
+            attestation_signer: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -6150,6 +6607,7 @@ mod tests {
             private_mesh: None,
             vfs_manager: None,
             peer_client_config: None,
+            attestation_signer: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -6411,6 +6869,7 @@ mod tests {
             private_mesh: None,
             vfs_manager: None,
             peer_client_config: None,
+            attestation_signer: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -6641,6 +7100,7 @@ mod tests {
             private_mesh: None,
             vfs_manager: None,
             peer_client_config: None,
+            attestation_signer: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -6936,6 +7396,7 @@ mod tests {
                 private_mesh: None,
                 vfs_manager: None,
                 peer_client_config: None,
+                attestation_signer: None,
             };
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let (ready_tx, ready_rx) = oneshot::channel();
@@ -7061,6 +7522,7 @@ mod tests {
                 private_mesh: None,
                 vfs_manager: None,
                 peer_client_config: None,
+                attestation_signer: None,
             };
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let (ready_tx, ready_rx) = oneshot::channel();
@@ -7229,6 +7691,7 @@ mod tests {
             private_mesh: None,
             vfs_manager: None,
             peer_client_config: None,
+            attestation_signer: None,
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -7425,6 +7888,7 @@ mod tests {
             private_mesh: None,
             vfs_manager: None,
             peer_client_config: None,
+            attestation_signer: None,
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -7612,6 +8076,7 @@ mod tests {
             fence_token: 5,
             checkpoint: None,
             error: None,
+            attestation: None,
         };
         super::update_active_fence(&mut fences, "sb-f", &start_ev, "acme", None, true);
         assert_eq!(
@@ -7628,6 +8093,7 @@ mod tests {
             fence_token: 4,
             checkpoint: None,
             error: None,
+            attestation: None,
         };
         super::update_active_fence(&mut fences, "sb-f", &stale_destroy, "acme", None, true);
         assert_eq!(
@@ -7645,6 +8111,7 @@ mod tests {
             fence_token: 6,
             checkpoint: None,
             error: Some("transient snapshot failure".to_owned()),
+            attestation: None,
         };
         super::update_active_fence(&mut fences, "sb-f", &failed_pause, "acme", None, true);
         assert_eq!(
@@ -7662,6 +8129,7 @@ mod tests {
             fence_token: 6,
             checkpoint: None,
             error: None,
+            attestation: None,
         };
         super::update_active_fence(&mut fences, "sb-f", &newer_destroy, "acme", None, true);
         assert!(!fences.contains_key("sb-f"));
@@ -7814,6 +8282,7 @@ mod tests {
             private_mesh: None,
             vfs_manager: None,
             peer_client_config: None,
+            attestation_signer: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -7940,6 +8409,7 @@ mod tests {
             private_mesh: None,
             vfs_manager: None,
             peer_client_config: None,
+            attestation_signer: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -8087,6 +8557,7 @@ mod tests {
             private_mesh: None,
             vfs_manager: None,
             peer_client_config: None,
+            attestation_signer: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);

@@ -359,6 +359,7 @@ fn normalized_store_full_lifecycle_matches_memory_store() {
             observed: SandboxStateWire::Running,
             checkpoint: None,
             error: None,
+            attestation: None,
         };
         assert_eq!(
             pg.apply_node_event(sb, ev.clone()).expect("pg event"),
@@ -376,6 +377,7 @@ fn normalized_store_full_lifecycle_matches_memory_store() {
                 observed: SandboxStateWire::Running,
                 checkpoint: None,
                 error: None,
+                attestation: None,
             },
         ),
         Err(ControlError::StaleFence { .. })
@@ -425,6 +427,7 @@ fn normalized_store_full_lifecycle_matches_memory_store() {
         stderr: binary_stderr.clone(),
         exit_code: 0,
         error: None,
+        attestation: None,
     };
     assert_eq!(
         pg.apply_node_exec_result(&sb1, exec_result.clone())
@@ -487,6 +490,7 @@ fn normalized_store_full_lifecycle_matches_memory_store() {
             checkpoint_id: "autopause-sb-primary-3000".into(),
         }),
         error: None,
+        attestation: None,
     };
     assert_eq!(
         pg.apply_node_event(&sb1, pause_ev.clone())
@@ -562,6 +566,7 @@ fn normalized_store_full_lifecycle_matches_memory_store() {
         observed: SandboxStateWire::Stopped,
         checkpoint: None,
         error: None,
+        attestation: None,
     };
     let stopped_pg = pg.apply_node_event(&sb2, stop_ev.clone()).expect("pg stop");
     let stopped_mem = mem.apply_node_event(&sb2, stop_ev).expect("mem stop");
@@ -817,6 +822,7 @@ fn normalized_store_writes_only_delta_rows_and_uses_autopause_index() {
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
             )
             .expect("running");
@@ -1048,6 +1054,7 @@ fn normalized_store_reclaims_expired_leases_and_prunes_aged_history() {
                 observed: SandboxStateWire::Running,
                 checkpoint: None,
                 error: None,
+                attestation: None,
             },
         )
         .expect("running");
@@ -1316,6 +1323,7 @@ fn normalized_postgres_wave8_multi_pool_isolation_active_ingress_and_route_looku
                 observed: SandboxStateWire::Running,
                 checkpoint: None,
                 error: None,
+                attestation: None,
             },
             1_500,
         ))

@@ -1974,6 +1974,13 @@ impl LsmStore {
                 .then_with(|| a.network_id.cmp(&b.network_id))
         });
 
+        let mut attestation_keys = Vec::new();
+        for (_, node) in &nodes {
+            if let Some(pk) = &node.attestation_public_key {
+                crate::upsert_attestation_key_in_vec(&mut attestation_keys, pk.clone());
+            }
+        }
+
         Ok(ControlState {
             version: if version == 0 { STATE_VERSION } else { version },
             store_revision: self.inner.store_revision.load(Ordering::Acquire),
@@ -1995,6 +2002,7 @@ impl LsmStore {
             service_replicas: Vec::new(),
             exchanges,
             private_networks,
+            attestation_keys,
             next_sequence: self.inner.next_sequence.load(Ordering::Acquire),
         })
     }
@@ -2342,6 +2350,9 @@ impl LsmStore {
                 )
             },
         );
+        let prev_attestation_public_key = existing_arc
+            .as_ref()
+            .and_then(|e| e.item.attestation_public_key.clone());
         let capacity_cpu = if role.is_cache_only() {
             0
         } else {
@@ -2414,6 +2425,9 @@ impl LsmStore {
                 cuda_checkpoint_available: metrics.cuda_checkpoint_available,
                 trusted_tenant_scope: metrics.trusted_tenant_scope,
                 host_zram: metrics.host_zram,
+                attestation_public_key: metrics
+                    .attestation_public_key
+                    .or(prev_attestation_public_key),
             },
         });
         let _ = self.inner.bump_store_revision();
@@ -2732,6 +2746,7 @@ impl LsmStore {
             durable_unix_ms,
             snapshot_kind: CheckpointKind::FullMemoryAndDisk,
             metadata: std::collections::BTreeMap::new(),
+            attestation: None,
         });
         let audit_seq = self.inner.alloc_seq();
         let audit_order = self.inner.alloc_order();
@@ -4076,6 +4091,7 @@ impl LsmStore {
                         durable_unix_ms: None,
                         snapshot_kind,
                         metadata: live_snapshot_metadata.clone(),
+                        attestation: event.attestation.clone(),
                     },
                     |prev| prev.as_ref().clone(),
                 );
@@ -4094,6 +4110,9 @@ impl LsmStore {
                 }
                 if rec.gpu_compat.is_none() {
                     rec.gpu_compat = derived_gpu_compat;
+                }
+                if rec.attestation.is_none() && event.attestation.is_some() {
+                    rec.attestation.clone_from(&event.attestation);
                 }
                 (cp_key, Arc::new(rec))
             })
@@ -4412,6 +4431,7 @@ impl LsmStore {
                 stderr: result.stderr.clone(),
                 exit_code,
                 error: result.error.clone(),
+                attestation: result.attestation.clone(),
             },
         });
         // Publish exec_result BEFORE transitioning operation phase so concurrent
@@ -4432,6 +4452,7 @@ impl LsmStore {
                 stderr: existing.stderr.clone(),
                 exit_code: existing.exit_code,
                 error: existing.error.clone(),
+                attestation: existing.attestation.clone(),
             });
         }
 
@@ -4529,6 +4550,7 @@ impl LsmStore {
             stderr: result.stderr.clone(),
             exit_code,
             error: result.error.clone(),
+            attestation: result.attestation.clone(),
         })
     }
 
@@ -7561,6 +7583,7 @@ impl LsmStore {
                 remote_state: event.remote_state.clone(),
                 snapshot_kind,
                 metadata,
+                attestation: None,
             }
         };
         if regressed {
@@ -9055,6 +9078,7 @@ mod tests {
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
                 1_100,
             )
@@ -9103,6 +9127,7 @@ mod tests {
                     stderr: Vec::new(),
                     exit_code: 0,
                     error: None,
+                    attestation: None,
                 },
             )
             .expect("finish exec");
@@ -9150,6 +9175,7 @@ mod tests {
                         checkpoint_id: "lsm-cp-1".into(),
                     }),
                     error: None,
+                    attestation: None,
                 },
                 pause_at + 200,
             )
@@ -9177,6 +9203,7 @@ mod tests {
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
                 resumed_at,
             )

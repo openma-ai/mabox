@@ -111,6 +111,7 @@ impl ControlTransport for InProcessTransport {
                 gpu_arch: request.gpu_arch,
                 cuda_checkpoint_available: request.cuda_checkpoint_available,
                 trusted_tenant_scope: request.trusted_tenant_scope,
+                attestation_public_key: None,
             })
             .await
             .map_err(|error| error.to_string())?;
@@ -421,6 +422,7 @@ impl TestWorker {
             private_mesh: None,
             vfs_manager: None,
             peer_client_config: None,
+            attestation_signer: None,
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = oneshot::channel();

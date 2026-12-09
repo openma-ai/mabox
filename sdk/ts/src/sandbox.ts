@@ -3,10 +3,12 @@ import {
   ExecProcess,
   ExecResult,
   normalizeCommand,
+  type AttestationKeySet,
   type ExecOptions,
   type ExecSignal,
   type ExecSignalResult,
   type ExecStreamEvent,
+  type SignedExecutionAttestation,
 } from "./exec.ts";
 import {
   SandboxFS,
@@ -174,6 +176,7 @@ export interface CheckpointRecordView {
   created_unix_ms: number;
   deleted_unix_ms?: number | null;
   error?: string | null;
+  attestation?: SignedExecutionAttestation | null;
 }
 
 export interface DeleteCheckpointResult {
@@ -1256,6 +1259,15 @@ export class MaboxClient {
     return this.request<ControlVersionView>("GET", "/v1/version");
   }
 
+  /**
+   * Fetches active and rotated Ed25519 attestation public keys for offline
+   * verification of execution and checkpoint receipts (`GET /v1/attestations/public-keys`).
+   */
+  async getAttestationPublicKeys(options?: { nodeId?: string }): Promise<AttestationKeySet> {
+    const qs = options?.nodeId ? `?node_id=${encodeURIComponent(options.nodeId)}` : "";
+    return this.request<AttestationKeySet>("GET", `/v1/attestations/public-keys${qs}`);
+  }
+
   /** Lists all worker nodes with lifecycle state, release, compat classes, and capacity. */
   async listNodes(): Promise<NodeCapacityView[]> {
     const res = await this.request<{ nodes: NodeCapacityView[] }>("GET", "/v1/nodes");
@@ -2041,6 +2053,7 @@ export class Sandbox {
             stderr: number[];
             exit_code: number;
             error?: string | null;
+            attestation?: SignedExecutionAttestation | null;
           } | null;
         }>("POST", "/v1/exec", {
           tenant: this.tenant,
@@ -2067,6 +2080,7 @@ export class Sandbox {
               stdout: new Uint8Array(response.result.stdout),
               stderr: new Uint8Array(response.result.stderr),
               exitCode: response.result.exit_code,
+              attestation: response.result.attestation ?? null,
             }),
           };
         }
@@ -2105,6 +2119,7 @@ export class Sandbox {
               stderr: number[];
               exit_code: number;
               error?: string | null;
+              attestation?: SignedExecutionAttestation | null;
             } | null;
           }>("GET", `/v1/exec/${encodeURIComponent(operationId)}?wait_ms=${pollWait}`);
           if (status.phase === "Failed") {
@@ -2116,6 +2131,7 @@ export class Sandbox {
               stdout: new Uint8Array(status.result.stdout),
               stderr: new Uint8Array(status.result.stderr),
               exitCode: status.result.exit_code,
+              attestation: status.result.attestation ?? null,
             });
           }
           if (Date.now() >= deadline) {

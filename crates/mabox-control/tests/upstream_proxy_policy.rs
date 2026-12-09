@@ -160,6 +160,7 @@ fn pause_resume_retains_sticky_session_while_fork_isolates_children_across_all_l
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
             )
             .unwrap();
@@ -199,6 +200,7 @@ fn pause_resume_retains_sticky_session_while_fork_isolates_children_across_all_l
                         checkpoint_id: "cp-golden-1".to_owned(),
                     }),
                     error: None,
+                    attestation: None,
                 },
             )
             .unwrap();
@@ -233,6 +235,7 @@ fn pause_resume_retains_sticky_session_while_fork_isolates_children_across_all_l
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
             )
             .unwrap();
@@ -395,6 +398,7 @@ fn pause_resume_retains_sticky_session_while_fork_isolates_children_across_all_l
                         observed: SandboxStateWire::Running,
                         checkpoint: None,
                         error: None,
+                        attestation: None,
                     },
                 )
                 .unwrap();
@@ -424,6 +428,7 @@ fn pause_resume_retains_sticky_session_while_fork_isolates_children_across_all_l
                         checkpoint_id: "cp-1".to_owned(),
                     }),
                     error: None,
+                    attestation: None,
                 },
             )
             .unwrap();
@@ -467,6 +472,7 @@ fn pause_resume_retains_sticky_session_while_fork_isolates_children_across_all_l
                         observed: SandboxStateWire::Running,
                         checkpoint: None,
                         error: None,
+                        attestation: None,
                     },
                 )
                 .unwrap();
@@ -497,6 +503,7 @@ fn pause_resume_retains_sticky_session_while_fork_isolates_children_across_all_l
                             checkpoint_id: "cp-1".to_owned(),
                         }),
                         error: None,
+                        attestation: None,
                     },
                 )
                 .unwrap();

@@ -493,6 +493,8 @@ pub enum DataRpcResultPayload {
         exit_code: Option<i32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attestation: Option<Box<crate::SignedExecutionAttestation>>,
     },
     MountFlush(VfsFlushReport),
     MountDiff(VfsDiffReport),
@@ -1094,6 +1096,19 @@ impl DirectExecHub {
         exit_code: Option<i32>,
         error: Option<String>,
     ) -> Option<DirectExecSnapshot> {
+        self.complete_with_attestation(operation_id, stdout, stderr, exit_code, error, None)
+    }
+
+    /// Marks `operation_id` completed with optional host-signed execution attestation.
+    pub fn complete_with_attestation(
+        &self,
+        operation_id: &str,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        exit_code: Option<i32>,
+        error: Option<String>,
+        attestation: Option<crate::SignedExecutionAttestation>,
+    ) -> Option<DirectExecSnapshot> {
         let entry = self.entries.pin().get(operation_id).cloned()?;
         let (snap, notify) = {
             let mut guard = entry.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1109,6 +1124,7 @@ impl DirectExecHub {
                 stderr,
                 exit_code,
                 error,
+                attestation,
             });
             (guard.snapshot(), Arc::clone(&guard.notify))
         };

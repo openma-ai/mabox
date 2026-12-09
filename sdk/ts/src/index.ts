@@ -3,10 +3,15 @@ export {
   ExecProcess,
   ExecResult,
   normalizeCommand,
+  type AttestationKeySet,
+  type AttestationKind,
+  type AttestationPublicKey,
   type ExecOptions,
   type ExecSignal,
   type ExecSignalResult,
   type ExecStreamEvent,
+  type ExecutionAttestationPayload,
+  type SignedExecutionAttestation,
 } from "./exec.ts";
 export {
   SandboxFS,

@@ -104,6 +104,7 @@ fn run_store_lifecycle_check<S: mabox_control::ControlStore>(mut plane: ControlP
                 observed: SandboxStateWire::Running,
                 checkpoint: None,
                 error: None,
+                attestation: None,
             },
             1_100,
         )
@@ -165,6 +166,7 @@ fn run_store_lifecycle_check<S: mabox_control::ControlStore>(mut plane: ControlP
                 checkpoint_id: "live-cp-1".to_owned(),
             }),
             error: None,
+            attestation: None,
         },
         1_200,
     );
@@ -188,6 +190,7 @@ fn run_store_lifecycle_check<S: mabox_control::ControlStore>(mut plane: ControlP
                     checkpoint_id: "live-cp-1".to_owned(),
                 }),
                 error: None,
+                attestation: None,
             },
             1_250,
         )

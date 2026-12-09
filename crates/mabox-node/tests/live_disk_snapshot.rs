@@ -124,6 +124,7 @@ impl ControlTransport for InProcessControlTransport {
                 role: request.role,
                 host_zram: request.host_zram,
                 mesh_advertise_addr: request.mesh_advertise_addr,
+                attestation_public_key: None,
             })
             .await
             .map_err(|error| error.to_string())?;
@@ -433,6 +434,7 @@ impl LiveTestNode {
             dormant_handler: None,
             vfs_manager: None,
             peer_client_config: None,
+            attestation_signer: None,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);

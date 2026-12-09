@@ -852,7 +852,7 @@ impl NormalizedPostgresStore {
                 "SELECT \
                      o.operation_id, o.kind, o.tenant_id, o.sandbox_id, o.phase, \
                      o.generation, o.fence_token, o.command, o.error, \
-                     r.operation_id, r.request_id, r.stdout, r.stderr, r.exit_code, r.error \
+                     r.operation_id, r.request_id, r.stdout, r.stderr, r.exit_code, r.error, r.attestation \
                  FROM mabox_operations o \
                  LEFT JOIN mabox_exec_results r \
                      ON r.operation_id = o.operation_id \
@@ -2040,6 +2040,7 @@ impl NormalizedPostgresStore {
             durable_unix_ms,
             snapshot_kind: CheckpointKind::FullMemoryAndDisk,
             metadata: BTreeMap::new(),
+            attestation: None,
         };
         let cp_payload = Json(&cp_rec);
         let _ = tx
@@ -2682,7 +2683,7 @@ impl NormalizedPostgresStore {
                         agent_version, supported_compat_classes, lifecycle_state, drain_reason, \
                         drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, isolation_classes, capabilities, \
                         capacity_cpu_millicores, capacity_gpus, gpu_model, gpu_vram_mib, \
-                        cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, availability_zone, node_role, host_zram, mesh_advertise_addr \
+                        cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, availability_zone, node_role, host_zram, mesh_advertise_addr, attestation_public_key \
                  FROM mabox_nodes ORDER BY insert_order ASC",
                 &[],
             )
@@ -2719,7 +2720,7 @@ impl NormalizedPostgresStore {
                         agent_version, supported_compat_classes, lifecycle_state, drain_reason, \
                         drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, isolation_classes, capabilities, \
                         capacity_cpu_millicores, capacity_gpus, gpu_model, gpu_vram_mib, \
-                        cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, availability_zone, node_role, host_zram, mesh_advertise_addr \
+                        cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, availability_zone, node_role, host_zram, mesh_advertise_addr, attestation_public_key \
                  FROM mabox_nodes \
                  WHERE pool = $1 AND node_role = 'cache_only' \
                  ORDER BY node_id ASC",
@@ -4451,6 +4452,7 @@ impl NormalizedPostgresStore {
                 durable_unix_ms: event.remote_state.is_durable().then_some(event.at_unix_ms),
                 snapshot_kind,
                 metadata,
+                attestation: None,
             }
         };
         match mabox_core::fsm::checkpoint::evaluate_checkpoint_durability_transition(
@@ -5421,7 +5423,7 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
                 agent_version, supported_compat_classes, lifecycle_state, drain_reason, \
                 drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, isolation_classes, capabilities, \
                 capacity_cpu_millicores, capacity_gpus, gpu_model, gpu_vram_mib, \
-                cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, availability_zone, node_role, host_zram, mesh_advertise_addr \
+                cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, availability_zone, node_role, host_zram, mesh_advertise_addr, attestation_public_key \
          FROM mabox_nodes ORDER BY insert_order ASC",
         decode_node,
     )
@@ -5435,7 +5437,7 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
     .await?;
     let exec_results = query_all(
         tx,
-        "SELECT operation_id, request_id, stdout, stderr, exit_code, error \
+        "SELECT operation_id, request_id, stdout, stderr, exit_code, error, attestation \
          FROM mabox_exec_results ORDER BY insert_order ASC",
         |row| decode_exec_result(row, 0),
     )
@@ -5542,6 +5544,13 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
     )
     .await?;
 
+    let mut attestation_keys = Vec::new();
+    for node in &nodes {
+        if let Some(pk) = &node.attestation_public_key {
+            crate::upsert_attestation_key_in_vec(&mut attestation_keys, pk.clone());
+        }
+    }
+
     Ok(ControlState {
         version,
         store_revision: meta_rev.max(rev_seq),
@@ -5563,6 +5572,7 @@ async fn load_state_in_transaction(tx: &Transaction<'_>) -> Result<ControlState,
         service_replicas: Vec::new(),
         exchanges,
         private_networks,
+        attestation_keys,
         next_sequence: meta_seq.max(ctrl_seq),
     })
 }
@@ -5977,6 +5987,7 @@ async fn apply_node_delta(
         let availability_zone = crate::normalize_availability_zone(node.availability_zone.clone());
         let node_role = node.role.as_str();
         let host_zram = node.host_zram.as_ref().map(Json);
+        let attestation_public_key = node.attestation_public_key.as_ref().map(Json);
         let insert_order = usize_to_i64(order, "node.insert_order")?;
         let stmt = tx
             .prepare_cached(
@@ -5988,8 +5999,8 @@ async fn apply_node_delta(
                      drain_reason, drain_deadline_unix_ms, reattach_capable, peer_advertise_addr, \
                      isolation_classes, capabilities, capacity_cpu_millicores, capacity_gpus, \
                      gpu_model, gpu_vram_mib, cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, \
-                     availability_zone, node_role, host_zram, mesh_advertise_addr, insert_order\
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35) \
+                     availability_zone, node_role, host_zram, mesh_advertise_addr, attestation_public_key, insert_order\
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36) \
                  ON CONFLICT (node_id) DO UPDATE SET \
                      last_heartbeat_unix_ms = EXCLUDED.last_heartbeat_unix_ms, \
                      capacity_cpu = EXCLUDED.capacity_cpu, \
@@ -6024,6 +6035,7 @@ async fn apply_node_delta(
                      node_role = EXCLUDED.node_role, \
                      host_zram = EXCLUDED.host_zram, \
                      mesh_advertise_addr = EXCLUDED.mesh_advertise_addr, \
+                     attestation_public_key = EXCLUDED.attestation_public_key, \
                      insert_order = EXCLUDED.insert_order",
             )
             .await
@@ -6065,6 +6077,7 @@ async fn apply_node_delta(
                 &node_role,
                 &host_zram,
                 &mesh_advertise_addr,
+                &attestation_public_key,
                 &insert_order,
             ],
         )
@@ -6136,18 +6149,20 @@ async fn apply_exec_result_delta(
         let insert_order = usize_to_i64(order, "exec_result.insert_order")?;
         let stdout = result.stdout.as_slice();
         let stderr = result.stderr.as_slice();
+        let attestation = result.attestation.as_ref().map(Json);
         let stmt = tx
             .prepare_cached(
                 "INSERT INTO mabox_exec_results (\
                      operation_id, request_id, stdout, stderr, \
-                     exit_code, error, insert_order\
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7) \
+                     exit_code, error, attestation, insert_order\
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
                  ON CONFLICT (operation_id) DO UPDATE SET \
                      request_id = EXCLUDED.request_id, \
                      stdout = EXCLUDED.stdout, \
                      stderr = EXCLUDED.stderr, \
                      exit_code = EXCLUDED.exit_code, \
                      error = EXCLUDED.error, \
+                     attestation = EXCLUDED.attestation, \
                      insert_order = EXCLUDED.insert_order",
             )
             .await
@@ -6161,6 +6176,7 @@ async fn apply_exec_result_delta(
                 &stderr,
                 &result.exit_code,
                 &result.error,
+                &attestation,
                 &insert_order,
             ],
         )
@@ -6326,6 +6342,7 @@ fn decode_idempotency(row: &Row) -> Result<PersistedIdempotency, StoreError> {
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn decode_node(row: &Row) -> Result<PersistedNode, StoreError> {
     let host_mem_pct_raw: i16 = row.try_get(6).map_err(backend_err)?;
     let host_memory_used_pct = u8::try_from(host_mem_pct_raw.clamp(0, 100)).unwrap_or(0);
@@ -6422,6 +6439,11 @@ fn decode_node(row: &Row) -> Result<PersistedNode, StoreError> {
             .ok()
             .flatten()
             .map(|v| v.0),
+        attestation_public_key: row
+            .try_get::<_, Option<Json<crate::AttestationPublicKey>>>(34)
+            .ok()
+            .flatten()
+            .map(|v| v.0),
     })
 }
 
@@ -6452,6 +6474,11 @@ pub(crate) fn decode_exec_result(
         stderr: row.try_get(offset + 3).map_err(backend_err)?,
         exit_code: row.try_get(offset + 4).map_err(backend_err)?,
         error: row.try_get(offset + 5).map_err(backend_err)?,
+        attestation: row
+            .try_get::<_, Option<Json<crate::SignedExecutionAttestation>>>(offset + 6)
+            .ok()
+            .flatten()
+            .map(|v| v.0),
     })
 }
 

@@ -272,6 +272,7 @@ pub(crate) async fn op_heartbeat(
     let gpu_vram_mib = i32::try_from(metrics.gpu_vram_mib).unwrap_or(i32::MAX);
     let cuda_checkpoint_available = metrics.cuda_checkpoint_available;
     let host_zram = metrics.host_zram.as_ref().map(Json);
+    let attestation_public_key = metrics.attestation_public_key.as_ref().map(Json);
     let node_id = node.0.as_str();
     let stmt = client
         .prepare_cached(
@@ -283,8 +284,8 @@ pub(crate) async fn op_heartbeat(
                      cached_artifacts, release_id, agent_version, supported_compat_classes, reattach_capable, peer_advertise_addr, \
                      isolation_classes, capabilities, capacity_cpu_millicores, capacity_gpus, \
                      gpu_model, gpu_vram_mib, cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, \
-                     availability_zone, node_role, host_zram, mesh_advertise_addr, insert_order\
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, nextval('mabox_order_seq')) \
+                     availability_zone, node_role, host_zram, mesh_advertise_addr, attestation_public_key, insert_order\
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, nextval('mabox_order_seq')) \
                  ON CONFLICT (node_id) DO UPDATE SET \
                      last_heartbeat_unix_ms = EXCLUDED.last_heartbeat_unix_ms, \
                      capacity_cpu = EXCLUDED.capacity_cpu, \
@@ -315,7 +316,8 @@ pub(crate) async fn op_heartbeat(
                      availability_zone = COALESCE(EXCLUDED.availability_zone, mabox_nodes.availability_zone), \
                      node_role = EXCLUDED.node_role, \
                      host_zram = EXCLUDED.host_zram, \
-                     mesh_advertise_addr = CASE WHEN EXCLUDED.mesh_advertise_addr <> '' THEN EXCLUDED.mesh_advertise_addr ELSE mabox_nodes.mesh_advertise_addr END \
+                     mesh_advertise_addr = CASE WHEN EXCLUDED.mesh_advertise_addr <> '' THEN EXCLUDED.mesh_advertise_addr ELSE mabox_nodes.mesh_advertise_addr END, \
+                     attestation_public_key = COALESCE(EXCLUDED.attestation_public_key, mabox_nodes.attestation_public_key) \
                  RETURNING 1\
              ) \
              SELECT nextval('mabox_revision_seq') FROM upserted",
@@ -357,6 +359,7 @@ pub(crate) async fn op_heartbeat(
                 &node_role,
                 &host_zram,
                 &mesh_advertise_addr,
+                &attestation_public_key,
             ],
         )
         .await
@@ -1702,6 +1705,7 @@ pub(crate) async fn op_apply_node_event_at(
                     durable_unix_ms: None,
                     snapshot_kind,
                     metadata,
+                    attestation: event.attestation.clone(),
                 };
                 let created_i64 = u64_to_i64(at_unix_ms, "checkpoint.created_unix_ms")?;
                 let cp_stmt = client
@@ -2036,6 +2040,7 @@ pub(crate) async fn op_apply_node_exec_result(
     let audit_now_ms = unix_now_ms();
     let audit_at = u64_to_i64(audit_now_ms, "audit_event.at_unix_ms")?;
     let audit_details = json!({"phase": phase, "error": result.error});
+    let attestation = result.attestation.as_ref().map(Json);
     let audit_guard = if external_audit.is_some() {
         " WHERE FALSE"
     } else {
@@ -2058,9 +2063,9 @@ pub(crate) async fn op_apply_node_exec_result(
                    )\
              ), ins_res AS (\
                  INSERT INTO mabox_exec_results (\
-                     operation_id, request_id, stdout, stderr, exit_code, error, insert_order\
+                     operation_id, request_id, stdout, stderr, exit_code, error, attestation, insert_order\
                  ) \
-                 SELECT e.operation_id, $6, $7, $8, $9, $10, nextval('mabox_order_seq') \
+                 SELECT e.operation_id, $6, $7, $8, $9, $10, $14, nextval('mabox_order_seq') \
                  FROM eligible e \
                  ON CONFLICT (operation_id) DO NOTHING \
                  RETURNING operation_id, insert_order\
@@ -2112,6 +2117,7 @@ pub(crate) async fn op_apply_node_exec_result(
                 &phase_str,
                 &audit_at,
                 &audit_details,
+                &attestation,
             ],
         )
         .await
@@ -2137,6 +2143,7 @@ pub(crate) async fn op_apply_node_exec_result(
             stderr: result.stderr.clone(),
             exit_code,
             error: result.error.clone(),
+            attestation: result.attestation.clone(),
         });
     }
 
@@ -2162,7 +2169,7 @@ pub(crate) async fn op_apply_node_exec_result(
 
     let select_existing_stmt = client
         .prepare_cached(
-            "SELECT operation_id, request_id, stdout, stderr, exit_code, error \
+            "SELECT operation_id, request_id, stdout, stderr, exit_code, error, attestation \
              FROM mabox_exec_results WHERE operation_id = $1",
         )
         .await
@@ -2181,6 +2188,7 @@ pub(crate) async fn op_apply_node_exec_result(
             stderr: persisted.stderr,
             exit_code: persisted.exit_code,
             error: persisted.error,
+            attestation: persisted.attestation,
         });
     }
     if operation.phase != OperationPhase::Running {

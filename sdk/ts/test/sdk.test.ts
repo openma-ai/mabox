@@ -2409,3 +2409,144 @@ test("ADR-020 harness catalog client, policy wiring, and 3-pipe getStdioUrl", as
     await new Promise<void>((resolve) => srv.close(() => resolve()));
   }
 });
+
+test("getAttestationPublicKeys fetches active and rotated keys and exec surfaces signed attestation", async () => {
+  const sampleAttestation = {
+    key_id: "ed25519-0123456789abcdef",
+    algorithm: "ed25519",
+    payload: {
+      schema_version: 1,
+      kind: "exec",
+      tenant: "acme",
+      sandbox_id: "sb-att",
+      node_id: "node-1",
+      isolation_class: "micro_vm",
+      template_digest: "cas:tmpl",
+      harness_digest: null,
+      input_checkpoint_id: null,
+      output_checkpoint_id: null,
+      command_digest: "a".repeat(64),
+      exit_code: 0,
+      oom_killed: false,
+      egress_hosts_observed: ["api.github.com"],
+      started_at_unix_ms: 1_000,
+      finished_at_unix_ms: 1_100,
+    },
+    payload_sha256: "b".repeat(64),
+    signature_base64: "AAAA",
+  };
+  const keys = [
+    {
+      key_id: "ed25519-0123456789abcdef",
+      algorithm: "ed25519",
+      public_key_base64: "BBBB",
+      node_id: "node-1",
+      created_at_unix_ms: 1_000,
+    },
+    {
+      key_id: "ed25519-fedcba9876543210",
+      algorithm: "ed25519",
+      public_key_base64: "CCCC",
+      node_id: "node-2",
+      created_at_unix_ms: 2_000,
+    },
+  ];
+  const srv = createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (req.method === "GET" && url.pathname === "/v1/attestations/public-keys") {
+      const nodeId = url.searchParams.get("node_id");
+      const filtered = nodeId ? keys.filter((k) => k.node_id === nodeId) : keys;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ keys: filtered }));
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/v1/command") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          tenant: "acme",
+          sandbox: "sb-att",
+          image_ref: "cas:tmpl",
+          desired: "Running",
+          observed: "Running",
+          runtime_generation: 1,
+          fence_token: 1,
+          assigned_node: "node-1",
+          checkpoint: null,
+          revision: 2,
+          last_activity_unix_ms: 1_000,
+          lease: { expires_at_unix_ms: 9_999, hard_deadline_unix_ms: 9_999, renewal_window_ms: 100 },
+          policy: {},
+        }),
+      );
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/v1/exec") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          operation_id: "op-att-1",
+          phase: "Succeeded",
+          sandbox: {
+            tenant: "acme",
+            sandbox: "sb-att",
+            image_ref: "cas:tmpl",
+            desired: "Running",
+            observed: "Running",
+            runtime_generation: 1,
+            fence_token: 1,
+            assigned_node: "node-1",
+            checkpoint: null,
+            revision: 2,
+            last_activity_unix_ms: 1_000,
+            lease: { expires_at_unix_ms: 9_999, hard_deadline_unix_ms: 9_999, renewal_window_ms: 100 },
+            policy: {},
+          },
+          result: {
+            stdout: Array.from(new TextEncoder().encode("ok\n")),
+            stderr: [],
+            exit_code: 0,
+            attestation: sampleAttestation,
+          },
+        }),
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  const { port } = srv.address() as AddressInfo;
+  try {
+    const client = new MaboxClient({ endpoint: `http://127.0.0.1:${port}`, tenant: "acme" });
+    const allKeys = await client.getAttestationPublicKeys();
+    assert.equal(allKeys.keys.length, 2);
+    assert.equal(allKeys.keys[0].key_id, "ed25519-0123456789abcdef");
+
+    const node1Keys = await client.getAttestationPublicKeys({ nodeId: "node-1" });
+    assert.equal(node1Keys.keys.length, 1);
+    assert.equal(node1Keys.keys[0].node_id, "node-1");
+
+    const sb = Sandbox.fromRecord(client, {
+      tenant: "acme",
+      sandbox: "sb-att",
+      image_ref: "cas:tmpl",
+      desired: "Running",
+      observed: "Running",
+      runtime_generation: 1,
+      fence_token: 1,
+      assigned_node: "node-1",
+      checkpoint: null,
+      revision: 2,
+      last_activity_unix_ms: 1_000,
+      lease: { expires_at_unix_ms: 9_999, hard_deadline_unix_ms: 9_999, renewal_window_ms: 100 },
+      policy: {},
+    });
+    const execRes = await sb.exec(["echo", "ok"]);
+    assert.equal(execRes.text(), "ok\n");
+    assert.equal(execRes.attestation?.key_id, "ed25519-0123456789abcdef");
+    assert.deepEqual(execRes.attestation?.payload.egress_hosts_observed, ["api.github.com"]);
+  } finally {
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+  }
+});

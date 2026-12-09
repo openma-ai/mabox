@@ -2512,6 +2512,7 @@ fn bin_packing_defrag_fencing_metering_and_autoscaler_oracle() {
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
                 10_000,
             )
@@ -2584,6 +2585,7 @@ fn bin_packing_defrag_fencing_metering_and_autoscaler_oracle() {
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
                 10_000,
             )
@@ -2633,6 +2635,7 @@ fn bin_packing_defrag_fencing_metering_and_autoscaler_oracle() {
                     source_sandbox: "mig-1".to_owned(),
                 }),
                 error: None,
+                attestation: None,
             },
             25_000,
         )
@@ -2668,6 +2671,7 @@ fn bin_packing_defrag_fencing_metering_and_autoscaler_oracle() {
                 observed: SandboxStateWire::Running,
                 checkpoint: None,
                 error: None,
+                attestation: None,
             },
             26_000,
         )
@@ -2686,6 +2690,7 @@ fn bin_packing_defrag_fencing_metering_and_autoscaler_oracle() {
                 observed: SandboxStateWire::Running,
                 checkpoint: None,
                 error: None,
+                attestation: None,
             },
             30_000,
         )
@@ -2735,6 +2740,7 @@ fn bin_packing_defrag_fencing_metering_and_autoscaler_oracle() {
         observed: SandboxStateWire::Running,
         checkpoint: None,
         error: None,
+        attestation: None,
     };
     meter_plane
         .apply_node_event_at(&m_key, run1.clone(), 10_000)
@@ -2767,6 +2773,7 @@ fn bin_packing_defrag_fencing_metering_and_autoscaler_oracle() {
                     source_sandbox: "meter-sb".to_owned(),
                 }),
                 error: None,
+                attestation: None,
             },
             25_000,
         )
@@ -2804,6 +2811,7 @@ fn bin_packing_defrag_fencing_metering_and_autoscaler_oracle() {
                 observed: SandboxStateWire::Running,
                 checkpoint: None,
                 error: None,
+                attestation: None,
             },
             40_000,
         )
@@ -2833,6 +2841,7 @@ fn bin_packing_defrag_fencing_metering_and_autoscaler_oracle() {
                 observed: SandboxStateWire::Running,
                 checkpoint: None,
                 error: None,
+                attestation: None,
             },
             55_000,
         )
@@ -2852,6 +2861,7 @@ fn bin_packing_defrag_fencing_metering_and_autoscaler_oracle() {
                 observed: SandboxStateWire::Stopped,
                 checkpoint: None,
                 error: None,
+                attestation: None,
             },
             65_000,
         )
@@ -3084,6 +3094,7 @@ fn wave7_mild_overcommit_sponge_rebalance_ha_autoscaler_and_https_oracle() {
                 observed: SandboxStateWire::Running,
                 checkpoint: None,
                 error: None,
+                attestation: None,
             },
             2_500,
         )
@@ -3135,6 +3146,7 @@ fn wave7_mild_overcommit_sponge_rebalance_ha_autoscaler_and_https_oracle() {
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
                 ts + 50,
             )
@@ -3263,6 +3275,7 @@ fn wave7_mild_overcommit_sponge_rebalance_ha_autoscaler_and_https_oracle() {
                     source_sandbox: "sb-idle-oldest".to_owned(),
                 }),
                 error: None,
+                attestation: None,
             },
             5_200,
         )
@@ -3285,6 +3298,7 @@ fn wave7_mild_overcommit_sponge_rebalance_ha_autoscaler_and_https_oracle() {
                 observed: SandboxStateWire::Running,
                 checkpoint: None,
                 error: None,
+                attestation: None,
             },
             5_300,
         )
@@ -3661,6 +3675,7 @@ fn wave8_multi_pool_edge_proxy_ws_vnc_auto_resume_and_rebalance_oracle() {
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
                 1_100,
             )
@@ -4096,6 +4111,7 @@ fn wave8_multi_pool_edge_proxy_ws_vnc_auto_resume_and_rebalance_oracle() {
                         checkpoint_id: "autopause-20000".to_owned(),
                     }),
                     error: None,
+                    attestation: None,
                 },
                 20_100,
             )

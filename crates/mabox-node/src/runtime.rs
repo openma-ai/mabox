@@ -2270,6 +2270,23 @@ impl ManagedRuntime {
         }
     }
 
+    /// Returns deduplicated, lexicographically sorted lowercase egress hostnames
+    /// observed by the sandbox's host-side `mabox-proxy` instance (NEVER secret values).
+    #[must_use]
+    pub fn observed_egress_hosts(&self, id: &SandboxId) -> Vec<String> {
+        match self {
+            Self::Firecracker(runtime) => runtime.observed_egress_hosts(id),
+            Self::AppleVz(runtime) => runtime.observed_egress_hosts(id),
+            Self::GVisor(runtime) => runtime.observed_egress_hosts(id),
+            Self::Crun(runtime) => runtime.observed_egress_hosts(id),
+            Self::Isolate(runtime) => runtime.observed_egress_hosts(id),
+            Self::LinuxNamespace(runtime) => runtime.observed_egress_hosts(id),
+            Self::Wsl(runtime) => runtime.observed_egress_hosts(id),
+            Self::Container(runtime) => runtime.observed_egress_hosts(id),
+            Self::InMemory(runtime) => runtime.observed_egress_hosts(id),
+        }
+    }
+
     /// Hot-reloads a running sandbox's host-side `mabox-proxy` network/upstream-proxy
     /// policy without restarting the guest VM or container.
     ///

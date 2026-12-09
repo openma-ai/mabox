@@ -28,6 +28,7 @@ use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+pub mod attestation;
 pub mod audit_store;
 pub mod auth;
 pub mod autoscaler;
@@ -55,6 +56,14 @@ pub mod templates;
 pub mod tenant_store;
 pub mod tls;
 pub mod vfs;
+pub use attestation::{
+    ATTESTATION_ALGORITHM_ED25519, ATTESTATION_SCHEMA_VERSION, AttestationKeySet, AttestationKind,
+    AttestationPublicKey, AttestationSigner, AttestationVerificationError,
+    ExecutionAttestationPayload, MABOX_ATTESTATION_SIGNING_KEY_FILE_ENV,
+    SignedExecutionAttestation, check_attestation_tenant_access, compute_command_digest,
+    compute_sha256_hex, normalize_egress_hosts, sanitize_egress_hostname,
+    scope_attestation_for_tenant, verify_execution_attestation,
+};
 pub use audit_store::{
     AuditStore, AuditStoreMode, ControlRepoAuditAdapter, DisabledAuditStore, PostgresAuditStore,
     SqliteAuditStore,
@@ -459,6 +468,9 @@ pub struct NodeExecResult {
     pub stderr: Vec<u8>,
     pub exit_code: i32,
     pub error: Option<String>,
+    /// Optional host-signed execution attestation receipt (RFC-0003 §11.1 #3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation: Option<SignedExecutionAttestation>,
 }
 
 /// Durable result view returned by the control API.
@@ -470,6 +482,9 @@ pub struct ExecRecord {
     pub stderr: Vec<u8>,
     pub exit_code: Option<i32>,
     pub error: Option<String>,
+    /// Optional host-signed execution attestation receipt (RFC-0003 §11.1 #3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation: Option<SignedExecutionAttestation>,
 }
 
 /// Runtime specification carried with a node command.
@@ -3797,6 +3812,9 @@ pub struct NodeEvent {
     pub observed: SandboxStateWire,
     pub checkpoint: Option<CheckpointRef>,
     pub error: Option<String>,
+    /// Optional host-signed checkpoint attestation receipt (RFC-0003 §11.1 #3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation: Option<SignedExecutionAttestation>,
 }
 
 /// Default page size for paginated list APIs (`GET /v1/sandboxes`, `GET /v1/operations`).
@@ -5414,7 +5432,15 @@ impl ControlStore for MemoryStore {
             existing.cuda_checkpoint_available = metrics.cuda_checkpoint_available;
             existing.trusted_tenant_scope = metrics.trusted_tenant_scope;
             existing.host_zram = metrics.host_zram;
+            if let Some(pk) = metrics.attestation_public_key {
+                existing.attestation_public_key = Some(pk.clone());
+                upsert_attestation_key_in_vec(&mut self.state.attestation_keys, pk);
+            }
         } else {
+            let attestation_public_key = metrics.attestation_public_key;
+            if let Some(pk) = &attestation_public_key {
+                upsert_attestation_key_in_vec(&mut self.state.attestation_keys, pk.clone());
+            }
             let index = self.state.nodes.len();
             self.state.nodes.push(PersistedNode {
                 id: node.0.clone(),
@@ -5459,6 +5485,7 @@ impl ControlStore for MemoryStore {
                 cuda_checkpoint_available: metrics.cuda_checkpoint_available,
                 trusted_tenant_scope: metrics.trusted_tenant_scope,
                 host_zram: metrics.host_zram,
+                attestation_public_key,
             });
             self.indexes.node_by_id.insert(node.0.clone(), index);
         }
@@ -5622,6 +5649,10 @@ pub struct ControlState {
     pub exchanges: Vec<ExchangeRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub private_networks: Vec<PrivateNetworkRecord>,
+    /// Active and rotated node/control Ed25519 attestation public keys for
+    /// offline verification (never contains private key material).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attestation_keys: Vec<AttestationPublicKey>,
     next_sequence: u64,
 }
 
@@ -6095,6 +6126,10 @@ pub struct NodeHeartbeatMetrics {
     /// Optional host-level Linux `zram` compressed-RAM swap pool telemetry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_zram: Option<HostZramStatus>,
+    /// Optional host Ed25519 public key advertised for verifying execution and
+    /// checkpoint attestation receipts (NEVER contains private key material).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation_public_key: Option<AttestationPublicKey>,
 }
 
 impl Default for NodeHeartbeatMetrics {
@@ -6130,6 +6165,7 @@ impl Default for NodeHeartbeatMetrics {
             cuda_checkpoint_available: false,
             trusted_tenant_scope: None,
             host_zram: None,
+            attestation_public_key: None,
         }
     }
 }
@@ -6200,6 +6236,8 @@ pub struct PersistedNode {
     pub trusted_tenant_scope: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_zram: Option<HostZramStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation_public_key: Option<AttestationPublicKey>,
 }
 
 impl PersistedNode {
@@ -6385,6 +6423,9 @@ pub struct NodeCapacityView {
     /// Optional host-level Linux `zram` compressed-RAM swap telemetry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_zram: Option<HostZramStatus>,
+    /// Optional active host Ed25519 attestation public key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation_public_key: Option<AttestationPublicKey>,
 }
 
 impl NodeCapacityView {
@@ -6747,6 +6788,7 @@ impl ControlState {
                     cuda_checkpoint_available: node.cuda_checkpoint_available,
                     trusted_tenant_scope: node.trusted_tenant_scope.clone(),
                     host_zram: node.host_zram.clone(),
+                    attestation_public_key: node.attestation_public_key.clone(),
                 }
             })
             .collect()
@@ -10065,6 +10107,26 @@ pub struct PersistedExecResult {
     pub stderr: Vec<u8>,
     pub exit_code: Option<i32>,
     pub error: Option<String>,
+    /// Optional host-signed execution attestation receipt (RFC-0003 §11.1 #3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation: Option<SignedExecutionAttestation>,
+}
+
+pub(crate) fn upsert_attestation_key_in_vec(
+    keys: &mut Vec<AttestationPublicKey>,
+    key: AttestationPublicKey,
+) {
+    if let Some(existing) = keys.iter_mut().find(|k| k.key_id == key.key_id) {
+        *existing = key;
+    } else {
+        keys.push(key);
+    }
+    keys.sort_by(|a, b| {
+        a.node_id
+            .cmp(&b.node_id)
+            .then_with(|| a.created_at_unix_ms.cmp(&b.created_at_unix_ms))
+            .then_with(|| a.key_id.cmp(&b.key_id))
+    });
 }
 
 impl ControlState {
@@ -10662,7 +10724,14 @@ impl<S: ControlStore> ControlPlane<S> {
                     .trusted_tenant_scope
                     .clone_from(&metrics.trusted_tenant_scope);
                 existing.host_zram.clone_from(&metrics.host_zram);
+                if let Some(pk) = &metrics.attestation_public_key {
+                    existing.attestation_public_key = Some(pk.clone());
+                    upsert_attestation_key_in_vec(&mut state.attestation_keys, pk.clone());
+                }
             } else {
+                if let Some(pk) = &metrics.attestation_public_key {
+                    upsert_attestation_key_in_vec(&mut state.attestation_keys, pk.clone());
+                }
                 state.nodes.push(PersistedNode {
                     id: node.0.clone(),
                     last_heartbeat_unix_ms: now_unix_ms,
@@ -10706,6 +10775,7 @@ impl<S: ControlStore> ControlPlane<S> {
                     cuda_checkpoint_available: metrics.cuda_checkpoint_available,
                     trusted_tenant_scope: metrics.trusted_tenant_scope.clone(),
                     host_zram: metrics.host_zram.clone(),
+                    attestation_public_key: metrics.attestation_public_key.clone(),
                 });
             }
             if !metrics.recent_activity_sandboxes.is_empty() {
@@ -10995,6 +11065,7 @@ impl<S: ControlStore> ControlPlane<S> {
                     stderr: existing.stderr.clone(),
                     exit_code: existing.exit_code,
                     error: existing.error.clone(),
+                    attestation: existing.attestation.clone(),
                 });
             }
             if mabox_core::fsm::sandbox::validate_exec_running_for_completion(
@@ -11018,6 +11089,7 @@ impl<S: ControlStore> ControlPlane<S> {
                     Some(result.exit_code)
                 },
                 error: result.error,
+                attestation: result.attestation,
             };
             let public = ExecRecord {
                 operation_id: record.operation_id.clone(),
@@ -11026,6 +11098,7 @@ impl<S: ControlStore> ControlPlane<S> {
                 stderr: record.stderr.clone(),
                 exit_code: record.exit_code,
                 error: record.error.clone(),
+                attestation: record.attestation.clone(),
             };
             state.exec_results.push(record);
             let operation = &mut state.operations[operation_index];
@@ -12223,6 +12296,9 @@ impl<S: ControlStore> ControlPlane<S> {
                     if existing.gpu_compat.is_none() {
                         existing.gpu_compat = derived_gpu_compat;
                     }
+                    if existing.attestation.is_none() && event.attestation.is_some() {
+                        existing.attestation.clone_from(&event.attestation);
+                    }
                 } else {
                     state.checkpoints.push(CheckpointRecord {
                         tenant: key.tenant.clone(),
@@ -12241,6 +12317,7 @@ impl<S: ControlStore> ControlPlane<S> {
                         durable_unix_ms: None,
                         snapshot_kind,
                         metadata: live_snapshot_metadata,
+                        attestation: event.attestation.clone(),
                     });
                 }
             }
@@ -13318,6 +13395,7 @@ impl<S: ControlStore> ControlPlane<S> {
                     remote_state: event.remote_state.clone(),
                     snapshot_kind,
                     metadata,
+                    attestation: None,
                 };
                 state.checkpoints.push(rec.clone());
                 rec
@@ -14097,6 +14175,7 @@ impl<S: ControlStore> ControlPlane<S> {
                     durable_unix_ms,
                     snapshot_kind: CheckpointKind::FullMemoryAndDisk,
                     metadata: BTreeMap::new(),
+                    attestation: None,
                 });
             }
             state.next_sequence = state.next_sequence.saturating_add(1);
@@ -15549,6 +15628,7 @@ mod tests {
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
             )
             .expect("running");
@@ -15631,6 +15711,7 @@ mod tests {
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
             )
             .expect("running event");
@@ -15674,6 +15755,7 @@ mod tests {
                     stderr: Vec::new(),
                     exit_code: 0,
                     error: None,
+                    attestation: None,
                 },
             )
             .expect("result");
@@ -15705,6 +15787,7 @@ mod tests {
             observed: SandboxStateWire::Running,
             checkpoint: None,
             error: None,
+            attestation: None,
         };
         assert!(matches!(
             plane.apply_node_event(&key("t1", "s1"), stale),
@@ -15758,6 +15841,7 @@ mod tests {
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
             )
             .expect("start event");
@@ -15846,6 +15930,7 @@ mod tests {
                         checkpoint_id: "cp-1".into(),
                     }),
                     error: None,
+                    attestation: None,
                 },
             )
             .expect("event");
@@ -15918,6 +16003,7 @@ mod tests {
                         checkpoint_id: "cp-1".into(),
                     }),
                     error: None,
+                    attestation: None,
                 },
             )
             .expect("checkpoint event");
@@ -15966,6 +16052,7 @@ mod tests {
                         checkpoint_id: "cp-1".into(),
                     }),
                     error: None,
+                    attestation: None,
                 },
             )
             .expect("checkpoint event");
@@ -15996,6 +16083,7 @@ mod tests {
                     observed: SandboxStateWire::Failed,
                     checkpoint: None,
                     error: Some("target node lost the artifact".into()),
+                    attestation: None,
                 },
             )
             .expect("failed restore event");
@@ -16044,6 +16132,7 @@ mod tests {
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
             )
             .expect("running event");
@@ -16070,6 +16159,7 @@ mod tests {
                         checkpoint_id: "cp-1".into(),
                     }),
                     error: None,
+                    attestation: None,
                 },
             )
             .expect("paused event");
@@ -16110,6 +16200,7 @@ mod tests {
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
             )
             .expect("running event");
@@ -16132,6 +16223,7 @@ mod tests {
                     observed: SandboxStateWire::Stopped,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
             )
             .expect("stopped event");
@@ -16172,6 +16264,7 @@ mod tests {
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
             )
             .expect("running event");
@@ -16191,6 +16284,7 @@ mod tests {
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
             ),
             Err(ControlError::StaleFence { .. })
@@ -16948,6 +17042,7 @@ mod tests {
                         observed: SandboxStateWire::Running,
                         checkpoint: None,
                         error: None,
+                        attestation: None,
                     },
                     1_500,
                 )
@@ -17007,6 +17102,7 @@ mod tests {
                         checkpoint_id: format!("defrag-g{old_gen}-node-dense"),
                     }),
                     error: None,
+                    attestation: None,
                 },
                 3_000,
             )
@@ -17044,6 +17140,7 @@ mod tests {
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
                 3_500,
             )
@@ -17062,6 +17159,7 @@ mod tests {
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
                 4_000,
             )
@@ -17119,6 +17217,7 @@ mod tests {
             observed: SandboxStateWire::Running,
             checkpoint: None,
             error: None,
+            attestation: None,
         };
         let running = control
             .apply_node_event_at(&k_alpha, run_ev.clone(), 1_000)
@@ -17151,6 +17250,7 @@ mod tests {
                         checkpoint_id: "cp-1".into(),
                     }),
                     error: None,
+                    attestation: None,
                 },
                 6_000,
             )
@@ -17206,6 +17306,7 @@ mod tests {
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
                 10_000,
             )
@@ -17255,6 +17356,7 @@ mod tests {
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
                 2_000,
             )
@@ -17288,6 +17390,7 @@ mod tests {
                     observed: SandboxStateWire::Stopped,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
                 12_000,
             )
@@ -17386,6 +17489,7 @@ mod tests {
                         observed: SandboxStateWire::Running,
                         checkpoint: None,
                         error: None,
+                        attestation: None,
                     },
                     1_500 + idx,
                 )
@@ -17453,6 +17557,7 @@ mod tests {
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
                 2_200,
             )
@@ -17588,6 +17693,7 @@ mod tests {
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
                 1_100,
             )
@@ -17652,6 +17758,7 @@ mod tests {
                     stderr: Vec::new(),
                     exit_code: 0,
                     error: None,
+                    attestation: None,
                 },
             )
             .expect("exec finish");
@@ -17718,6 +17825,7 @@ mod tests {
                         checkpoint_id: "cp-26000".into(),
                     }),
                     error: None,
+                    attestation: None,
                 },
                 pause_at + 200,
             )
@@ -17752,6 +17860,7 @@ mod tests {
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
                 resumed_at,
             )
@@ -17831,6 +17940,7 @@ mod tests {
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
                 2_000,
             )
@@ -17850,6 +17960,7 @@ mod tests {
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: Some("transient snapshot upload error".to_owned()),
+                    attestation: None,
                 },
                 8_500,
             )
@@ -17885,6 +17996,7 @@ mod tests {
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: Some("aborted".to_owned()),
+                    attestation: None,
                 },
                 9_100,
             )
@@ -17932,6 +18044,7 @@ mod tests {
                     stderr: Vec::new(),
                     exit_code: 0,
                     error: None,
+                    attestation: None,
                 },
             )
             .expect("exec finished");
@@ -18002,6 +18115,7 @@ mod tests {
                 observed: SandboxStateWire::Running,
                 checkpoint: None,
                 error: None,
+                attestation: None,
             },
             11_500,
         );
@@ -18050,6 +18164,7 @@ mod tests {
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
                 2_000,
             )
@@ -18402,6 +18517,7 @@ mod tests {
                         fence_token: cmd.fence_token,
                         checkpoint: None,
                         error: None,
+                        attestation: None,
                     },
                     ts + 10,
                 )
@@ -18504,6 +18620,7 @@ mod tests {
                             checkpoint_id: cp,
                         }),
                         error: None,
+                        attestation: None,
                     },
                     2_500,
                 )
@@ -18546,6 +18663,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn preemption_single_node_parks_all_sandboxes_in_object_store_when_no_peer_exists() {
         let mut plane = ControlPlane::new(MemoryStore::default());
         let sole = NodeId::new("spot-sole").expect("sole node");
@@ -18597,6 +18715,7 @@ mod tests {
                     fence_token: cmd.fence_token,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
                 1_200,
             )
@@ -18709,6 +18828,7 @@ mod tests {
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
                 1_050,
             )
@@ -18739,6 +18859,7 @@ mod tests {
                         checkpoint_id: "cp-async".to_owned(),
                     }),
                     error: None,
+                    attestation: None,
                 },
                 1_080,
             )
@@ -19602,6 +19723,7 @@ mod tests {
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
                 1_150,
             )
@@ -19717,6 +19839,7 @@ mod tests {
                     observed: SandboxStateWire::Dormant,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
                 2_000,
             )
@@ -19802,6 +19925,7 @@ mod tests {
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
                 12_000,
             )
@@ -19867,6 +19991,7 @@ mod tests {
                         checkpoint_id: "cp-1".into(),
                     }),
                     error: None,
+                    attestation: None,
                 },
                 17_000,
             )
@@ -19902,6 +20027,7 @@ mod tests {
                 observed: SandboxStateWire::Dormant,
                 checkpoint: None,
                 error: None,
+                attestation: None,
             },
             18_000,
         );
@@ -20127,6 +20253,7 @@ mod tests {
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
                 1_100,
             )
@@ -20153,6 +20280,7 @@ mod tests {
                         checkpoint_id: "cp-local-1".to_owned(),
                     }),
                     error: None,
+                    attestation: None,
                 },
                 1_200,
             )
@@ -20336,6 +20464,7 @@ mod tests {
                         observed: SandboxStateWire::Running,
                         checkpoint: None,
                         error: None,
+                        attestation: None,
                     },
                     ts + 10,
                 )
@@ -20432,6 +20561,7 @@ mod tests {
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
                 1_200,
             )
@@ -20494,6 +20624,7 @@ mod tests {
                         checkpoint_id: "cp-1".into(),
                     }),
                     error: None,
+                    attestation: None,
                 },
                 1_300,
             )
@@ -20516,6 +20647,7 @@ mod tests {
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
                 1_400,
             )
@@ -20553,6 +20685,7 @@ mod tests {
                     stderr: Vec::new(),
                     exit_code: 0,
                     error: None,
+                    attestation: None,
                 },
             ),
             Err(ControlError::InvalidNodeState(_))
@@ -20606,6 +20739,7 @@ mod tests {
                         checkpoint_id: "cp-v1".into(),
                     }),
                     error: None,
+                    attestation: None,
                 },
                 1_100,
             )
@@ -20747,6 +20881,7 @@ mod tests {
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
                 1_100,
             )
@@ -21016,6 +21151,7 @@ mod tests {
                     observed: SandboxStateWire::Running,
                     checkpoint: None,
                     error: None,
+                    attestation: None,
                 },
             )
             .expect("running");
@@ -21057,6 +21193,7 @@ mod tests {
                         checkpoint_id: "cp-gpu-1".to_owned(),
                     }),
                     error: None,
+                    attestation: None,
                 },
             )
             .expect("paused");

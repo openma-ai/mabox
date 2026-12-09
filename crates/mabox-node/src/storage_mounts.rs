@@ -3,14 +3,14 @@
 //!
 //! This module implements host-side storage preparation so cloud Firecracker
 //! sandboxes support `MountKind::Memory`, `MountKind::Shadow`, built-in
-//! `env://`/`file://` `VaultRef` secrets, and configurable `disk_size_mib`
-//! rootfs expansion natively — without requiring external `MABOX_MOUNT_HOOK`
-//! or `MABOX_VAULT_HOOK` scripts.
+//! `env://`, `file://`, `vault://`, `gcp://`, and `aws-sm://` `VaultRef`
+//! secrets, and configurable `disk_size_mib` rootfs expansion natively —
+//! without requiring external `MABOX_MOUNT_HOOK` or `MABOX_VAULT_HOOK` scripts.
 //!
 //! External hooks remain strictly required (fail-closed) only for:
 //! - `MountKind::HostPath` in cloud Firecracker (`MABOX_MOUNT_HOOK`)
-//! - External secret manager URIs such as `vault://`, `gcp://`, or `aws-sm://`
-//!   that are not satisfied via `secret_overrides` (`MABOX_VAULT_HOOK`).
+//! - Custom internal KMS URI schemes or unconfigured external providers
+//!   not satisfied via `secret_overrides` (`MABOX_VAULT_HOOK`).
 
 use std::collections::BTreeMap;
 use std::env;
@@ -25,6 +25,8 @@ use mabox_control::{
 };
 use mabox_oci::{Ext4PackOptions, pack_ext4_rootfs};
 use mabox_storage::{Digest, LayerStore, clone_file_cow};
+
+use crate::secret_resolver::{SecretBytes, SecretResolver};
 
 const MIB: u64 = 1024 * 1024;
 const VAULT_MOUNT_DIR: &str = "/run/mabox-vaults";
@@ -129,8 +131,8 @@ pub struct PreparedFirecrackerMounts {
     pub vfs_mounts: Vec<PreparedVfsMount>,
     /// `true` when at least one mount uses `MountKind::HostPath`.
     pub needs_external_mount_hook: bool,
-    /// `true` when at least one `VaultRef` uses an external URI scheme not
-    /// handled natively (`env://`, `file://`, or `secret_overrides`).
+    /// `true` when at least one `VaultRef` uses a custom or unconfigured
+    /// external URI scheme not resolved natively or via `secret_overrides`.
     pub needs_external_vault_hook: bool,
 }
 
@@ -452,49 +454,12 @@ fn copy_dir_with_hide_paths(
 fn resolve_builtin_vault_secret(
     vault: &VaultRef,
     secret_overrides: &BTreeMap<String, String>,
-) -> Result<Option<Vec<u8>>, String> {
-    if let Some(val) = secret_overrides
-        .get(&vault.name)
-        .or_else(|| secret_overrides.get(&vault.secret_ref))
-    {
-        return Ok(Some(val.as_bytes().to_vec()));
-    }
-    if let Some(var_name) = vault.secret_ref.strip_prefix("env://") {
-        let var_name = var_name.trim();
-        if var_name.is_empty() {
-            return Err(format!(
-                "vault {} has empty env:// variable name",
-                vault.name
-            ));
-        }
-        let value = env::var(var_name).map_err(|_| {
-            format!(
-                "vault {} secret_ref env://{var_name} is not set on host",
-                vault.name
-            )
-        })?;
-        return Ok(Some(value.into_bytes()));
-    }
-    if let Some(file_path) = vault.secret_ref.strip_prefix("file://") {
-        let p = Path::new(file_path);
-        if !p.is_absolute() {
-            return Err(format!(
-                "vault {} secret_ref {} must use an absolute path",
-                vault.name, vault.secret_ref
-            ));
-        }
-        let bytes = fs::read(p).map_err(|err| {
-            format!(
-                "vault {} failed to read secret file {}: {err}",
-                vault.name,
-                p.display()
-            )
-        })?;
-        return Ok(Some(bytes));
-    }
-    // External secret URI scheme (e.g. `vault://`, `gcp://`, `aws-sm://`)
-    // requires an operator-provided `MABOX_VAULT_HOOK`.
-    Ok(None)
+    resolver: &SecretResolver,
+    tenant: Option<&str>,
+) -> Result<Option<SecretBytes>, String> {
+    resolver
+        .resolve_vault_or_defer(vault, secret_overrides, tenant)
+        .map_err(|err| format!("vault {} secret resolution failed: {err}", vault.name))
 }
 
 fn unique_temp_dir(parent: &Path, prefix: &str) -> Result<PathBuf, String> {
@@ -508,19 +473,50 @@ fn unique_temp_dir(parent: &Path, prefix: &str) -> Result<PathBuf, String> {
 }
 
 /// Prepares all native Firecracker mounts and built-in `VaultRef` secret
-/// drives under `<sandbox_dir>/mounts/`.
+/// drives under `<sandbox_dir>/mounts/`, using host environment secret resolver
+/// configuration.
 ///
 /// # Errors
 ///
-/// Returns an actionable error string when a mount source or built-in secret
-/// cannot be materialized or validated.
-#[allow(clippy::too_many_lines)]
+/// Returns an actionable error string when a mount source or secret cannot be
+/// materialized or validated.
 pub fn prepare_firecracker_mounts(
     storage: &LayerStore,
     sandbox_dir: &Path,
     policy: &SandboxPolicy,
     secret_overrides: &BTreeMap<String, String>,
     options: &PrepareMountsOptions,
+) -> Result<PreparedFirecrackerMounts, String> {
+    let resolver = SecretResolver::from_env();
+    let tenant = policy.labels.get("mabox.tenant").map(String::as_str);
+    prepare_firecracker_mounts_with_resolver(
+        storage,
+        sandbox_dir,
+        policy,
+        secret_overrides,
+        options,
+        &resolver,
+        tenant,
+    )
+}
+
+/// Prepares all native Firecracker mounts and `VaultRef` secret drives under
+/// `<sandbox_dir>/mounts/` using an explicit [`SecretResolver`] and optional
+/// `tenant` isolation scope.
+///
+/// # Errors
+///
+/// Returns an actionable error string when a mount source or secret cannot be
+/// materialized or violates tenant isolation.
+#[allow(clippy::too_many_lines)]
+pub fn prepare_firecracker_mounts_with_resolver(
+    storage: &LayerStore,
+    sandbox_dir: &Path,
+    policy: &SandboxPolicy,
+    secret_overrides: &BTreeMap<String, String>,
+    options: &PrepareMountsOptions,
+    resolver: &SecretResolver,
+    tenant: Option<&str>,
 ) -> Result<PreparedFirecrackerMounts, String> {
     let mut out = PreparedFirecrackerMounts::default();
     let mounts_dir = sandbox_dir.join("mounts");
@@ -761,12 +757,15 @@ pub fn prepare_firecracker_mounts(
         }
     }
 
-    // Resolve built-in VaultRef entries (`env://`, `file://`, or `secret_overrides`)
-    // into a single shared read-only ext4 drive; flag unknown external URI schemes
-    // so `apply_policy_hooks` fails closed when `MABOX_VAULT_HOOK` is unset.
-    let mut builtin_secrets: Vec<(String, Vec<u8>)> = Vec::new();
+    // Resolve built-in & native external VaultRef entries (`env://`, `file://`,
+    // `vault://`, `gcp://`, `aws-sm://`, or `secret_overrides`) into a single
+    // shared read-only ext4 drive; flag unconfigured/custom external URI schemes
+    // so `apply_policy_hooks` delegates to `MABOX_VAULT_HOOK` (or fails closed).
+    let mut builtin_secrets: Vec<(String, SecretBytes)> = Vec::new();
     for vault in &policy.vaults {
-        if let Some(bytes) = resolve_builtin_vault_secret(vault, secret_overrides)? {
+        if let Some(bytes) =
+            resolve_builtin_vault_secret(vault, secret_overrides, resolver, tenant)?
+        {
             builtin_secrets.push((vault.mount_path.clone(), bytes));
         } else {
             out.needs_external_vault_hook = true;
@@ -781,10 +780,11 @@ pub fn prepare_firecracker_mounts(
         for (idx, (target_path, bytes)) in builtin_secrets.into_iter().enumerate() {
             let entry_name = format!("s{idx}");
             let staged_file = stage.join(&entry_name);
-            if let Err(err) = write_secret_file_0400(&staged_file, &bytes) {
+            if let Err(err) = write_secret_file_0400(&staged_file, bytes.as_bytes()) {
                 let _ = fs::remove_dir_all(&stage);
                 return Err(err);
             }
+            drop(bytes);
             vault_binds.push(GuestMountDirective::VaultBind {
                 source_path: format!("{VAULT_MOUNT_DIR}/{entry_name}"),
                 target_path,
@@ -1232,6 +1232,164 @@ done
             "mabox.mount=vfs:1:/.mabox/harness:ro mabox.bind=/.mabox/harness/bin/opencode:/usr/local/bin/opencode"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn prepare_firecracker_mounts_resolves_external_vault_gcp_aws_sm_and_enforces_tenant_isolation()
+    {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        use crate::secret_resolver::{SecretBytes, SecretResolver, SecretResolverConfig};
+
+        fn spawn_one_shot_json_server(
+            expected_requests: usize,
+            handler: impl Fn(&str) -> (u16, String) + Send + 'static,
+        ) -> (std::net::SocketAddr, thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+            let addr = listener.local_addr().expect("local addr");
+            let handle = thread::spawn(move || {
+                for _ in 0..expected_requests {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    let mut buf = [0_u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let (status, body) = handler(&raw);
+                    let resp = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            });
+            (addr, handle)
+        }
+
+        let (vault_addr, vault_srv) = spawn_one_shot_json_server(1, |_| {
+            (
+                200,
+                serde_json::json!({
+                    "data": {
+                        "data": { "token": "from-vault-native" },
+                        "metadata": { "version": 1, "destroyed": false, "deletion_time": "" }
+                    }
+                })
+                .to_string(),
+            )
+        });
+        let gcp_b64 = mabox_oci::base64_encode(b"from-gcp-native");
+        let (gcp_addr, gcp_srv) = spawn_one_shot_json_server(1, move |_| {
+            (
+                200,
+                serde_json::json!({ "payload": { "data": gcp_b64 } }).to_string(),
+            )
+        });
+        let (aws_addr, aws_srv) = spawn_one_shot_json_server(1, |_| {
+            (
+                200,
+                serde_json::json!({ "SecretString": r#"{"key":"from-aws-sm-native"}"# })
+                    .to_string(),
+            )
+        });
+
+        let cfg = SecretResolverConfig {
+            vault_addr: Some(format!("http://{vault_addr}")),
+            vault_token: Some(SecretBytes::from_string("hvs.vault-tok".to_owned())),
+            gcp_secret_api_base: format!("http://{gcp_addr}"),
+            gcp_secret_api_base_explicit: true,
+            gcp_secret_token: Some(SecretBytes::from_string("ya29.gcp-tok".to_owned())),
+            aws_sm_endpoint: Some(format!("http://{aws_addr}")),
+            aws_region: Some("us-east-1".to_owned()),
+            aws_access_key_id: Some("AKIAEXAMPLE".to_owned()),
+            aws_secret_access_key: Some(SecretBytes::from_string("SECRETEXAMPLE".to_owned())),
+            ..SecretResolverConfig::default()
+        };
+        let resolver = SecretResolver::new(cfg);
+
+        let dir = temp_test_dir("fc-ext-vaults");
+        let storage = LayerStore::new(dir.join("storage"));
+        let sandbox_dir = dir.join("sb-ext");
+        fs::create_dir_all(&sandbox_dir).expect("sandbox dir");
+        let opts = PrepareMountsOptions {
+            mke2fs_bin: Some(write_mock_mke2fs_script(&dir)),
+        };
+
+        let mut policy = SandboxPolicy {
+            vaults: vec![
+                VaultRef {
+                    name: "v1".into(),
+                    secret_ref: "vault://secret/tenant-a/db#token".into(),
+                    mount_path: "/run/secrets/v1".into(),
+                    read_only: true,
+                },
+                VaultRef {
+                    name: "g1".into(),
+                    secret_ref: "gcp://proj-x/tenant-a-api@latest".into(),
+                    mount_path: "/run/secrets/g1".into(),
+                    read_only: true,
+                },
+                VaultRef {
+                    name: "a1".into(),
+                    secret_ref: "aws-sm://tenant-a/app#key".into(),
+                    mount_path: "/run/secrets/a1".into(),
+                    read_only: true,
+                },
+            ],
+            ..SandboxPolicy::default()
+        };
+        policy
+            .labels
+            .insert("mabox.tenant".to_owned(), "tenant-a".to_owned());
+
+        let prepared = prepare_firecracker_mounts_with_resolver(
+            &storage,
+            &sandbox_dir,
+            &policy,
+            &BTreeMap::new(),
+            &opts,
+            &resolver,
+            Some("tenant-a"),
+        )
+        .expect("native external vault resolution must succeed");
+        assert!(!prepared.needs_external_vault_hook);
+        assert_eq!(prepared.drives.len(), 1);
+        let vault_img = fs::read_to_string(&prepared.drives[0].host_path).expect("vault img");
+        assert!(vault_img.contains("from-vault-native"));
+        assert!(vault_img.contains("from-gcp-native"));
+        assert!(vault_img.contains("from-aws-sm-native"));
+
+        // Cross-tenant VaultRef MUST fail closed (never defer to hook!).
+        let cross_tenant_policy = SandboxPolicy {
+            vaults: vec![VaultRef {
+                name: "cross".into(),
+                secret_ref: "vault://secret/tenant-b/db#token".into(),
+                mount_path: "/run/secrets/cross".into(),
+                read_only: true,
+            }],
+            ..SandboxPolicy::default()
+        };
+        let err = prepare_firecracker_mounts_with_resolver(
+            &storage,
+            &dir.join("sb-cross"),
+            &cross_tenant_policy,
+            &BTreeMap::new(),
+            &opts,
+            &resolver,
+            Some("tenant-a"),
+        )
+        .unwrap_err();
+        assert!(err.contains("tenant secret isolation violation"));
+
+        vault_srv.join().expect("vault srv");
+        gcp_srv.join().expect("gcp srv");
+        aws_srv.join().expect("aws srv");
         let _ = fs::remove_dir_all(&dir);
     }
 }

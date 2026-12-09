@@ -13,6 +13,27 @@ use mabox_control::{NetworkAction, NetworkPolicy, SandboxPolicy, UpstreamProxyPo
 use mabox_core::SandboxId;
 use mabox_proxy::{EgressProxyPolicy, ProxySecretBinding, ProxyServerHandle, UpstreamProxyConfig};
 
+use crate::secret_resolver::SecretResolver;
+
+/// Resolves a secret reference for `mabox-proxy` placeholder injection or upstream
+/// proxy credentials via [`SecretResolver`], keeping plaintext strictly in host RAM.
+///
+/// # Errors
+///
+/// Returns a redacted error message if URI parsing, tenant scoping, or secret
+/// retrieval fails.
+pub(crate) fn resolve_proxy_secret(
+    resolver: &SecretResolver,
+    secret_overrides: &BTreeMap<String, String>,
+    secret_ref: &str,
+    alias: &str,
+    tenant: Option<&str>,
+) -> Result<String, String> {
+    resolver
+        .resolve_string(secret_ref, secret_overrides, Some(alias), tenant)
+        .map_err(|err| format!("secret {alias} ({secret_ref}): {err}"))
+}
+
 /// Returns `true` when `policy` requires spawning the host-side `mabox-proxy`
 /// egress daemon for secret injection, host filtering, or upstream proxy chaining.
 #[must_use]
@@ -334,5 +355,133 @@ mod tests {
         assert_eq!(handle.policy().secrets[0].env_name, "GITHUB_TOKEN");
 
         handle.shutdown();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn egress_proxy_resolves_vault_gcp_and_aws_sm_with_tenant_isolation() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        use crate::secret_resolver::{SecretBytes, SecretResolver, SecretResolverConfig};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock secret server");
+        let addr = listener.local_addr().expect("local addr");
+        let gcp_b64 = mabox_oci::base64_encode(b"gcp_real_proxy_pass");
+        let srv = thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0_u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let first_line = raw.lines().next().unwrap_or("");
+                let body = if first_line.contains("/v1/secret/data/tenant-a/gh") {
+                    serde_json::json!({
+                        "data": {
+                            "data": { "token": "vault_ghp_real_secret" },
+                            "metadata": { "version": 1, "destroyed": false, "deletion_time": "" }
+                        }
+                    })
+                    .to_string()
+                } else if first_line
+                    .contains("/v1/projects/p1/secrets/tenant-a-proxy/versions/latest:access")
+                {
+                    serde_json::json!({ "payload": { "data": gcp_b64 } }).to_string()
+                } else {
+                    serde_json::json!({ "SecretString": r#"{"user":"aws_proxy_user"}"# })
+                        .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let cfg = SecretResolverConfig {
+            vault_addr: Some(format!("http://{addr}")),
+            vault_token: Some(SecretBytes::from_string("hvs.proxy-test".to_owned())),
+            gcp_secret_api_base: format!("http://{addr}"),
+            gcp_secret_api_base_explicit: true,
+            gcp_secret_token: Some(SecretBytes::from_string("ya29.proxy-test".to_owned())),
+            aws_sm_endpoint: Some(format!("http://{addr}")),
+            aws_region: Some("us-east-1".to_owned()),
+            aws_access_key_id: Some("AKIAPROXY".to_owned()),
+            aws_secret_access_key: Some(SecretBytes::from_string("SECRETPROXY".to_owned())),
+            ..SecretResolverConfig::default()
+        };
+        let resolver = SecretResolver::new(cfg);
+
+        let mut policy = SandboxPolicy {
+            network: NetworkPolicy {
+                default_egress: NetworkAction::Allow,
+                upstream_proxy: Some(UpstreamProxyPolicy {
+                    endpoint: "http://proxy.vendor.example:8080".to_owned(),
+                    username_secret_ref: Some("aws-sm://tenant-a/proxy#user".to_owned()),
+                    password_secret_ref: Some("gcp://p1/tenant-a-proxy".to_owned()),
+                    ..UpstreamProxyPolicy::default()
+                }),
+                ..NetworkPolicy::default()
+            },
+            secrets: vec![SecretBinding {
+                env_name: "GITHUB_TOKEN".to_owned(),
+                placeholder: "mabox_ph_gh_ext".to_owned(),
+                allowed_hosts: vec!["api.github.com".to_owned()],
+                secret_ref: "vault://secret/tenant-a/gh#token".to_owned(),
+            }],
+            ..SandboxPolicy::default()
+        };
+        policy
+            .labels
+            .insert("mabox.tenant".to_owned(), "tenant-a".to_owned());
+        let overrides = BTreeMap::new();
+        let sb_id = SandboxId::new("sb-ext-proxy").unwrap();
+        let tenant = policy.labels.get("mabox.tenant").map(String::as_str);
+
+        let (compiled, guest_env) = build_egress_proxy_policy(
+            &sb_id,
+            &policy,
+            None,
+            BTreeMap::new(),
+            |secret_ref, label| {
+                resolve_proxy_secret(&resolver, &overrides, secret_ref, label, tenant)
+            },
+        )
+        .expect("build proxy policy with external resolvers");
+
+        // Plaintext stays strictly in host-side compiled policy, NEVER in guest env!
+        assert_eq!(
+            guest_env.get("GITHUB_TOKEN").map(String::as_str),
+            Some("mabox_ph_gh_ext")
+        );
+        assert!(!format!("{guest_env:?}").contains("vault_ghp_real_secret"));
+        assert!(!format!("{guest_env:?}").contains("gcp_real_proxy_pass"));
+        assert!(!format!("{guest_env:?}").contains("aws_proxy_user"));
+        assert_eq!(compiled.secrets[0].secret_value, "vault_ghp_real_secret");
+        let upstream = compiled.upstream_proxy.as_ref().expect("upstream");
+        assert_eq!(upstream.username.as_deref(), Some("aws_proxy_user"));
+        assert_eq!(upstream.password.as_deref(), Some("gcp_real_proxy_pass"));
+
+        // Cross-tenant secret ref in proxy binding is rejected deterministically!
+        let mut bad_policy = policy;
+        bad_policy.secrets[0].secret_ref = "vault://secret/tenant-b/gh#token".to_owned();
+        let err = build_egress_proxy_policy(
+            &sb_id,
+            &bad_policy,
+            None,
+            BTreeMap::new(),
+            |secret_ref, label| {
+                resolve_proxy_secret(&resolver, &overrides, secret_ref, label, Some("tenant-a"))
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("tenant secret isolation violation"));
+
+        srv.join().expect("mock server");
     }
 }

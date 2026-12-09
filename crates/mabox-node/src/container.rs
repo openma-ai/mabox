@@ -439,6 +439,7 @@ pub struct ContainerRuntime {
     last_telemetry: HashMap<SandboxId, SandboxTelemetrySnapshot>,
     used_vcpus: u32,
     used_memory_mib: u64,
+    secret_resolver: crate::secret_resolver::SecretResolver,
 }
 
 struct StagedShadowMount {
@@ -458,7 +459,19 @@ impl ContainerRuntime {
             last_telemetry: HashMap::new(),
             used_vcpus: 0,
             used_memory_mib: 0,
+            secret_resolver: crate::secret_resolver::SecretResolver::from_env(),
         }
+    }
+
+    /// Overrides the host-side [`crate::SecretResolver`] used for `mabox-proxy`
+    /// secret resolution (`vault://`, `gcp://`, `aws-sm://`, `env://`, `file://`).
+    #[must_use]
+    pub fn with_secret_resolver(
+        mut self,
+        resolver: crate::secret_resolver::SecretResolver,
+    ) -> Self {
+        self.secret_resolver = resolver;
+        self
     }
 
     /// Returns the active runtime configuration.
@@ -628,64 +641,20 @@ impl ContainerRuntime {
         self.used_memory_mib = self.used_memory_mib.saturating_sub(u64::from(memory_mib));
     }
 
-    fn resolve_secret_ref(&self, secret_ref: &str) -> Result<String, ContainerRuntimeError> {
-        if let Some(value) = self.config.secret_overrides.get(secret_ref) {
-            if value.is_empty() {
-                return Err(ContainerRuntimeError::Policy(format!(
-                    "secret override for {secret_ref} must not be empty"
-                )));
-            }
-            return Ok(value.clone());
-        }
-        if let Some(var_name) = secret_ref.strip_prefix("env://") {
-            if var_name.is_empty()
-                || var_name
-                    .bytes()
-                    .any(|byte| byte == b'=' || byte == 0 || byte.is_ascii_control())
-            {
-                return Err(ContainerRuntimeError::Policy(format!(
-                    "invalid env secret_ref: {secret_ref}"
-                )));
-            }
-            let value = env::var(var_name).map_err(|_| {
-                ContainerRuntimeError::Policy(format!(
-                    "required secret environment variable {var_name} is not set on host"
-                ))
-            })?;
-            if value.is_empty() {
-                return Err(ContainerRuntimeError::Policy(format!(
-                    "required secret environment variable {var_name} is empty on host"
-                )));
-            }
-            return Ok(value);
-        }
-        if let Some(raw_path) = secret_ref.strip_prefix("file://") {
-            let path = Path::new(raw_path);
-            if !path.is_absolute()
-                || path
-                    .components()
-                    .any(|component| matches!(component, Component::ParentDir))
-            {
-                return Err(ContainerRuntimeError::Policy(format!(
-                    "file secret_ref must be a clean absolute path: {secret_ref}"
-                )));
-            }
-            let raw = fs::read_to_string(path).map_err(|error| {
-                ContainerRuntimeError::Policy(format!(
-                    "failed to read secret file {raw_path}: {error}"
-                ))
-            })?;
-            let trimmed = raw.trim_end_matches(['\r', '\n']);
-            if trimmed.is_empty() {
-                return Err(ContainerRuntimeError::Policy(format!(
-                    "secret file {raw_path} is empty"
-                )));
-            }
-            return Ok(trimmed.to_owned());
-        }
-        Err(ContainerRuntimeError::Policy(format!(
-            "unsupported secret_ref scheme: {secret_ref} (expected env:// or file://)"
-        )))
+    fn resolve_secret_ref(
+        &self,
+        secret_ref: &str,
+        alias: &str,
+        tenant: Option<&str>,
+    ) -> Result<String, ContainerRuntimeError> {
+        crate::egress_proxy::resolve_proxy_secret(
+            &self.secret_resolver,
+            &self.config.secret_overrides,
+            secret_ref,
+            alias,
+            tenant,
+        )
+        .map_err(ContainerRuntimeError::Policy)
     }
 
     fn policy_uses_builtin_proxy(policy: &SandboxPolicy) -> bool {
@@ -726,13 +695,14 @@ impl ContainerRuntime {
                 id.as_str()
             )));
         };
+        let tenant = record.policy.labels.get("mabox.tenant").map(String::as_str);
         crate::egress_proxy::hot_reload_proxy_handle(
             id,
             handle,
             network,
             drain_active,
-            |secret_ref, _label| {
-                self.resolve_secret_ref(secret_ref)
+            |secret_ref, label| {
+                self.resolve_secret_ref(secret_ref, label, tenant)
                     .map_err(|e| e.to_string())
             },
         )
@@ -750,13 +720,14 @@ impl ContainerRuntime {
             return Ok((None, None, BTreeMap::new()));
         }
 
+        let tenant = policy.labels.get("mabox.tenant").map(String::as_str);
         let (proxy_policy, mut proxy_env) = crate::egress_proxy::build_egress_proxy_policy(
             id,
             policy,
             self.config.proxy_extra_upstream_ca_pem.clone(),
             self.config.proxy_dns_overrides.clone(),
-            |secret_ref, _label| {
-                self.resolve_secret_ref(secret_ref)
+            |secret_ref, label| {
+                self.resolve_secret_ref(secret_ref, label, tenant)
                     .map_err(|e| e.to_string())
             },
         )

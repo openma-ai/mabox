@@ -1,7 +1,7 @@
 //! Core orchestration engine for Isolated Agent Worktrees (`mabox-workspace`).
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -28,8 +28,8 @@ use crate::git::{
 };
 use crate::patch::{PatchSummary, validate_patch};
 use crate::registry::{
-    BaseDiskMeta, StepRecord, WorktreeMode, WorktreeRecord, WorktreeRegistry, WorktreeState,
-    validate_worktree_name,
+    BaseDiskMeta, FileLockGuard, StepRecord, WorktreeMode, WorktreeRecord, WorktreeRegistry,
+    WorktreeState, acquire_file_lock, atomic_rename_replace, validate_worktree_name,
 };
 
 static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -302,9 +302,58 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
         )
     }
 
-    fn save_registry(&self, registry: &WorktreeRegistry) -> Result<(), WorkspaceError> {
-        let _ = registry.save(&self.settings.worktrees_root)?;
-        Ok(())
+    fn update_registry<T, F>(&self, f: F) -> Result<T, WorkspaceError>
+    where
+        F: FnOnce(&mut WorktreeRegistry) -> Result<T, WorkspaceError>,
+    {
+        WorktreeRegistry::update_locked(
+            &self.settings.worktrees_root,
+            &self.settings.repo_root,
+            &self.settings.endpoint,
+            &self.settings.tenant,
+            f,
+        )
+    }
+
+    fn unique_artifact_stem(name: &str) -> String {
+        let seq = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+        let suffix = unix_now_ms() % 100_000;
+        format!("{name}-{}-{suffix}-{seq}", std::process::id())
+    }
+
+    fn cleanup_local_artifacts(&self, record: &WorktreeRecord, remove_lowerdir: bool) {
+        let project_dir = self.project_dir();
+        if let Some(stage_dir) = &record.stage_dir
+            && stage_dir.exists()
+        {
+            remove_dir_fast(&project_dir, stage_dir);
+        }
+        if let Some(patch_path) = &record.host_delta_patch
+            && patch_path.exists()
+        {
+            let _ = fs::remove_file(patch_path);
+        }
+        if let Some(disk_path) = &record.disk_image
+            && disk_path.exists()
+        {
+            let _ = fs::remove_file(disk_path);
+        }
+        if remove_lowerdir
+            && let Some(lower) = &record.frozen_lowerdir
+            && lower.exists()
+        {
+            remove_dir_fast(&project_dir, lower);
+        }
+    }
+
+    async fn cleanup_failed_fork_artifacts(&self, record: &WorktreeRecord, owns_lowerdir: bool) {
+        if let Some(sb_id) = &record.sandbox_id {
+            let _ = self
+                .client
+                .destroy_sandbox(&self.settings.tenant, sb_id)
+                .await;
+        }
+        self.cleanup_local_artifacts(record, owns_lowerdir);
     }
 
     fn project_dir(&self) -> PathBuf {
@@ -402,9 +451,9 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
     pub async fn fork(&self, opts: ForkOptions) -> Result<ForkResult, WorkspaceError> {
         validate_worktree_name(&opts.name)?;
         let config = self.load_config()?;
-        let mut registry = self.load_registry()?;
+        let initial_registry = self.load_registry()?;
 
-        if registry.worktrees.contains_key(&opts.name) {
+        if initial_registry.worktrees.contains_key(&opts.name) {
             return Err(WorkspaceError::AlreadyExists(format!(
                 "worktree `{}` already exists",
                 opts.name
@@ -412,6 +461,7 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
         }
 
         let now = unix_now_ms();
+        let attempt_stem = Self::unique_artifact_stem(&opts.name);
         let effective_hide =
             config.effective_hide_paths(opts.include_default_hides, &opts.extra_hide);
         let mut allow_hosts = config.network.allow_hosts.clone();
@@ -427,15 +477,18 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
 
         // Path A: Fork from another existing worktree (`--from <parent>`).
         if let Some(parent_name) = &opts.from_worktree {
-            let parent = registry
+            let parent = initial_registry
                 .worktrees
                 .get(parent_name)
                 .cloned()
                 .ok_or_else(|| WorkspaceError::NotFound(parent_name.clone()))?;
 
+            let mut parent_checkpoint_update: Option<String> = None;
+            let owns_lowerdir = parent.state == WorktreeState::Staged;
+
             let mut child = if parent.state == WorktreeState::Staged {
                 // Both stay zero-RAM until first exec; O(1) clone backing storage + stage store.
-                let child_stage = self.project_dir().join("stages").join(&opts.name);
+                let child_stage = self.project_dir().join("stages").join(&attempt_stem);
                 if let Some(parent_stage) = &parent.stage_dir
                     && parent_stage.exists()
                 {
@@ -443,17 +496,20 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                 }
                 let (child_lower, child_disk, child_host_delta) =
                     if parent.mode == WorktreeMode::LocalBlock {
-                        let child_disk = self
-                            .project_dir()
-                            .join("disks")
-                            .join(format!("{}.ext4", opts.name));
-                        if let Some(parent_disk) = &parent.disk_image {
-                            clone_disk_image_cow(parent_disk, &child_disk)?;
-                        }
+                        let child_disk = if let Some(parent_disk) = &parent.disk_image {
+                            let dst = self
+                                .project_dir()
+                                .join("disks")
+                                .join(format!("{attempt_stem}.ext4"));
+                            clone_disk_image_cow(parent_disk, &dst)?;
+                            Some(dst)
+                        } else {
+                            None
+                        };
                         let child_delta = if let Some(parent_delta) = &parent.host_delta_patch
                             && parent_delta.is_file()
                         {
-                            let dst = child_stage.join("host-delta.patch");
+                            let dst = self.host_delta_patch_path(&attempt_stem);
                             if let Some(p) = dst.parent() {
                                 fs::create_dir_all(p)?;
                             }
@@ -462,9 +518,9 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                         } else {
                             None
                         };
-                        (None, Some(child_disk), child_delta)
+                        (None, child_disk, child_delta)
                     } else {
-                        let child_lower = self.project_dir().join("bases").join(&opts.name);
+                        let child_lower = self.project_dir().join("bases").join(&attempt_stem);
                         if let Some(parent_lower) = &parent.frozen_lowerdir {
                             freeze_cow_directory(parent_lower, &child_lower, &effective_hide)?;
                         }
@@ -524,7 +580,8 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                         .await?;
                 }
                 let checkpoint_to_fork = if parent.state == WorktreeState::Running {
-                    cp_id.clone()
+                    parent_checkpoint_update = Some(cp_id.clone());
+                    cp_id
                 } else {
                     parent.last_checkpoint_id.clone().ok_or_else(|| {
                         WorkspaceError::InvalidState(format!(
@@ -532,12 +589,6 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                         ))
                     })?
                 };
-
-                if let Some(parent_entry) = registry.worktrees.get_mut(parent_name)
-                    && parent.state == WorktreeState::Running
-                {
-                    parent_entry.last_checkpoint_id = Some(cp_id);
-                }
 
                 let child_sb_id = self.make_sandbox_id(&opts.name);
                 let _ = self
@@ -586,8 +637,25 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                 }
             };
 
-            registry.worktrees.insert(opts.name.clone(), child.clone());
-            self.save_registry(&registry)?;
+            if let Err(err) = self.update_registry(|reg| {
+                if reg.worktrees.contains_key(&opts.name) {
+                    return Err(WorkspaceError::AlreadyExists(format!(
+                        "worktree `{}` already exists",
+                        opts.name
+                    )));
+                }
+                if let Some(cp_id) = &parent_checkpoint_update
+                    && let Some(parent_entry) = reg.worktrees.get_mut(parent_name)
+                {
+                    parent_entry.last_checkpoint_id = Some(cp_id.clone());
+                }
+                reg.worktrees.insert(opts.name.clone(), child.clone());
+                Ok(())
+            }) {
+                self.cleanup_failed_fork_artifacts(&child, owns_lowerdir)
+                    .await;
+                return Err(err);
+            }
 
             let mut initial_exec_output = None;
             if opts.eager || opts.initial_exec.is_some() {
@@ -637,7 +705,7 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
         let selected_template = opts.template.or(config.template.clone());
 
         if is_local {
-            let stage_dir = self.project_dir().join("stages").join(&opts.name);
+            let stage_dir = self.project_dir().join("stages").join(&attempt_stem);
             let backend_pref = config.effective_storage_backend();
             let reflink_ok = supports_file_reflink(&self.project_dir());
             if backend_pref == StorageBackend::BlockExt4 && !reflink_ok {
@@ -698,7 +766,7 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                         let wt_disk = self
                             .project_dir()
                             .join("disks")
-                            .join(format!("{}.ext4", opts.name));
+                            .join(format!("{attempt_stem}.ext4"));
                         clone_disk_image_cow(&base_path, &wt_disk)?;
                         let pending =
                             (meta.checked_out_commit != base_commit).then(|| base_commit.clone());
@@ -718,8 +786,10 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                     if delta.is_empty() {
                         None
                     } else {
-                        fs::create_dir_all(&stage_dir)?;
-                        let patch_path = stage_dir.join("host-delta.patch");
+                        let patch_path = self.host_delta_patch_path(&attempt_stem);
+                        if let Some(parent) = patch_path.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
                         fs::write(&patch_path, delta)?;
                         Some(patch_path)
                     }
@@ -757,7 +827,7 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                     created_at_unix_ms: now,
                 }
             } else {
-                let frozen_lowerdir = self.project_dir().join("bases").join(&opts.name);
+                let frozen_lowerdir = self.project_dir().join("bases").join(&attempt_stem);
                 let effective_exclude = config.effective_base_exclude();
                 freeze_cow_directory_with_excludes(
                     &self.settings.repo_root,
@@ -804,8 +874,19 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                 }
             };
 
-            registry.worktrees.insert(opts.name.clone(), record.clone());
-            self.save_registry(&registry)?;
+            if let Err(err) = self.update_registry(|reg| {
+                if reg.worktrees.contains_key(&opts.name) {
+                    return Err(WorkspaceError::AlreadyExists(format!(
+                        "worktree `{}` already exists",
+                        opts.name
+                    )));
+                }
+                reg.worktrees.insert(opts.name.clone(), record.clone());
+                Ok(())
+            }) {
+                self.cleanup_failed_fork_artifacts(&record, true).await;
+                return Err(err);
+            }
 
             // Eagerly materialize if caller asked for `--exec`, explicit eager boot,
             // or a template with a `start_cmd` background service.
@@ -965,8 +1046,19 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             last_activity_unix_ms: now,
             created_at_unix_ms: now,
         };
-        registry.worktrees.insert(opts.name.clone(), record.clone());
-        self.save_registry(&registry)?;
+        if let Err(err) = self.update_registry(|reg| {
+            if reg.worktrees.contains_key(&opts.name) {
+                return Err(WorkspaceError::AlreadyExists(format!(
+                    "worktree `{}` already exists",
+                    opts.name
+                )));
+            }
+            reg.worktrees.insert(opts.name.clone(), record.clone());
+            Ok(())
+        }) {
+            self.cleanup_failed_fork_artifacts(&record, true).await;
+            return Err(err);
+        }
 
         let mut initial_exec_output = None;
         if let Some(cmd) = opts.initial_exec {
@@ -1013,7 +1105,7 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
 
         let mut views = Vec::new();
         for mut reg in registries {
-            let mut mutated = false;
+            let mut state_updates: Vec<(String, WorktreeState, Option<String>)> = Vec::new();
             for record in reg.worktrees.values_mut() {
                 let reconciled_state = match (&record.sandbox_id, record.state) {
                     (None, WorktreeState::Staged) => WorktreeState::Staged,
@@ -1035,7 +1127,11 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                 };
                 if reconciled_state != record.state {
                     record.state = reconciled_state;
-                    mutated = true;
+                    state_updates.push((
+                        record.name.clone(),
+                        reconciled_state,
+                        record.sandbox_id.clone(),
+                    ));
                 }
                 views.push(WorktreeStatusView {
                     repo_root: reg.repo_root.clone(),
@@ -1051,8 +1147,23 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                     created_at_unix_ms: record.created_at_unix_ms,
                 });
             }
-            if mutated {
-                let _ = reg.save(&self.settings.worktrees_root);
+            if !state_updates.is_empty() {
+                let _ = WorktreeRegistry::update_locked(
+                    &self.settings.worktrees_root,
+                    &reg.repo_root,
+                    &reg.endpoint,
+                    &reg.tenant,
+                    |latest| {
+                        for (wt_name, new_state, expected_sb) in &state_updates {
+                            if let Some(entry) = latest.worktrees.get_mut(wt_name)
+                                && entry.sandbox_id == *expected_sb
+                            {
+                                entry.state = *new_state;
+                            }
+                        }
+                        Ok(())
+                    },
+                );
             }
         }
         Ok(views)
@@ -1347,25 +1458,27 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             None
         };
 
-        let mut registry = self.load_registry()?;
-        let entry = registry
-            .worktrees
-            .get_mut(name)
-            .ok_or_else(|| WorkspaceError::NotFound(name.to_owned()))?;
-        let step_index = u64::try_from(entry.steps.len() + 1).unwrap_or(u64::MAX);
-        let step = StepRecord {
-            step_index,
-            commit_sha,
-            message: message.to_owned(),
-            created_at_unix_ms: unix_now_ms(),
-            vm_checkpoint_id: vm_cp_id.clone(),
-        };
-        entry.steps.push(step.clone());
-        if let Some(cp_id) = vm_cp_id {
-            entry.last_checkpoint_id = Some(cp_id);
-        }
-        entry.last_activity_unix_ms = unix_now_ms();
-        self.save_registry(&registry)?;
+        let step = self.update_registry(|registry| {
+            let entry = registry
+                .worktrees
+                .get_mut(name)
+                .ok_or_else(|| WorkspaceError::NotFound(name.to_owned()))?;
+            let step_index = u64::try_from(entry.steps.len() + 1).unwrap_or(u64::MAX);
+            let now = unix_now_ms();
+            let step = StepRecord {
+                step_index,
+                commit_sha,
+                message: message.to_owned(),
+                created_at_unix_ms: now,
+                vm_checkpoint_id: vm_cp_id.clone(),
+            };
+            entry.steps.push(step.clone());
+            if let Some(cp_id) = vm_cp_id {
+                entry.last_checkpoint_id = Some(cp_id);
+            }
+            entry.last_activity_unix_ms = now;
+            Ok(step)
+        })?;
 
         Ok(step)
     }
@@ -1413,13 +1526,14 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                 .client
                 .restore_sandbox(&self.settings.tenant, sb_id, cp_id)
                 .await?;
-            let mut registry = self.load_registry()?;
-            if let Some(entry) = registry.worktrees.get_mut(name) {
-                entry.state = WorktreeState::Running;
-                entry.last_checkpoint_id = Some(cp_id.to_owned());
-                entry.last_activity_unix_ms = unix_now_ms();
-                self.save_registry(&registry)?;
-            }
+            self.update_registry(|registry| {
+                if let Some(entry) = registry.worktrees.get_mut(name) {
+                    entry.state = WorktreeState::Running;
+                    entry.last_checkpoint_id = Some(cp_id.to_owned());
+                    entry.last_activity_unix_ms = unix_now_ms();
+                }
+                Ok(())
+            })?;
             return Ok(cp_id.to_owned());
         }
 
@@ -1466,20 +1580,21 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
         }
         let resolved = out.stdout_lossy().trim().to_owned();
 
-        let mut registry = self.load_registry()?;
-        if let Some(entry) = registry.worktrees.get_mut(name) {
-            if let Some(pos) = entry
-                .steps
-                .iter()
-                .rposition(|s| s.commit_sha == resolved || s.commit_sha == target_sha)
-            {
-                entry.steps.truncate(pos + 1);
-            } else if step_ref.is_none() && entry.steps.len() <= 1 {
-                entry.steps.clear();
+        self.update_registry(|registry| {
+            if let Some(entry) = registry.worktrees.get_mut(name) {
+                if let Some(pos) = entry
+                    .steps
+                    .iter()
+                    .rposition(|s| s.commit_sha == resolved || s.commit_sha == target_sha)
+                {
+                    entry.steps.truncate(pos + 1);
+                } else if step_ref.is_none() && entry.steps.len() <= 1 {
+                    entry.steps.clear();
+                }
+                entry.last_activity_unix_ms = unix_now_ms();
             }
-            entry.last_activity_unix_ms = unix_now_ms();
-            self.save_registry(&registry)?;
-        }
+            Ok(())
+        })?;
 
         Ok(resolved)
     }
@@ -1696,19 +1811,21 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             self.step(target, &merge_msg, false).await?.commit_sha
         } else {
             let sha = apply_out.stdout_lossy().trim().to_owned();
-            let mut registry = self.load_registry()?;
-            if let Some(entry) = registry.worktrees.get_mut(target) {
-                let step_index = u64::try_from(entry.steps.len() + 1).unwrap_or(u64::MAX);
-                entry.steps.push(StepRecord {
-                    step_index,
-                    commit_sha: sha.clone(),
-                    message: merge_msg,
-                    created_at_unix_ms: unix_now_ms(),
-                    vm_checkpoint_id: None,
-                });
-                entry.last_activity_unix_ms = unix_now_ms();
-                self.save_registry(&registry)?;
-            }
+            self.update_registry(|registry| {
+                if let Some(entry) = registry.worktrees.get_mut(target) {
+                    let step_index = u64::try_from(entry.steps.len() + 1).unwrap_or(u64::MAX);
+                    let now = unix_now_ms();
+                    entry.steps.push(StepRecord {
+                        step_index,
+                        commit_sha: sha.clone(),
+                        message: merge_msg,
+                        created_at_unix_ms: now,
+                        vm_checkpoint_id: None,
+                    });
+                    entry.last_activity_unix_ms = now;
+                }
+                Ok(())
+            })?;
             sha
         };
 
@@ -1851,6 +1968,13 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             &target_commit,
         )?;
         if delta.is_empty() {
+            self.update_registry(|registry| {
+                if let Some(entry) = registry.worktrees.get_mut(name) {
+                    entry.base_commit = target_commit;
+                    entry.last_activity_unix_ms = unix_now_ms();
+                }
+                Ok(())
+            })?;
             return Ok(MergeResult {
                 status: MergeStatus::Clean,
                 target: name.to_owned(),
@@ -1920,12 +2044,13 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
         let step = self
             .step(name, &format!("sync from `{from_ref}`"), false)
             .await?;
-        let mut registry = self.load_registry()?;
-        if let Some(entry) = registry.worktrees.get_mut(name) {
-            entry.base_commit = target_commit;
-            entry.last_activity_unix_ms = unix_now_ms();
-            self.save_registry(&registry)?;
-        }
+        self.update_registry(|registry| {
+            if let Some(entry) = registry.worktrees.get_mut(name) {
+                entry.base_commit = target_commit;
+                entry.last_activity_unix_ms = unix_now_ms();
+            }
+            Ok(())
+        })?;
 
         Ok(MergeResult {
             status: MergeStatus::Clean,
@@ -1947,7 +2072,7 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
     ///
     /// Returns [`WorkspaceError::UnpublishedChanges`] if dirty and `!force`.
     pub async fn remove(&self, name: &str, force: bool) -> Result<(), WorkspaceError> {
-        let mut registry = self.load_registry()?;
+        let registry = self.load_registry()?;
         let record = registry
             .worktrees
             .get(name)
@@ -1983,36 +2108,34 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                 .await;
         }
 
-        let project_dir = self.project_dir();
-        if let Some(stage_dir) = &record.stage_dir
-            && stage_dir.exists()
-        {
-            remove_dir_fast(&project_dir, stage_dir);
-        }
-        if let Some(patch_path) = &record.host_delta_patch
-            && patch_path.exists()
-        {
-            let _ = fs::remove_file(patch_path);
-        }
-        if let Some(disk_path) = &record.disk_image
-            && disk_path.exists()
-        {
-            let _ = fs::remove_file(disk_path);
-        }
-
-        // Remove frozen lowerdir only if no other remaining worktree shares it.
-        registry.worktrees.remove(name);
-        if let Some(lower) = &record.frozen_lowerdir {
-            let still_referenced = registry
+        // Atomically remove `name` from the freshly reloaded registry and check
+        // whether any remaining sibling still references `frozen_lowerdir`.
+        let (removed_record, remove_lowerdir) = self.update_registry(|reg| {
+            let removed = reg
                 .worktrees
-                .values()
-                .any(|other| other.frozen_lowerdir.as_ref() == Some(lower));
-            if !still_referenced && lower.exists() {
-                remove_dir_fast(&project_dir, lower);
-            }
+                .remove(name)
+                .ok_or_else(|| WorkspaceError::NotFound(name.to_owned()))?;
+            let remove_lowerdir = removed.frozen_lowerdir.as_ref().is_some_and(|lower| {
+                !reg.worktrees
+                    .values()
+                    .any(|other| other.frozen_lowerdir.as_ref() == Some(lower))
+            });
+            Ok((removed, remove_lowerdir))
+        })?;
+
+        // Clean up any sandbox that may have materialized between our initial
+        // read and the atomic removal, then reap local disk artifacts outside `state.lock`.
+        if removed_record.sandbox_id != record.sandbox_id
+            && let Some(sb_id) = &removed_record.sandbox_id
+        {
+            let _ = self
+                .client
+                .destroy_sandbox(&self.settings.tenant, sb_id)
+                .await;
         }
 
-        self.save_registry(&registry)?;
+        self.cleanup_local_artifacts(&removed_record, remove_lowerdir);
+
         Ok(())
     }
 
@@ -2410,7 +2533,10 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             return Ok(None);
         }
 
-        fs::rename(&staging_disk, base_disk)?;
+        if let Err(err) = atomic_rename_replace(&staging_disk, base_disk) {
+            let _ = fs::remove_file(&staging_disk);
+            return Err(err);
+        }
         let meta = BaseDiskMeta {
             checked_out_commit: base_commit.to_owned(),
             synced_commits: vec![base_commit.to_owned()],
@@ -2604,7 +2730,10 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
             return Err(err);
         }
 
-        fs::rename(&staging_disk, base_disk)?;
+        if let Err(err) = atomic_rename_replace(&staging_disk, base_disk) {
+            let _ = fs::remove_file(&staging_disk);
+            return Err(err);
+        }
         meta.record_commit(target_commit);
         if advance_checked_out {
             target_commit.clone_into(&mut meta.checked_out_commit);
@@ -2623,7 +2752,7 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
         vcpu_count: u8,
         memory_mib: u32,
     ) -> Result<WorktreeRecord, WorkspaceError> {
-        let mut registry = self.load_registry()?;
+        let registry = self.load_registry()?;
         let mut record = registry
             .worktrees
             .get(name)
@@ -2660,11 +2789,16 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                     .client
                     .resume_sandbox(&self.settings.tenant, sb_id)
                     .await?;
-                record.state = WorktreeState::Running;
-                record.last_activity_unix_ms = unix_now_ms();
-                registry.worktrees.insert(name.to_owned(), record.clone());
-                self.save_registry(&registry)?;
-                return Ok(record);
+                let updated = self.update_registry(|reg| {
+                    let entry = reg
+                        .worktrees
+                        .get_mut(name)
+                        .ok_or_else(|| WorkspaceError::NotFound(name.to_owned()))?;
+                    entry.state = WorktreeState::Running;
+                    entry.last_activity_unix_ms = unix_now_ms();
+                    Ok(entry.clone())
+                })?;
+                return Ok(updated);
             }
             WorktreeState::Orphaned => {
                 return Err(WorkspaceError::InvalidState(format!(
@@ -2679,10 +2813,14 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
         self.ensure_daemon_ready().await?;
         let config = self.load_config()?;
 
+        let mut newly_created_disk: Option<PathBuf> = None;
+        let mut newly_created_lowerdir: Option<PathBuf> = None;
+
         // If `LocalBlock` was deferred without a pre-existing `base.ext4`, build
-        // `base.ext4` once now and O(1)-clone `disks/<name>.ext4`; in `Auto`
+        // `base.ext4` once now and O(1)-clone a per-attempt disk; in `Auto`
         // mode, seamlessly fall back to `LocalShadow` if the guest lacks `mkfs.ext4`.
         if record.mode == WorktreeMode::LocalBlock && record.disk_image.is_none() {
+            let attempt_stem = Self::unique_artifact_stem(name);
             let backend_pref = config.effective_storage_backend();
             let target_ref = if record.base_spec == "working-tree" {
                 "HEAD"
@@ -2705,13 +2843,14 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                 let wt_disk = self
                     .project_dir()
                     .join("disks")
-                    .join(format!("{name}.ext4"));
+                    .join(format!("{attempt_stem}.ext4"));
                 clone_disk_image_cow(&base_path, &wt_disk)?;
+                newly_created_disk = Some(wt_disk.clone());
                 record.disk_image = Some(wt_disk);
                 record.pending_checkout_commit = (meta.checked_out_commit != record.base_commit)
                     .then(|| record.base_commit.clone());
             } else {
-                let frozen_lowerdir = self.project_dir().join("bases").join(name);
+                let frozen_lowerdir = self.project_dir().join("bases").join(&attempt_stem);
                 let effective_exclude = config.effective_base_exclude();
                 freeze_cow_directory_with_excludes(
                     &self.settings.repo_root,
@@ -2722,6 +2861,7 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                 if record.base_spec != "working-tree" {
                     reset_frozen_dir_to_commit(&frozen_lowerdir, &record.base_commit)?;
                 }
+                newly_created_lowerdir = Some(frozen_lowerdir.clone());
                 record.mode = WorktreeMode::LocalShadow;
                 record.frozen_lowerdir = Some(frozen_lowerdir);
                 record.host_delta_patch = None;
@@ -2767,7 +2907,7 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
 
         let mut mounts = vec![mount];
         mounts.extend(record.extra_mounts.clone());
-        let _ = self
+        if let Err(err) = self
             .client
             .create_and_start_sandbox(CreateSandboxRequest {
                 tenant: self.settings.tenant.clone(),
@@ -2782,7 +2922,16 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                 secrets: to_secret_bindings(secrets),
                 idle_evict_secs: config.runtime.idle_evict_secs,
             })
-            .await?;
+            .await
+        {
+            if let Some(disk) = newly_created_disk {
+                let _ = fs::remove_file(disk);
+            }
+            if let Some(lower) = newly_created_lowerdir {
+                remove_dir_fast(&self.project_dir(), &lower);
+            }
+            return Err(err);
+        }
 
         // Anchor `refs/mabox/base` inside the guest VM BEFORE replaying any
         // staged agent writes, so `wt diff` isolates strictly agent edits even
@@ -2849,10 +2998,6 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                         }
                     }
                 }
-                store.clear()?;
-            }
-            if let Some(patch_path) = &record.host_delta_patch {
-                let _ = fs::remove_file(patch_path);
             }
             Ok(guest_base_commit)
         }
@@ -2864,21 +3009,91 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
                     .client
                     .destroy_sandbox(&self.settings.tenant, &sandbox_id)
                     .await;
+                if let Some(disk) = newly_created_disk {
+                    let _ = fs::remove_file(disk);
+                }
+                if let Some(lower) = newly_created_lowerdir {
+                    remove_dir_fast(&self.project_dir(), &lower);
+                }
                 return Err(err);
             }
         };
 
-        record.sandbox_id = Some(sandbox_id);
-        record.state = WorktreeState::Running;
-        record.guest_base_commit = Some(guest_base_commit);
-        record.stage_dir = None;
-        record.host_delta_patch = None;
-        record.pending_checkout_commit = None;
-        record.last_activity_unix_ms = unix_now_ms();
-        registry.worktrees.insert(name.to_owned(), record.clone());
-        self.save_registry(&registry)?;
+        let old_stage_dir = record.stage_dir.take();
+        let old_host_delta = record.host_delta_patch.take();
 
-        Ok(record)
+        let commit_res = self.update_registry(|reg| {
+            let entry = reg
+                .worktrees
+                .get_mut(name)
+                .ok_or_else(|| WorkspaceError::NotFound(name.to_owned()))?;
+            if entry.state == WorktreeState::Running && entry.sandbox_id.is_some() {
+                return Ok((entry.clone(), false));
+            }
+            entry.mode = record.mode;
+            if let Some(disk) = &newly_created_disk {
+                entry.disk_image = Some(disk.clone());
+            }
+            if let Some(lower) = &newly_created_lowerdir {
+                entry.frozen_lowerdir = Some(lower.clone());
+            }
+            entry.sandbox_id = Some(sandbox_id.clone());
+            entry.state = WorktreeState::Running;
+            entry.guest_base_commit = Some(guest_base_commit.clone());
+            entry.pending_checkout_commit = None;
+            entry.stage_dir = None;
+            entry.host_delta_patch = None;
+            entry.last_activity_unix_ms = unix_now_ms();
+            Ok((entry.clone(), true))
+        });
+        let (final_record, committed) = match commit_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = self
+                    .client
+                    .destroy_sandbox(&self.settings.tenant, &sandbox_id)
+                    .await;
+                if let Some(disk) = newly_created_disk {
+                    let _ = fs::remove_file(disk);
+                }
+                if let Some(lower) = newly_created_lowerdir {
+                    remove_dir_fast(&self.project_dir(), &lower);
+                }
+                return Err(err);
+            }
+        };
+
+        if !committed {
+            // Another concurrent caller already materialized this worktree;
+            // tear down our duplicate sandbox and any freshly created artifacts.
+            let _ = self
+                .client
+                .destroy_sandbox(&self.settings.tenant, &sandbox_id)
+                .await;
+            if let Some(disk) = newly_created_disk {
+                let _ = fs::remove_file(disk);
+            }
+            if let Some(lower) = newly_created_lowerdir {
+                remove_dir_fast(&self.project_dir(), &lower);
+            }
+            return Ok(final_record);
+        }
+
+        // Clean up staging artifacts ONLY AFTER the Running registry entry is durable.
+        if let Some(stage_dir) = old_stage_dir {
+            let _ = StageStore::new(stage_dir).clear();
+        }
+        if let Some(patch_path) = old_host_delta {
+            let _ = fs::remove_file(patch_path);
+        }
+
+        Ok(final_record)
+    }
+
+    fn host_delta_patch_path(&self, name: &str) -> PathBuf {
+        self.project_dir()
+            .join("deltas")
+            .join(format!("{name}.patch"))
     }
 
     async fn finalize_block_guest_base(
@@ -3083,15 +3298,23 @@ impl<C: WorkspaceControlClient> WorkspaceEngine<C> {
     }
 
     fn touch_activity(&self, name: &str) -> Result<(), WorkspaceError> {
-        let mut registry = self.load_registry()?;
+        let registry = self.load_registry()?;
         let now = unix_now_ms();
-        if let Some(entry) = registry.worktrees.get_mut(name)
-            && now.saturating_sub(entry.last_activity_unix_ms) >= ACTIVITY_TOUCH_INTERVAL_MS
-        {
-            entry.last_activity_unix_ms = now;
-            self.save_registry(&registry)?;
+        let needs_touch = registry.worktrees.get(name).is_some_and(|entry| {
+            now.saturating_sub(entry.last_activity_unix_ms) >= ACTIVITY_TOUCH_INTERVAL_MS
+        });
+        if !needs_touch {
+            return Ok(());
         }
-        Ok(())
+        self.update_registry(|reg| {
+            let now = unix_now_ms();
+            if let Some(entry) = reg.worktrees.get_mut(name)
+                && now.saturating_sub(entry.last_activity_unix_ms) >= ACTIVITY_TOUCH_INTERVAL_MS
+            {
+                entry.last_activity_unix_ms = now;
+            }
+            Ok(())
+        })
     }
 
     fn make_sandbox_id(&self, wt_name: &str) -> String {
@@ -3226,53 +3449,245 @@ fn hide_paths_covered(existing: &[String], required: &[String]) -> bool {
         .all(|req| existing.iter().any(|item| item == req))
 }
 
-struct BaseDiskLockGuard(PathBuf);
-
-impl Drop for BaseDiskLockGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
-fn acquire_base_disk_lock(lock_path: &Path) -> Result<BaseDiskLockGuard, WorkspaceError> {
-    let deadline = SystemTime::now() + Duration::from_secs(60);
-    loop {
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(lock_path)
-        {
-            Ok(mut file) => {
-                use std::io::Write as _;
-                let _ = writeln!(file, "{}", std::process::id());
-                return Ok(BaseDiskLockGuard(lock_path.to_path_buf()));
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                // Reclaim stale lock files older than 120 seconds.
-                if let Ok(meta) = fs::metadata(lock_path)
-                    && let Ok(modified) = meta.modified()
-                    && modified
-                        .elapsed()
-                        .is_ok_and(|age| age > Duration::from_secs(120))
-                {
-                    let _ = fs::remove_file(lock_path);
-                    continue;
-                }
-                if SystemTime::now() >= deadline {
-                    return Err(WorkspaceError::InvalidState(format!(
-                        "timed out waiting for base disk lock {}",
-                        lock_path.display()
-                    )));
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(err) => return Err(WorkspaceError::Io(err)),
-        }
-    }
+fn acquire_base_disk_lock(lock_path: &Path) -> Result<FileLockGuard, WorkspaceError> {
+    acquire_file_lock(
+        lock_path,
+        Duration::from_secs(60),
+        Duration::from_secs(120),
+        |p| {
+            WorkspaceError::InvalidState(format!(
+                "timed out waiting for base disk lock {}",
+                p.display()
+            ))
+        },
+    )
 }
 
 fn unix_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::BoxFuture;
+    use serde_json::Value;
+
+    struct FailingClient;
+
+    impl WorkspaceControlClient for FailingClient {
+        fn healthz(&self) -> BoxFuture<'_, bool> {
+            Box::pin(async { Ok(true) })
+        }
+
+        fn list_sandboxes<'a>(&'a self, _tenant: &'a str) -> BoxFuture<'a, Vec<SandboxInfo>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn get_sandbox<'a>(
+            &'a self,
+            _tenant: &'a str,
+            sandbox_id: &'a str,
+        ) -> BoxFuture<'a, Option<SandboxInfo>> {
+            let id = sandbox_id.to_owned();
+            Box::pin(async move {
+                Ok(Some(SandboxInfo {
+                    tenant: "default".to_owned(),
+                    sandbox: id,
+                    observed: "Running".to_owned(),
+                    revision: 1,
+                    assigned_node: Some("local".to_owned()),
+                    checkpoint_id: None,
+                }))
+            })
+        }
+
+        fn create_and_start_sandbox(
+            &self,
+            _request: CreateSandboxRequest,
+        ) -> BoxFuture<'_, SandboxInfo> {
+            Box::pin(async { Err(WorkspaceError::ControlPlane("not expected".to_owned())) })
+        }
+
+        fn exec(&self, _request: ExecRequest) -> BoxFuture<'_, ExecOutput> {
+            Box::pin(async {
+                Err(WorkspaceError::ControlPlane(
+                    "simulated exec failure".to_owned(),
+                ))
+            })
+        }
+
+        fn pause_sandbox<'a>(
+            &'a self,
+            _tenant: &'a str,
+            _sandbox_id: &'a str,
+            _checkpoint_id: &'a str,
+        ) -> BoxFuture<'a, SandboxInfo> {
+            Box::pin(async { Err(WorkspaceError::ControlPlane("not expected".to_owned())) })
+        }
+
+        fn resume_sandbox<'a>(
+            &'a self,
+            _tenant: &'a str,
+            _sandbox_id: &'a str,
+        ) -> BoxFuture<'a, SandboxInfo> {
+            Box::pin(async { Err(WorkspaceError::ControlPlane("not expected".to_owned())) })
+        }
+
+        fn fork_sandbox(&self, _request: ForkSandboxRequest) -> BoxFuture<'_, SandboxInfo> {
+            Box::pin(async { Err(WorkspaceError::ControlPlane("not expected".to_owned())) })
+        }
+
+        fn restore_sandbox<'a>(
+            &'a self,
+            _tenant: &'a str,
+            _sandbox_id: &'a str,
+            _checkpoint_id: &'a str,
+        ) -> BoxFuture<'a, SandboxInfo> {
+            Box::pin(async { Err(WorkspaceError::ControlPlane("not expected".to_owned())) })
+        }
+
+        fn destroy_sandbox<'a>(
+            &'a self,
+            _tenant: &'a str,
+            _sandbox_id: &'a str,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn write_guest_file<'a>(
+            &'a self,
+            _tenant: &'a str,
+            _sandbox_id: &'a str,
+            _guest_path: &'a str,
+            _bytes: &'a [u8],
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn read_guest_file<'a>(
+            &'a self,
+            _tenant: &'a str,
+            _sandbox_id: &'a str,
+            _guest_path: &'a str,
+        ) -> BoxFuture<'a, Vec<u8>> {
+            Box::pin(async { Err(WorkspaceError::ControlPlane("not expected".to_owned())) })
+        }
+
+        fn get_template<'a>(
+            &'a self,
+            _tenant: &'a str,
+            _template_id: &'a str,
+        ) -> BoxFuture<'a, Option<TemplateInfo>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn rebuild_template<'a>(
+            &'a self,
+            _tenant: &'a str,
+            _template_id: &'a str,
+            _spec: Value,
+        ) -> BoxFuture<'a, TemplateInfo> {
+            Box::pin(async { Err(WorkspaceError::ControlPlane("not expected".to_owned())) })
+        }
+    }
+
+    #[tokio::test]
+    async fn fork_from_staged_local_block_preserves_none_disk_and_host_delta_survives_rollback() {
+        let base = std::env::temp_dir().join(format!(
+            "mabox-ws-engine-staged-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let worktrees_root = base.join("worktrees");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        fs::create_dir_all(&worktrees_root).expect("mkdir wt");
+
+        let engine = WorkspaceEngine::new(
+            FailingClient,
+            EngineSettings {
+                repo_root: repo.clone(),
+                endpoint: "http://127.0.0.1:1".to_owned(),
+                tenant: "default".to_owned(),
+                worktrees_root: worktrees_root.clone(),
+                mabox_bin: None,
+                auto_dev: false,
+            },
+        );
+
+        let stage_dir = engine.project_dir().join("stages").join("parent-blk");
+        let delta_path = engine.host_delta_patch_path("parent-blk");
+        fs::create_dir_all(delta_path.parent().expect("deltas dir")).expect("mkdir deltas");
+        fs::write(&delta_path, b"diff --git a/a.txt b/a.txt\n").expect("write delta");
+        StageStore::new(stage_dir.clone())
+            .write_file("staged.txt", b"hello", &[])
+            .expect("stage file");
+
+        engine
+            .update_registry(|reg| {
+                reg.worktrees.insert(
+                    "parent-blk".to_owned(),
+                    WorktreeRecord {
+                        name: "parent-blk".to_owned(),
+                        sandbox_id: None,
+                        state: WorktreeState::Staged,
+                        parent_worktree: None,
+                        base_spec: "working-tree".to_owned(),
+                        base_commit: "0000000000000000000000000000000000000001".to_owned(),
+                        guest_base_commit: None,
+                        mount_path: "/repo".to_owned(),
+                        mode: WorktreeMode::LocalBlock,
+                        template: None,
+                        vcpu_count: None,
+                        memory_mib: None,
+                        frozen_lowerdir: None,
+                        disk_image: None,
+                        host_delta_patch: Some(delta_path.clone()),
+                        pending_checkout_commit: None,
+                        stage_dir: Some(stage_dir.clone()),
+                        hide_paths: Vec::new(),
+                        extra_mounts: Vec::new(),
+                        allow_hosts: Vec::new(),
+                        allow_private_ips: false,
+                        steps: Vec::new(),
+                        last_checkpoint_id: None,
+                        last_activity_unix_ms: 1,
+                        created_at_unix_ms: 1,
+                    },
+                );
+                Ok(())
+            })
+            .expect("save reg");
+
+        // Rollback on staged worktree clears stage_dir but MUST preserve host_delta_patch.
+        engine
+            .rollback("parent-blk", None, None)
+            .await
+            .expect("rollback staged");
+        assert!(
+            delta_path.is_file(),
+            "host-delta.patch stored outside stage_dir must survive rollback"
+        );
+
+        // Fork from staged LocalBlock with `disk_image == None` must keep `child.disk_image == None`.
+        let mut opts = ForkOptions::new("child-blk");
+        opts.from_worktree = Some("parent-blk".to_owned());
+        let forked = engine.fork(opts).await.expect("fork from staged block");
+        assert_eq!(forked.worktree.disk_image, None);
+        let child_delta = forked
+            .worktree
+            .host_delta_patch
+            .expect("child should copy host_delta_patch");
+        assert!(child_delta.is_file());
+        assert!(
+            !child_delta.starts_with(forked.worktree.stage_dir.as_ref().expect("child stage")),
+            "child host_delta_patch must live outside stage_dir"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

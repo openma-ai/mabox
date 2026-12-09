@@ -4,15 +4,15 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use mabox_workspace::{
     BoxFuture, CreateSandboxRequest, DEFAULT_HIDE_PATHS, DEFAULT_MAX_PATCH_BYTES, DiffOptions,
     EngineSettings, ExecOutput, ExecRequest, ForkOptions, ForkSandboxRequest, InitOptions,
     MergeStatus, PublishMode, PublishOptions, SandboxInfo, SecretSpec, StorageBackend,
     TemplateInfo, WorkspaceConfig, WorkspaceControlClient, WorkspaceEngine, WorkspaceError,
-    WorktreeState, discover_repo_root, export_incremental_bundle,
+    WorktreeRegistry, WorktreeState, discover_repo_root, export_incremental_bundle,
     freeze_cow_directory_with_excludes, has_ext4_superblock, parse_workspace_toml,
     render_workspace_toml, validate_patch,
 };
@@ -1236,4 +1236,416 @@ async fn runtime_sizing_base_exclude_and_warmup_config_honored_on_lazy_materiali
     assert_eq!(specs.len(), 2);
     assert_eq!((specs[0].1, specs[0].2), (4, 4096));
     assert_eq!((specs[1].1, specs[1].2), (6, 6144));
+}
+
+#[derive(Clone)]
+struct SharedMockClient(Arc<LocalGitMockClient>);
+
+impl WorkspaceControlClient for SharedMockClient {
+    fn healthz(&self) -> BoxFuture<'_, bool> {
+        self.0.healthz()
+    }
+
+    fn list_sandboxes<'a>(&'a self, tenant: &'a str) -> BoxFuture<'a, Vec<SandboxInfo>> {
+        self.0.list_sandboxes(tenant)
+    }
+
+    fn get_sandbox<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox_id: &'a str,
+    ) -> BoxFuture<'a, Option<SandboxInfo>> {
+        self.0.get_sandbox(tenant, sandbox_id)
+    }
+
+    fn create_and_start_sandbox(
+        &self,
+        request: CreateSandboxRequest,
+    ) -> BoxFuture<'_, SandboxInfo> {
+        self.0.create_and_start_sandbox(request)
+    }
+
+    fn exec(&self, request: ExecRequest) -> BoxFuture<'_, ExecOutput> {
+        self.0.exec(request)
+    }
+
+    fn pause_sandbox<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox_id: &'a str,
+        checkpoint_id: &'a str,
+    ) -> BoxFuture<'a, SandboxInfo> {
+        self.0.pause_sandbox(tenant, sandbox_id, checkpoint_id)
+    }
+
+    fn resume_sandbox<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox_id: &'a str,
+    ) -> BoxFuture<'a, SandboxInfo> {
+        self.0.resume_sandbox(tenant, sandbox_id)
+    }
+
+    fn fork_sandbox(&self, request: ForkSandboxRequest) -> BoxFuture<'_, SandboxInfo> {
+        self.0.fork_sandbox(request)
+    }
+
+    fn restore_sandbox<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox_id: &'a str,
+        checkpoint_id: &'a str,
+    ) -> BoxFuture<'a, SandboxInfo> {
+        self.0.restore_sandbox(tenant, sandbox_id, checkpoint_id)
+    }
+
+    fn destroy_sandbox<'a>(&'a self, tenant: &'a str, sandbox_id: &'a str) -> BoxFuture<'a, ()> {
+        self.0.destroy_sandbox(tenant, sandbox_id)
+    }
+
+    fn write_guest_file<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox_id: &'a str,
+        guest_path: &'a str,
+        bytes: &'a [u8],
+    ) -> BoxFuture<'a, ()> {
+        self.0
+            .write_guest_file(tenant, sandbox_id, guest_path, bytes)
+    }
+
+    fn read_guest_file<'a>(
+        &'a self,
+        tenant: &'a str,
+        sandbox_id: &'a str,
+        guest_path: &'a str,
+    ) -> BoxFuture<'a, Vec<u8>> {
+        self.0.read_guest_file(tenant, sandbox_id, guest_path)
+    }
+
+    fn get_template<'a>(
+        &'a self,
+        tenant: &'a str,
+        template_id: &'a str,
+    ) -> BoxFuture<'a, Option<TemplateInfo>> {
+        self.0.get_template(tenant, template_id)
+    }
+
+    fn rebuild_template<'a>(
+        &'a self,
+        tenant: &'a str,
+        template_id: &'a str,
+        spec: Value,
+    ) -> BoxFuture<'a, TemplateInfo> {
+        self.0.rebuild_template(tenant, template_id, spec)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_forks_distinct_names_preserve_all_registry_entries() {
+    let tmp = TempDir::new("concurrent-forks-distinct");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    let _head = init_sample_repo(&repo);
+
+    let worktrees_root = tmp.path().join("worktrees");
+    let mock_client = SharedMockClient(Arc::new(LocalGitMockClient::new(tmp.path().join("mock"))));
+    let base_settings = EngineSettings {
+        repo_root: repo.clone(),
+        worktrees_root: worktrees_root.clone(),
+        endpoint: "http://127.0.0.1:49999".to_owned(),
+        tenant: "default".to_owned(),
+        mabox_bin: None,
+        auto_dev: false,
+    };
+
+    let init_engine = WorkspaceEngine::new(mock_client.clone(), base_settings.clone());
+    init_engine
+        .init(InitOptions {
+            storage_backend: Some(StorageBackend::OverlayFs),
+            ..InitOptions::default()
+        })
+        .expect("init overlayfs config");
+
+    let count = 10usize;
+    let barrier = Arc::new(tokio::sync::Barrier::new(count));
+    let mut handles = Vec::with_capacity(count);
+    for i in 0..count {
+        let client = mock_client.clone();
+        let settings = base_settings.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            let engine = WorkspaceEngine::new(client, settings);
+            b.wait().await;
+            engine
+                .fork(ForkOptions::new(format!("t3-parallel-{i:02}")))
+                .await
+        }));
+    }
+
+    for (i, handle) in handles.into_iter().enumerate() {
+        let res = handle
+            .await
+            .expect("join fork task")
+            .unwrap_or_else(|e| panic!("concurrent fork {i} failed: {e}"));
+        assert_eq!(res.worktree.name, format!("t3-parallel-{i:02}"));
+    }
+
+    let reg = WorktreeRegistry::load(&worktrees_root, &repo, "http://127.0.0.1:49999", "default")
+        .expect("load final registry");
+    assert_eq!(
+        reg.worktrees.len(),
+        count,
+        "all {count} concurrent forks must survive in state.json (0 lost updates)"
+    );
+    for i in 0..count {
+        let name = format!("t3-parallel-{i:02}");
+        let rec = reg
+            .worktrees
+            .get(&name)
+            .unwrap_or_else(|| panic!("missing worktree `{name}` from state.json"));
+        let lower = rec
+            .frozen_lowerdir
+            .as_ref()
+            .expect("overlayfs worktree has frozen_lowerdir");
+        assert!(lower.join("src/lib.rs").is_file());
+    }
+    assert!(
+        !WorktreeRegistry::state_lock_path(&worktrees_root, &repo).exists(),
+        "state.lock must be cleaned up"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_forks_same_name_race_exactly_one_wins_without_clobbering() {
+    let tmp = TempDir::new("concurrent-forks-same-name");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    let _head = init_sample_repo(&repo);
+
+    let worktrees_root = tmp.path().join("worktrees");
+    let mock_client = SharedMockClient(Arc::new(LocalGitMockClient::new(tmp.path().join("mock"))));
+    let base_settings = EngineSettings {
+        repo_root: repo.clone(),
+        worktrees_root: worktrees_root.clone(),
+        endpoint: "http://127.0.0.1:49999".to_owned(),
+        tenant: "default".to_owned(),
+        mabox_bin: None,
+        auto_dev: false,
+    };
+
+    let engine = WorkspaceEngine::new(mock_client.clone(), base_settings.clone());
+    engine
+        .init(InitOptions {
+            storage_backend: Some(StorageBackend::OverlayFs),
+            ..InitOptions::default()
+        })
+        .expect("init config");
+
+    let racers = 8usize;
+    let barrier = Arc::new(tokio::sync::Barrier::new(racers));
+    let mut handles = Vec::with_capacity(racers);
+    for _ in 0..racers {
+        let client = mock_client.clone();
+        let settings = base_settings.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            let eng = WorkspaceEngine::new(client, settings);
+            b.wait().await;
+            eng.fork(ForkOptions::new("raced-wt")).await
+        }));
+    }
+
+    let mut winners = 0usize;
+    let mut already_exists = 0usize;
+    for handle in handles {
+        match handle.await.expect("join racer") {
+            Ok(_) => winners += 1,
+            Err(WorkspaceError::AlreadyExists(_)) => already_exists += 1,
+            Err(other) => panic!("unexpected error on same-name fork race: {other}"),
+        }
+    }
+
+    assert_eq!(winners, 1, "exactly one racer must win");
+    assert_eq!(
+        already_exists,
+        racers - 1,
+        "all losing racers must return AlreadyExists cleanly"
+    );
+
+    // Winner's frozen lowerdir must remain intact and readable (never clobbered by losers).
+    let bytes = engine
+        .read_file("raced-wt", "src/lib.rs")
+        .await
+        .expect("winner worktree must remain readable");
+    assert!(String::from_utf8_lossy(&bytes).contains("answer()"));
+
+    // Losing racers must clean up their freshly created bases/ directories so nothing leaks.
+    let bases_dir = WorktreeRegistry::project_dir(&worktrees_root, &repo).join("bases");
+    let remaining_bases: Vec<_> = fs::read_dir(&bases_dir)
+        .expect("read bases dir")
+        .filter_map(Result::ok)
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .collect();
+    assert_eq!(
+        remaining_bases.len(),
+        1,
+        "losers must clean up their own frozen bases: {remaining_bases:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn concurrent_fork_rm_and_activity_updates_preserve_sibling_entries() {
+    let tmp = TempDir::new("concurrent-mixed-ops");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    let _head = init_sample_repo(&repo);
+
+    let worktrees_root = tmp.path().join("worktrees");
+    let mock_client = SharedMockClient(Arc::new(LocalGitMockClient::new(tmp.path().join("mock"))));
+    let base_settings = EngineSettings {
+        repo_root: repo.clone(),
+        worktrees_root: worktrees_root.clone(),
+        endpoint: "http://127.0.0.1:49999".to_owned(),
+        tenant: "default".to_owned(),
+        mabox_bin: None,
+        auto_dev: false,
+    };
+
+    let setup_engine = WorkspaceEngine::new(mock_client.clone(), base_settings.clone());
+    setup_engine
+        .init(InitOptions {
+            storage_backend: Some(StorageBackend::OverlayFs),
+            ..InitOptions::default()
+        })
+        .expect("init config");
+
+    for seed in ["keep-0", "keep-1", "rm-0", "rm-1", "active-wt"] {
+        setup_engine
+            .fork(ForkOptions::new(seed))
+            .await
+            .expect("seed fork");
+    }
+
+    // Backdate `active-wt` activity timestamp so `write_file`/`exec` triggers `touch_activity`.
+    WorktreeRegistry::update_locked(
+        &worktrees_root,
+        &repo,
+        "http://127.0.0.1:49999",
+        "default",
+        |reg| {
+            let entry = reg.worktrees.get_mut("active-wt").expect("active-wt");
+            entry.last_activity_unix_ms = 1;
+            Ok(())
+        },
+    )
+    .expect("backdate active-wt");
+
+    // Run 4 forks + 2 removes + 1 active write/exec/step + 1 list concurrently.
+    let barrier = Arc::new(tokio::sync::Barrier::new(8));
+    let mut handles = Vec::new();
+
+    for i in 0..4 {
+        let client = mock_client.clone();
+        let settings = base_settings.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            let eng = WorkspaceEngine::new(client, settings);
+            b.wait().await;
+            eng.fork(ForkOptions::new(format!("new-{i}")))
+                .await
+                .map(|_| ())
+        }));
+    }
+
+    for rm_name in ["rm-0", "rm-1"] {
+        let client = mock_client.clone();
+        let settings = base_settings.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            let eng = WorkspaceEngine::new(client, settings);
+            b.wait().await;
+            eng.remove(rm_name, true).await
+        }));
+    }
+
+    {
+        let client = mock_client.clone();
+        let settings = base_settings.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            let eng = WorkspaceEngine::new(client, settings);
+            b.wait().await;
+            eng.write_file(
+                "active-wt",
+                "src/added.rs",
+                b"pub fn ok() -> bool { true }\n",
+            )
+            .await?;
+            let out = eng
+                .exec(
+                    "active-wt",
+                    &["true".to_owned()],
+                    None,
+                    BTreeMap::new(),
+                    None,
+                )
+                .await?;
+            assert_eq!(out.exit_code, 0);
+            let _ = eng.step("active-wt", "concurrent step", false).await?;
+            Ok(())
+        }));
+    }
+
+    {
+        let client = mock_client.clone();
+        let settings = base_settings.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            let eng = WorkspaceEngine::new(client, settings);
+            b.wait().await;
+            let _ = eng.list(false).await?;
+            Ok(())
+        }));
+    }
+
+    for handle in handles {
+        handle
+            .await
+            .expect("join mixed task")
+            .expect("mixed concurrent op must succeed");
+    }
+
+    let final_reg =
+        WorktreeRegistry::load(&worktrees_root, &repo, "http://127.0.0.1:49999", "default")
+            .expect("load final registry");
+    for gone in ["rm-0", "rm-1"] {
+        assert!(
+            !final_reg.worktrees.contains_key(gone),
+            "`{gone}` must be removed"
+        );
+    }
+    for expected in [
+        "keep-0",
+        "keep-1",
+        "active-wt",
+        "new-0",
+        "new-1",
+        "new-2",
+        "new-3",
+    ] {
+        assert!(
+            final_reg.worktrees.contains_key(expected),
+            "sibling worktree `{expected}` must survive concurrent mutations"
+        );
+    }
+    let active = final_reg
+        .worktrees
+        .get("active-wt")
+        .expect("active-wt present");
+    assert_eq!(active.state, WorktreeState::Running);
+    assert!(active.last_activity_unix_ms > 1);
+    assert_eq!(active.steps.len(), 1);
+    assert!(!WorktreeRegistry::state_lock_path(&worktrees_root, &repo).exists());
 }

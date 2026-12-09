@@ -8,19 +8,20 @@
 
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::WorkspaceError;
 use crate::client::WorkspaceControlClient;
 use crate::config::default_mabox_home;
+use crate::registry::{FileLockGuard, acquire_file_lock};
 
 /// Default idle exit window (seconds) for auto-spawned background `mabox dev`.
 pub const DEFAULT_AUTO_DEV_IDLE_EXIT_SECS: u64 = 300;
 
 const STALE_LOCK_AGE_SECS: u64 = 30;
+const SPAWN_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const READY_WAIT_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// Returns true if `endpoint` points to a local loopback address (`127.0.0.1`
@@ -159,45 +160,11 @@ pub async fn ensure_local_dev<C: WorkspaceControlClient + ?Sized>(
     }
 }
 
-struct SpawnLockGuard(PathBuf);
-
-impl Drop for SpawnLockGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
-fn acquire_spawn_lock(lock_path: &Path) -> Result<SpawnLockGuard, WorkspaceError> {
-    for _ in 0..40 {
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(lock_path)
-        {
-            Ok(mut file) => {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs());
-                let _ = writeln!(file, "pid={} ts={now}", std::process::id());
-                return Ok(SpawnLockGuard(lock_path.to_path_buf()));
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                if let Ok(meta) = fs::metadata(lock_path)
-                    && let Ok(modified) = meta.modified()
-                    && modified
-                        .elapsed()
-                        .is_ok_and(|age| age.as_secs() > STALE_LOCK_AGE_SECS)
-                {
-                    let _ = fs::remove_file(lock_path);
-                    continue;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(err) => return Err(WorkspaceError::Io(err)),
-        }
-    }
-    Err(WorkspaceError::Daemon(format!(
-        "timed out waiting for spawn lock {}",
-        lock_path.display()
-    )))
+fn acquire_spawn_lock(lock_path: &Path) -> Result<FileLockGuard, WorkspaceError> {
+    acquire_file_lock(
+        lock_path,
+        SPAWN_LOCK_WAIT_TIMEOUT,
+        Duration::from_secs(STALE_LOCK_AGE_SECS),
+        |p| WorkspaceError::Daemon(format!("timed out waiting for spawn lock {}", p.display())),
+    )
 }

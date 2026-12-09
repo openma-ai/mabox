@@ -1,0 +1,32 @@
+[package]
+name = "mabox-duck"
+version = "0.1.0"
+description = "RFC-0005 Phase 1 non-invasive Serverless DuckDB + DuckLake engine over mabox public APIs, WORM mabox-vfs ObjectStore mounts, and Scale-to-Zero sandboxes"
+readme = "../../README.md"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "mabox_duck"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mabox-duck-server"
+path = "src/bin/mabox-duck-server.rs"
+
+[dependencies]
+bytes = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["http1", "server", "tokio"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+toml = "0.8"
+
+[lints]
+workspace = true

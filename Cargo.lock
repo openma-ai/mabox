@@ -2322,6 +2322,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "mabox-duck"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "reqwest 0.13.5",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "toml",
+]
+
+[[package]]
 name = "mabox-firecracker"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,35 @@
+{
+  "template_id": "mabox-duck-default",
+  "base_image": "debian:bookworm-slim",
+  "isolation_class": "container",
+  "build_network_allowed_hosts": [
+    "deb.debian.org",
+    "security.debian.org",
+    "github.com",
+    "objects.githubusercontent.com",
+    "extensions.duckdb.org"
+  ],
+  "bake_snapshot": true,
+  "steps": [
+    {
+      "kind": "run",
+      "cmd": "apt-get update && apt-get install -y --no-install-recommends curl ca-certificates unzip && rm -rf /var/lib/apt/lists/*"
+    },
+    {
+      "kind": "run",
+      "cmd": "mkdir -p /mnt/lake /mnt/lance /tmp/duckdb"
+    },
+    {
+      "kind": "run",
+      "cmd": "curl -fsSL https://install.duckdb.org | sh && ln -sf /root/.duckdb/cli/latest/duckdb /usr/local/bin/duckdb"
+    },
+    {
+      "kind": "run",
+      "cmd": "duckdb -c \"INSTALL ducklake; INSTALL postgres; INSTALL parquet;\""
+    }
+  ],
+  "labels": {
+    "mabox.duck/role": "golden-template",
+    "mabox.duck/rfc": "0005"
+  }
+}

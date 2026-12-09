@@ -1,0 +1,292 @@
+// First-Principles ILVM specification for RFC-0005 (`mabox duck`):
+// Serverless DuckDB Tenant Session Coalesced Wake, Ambient Lease Expiry,
+// Idle Pause Safety, and Multi-Transaction DuckLake WORM Write-Barrier
+// (`ParquetDurable` strictly before PostgreSQL `CatalogCommitted`).
+//
+// Universal safety & liveness invariants (`INV-S19`, `INV-L6`, `INV-SEC8`):
+//   1. `INV_PARQUET_DURABLE_BEFORE_CATALOG_COMMIT`: DuckLake Catalog MUST NEVER
+//      commit or reference a Parquet file before `mabox-vfs` WriteThrough has
+//      durably persisted it to remote OSS/R2 (`staging_parquet == RemoteDurable`
+//      and `committed_parquet_durable == true`).
+//   2. `INV_NO_PAUSE_WITH_ACTIVE_WORK`: A DuckDB compute sandbox MUST NEVER
+//      enter `Paused` while any query or uncommitted write transaction is active.
+//   3. `INV_SINGLE_FLIGHT_WAKE_AND_EPOCH`: Concurrent arrivals against a
+//      `Paused` session coalesce onto at most one in-flight wake (`wake_in_flight`),
+//      monotonically advancing `session_epoch` and clearing all waiters on wake.
+//   4. `INV_FRESH_LEASE_AND_EPOCH_FOR_WRITE`: An in-flight write transaction
+//      requires a `Running` session with a `Fresh` lease matching `tx_epoch == session_epoch`.
+//   5. `INV_ACK_SOUNDNESS`: Returning `Ok` from wake request, wake completion,
+//      VFS WriteThrough flush, catalog commit, or idle pause requires the
+//      underlying mutating effect to have durably applied (blocks optimistic
+//      `Ambiguous`-as-`Ok` and skipped-checkpoint bugs).
+//   6. `LIVE_WAKING_CONVERGES`: Under fair wake completion/abort, every `Waking`
+//      session eventually resolves to `Running` or `Paused` with zero leaked waiters.
+
+module duck_session_and_commit_barrier version 1
+
+type SessionPhase = enum { Paused, Waking, Running }
+type LeaseState = enum { Expired, Fresh }
+type TxPhase = enum { TxIdle, ParquetStreaming, ParquetDurable, CatalogCommitted }
+type BlobDurability = enum { Absent, LocalDirty, RemoteDurable }
+
+state DuckSessionAndBarrier {
+  session_phase: SessionPhase = Paused,
+  lease_state: LeaseState = Expired,
+  session_epoch: u64 = 0,
+  active_queries: u64 = 0,
+  queued_wake_waiters: u64 = 0,
+  wake_in_flight: bool = false,
+  tx_phase: TxPhase = TxIdle,
+  staging_parquet: BlobDurability = Absent,
+  committed_parquet_durable: bool = false,
+  catalog_snapshot: u64 = 0,
+  tx_epoch: u64 = 0,
+  wake_requested_acked: bool = false,
+  wake_completed_acked: bool = false,
+  vfs_flush_acked: bool = false,
+  commit_acked: bool = false,
+  pause_acked: bool = false,
+}
+
+effects {
+  mutating request_sandbox_wake() -> ()
+    apply {
+      session_phase = Waking;
+      wake_in_flight = true;
+      queued_wake_waiters = 1;
+      pause_acked = false;
+      wake_completed_acked = false;
+    };
+
+  mutating mark_sandbox_running(next_epoch: u64, next_active: u64) -> ()
+    apply {
+      session_phase = Running;
+      lease_state = Fresh;
+      session_epoch = next_epoch;
+      active_queries = next_active;
+      queued_wake_waiters = 0;
+      wake_in_flight = false;
+      wake_requested_acked = false;
+      pause_acked = false;
+    };
+
+  mutating vfs_writethrough_flush() -> ()
+    apply {
+      staging_parquet = RemoteDurable;
+      tx_phase = ParquetDurable;
+    };
+
+  mutating pg_catalog_commit(next_snapshot: u64) -> ()
+    apply {
+      catalog_snapshot = next_snapshot;
+      committed_parquet_durable = true;
+      tx_phase = CatalogCommitted;
+    };
+
+  mutating pause_sandbox() -> ()
+    apply {
+      session_phase = Paused;
+      lease_state = Expired;
+      tx_phase = TxIdle;
+      staging_parquet = Absent;
+      wake_completed_acked = false;
+      vfs_flush_acked = false;
+      commit_acked = false;
+    };
+}
+
+invariant INV_PARQUET_DURABLE_BEFORE_CATALOG_COMMIT "DuckLake catalog MUST NEVER reference or commit a Parquet file before VFS WriteThrough remote durability" {
+  (catalog_snapshot > 0 => committed_parquet_durable == true) &&
+  (committed_parquet_durable == true => catalog_snapshot > 0) &&
+  (tx_phase == CatalogCommitted => (staging_parquet == RemoteDurable && committed_parquet_durable == true && catalog_snapshot > 0)) &&
+  (tx_phase == ParquetDurable => staging_parquet == RemoteDurable) &&
+  (tx_phase == ParquetStreaming => staging_parquet == LocalDirty) &&
+  (tx_phase == TxIdle => staging_parquet == Absent)
+}
+
+invariant INV_NO_PAUSE_WITH_ACTIVE_WORK "A DuckDB compute sandbox MUST NEVER pause while queries or uncommitted writes are active" {
+  session_phase == Paused => (
+    active_queries == 0 &&
+    tx_phase == TxIdle &&
+    staging_parquet == Absent &&
+    wake_in_flight == false &&
+    queued_wake_waiters == 0 &&
+    lease_state == Expired
+  )
+}
+
+invariant INV_SINGLE_FLIGHT_WAKE_AND_EPOCH "At most one wake RPC is in flight per paused session; running sessions hold positive epoch and zero queued waiters" {
+  (wake_in_flight == true => session_phase == Waking) &&
+  (session_phase == Waking => (wake_in_flight == true && queued_wake_waiters > 0 && lease_state == Expired)) &&
+  (session_phase == Running => (session_epoch > 0 && queued_wake_waiters == 0 && wake_in_flight == false))
+}
+
+invariant INV_FRESH_LEASE_AND_EPOCH_FOR_WRITE "Active uncommitted write transactions require a Running session with Fresh lease and matching epoch" {
+  (tx_phase == ParquetStreaming || tx_phase == ParquetDurable) => (
+    session_phase == Running &&
+    lease_state == Fresh &&
+    active_queries > 0 &&
+    tx_epoch == session_epoch
+  )
+}
+
+invariant INV_ACK_SOUNDNESS "Acknowledging wake, VFS WriteThrough flush, catalog commit, or idle pause requires the underlying mutating effect to have applied" {
+  (wake_requested_acked == true => (session_phase == Waking && wake_in_flight == true)) &&
+  (wake_completed_acked == true => (session_phase == Running && session_epoch > 0 && wake_in_flight == false)) &&
+  (vfs_flush_acked == true => (staging_parquet == RemoteDurable && (tx_phase == ParquetDurable || tx_phase == CatalogCommitted))) &&
+  (commit_acked == true => (tx_phase == CatalogCommitted && staging_parquet == RemoteDurable && committed_parquet_durable == true && catalog_snapshot > 0)) &&
+  (pause_acked == true => (session_phase == Paused && active_queries == 0)) &&
+  active_queries <= 2 &&
+  queued_wake_waiters <= 2 &&
+  session_epoch <= 2 &&
+  catalog_snapshot <= 2
+}
+
+eventually strong_fair LIVE_WAKING_CONVERGES "Under fair scheduling, every Waking session eventually resolves to Running or Paused with zero wedged waiters" {
+  session_phase == Waking ~> (session_phase == Running || session_phase == Paused)
+}
+
+// Ambient physical time progression: lease expiration revokes write authority
+// and aborts any uncommitted write transaction without touching committed snapshots.
+flow clock_expire_lease() {
+  if session_phase == Running && lease_state == Fresh {
+    lease_state = Expired;
+    if tx_phase == ParquetStreaming || tx_phase == ParquetDurable {
+      tx_phase = TxIdle;
+      staging_parquet = Absent;
+      tx_epoch = 0;
+      vfs_flush_acked = false;
+    }
+  }
+  return Ok();
+}
+
+// First query arriving at a Paused session initiates single-flight coalesced wake.
+flow submit_query_while_paused()
+  requires session_phase == Paused && session_epoch < 2
+{
+  @wake_request
+  perform request_sandbox_wake() on {
+    Rejected | Ambiguous => {
+      return Err("wake_request_uncertain");
+    }
+  };
+  wake_requested_acked = true;
+  return Ok();
+}
+
+// Concurrent query arriving while wake is already in flight joins the same single-flight wake.
+flow coalesce_waiter_while_waking()
+  requires session_phase == Waking && queued_wake_waiters < 2
+{
+  queued_wake_waiters = queued_wake_waiters + 1;
+  return Ok();
+}
+
+// Control plane completes wake and promotes all coalesced waiters to active queries.
+flow complete_sandbox_wake()
+  requires session_phase == Waking && wake_in_flight == true && session_epoch < 2
+{
+  let next_epoch = session_epoch + 1;
+  let next_active = queued_wake_waiters;
+  @wake_complete
+  perform mark_sandbox_running(next_epoch, next_active) on {
+    Rejected | Ambiguous => {
+      return Err("wake_complete_uncertain");
+    }
+  };
+  wake_completed_acked = true;
+  return Ok();
+}
+
+// Wake timeout or sandbox start failure fails closed back to Paused without leaking waiters.
+flow abort_failed_wake()
+  requires session_phase == Waking && wake_in_flight == true
+{
+  session_phase = Paused;
+  wake_in_flight = false;
+  queued_wake_waiters = 0;
+  lease_state = Expired;
+  wake_requested_acked = false;
+  return Ok();
+}
+
+// Begin a bulk DuckLake write transaction on a fresh Running session.
+flow begin_write_tx()
+  requires session_phase == Running && lease_state == Fresh && active_queries > 0 && tx_phase == TxIdle && staging_parquet == Absent && catalog_snapshot < 2
+{
+  tx_phase = ParquetStreaming;
+  staging_parquet = LocalDirty;
+  tx_epoch = session_epoch;
+  vfs_flush_acked = false;
+  commit_acked = false;
+  return Ok();
+}
+
+// Flush newly streamed immutable Parquet file through mabox-vfs WriteThrough.
+flow flush_parquet_writethrough()
+  requires session_phase == Running && lease_state == Fresh && tx_phase == ParquetStreaming && staging_parquet == LocalDirty && tx_epoch == session_epoch
+{
+  @vfs_writethrough
+  perform vfs_writethrough_flush() on {
+    Rejected | Ambiguous => {
+      return Err("vfs_writethrough_eio");
+    }
+  };
+  vfs_flush_acked = true;
+  return Ok();
+}
+
+// Commit DuckLake PostgreSQL catalog snapshot ONLY after Parquet is durably on OSS.
+flow commit_ducklake_catalog()
+  requires session_phase == Running && lease_state == Fresh && tx_phase == ParquetDurable && staging_parquet == RemoteDurable && tx_epoch == session_epoch && catalog_snapshot < 2
+{
+  let next_snap = catalog_snapshot + 1;
+  @pg_commit
+  perform pg_catalog_commit(next_snap) on {
+    Rejected | Ambiguous => {
+      return Err("catalog_commit_uncertain");
+    }
+  };
+  commit_acked = true;
+  return Ok();
+}
+
+// Abort an uncommitted write transaction safely (must NEVER abort an already committed tx).
+flow abort_uncommitted_tx()
+  requires tx_phase == ParquetStreaming || tx_phase == ParquetDurable
+{
+  tx_phase = TxIdle;
+  staging_parquet = Absent;
+  tx_epoch = 0;
+  vfs_flush_acked = false;
+  return Ok();
+}
+
+// Complete one active query when no uncommitted write barrier is open.
+flow finish_query()
+  requires session_phase == Running && active_queries > 0 && (tx_phase == TxIdle || tx_phase == CatalogCommitted)
+{
+  active_queries = active_queries - 1;
+  if tx_phase == CatalogCommitted {
+    tx_phase = TxIdle;
+    staging_parquet = Absent;
+    vfs_flush_acked = false;
+    commit_acked = false;
+  }
+  return Ok();
+}
+
+// Pause an idle sandbox only when zero queries and zero uncommitted writes remain.
+flow pause_idle_session()
+  requires session_phase == Running && active_queries == 0 && (tx_phase == TxIdle || tx_phase == CatalogCommitted)
+{
+  @pause_cmd
+  perform pause_sandbox() on {
+    Rejected | Ambiguous => {
+      return Err("pause_uncertain");
+    }
+  };
+  pause_acked = true;
+  return Ok();
+}

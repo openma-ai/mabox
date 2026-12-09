@@ -9,6 +9,7 @@
 
 pub mod backend;
 pub mod bench;
+pub mod io_uring_dataplane;
 pub mod lease;
 pub mod linux_ublk;
 pub mod protocol;
@@ -24,6 +25,10 @@ pub use backend::{
     SHARED_CACHE_CHUNK_BYTES, SharedFileBackend, SharedMemoryBackend, SharedPageCache,
 };
 pub use bench::{RamDensityBenchConfig, RamDensityBenchReport, run_ram_density_benchmark};
+pub use io_uring_dataplane::{
+    DEFAULT_IO_URING_QUEUE_DEPTH, IoUringDataPlane, is_io_uring_dataplane_supported,
+    is_zero_copy_sendfile_supported, zero_copy_send_file_range,
+};
 pub use lease::{LeaseManager, UblkProviderStats, compute_graph_digest};
 pub use linux_ublk::{
     LinuxUblkCowBackend, UBLK_CONTROL_DEV, build_rw_ublk_params, is_ublk_supported,

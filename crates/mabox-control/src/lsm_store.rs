@@ -4692,29 +4692,37 @@ impl LsmStore {
                 self.inner.sandbox_ids.pin().remove(&child_name);
                 return Err(ControlError::NotFound(source.clone()));
             };
-            let checkpoint = match self.resolve_checkpoint_for_sandbox(
-                source,
-                source_record.checkpoint.as_ref(),
-                checkpoint_id,
-            ) {
-                Ok(cp) => cp,
-                Err(error) => {
-                    self.inner.sandbox_ids.pin().remove(&child_name);
-                    return Err(error);
-                }
+            let is_dormant_fork =
+                source_record.observed == SandboxStateWire::Dormant && checkpoint_id.is_none();
+            let (checkpoint, snapshot_kind) = if is_dormant_fork {
+                (None, CheckpointKind::DiskOnly)
+            } else {
+                let cp = match self.resolve_checkpoint_for_sandbox(
+                    source,
+                    source_record.checkpoint.as_ref(),
+                    checkpoint_id,
+                ) {
+                    Ok(cp) => cp,
+                    Err(error) => {
+                        self.inner.sandbox_ids.pin().remove(&child_name);
+                        return Err(error);
+                    }
+                };
+                let kind = self
+                    .inner
+                    .checkpoints
+                    .pin()
+                    .get(&(
+                        source.tenant.clone(),
+                        cp.source_sandbox.clone(),
+                        cp.checkpoint_id.clone(),
+                    ))
+                    .map_or(CheckpointKind::FullMemoryAndDisk, |rec| rec.snapshot_kind);
+                (Some(cp), kind)
             };
 
-            let snapshot_kind = self
-                .inner
-                .checkpoints
-                .pin()
-                .get(&(
-                    source.tenant.clone(),
-                    checkpoint.source_sandbox.clone(),
-                    checkpoint.checkpoint_id.clone(),
-                ))
-                .map_or(CheckpointKind::FullMemoryAndDisk, |rec| rec.snapshot_kind);
-
+            let source_fence = source_record.fence_token;
+            let source_assigned_node = source_record.assigned_node.clone();
             let mut child_record = source_record;
             child.tenant.clone_into(&mut child_record.tenant);
             child_name.clone_into(&mut child_record.sandbox);
@@ -4726,7 +4734,7 @@ impl LsmStore {
             child_record.pending_assignment = false;
             child_record.restore_outcome = None;
             child_record.revision = 1;
-            child_record.checkpoint = Some(checkpoint);
+            child_record.checkpoint = checkpoint;
             if let Some(mut override_policy) = normalized_override.clone() {
                 if override_policy.pool.trim().is_empty()
                     || is_default_pool_id(&override_policy.pool)
@@ -4735,11 +4743,30 @@ impl LsmStore {
                 }
                 child_record.policy = override_policy;
             }
+            if is_dormant_fork {
+                child_record.policy.lazy_compute = true;
+            }
             child_record.policy.prepare_for_fork(
                 child.sandbox.as_str(),
                 child_record.runtime_generation,
                 normalized_override.is_some(),
             );
+            if is_dormant_fork {
+                child_record.policy.labels.insert(
+                    crate::DORMANT_FORK_SOURCE_LABEL.to_owned(),
+                    source.sandbox.as_str().to_owned(),
+                );
+                child_record.policy.labels.insert(
+                    crate::DORMANT_FORK_SOURCE_FENCE_LABEL.to_owned(),
+                    source_fence.to_string(),
+                );
+                if let Some(node_id) = source_assigned_node {
+                    child_record
+                        .policy
+                        .labels
+                        .insert(crate::DORMANT_FORK_SOURCE_NODE_LABEL.to_owned(), node_id);
+                }
+            }
             if let Err(error) = options.validate_and_apply_for_snapshot_kind(
                 &mut child_record.spec,
                 &mut child_record.policy,

@@ -2129,7 +2129,13 @@ fn ficlone_cow_disk_isolation_and_golden_bake_oracle() {
             assert!(matches!(frame.payload, Payload::Exec { .. }));
             write_frame(
                 &mut stream,
-                &Frame::new(req_id, Payload::ExecFinished { exit_code: 0 }),
+                &Frame::new(
+                    req_id,
+                    Payload::ExecFinished {
+                        exit_code: 0,
+                        oom_killed: false,
+                    },
+                ),
             )
             .expect("write ExecFinished");
         }

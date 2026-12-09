@@ -2338,11 +2338,17 @@ pub(crate) async fn op_fork_from_checkpoint_with_options(
         let src_sb = fetch_sandbox(client, source)
             .await?
             .ok_or_else(|| ControlError::NotFound(source.clone()))?;
-        let resolved_cp =
-            resolve_pg_checkpoint(client, source, src_sb.checkpoint.as_ref(), checkpoint_id)
-                .await?;
-        let snapshot_kind =
-            resolve_pg_checkpoint_snapshot_kind(client, &source.tenant, &resolved_cp).await?;
+        let is_dormant_fork =
+            src_sb.observed == SandboxStateWire::Dormant && checkpoint_id.is_none();
+        let (resolved_cp, snapshot_kind) = if is_dormant_fork {
+            (None, CheckpointKind::DiskOnly)
+        } else {
+            let cp =
+                resolve_pg_checkpoint(client, source, src_sb.checkpoint.as_ref(), checkpoint_id)
+                    .await?;
+            let kind = resolve_pg_checkpoint_snapshot_kind(client, &source.tenant, &cp).await?;
+            (Some(cp), kind)
+        };
         let mut child_spec = src_sb.spec.clone();
         let mut child_policy = if let Some(mut ov) = normalized_override.clone() {
             if ov.pool.trim().is_empty() || is_default_pool_id(&ov.pool) {
@@ -2352,11 +2358,30 @@ pub(crate) async fn op_fork_from_checkpoint_with_options(
         } else {
             src_sb.policy.clone()
         };
+        if is_dormant_fork {
+            child_policy.lazy_compute = true;
+        }
         child_policy.prepare_for_fork(
             child.sandbox.as_str(),
             src_sb.runtime_generation.saturating_add(1),
             normalized_override.is_some(),
         );
+        if is_dormant_fork {
+            child_policy.labels.insert(
+                crate::DORMANT_FORK_SOURCE_LABEL.to_owned(),
+                source.sandbox.as_str().to_owned(),
+            );
+            child_policy.labels.insert(
+                crate::DORMANT_FORK_SOURCE_FENCE_LABEL.to_owned(),
+                src_sb.fence_token.to_string(),
+            );
+            if let Some(node_id) = src_sb.assigned_node.as_ref() {
+                child_policy.labels.insert(
+                    crate::DORMANT_FORK_SOURCE_NODE_LABEL.to_owned(),
+                    node_id.clone(),
+                );
+            }
+        }
         options.validate_and_apply_for_snapshot_kind(
             &mut child_spec,
             &mut child_policy,
@@ -2398,7 +2423,7 @@ pub(crate) async fn op_fork_from_checkpoint_with_options(
                     &now_i64,
                     &audit_at,
                     &Json(&child_spec),
-                    &Json(&resolved_cp),
+                    &resolved_cp.as_ref().map(Json),
                     &lease_expires,
                     &lease_hard,
                     &lease_renewal,

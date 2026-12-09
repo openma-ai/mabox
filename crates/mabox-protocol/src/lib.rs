@@ -783,6 +783,24 @@ pub struct DirEntry {
     pub mode: u32,
 }
 
+/// Recursive walk entry returned by [`Payload::WalkEntries`].
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WalkEntry {
+    pub path: String,
+    pub is_dir: bool,
+    pub is_file: bool,
+    pub size_bytes: u64,
+    pub mode: u32,
+}
+
+/// Matched line returned by [`Payload::GrepMatches`].
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct GrepMatch {
+    pub path: String,
+    pub line_number: u64,
+    pub line: String,
+}
+
 /// Supported POSIX signals deliverable to a running guest exec process group.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -984,6 +1002,8 @@ pub enum Payload {
     },
     ExecFinished {
         exit_code: i32,
+        #[serde(default)]
+        oom_killed: bool,
     },
     StatusReport {
         state: String,
@@ -999,10 +1019,16 @@ pub enum Payload {
         path: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<u64>,
     },
     FileData {
         data: Vec<u8>,
         truncated: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_size_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sha256: Option<String>,
     },
     WriteFile {
         path: String,
@@ -1011,6 +1037,8 @@ pub enum Payload {
         mode: Option<u32>,
         #[serde(default)]
         create_parents: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_sha256: Option<String>,
     },
     FileWritten {
         bytes: u64,
@@ -1030,6 +1058,48 @@ pub enum Payload {
     },
     DirEntries {
         entries: Vec<DirEntry>,
+    },
+    /// Bounded recursive walk / glob search over a sandbox directory tree.
+    WalkGlob {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        glob: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_entries: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_depth: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_duration_ms: Option<u64>,
+    },
+    /// Response to [`Payload::WalkGlob`].
+    WalkEntries {
+        entries: Vec<WalkEntry>,
+        truncated: bool,
+    },
+    /// Bounded text search (`grep`) over a sandbox file or directory tree.
+    Grep {
+        path: String,
+        pattern: String,
+        #[serde(default)]
+        case_insensitive: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        glob: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_matches: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_output_bytes: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_file_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_depth: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_duration_ms: Option<u64>,
+    },
+    /// Response to [`Payload::Grep`].
+    GrepMatches {
+        matches: Vec<GrepMatch>,
+        files_searched: u64,
+        truncated: bool,
     },
     /// Starts a live bidirectional interactive command/shell session whose
     /// `stdin` is fed by subsequent [`Payload::InteractiveInput`] frames until
@@ -1409,20 +1479,66 @@ mod tests {
             Payload::ReadFile {
                 path: "/workspace/main.rs".to_owned(),
                 max_bytes: Some(4096),
+                offset: Some(128),
             },
             Payload::ReadFile {
                 path: "/workspace/default.txt".to_owned(),
                 max_bytes: None,
+                offset: None,
             },
             Payload::FileData {
                 data: vec![0, 255, b'a', b'b'],
                 truncated: true,
+                total_size_bytes: Some(4096),
+                sha256: Some("a".repeat(64)),
             },
             Payload::WriteFile {
                 path: "/workspace/sub/file.bin".to_owned(),
                 data: vec![1, 2, 3, 4],
                 mode: Some(0o640),
                 create_parents: true,
+                expected_sha256: Some("b".repeat(64)),
+            },
+            Payload::WalkGlob {
+                path: "/workspace".to_owned(),
+                glob: Some("**/*.rs".to_owned()),
+                max_entries: Some(100),
+                max_depth: Some(8),
+                max_duration_ms: Some(1_000),
+            },
+            Payload::WalkEntries {
+                entries: vec![super::WalkEntry {
+                    path: "/workspace/main.rs".to_owned(),
+                    is_dir: false,
+                    is_file: true,
+                    size_bytes: 42,
+                    mode: 0o100_644,
+                }],
+                truncated: false,
+            },
+            Payload::Grep {
+                path: "/workspace".to_owned(),
+                pattern: "fn main".to_owned(),
+                case_insensitive: true,
+                glob: Some("*.rs".to_owned()),
+                max_matches: Some(50),
+                max_output_bytes: Some(65_536),
+                max_file_bytes: Some(1024 * 1024),
+                max_depth: Some(16),
+                max_duration_ms: Some(2_000),
+            },
+            Payload::GrepMatches {
+                matches: vec![super::GrepMatch {
+                    path: "/workspace/main.rs".to_owned(),
+                    line_number: 1,
+                    line: "fn main() {}".to_owned(),
+                }],
+                files_searched: 1,
+                truncated: false,
+            },
+            Payload::ExecFinished {
+                exit_code: 137,
+                oom_killed: true,
             },
             Payload::FileWritten { bytes: 4 },
             Payload::StatPath {
@@ -1486,6 +1602,7 @@ mod tests {
             Payload::ReadFile {
                 path: "/etc/hosts".to_owned(),
                 max_bytes: None,
+                offset: None,
             }
         );
 
@@ -1500,6 +1617,33 @@ mod tests {
                 data: vec![65],
                 mode: None,
                 create_parents: false,
+                expected_sha256: None,
+            }
+        );
+
+        let legacy_finished: Frame = serde_json::from_str(
+            r#"{"version":1,"request_id":101,"payload":{"kind":"exec_finished","exit_code":0}}"#,
+        )
+        .expect("legacy exec_finished without oom_killed");
+        assert_eq!(
+            legacy_finished.payload,
+            Payload::ExecFinished {
+                exit_code: 0,
+                oom_killed: false,
+            }
+        );
+
+        let legacy_file_data: Frame = serde_json::from_str(
+            r#"{"version":1,"request_id":102,"payload":{"kind":"file_data","data":[65,66],"truncated":false}}"#,
+        )
+        .expect("legacy file_data");
+        assert_eq!(
+            legacy_file_data.payload,
+            Payload::FileData {
+                data: vec![65, 66],
+                truncated: false,
+                total_size_bytes: None,
+                sha256: None,
             }
         );
     }

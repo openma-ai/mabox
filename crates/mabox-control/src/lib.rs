@@ -373,6 +373,21 @@ pub enum OperationKind {
     Exec,
 }
 
+/// Label stamping the source sandbox ID on a child produced by O(1) `Dormant`
+/// fork (`op: "fork"` on a `Dormant` sandbox, ADR-020 Stage C).
+pub const DORMANT_FORK_SOURCE_LABEL: &str = "mabox.dormant_fork_source";
+
+/// Label stamping the source sandbox's observed `fence_token` at `Dormant` fork time.
+pub const DORMANT_FORK_SOURCE_FENCE_LABEL: &str = "mabox.dormant_fork_source_fence";
+
+/// Label stamping the source sandbox's assigned worker node ID so auto-scheduling
+/// prefers the same node for instant local O(1) `CoW` `reflink` of `dormant_upper/`.
+pub const DORMANT_FORK_SOURCE_NODE_LABEL: &str = "mabox.dormant_fork_source_node";
+
+/// Label carrying an optional CAS SHA-256 digest of the exported `dormant_upper/`
+/// tar archive for cross-node `Dormant` fork hydration.
+pub const DORMANT_FORK_UPPER_DIGEST_LABEL: &str = "mabox.dormant_fork_upper_digest";
+
 /// Control-to-node command kind.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum NodeCommandKind {
@@ -8027,6 +8042,20 @@ impl ControlState {
             }
         }
 
+        if sandbox.policy.lazy_compute
+            && let Some(source_node) = sandbox.policy.labels.get(DORMANT_FORK_SOURCE_NODE_LABEL)
+            && let Some(owner) = self.node_capacities().into_iter().find(|node| {
+                node.id == *source_node
+                    && node.schedulable
+                    && (max_heartbeat_age_ms == 0
+                        || now_unix_ms.saturating_sub(node.last_heartbeat_unix_ms)
+                            <= max_heartbeat_age_ms)
+                    && node.match_isolation_and_resources(&req).is_some()
+            })
+        {
+            return Ok(Some(owner));
+        }
+
         if let Some((cp_ref, remote_state)) =
             resolve_checkpoint_remote_state(self, sandbox, override_checkpoint_id)
         {
@@ -12645,22 +12674,31 @@ impl<S: ControlStore> ControlPlane<S> {
                 )));
             }
             let source_record = find_sandbox(state, source)?.clone();
-            let checkpoint = resolve_sandbox_checkpoint_in_state(
-                state,
-                &source.tenant,
-                source.sandbox.as_str(),
-                source_record.checkpoint.as_ref(),
-                checkpoint_id,
-            )?;
-            let snapshot_kind = state
-                .checkpoints
-                .iter()
-                .find(|cp| {
-                    cp.tenant == source.tenant
-                        && cp.sandbox == checkpoint.source_sandbox
-                        && cp.checkpoint_id == checkpoint.checkpoint_id
-                })
-                .map_or(CheckpointKind::FullMemoryAndDisk, |cp| cp.snapshot_kind);
+            let is_dormant_fork =
+                source_record.observed == SandboxStateWire::Dormant && checkpoint_id.is_none();
+            let (checkpoint, snapshot_kind) = if is_dormant_fork {
+                (None, CheckpointKind::DiskOnly)
+            } else {
+                let cp = resolve_sandbox_checkpoint_in_state(
+                    state,
+                    &source.tenant,
+                    source.sandbox.as_str(),
+                    source_record.checkpoint.as_ref(),
+                    checkpoint_id,
+                )?;
+                let kind = state
+                    .checkpoints
+                    .iter()
+                    .find(|rec| {
+                        rec.tenant == source.tenant
+                            && rec.sandbox == cp.source_sandbox
+                            && rec.checkpoint_id == cp.checkpoint_id
+                    })
+                    .map_or(CheckpointKind::FullMemoryAndDisk, |rec| rec.snapshot_kind);
+                (Some(cp), kind)
+            };
+            let source_fence = source_record.fence_token;
+            let source_assigned_node = source_record.assigned_node.clone();
             let mut child_record = source_record;
             child.tenant.clone_into(&mut child_record.tenant);
             child.sandbox.as_str().clone_into(&mut child_record.sandbox);
@@ -12672,7 +12710,7 @@ impl<S: ControlStore> ControlPlane<S> {
             child_record.pending_assignment = false;
             child_record.restore_outcome = None;
             child_record.revision = 1;
-            child_record.checkpoint = Some(checkpoint);
+            child_record.checkpoint = checkpoint;
             if let Some(mut override_policy) = normalized_override.clone() {
                 // Keep pool affinity consistent with the checkpoint's object store pool.
                 if override_policy.pool.trim().is_empty()
@@ -12682,11 +12720,30 @@ impl<S: ControlStore> ControlPlane<S> {
                 }
                 child_record.policy = override_policy;
             }
+            if is_dormant_fork {
+                child_record.policy.lazy_compute = true;
+            }
             child_record.policy.prepare_for_fork(
                 child.sandbox.as_str(),
                 child_record.runtime_generation,
                 normalized_override.is_some(),
             );
+            if is_dormant_fork {
+                child_record.policy.labels.insert(
+                    DORMANT_FORK_SOURCE_LABEL.to_owned(),
+                    source.sandbox.as_str().to_owned(),
+                );
+                child_record.policy.labels.insert(
+                    DORMANT_FORK_SOURCE_FENCE_LABEL.to_owned(),
+                    source_fence.to_string(),
+                );
+                if let Some(node_id) = source_assigned_node {
+                    child_record
+                        .policy
+                        .labels
+                        .insert(DORMANT_FORK_SOURCE_NODE_LABEL.to_owned(), node_id);
+                }
+            }
             options.validate_and_apply_for_snapshot_kind(
                 &mut child_record.spec,
                 &mut child_record.policy,
@@ -19649,6 +19706,47 @@ mod tests {
             billing_dormant.total_active_memory_gib_seconds.abs() < f64::EPSILON,
             "dormant sandbox must incur 0 active GiB-seconds: {billing_dormant:?}"
         );
+
+        // Verify Dormant O(1) fork succeeds without any VM checkpoint, preserves
+        // lazy_compute, records source provenance, and prefers the source node!
+        let child_key = key("t1", "sb-dormant-child");
+        let fork_op = plane
+            .fork(
+                &sb_key,
+                child_key.clone(),
+                IdempotencyKey::new("fork-dormant-1").expect("idem"),
+                3_000,
+            )
+            .expect("fork dormant sandbox without checkpoint");
+        assert!(fork_op.sandbox.policy.lazy_compute);
+        assert!(fork_op.sandbox.checkpoint.is_none());
+        assert_eq!(
+            fork_op
+                .sandbox
+                .policy
+                .labels
+                .get(DORMANT_FORK_SOURCE_LABEL)
+                .map(String::as_str),
+            Some("sb-dormant-1")
+        );
+        assert_eq!(
+            fork_op
+                .sandbox
+                .policy
+                .labels
+                .get(DORMANT_FORK_SOURCE_NODE_LABEL)
+                .map(String::as_str),
+            Some("node-dormant-1")
+        );
+        let child_assign = plane
+            .assign_node(
+                &child_key,
+                &node_id,
+                fork_op.sandbox.revision,
+                IdempotencyKey::new("assign-dormant-child").expect("idem"),
+            )
+            .expect("assign dormant child");
+        assert_eq!(child_assign.kind, NodeCommandKind::Start);
 
         // Wake Dormant -> Running via start command, then verify dormant_candidates.
         let wake_cmd = plane

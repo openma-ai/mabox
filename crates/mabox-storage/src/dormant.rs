@@ -21,15 +21,44 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::Sha256;
 use crate::ext4_reader::{Ext4Error, Ext4Reader};
 
 /// Default byte quota for `dormant_upper/` before auto-wake flush (64 MiB).
 pub const DEFAULT_DORMANT_UPPER_QUOTA_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Default maximum entries returned by [`DormantRootfsStore::walk_glob`].
+pub const DEFAULT_DORMANT_WALK_MAX_ENTRIES: usize = 1_000;
+/// Hard ceiling on entries returned by [`DormantRootfsStore::walk_glob`].
+pub const HARD_DORMANT_WALK_MAX_ENTRIES: usize = 10_000;
+/// Default maximum directory depth for `walk_glob` / `grep`.
+pub const DEFAULT_DORMANT_WALK_MAX_DEPTH: usize = 32;
+/// Hard ceiling on directory depth for `walk_glob` / `grep`.
+pub const HARD_DORMANT_WALK_MAX_DEPTH: usize = 64;
+/// Default wall-clock budget (ms) for `walk_glob`.
+pub const DEFAULT_DORMANT_WALK_MAX_DURATION_MS: u64 = 2_000;
+/// Default wall-clock budget (ms) for `grep`.
+pub const DEFAULT_DORMANT_GREP_MAX_DURATION_MS: u64 = 3_000;
+/// Hard ceiling on wall-clock budget (ms) for `walk_glob` / `grep`.
+pub const HARD_DORMANT_SCAN_MAX_DURATION_MS: u64 = 10_000;
+/// Default maximum matches returned by [`DormantRootfsStore::grep`].
+pub const DEFAULT_DORMANT_GREP_MAX_MATCHES: usize = 200;
+/// Hard ceiling on matches returned by [`DormantRootfsStore::grep`].
+pub const HARD_DORMANT_GREP_MAX_MATCHES: usize = 2_000;
+/// Default maximum output bytes returned by [`DormantRootfsStore::grep`] (256 KiB).
+pub const DEFAULT_DORMANT_GREP_MAX_OUTPUT_BYTES: usize = 256 * 1024;
+/// Hard ceiling on output bytes returned by [`DormantRootfsStore::grep`] (1 MiB).
+pub const HARD_DORMANT_GREP_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+/// Default per-file byte limit scanned by [`DormantRootfsStore::grep`] (2 MiB).
+pub const DEFAULT_DORMANT_GREP_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// Hard ceiling on per-file byte limit scanned by [`DormantRootfsStore::grep`] (8 MiB).
+pub const HARD_DORMANT_GREP_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// OCI whiteout prefix for a deleted lower-layer entry.
 pub const OCI_WHITEOUT_PREFIX: &str = ".wh.";
@@ -69,6 +98,13 @@ pub enum DormantFsError {
     DirectoryNotEmpty(String),
     /// Archive upload/import attempted zip-slip path traversal.
     ArchiveEscape(String),
+    /// Optimistic CAS `WriteFile(expected_sha256)` failed because the current
+    /// merged file digest did not match the caller's precondition.
+    CasMismatch {
+        path: String,
+        expected_sha256: String,
+        actual_sha256: Option<String>,
+    },
 }
 
 impl fmt::Display for DormantFsError {
@@ -96,6 +132,15 @@ impl fmt::Display for DormantFsError {
             Self::ArchiveEscape(path) => {
                 write!(formatter, "dormant archive entry escapes rootfs: {path}")
             }
+            Self::CasMismatch {
+                path,
+                expected_sha256,
+                actual_sha256,
+            } => write!(
+                formatter,
+                "CAS digest mismatch for {path}: expected sha256={expected_sha256}, actual={}",
+                actual_sha256.as_deref().unwrap_or("<missing>")
+            ),
         }
     }
 }
@@ -125,6 +170,112 @@ pub struct DormantFileData {
     pub data: Vec<u8>,
     pub truncated: bool,
 }
+
+/// Ranged file payload returned by [`DormantRootfsStore::read_file_range`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DormantFileRangeData {
+    pub data: Vec<u8>,
+    pub truncated: bool,
+    pub total_size_bytes: u64,
+    pub offset: u64,
+}
+
+/// Options controlling [`DormantRootfsStore::walk_glob`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DormantWalkOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glob: Option<String>,
+    pub max_entries: usize,
+    pub max_depth: usize,
+    pub max_duration_ms: u64,
+}
+
+impl Default for DormantWalkOptions {
+    fn default() -> Self {
+        Self {
+            glob: None,
+            max_entries: DEFAULT_DORMANT_WALK_MAX_ENTRIES,
+            max_depth: DEFAULT_DORMANT_WALK_MAX_DEPTH,
+            max_duration_ms: DEFAULT_DORMANT_WALK_MAX_DURATION_MS,
+        }
+    }
+}
+
+/// One path entry yielded by [`DormantRootfsStore::walk_glob`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DormantWalkEntry {
+    pub path: String,
+    pub is_dir: bool,
+    pub is_file: bool,
+    pub size_bytes: u64,
+    pub mode: u32,
+}
+
+/// Bounded result of [`DormantRootfsStore::walk_glob`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DormantWalkResult {
+    pub entries: Vec<DormantWalkEntry>,
+    pub truncated: bool,
+}
+
+/// Options controlling [`DormantRootfsStore::grep`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DormantGrepOptions {
+    pub pattern: String,
+    #[serde(default)]
+    pub case_insensitive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glob: Option<String>,
+    pub max_matches: usize,
+    pub max_output_bytes: usize,
+    pub max_file_bytes: u64,
+    pub max_depth: usize,
+    pub max_duration_ms: u64,
+}
+
+impl DormantGrepOptions {
+    /// Creates bounded default grep options for `pattern`.
+    #[must_use]
+    pub fn new(pattern: impl Into<String>) -> Self {
+        Self {
+            pattern: pattern.into(),
+            case_insensitive: false,
+            glob: None,
+            max_matches: DEFAULT_DORMANT_GREP_MAX_MATCHES,
+            max_output_bytes: DEFAULT_DORMANT_GREP_MAX_OUTPUT_BYTES,
+            max_file_bytes: DEFAULT_DORMANT_GREP_MAX_FILE_BYTES,
+            max_depth: DEFAULT_DORMANT_WALK_MAX_DEPTH,
+            max_duration_ms: DEFAULT_DORMANT_GREP_MAX_DURATION_MS,
+        }
+    }
+}
+
+/// One matched line returned by [`DormantRootfsStore::grep`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DormantGrepMatch {
+    pub path: String,
+    pub line_number: u64,
+    pub line: String,
+}
+
+/// Bounded result of [`DormantRootfsStore::grep`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DormantGrepResult {
+    pub matches: Vec<DormantGrepMatch>,
+    pub files_searched: u64,
+    pub truncated: bool,
+}
+
+/// Summary of O(1) `CoW` cloning `dormant_upper/` for a Dormant fork.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DormantCloneStats {
+    pub files_cloned: u64,
+    pub dirs_created: u64,
+    pub bytes_cloned: u64,
+}
+
+/// Alias for [`DormantRootfsStore`] (merged `lower + dormant_upper/` overlay).
+pub type DormantOverlayFs = DormantRootfsStore;
 
 /// Path metadata in a dormant rootfs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -276,6 +427,26 @@ impl DormantRootfsStore {
         path: &str,
         max_bytes: Option<u64>,
     ) -> Result<DormantFileData, DormantFsError> {
+        let range = self.read_file_range(path, 0, max_bytes)?;
+        Ok(DormantFileData {
+            data: range.data,
+            truncated: range.truncated,
+        })
+    }
+
+    /// Reads a byte range `[offset, offset + max_bytes)` from regular file `path`
+    /// across the merged `upper + lower` rootfs without loading the full file into memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DormantFsError`] on missing file, directory target, kernel
+    /// pseudo-path, or I/O error.
+    pub fn read_file_range(
+        &self,
+        path: &str,
+        offset: u64,
+        max_bytes: Option<u64>,
+    ) -> Result<DormantFileRangeData, DormantFsError> {
         let segs = normalize_dormant_segments(path)?;
         if segs.is_empty() {
             return Err(DormantFsError::IsADirectory("/".to_owned()));
@@ -288,12 +459,52 @@ impl DormantRootfsStore {
             if meta.is_dir() {
                 return Err(DormantFsError::IsADirectory(format_segments(&segs)));
             }
-            return read_host_file_bounded(&upper_path, max_bytes);
+            if meta.file_type().is_symlink() {
+                return Err(DormantFsError::InvalidPath(format!(
+                    "symlink in dormant_upper is not permitted: {}",
+                    format_segments(&segs)
+                )));
+            }
+            return read_host_file_range_bounded(&upper_path, offset, max_bytes);
         }
         if self.is_masked_from_lower(&segs) {
             return Err(DormantFsError::NotFound(format_segments(&segs)));
         }
-        self.lower_read_file(&segs, max_bytes)
+        self.lower_read_file_range(&segs, offset, max_bytes)
+    }
+
+    /// Computes the lowercase hex SHA-256 digest of the merged regular file at
+    /// `path`, or returns `Ok(None)` when the file does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DormantFsError`] if `path` is invalid, targets a kernel
+    /// pseudo-filesystem, or is a directory.
+    pub fn file_sha256(&self, path: &str) -> Result<Option<String>, DormantFsError> {
+        let segs = normalize_dormant_segments(path)?;
+        if segs.is_empty() {
+            return Err(DormantFsError::IsADirectory("/".to_owned()));
+        }
+        if self.is_hidden_by_upper_whiteout(&segs) || self.has_non_dir_upper_ancestor(&segs) {
+            return Ok(None);
+        }
+        let upper_path = self.upper_path_for(&segs);
+        if let Ok(meta) = fs::symlink_metadata(&upper_path) {
+            if meta.is_dir() {
+                return Err(DormantFsError::IsADirectory(format_segments(&segs)));
+            }
+            if meta.file_type().is_symlink() {
+                return Err(DormantFsError::InvalidPath(format!(
+                    "symlink in dormant_upper is not permitted: {}",
+                    format_segments(&segs)
+                )));
+            }
+            return Ok(Some(hash_host_file_sha256(&upper_path)?));
+        }
+        if self.is_masked_from_lower(&segs) {
+            return Ok(None);
+        }
+        self.lower_file_sha256(&segs)
     }
 
     /// Writes regular file bytes into `dormant_upper/` (never mutating lower `.ext4`).
@@ -311,9 +522,44 @@ impl DormantRootfsStore {
         mode: Option<u32>,
         create_parents: bool,
     ) -> Result<u64, DormantFsError> {
+        self.write_file_cas(path, data, mode, create_parents, None)
+    }
+
+    /// Writes regular file bytes into `dormant_upper/` with an optional
+    /// optimistic Compare-And-Swap (`expected_sha256`) precondition.
+    ///
+    /// When `expected_sha256` is `Some(hex)`, the current merged file's SHA-256
+    /// digest must match before any parent directory or file write occurs;
+    /// otherwise [`DormantFsError::CasMismatch`] is returned deterministically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DormantFsError::CasMismatch`] on digest mismatch,
+    /// [`DormantFsError::UpperQuotaExceeded`] on quota breach,
+    /// [`DormantFsError::RequiresLiveKernel`] on pseudo-paths, or I/O errors.
+    pub fn write_file_cas(
+        &self,
+        path: &str,
+        data: &[u8],
+        mode: Option<u32>,
+        create_parents: bool,
+        expected_sha256: Option<&str>,
+    ) -> Result<u64, DormantFsError> {
         let segs = normalize_dormant_segments(path)?;
         if segs.is_empty() {
             return Err(DormantFsError::IsADirectory("/".to_owned()));
+        }
+        let canonical_path = format_segments(&segs);
+        if let Some(raw_expected) = expected_sha256 {
+            let expected = normalize_expected_sha256(raw_expected)?;
+            let actual = self.file_sha256(&canonical_path)?;
+            if actual.as_deref() != Some(expected.as_str()) {
+                return Err(DormantFsError::CasMismatch {
+                    path: canonical_path,
+                    expected_sha256: expected,
+                    actual_sha256: actual,
+                });
+            }
         }
         let parent_segs = &segs[..segs.len() - 1];
         self.ensure_parent_dir_exists(parent_segs, create_parents)?;
@@ -324,14 +570,14 @@ impl DormantRootfsStore {
             .as_ref()
             .is_some_and(|meta| meta.file_type().is_dir())
         {
-            return Err(DormantFsError::IsADirectory(format_segments(&segs)));
+            return Err(DormantFsError::IsADirectory(canonical_path));
         }
         if upper_meta.is_none()
             && !self.is_hidden_by_upper_whiteout(&segs)
             && !self.is_masked_from_lower(&segs)
             && self.lower_stat(&segs)?.is_dir
         {
-            return Err(DormantFsError::IsADirectory(format_segments(&segs)));
+            return Err(DormantFsError::IsADirectory(canonical_path));
         }
         let current_total = self.upper_usage_bytes()?;
         let existing_file_len = fs::symlink_metadata(&upper_path)
@@ -367,6 +613,378 @@ impl DormantRootfsStore {
         #[cfg(not(unix))]
         let _ = mode;
         Ok(attempted_bytes)
+    }
+
+    /// Walks the merged `lower + upper` directory tree rooted at `root_path`
+    /// with optional glob filtering and strict entry/depth/time caps.
+    ///
+    /// Enforces path normalization, rejects kernel pseudo-paths, respects OCI
+    /// whiteouts and opaque directories, and never follows symlinks outside
+    /// the confined rootfs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DormantFsError`] on invalid/pseudo paths, missing root, or I/O errors.
+    pub fn walk_glob(
+        &self,
+        root_path: &str,
+        opts: &DormantWalkOptions,
+    ) -> Result<DormantWalkResult, DormantFsError> {
+        let root_segs = normalize_dormant_segments(root_path)?;
+        let root_str = format_segments(&root_segs);
+        let root_stat = self.stat(&root_str)?;
+        if !root_stat.exists {
+            return Err(DormantFsError::NotFound(root_str));
+        }
+
+        let max_entries = opts.max_entries.min(HARD_DORMANT_WALK_MAX_ENTRIES);
+        let max_depth = opts.max_depth.min(HARD_DORMANT_WALK_MAX_DEPTH);
+        let max_duration = Duration::from_millis(
+            opts.max_duration_ms
+                .clamp(1, HARD_DORMANT_SCAN_MAX_DURATION_MS),
+        );
+        let deadline = Instant::now() + max_duration;
+        let glob_pat = opts
+            .glob
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty());
+
+        let mut entries = Vec::new();
+        let mut truncated = false;
+
+        if !root_stat.is_dir {
+            let name = root_segs.last().map_or("/", String::as_str);
+            if glob_pat.is_none_or(|pat| glob_matches_path(pat, name, &root_str)) {
+                if max_entries == 0 {
+                    truncated = true;
+                } else {
+                    entries.push(DormantWalkEntry {
+                        path: root_str,
+                        is_dir: false,
+                        is_file: root_stat.is_file,
+                        size_bytes: root_stat.size_bytes,
+                        mode: root_stat.mode,
+                    });
+                }
+            }
+            return Ok(DormantWalkResult { entries, truncated });
+        }
+
+        let mut stack: Vec<(Vec<String>, usize)> = vec![(root_segs.clone(), 0)];
+        while let Some((dir_segs, depth)) = stack.pop() {
+            if Instant::now() >= deadline {
+                truncated = true;
+                break;
+            }
+            let dir_path = format_segments(&dir_segs);
+            let children = self.list_dir(&dir_path)?;
+            let mut subdirs_to_push: Vec<(Vec<String>, usize)> = Vec::new();
+
+            for child in children {
+                if Instant::now() >= deadline {
+                    truncated = true;
+                    break;
+                }
+                if dir_segs.is_empty()
+                    && matches!(child.name.as_str(), "proc" | "sys" | "dev" | "run")
+                {
+                    continue;
+                }
+                let mut child_segs = dir_segs.clone();
+                child_segs.push(child.name.clone());
+                let full_path = format_segments(&child_segs);
+                let rel_path = child_segs[root_segs.len()..].join("/");
+
+                let matched =
+                    glob_pat.is_none_or(|pat| glob_matches_path(pat, &rel_path, &full_path));
+                if matched {
+                    if entries.len() >= max_entries {
+                        truncated = true;
+                        break;
+                    }
+                    entries.push(DormantWalkEntry {
+                        path: full_path,
+                        is_dir: child.is_dir,
+                        is_file: child.is_file,
+                        size_bytes: child.size_bytes,
+                        mode: child.mode,
+                    });
+                }
+                if child.is_dir {
+                    if depth < max_depth {
+                        subdirs_to_push.push((child_segs, depth + 1));
+                    } else {
+                        truncated = true;
+                    }
+                }
+            }
+            if truncated && entries.len() >= max_entries {
+                break;
+            }
+            // Push in reverse lexicographic order so LIFO stack pops deterministically in sorted order.
+            for sub in subdirs_to_push.into_iter().rev() {
+                stack.push(sub);
+            }
+        }
+
+        Ok(DormantWalkResult { entries, truncated })
+    }
+
+    /// Searches text files under `root_path` across the merged `lower + upper`
+    /// view for `opts.pattern` with strict file-size, match-count, output-byte,
+    /// depth, and duration caps.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DormantFsError`] on empty pattern, invalid/pseudo path, missing
+    /// root, or I/O failure.
+    #[allow(clippy::too_many_lines, clippy::items_after_statements)]
+    pub fn grep(
+        &self,
+        root_path: &str,
+        opts: &DormantGrepOptions,
+    ) -> Result<DormantGrepResult, DormantFsError> {
+        if opts.pattern.is_empty() {
+            return Err(DormantFsError::InvalidPath(
+                "grep pattern must not be empty".to_owned(),
+            ));
+        }
+        let root_segs = normalize_dormant_segments(root_path)?;
+        let root_str = format_segments(&root_segs);
+        let root_stat = self.stat(&root_str)?;
+        if !root_stat.exists {
+            return Err(DormantFsError::NotFound(root_str));
+        }
+
+        let max_matches = opts.max_matches.min(HARD_DORMANT_GREP_MAX_MATCHES);
+        let max_output_bytes = opts
+            .max_output_bytes
+            .min(HARD_DORMANT_GREP_MAX_OUTPUT_BYTES);
+        let max_file_bytes = opts.max_file_bytes.min(HARD_DORMANT_GREP_MAX_FILE_BYTES);
+        let max_depth = opts.max_depth.min(HARD_DORMANT_WALK_MAX_DEPTH);
+        let max_duration = Duration::from_millis(
+            opts.max_duration_ms
+                .clamp(1, HARD_DORMANT_SCAN_MAX_DURATION_MS),
+        );
+        let deadline = Instant::now() + max_duration;
+        let glob_pat = opts
+            .glob
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty());
+        let needle_lower = if opts.case_insensitive {
+            opts.pattern.to_lowercase()
+        } else {
+            String::new()
+        };
+
+        struct GrepAcc<'a> {
+            store: &'a DormantRootfsStore,
+            pattern: &'a str,
+            needle_lower: String,
+            case_insensitive: bool,
+            max_matches: usize,
+            max_output_bytes: usize,
+            max_file_bytes: u64,
+            deadline: Instant,
+            matches: Vec<DormantGrepMatch>,
+            files_searched: u64,
+            output_bytes: usize,
+            truncated: bool,
+        }
+
+        impl GrepAcc<'_> {
+            fn at_limit(&self) -> bool {
+                self.matches.len() >= self.max_matches
+                    || self.output_bytes >= self.max_output_bytes
+                    || Instant::now() >= self.deadline
+            }
+
+            fn scan_file(
+                &mut self,
+                file_path: &str,
+                size_bytes: u64,
+            ) -> Result<(), DormantFsError> {
+                if size_bytes > self.max_file_bytes {
+                    self.truncated = true;
+                    return Ok(());
+                }
+                let file_data =
+                    self.store
+                        .read_file_range(file_path, 0, Some(self.max_file_bytes))?;
+                // Skip binary files (NUL byte in initial 8 KiB probe).
+                let probe_len = file_data.data.len().min(8192);
+                if file_data.data[..probe_len].contains(&0) {
+                    return Ok(());
+                }
+                self.files_searched = self.files_searched.saturating_add(1);
+                let text = String::from_utf8_lossy(&file_data.data);
+                for (idx, raw_line) in text.lines().enumerate() {
+                    if Instant::now() >= self.deadline {
+                        self.truncated = true;
+                        break;
+                    }
+                    let matched = if self.case_insensitive {
+                        raw_line.to_lowercase().contains(&self.needle_lower)
+                    } else {
+                        raw_line.contains(self.pattern)
+                    };
+                    if !matched {
+                        continue;
+                    }
+                    if self.matches.len() >= self.max_matches {
+                        self.truncated = true;
+                        break;
+                    }
+                    let entry_overhead = file_path.len().saturating_add(16);
+                    let remaining_bytes = self.max_output_bytes.saturating_sub(self.output_bytes);
+                    if remaining_bytes <= entry_overhead {
+                        self.truncated = true;
+                        break;
+                    }
+                    let max_line_bytes = remaining_bytes.saturating_sub(entry_overhead);
+                    let line = truncate_utf8_str(raw_line, max_line_bytes);
+                    let hit_line_trunc = line.len() < raw_line.len();
+                    self.output_bytes = self
+                        .output_bytes
+                        .saturating_add(entry_overhead)
+                        .saturating_add(line.len());
+                    self.matches.push(DormantGrepMatch {
+                        path: file_path.to_owned(),
+                        line_number: u64::try_from(idx + 1).unwrap_or(u64::MAX),
+                        line,
+                    });
+                    if hit_line_trunc || self.output_bytes >= self.max_output_bytes {
+                        self.truncated = true;
+                        break;
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let mut acc = GrepAcc {
+            store: self,
+            pattern: &opts.pattern,
+            needle_lower,
+            case_insensitive: opts.case_insensitive,
+            max_matches,
+            max_output_bytes,
+            max_file_bytes,
+            deadline,
+            matches: Vec::new(),
+            files_searched: 0,
+            output_bytes: 0,
+            truncated: false,
+        };
+
+        if !root_stat.is_dir {
+            if root_stat.is_file {
+                acc.scan_file(&root_str, root_stat.size_bytes)?;
+            }
+            return Ok(DormantGrepResult {
+                matches: acc.matches,
+                files_searched: acc.files_searched,
+                truncated: acc.truncated,
+            });
+        }
+
+        let mut stack: Vec<(Vec<String>, usize)> = vec![(root_segs.clone(), 0)];
+        'walk: while let Some((dir_segs, depth)) = stack.pop() {
+            if Instant::now() >= deadline {
+                acc.truncated = true;
+                break;
+            }
+            let dir_path = format_segments(&dir_segs);
+            let children = self.list_dir(&dir_path)?;
+            let mut subdirs: Vec<(Vec<String>, usize)> = Vec::new();
+            for child in children {
+                if Instant::now() >= deadline {
+                    acc.truncated = true;
+                    break 'walk;
+                }
+                if dir_segs.is_empty()
+                    && matches!(child.name.as_str(), "proc" | "sys" | "dev" | "run")
+                {
+                    continue;
+                }
+                let mut child_segs = dir_segs.clone();
+                child_segs.push(child.name.clone());
+                let full_path = format_segments(&child_segs);
+                let rel_path = child_segs[root_segs.len()..].join("/");
+                if child.is_dir {
+                    if depth < max_depth {
+                        subdirs.push((child_segs, depth + 1));
+                    } else {
+                        acc.truncated = true;
+                    }
+                    continue;
+                }
+                if !child.is_file {
+                    continue;
+                }
+                if glob_pat.is_some_and(|pat| !glob_matches_path(pat, &rel_path, &full_path)) {
+                    continue;
+                }
+                acc.scan_file(&full_path, child.size_bytes)?;
+                if acc.at_limit() {
+                    acc.truncated = true;
+                    break 'walk;
+                }
+            }
+            for sub in subdirs.into_iter().rev() {
+                stack.push(sub);
+            }
+        }
+
+        Ok(DormantGrepResult {
+            matches: acc.matches,
+            files_searched: acc.files_searched,
+            truncated: acc.truncated,
+        })
+    }
+
+    /// Clones `dormant_upper/` (including OCI `.wh.*` whiteout markers and
+    /// opaque directory markers) into `dest_upper_dir` using O(1) `CoW` reflinks
+    /// (`reflink_copy::reflink_or_copy`) with regular-copy fallback, never
+    /// following symlinks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DormantFsError`] on I/O failure or symlink escape.
+    pub fn clone_upper_to(
+        &self,
+        dest_upper_dir: &Path,
+    ) -> Result<DormantCloneStats, DormantFsError> {
+        if fs::symlink_metadata(dest_upper_dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(DormantFsError::ArchiveEscape(
+                dest_upper_dir.display().to_string(),
+            ));
+        }
+        fs::create_dir_all(dest_upper_dir)?;
+        let mut stats = DormantCloneStats::default();
+        if self.upper_dir.is_dir() {
+            clone_upper_recursive(&self.upper_dir, dest_upper_dir, &mut stats)?;
+        }
+        Ok(stats)
+    }
+
+    /// Creates an isolated O(1) `CoW` forked [`DormantRootfsStore`] sharing the
+    /// same read-only `backing` and cloning `dormant_upper/` into
+    /// `dest_upper_dir`. Subsequent writes in either store never mutate the other.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DormantFsError`] if `dest_upper_dir` cannot be initialized or cloned.
+    pub fn open_cloned(&self, dest_upper_dir: impl Into<PathBuf>) -> Result<Self, DormantFsError> {
+        let dest = dest_upper_dir.into();
+        let _ = self.clone_upper_to(&dest)?;
+        Ok(Self {
+            backing: self.backing.clone(),
+            upper_dir: dest,
+            max_upper_bytes: self.max_upper_bytes,
+        })
     }
 
     /// Creates a directory inside `dormant_upper/`.
@@ -761,11 +1379,12 @@ impl DormantRootfsStore {
         }
     }
 
-    fn lower_read_file(
+    fn lower_read_file_range(
         &self,
         segs: &[String],
+        offset: u64,
         max_bytes: Option<u64>,
-    ) -> Result<DormantFileData, DormantFsError> {
+    ) -> Result<DormantFileRangeData, DormantFsError> {
         match &self.backing {
             DormantRootfsBacking::Directory(root) => {
                 let Some(target) = resolve_confined_dir_path(root, segs)? else {
@@ -774,16 +1393,54 @@ impl DormantRootfsStore {
                 if target.is_dir() {
                     return Err(DormantFsError::IsADirectory(format_segments(segs)));
                 }
-                read_host_file_bounded(&target, max_bytes)
+                read_host_file_range_bounded(&target, offset, max_bytes)
             }
             DormantRootfsBacking::Ext4Image(img) => {
                 let mut reader = Ext4Reader::open(img)?;
                 let path = format_segments(segs);
-                let data = reader.read_file(&path, max_bytes)?;
-                Ok(DormantFileData {
+                let data = reader.read_file_range(&path, offset, max_bytes)?;
+                Ok(DormantFileRangeData {
                     data: data.data,
                     truncated: data.truncated,
+                    total_size_bytes: data.total_size_bytes,
+                    offset,
                 })
+            }
+        }
+    }
+
+    fn lower_file_sha256(&self, segs: &[String]) -> Result<Option<String>, DormantFsError> {
+        match &self.backing {
+            DormantRootfsBacking::Directory(root) => {
+                let Some(target) = resolve_confined_dir_path(root, segs)? else {
+                    return Ok(None);
+                };
+                if target.is_dir() {
+                    return Err(DormantFsError::IsADirectory(format_segments(segs)));
+                }
+                Ok(Some(hash_host_file_sha256(&target)?))
+            }
+            DormantRootfsBacking::Ext4Image(img) => {
+                let mut reader = Ext4Reader::open(img)?;
+                let path = format_segments(segs);
+                let Some(st) = reader.stat(&path)? else {
+                    return Ok(None);
+                };
+                if st.is_dir {
+                    return Err(DormantFsError::IsADirectory(path));
+                }
+                let mut hasher = Sha256::new();
+                let chunk_size = 256 * 1024_u64;
+                let mut offset = 0_u64;
+                while offset < st.size_bytes {
+                    let slice = reader.read_file_range(&path, offset, Some(chunk_size))?;
+                    if slice.data.is_empty() {
+                        break;
+                    }
+                    hasher.update(&slice.data);
+                    offset = offset.saturating_add(u64::try_from(slice.data.len()).unwrap_or(0));
+                }
+                Ok(Some(hex_encode_32(&hasher.finalize())))
             }
         }
     }
@@ -906,21 +1563,297 @@ fn resolve_confined_dir_path(
     Ok(Some(current))
 }
 
-fn read_host_file_bounded(
+fn read_host_file_range_bounded(
     path: &Path,
+    offset: u64,
     max_bytes: Option<u64>,
-) -> Result<DormantFileData, DormantFsError> {
+) -> Result<DormantFileRangeData, DormantFsError> {
     let mut file = fs::File::open(path)?;
-    let len = file.metadata()?.len();
+    let total_size_bytes = file.metadata()?.len();
+    if offset >= total_size_bytes {
+        return Ok(DormantFileRangeData {
+            data: Vec::new(),
+            truncated: false,
+            total_size_bytes,
+            offset,
+        });
+    }
+    if offset > 0 {
+        file.seek(SeekFrom::Start(offset))?;
+    }
+    let remaining = total_size_bytes - offset;
     let limit = max_bytes.unwrap_or(u64::MAX);
-    let truncated = len > limit;
-    let mut data = Vec::with_capacity(
-        usize::try_from(len.min(limit))
-            .unwrap_or(0)
-            .min(1024 * 1024),
-    );
+    let truncated = remaining > limit;
+    let to_read = remaining.min(limit);
+    let mut data = Vec::with_capacity(usize::try_from(to_read).unwrap_or(0).min(1024 * 1024));
     file.by_ref().take(limit).read_to_end(&mut data)?;
-    Ok(DormantFileData { data, truncated })
+    Ok(DormantFileRangeData {
+        data,
+        truncated,
+        total_size_bytes,
+        offset,
+    })
+}
+
+fn hash_host_file_sha256(path: &Path) -> Result<String, DormantFsError> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0_u8; 8 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex_encode_32(&hasher.finalize()))
+}
+
+fn hex_encode_32(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &b in bytes {
+        out.push(char::from(HEX[usize::from(b >> 4)]));
+        out.push(char::from(HEX[usize::from(b & 0x0f)]));
+    }
+    out
+}
+
+fn normalize_expected_sha256(raw: &str) -> Result<String, DormantFsError> {
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("sha256:")
+        .or_else(|| trimmed.strip_prefix("SHA256:"))
+        .unwrap_or(trimmed);
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(DormantFsError::InvalidPath(format!(
+            "expected_sha256 must be a 64-character hex SHA-256 digest: {raw:?}"
+        )));
+    }
+    Ok(hex.to_ascii_lowercase())
+}
+
+fn truncate_utf8_str(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    input[..end].to_owned()
+}
+
+fn glob_matches_path(pattern: &str, rel_path: &str, full_path: &str) -> bool {
+    if pattern.starts_with('/') {
+        return glob_matches(pattern, full_path);
+    }
+    if pattern.contains('/') {
+        return glob_matches(pattern, rel_path);
+    }
+    let basename = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    glob_matches(pattern, basename) || glob_matches(pattern, rel_path)
+}
+
+/// Deterministic, ReDoS-proof pure-Rust glob matcher supporting `*`, `?`, `**`,
+/// and character classes (`[abc]`, `[a-z]`, `[!a-z]`).
+#[must_use]
+#[allow(clippy::too_many_lines, clippy::items_after_statements)]
+pub fn glob_matches(pattern: &str, text: &str) -> bool {
+    let p_chars: Vec<char> = pattern.chars().collect();
+    let t_chars: Vec<char> = text.chars().collect();
+    let p_len = p_chars.len();
+    let t_len = t_chars.len();
+
+    // Parse pattern into flat tokens for O(tokens * t_len) DP matching.
+    #[derive(Clone)]
+    enum Tok {
+        DoubleStarSlash,
+        DoubleStar,
+        Star,
+        Question,
+        Class {
+            negated: bool,
+            chars: Vec<char>,
+            ranges: Vec<(char, char)>,
+        },
+        Literal(char),
+    }
+
+    let mut tokens = Vec::with_capacity(p_len);
+    let mut i = 0;
+    while i < p_len {
+        if p_chars[i] == '*' {
+            if i + 1 < p_len && p_chars[i + 1] == '*' {
+                while i + 1 < p_len && p_chars[i + 1] == '*' {
+                    i += 1;
+                }
+                if i + 1 < p_len && p_chars[i + 1] == '/' {
+                    tokens.push(Tok::DoubleStarSlash);
+                    i += 2;
+                } else {
+                    tokens.push(Tok::DoubleStar);
+                    i += 1;
+                }
+            } else {
+                tokens.push(Tok::Star);
+                i += 1;
+            }
+        } else if p_chars[i] == '?' {
+            tokens.push(Tok::Question);
+            i += 1;
+        } else if p_chars[i] == '[' {
+            let mut j = i + 1;
+            let negated = j < p_len && matches!(p_chars[j], '!' | '^');
+            if negated {
+                j += 1;
+            }
+            let mut chars = Vec::new();
+            let mut ranges = Vec::new();
+            let mut closed = false;
+            while j < p_len {
+                if p_chars[j] == ']' && (!chars.is_empty() || !ranges.is_empty()) {
+                    closed = true;
+                    j += 1;
+                    break;
+                }
+                if j + 2 < p_len && p_chars[j + 1] == '-' && p_chars[j + 2] != ']' {
+                    ranges.push((p_chars[j], p_chars[j + 2]));
+                    j += 3;
+                } else {
+                    chars.push(p_chars[j]);
+                    j += 1;
+                }
+            }
+            if closed {
+                tokens.push(Tok::Class {
+                    negated,
+                    chars,
+                    ranges,
+                });
+                i = j;
+            } else {
+                tokens.push(Tok::Literal('['));
+                i += 1;
+            }
+        } else {
+            tokens.push(Tok::Literal(p_chars[i]));
+            i += 1;
+        }
+    }
+
+    let mut dp = vec![false; t_len + 1];
+    dp[0] = true;
+    for tok in &tokens {
+        let mut next = vec![false; t_len + 1];
+        match tok {
+            Tok::DoubleStar => {
+                let mut seen = false;
+                for j in 0..=t_len {
+                    if dp[j] {
+                        seen = true;
+                    }
+                    next[j] = seen;
+                }
+            }
+            Tok::DoubleStarSlash => {
+                // Matches zero segments (empty) or any prefix ending in `/`.
+                let mut seen = false;
+                for j in 0..=t_len {
+                    if dp[j] {
+                        seen = true;
+                        next[j] = true;
+                    }
+                    if seen && j > 0 && t_chars[j - 1] == '/' {
+                        next[j] = true;
+                    }
+                }
+            }
+            Tok::Star => {
+                let mut seen = false;
+                for j in 0..=t_len {
+                    if j > 0 && t_chars[j - 1] == '/' {
+                        seen = false;
+                    }
+                    if dp[j] {
+                        seen = true;
+                    }
+                    next[j] = seen;
+                }
+            }
+            Tok::Question => {
+                for j in 0..t_len {
+                    if dp[j] && t_chars[j] != '/' {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+            Tok::Class {
+                negated,
+                chars,
+                ranges,
+            } => {
+                for j in 0..t_len {
+                    if dp[j] && t_chars[j] != '/' {
+                        let ch = t_chars[j];
+                        let in_set = chars.contains(&ch)
+                            || ranges.iter().any(|&(lo, hi)| ch >= lo && ch <= hi);
+                        if in_set != *negated {
+                            next[j + 1] = true;
+                        }
+                    }
+                }
+            }
+            Tok::Literal(expected) => {
+                for j in 0..t_len {
+                    if dp[j] && t_chars[j] == *expected {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+        }
+        dp = next;
+    }
+    dp[t_len]
+}
+
+fn clone_upper_recursive(
+    src_dir: &Path,
+    dst_dir: &Path,
+    stats: &mut DormantCloneStats,
+) -> Result<(), DormantFsError> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(src_dir)?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+
+    for src_path in entries {
+        let Some(name) = src_path.file_name() else {
+            continue;
+        };
+        let dst_path = dst_dir.join(name);
+        let meta = fs::symlink_metadata(&src_path)?;
+        if meta.file_type().is_symlink() {
+            return Err(DormantFsError::ArchiveEscape(
+                src_path.display().to_string(),
+            ));
+        }
+        if meta.file_type().is_dir() {
+            fs::create_dir_all(&dst_path)?;
+            stats.dirs_created = stats.dirs_created.saturating_add(1);
+            clone_upper_recursive(&src_path, &dst_path, stats)?;
+        } else if meta.file_type().is_file() {
+            reflink_copy::reflink_or_copy(&src_path, &dst_path)?;
+            #[cfg(unix)]
+            {
+                let _ = fs::set_permissions(&dst_path, meta.permissions());
+            }
+            stats.files_cloned = stats.files_cloned.saturating_add(1);
+            stats.bytes_cloned = stats.bytes_cloned.saturating_add(meta.len());
+        }
+    }
+    Ok(())
 }
 
 fn stat_from_host_meta(meta: &fs::Metadata) -> DormantPathStat {
@@ -1441,6 +2374,268 @@ mod tests {
         assert!(
             target_rootfs.join("keep.txt").exists(),
             "target_rootfs contents must not be wiped by malformed whiteout!"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn range_read_cas_write_walk_glob_grep_and_cow_fork_isolation() {
+        let root = temp_dir("mabox-dormant-stage-c");
+        let lower = root.join("lower");
+        fs::create_dir_all(lower.join("workspace/src/nested")).expect("mkdir lower");
+        fs::write(
+            lower.join("workspace/src/lib.rs"),
+            b"pub fn alpha() {}\npub fn beta() {}\npub fn gamma() {}\n",
+        )
+        .expect("write lib.rs");
+        fs::write(
+            lower.join("workspace/src/nested/helper.rs"),
+            b"// helper ALPHA\nfn assist() {}\n",
+        )
+        .expect("write helper.rs");
+        fs::write(lower.join("workspace/obsolete.rs"), b"fn alpha_old() {}\n")
+            .expect("write obsolete.rs");
+        fs::write(lower.join("workspace/binary.dat"), b"alpha\0binary\0data")
+            .expect("write binary.dat");
+
+        let store = DormantOverlayFs::open(
+            DormantRootfsBacking::Directory(lower.clone()),
+            root.join("upper-parent"),
+        )
+        .expect("open parent store");
+
+        // 1) Range ReadFile on lower without reading full file.
+        let r1 = store
+            .read_file_range("/workspace/src/lib.rs", 18, Some(17))
+            .expect("range read");
+        assert_eq!(r1.data, b"pub fn beta() {}\n");
+        assert!(r1.truncated);
+        assert_eq!(r1.offset, 18);
+        assert_eq!(r1.total_size_bytes, 53);
+
+        let r_eof = store
+            .read_file_range("/workspace/src/lib.rs", 1000, Some(10))
+            .expect("past eof range");
+        assert_eq!(r_eof.data, [] as [u8; 0]);
+        assert!(!r_eof.truncated);
+        assert_eq!(r_eof.total_size_bytes, 53);
+
+        // 2) Optimistic CAS WriteFile(expected_sha256).
+        let digest = store
+            .file_sha256("/workspace/src/lib.rs")
+            .expect("sha256")
+            .expect("present");
+        let wrong_digest = "0".repeat(64);
+        assert!(matches!(
+            store.write_file_cas(
+                "/workspace/src/lib.rs",
+                b"corrupted",
+                None,
+                false,
+                Some(&wrong_digest),
+            ),
+            Err(DormantFsError::CasMismatch { .. })
+        ));
+        // File must remain untouched after failed CAS.
+        assert_eq!(
+            store
+                .read_file("/workspace/src/lib.rs", None)
+                .expect("still original")
+                .data
+                .len(),
+            53
+        );
+        // Matching CAS (with sha256: prefix) succeeds.
+        store
+            .write_file_cas(
+                "/workspace/src/lib.rs",
+                b"pub fn alpha_v2() {}\npub fn beta() {}\n",
+                Some(0o644),
+                false,
+                Some(&format!("sha256:{digest}")),
+            )
+            .expect("cas write succeeds");
+        // Missing file fails CAS when digest is expected.
+        assert!(matches!(
+            store.write_file_cas(
+                "/workspace/nonexistent.txt",
+                b"x",
+                None,
+                false,
+                Some(&digest),
+            ),
+            Err(DormantFsError::CasMismatch {
+                actual_sha256: None,
+                ..
+            })
+        ));
+
+        // 3) Delete lower file and add upper file, then verify walk_glob honors merged view + whiteouts.
+        assert!(store.remove("/workspace/obsolete.rs", false).expect("rm"));
+        store
+            .write_file("/workspace/new_mod.rs", b"fn alpha_new() {}\n", None, false)
+            .expect("write upper");
+
+        let walked = store
+            .walk_glob(
+                "/workspace",
+                &DormantWalkOptions {
+                    glob: Some("**/*.rs".to_owned()),
+                    ..DormantWalkOptions::default()
+                },
+            )
+            .expect("walk_glob");
+        let walk_paths: Vec<&str> = walked.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(
+            walk_paths,
+            vec![
+                "/workspace/new_mod.rs",
+                "/workspace/src/lib.rs",
+                "/workspace/src/nested/helper.rs",
+            ]
+        );
+        assert!(!walked.truncated);
+
+        // Entry cap and depth cap set truncated = true deterministically.
+        let capped = store
+            .walk_glob(
+                "/workspace",
+                &DormantWalkOptions {
+                    glob: Some("*.rs".to_owned()),
+                    max_entries: 1,
+                    ..DormantWalkOptions::default()
+                },
+            )
+            .expect("capped walk");
+        assert_eq!(capped.entries.len(), 1);
+        assert!(capped.truncated);
+
+        // 4) Bounded Grep over merged lower+upper view (skips binary & whiteout files).
+        let grep_res = store
+            .grep(
+                "/workspace",
+                &DormantGrepOptions {
+                    case_insensitive: true,
+                    glob: Some("*.rs".to_owned()),
+                    ..DormantGrepOptions::new("alpha")
+                },
+            )
+            .expect("grep");
+        assert_eq!(grep_res.files_searched, 3);
+        assert!(!grep_res.truncated);
+        let matched_paths: Vec<(&str, u64)> = grep_res
+            .matches
+            .iter()
+            .map(|m| (m.path.as_str(), m.line_number))
+            .collect();
+        assert_eq!(
+            matched_paths,
+            vec![
+                ("/workspace/new_mod.rs", 1),
+                ("/workspace/src/lib.rs", 1),
+                ("/workspace/src/nested/helper.rs", 1),
+            ]
+        );
+
+        // Match count cap stops deterministically.
+        let grep_capped = store
+            .grep(
+                "/workspace",
+                &DormantGrepOptions {
+                    case_insensitive: true,
+                    max_matches: 1,
+                    ..DormantGrepOptions::new("alpha")
+                },
+            )
+            .expect("grep capped");
+        assert_eq!(grep_capped.matches.len(), 1);
+        assert!(grep_capped.truncated);
+
+        // 5) O(1) CoW Fork (`open_cloned`) preserves upper edits & whiteouts with strict isolation!
+        let child = store
+            .open_cloned(root.join("upper-child"))
+            .expect("cow clone");
+        assert!(
+            !child
+                .stat("/workspace/obsolete.rs")
+                .expect("child wh")
+                .exists
+        );
+        assert_eq!(
+            child
+                .read_file("/workspace/new_mod.rs", None)
+                .expect("child reads parent upper")
+                .data,
+            b"fn alpha_new() {}\n"
+        );
+        // Mutating child NEVER mutates parent; mutating parent NEVER mutates child.
+        child
+            .write_file("/workspace/new_mod.rs", b"child-edit\n", None, false)
+            .expect("child edit");
+        child
+            .write_file("/workspace/child_only.txt", b"isolated", None, false)
+            .expect("child only");
+        assert_eq!(
+            store
+                .read_file("/workspace/new_mod.rs", None)
+                .expect("parent intact")
+                .data,
+            b"fn alpha_new() {}\n"
+        );
+        assert!(
+            !store
+                .stat("/workspace/child_only.txt")
+                .expect("parent no child file")
+                .exists
+        );
+
+        store
+            .write_file("/workspace/parent_only.txt", b"parent", None, false)
+            .expect("parent only");
+        assert!(
+            !child
+                .stat("/workspace/parent_only.txt")
+                .expect("child no parent file")
+                .exists
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ext4_range_read_and_cas_write_never_mutate_image() {
+        let root = temp_dir("mabox-dormant-ext4-range");
+        let img = root.join("rootfs.ext4");
+        write_sample_ext4_image(&img);
+        let store =
+            DormantRootfsStore::open(DormantRootfsBacking::Ext4Image(img), root.join("upper"))
+                .expect("open ext4 store");
+
+        // `/etc/os-release` in sample image is `NAME=MaboxExt4\n` (15 bytes).
+        let mid = store
+            .read_file_range("/etc/os-release", 5, Some(5))
+            .expect("ext4 range");
+        assert_eq!(mid.data, b"Mabox");
+        assert!(mid.truncated);
+        assert_eq!(mid.total_size_bytes, 15);
+
+        let digest = store
+            .file_sha256("/etc/os-release")
+            .expect("ext4 sha256")
+            .expect("present");
+        store
+            .write_file_cas(
+                "/etc/os-release",
+                b"NAME=MaboxV2\n",
+                None,
+                false,
+                Some(&digest),
+            )
+            .expect("cas write over ext4");
+        assert_eq!(
+            store.read_file("/etc/os-release", None).expect("read").data,
+            b"NAME=MaboxV2\n"
         );
 
         let _ = fs::remove_dir_all(&root);

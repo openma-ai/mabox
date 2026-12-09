@@ -18,11 +18,21 @@ pub use compat::{
     parse_virtualization_tier_from_cpuinfo, stage_verified_artifact, verify_file_sha256,
 };
 pub use dormant::{
-    DEFAULT_DORMANT_UPPER_QUOTA_BYTES, DormantDirEntry, DormantFileData, DormantFlushStats,
-    DormantFsError, DormantPathStat, DormantRootfsBacking, DormantRootfsStore, OCI_OPAQUE_MARKER,
-    OCI_WHITEOUT_PREFIX, normalize_dormant_segments,
+    DEFAULT_DORMANT_GREP_MAX_DURATION_MS, DEFAULT_DORMANT_GREP_MAX_FILE_BYTES,
+    DEFAULT_DORMANT_GREP_MAX_MATCHES, DEFAULT_DORMANT_GREP_MAX_OUTPUT_BYTES,
+    DEFAULT_DORMANT_UPPER_QUOTA_BYTES, DEFAULT_DORMANT_WALK_MAX_DEPTH,
+    DEFAULT_DORMANT_WALK_MAX_DURATION_MS, DEFAULT_DORMANT_WALK_MAX_ENTRIES, DormantCloneStats,
+    DormantDirEntry, DormantFileData, DormantFileRangeData, DormantFlushStats, DormantFsError,
+    DormantGrepMatch, DormantGrepOptions, DormantGrepResult, DormantOverlayFs, DormantPathStat,
+    DormantRootfsBacking, DormantRootfsStore, DormantWalkEntry, DormantWalkOptions,
+    DormantWalkResult, HARD_DORMANT_GREP_MAX_FILE_BYTES, HARD_DORMANT_GREP_MAX_MATCHES,
+    HARD_DORMANT_GREP_MAX_OUTPUT_BYTES, HARD_DORMANT_SCAN_MAX_DURATION_MS,
+    HARD_DORMANT_WALK_MAX_DEPTH, HARD_DORMANT_WALK_MAX_ENTRIES, OCI_OPAQUE_MARKER,
+    OCI_WHITEOUT_PREFIX, glob_matches, normalize_dormant_segments,
 };
-pub use ext4_reader::{Ext4DirEntry, Ext4Error, Ext4FileData, Ext4Reader, Ext4Stat};
+pub use ext4_reader::{
+    Ext4DirEntry, Ext4Error, Ext4FileData, Ext4RangeFileData, Ext4Reader, Ext4Stat,
+};
 pub use mabox_core::{CheckpointKind, NvmeCacheDomain, SharedNvmeCacheBudget};
 pub use pack::{
     CoalescedPackSink, CoalescedPackSinkConfig, CoalescedPackSinkStats, DEFAULT_PACK_FLUSH_WINDOW,

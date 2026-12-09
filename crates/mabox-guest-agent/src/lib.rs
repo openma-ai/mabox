@@ -4,7 +4,7 @@ pub mod vfs_bridge;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, Metadata};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
@@ -18,8 +18,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mabox_core::fsm::guest_vfs::{GuestServicePhaseKind, GuestServiceProcessState};
 use mabox_protocol::{
-    ActiveExecProcess, DirEntry, ExecSignal, Frame, OutputStream, Payload, ServiceProcessState,
-    ServiceProcessStatus, read_frame, read_frame_opt, write_frame,
+    ActiveExecProcess, DirEntry, ExecSignal, Frame, GrepMatch, OutputStream, Payload,
+    ServiceProcessState, ServiceProcessStatus, WalkEntry, read_frame, read_frame_opt, write_frame,
 };
 
 const STREAM_CHUNK_BYTES: usize = 16 * 1024;
@@ -123,6 +123,7 @@ struct TrackedExec {
     pid: u32,
     program: String,
     started_unix_ms: u64,
+    signal_requested: bool,
 }
 
 #[derive(Debug)]
@@ -624,17 +625,66 @@ impl GuestAgent {
                 reader,
                 writer,
             ),
-            Payload::ReadFile { path, max_bytes } => {
-                handle_read_file(request_id, &path, max_bytes, writer)
-            }
+            Payload::ReadFile {
+                path,
+                max_bytes,
+                offset,
+            } => handle_read_file(request_id, &path, offset.unwrap_or(0), max_bytes, writer),
             Payload::WriteFile {
                 path,
                 data,
                 mode,
                 create_parents,
-            } => handle_write_file(request_id, &path, &data, mode, create_parents, writer),
+                expected_sha256,
+            } => handle_write_file(
+                request_id,
+                &path,
+                &data,
+                mode,
+                create_parents,
+                expected_sha256.as_deref(),
+                writer,
+            ),
             Payload::StatPath { path } => handle_stat_path(request_id, &path, writer),
             Payload::ListDir { path } => handle_list_dir(request_id, &path, writer),
+            Payload::WalkGlob {
+                path,
+                glob,
+                max_entries,
+                max_depth,
+                max_duration_ms,
+            } => handle_walk_glob(
+                request_id,
+                &path,
+                glob.as_deref(),
+                max_entries,
+                max_depth,
+                max_duration_ms,
+                writer,
+            ),
+            Payload::Grep {
+                path,
+                pattern,
+                case_insensitive,
+                glob,
+                max_matches,
+                max_output_bytes,
+                max_file_bytes,
+                max_depth,
+                max_duration_ms,
+            } => handle_grep(
+                request_id,
+                &path,
+                &pattern,
+                case_insensitive,
+                glob.as_deref(),
+                max_matches,
+                max_output_bytes,
+                max_file_bytes,
+                max_depth,
+                max_duration_ms,
+                writer,
+            ),
             Payload::Status => write_and_flush(
                 writer,
                 &Frame::new(
@@ -1248,12 +1298,15 @@ impl GuestAgent {
             }
         };
 
+        let exit_code = exit_code_from_status(status);
+        let oom_killed = exit_code == 137 && !peer_disconnected.load(Ordering::Acquire);
         write_and_flush(
             writer,
             &Frame::new(
                 request_id,
                 Payload::ExecFinished {
-                    exit_code: status.code().unwrap_or(128),
+                    exit_code,
+                    oom_killed,
                 },
             ),
         )
@@ -1377,12 +1430,14 @@ impl GuestAgent {
                 );
             }
         };
+        let exit_code = exit_code_from_status(status);
         write_and_flush(
             writer,
             &Frame::new(
                 request_id,
                 Payload::ExecFinished {
-                    exit_code: status.code().unwrap_or(128),
+                    exit_code,
+                    oom_killed: exit_code == 137,
                 },
             ),
         )
@@ -1397,20 +1452,24 @@ impl GuestAgent {
         writer: &mut W,
     ) -> io::Result<()> {
         let target_pid = {
-            let guard = self
+            let mut guard = self
                 .active_execs
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if let Some(eid) = exec_id {
+            let matched = if let Some(eid) = exec_id {
                 guard
-                    .values()
+                    .values_mut()
                     .find(|entry| entry.exec_id.as_deref() == Some(eid))
-                    .map(|entry| entry.pid)
             } else {
-                target_request_id
-                    .and_then(|rid| guard.get(&rid))
-                    .map(|entry| entry.pid)
-            }
+                target_request_id.and_then(|rid| guard.get_mut(&rid))
+            };
+            matched.map(|entry| {
+                // Record explicit operator signal before delivery so a
+                // caller-requested SIGKILL (exit code 137) is NEVER
+                // misclassified as `oom_killed`.
+                entry.signal_requested = true;
+                entry.pid
+            })
         };
 
         let Some(pid) = target_pid else {
@@ -1532,6 +1591,7 @@ impl GuestAgent {
                     pid: child_pid,
                     program: program_name,
                     started_unix_ms,
+                    signal_requested: false,
                 },
             );
         }
@@ -1576,12 +1636,22 @@ impl GuestAgent {
             }
         };
 
+        let exit_code = exit_code_from_status(status);
+        let signal_requested = self
+            .active_execs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&request_id)
+            .is_some_and(|entry| entry.signal_requested);
+        let oom_killed = exit_code == 137 && !signal_requested;
+
         write_and_flush(
             writer,
             &Frame::new(
                 request_id,
                 Payload::ExecFinished {
-                    exit_code: exit_code_from_status(status),
+                    exit_code,
+                    oom_killed,
                 },
             ),
         )
@@ -2269,6 +2339,7 @@ fn metadata_mode(_meta: &Metadata) -> u32 {
 fn handle_read_file<W: Write>(
     request_id: u64,
     raw_path: &str,
+    offset: u64,
     max_bytes: Option<u64>,
     writer: &mut W,
 ) -> io::Result<()> {
@@ -2279,10 +2350,16 @@ fn handle_read_file<W: Write>(
     let limit = max_bytes
         .unwrap_or(MAX_READ_FILE_BYTES)
         .min(MAX_READ_FILE_BYTES);
-    let file = match File::open(path) {
+    let mut file = match File::open(path) {
         Ok(file) => file,
         Err(error) => return send_fs_error(writer, request_id, error.to_string()),
     };
+    let total_size_bytes = file.metadata().ok().map(|m| m.len());
+    if offset > 0
+        && let Err(error) = file.seek(SeekFrom::Start(offset))
+    {
+        return send_fs_error(writer, request_id, error.to_string());
+    }
     let mut data = Vec::new();
     if let Err(error) = file.take(limit.saturating_add(1)).read_to_end(&mut data) {
         return send_fs_error(writer, request_id, error.to_string());
@@ -2292,9 +2369,22 @@ fn handle_read_file<W: Write>(
     if truncated {
         data.truncate(limit_usize);
     }
+    let sha256 = if offset == 0 && !truncated {
+        Some(sha256_hex(&data))
+    } else {
+        None
+    };
     write_and_flush(
         writer,
-        &Frame::new(request_id, Payload::FileData { data, truncated }),
+        &Frame::new(
+            request_id,
+            Payload::FileData {
+                data,
+                truncated,
+                total_size_bytes,
+                sha256,
+            },
+        ),
     )
 }
 
@@ -2304,12 +2394,51 @@ fn handle_write_file<W: Write>(
     data: &[u8],
     mode: Option<u32>,
     create_parents: bool,
+    expected_sha256: Option<&str>,
     writer: &mut W,
 ) -> io::Result<()> {
     let path = match validate_fs_path(raw_path) {
         Ok(path) => path,
         Err(message) => return send_fs_error(writer, request_id, message),
     };
+    if let Some(raw_expected) = expected_sha256 {
+        let trimmed = raw_expected.trim();
+        let expected = trimmed
+            .strip_prefix("sha256:")
+            .or_else(|| trimmed.strip_prefix("SHA256:"))
+            .unwrap_or(trimmed);
+        if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return send_fs_error(
+                writer,
+                request_id,
+                format!("invalid expected_sha256 digest: {raw_expected:?}"),
+            );
+        }
+        let expected_lower = expected.to_ascii_lowercase();
+        let actual = match File::open(path) {
+            Ok(file) => match hash_reader_sha256(file) {
+                Ok(digest) => Some(digest),
+                Err(error) => return send_fs_error(writer, request_id, error.to_string()),
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return send_fs_error(writer, request_id, error.to_string()),
+        };
+        if actual.as_deref() != Some(expected_lower.as_str()) {
+            return write_and_flush(
+                writer,
+                &Frame::new(
+                    request_id,
+                    Payload::Error {
+                        code: "cas_conflict".to_owned(),
+                        message: format!(
+                            "CAS digest mismatch for {raw_path}: expected sha256={expected_lower}, actual={}",
+                            actual.as_deref().unwrap_or("<missing>")
+                        ),
+                    },
+                ),
+            );
+        }
+    }
     if create_parents
         && let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -2393,6 +2522,623 @@ fn handle_list_dir<W: Write>(request_id: u64, raw_path: &str, writer: &mut W) ->
         writer,
         &Frame::new(request_id, Payload::DirEntries { entries }),
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_walk_glob<W: Write>(
+    request_id: u64,
+    raw_path: &str,
+    glob: Option<&str>,
+    max_entries: Option<usize>,
+    max_depth: Option<usize>,
+    max_duration_ms: Option<u64>,
+    writer: &mut W,
+) -> io::Result<()> {
+    let root = match validate_fs_path(raw_path) {
+        Ok(path) => path.to_path_buf(),
+        Err(message) => return send_fs_error(writer, request_id, message),
+    };
+    let root_meta = match fs::symlink_metadata(&root) {
+        Ok(meta) => meta,
+        Err(error) => return send_fs_error(writer, request_id, error.to_string()),
+    };
+    let max_entries = max_entries.unwrap_or(1_000).min(10_000);
+    let max_depth = max_depth.unwrap_or(32).min(64);
+    let deadline =
+        Instant::now() + Duration::from_millis(max_duration_ms.unwrap_or(2_000).clamp(1, 10_000));
+    let glob_pat = glob.map(str::trim).filter(|p| !p.is_empty());
+
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    if !root_meta.is_dir() {
+        let full = root.to_string_lossy().into_owned();
+        let name = root.file_name().map_or("/", |n| n.to_str().unwrap_or(""));
+        if glob_pat.is_none_or(|pat| guest_glob_matches_path(pat, name, &full)) {
+            if max_entries == 0 {
+                truncated = true;
+            } else {
+                entries.push(WalkEntry {
+                    path: full,
+                    is_dir: false,
+                    is_file: root_meta.is_file(),
+                    size_bytes: root_meta.len(),
+                    mode: metadata_mode(&root_meta),
+                });
+            }
+        }
+        return write_and_flush(
+            writer,
+            &Frame::new(request_id, Payload::WalkEntries { entries, truncated }),
+        );
+    }
+
+    let mut stack: Vec<(PathBuf, String, usize)> = vec![(root, String::new(), 0)];
+    while let Some((dir, rel_prefix, depth)) = stack.pop() {
+        if Instant::now() >= deadline {
+            truncated = true;
+            break;
+        }
+        let Ok(read_dir) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<(String, PathBuf)> = read_dir
+            .flatten()
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+            .collect();
+        children.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut subdirs = Vec::new();
+        for (name, child_path) in children {
+            if Instant::now() >= deadline {
+                truncated = true;
+                break;
+            }
+            let Ok(meta) = fs::symlink_metadata(&child_path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let rel = if rel_prefix.is_empty() {
+                name
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            let full = child_path.to_string_lossy().into_owned();
+            if glob_pat.is_none_or(|pat| guest_glob_matches_path(pat, &rel, &full)) {
+                if entries.len() >= max_entries {
+                    truncated = true;
+                    break;
+                }
+                entries.push(WalkEntry {
+                    path: full,
+                    is_dir: meta.is_dir(),
+                    is_file: meta.is_file(),
+                    size_bytes: if meta.is_file() { meta.len() } else { 0 },
+                    mode: metadata_mode(&meta),
+                });
+            }
+            if meta.is_dir() {
+                if depth < max_depth {
+                    subdirs.push((child_path, rel, depth + 1));
+                } else {
+                    truncated = true;
+                }
+            }
+        }
+        if truncated && entries.len() >= max_entries {
+            break;
+        }
+        for sub in subdirs.into_iter().rev() {
+            stack.push(sub);
+        }
+    }
+
+    write_and_flush(
+        writer,
+        &Frame::new(request_id, Payload::WalkEntries { entries, truncated }),
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn handle_grep<W: Write>(
+    request_id: u64,
+    raw_path: &str,
+    pattern: &str,
+    case_insensitive: bool,
+    glob: Option<&str>,
+    max_matches: Option<usize>,
+    max_output_bytes: Option<usize>,
+    max_file_bytes: Option<u64>,
+    max_depth: Option<usize>,
+    max_duration_ms: Option<u64>,
+    writer: &mut W,
+) -> io::Result<()> {
+    if pattern.is_empty() {
+        return send_fs_error(writer, request_id, "grep pattern must not be empty");
+    }
+    let root = match validate_fs_path(raw_path) {
+        Ok(path) => path.to_path_buf(),
+        Err(message) => return send_fs_error(writer, request_id, message),
+    };
+    let root_meta = match fs::symlink_metadata(&root) {
+        Ok(meta) => meta,
+        Err(error) => return send_fs_error(writer, request_id, error.to_string()),
+    };
+
+    let max_matches = max_matches.unwrap_or(200).min(2_000);
+    let max_output_bytes = max_output_bytes.unwrap_or(256 * 1024).min(1024 * 1024);
+    let max_file_bytes = max_file_bytes
+        .unwrap_or(2 * 1024 * 1024)
+        .min(8 * 1024 * 1024);
+    let max_depth = max_depth.unwrap_or(32).min(64);
+    let deadline =
+        Instant::now() + Duration::from_millis(max_duration_ms.unwrap_or(3_000).clamp(1, 10_000));
+    let glob_pat = glob.map(str::trim).filter(|p| !p.is_empty());
+    let needle_lower = if case_insensitive {
+        pattern.to_lowercase()
+    } else {
+        String::new()
+    };
+
+    let mut matches = Vec::new();
+    let mut files_searched = 0_u64;
+    let mut output_bytes = 0_usize;
+    let mut truncated = false;
+
+    let scan_one = |file_path: &Path,
+                    matches: &mut Vec<GrepMatch>,
+                    files_searched: &mut u64,
+                    output_bytes: &mut usize,
+                    truncated: &mut bool| {
+        let Ok(meta) = fs::symlink_metadata(file_path) else {
+            return;
+        };
+        if !meta.is_file() {
+            return;
+        }
+        if meta.len() > max_file_bytes {
+            *truncated = true;
+            return;
+        }
+        let Ok(file) = File::open(file_path) else {
+            return;
+        };
+        let mut data = Vec::new();
+        if file.take(max_file_bytes).read_to_end(&mut data).is_err() {
+            return;
+        }
+        let probe_len = data.len().min(8192);
+        if data[..probe_len].contains(&0) {
+            return;
+        }
+        *files_searched = files_searched.saturating_add(1);
+        let full = file_path.to_string_lossy().into_owned();
+        let text = String::from_utf8_lossy(&data);
+        for (idx, raw_line) in text.lines().enumerate() {
+            if Instant::now() >= deadline {
+                *truncated = true;
+                break;
+            }
+            let hit = if case_insensitive {
+                raw_line.to_lowercase().contains(&needle_lower)
+            } else {
+                raw_line.contains(pattern)
+            };
+            if !hit {
+                continue;
+            }
+            if matches.len() >= max_matches {
+                *truncated = true;
+                break;
+            }
+            let overhead = full.len().saturating_add(16);
+            let rem = max_output_bytes.saturating_sub(*output_bytes);
+            if rem <= overhead {
+                *truncated = true;
+                break;
+            }
+            let max_line = rem.saturating_sub(overhead);
+            let mut end = raw_line.len().min(max_line);
+            while end > 0 && !raw_line.is_char_boundary(end) {
+                end -= 1;
+            }
+            let line = raw_line[..end].to_owned();
+            let line_truncated = line.len() < raw_line.len();
+            *output_bytes = output_bytes
+                .saturating_add(overhead)
+                .saturating_add(line.len());
+            matches.push(GrepMatch {
+                path: full.clone(),
+                line_number: u64::try_from(idx + 1).unwrap_or(u64::MAX),
+                line,
+            });
+            if line_truncated || *output_bytes >= max_output_bytes {
+                *truncated = true;
+                break;
+            }
+        }
+    };
+
+    if !root_meta.is_dir() {
+        scan_one(
+            &root,
+            &mut matches,
+            &mut files_searched,
+            &mut output_bytes,
+            &mut truncated,
+        );
+        return write_and_flush(
+            writer,
+            &Frame::new(
+                request_id,
+                Payload::GrepMatches {
+                    matches,
+                    files_searched,
+                    truncated,
+                },
+            ),
+        );
+    }
+
+    let mut stack: Vec<(PathBuf, String, usize)> = vec![(root, String::new(), 0)];
+    'walk: while let Some((dir, rel_prefix, depth)) = stack.pop() {
+        if Instant::now() >= deadline {
+            truncated = true;
+            break;
+        }
+        let Ok(read_dir) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<(String, PathBuf)> = read_dir
+            .flatten()
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+            .collect();
+        children.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut subdirs = Vec::new();
+        for (name, child_path) in children {
+            if Instant::now() >= deadline {
+                truncated = true;
+                break 'walk;
+            }
+            let Ok(meta) = fs::symlink_metadata(&child_path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let rel = if rel_prefix.is_empty() {
+                name
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            if meta.is_dir() {
+                if depth < max_depth {
+                    subdirs.push((child_path, rel, depth + 1));
+                } else {
+                    truncated = true;
+                }
+                continue;
+            }
+            let full = child_path.to_string_lossy().into_owned();
+            if glob_pat.is_some_and(|pat| !guest_glob_matches_path(pat, &rel, &full)) {
+                continue;
+            }
+            scan_one(
+                &child_path,
+                &mut matches,
+                &mut files_searched,
+                &mut output_bytes,
+                &mut truncated,
+            );
+            if matches.len() >= max_matches
+                || output_bytes >= max_output_bytes
+                || Instant::now() >= deadline
+            {
+                truncated = true;
+                break 'walk;
+            }
+        }
+        for sub in subdirs.into_iter().rev() {
+            stack.push(sub);
+        }
+    }
+
+    write_and_flush(
+        writer,
+        &Frame::new(
+            request_id,
+            Payload::GrepMatches {
+                matches,
+                files_searched,
+                truncated,
+            },
+        ),
+    )
+}
+
+fn guest_glob_matches_path(pattern: &str, rel: &str, full: &str) -> bool {
+    if pattern.starts_with('/') {
+        return guest_glob_matches(pattern, full);
+    }
+    if pattern.contains('/') {
+        return guest_glob_matches(pattern, rel);
+    }
+    let basename = rel.rsplit('/').next().unwrap_or(rel);
+    guest_glob_matches(pattern, basename) || guest_glob_matches(pattern, rel)
+}
+
+fn guest_glob_matches(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let mut dp = vec![false; t.len() + 1];
+    dp[0] = true;
+    let mut i = 0;
+    while i < p.len() {
+        let mut next = vec![false; t.len() + 1];
+        if p[i] == '*' {
+            if i + 1 < p.len() && p[i + 1] == '*' {
+                while i + 1 < p.len() && p[i + 1] == '*' {
+                    i += 1;
+                }
+                let with_slash = i + 1 < p.len() && p[i + 1] == '/';
+                let mut seen = false;
+                for j in 0..=t.len() {
+                    if dp[j] {
+                        seen = true;
+                        next[j] = true;
+                    }
+                    if seen && (!with_slash || (j > 0 && t[j - 1] == '/')) {
+                        next[j] = true;
+                    }
+                }
+                i += if with_slash { 2 } else { 1 };
+            } else {
+                let mut seen = false;
+                for j in 0..=t.len() {
+                    if j > 0 && t[j - 1] == '/' {
+                        seen = false;
+                    }
+                    if dp[j] {
+                        seen = true;
+                    }
+                    next[j] = seen;
+                }
+                i += 1;
+            }
+        } else if p[i] == '?' {
+            for j in 0..t.len() {
+                if dp[j] && t[j] != '/' {
+                    next[j + 1] = true;
+                }
+            }
+            i += 1;
+        } else {
+            let expected = p[i];
+            for j in 0..t.len() {
+                if dp[j] && t[j] == expected {
+                    next[j + 1] = true;
+                }
+            }
+            i += 1;
+        }
+        dp = next;
+    }
+    dp[t.len()]
+}
+
+/// Minimal FIPS 180-4 SHA-256 implementation (`#![forbid(unsafe_code)]`, zero extra deps)
+/// for optimistic CAS `WriteFile(expected_sha256)` inside `mabox-guest-agent`.
+struct MiniSha256 {
+    state: [u32; 8],
+    total_len: u64,
+    buf: [u8; 64],
+    buf_len: usize,
+}
+
+impl MiniSha256 {
+    const K: [u32; 64] = [
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+
+    const fn new() -> Self {
+        Self {
+            state: [
+                0x6a09_e667,
+                0xbb67_ae85,
+                0x3c6e_f372,
+                0xa54f_f53a,
+                0x510e_527f,
+                0x9b05_688c,
+                0x1f83_d9ab,
+                0x5be0_cd19,
+            ],
+            total_len: 0,
+            buf: [0; 64],
+            buf_len: 0,
+        }
+    }
+
+    #[allow(clippy::many_single_char_names)]
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0_u32; 64];
+        for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*chunk);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
+        for (&k_i, &w_i) in Self::K.iter().zip(w.iter()) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(k_i)
+                .wrapping_add(w_i);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        self.state[0] = self.state[0].wrapping_add(a);
+        self.state[1] = self.state[1].wrapping_add(b);
+        self.state[2] = self.state[2].wrapping_add(c);
+        self.state[3] = self.state[3].wrapping_add(d);
+        self.state[4] = self.state[4].wrapping_add(e);
+        self.state[5] = self.state[5].wrapping_add(f);
+        self.state[6] = self.state[6].wrapping_add(g);
+        self.state[7] = self.state[7].wrapping_add(h);
+    }
+
+    fn update(&mut self, mut input: &[u8]) {
+        self.total_len = self
+            .total_len
+            .saturating_add(u64::try_from(input.len()).unwrap_or(0));
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(input.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&input[..take]);
+            self.buf_len += take;
+            input = &input[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                self.compress(&block);
+                self.buf_len = 0;
+            }
+        }
+        while input.len() >= 64 {
+            let mut block = [0_u8; 64];
+            block.copy_from_slice(&input[..64]);
+            self.compress(&block);
+            input = &input[64..];
+        }
+        if !input.is_empty() {
+            self.buf[..input.len()].copy_from_slice(input);
+            self.buf_len = input.len();
+        }
+    }
+
+    fn finalize_hex(mut self) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.update(&[0x80]);
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let block = self.buf;
+            self.compress(&block);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buf;
+        self.compress(&block);
+
+        let mut out = String::with_capacity(64);
+        for word in self.state {
+            for b in word.to_be_bytes() {
+                out.push(char::from(HEX[usize::from(b >> 4)]));
+                out.push(char::from(HEX[usize::from(b & 0x0f)]));
+            }
+        }
+        out
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = MiniSha256::new();
+    h.update(bytes);
+    h.finalize_hex()
+}
+
+fn hash_reader_sha256<R: Read>(mut reader: R) -> io::Result<String> {
+    let mut h = MiniSha256::new();
+    let mut buf = [0_u8; 8 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize_hex())
 }
 
 fn send_archive_error<W: Write>(
@@ -2843,7 +3589,13 @@ mod tests {
                 data: b"hello\n".to_vec(),
             }
         );
-        assert_eq!(frames[2].payload, Payload::ExecFinished { exit_code: 0 });
+        assert_eq!(
+            frames[2].payload,
+            Payload::ExecFinished {
+                exit_code: 0,
+                oom_killed: false
+            }
+        );
     }
 
     #[test]
@@ -2900,7 +3652,10 @@ mod tests {
         assert_eq!(combined, b"1234");
         assert_eq!(
             frames.last().expect("finished").payload,
-            Payload::ExecFinished { exit_code: 0 }
+            Payload::ExecFinished {
+                exit_code: 0,
+                oom_killed: false
+            }
         );
     }
 
@@ -2959,7 +3714,10 @@ mod tests {
         assert_eq!(frames[0].payload, Payload::Accepted);
         assert_eq!(
             frames.last().expect("finished").payload,
-            Payload::ExecFinished { exit_code: 0 }
+            Payload::ExecFinished {
+                exit_code: 0,
+                oom_killed: false
+            }
         );
 
         let output_frames: Vec<&[u8]> = frames
@@ -3036,6 +3794,7 @@ mod tests {
                     data: b"0123456789".to_vec(),
                     mode: Some(0o640),
                     create_parents: true,
+                    expected_sha256: None,
                 },
             ),
         );
@@ -3101,16 +3860,19 @@ mod tests {
                 Payload::ReadFile {
                     path: nested_str.clone(),
                     max_bytes: Some(10),
+                    offset: None,
                 },
             ),
         );
-        assert_eq!(
-            read_exact[0].payload,
+        assert!(matches!(
+            &read_exact[0].payload,
             Payload::FileData {
-                data: b"0123456789".to_vec(),
+                data,
                 truncated: false,
-            }
-        );
+                total_size_bytes: Some(10),
+                sha256: Some(_),
+            } if data == b"0123456789"
+        ));
 
         // ReadFile truncated.
         let read_trunc = serve_frames(
@@ -3120,6 +3882,7 @@ mod tests {
                 Payload::ReadFile {
                     path: nested_str,
                     max_bytes: Some(4),
+                    offset: None,
                 },
             ),
         );
@@ -3128,6 +3891,8 @@ mod tests {
             Payload::FileData {
                 data: b"0123".to_vec(),
                 truncated: true,
+                total_size_bytes: Some(10),
+                sha256: None,
             }
         );
 
@@ -3142,11 +3907,14 @@ mod tests {
                 Payload::ReadFile {
                     path: big_file.to_string_lossy().into_owned(),
                     max_bytes: Some(MAX_READ_FILE_BYTES * 2),
+                    offset: None,
                 },
             ),
         );
         match &read_big[0].payload {
-            Payload::FileData { data, truncated } => {
+            Payload::FileData {
+                data, truncated, ..
+            } => {
                 assert_eq!(
                     data.len(),
                     usize::try_from(MAX_READ_FILE_BYTES).expect("usize")
@@ -3190,6 +3958,7 @@ mod tests {
                     Payload::ReadFile {
                         path: bad_path.to_owned(),
                         max_bytes: None,
+                        offset: None,
                     },
                 ),
             );
@@ -3312,7 +4081,9 @@ mod tests {
             let frame = read_frame(&mut client).expect("read trailing frame");
             match frame.payload {
                 Payload::ExecOutput { data, .. } => seen.extend_from_slice(&data),
-                Payload::ExecFinished { exit_code: code } => {
+                Payload::ExecFinished {
+                    exit_code: code, ..
+                } => {
                     break code;
                 }
                 other => panic!("unexpected frame: {other:?}"),
@@ -3339,6 +4110,7 @@ mod tests {
                     data: b"pooled-vsock".to_vec(),
                     mode: Some(0o644),
                     create_parents: true,
+                    expected_sha256: None,
                 },
             ),
             Frame::new(
@@ -3346,6 +4118,7 @@ mod tests {
                 Payload::ReadFile {
                     path: target_str,
                     max_bytes: None,
+                    offset: None,
                 },
             ),
             Frame::new(
@@ -3383,17 +4156,23 @@ mod tests {
         );
         assert!(frames.iter().any(|f| {
             f.request_id == 3
-                && f.payload
-                    == Payload::FileData {
-                        data: b"pooled-vsock".to_vec(),
+                && matches!(
+                    &f.payload,
+                    Payload::FileData {
+                        data,
                         truncated: false,
+                        ..
+                    } if data == b"pooled-vsock"
+                )
+        }));
+        assert!(frames.iter().any(|f| {
+            f.request_id == 4
+                && f.payload
+                    == Payload::ExecFinished {
+                        exit_code: 0,
+                        oom_killed: false,
                     }
         }));
-        assert!(
-            frames
-                .iter()
-                .any(|f| f.request_id == 4 && f.payload == Payload::ExecFinished { exit_code: 0 })
-        );
     }
 
     #[test]
@@ -3578,7 +4357,10 @@ mod tests {
         assert_eq!(exec_frames[0].payload, Payload::Accepted);
         assert!(matches!(
             exec_frames.last().expect("finished").payload,
-            Payload::ExecFinished { exit_code } if exit_code != 0
+            Payload::ExecFinished {
+                exit_code,
+                oom_killed: false,
+            } if exit_code != 0
         ));
 
         // After exit, ListProcesses is empty and signaling again returns delivered=false.
@@ -4143,7 +4925,10 @@ mod tests {
                     stream: OutputStream::Stdout,
                     data,
                 } => received.extend_from_slice(&data),
-                Payload::ExecFinished { exit_code: 0 } => saw_finished = true,
+                Payload::ExecFinished {
+                    exit_code: 0,
+                    oom_killed: false,
+                } => saw_finished = true,
                 _ => {}
             }
         }
@@ -4252,7 +5037,10 @@ mod tests {
                     stream: OutputStream::Stdout,
                     data,
                 } => stdout.extend_from_slice(&data),
-                Payload::ExecFinished { exit_code } => {
+                Payload::ExecFinished {
+                    exit_code,
+                    oom_killed: false,
+                } => {
                     assert_eq!(exit_code, 0);
                     break;
                 }
@@ -4353,5 +5141,232 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_oom_killed_distinguishes_unrequested_sigkill_from_operator_signal() {
+        let agent = GuestAgent::default();
+
+        // 1) Unrequested SIGKILL (simulating kernel OOM killer) -> exit_code 137, oom_killed == true.
+        let oom_frames = serve_frames(
+            &agent,
+            &Frame::new(
+                801,
+                Payload::Exec {
+                    program: "/bin/sh".to_owned(),
+                    args: vec!["-c".to_owned(), "kill -9 $$".to_owned()],
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(5_000),
+                    exec_id: Some("oom-sim".to_owned()),
+                },
+            ),
+        );
+        assert_eq!(
+            oom_frames.last().expect("finished").payload,
+            Payload::ExecFinished {
+                exit_code: 137,
+                oom_killed: true,
+            }
+        );
+
+        // 2) Operator-requested SignalExec(SIGKILL) -> exit_code 137, oom_killed == false!
+        let agent_bg = agent.clone();
+        let handle = std::thread::spawn(move || {
+            serve_frames(
+                &agent_bg,
+                &Frame::new(
+                    802,
+                    Payload::Exec {
+                        program: "/bin/sh".to_owned(),
+                        args: vec!["-c".to_owned(), "sleep 10".to_owned()],
+                        cwd: None,
+                        env: BTreeMap::new(),
+                        timeout_ms: Some(15_000),
+                        exec_id: Some("op-sigkill".to_owned()),
+                    },
+                ),
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let list = serve_frames(&agent, &Frame::new(803, Payload::ListProcesses));
+            if let Payload::ProcessList { processes } = &list[0].payload
+                && processes
+                    .iter()
+                    .any(|p| p.exec_id.as_deref() == Some("op-sigkill"))
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "exec never registered");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let sig = serve_frames(
+            &agent,
+            &Frame::new(
+                804,
+                Payload::SignalExec {
+                    target_request_id: None,
+                    exec_id: Some("op-sigkill".to_owned()),
+                    signal: crate::ExecSignal::Kill,
+                },
+            ),
+        );
+        assert!(matches!(
+            sig[0].payload,
+            Payload::ExecSignaled {
+                delivered: true,
+                ..
+            }
+        ));
+        let killed_frames = handle.join().expect("join");
+        assert_eq!(
+            killed_frames.last().expect("finished").payload,
+            Payload::ExecFinished {
+                exit_code: 137,
+                oom_killed: false,
+            }
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn guest_fs_range_read_cas_write_walk_and_grep() {
+        let dir = TempDir::new("stage-c-fs");
+        let file_a = dir.path.join("src/main.rs");
+        let file_a_str = file_a.to_string_lossy().into_owned();
+        let agent = GuestAgent::default();
+
+        // Write initial file.
+        let w1 = serve_frames(
+            &agent,
+            &Frame::new(
+                900,
+                Payload::WriteFile {
+                    path: file_a_str.clone(),
+                    data: b"fn alpha() {}\nfn beta() {}\n".to_vec(),
+                    mode: Some(0o644),
+                    create_parents: true,
+                    expected_sha256: None,
+                },
+            ),
+        );
+        assert_eq!(w1[0].payload, Payload::FileWritten { bytes: 27 });
+
+        // Range read from offset 14.
+        let r_range = serve_frames(
+            &agent,
+            &Frame::new(
+                901,
+                Payload::ReadFile {
+                    path: file_a_str.clone(),
+                    max_bytes: Some(12),
+                    offset: Some(14),
+                },
+            ),
+        );
+        assert_eq!(
+            r_range[0].payload,
+            Payload::FileData {
+                data: b"fn beta() {}".to_vec(),
+                truncated: true,
+                total_size_bytes: Some(27),
+                sha256: None,
+            }
+        );
+
+        // Full read returns exact SHA-256 matching FIPS 180-4; CAS mismatch fails with cas_conflict.
+        let r_full = serve_frames(
+            &agent,
+            &Frame::new(
+                902,
+                Payload::ReadFile {
+                    path: file_a_str.clone(),
+                    max_bytes: None,
+                    offset: None,
+                },
+            ),
+        );
+        let digest = match &r_full[0].payload {
+            Payload::FileData {
+                sha256: Some(d), ..
+            } => d.clone(),
+            other => panic!("expected sha256, got {other:?}"),
+        };
+        let conflict = serve_frames(
+            &agent,
+            &Frame::new(
+                903,
+                Payload::WriteFile {
+                    path: file_a_str.clone(),
+                    data: b"nope".to_vec(),
+                    mode: None,
+                    create_parents: false,
+                    expected_sha256: Some("f".repeat(64)),
+                },
+            ),
+        );
+        assert!(matches!(
+            &conflict[0].payload,
+            Payload::Error { code, .. } if code == "cas_conflict"
+        ));
+        let cas_ok = serve_frames(
+            &agent,
+            &Frame::new(
+                904,
+                Payload::WriteFile {
+                    path: file_a_str,
+                    data: b"fn alpha_v2() {}\n".to_vec(),
+                    mode: None,
+                    create_parents: false,
+                    expected_sha256: Some(digest),
+                },
+            ),
+        );
+        assert_eq!(cas_ok[0].payload, Payload::FileWritten { bytes: 17 });
+
+        // WalkGlob & Grep.
+        let root_str = dir.path.to_string_lossy().into_owned();
+        let walked = serve_frames(
+            &agent,
+            &Frame::new(
+                905,
+                Payload::WalkGlob {
+                    path: root_str.clone(),
+                    glob: Some("*.rs".to_owned()),
+                    max_entries: Some(10),
+                    max_depth: Some(4),
+                    max_duration_ms: Some(1_000),
+                },
+            ),
+        );
+        assert!(matches!(
+            &walked[0].payload,
+            Payload::WalkEntries { entries, truncated: false } if entries.len() == 1
+        ));
+
+        let grepped = serve_frames(
+            &agent,
+            &Frame::new(
+                906,
+                Payload::Grep {
+                    path: root_str,
+                    pattern: "alpha_v2".to_owned(),
+                    case_insensitive: false,
+                    glob: Some("*.rs".to_owned()),
+                    max_matches: Some(10),
+                    max_output_bytes: Some(4096),
+                    max_file_bytes: Some(1024 * 1024),
+                    max_depth: Some(4),
+                    max_duration_ms: Some(1_000),
+                },
+            ),
+        );
+        assert!(matches!(
+            &grepped[0].payload,
+            Payload::GrepMatches { matches, files_searched: 1, truncated: false }
+                if matches.len() == 1 && matches[0].line_number == 1
+        ));
     }
 }

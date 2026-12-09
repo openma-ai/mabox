@@ -8661,7 +8661,7 @@ impl GuestAgentClient {
                         OutputStream::Stderr => result.stderr.extend(data),
                     }
                 }
-                Payload::ExecFinished { exit_code } => {
+                Payload::ExecFinished { exit_code, .. } => {
                     result.exit_code = exit_code;
                     let reusable = connection.set_read_timeout(self.timeout).is_ok();
                     return ExecAttempt::Done {
@@ -8752,11 +8752,14 @@ impl GuestAgentClient {
             Payload::ReadFile {
                 path: path.into(),
                 max_bytes,
+                offset: None,
             },
         );
         let response = self.single_round_trip(&frame)?;
         match response.payload {
-            Payload::FileData { data, truncated } => Ok(GuestFileData { data, truncated }),
+            Payload::FileData {
+                data, truncated, ..
+            } => Ok(GuestFileData { data, truncated }),
             Payload::Error { code, message } => Err(GuestAgentError::Remote { code, message }),
             _ => Err(GuestAgentError::Protocol(
                 "unexpected guest-agent response to read_file".to_owned(),
@@ -8784,6 +8787,7 @@ impl GuestAgentClient {
                 data,
                 mode,
                 create_parents,
+                expected_sha256: None,
             },
         );
         let response = self.single_round_trip(&frame)?;
@@ -10863,7 +10867,13 @@ mod tests {
             .expect("stdout response should write");
             write_frame(
                 reader.get_mut(),
-                &Frame::new(frame.request_id, Payload::ExecFinished { exit_code: 0 }),
+                &Frame::new(
+                    frame.request_id,
+                    Payload::ExecFinished {
+                        exit_code: 0,
+                        oom_killed: false,
+                    },
+                ),
             )
             .expect("exit response should write");
         });

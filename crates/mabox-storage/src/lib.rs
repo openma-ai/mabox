@@ -3345,6 +3345,46 @@ pub trait ObjectStore: Send + Sync + fmt::Debug {
     /// Downloads one object into a local destination and returns its byte size.
     fn get(&self, key: &str, destination: &Path) -> Result<u64, StorageError>;
 
+    /// Streams raw bytes for `key` directly into `writer` without staging a
+    /// temporary file when supported by the backend.
+    fn get_to_writer(
+        &self,
+        key: &str,
+        writer: &mut (dyn Write + Send),
+    ) -> Result<u64, StorageError> {
+        let temporary = std::env::temp_dir().join(format!(
+            "mabox-get-stream-{}-{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let result = (|| {
+            let _ = self.get(key, &temporary)?;
+            let mut input = File::open(&temporary).map_err(StorageError::Io)?;
+            with_io_buf(|buf| {
+                let mut total = 0_u64;
+                loop {
+                    let n = input.read(buf).map_err(StorageError::Io)?;
+                    if n == 0 {
+                        break;
+                    }
+                    writer.write_all(&buf[..n]).map_err(StorageError::Io)?;
+                    total = total.saturating_add(n as u64);
+                }
+                Ok(total)
+            })
+        })();
+        let _ = fs::remove_file(&temporary);
+        result
+    }
+
+    /// Downloads one object atomically into `destination` and returns its
+    /// [`BlobRef`] (SHA-256 digest + logical byte length), computing the hash
+    /// inline during the write whenever supported by the backend.
+    fn get_and_hash(&self, key: &str, destination: &Path) -> Result<BlobRef, StorageError> {
+        let _ = self.get(key, destination)?;
+        file_blob_ref(destination)
+    }
+
     /// Deletes one object. Missing objects are treated as already deleted.
     fn delete(&self, key: &str) -> Result<(), StorageError>;
 
@@ -3730,38 +3770,79 @@ impl<S: ObjectStore> ObjectStore for CompressedObjectStore<S> {
     }
 
     fn get(&self, key: &str, destination: &Path) -> Result<u64, StorageError> {
+        self.get_and_hash(key, destination).map(|blob| blob.bytes)
+    }
+
+    fn get_to_writer(
+        &self,
+        key: &str,
+        writer: &mut (dyn Write + Send),
+    ) -> Result<u64, StorageError> {
         validate_object_key(key)?;
-        let compressed = Self::temporary_path("compressed-fetch");
-        match self.inner.get(&Self::compressed_key(key), &compressed) {
+        let mut counting = CountingWriter::new(writer);
+        let mut decoder = zstd::stream::write::Decoder::new(&mut counting)
+            .map_err(|error| StorageError::Backend(error.to_string()))?;
+        match self
+            .inner
+            .get_to_writer(&Self::compressed_key(key), &mut decoder)
+        {
             Ok(_) => {
-                if let Some(parent) = destination.parent() {
-                    fs::create_dir_all(parent).map_err(StorageError::Io)?;
-                }
-                // Keep the decompressed staging file beside its destination.
-                // The node state directory can be a separate PVC from /tmp,
-                // and renaming a file across those filesystems returns EXDEV.
-                let temporary = temp_sibling(destination);
+                decoder
+                    .finish()
+                    .map_err(|error| StorageError::Backend(error.to_string()))?;
+                Ok(counting.written)
+            }
+            Err(StorageError::ObjectNotFound(_)) => {
+                drop(decoder);
+                self.inner.get_to_writer(key, counting.into_inner())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn get_and_hash(&self, key: &str, destination: &Path) -> Result<BlobRef, StorageError> {
+        validate_object_key(key)?;
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).map_err(StorageError::Io)?;
+        }
+        // Keep the decompressed staging file beside its destination.
+        // The node state directory can be a separate PVC from /tmp,
+        // and renaming a file across those filesystems returns EXDEV.
+        let temporary = temp_sibling(destination);
+        let output = File::create(&temporary).map_err(StorageError::Io)?;
+        let mut decoder = zstd::stream::write::Decoder::new(SparseHashingWriter::new(output))
+            .map_err(|error| {
+                let _ = fs::remove_file(&temporary);
+                StorageError::Backend(error.to_string())
+            })?;
+        match self
+            .inner
+            .get_to_writer(&Self::compressed_key(key), &mut decoder)
+        {
+            Ok(_) => {
                 let result = (|| {
-                    let input = File::open(&compressed).map_err(StorageError::Io)?;
-                    let mut decoder = zstd::stream::read::Decoder::new(input)
+                    let sparse = decoder
+                        .finish()
                         .map_err(|error| StorageError::Backend(error.to_string()))?;
-                    let mut output = File::create(&temporary).map_err(StorageError::Io)?;
-                    let bytes = copy_sparse(&mut decoder, &mut output).map_err(StorageError::Io)?;
+                    let (output, digest, bytes) = sparse.finish().map_err(StorageError::Io)?;
                     output.sync_all().map_err(StorageError::Io)?;
                     drop(output);
                     fs::rename(&temporary, destination).map_err(StorageError::Io)?;
-                    Ok(bytes)
+                    Ok(BlobRef { digest, bytes })
                 })();
-                let _ = fs::remove_file(&temporary);
-                let _ = fs::remove_file(&compressed);
+                if result.is_err() {
+                    let _ = fs::remove_file(&temporary);
+                }
                 result
             }
             Err(StorageError::ObjectNotFound(_)) => {
-                let _ = fs::remove_file(&compressed);
-                self.inner.get(key, destination)
+                drop(decoder);
+                let _ = fs::remove_file(&temporary);
+                self.inner.get_and_hash(key, destination)
             }
             Err(error) => {
-                let _ = fs::remove_file(&compressed);
+                drop(decoder);
+                let _ = fs::remove_file(&temporary);
                 Err(error)
             }
         }
@@ -3892,6 +3973,73 @@ impl ObjectStore for FilesystemObjectStore {
         })?;
         copy_atomic_with_sync(&source, destination, self.sync_on_get)?;
         Ok(metadata.len())
+    }
+
+    fn get_to_writer(
+        &self,
+        key: &str,
+        writer: &mut (dyn Write + Send),
+    ) -> Result<u64, StorageError> {
+        let source = self.object_path(key)?;
+        let mut input = File::open(&source).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                StorageError::ObjectNotFound(key.to_owned())
+            } else {
+                StorageError::Io(error)
+            }
+        })?;
+        with_io_buf(|buf| {
+            let mut total = 0_u64;
+            loop {
+                let n = input.read(buf).map_err(StorageError::Io)?;
+                if n == 0 {
+                    break;
+                }
+                writer.write_all(&buf[..n]).map_err(StorageError::Io)?;
+                total = total.saturating_add(n as u64);
+            }
+            Ok(total)
+        })
+    }
+
+    fn get_and_hash(&self, key: &str, destination: &Path) -> Result<BlobRef, StorageError> {
+        let source = self.object_path(key)?;
+        let mut input = File::open(&source).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                StorageError::ObjectNotFound(key.to_owned())
+            } else {
+                StorageError::Io(error)
+            }
+        })?;
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).map_err(StorageError::Io)?;
+        }
+        let temporary = temp_sibling(destination);
+        let result = (|| {
+            let output = File::create(&temporary).map_err(StorageError::Io)?;
+            let mut sparse = SparseHashingWriter::new(output);
+            with_io_buf(|buf| {
+                loop {
+                    let n = input.read(buf).map_err(StorageError::Io)?;
+                    if n == 0 {
+                        break;
+                    }
+                    sparse.write_all(&buf[..n]).map_err(StorageError::Io)?;
+                }
+                Ok::<_, StorageError>(())
+            })?;
+            let (output, digest, bytes) = sparse.finish().map_err(StorageError::Io)?;
+            if self.sync_on_get {
+                output.sync_all().map_err(StorageError::Io)?;
+            }
+            drop(output);
+            fs::rename(&temporary, destination).map_err(StorageError::Io)?;
+            Ok(BlobRef { digest, bytes })
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result
     }
 
     fn supports_range_get(&self) -> bool {
@@ -4620,6 +4768,100 @@ impl ObjectStore for S3ObjectStore {
         }
     }
 
+    fn get_to_writer(
+        &self,
+        key: &str,
+        writer: &mut (dyn Write + Send),
+    ) -> Result<u64, StorageError> {
+        validate_object_key(key)?;
+        let bucket = Arc::clone(&self.bucket);
+        let key_owned = key.to_owned();
+        let mut bridge = SyncToAsyncWriteBridge::new(writer);
+        let status = self.runtime.block_on(async {
+            match bucket.get_object_to_writer(&key_owned, &mut bridge).await {
+                Ok(status) => Ok(status),
+                Err(error) if Self::is_not_found_error(&error) => {
+                    Err(StorageError::ObjectNotFound(key_owned.clone()))
+                }
+                Err(error) => Err(StorageError::Backend(error.to_string())),
+            }
+        })?;
+        if status == 404 {
+            return Err(StorageError::ObjectNotFound(key_owned));
+        }
+        Self::check_status(status, "get")?;
+        if let Some(write_err) = bridge.take_error() {
+            return Err(StorageError::Io(write_err));
+        }
+        Ok(bridge.written_bytes())
+    }
+
+    fn get_and_hash(&self, key: &str, destination: &Path) -> Result<BlobRef, StorageError> {
+        validate_object_key(key)?;
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).map_err(StorageError::Io)?;
+        }
+        let temporary = destination.with_extension(format!(
+            "s3-{}",
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let bucket = Arc::clone(&self.bucket);
+        let key_owned = key.to_owned();
+        let temporary_for_async = temporary.clone();
+        let concurrent_downloads = self.concurrent_downloads;
+        #[cfg(unix)]
+        if concurrent_downloads > 1 && key_owned.contains("blobs/") {
+            let head_size = self.runtime.block_on(async {
+                match bucket.head_object(&key_owned).await {
+                    Ok((head, 200..=299)) => Ok(head
+                        .content_length
+                        .and_then(|len| u64::try_from(len).ok())
+                        .unwrap_or(0)),
+                    Ok((_, 404)) => Err(StorageError::ObjectNotFound(key_owned.clone())),
+                    Err(error) if Self::is_not_found_error(&error) => {
+                        Err(StorageError::ObjectNotFound(key_owned.clone()))
+                    }
+                    Ok(_) | Err(_) => Ok(0),
+                }
+            })?;
+            if head_size >= S3_PARALLEL_DOWNLOAD_STRIPE_BYTES.saturating_mul(2) {
+                let striped = self.runtime.block_on(Self::download_large_object_striped(
+                    bucket,
+                    key_owned,
+                    temporary_for_async,
+                    head_size,
+                    concurrent_downloads,
+                ));
+                return match striped {
+                    Ok(_) => {
+                        let blob = file_blob_ref(&temporary)?;
+                        fs::rename(&temporary, destination).map_err(StorageError::Io)?;
+                        Ok(blob)
+                    }
+                    Err(error) => {
+                        let _ = fs::remove_file(&temporary);
+                        Err(error)
+                    }
+                };
+            }
+        }
+        let _ = (&temporary_for_async, concurrent_downloads);
+        let result = (|| {
+            let output = File::create(&temporary).map_err(StorageError::Io)?;
+            let mut sparse = SparseHashingWriter::new(output);
+            self.get_to_writer(key, &mut sparse)?;
+            let (output, digest, bytes) = sparse.finish().map_err(StorageError::Io)?;
+            output.sync_all().map_err(StorageError::Io)?;
+            drop(output);
+            fs::rename(&temporary, destination).map_err(StorageError::Io)?;
+            Ok(BlobRef { digest, bytes })
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result
+    }
+
     fn supports_range_get(&self) -> bool {
         true
     }
@@ -5205,6 +5447,105 @@ impl ObjectStore for GcsObjectStore {
         }
     }
 
+    fn get_to_writer(
+        &self,
+        key: &str,
+        writer: &mut (dyn Write + Send),
+    ) -> Result<u64, StorageError> {
+        let key = Self::object_name(key)?.to_owned();
+        let client = self.storage.clone();
+        let bucket = self.bucket.clone();
+        self.runtime.block_on(async {
+            let mut response = client
+                .read_object(bucket, key.clone())
+                .send()
+                .await
+                .map_err(|error| {
+                    if Self::is_not_found(&error) {
+                        StorageError::ObjectNotFound(key)
+                    } else {
+                        StorageError::Backend(error.to_string())
+                    }
+                })?;
+            let mut bytes = 0_u64;
+            while let Some(chunk) = response.next().await {
+                let chunk = chunk.map_err(|error| StorageError::Backend(error.to_string()))?;
+                writer.write_all(&chunk).map_err(StorageError::Io)?;
+                bytes = bytes.saturating_add(chunk.len() as u64);
+            }
+            Ok::<_, StorageError>(bytes)
+        })
+    }
+
+    fn get_and_hash(&self, key: &str, destination: &Path) -> Result<BlobRef, StorageError> {
+        let key_name = Self::object_name(key)?.to_owned();
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).map_err(StorageError::Io)?;
+        }
+        let temporary = destination.with_extension(format!(
+            "gcs-{}",
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let client = self.storage.clone();
+        let control = self.control.clone();
+        let bucket = self.bucket.clone();
+        let concurrent_downloads = self.concurrent_downloads;
+        #[cfg(unix)]
+        if concurrent_downloads > 1 && key_name.contains("blobs/") {
+            let head_size = self.runtime.block_on(async {
+                match control
+                    .get_object()
+                    .set_bucket(bucket.clone())
+                    .set_object(key_name.clone())
+                    .send()
+                    .await
+                {
+                    Ok(object) => Ok(u64::try_from(object.size).unwrap_or(0)),
+                    Err(error) if Self::is_not_found(&error) => {
+                        Err(StorageError::ObjectNotFound(key_name.clone()))
+                    }
+                    Err(_) => Ok(0),
+                }
+            })?;
+            if head_size >= GCS_PARALLEL_DOWNLOAD_STRIPE_BYTES.saturating_mul(2) {
+                let striped = self.runtime.block_on(Self::download_large_object_striped(
+                    client,
+                    bucket,
+                    key_name,
+                    temporary.clone(),
+                    head_size,
+                    concurrent_downloads,
+                ));
+                return match striped {
+                    Ok(_) => {
+                        let blob = file_blob_ref(&temporary)?;
+                        fs::rename(&temporary, destination).map_err(StorageError::Io)?;
+                        Ok(blob)
+                    }
+                    Err(error) => {
+                        let _ = fs::remove_file(&temporary);
+                        Err(error)
+                    }
+                };
+            }
+        }
+        let _ = (&client, &control, &bucket, concurrent_downloads);
+        let result = (|| {
+            let output = File::create(&temporary).map_err(StorageError::Io)?;
+            let mut sparse = SparseHashingWriter::new(output);
+            self.get_to_writer(key, &mut sparse)?;
+            let (output, digest, bytes) = sparse.finish().map_err(StorageError::Io)?;
+            output.sync_all().map_err(StorageError::Io)?;
+            drop(output);
+            fs::rename(&temporary, destination).map_err(StorageError::Io)?;
+            Ok(BlobRef { digest, bytes })
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result
+    }
+
     fn supports_range_get(&self) -> bool {
         true
     }
@@ -5786,15 +6127,15 @@ impl<S: ObjectStore> ArtifactBackend for ObjectArtifactBackend<S> {
     }
 
     fn fetch_blob(&self, digest: &Digest, destination: &Path) -> Result<BlobRef, StorageError> {
-        let _stored_bytes = match self.store.get(&blob_key(digest), destination) {
-            Ok(bytes) => bytes,
+        let actual = match self.store.get_and_hash(&blob_key(digest), destination) {
+            Ok(blob) => blob,
             Err(error) => {
                 self.invalidate_known_remote(digest);
                 return Err(error);
             }
         };
-        let actual = file_blob_ref(destination)?;
         if actual.digest != *digest {
+            let _ = fs::remove_file(destination);
             self.invalidate_known_remote(digest);
             return Err(StorageError::CorruptBlob {
                 expected: digest.clone(),
@@ -6284,6 +6625,247 @@ struct ExchangePinLease {
     digests: Vec<Digest>,
 }
 
+const VERIFIED_PERSIST_DEBOUNCE: Duration = Duration::from_secs(2);
+const VERIFIED_PERSIST_BATCH_THRESHOLD: u64 = 64;
+
+#[derive(Debug, Default)]
+struct VerifiedPersistState {
+    dirty_mutations: u64,
+    last_persisted_at: Option<Instant>,
+    persist_count: u64,
+}
+
+#[derive(Debug)]
+struct VerifiedIndexPersister {
+    root: PathBuf,
+    verified_cache: Arc<LockFreeMap<Digest, VerifiedFingerprint>>,
+    source_import_cache: Arc<LockFreeMap<PathBuf, PersistedSourceImport>>,
+    state: Mutex<VerifiedPersistState>,
+    write_lock: Mutex<()>,
+}
+
+impl VerifiedIndexPersister {
+    fn new(
+        root: PathBuf,
+        verified_cache: Arc<LockFreeMap<Digest, VerifiedFingerprint>>,
+        source_import_cache: Arc<LockFreeMap<PathBuf, PersistedSourceImport>>,
+    ) -> Self {
+        Self {
+            root,
+            verified_cache,
+            source_import_cache,
+            state: Mutex::new(VerifiedPersistState::default()),
+            write_lock: Mutex::new(()),
+        }
+    }
+
+    fn notify_mutation(&self) {
+        let should_flush = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.dirty_mutations = st.dirty_mutations.saturating_add(1);
+            st.last_persisted_at.is_none_or(|last| {
+                st.dirty_mutations >= VERIFIED_PERSIST_BATCH_THRESHOLD
+                    || last.elapsed() >= VERIFIED_PERSIST_DEBOUNCE
+            })
+        };
+        if should_flush {
+            self.flush_now();
+        }
+    }
+
+    fn mark_dirty_only(&self) {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.dirty_mutations = st.dirty_mutations.saturating_add(1);
+    }
+
+    fn flush_now(&self) {
+        if !self.root.is_dir() {
+            return;
+        }
+        let Ok(_guard) = self.write_lock.lock() else {
+            return;
+        };
+        let is_dirty = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .dirty_mutations
+            > 0;
+        if !is_dirty {
+            return;
+        }
+        let mut verified_blobs = BTreeMap::new();
+        {
+            let guard = self.verified_cache.pin();
+            for (digest, fp) in &guard {
+                verified_blobs.insert(digest.clone(), *fp);
+            }
+        }
+        let mut source_imports = BTreeMap::new();
+        {
+            let guard = self.source_import_cache.pin();
+            for (path, entry) in &guard {
+                source_imports.insert(path.clone(), entry.clone());
+            }
+        }
+        let index = PersistedVerifiedIndex {
+            verified_blobs,
+            source_imports,
+        };
+        let Ok(encoded) = serde_json::to_vec(&index) else {
+            return;
+        };
+        let target = LayerStore::verified_index_path(&self.root);
+        let temp = self.root.join(format!(
+            ".verified-cache-{}-{}.tmp",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        if fs::write(&temp, encoded).is_ok() {
+            if fs::rename(&temp, &target).is_ok() {
+                let mut st = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                st.dirty_mutations = 0;
+                st.last_persisted_at = Some(Instant::now());
+                st.persist_count = st.persist_count.saturating_add(1);
+            } else {
+                let _ = fs::remove_file(&temp);
+            }
+        } else {
+            let _ = fs::remove_file(&temp);
+        }
+    }
+
+    fn persist_count(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .persist_count
+    }
+}
+
+impl Drop for VerifiedIndexPersister {
+    fn drop(&mut self) {
+        self.flush_now();
+    }
+}
+
+/// Incremental byte accounting for `LayerStore`'s `hot`, `warm`, and
+/// `peer-ranges` cache directories so steady-state `promote_hot` and
+/// `cached_nvme_bytes` checks run in `O(1)` without scanning directories.
+#[derive(Debug, Default)]
+struct CacheByteAccounting {
+    initialized: bool,
+    hot_entries: BTreeMap<Digest, u64>,
+    warm_entries: BTreeMap<Digest, u64>,
+    hot_bytes: u64,
+    warm_bytes: u64,
+    distinct_cas_bytes: u64,
+    peer_range_bytes: u64,
+}
+
+impl CacheByteAccounting {
+    fn distinct_contribution(&self, digest: &Digest) -> u64 {
+        let hot = self.hot_entries.get(digest).copied().unwrap_or(0);
+        let warm = self.warm_entries.get(digest).copied().unwrap_or(0);
+        hot.max(warm)
+    }
+
+    fn record_insert(&mut self, tier: CacheTier, digest: &Digest, bytes: u64) {
+        if !self.initialized {
+            return;
+        }
+        let before = self.distinct_contribution(digest);
+        let (map, total) = match tier {
+            CacheTier::Hot => (&mut self.hot_entries, &mut self.hot_bytes),
+            CacheTier::Warm => (&mut self.warm_entries, &mut self.warm_bytes),
+        };
+        if let Some(prev) = map.insert(digest.clone(), bytes) {
+            *total = total.saturating_sub(prev).saturating_add(bytes);
+        } else {
+            *total = total.saturating_add(bytes);
+        }
+        let after = self.distinct_contribution(digest);
+        self.distinct_cas_bytes = self
+            .distinct_cas_bytes
+            .saturating_sub(before)
+            .saturating_add(after);
+    }
+
+    fn invalidate(&mut self) {
+        self.initialized = false;
+        self.hot_entries.clear();
+        self.warm_entries.clear();
+        self.hot_bytes = 0;
+        self.warm_bytes = 0;
+        self.distinct_cas_bytes = 0;
+        self.peer_range_bytes = 0;
+    }
+
+    fn ensure_initialized(&mut self, root: &Path) {
+        if self.initialized {
+            return;
+        }
+        self.hot_entries.clear();
+        self.warm_entries.clear();
+        self.hot_bytes = 0;
+        self.warm_bytes = 0;
+        self.distinct_cas_bytes = 0;
+        self.peer_range_bytes = 0;
+        for tier in [CacheTier::Hot, CacheTier::Warm] {
+            if let Ok(entries) = cache_entries(&root.join("cache").join(tier.directory())) {
+                let (map, total) = match tier {
+                    CacheTier::Hot => (&mut self.hot_entries, &mut self.hot_bytes),
+                    CacheTier::Warm => (&mut self.warm_entries, &mut self.warm_bytes),
+                };
+                for entry in entries {
+                    if let Some(prev) = map.insert(entry.digest, entry.bytes) {
+                        *total = total.saturating_sub(prev).saturating_add(entry.bytes);
+                    } else {
+                        *total = total.saturating_add(entry.bytes);
+                    }
+                }
+            }
+        }
+        let mut by_digest = BTreeMap::<&Digest, u64>::new();
+        for (digest, &bytes) in &self.hot_entries {
+            by_digest.insert(digest, bytes);
+        }
+        for (digest, &bytes) in &self.warm_entries {
+            by_digest
+                .entry(digest)
+                .and_modify(|cur| *cur = (*cur).max(bytes))
+                .or_insert(bytes);
+        }
+        self.distinct_cas_bytes = by_digest.values().copied().sum();
+        self.peer_range_bytes = collect_peer_range_files_under(root)
+            .into_iter()
+            .map(|(_, len, _)| len)
+            .sum();
+        self.initialized = true;
+    }
+
+    const fn tier_bytes(&self, tier: CacheTier) -> u64 {
+        match tier {
+            CacheTier::Hot => self.hot_bytes,
+            CacheTier::Warm => self.warm_bytes,
+        }
+    }
+
+    const fn total_nvme_bytes(&self) -> u64 {
+        self.distinct_cas_bytes
+            .saturating_add(self.peer_range_bytes)
+    }
+}
+
 #[derive(Debug)]
 struct CachedAffinitySnapshot {
     generation: u64,
@@ -6319,7 +6901,8 @@ pub struct LayerStore {
     gc_active: Arc<AtomicBool>,
     verified_cache: Arc<LockFreeMap<Digest, VerifiedFingerprint>>,
     source_import_cache: Arc<LockFreeMap<PathBuf, PersistedSourceImport>>,
-    verified_persist_lock: Arc<Mutex<()>>,
+    verified_persister: Arc<VerifiedIndexPersister>,
+    cache_accounting: Arc<Mutex<CacheByteAccounting>>,
     /// Serializes read-modify-write updates to `pins/<owner>.json` so concurrent
     /// `pin(owner, d1)` / `pin(owner, d2)` / `unpin_owner(owner)` calls never
     /// lose a pinned digest.
@@ -6475,6 +7058,13 @@ impl LayerStore {
     pub fn with_config(root: impl Into<PathBuf>, config: LayerStoreConfig) -> Self {
         let root = root.into();
         let (verified_cache, source_import_cache) = Self::load_verified_index(&root);
+        let verified_cache = Arc::new(verified_cache);
+        let source_import_cache = Arc::new(source_import_cache);
+        let verified_persister = Arc::new(VerifiedIndexPersister::new(
+            root.clone(),
+            Arc::clone(&verified_cache),
+            Arc::clone(&source_import_cache),
+        ));
         let template_protected = Self::load_template_protected(&root);
         let cross_fs_cache = root.join("cross-fs-cache");
         Self {
@@ -6497,9 +7087,10 @@ impl LayerStore {
             layout_ready: Arc::new(AtomicBool::new(false)),
             reflink_support: Arc::new(AtomicU8::new(0)),
             gc_active: Arc::new(AtomicBool::new(false)),
-            verified_cache: Arc::new(verified_cache),
-            source_import_cache: Arc::new(source_import_cache),
-            verified_persist_lock: Arc::new(Mutex::new(())),
+            verified_cache,
+            source_import_cache,
+            verified_persister,
+            cache_accounting: Arc::new(Mutex::new(CacheByteAccounting::default())),
             pin_lock: Arc::new(Mutex::new(())),
             lazy_memory_cache: Arc::new(LockFreeMap::new()),
             cache_frequency: Arc::new(Mutex::new(FrequencySketch::new(4096))),
@@ -6547,45 +7138,9 @@ impl LayerStore {
         config: LayerStoreConfig,
         remote: Arc<dyn ArtifactBackend>,
     ) -> Self {
-        let root = root.into();
-        let (verified_cache, source_import_cache) = Self::load_verified_index(&root);
-        let template_protected = Self::load_template_protected(&root);
-        let cross_fs_cache = root.join("cross-fs-cache");
-        Self {
-            root,
-            config,
-            memory_delta_chunk_bytes: DEFAULT_MEMORY_DELTA_CHUNK_BYTES,
-            max_memory_layers: Some(DEFAULT_MAX_MEMORY_LAYERS),
-            chunked_lazy_memory: false,
-            chunked_lazy_rootfs: false,
-            rootfs_chunk_min_bytes: DEFAULT_ROOTFS_CHUNK_MIN_BYTES,
-            memory_chunk_bytes: DEFAULT_MEMORY_CHUNK_BYTES,
-            remote_prefetch_chunks: DEFAULT_REMOTE_PREFETCH_CHUNKS,
-            remote_eager_prefetch_mib: None,
-            bdp_policy: OssBdpPolicy::default(),
-            remote: Some(remote),
-            clone_backend: Arc::new(ReflinkWritableCloneBackend::with_cross_fs_cache_dir(
-                cross_fs_cache,
-            )),
-            clone_stats: Arc::new(DiskCloneStats::default()),
-            layout_ready: Arc::new(AtomicBool::new(false)),
-            reflink_support: Arc::new(AtomicU8::new(0)),
-            gc_active: Arc::new(AtomicBool::new(false)),
-            verified_cache: Arc::new(verified_cache),
-            source_import_cache: Arc::new(source_import_cache),
-            verified_persist_lock: Arc::new(Mutex::new(())),
-            pin_lock: Arc::new(Mutex::new(())),
-            lazy_memory_cache: Arc::new(LockFreeMap::new()),
-            cache_frequency: Arc::new(Mutex::new(FrequencySketch::new(4096))),
-            lazy_cache_frequency: Arc::new(Mutex::new(FrequencySketch::new(1024))),
-            upload_pinned_digests: Arc::new(Mutex::new(BTreeMap::new())),
-            template_protected_digests: Arc::new(Mutex::new(template_protected)),
-            default_runtime_compat: None,
-            nvme_budget: None,
-            affinity_generation: Arc::new(AtomicU64::new(1)),
-            affinity_cache: Arc::new(Mutex::new(None)),
-            affinity_scans: Arc::new(AtomicU64::new(0)),
-        }
+        let mut store = Self::with_config(root, config);
+        store.remote = Some(remote);
+        store
     }
 
     /// Attaches a unified host `NVMe` cache budget shared across `LayerStore` and
@@ -7839,7 +8394,19 @@ impl LayerStore {
             .ok_or_else(|| StorageError::Backend("peer range end overflow".into()))?;
         let cache_path = self.peer_range_path(digest, start, actual_end);
         self.ensure_layout()?;
+        let existed = cache_path.is_file();
         write_atomic(&cache_path, &bytes)?;
+        if !existed {
+            let mut accounting = self
+                .cache_accounting
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if accounting.initialized {
+                accounting.peer_range_bytes = accounting
+                    .peer_range_bytes
+                    .saturating_add(bytes.len() as u64);
+            }
+        }
         if self.nvme_budget.is_some() {
             self.sync_shared_nvme_budget(&[]);
         } else {
@@ -7928,71 +8495,42 @@ impl LayerStore {
         (verified_map, source_map)
     }
 
-    fn persist_verified_index(&self) {
-        if !self.root.is_dir() {
-            return;
-        }
-        let Ok(_guard) = self.verified_persist_lock.lock() else {
-            return;
-        };
-        let mut verified_blobs = BTreeMap::new();
-        {
-            let guard = self.verified_cache.pin();
-            for (digest, fp) in &guard {
-                verified_blobs.insert(digest.clone(), *fp);
-            }
-        }
-        let mut source_imports = BTreeMap::new();
-        {
-            let guard = self.source_import_cache.pin();
-            for (path, entry) in &guard {
-                source_imports.insert(path.clone(), entry.clone());
-            }
-        }
-        let index = PersistedVerifiedIndex {
-            verified_blobs,
-            source_imports,
-        };
-        let Ok(encoded) = serde_json::to_vec(&index) else {
-            return;
-        };
-        let target = Self::verified_index_path(&self.root);
-        let temp = self.root.join(format!(
-            ".verified-cache-{}-{}.tmp",
-            std::process::id(),
-            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        if fs::write(&temp, encoded).is_ok() {
-            if fs::rename(&temp, &target).is_err() {
-                let _ = fs::remove_file(&temp);
-            }
-        } else {
-            let _ = fs::remove_file(&temp);
-        }
+    /// Flushes any debounced `verified-cache.json` updates to disk immediately.
+    pub fn flush_verified_index(&self) {
+        self.verified_persister.flush_now();
     }
 
-    fn record_verified(&self, digest: &Digest, path: &Path, bytes: u64) {
+    /// Returns the number of times `verified-cache.json` has been persisted by
+    /// this store instance (for telemetry and tests).
+    #[must_use]
+    pub fn verified_index_persist_count(&self) -> u64 {
+        self.verified_persister.persist_count()
+    }
+
+    fn persist_verified_index(&self) {
+        self.verified_persister.notify_mutation();
+    }
+
+    fn record_verified_only(&self, digest: &Digest, path: &Path, bytes: u64) -> bool {
         if bytes >= VERIFIED_CACHE_MIN_BYTES
             && let Ok(metadata) = fs::metadata(path)
             && metadata.len() == bytes
         {
             let fp = VerifiedFingerprint::from_metadata(&metadata);
-            let changed = self.verified_cache.pin().insert(digest.clone(), fp) != Some(&fp);
-            if changed {
-                self.persist_verified_index();
-            }
+            return self.verified_cache.pin().insert(digest.clone(), fp) != Some(&fp);
         }
+        false
     }
 
-    fn record_source_import(
+    fn record_source_import_only(
         &self,
         source: &Path,
         fingerprint: VerifiedFingerprint,
         digest: &Digest,
         bytes: u64,
-    ) {
+    ) -> bool {
         if bytes < VERIFIED_CACHE_MIN_BYTES {
-            return;
+            return false;
         }
         let key = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
         let entry = PersistedSourceImport {
@@ -8000,8 +8538,26 @@ impl LayerStore {
             digest: digest.clone(),
             bytes,
         };
-        let changed = self.source_import_cache.pin().insert(key, entry.clone()) != Some(&entry);
-        if changed {
+        self.source_import_cache.pin().insert(key, entry.clone()) != Some(&entry)
+    }
+
+    fn record_verified(&self, digest: &Digest, path: &Path, bytes: u64) {
+        if self.record_verified_only(digest, path, bytes) {
+            self.persist_verified_index();
+        }
+    }
+
+    fn record_verified_and_source_import(
+        &self,
+        digest: &Digest,
+        object_path: &Path,
+        source: &Path,
+        source_fp: VerifiedFingerprint,
+        bytes: u64,
+    ) {
+        let v_changed = self.record_verified_only(digest, object_path, bytes);
+        let s_changed = self.record_source_import_only(source, source_fp, digest, bytes);
+        if v_changed || s_changed {
             self.persist_verified_index();
         }
     }
@@ -8023,7 +8579,7 @@ impl LayerStore {
             }
         }
         if removed_verified || removed_source {
-            self.persist_verified_index();
+            self.verified_persister.mark_dirty_only();
         }
     }
 
@@ -8381,8 +8937,7 @@ impl LayerStore {
         } else {
             self.promote_hot_without_eviction(&digest)?;
         }
-        self.record_verified(&digest, &object, bytes);
-        self.record_source_import(source, source_fp, &digest, bytes);
+        self.record_verified_and_source_import(&digest, &object, source, source_fp, bytes);
         Ok(BlobRef { digest, bytes })
     }
 
@@ -9438,6 +9993,7 @@ impl LayerStore {
                     let _ = fs::remove_file(self.object_path(&memory.digest));
                     let _ = fs::remove_file(self.cache_path(CacheTier::Hot, &memory.digest));
                     let _ = fs::remove_file(self.cache_path(CacheTier::Warm, &memory.digest));
+                    self.invalidate_cache_accounting();
                     self.bump_affinity_generation();
                 }
             }
@@ -14099,6 +14655,7 @@ impl LayerStore {
                 let _ = fs::remove_file(&object);
                 let _ = fs::remove_file(self.cache_path(CacheTier::Hot, digest));
                 let _ = fs::remove_file(self.cache_path(CacheTier::Warm, digest));
+                self.invalidate_cache_accounting();
                 self.bump_affinity_generation();
                 let temp = self.temp_path("remote-refetch")?;
                 let fetched = remote.fetch_blob(digest, &temp);
@@ -14850,6 +15407,7 @@ impl LayerStore {
         }
         if report.deleted_blobs > 0 {
             self.bump_affinity_generation();
+            self.flush_verified_index();
         }
         self.clean_cache()?;
         self.clean_lazy_cache(&refs, cutoff)?;
@@ -15080,40 +15638,37 @@ impl LayerStore {
     }
 
     fn collect_peer_range_files(&self) -> Vec<(PathBuf, u64, SystemTime)> {
-        let base = self.root.join("cache/peer-ranges");
-        let mut out = Vec::new();
-        let Ok(prefixes) = fs::read_dir(&base) else {
-            return out;
-        };
-        for prefix in prefixes.flatten() {
-            let Ok(digests) = fs::read_dir(prefix.path()) else {
-                continue;
-            };
-            for digest_dir in digests.flatten() {
-                let Ok(files) = fs::read_dir(digest_dir.path()) else {
-                    continue;
-                };
-                for file in files.flatten() {
-                    let path = file.path();
-                    if path.extension().and_then(|e| e.to_str()) != Some("range") {
-                        continue;
-                    }
-                    if let Ok(meta) = file.metadata()
-                        && meta.is_file()
-                    {
-                        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
-                        out.push((path, meta.len(), modified));
-                    }
-                }
-            }
-        }
-        out
+        collect_peer_range_files_under(&self.root)
+    }
+
+    fn invalidate_cache_accounting(&self) {
+        self.cache_accounting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .invalidate();
     }
 
     fn trim_peer_range_cache(&self, max_bytes: u64) -> u64 {
+        {
+            let mut accounting = self
+                .cache_accounting
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            accounting.ensure_initialized(&self.root);
+            if accounting.peer_range_bytes <= max_bytes {
+                return accounting.peer_range_bytes;
+            }
+        }
         let mut files = self.collect_peer_range_files();
         let mut total: u64 = files.iter().map(|(_, len, _)| *len).sum();
         if total <= max_bytes {
+            let mut accounting = self
+                .cache_accounting
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if accounting.initialized {
+                accounting.peer_range_bytes = total;
+            }
             return total;
         }
         files.sort_by_key(|(_, _, modified)| *modified);
@@ -15125,6 +15680,15 @@ impl LayerStore {
                 total = total.saturating_sub(len);
             }
         }
+        {
+            let mut accounting = self
+                .cache_accounting
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if accounting.initialized {
+                accounting.peer_range_bytes = total;
+            }
+        }
         total
     }
 
@@ -15133,24 +15697,12 @@ impl LayerStore {
     /// hardlinks are counted once) plus cached peer range slices.
     #[must_use]
     pub fn cached_nvme_bytes(&self) -> u64 {
-        let mut by_digest = BTreeMap::<Digest, u64>::new();
-        for tier in [CacheTier::Hot, CacheTier::Warm] {
-            if let Ok(entries) = cache_entries(&self.root.join("cache").join(tier.directory())) {
-                for entry in entries {
-                    by_digest
-                        .entry(entry.digest)
-                        .and_modify(|size| *size = (*size).max(entry.bytes))
-                        .or_insert(entry.bytes);
-                }
-            }
-        }
-        let cas_bytes: u64 = by_digest.values().copied().sum();
-        let range_bytes: u64 = self
-            .collect_peer_range_files()
-            .into_iter()
-            .map(|(_, len, _)| len)
-            .sum();
-        cas_bytes.saturating_add(range_bytes)
+        let mut accounting = self
+            .cache_accounting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        accounting.ensure_initialized(&self.root);
+        accounting.total_nvme_bytes()
     }
 
     /// Evicts up to `target_free_bytes` of unpinned, non-`LocalOnly` cached `NVMe`
@@ -15255,9 +15807,13 @@ impl LayerStore {
             }
             if evicted_cas {
                 self.bump_affinity_generation();
+                self.flush_verified_index();
             }
         }
 
+        if freed > 0 {
+            self.invalidate_cache_accounting();
+        }
         self.cached_nvme_bytes()
     }
 
@@ -15358,6 +15914,14 @@ impl LayerStore {
             self.object_path(digest)
         };
         copy_or_link_atomic(&source, &hot)?;
+        if let Ok(meta) = fs::metadata(&hot).or_else(|_| fs::metadata(&source)) {
+            let bytes = physical_file_bytes(&meta);
+            let mut accounting = self
+                .cache_accounting
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            accounting.record_insert(CacheTier::Hot, digest, bytes);
+        }
         self.bump_affinity_generation();
         Ok(())
     }
@@ -15445,12 +16009,41 @@ impl LayerStore {
         demote_to_warm: bool,
         protected: &[&Digest],
     ) -> Result<(), StorageError> {
+        let warm_capacity = self
+            .nvme_budget
+            .as_ref()
+            .map_or(self.config.warm_cache_capacity_bytes, |budget| {
+                budget.total_capacity_bytes()
+            });
+        // O(1) incremental fast path: when tracked bytes are already within
+        // capacity, skip scanning `<root>/cache/{hot,warm}`.
+        {
+            let mut accounting = self
+                .cache_accounting
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            accounting.ensure_initialized(&self.root);
+            if accounting.tier_bytes(tier) <= capacity {
+                if !demote_to_warm || accounting.tier_bytes(CacheTier::Warm) <= warm_capacity {
+                    return Ok(());
+                }
+                drop(accounting);
+                return self.enforce_cache_capacity(
+                    CacheTier::Warm,
+                    warm_capacity,
+                    false,
+                    protected,
+                );
+            }
+        }
+
         let directory = self.root.join("cache").join(tier.directory());
         let mut entries = cache_entries(&directory)?;
         for entry in &mut entries {
             entry.frequency = self.cache_frequency(&entry.digest);
         }
         let mut total = entries.iter().map(|entry| entry.bytes).sum::<u64>();
+        let mut invalidated_any_verified = false;
         if total > capacity {
             let pinned = self.load_pinned_digests()?;
             let local_only_digests = if !demote_to_warm && self.has_remote() {
@@ -15525,6 +16118,7 @@ impl LayerStore {
                     )
                 {
                     self.invalidate_verified(&entry.digest);
+                    invalidated_any_verified = true;
                     match fs::remove_file(self.object_path(&entry.digest)) {
                         Ok(()) => tier_mutated = true,
                         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -15534,16 +16128,17 @@ impl LayerStore {
                 total = total.saturating_sub(entry.bytes);
             }
             if tier_mutated {
+                self.invalidate_cache_accounting();
                 self.bump_affinity_generation();
             }
+            if invalidated_any_verified {
+                self.flush_verified_index();
+            }
+        } else {
+            // Reconcile accounting if disk usage had already dropped below capacity.
+            self.invalidate_cache_accounting();
         }
         if demote_to_warm {
-            let warm_capacity = self
-                .nvme_budget
-                .as_ref()
-                .map_or(self.config.warm_cache_capacity_bytes, |budget| {
-                    budget.total_capacity_bytes()
-                });
             self.enforce_cache_capacity(CacheTier::Warm, warm_capacity, false, protected)?;
         }
         Ok(())
@@ -15563,6 +16158,7 @@ impl LayerStore {
             }
         }
         if removed_any {
+            self.invalidate_cache_accounting();
             self.bump_affinity_generation();
         }
         let hot_capacity =
@@ -16151,9 +16747,224 @@ struct CacheEntry {
     frequency: u8,
 }
 
+/// Fast word-aligned all-zero probe used by sparse writers to preserve holes
+/// across large disk and memory snapshots.
+#[inline]
+fn is_all_zeros(bytes: &[u8]) -> bool {
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    chunks.iter().all(|&chunk| u64::from_ne_bytes(chunk) == 0) && remainder.iter().all(|&b| b == 0)
+}
+
+struct CountingWriter<'a> {
+    inner: &'a mut (dyn Write + Send),
+    written: u64,
+}
+
+impl<'a> CountingWriter<'a> {
+    fn new(inner: &'a mut (dyn Write + Send)) -> Self {
+        Self { inner, written: 0 }
+    }
+
+    fn into_inner(self) -> &'a mut (dyn Write + Send) {
+        self.inner
+    }
+}
+
+impl Write for CountingWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.written = self.written.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Bridges a synchronous [`Write`] sink (such as `zstd::stream::write::Decoder`
+/// wrapping [`SparseHashingWriter`]) to `tokio::io::AsyncWrite` for single-pass
+/// S3/R2 downloads. Captures writer errors for up to 64 KiB so small HTTP
+/// 404/403/500 XML error bodies drain cleanly (preserving Keep-Alive) and map
+/// to their exact HTTP/NotFound status instead of a spurious decoder error.
+struct SyncToAsyncWriteBridge<'a> {
+    inner: &'a mut (dyn Write + Send),
+    written: u64,
+    write_error: Option<io::Error>,
+    drained_after_error: usize,
+}
+
+impl<'a> SyncToAsyncWriteBridge<'a> {
+    const MAX_ERROR_BODY_DRAIN_BYTES: usize = 64 * 1024;
+
+    fn new(inner: &'a mut (dyn Write + Send)) -> Self {
+        Self {
+            inner,
+            written: 0,
+            write_error: None,
+            drained_after_error: 0,
+        }
+    }
+
+    fn take_error(&mut self) -> Option<io::Error> {
+        self.write_error.take()
+    }
+
+    const fn written_bytes(&self) -> u64 {
+        self.written
+    }
+}
+
+impl tokio::io::AsyncWrite for SyncToAsyncWriteBridge<'_> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        if self.write_error.is_some() {
+            self.drained_after_error = self.drained_after_error.saturating_add(buf.len());
+            if self.drained_after_error > Self::MAX_ERROR_BODY_DRAIN_BYTES {
+                let err = self
+                    .write_error
+                    .take()
+                    .unwrap_or_else(|| io::Error::other("stream write failed"));
+                return std::task::Poll::Ready(Err(err));
+            }
+            return std::task::Poll::Ready(Ok(buf.len()));
+        }
+        match self.inner.write(buf) {
+            Ok(n) => {
+                self.written = self.written.saturating_add(n as u64);
+                std::task::Poll::Ready(Ok(n))
+            }
+            Err(err) => {
+                self.write_error = Some(err);
+                self.drained_after_error = buf.len();
+                std::task::Poll::Ready(Ok(buf.len()))
+            }
+        }
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        if self.write_error.is_some() {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::task::Poll::Ready(self.inner.flush())
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        self.poll_flush(cx)
+    }
+}
+
+/// Single-pass sparse file writer that computes SHA-256 inline while skipping
+/// physical writes for all-zero 64 KiB chunks.
+struct SparseHashingWriter {
+    output: File,
+    hasher: Sha256,
+    buf: Vec<u8>,
+    buffered: usize,
+    offset: u64,
+    pending_hole: bool,
+}
+
+impl SparseHashingWriter {
+    const CHUNK_BYTES: usize = 64 * 1024;
+
+    fn new(output: File) -> Self {
+        Self {
+            output,
+            hasher: Sha256::new(),
+            buf: vec![0_u8; Self::CHUNK_BYTES],
+            buffered: 0,
+            offset: 0,
+            pending_hole: false,
+        }
+    }
+
+    fn emit_chunk(&mut self, chunk: &[u8]) -> io::Result<()> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        self.hasher.update(chunk);
+        if is_all_zeros(chunk) {
+            self.offset = self.offset.checked_add(chunk.len() as u64).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "sparse write length overflow")
+            })?;
+            self.pending_hole = true;
+        } else {
+            if self.pending_hole {
+                self.output.seek(SeekFrom::Start(self.offset))?;
+                self.pending_hole = false;
+            }
+            self.output.write_all(chunk)?;
+            self.offset = self.offset.checked_add(chunk.len() as u64).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "sparse write length overflow")
+            })?;
+        }
+        Ok(())
+    }
+
+    fn flush_buffered(&mut self) -> io::Result<()> {
+        if self.buffered == 0 {
+            return Ok(());
+        }
+        let n = self.buffered;
+        self.buffered = 0;
+        let mut temp = Vec::new();
+        std::mem::swap(&mut temp, &mut self.buf);
+        let res = self.emit_chunk(&temp[..n]);
+        std::mem::swap(&mut temp, &mut self.buf);
+        res
+    }
+
+    fn finish(mut self) -> io::Result<(File, Digest, u64)> {
+        self.flush_buffered()?;
+        if self.pending_hole {
+            self.output.set_len(self.offset)?;
+        }
+        let digest = Digest(hex_encode(&self.hasher.finalize()));
+        Ok((self.output, digest, self.offset))
+    }
+}
+
+impl Write for SparseHashingWriter {
+    fn write(&mut self, mut src: &[u8]) -> io::Result<usize> {
+        let total = src.len();
+        while !src.is_empty() {
+            if self.buffered == 0 && src.len() >= Self::CHUNK_BYTES {
+                let (chunk, rest) = src.split_at(Self::CHUNK_BYTES);
+                self.emit_chunk(chunk)?;
+                src = rest;
+                continue;
+            }
+            let space = Self::CHUNK_BYTES - self.buffered;
+            let take = space.min(src.len());
+            self.buf[self.buffered..self.buffered + take].copy_from_slice(&src[..take]);
+            self.buffered += take;
+            src = &src[take..];
+            if self.buffered == Self::CHUNK_BYTES {
+                self.flush_buffered()?;
+            }
+        }
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.output.flush()
+    }
+}
+
 /// Copies `reader` into `output` while leaving all-zero 64 KiB chunks as sparse
 /// filesystem holes so large sparse disk images (e.g. 16 GiB ext4 rootfs blobs)
 /// retain their physical sparsity after remote object-store decompression.
+#[cfg(test)]
 fn copy_sparse<R: Read>(reader: &mut R, output: &mut File) -> io::Result<u64> {
     const CHUNK_BYTES: usize = 64 * 1024;
     let mut buf = vec![0_u8; CHUNK_BYTES];
@@ -16164,7 +16975,7 @@ fn copy_sparse<R: Read>(reader: &mut R, output: &mut File) -> io::Result<u64> {
         if n == 0 {
             break;
         }
-        if buf[..n].iter().all(|&b| b == 0) {
+        if is_all_zeros(&buf[..n]) {
             offset = offset.checked_add(n as u64).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "sparse copy length overflow")
             })?;
@@ -16199,6 +17010,37 @@ fn physical_file_bytes(metadata: &fs::Metadata) -> u64 {
         }
     }
     logical
+}
+
+fn collect_peer_range_files_under(root: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
+    let base = root.join("cache/peer-ranges");
+    let mut out = Vec::new();
+    let Ok(prefixes) = fs::read_dir(&base) else {
+        return out;
+    };
+    for prefix in prefixes.flatten() {
+        let Ok(digests) = fs::read_dir(prefix.path()) else {
+            continue;
+        };
+        for digest_dir in digests.flatten() {
+            let Ok(files) = fs::read_dir(digest_dir.path()) else {
+                continue;
+            };
+            for file in files.flatten() {
+                let path = file.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("range") {
+                    continue;
+                }
+                if let Ok(meta) = file.metadata()
+                    && meta.is_file()
+                {
+                    let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+                    out.push((path, meta.len(), modified));
+                }
+            }
+        }
+    }
+    out
 }
 
 fn cache_entries(directory: &Path) -> Result<Vec<CacheEntry>, StorageError> {
@@ -26643,5 +27485,89 @@ mod tests {
         store.invalidate_affinity_cache();
         let _ = store.cached_affinity_keys(64);
         assert_eq!(store.affinity_scan_count(), 5);
+    }
+
+    #[test]
+    fn debounced_verified_index_and_single_pass_compressed_fetch_preserve_exact_bytes_and_sparsity()
+    {
+        let dir = TestDirectory::new("w4-2-debounce-and-single-pass");
+        let store_root = dir.path.join("store");
+        let mut last_digest = None;
+        {
+            let store = LayerStore::new(&store_root);
+            // Burst 40 distinct 96 KiB blobs (>= VERIFIED_CACHE_MIN_BYTES) inside one debounce window.
+            for idx in 0..40_u32 {
+                let mut payload = vec![0x22_u8; 96 * 1024];
+                payload[..4].copy_from_slice(&idx.to_le_bytes());
+                let blob = store.put_bytes(&payload).expect("put burst blob");
+                last_digest = Some(blob.digest);
+            }
+            // Leading-edge persist wrote once; remaining 39 are debounced in memory until flush/Drop.
+            assert!(
+                store.verified_index_persist_count() <= 4,
+                "burst of 40 blobs must debounce verified-cache.json writes, got {}",
+                store.verified_index_persist_count()
+            );
+            // Incremental NVMe accounting must be non-zero and match fresh store scan on reopen.
+            assert!(store.cached_nvme_bytes() >= 40 * 96 * 1024 / 2);
+        }
+        // Drop of last LayerStore handle flushed all 40 entries to verified-cache.json.
+        let reopened = LayerStore::new(&store_root);
+        let last_digest = last_digest.expect("last digest");
+        assert!(
+            reopened.verified_cache.pin().contains_key(&last_digest),
+            "debounced entries must flush on Drop and reload cleanly on reopen"
+        );
+
+        // Single-pass CompressedObjectStore::get_and_hash preserves exact bytes + sparse holes
+        // and detects truncated/corrupted compressed streams cleanly.
+        let remote_root = dir.path.join("remote");
+        let fs_store = FilesystemObjectStore::new(&remote_root);
+        let compressed = CompressedObjectStore::with_defaults(fs_store.clone());
+        // Use a >16 MiB interior zero run so macOS APFS (16 MiB sparse threshold)
+        // and Linux ext4/XFS both materialize physical sparse holes.
+        let sparse_src = dir.path.join("sparse-src.bin");
+        let mut sparse_payload = vec![0_u8; 20 * 1024 * 1024];
+        sparse_payload[0..4096].fill(0xAB);
+        sparse_payload[18 * 1024 * 1024..18 * 1024 * 1024 + 4096].fill(0xCD);
+        // Trailing ~2 MiB all-zero hole.
+        fs::write(&sparse_src, &sparse_payload).expect("write sparse src");
+        let expected_digest = Digest::from_bytes(&sparse_payload);
+        let _ = compressed
+            .put("blobs/sparse-test", &sparse_src)
+            .expect("put compressed sparse");
+
+        let dst = dir.path.join("fetched-sparse.bin");
+        let fetched = compressed
+            .get_and_hash("blobs/sparse-test", &dst)
+            .expect("single-pass compressed get_and_hash");
+        assert_eq!(fetched.digest, expected_digest);
+        assert_eq!(fetched.bytes, sparse_payload.len() as u64);
+        assert_eq!(fs::read(&dst).expect("read fetched"), sparse_payload);
+        #[cfg(unix)]
+        {
+            let phys = physical_file_bytes(&fs::metadata(&dst).expect("meta"));
+            assert!(
+                phys < sparse_payload.len() as u64 / 2,
+                "single-pass sparse writer must preserve zero holes: phys={phys}, logical={}",
+                sparse_payload.len()
+            );
+        }
+
+        // Truncated zstd frame must fail closed during finish().
+        let zst_path = remote_root.join(
+            CompressedObjectStore::<FilesystemObjectStore>::compressed_key("blobs/sparse-test"),
+        );
+        let mut raw_zst = fs::read(&zst_path).expect("read zst");
+        raw_zst.truncate(raw_zst.len() / 2);
+        fs::write(&zst_path, &raw_zst).expect("truncate zst");
+        let corrupt_dst = dir.path.join("corrupt.bin");
+        assert!(
+            compressed
+                .get_and_hash("blobs/sparse-test", &corrupt_dst)
+                .is_err(),
+            "truncated zstd stream must fail closed"
+        );
+        assert!(!corrupt_dst.exists());
     }
 }

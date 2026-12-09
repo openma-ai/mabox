@@ -6,10 +6,12 @@
 //! root privileges, without FUSE, and without ever mutating the underlying
 //! disk image.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 use std::path::{Component, Path};
 
 const SUPERBLOCK_OFFSET: u64 = 1024;
@@ -171,6 +173,11 @@ pub struct Ext4Reader {
     file: File,
     file_len: u64,
     sb: Superblock,
+    /// Memoized `group_idx -> inode_table_block` parsed from the Group
+    /// Descriptor Table (GDT) so repeated inode lookups avoid re-reading GDT.
+    group_inode_table_cache: HashMap<u32, u64>,
+    /// Total positioned read operations issued against the underlying image file.
+    read_ops: u64,
 }
 
 impl Ext4Reader {
@@ -251,6 +258,8 @@ impl Ext4Reader {
                 desc_size,
                 is_64bit,
             },
+            group_inode_table_cache: HashMap::new(),
+            read_ops: 0,
         })
     }
 
@@ -258,6 +267,13 @@ impl Ext4Reader {
     #[must_use]
     pub const fn block_size(&self) -> u64 {
         self.sb.block_size
+    }
+
+    /// Returns the total number of positioned reads issued against the image
+    /// file since [`Self::open`] (useful for telemetry and tests).
+    #[must_use]
+    pub const fn read_op_count(&self) -> u64 {
+        self.read_ops
     }
 
     /// Queries metadata for `path` (following symlinks confined inside the image).
@@ -499,6 +515,9 @@ impl Ext4Reader {
     }
 
     fn read_group_inode_table_block(&mut self, group: u32) -> Result<u64, Ext4Error> {
+        if let Some(&cached) = self.group_inode_table_cache.get(&group) {
+            return Ok(cached);
+        }
         let gdt_offset = if self.sb.block_size == 1024 {
             2048
         } else {
@@ -509,16 +528,27 @@ impl Ext4Reader {
             .ok_or_else(|| {
                 Ext4Error::InvalidImage("group descriptor offset overflow".to_owned())
             })?;
-        let mut raw = vec![0_u8; usize::from(self.sb.desc_size)];
-        self.read_exact_at(desc_offset, &mut raw)?;
+        let desc_len = usize::from(self.sb.desc_size);
+        let mut stack_buf = [0_u8; 64];
+        let mut heap_buf;
+        let raw: &mut [u8] = if desc_len <= stack_buf.len() {
+            &mut stack_buf[..desc_len]
+        } else {
+            heap_buf = vec![0_u8; desc_len];
+            &mut heap_buf
+        };
+        self.read_exact_at(desc_offset, raw)?;
 
-        let lo = read_u32_le(&raw, 0x08);
+        let lo = read_u32_le(raw, 0x08);
         let hi = if self.sb.is_64bit && raw.len() >= 0x2C {
-            read_u32_le(&raw, 0x28)
+            read_u32_le(raw, 0x28)
         } else {
             0
         };
-        Ok((u64::from(hi) << 32) | u64::from(lo))
+        let inode_table_block = (u64::from(hi) << 32) | u64::from(lo);
+        self.group_inode_table_cache
+            .insert(group, inode_table_block);
+        Ok(inode_table_block)
     }
 
     fn read_dir_entries(&mut self, inode: &Inode) -> Result<BTreeMap<String, u32>, Ext4Error> {
@@ -654,8 +684,23 @@ impl Ext4Reader {
         } else {
             let block_len = usize::try_from(self.sb.block_size).unwrap_or(4096);
             let mut child_buf = vec![0_u8; block_len];
+            let out_len_u64 = u64::try_from(out.len()).unwrap_or(u64::MAX);
+            let range_end = range_offset.saturating_add(out_len_u64);
+            let range_start_block = range_offset / self.sb.block_size;
+            let range_end_block = range_end.div_ceil(self.sb.block_size);
             for idx in 0..entries {
                 let off = 12 + idx * 12;
+                let entry_start_block = u64::from(read_u32_le(node_bytes, off));
+                if entry_start_block >= range_end_block {
+                    continue;
+                }
+                if idx + 1 < entries {
+                    let next_start_block = u64::from(read_u32_le(node_bytes, off + 12));
+                    if next_start_block > entry_start_block && next_start_block <= range_start_block
+                    {
+                        continue;
+                    }
+                }
                 let leaf_lo = u64::from(read_u32_le(node_bytes, off + 4));
                 let leaf_hi = u64::from(read_u16_le(node_bytes, off + 8));
                 let child_block = (leaf_hi << 32) | leaf_lo;
@@ -681,6 +726,9 @@ impl Ext4Reader {
         range_offset: u64,
         out: &mut [u8],
     ) -> Result<(), Ext4Error> {
+        if block_count == 0 || out.is_empty() {
+            return Ok(());
+        }
         let out_len_u64 = u64::try_from(out.len()).unwrap_or(u64::MAX);
         let range_end = range_offset.saturating_add(out_len_u64);
         let extent_start_byte = logical_block.saturating_mul(self.sb.block_size);
@@ -690,35 +738,32 @@ impl Ext4Reader {
         if extent_end_byte <= range_offset || extent_start_byte >= range_end {
             return Ok(());
         }
-        let first_rel = if range_offset > extent_start_byte {
-            (range_offset - extent_start_byte) / self.sb.block_size
-        } else {
-            0
-        };
-        for rel in first_rel..block_count {
-            let block_start = logical_block
-                .saturating_add(rel)
-                .saturating_mul(self.sb.block_size);
-            if block_start >= range_end {
-                break;
-            }
-            let block_end = block_start.saturating_add(self.sb.block_size);
-            if block_end <= range_offset {
-                continue;
-            }
-            let overlap_start = block_start.max(range_offset);
-            let overlap_end = block_end.min(range_end);
-            let in_block_offset = overlap_start - block_start;
-            let dst_start = usize::try_from(overlap_start - range_offset).unwrap_or(out.len());
-            let chunk_len = usize::try_from(overlap_end - overlap_start).unwrap_or(0);
-            if chunk_len == 0 || dst_start + chunk_len > out.len() {
-                break;
-            }
-            let disk_offset = self
-                .checked_block_offset(phys_start.saturating_add(rel))?
-                .saturating_add(in_block_offset);
-            self.read_exact_at(disk_offset, &mut out[dst_start..dst_start + chunk_len])?;
+        let overlap_start = extent_start_byte.max(range_offset);
+        let overlap_end = extent_end_byte.min(range_end);
+        if overlap_end <= overlap_start {
+            return Ok(());
         }
+        let dst_start = usize::try_from(overlap_start - range_offset).unwrap_or(out.len());
+        let total_len = usize::try_from(overlap_end - overlap_start).unwrap_or(0);
+        if total_len == 0 || dst_start.saturating_add(total_len) > out.len() {
+            return Ok(());
+        }
+        let rel_start_bytes = overlap_start - extent_start_byte;
+        let first_rel = rel_start_bytes / self.sb.block_size;
+        let in_block_offset = rel_start_bytes % self.sb.block_size;
+        let last_rel = (overlap_end - 1 - extent_start_byte) / self.sb.block_size;
+        let first_phys = phys_start
+            .checked_add(first_rel)
+            .ok_or_else(|| Ext4Error::InvalidImage("extent physical block overflow".to_owned()))?;
+        let last_phys = phys_start
+            .checked_add(last_rel)
+            .ok_or_else(|| Ext4Error::InvalidImage("extent physical block overflow".to_owned()))?;
+        let first_block_offset = self.checked_block_offset(first_phys)?;
+        if last_phys != first_phys {
+            let _ = self.checked_block_offset(last_phys)?;
+        }
+        let disk_offset = first_block_offset.saturating_add(in_block_offset);
+        self.read_exact_at(disk_offset, &mut out[dst_start..dst_start + total_len])?;
         Ok(())
     }
 
@@ -737,6 +782,17 @@ impl Ext4Reader {
         let start_block = range_offset / self.sb.block_size;
         let end_block = range_end.div_ceil(self.sb.block_size);
         let ptrs_per_block = self.sb.block_size / 4;
+
+        let mut pending_run: Option<(u64, usize, usize)> = None;
+        let flush_run = |reader: &mut Self,
+                         run: &mut Option<(u64, usize, usize)>,
+                         out: &mut [u8]|
+         -> Result<(), Ext4Error> {
+            if let Some((disk_off, dst_start, len)) = run.take() {
+                reader.read_exact_at(disk_off, &mut out[dst_start..dst_start + len])?;
+            }
+            Ok(())
+        };
 
         for logical_idx in start_block..end_block {
             let phys = if logical_idx < 12 {
@@ -767,6 +823,7 @@ impl Ext4Reader {
                 ));
             };
             if phys == 0 {
+                flush_run(self, &mut pending_run, out)?;
                 continue;
             }
             let block_start = logical_idx.saturating_mul(self.sb.block_size);
@@ -777,13 +834,23 @@ impl Ext4Reader {
             let dst_start = usize::try_from(overlap_start - range_offset).unwrap_or(out.len());
             let chunk_len = usize::try_from(overlap_end - overlap_start).unwrap_or(0);
             if chunk_len == 0 || dst_start + chunk_len > out.len() {
+                flush_run(self, &mut pending_run, out)?;
                 continue;
             }
             let disk_offset = self
                 .checked_block_offset(phys)?
                 .saturating_add(in_block_offset);
-            self.read_exact_at(disk_offset, &mut out[dst_start..dst_start + chunk_len])?;
+            if let Some((run_disk, run_dst, run_len)) = pending_run
+                && run_disk.saturating_add(run_len as u64) == disk_offset
+                && run_dst.saturating_add(run_len) == dst_start
+            {
+                pending_run = Some((run_disk, run_dst, run_len + chunk_len));
+            } else {
+                flush_run(self, &mut pending_run, out)?;
+                pending_run = Some((disk_offset, dst_start, chunk_len));
+            }
         }
+        flush_run(self, &mut pending_run, out)?;
         Ok(())
     }
 
@@ -813,9 +880,18 @@ impl Ext4Reader {
     }
 
     fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), Ext4Error> {
-        self.file.seek(SeekFrom::Start(offset))?;
-        self.file.read_exact(buf)?;
-        Ok(())
+        self.read_ops = self.read_ops.saturating_add(1);
+        #[cfg(unix)]
+        {
+            self.file.read_exact_at(buf, offset)?;
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            self.file.seek(SeekFrom::Start(offset))?;
+            self.file.read_exact(buf)?;
+            Ok(())
+        }
     }
 }
 
@@ -1119,6 +1195,88 @@ mod tests {
                 "Bug #15c: non-decreasing extent tree depth must fail immediately with depth error, got {other:?}"
             ),
         }
+
+        let _ = std::fs::remove_file(&img_path);
+    }
+
+    #[test]
+    fn extent_coalescing_and_gdt_cache_minimize_read_ops_and_preserve_unaligned_ranges() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let img_path = std::env::temp_dir().join(format!(
+            "mabox-ext4-coalesce-{}-{stamp}.ext4",
+            std::process::id()
+        ));
+        test_helpers::write_sample_ext4_image(&img_path);
+
+        // Extend sample image to 320 blocks (1.25 MiB) and wire inode 13 (`/etc/os-release`)
+        // to a single 256-block (1 MiB) contiguous extent starting at physical block 32.
+        let block_size = 4096_usize;
+        let mut img = std::fs::read(&img_path).expect("read sample");
+        img.resize(320 * block_size, 0);
+        // Update superblock blocks_count_lo at 1024 + 0x04 = 320.
+        img[1024 + 0x04..1024 + 0x08].copy_from_slice(&320_u32.to_le_bytes());
+
+        let file_len = 256 * block_size;
+        let mut expected = vec![0_u8; file_len];
+        for (i, b) in expected.iter_mut().enumerate() {
+            *b = u8::try_from((i * 31 + 17) & 0xFF).expect("byte");
+        }
+        let phys_start_block = 32_usize;
+        img[phys_start_block * block_size..phys_start_block * block_size + file_len]
+            .copy_from_slice(&expected);
+
+        let inode_table_off = 3 * block_size;
+        let inode_size = 256_usize;
+        let file_off = inode_table_off + (13 - 1) * inode_size;
+        img[file_off + 0x04..file_off + 0x08]
+            .copy_from_slice(&u32::try_from(file_len).expect("len").to_le_bytes());
+        img[file_off + 0x20..file_off + 0x24].copy_from_slice(&EXT4_EXTENTS_FL.to_le_bytes());
+        img[file_off + 0x28..file_off + 0x2A].copy_from_slice(&EXT4_EXTENT_MAGIC.to_le_bytes());
+        img[file_off + 0x2A..file_off + 0x2C].copy_from_slice(&1_u16.to_le_bytes()); // 1 extent
+        img[file_off + 0x2C..file_off + 0x2E].copy_from_slice(&4_u16.to_le_bytes());
+        img[file_off + 0x2E..file_off + 0x30].copy_from_slice(&0_u16.to_le_bytes()); // depth=0
+        img[file_off + 0x34..file_off + 0x38].copy_from_slice(&0_u32.to_le_bytes()); // ee_block=0
+        img[file_off + 0x38..file_off + 0x3A].copy_from_slice(&256_u16.to_le_bytes()); // ee_len=256
+        img[file_off + 0x3A..file_off + 0x3C].copy_from_slice(&0_u16.to_le_bytes()); // ee_start_hi=0
+        img[file_off + 0x3C..file_off + 0x40]
+            .copy_from_slice(&u32::try_from(phys_start_block).expect("blk").to_le_bytes());
+
+        std::fs::write(&img_path, &img).expect("write extended ext4");
+
+        let mut reader = Ext4Reader::open(&img_path).expect("open ext4");
+        // Warm path lookup & GDT cache.
+        let _ = reader.stat("/etc/os-release").expect("warm stat");
+        let ops_before_full = reader.read_op_count();
+        let full = reader
+            .read_file("/etc/os-release", None)
+            .expect("read 1MiB");
+        let ops_for_full = reader.read_op_count() - ops_before_full;
+        assert_eq!(full.data, expected);
+        // 3 inode reads + 2 dir reads + 1 coalesced 1MiB extent read (vs >260 without coalescing).
+        assert!(
+            ops_for_full <= 10,
+            "256-block contiguous extent must coalesce into 1 read op (total <= 10), got {ops_for_full}"
+        );
+
+        // Verify unaligned partial slice crossing multiple block boundaries.
+        let slice = reader
+            .read_file_range("/etc/os-release", 5000, Some(20_000))
+            .expect("unaligned slice");
+        assert_eq!(slice.data, expected[5000..25_000]);
+        assert!(slice.truncated);
+
+        // Verify GDT cache is populated and reused across repeated stats.
+        assert_eq!(reader.group_inode_table_cache.len(), 1);
+        let ops_before_stat = reader.read_op_count();
+        let _ = reader.stat("/etc/os-release").expect("cached gdt stat");
+        let ops_for_stat = reader.read_op_count() - ops_before_stat;
+        // 3 inode reads (root, etc, os-release) + 2 dir reads (root, etc) = 5 ops (0 GDT reads!).
+        assert_eq!(
+            ops_for_stat, 5,
+            "cached GDT should eliminate all GDT reads during path stat, got {ops_for_stat}"
+        );
 
         let _ = std::fs::remove_file(&img_path);
     }

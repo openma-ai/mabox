@@ -3540,6 +3540,119 @@ async fn execute_data_rpc_dispatch<T: ControlTransport>(
         }
         _ => {}
     }
+    // Serve direct FS RPCs (`FsRead`, `FsWrite`, `FsStat`, `FsList`) with 0 VM boot
+    // when the target sandbox is currently registered in `Dormant` state (ADR-014 / RFC-0003).
+    if matches!(
+        dispatch.kind,
+        SandboxDataRpcKind::FsRead { .. }
+            | SandboxDataRpcKind::FsWrite { .. }
+            | SandboxDataRpcKind::FsStat { .. }
+            | SandboxDataRpcKind::FsList { .. }
+    ) && let Some(dormant_handler) = ctx.dormant_handler.as_ref()
+        && let Ok(snap) = dormant_handler.status(&dispatch.sandbox)
+        && snap.state == DormantLocalState::Dormant
+    {
+        let handler = Arc::clone(dormant_handler);
+        let sandbox_id = dispatch.sandbox.clone();
+        let fence_token = snap.fence_token;
+        let map_dormant_err = |err: crate::DormantHandlerError| {
+            let status = match &err {
+                crate::DormantHandlerError::NotFound(_) => 404,
+                crate::DormantHandlerError::StaleFence { .. }
+                | crate::DormantHandlerError::WakingInProgress(_)
+                | crate::DormantHandlerError::NotDormant { .. }
+                | crate::DormantHandlerError::WakeRequired { .. }
+                | crate::DormantHandlerError::CasConflict { .. }
+                | crate::DormantHandlerError::BackgroundProcessesActive(_)
+                | crate::DormantHandlerError::PausedCannotDirectlyDormant(_)
+                | crate::DormantHandlerError::InvalidTransition { .. } => 409,
+                crate::DormantHandlerError::Fs(_) | crate::DormantHandlerError::Storage(_) => 400,
+            };
+            DataRpcResultPayload::Error {
+                status,
+                message: err.to_string(),
+            }
+        };
+        let result = match dispatch.kind {
+            SandboxDataRpcKind::FsRead { path, max_bytes } => {
+                match tokio::task::spawn_blocking(move || {
+                    handler.read_file(&sandbox_id, fence_token, &path, max_bytes)
+                })
+                .await
+                {
+                    Ok(Ok(file)) => DataRpcResultPayload::FsRead {
+                        data: file.data,
+                        truncated: file.truncated,
+                    },
+                    Ok(Err(error)) => map_dormant_err(error),
+                    Err(error) => DataRpcResultPayload::Error {
+                        status: 500,
+                        message: format!("dormant fs read task panicked: {error}"),
+                    },
+                }
+            }
+            SandboxDataRpcKind::FsWrite {
+                path,
+                mode,
+                create_parents,
+            } => match ctx
+                .transport
+                .take_data_rpc_upload_body(rpc_id.clone())
+                .await
+            {
+                Ok(data) => match tokio::task::spawn_blocking(move || {
+                    handler.write_file(&sandbox_id, fence_token, &path, &data, mode, create_parents)
+                })
+                .await
+                {
+                    Ok(Ok(bytes)) => DataRpcResultPayload::FsWritten { bytes },
+                    Ok(Err(error)) => map_dormant_err(error),
+                    Err(error) => DataRpcResultPayload::Error {
+                        status: 500,
+                        message: format!("dormant fs write task panicked: {error}"),
+                    },
+                },
+                Err(error) => DataRpcResultPayload::Error {
+                    status: 400,
+                    message: format!("failed to fetch dormant fs write body: {error}"),
+                },
+            },
+            SandboxDataRpcKind::FsStat { path } => match tokio::task::spawn_blocking(move || {
+                handler.stat_path(&sandbox_id, fence_token, &path)
+            })
+            .await
+            {
+                Ok(Ok(stat)) => DataRpcResultPayload::FsStat {
+                    exists: stat.exists,
+                    is_dir: stat.is_dir,
+                    is_file: stat.is_file,
+                    size_bytes: stat.size_bytes,
+                    mode: stat.mode,
+                },
+                Ok(Err(error)) => map_dormant_err(error),
+                Err(error) => DataRpcResultPayload::Error {
+                    status: 500,
+                    message: format!("dormant fs stat task panicked: {error}"),
+                },
+            },
+            SandboxDataRpcKind::FsList { path } => match tokio::task::spawn_blocking(move || {
+                handler.list_dir(&sandbox_id, fence_token, &path)
+            })
+            .await
+            {
+                Ok(Ok(entries)) => DataRpcResultPayload::FsList { entries },
+                Ok(Err(error)) => map_dormant_err(error),
+                Err(error) => DataRpcResultPayload::Error {
+                    status: 500,
+                    message: format!("dormant fs list task panicked: {error}"),
+                },
+            },
+            _ => unreachable!("guarded by matches! above"),
+        };
+        let _ = ctx.transport.complete_data_rpc(rpc_id, result).await;
+        return;
+    }
+
     let handle_res = ctx.resolve_concurrent_handle(&dispatch.sandbox).await;
 
     let (handle, from_cache) = match handle_res {

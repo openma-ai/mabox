@@ -1336,6 +1336,15 @@ impl AppleVzRuntime {
         self.config.macos_slot_coordinator.stats()
     }
 
+    /// Returns the host-side `v.sock` Virtio-VSOCK Unix domain socket path for
+    /// a currently running Apple VZ microVM sandbox.
+    #[must_use]
+    pub fn sandbox_vsock_path(&self, id: &SandboxId) -> Option<PathBuf> {
+        let slot = self.sandboxes.get(id)?;
+        let sock = slot.sock_dir.join("v.sock");
+        sock.exists().then_some(sock)
+    }
+
     /// Ensures a macOS guest sandbox that was transparently LRU-evicted from
     /// its physical 2-VM slot is swapped back into a physical slot via
     /// `restoreMachineStateFrom` before executing guest RPCs.

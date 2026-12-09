@@ -724,22 +724,42 @@ pub struct IndexedPackEntry {
     pub delta_base_oid: Option<[u8; 20]>,
 }
 
+/// Minimum uncompressed blob byte size before attempting Git `REF_DELTA` /
+/// `OFS_DELTA` compression (avoids Range-GET RTT & CPU overhead on tiny files).
+pub const DELTA_MIN_BLOB_BYTES: usize = 4 * 1024;
+
+/// Maximum delta chain depth enforced by write-time `REF_DELTA` and compaction
+/// `OFS_DELTA` (GOP keyframe cadence bounding worst-case `Range-GET` hops to <= 8).
+pub const DELTA_MAX_CHAIN_DEPTH: usize = 8;
+
 /// Output entry fed into [`build_packfile_v2_from_entries`]: either a pre-encoded
 /// raw non-delta `(pack_obj_header + zlib_stream)` byte slice spliced verbatim
-/// with zero zlib inflate/deflate, or a fresh [`GitObject`] to encode.
+/// with zero zlib inflate/deflate, a fresh [`GitObject`], or a standard Git
+/// `REF_DELTA` / `OFS_DELTA` entry.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PackOutputEntry {
     RawEncoded(Vec<u8>),
     Object(GitObject),
+    RefDelta {
+        target_oid: [u8; 20],
+        base_oid: [u8; 20],
+        delta: Vec<u8>,
+    },
+    OfsDelta {
+        target_oid: [u8; 20],
+        base_oid: [u8; 20],
+        delta: Vec<u8>,
+    },
 }
 
-/// Builds a Git Packfile v2 from a mix of zero-decompress raw pack slices and
-/// newly encoded [`GitObject`]s.
+/// Builds a Git Packfile v2 from a mix of zero-decompress raw pack slices,
+/// standalone [`GitObject`]s, and `OBJ_REF_DELTA` / `OBJ_OFS_DELTA` entries.
 ///
 /// # Errors
 ///
-/// Returns [`GitGatewayError::InvalidPack`] if entry count overflows `u32` or
-/// zlib encoding fails.
+/// Returns [`GitGatewayError::InvalidPack`] if entry count overflows `u32`,
+/// an `OfsDelta` references a base not yet emitted in this packfile, or zlib
+/// encoding fails.
 pub fn build_packfile_v2_from_entries(
     entries: &[PackOutputEntry],
 ) -> Result<Vec<u8>, GitGatewayError> {
@@ -750,19 +770,45 @@ pub fn build_packfile_v2_from_entries(
     out.extend_from_slice(&2_u32.to_be_bytes());
     out.extend_from_slice(&count.to_be_bytes());
 
+    let mut written_offsets: BTreeMap<[u8; 20], usize> = BTreeMap::new();
+
     for entry in entries {
+        let entry_offset = out.len();
         match entry {
             PackOutputEntry::RawEncoded(raw) => out.extend_from_slice(raw),
             PackOutputEntry::Object(obj) => {
+                written_offsets.insert(obj.oid(), entry_offset);
                 encode_pack_obj_header(obj.kind.pack_type_code(), obj.data.len(), &mut out);
-                let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-                encoder
-                    .write_all(&obj.data)
-                    .map_err(|e| GitGatewayError::InvalidPack(format!("zlib encode write: {e}")))?;
-                let compressed = encoder.finish().map_err(|e| {
-                    GitGatewayError::InvalidPack(format!("zlib encode finish: {e}"))
+                zlib_compress_into(&obj.data, &mut out)?;
+            }
+            PackOutputEntry::RefDelta {
+                target_oid,
+                base_oid,
+                delta,
+            } => {
+                written_offsets.insert(*target_oid, entry_offset);
+                encode_pack_obj_header(7, delta.len(), &mut out);
+                out.extend_from_slice(base_oid);
+                zlib_compress_into(delta, &mut out)?;
+            }
+            PackOutputEntry::OfsDelta {
+                target_oid,
+                base_oid,
+                delta,
+            } => {
+                let base_offset = written_offsets.get(base_oid).copied().ok_or_else(|| {
+                    GitGatewayError::InvalidPack(format!(
+                        "OFS_DELTA base {} must precede delta in packfile",
+                        oid_to_hex(base_oid)
+                    ))
                 })?;
-                out.extend_from_slice(&compressed);
+                let distance = entry_offset.checked_sub(base_offset).ok_or_else(|| {
+                    GitGatewayError::InvalidPack("OFS_DELTA base offset exceeds entry".to_owned())
+                })?;
+                written_offsets.insert(*target_oid, entry_offset);
+                encode_pack_obj_header(6, delta.len(), &mut out);
+                encode_ofs_delta_distance(distance, &mut out);
+                zlib_compress_into(delta, &mut out)?;
             }
         }
     }
@@ -770,6 +816,32 @@ pub fn build_packfile_v2_from_entries(
     let checksum = sha1_digest(&out);
     out.extend_from_slice(&checksum);
     Ok(out)
+}
+
+fn zlib_compress_into(data: &[u8], out: &mut Vec<u8>) -> Result<(), GitGatewayError> {
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(data)
+        .map_err(|e| GitGatewayError::InvalidPack(format!("zlib encode write: {e}")))?;
+    let compressed = encoder
+        .finish()
+        .map_err(|e| GitGatewayError::InvalidPack(format!("zlib encode finish: {e}")))?;
+    out.extend_from_slice(&compressed);
+    Ok(())
+}
+
+fn encode_ofs_delta_distance(mut dist: usize, out: &mut Vec<u8>) {
+    let mut buf = [0_u8; 16];
+    let mut pos = buf.len() - 1;
+    buf[pos] = u8::try_from(dist & 0x7F).unwrap_or(0);
+    dist >>= 7;
+    while dist > 0 {
+        dist -= 1;
+        pos -= 1;
+        buf[pos] = 0x80 | u8::try_from(dist & 0x7F).unwrap_or(0);
+        dist >>= 7;
+    }
+    out.extend_from_slice(&buf[pos..]);
 }
 
 /// Decodes a single packfile entry byte slice previously retrieved via
@@ -1307,6 +1379,215 @@ fn read_delta_varint(delta: &[u8], pos: &mut usize) -> Result<usize, GitGatewayE
     }
 }
 
+fn write_delta_varint(mut value: usize, out: &mut Vec<u8>) {
+    loop {
+        let mut byte = u8::try_from(value & 0x7F).unwrap_or(0);
+        value >>= 7;
+        if value > 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+fn hash_window16(window: &[u8]) -> usize {
+    let lo = u64::from_le_bytes([
+        window[0], window[1], window[2], window[3], window[4], window[5], window[6], window[7],
+    ]);
+    let hi = u64::from_le_bytes([
+        window[8], window[9], window[10], window[11], window[12], window[13], window[14],
+        window[15],
+    ]);
+    let mut h = lo.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ hi.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    usize::try_from(h).unwrap_or_else(|_| usize::try_from(h & 0xFFFF_FFFF).unwrap_or(0))
+}
+
+fn emit_delta_insert(bytes: &[u8], out: &mut Vec<u8>) {
+    for chunk in bytes.chunks(127) {
+        out.push(u8::try_from(chunk.len()).unwrap_or(127));
+        out.extend_from_slice(chunk);
+    }
+}
+
+fn emit_delta_copy(mut offset: usize, mut length: usize, out: &mut Vec<u8>) {
+    while length > 0 {
+        let chunk = length.min(0x10000);
+        let mut cmd = 0x80_u8;
+        let mut payload = [0_u8; 7];
+        let mut p_len = 0_usize;
+
+        for bit in 0..4 {
+            let b = u8::try_from((offset >> (bit * 8)) & 0xFF).unwrap_or(0);
+            if b != 0 {
+                cmd |= 1 << bit;
+                payload[p_len] = b;
+                p_len += 1;
+            }
+        }
+        // Git encodes a 64 KiB (0x10000) copy with all 3 size bits cleared.
+        let enc_size = if chunk == 0x10000 { 0 } else { chunk };
+        for bit in 0..3 {
+            let b = u8::try_from((enc_size >> (bit * 8)) & 0xFF).unwrap_or(0);
+            if b != 0 {
+                cmd |= 1 << (bit + 4);
+                payload[p_len] = b;
+                p_len += 1;
+            }
+        }
+        out.push(cmd);
+        out.extend_from_slice(&payload[..p_len]);
+        offset += chunk;
+        length -= chunk;
+    }
+}
+
+/// Pure-Rust standard Git packfile delta encoder (`O(base.len() + target.len())`)
+/// producing byte-exact `OBJ_OFS_DELTA` / `OBJ_REF_DELTA` instruction streams
+/// compatible with `git unpack-objects`, `git index-pack`, and [`apply_git_delta`].
+#[must_use]
+pub fn encode_git_delta(base: &[u8], target: &[u8]) -> Vec<u8> {
+    const WINDOW: usize = 16;
+    const SLOTS_PER_BUCKET: usize = 4;
+
+    let mut out = Vec::with_capacity((target.len() / 4).clamp(32, 64 * 1024));
+    write_delta_varint(base.len(), &mut out);
+    write_delta_varint(target.len(), &mut out);
+
+    if target.is_empty() {
+        return out;
+    }
+    if base.len() < WINDOW || target.len() < WINDOW {
+        emit_delta_insert(target, &mut out);
+        return out;
+    }
+
+    let bucket_count = (base.len() / WINDOW).next_power_of_two().clamp(64, 1 << 17);
+    let bucket_mask = bucket_count - 1;
+    let mut table = vec![0_u32; bucket_count * SLOTS_PER_BUCKET];
+
+    // Index non-overlapping 16-byte chunks of `base` (capped below 4 GiB offset limit).
+    let max_indexable = base.len().min(u32::MAX as usize - 1);
+    let mut b_off = 0_usize;
+    while b_off + WINDOW <= max_indexable {
+        let bucket = (hash_window16(&base[b_off..b_off + WINDOW]) & bucket_mask) * SLOTS_PER_BUCKET;
+        let stored = u32::try_from(b_off + 1).unwrap_or(u32::MAX);
+        let mut placed = false;
+        for slot in &mut table[bucket..bucket + SLOTS_PER_BUCKET] {
+            if *slot == 0 {
+                *slot = stored;
+                placed = true;
+                break;
+            }
+        }
+        if !placed {
+            let victim = (b_off / WINDOW) & (SLOTS_PER_BUCKET - 1);
+            table[bucket + victim] = stored;
+        }
+        b_off += WINDOW;
+    }
+
+    let mut t = 0_usize;
+    let mut lit_start = 0_usize;
+    let mut miss_streak = 0_usize;
+
+    while t + WINDOW <= target.len() {
+        let win = &target[t..t + WINDOW];
+        let bucket = (hash_window16(win) & bucket_mask) * SLOTS_PER_BUCKET;
+
+        let mut best_len = 0_usize;
+        let mut best_base_start = 0_usize;
+        let mut best_target_start = 0_usize;
+
+        for &raw in &table[bucket..bucket + SLOTS_PER_BUCKET] {
+            if raw == 0 {
+                break;
+            }
+            let cand = (raw as usize) - 1;
+            if &base[cand..cand + WINDOW] != win {
+                continue;
+            }
+            let mut back = 0_usize;
+            while cand > back
+                && t > lit_start + back
+                && base[cand - 1 - back] == target[t - 1 - back]
+            {
+                back += 1;
+            }
+            let mut fwd = WINDOW;
+            while cand + fwd < base.len()
+                && t + fwd < target.len()
+                && base[cand + fwd] == target[t + fwd]
+            {
+                fwd += 1;
+            }
+            let total = back + fwd;
+            if total > best_len {
+                best_len = total;
+                best_base_start = cand - back;
+                best_target_start = t - back;
+                if cand + fwd == base.len() || t + fwd == target.len() {
+                    break;
+                }
+            }
+        }
+
+        if best_len >= WINDOW {
+            if best_target_start > lit_start {
+                emit_delta_insert(&target[lit_start..best_target_start], &mut out);
+            }
+            emit_delta_copy(best_base_start, best_len, &mut out);
+            t = best_target_start + best_len;
+            lit_start = t;
+            miss_streak = 0;
+        } else {
+            miss_streak += 1;
+            t += if miss_streak > 64 { 4 } else { 1 };
+        }
+    }
+
+    if lit_start < target.len() {
+        emit_delta_insert(&target[lit_start..], &mut out);
+    }
+
+    out
+}
+
+/// Attempts write-time path-aware `OBJ_REF_DELTA` encoding of `target` against
+/// `base_oid`/`base_data`, respecting [`DELTA_MIN_BLOB_BYTES`], bounded GOP
+/// chain depth [`DELTA_MAX_CHAIN_DEPTH`], and a strict >= 40% raw size savings
+/// gate. Falls back to standalone [`PackOutputEntry::Object`] otherwise.
+#[must_use]
+pub fn try_encode_blob_ref_delta(
+    base_oid: [u8; 20],
+    base_data: &[u8],
+    base_depth: usize,
+    target: &GitObject,
+) -> PackOutputEntry {
+    if target.kind == GitObjectKind::Blob
+        && base_depth < DELTA_MAX_CHAIN_DEPTH
+        && target.data.len() >= DELTA_MIN_BLOB_BYTES
+        && base_data.len() >= DELTA_MIN_BLOB_BYTES
+        && target.data.len() <= base_data.len().saturating_mul(4)
+        && base_data.len() <= target.data.len().saturating_mul(4)
+    {
+        let delta = encode_git_delta(base_data, &target.data);
+        if delta.len().saturating_mul(10) < target.data.len().saturating_mul(6) {
+            return PackOutputEntry::RefDelta {
+                target_oid: target.oid(),
+                base_oid,
+                delta,
+            };
+        }
+    }
+    PackOutputEntry::Object(target.clone())
+}
+
 // ============================================================================
 // Git pkt-line Framing (`0000` flush, `0001` delim)
 // ============================================================================
@@ -1599,6 +1880,7 @@ pub struct PackCompactionReport {
     pub new_pack_cas_ref: Option<String>,
     pub surviving_objects: usize,
     pub spliced_raw_objects: usize,
+    pub delta_compressed_objects: usize,
     pub reclaimed_packs: usize,
     pub reclaimed_bytes: u64,
 }
@@ -1719,9 +2001,92 @@ impl GitGateway {
         Ok(objects)
     }
 
+    /// Returns the delta-chain depth of `oid` in `git_object_index` (`0` for
+    /// standalone keyframes, `1..=MAX_DELTA_CHAIN_DEPTH` for deltas) using O(depth)
+    /// SQLite lookups with zero object-store I/O.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitGatewayError::Store`] on SQLite lookup failures.
+    pub fn delta_chain_depth(
+        store: &SqliteForgeStore,
+        repo_id: &str,
+        oid: &[u8; 20],
+    ) -> Result<usize, GitGatewayError> {
+        let mut cur_hex = oid_to_hex(oid);
+        let mut depth = 0_usize;
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        while depth < MAX_DELTA_CHAIN_DEPTH && seen.insert(cur_hex.clone()) {
+            let Some(idx) = store
+                .get_git_object_index(repo_id, &cur_hex)
+                .map_err(GitGatewayError::Store)?
+            else {
+                break;
+            };
+            let Some(base_hex) = idx.delta_base_oid else {
+                break;
+            };
+            depth += 1;
+            cur_hex = base_hex;
+        }
+        Ok(depth)
+    }
+
+    /// Flattens a commit's full path -> `(mode, blob_oid)` map using ONLY O(trees)
+    /// indexed `Range-GET` reads (never fetches or inflates any blobs, zero full-WAL
+    /// replay!).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitGatewayError`] on range read or malformed tree objects.
+    pub async fn flatten_commit_tree_indexed(
+        store: &SqliteForgeStore,
+        pack_store: &PackStore,
+        repo_id: &str,
+        commit_oid: &[u8; 20],
+        cache: &mut BTreeMap<[u8; 20], GitObject>,
+    ) -> Result<Option<BTreeMap<String, (String, [u8; 20])>>, GitGatewayError> {
+        let Some(commit_obj) =
+            Self::read_object_by_oid(store, pack_store, repo_id, commit_oid, cache).await?
+        else {
+            return Ok(None);
+        };
+        let root_tree_oid = extract_commit_tree_oid(&commit_obj)?;
+        let mut files = BTreeMap::new();
+        let mut queue: VecDeque<([u8; 20], String)> =
+            VecDeque::from([(root_tree_oid, String::new())]);
+        while let Some((tree_oid, prefix)) = queue.pop_front() {
+            let Some(tree_obj) =
+                Self::read_object_by_oid(store, pack_store, repo_id, &tree_oid, cache).await?
+            else {
+                return Err(GitGatewayError::MissingObject(oid_to_hex(&tree_oid)));
+            };
+            if tree_obj.kind != GitObjectKind::Tree {
+                return Err(GitGatewayError::InvalidPack(format!(
+                    "expected tree object for {}",
+                    oid_to_hex(&tree_oid)
+                )));
+            }
+            for entry in parse_tree_entries(&tree_obj.data)? {
+                let path = if prefix.is_empty() {
+                    entry.name
+                } else {
+                    format!("{prefix}/{}", entry.name)
+                };
+                if entry.mode == "40000" || entry.mode == "040000" {
+                    queue.push_back((entry.oid, path));
+                } else {
+                    files.insert(path, (entry.mode, entry.oid));
+                }
+            }
+        }
+        Ok(Some(files))
+    }
+
     /// Stores a packfile into [`PackStore`] under an ADR-021 [`PackTtlCohort`]
     /// and persists its byte-range index entries into `git_object_index` for
-    /// O(1) `Range-GET` lookups & zero-decompress pack splicing.
+    /// O(1) `Range-GET` lookups & zero-decompress pack splicing. Automatically
+    /// resolves any external `OBJ_REF_DELTA` bases via O(1) `Range-GET`.
     ///
     /// # Errors
     ///
@@ -1734,7 +2099,67 @@ impl GitGateway {
         cohort: PackTtlCohort,
         warm_hot_cache: bool,
     ) -> Result<StoredPackMeta, GitGatewayError> {
-        let parsed = parse_and_index_packfile_v2(pack_bytes, |_| None)?;
+        let mut cache: BTreeMap<[u8; 20], GitObject> = BTreeMap::new();
+        Self::store_and_index_pack_with_bases(
+            store,
+            pack_store,
+            repo_id,
+            pack_bytes,
+            cohort,
+            warm_hot_cache,
+            &mut cache,
+        )
+        .await
+    }
+
+    /// Like [`Self::store_and_index_pack`], reusing caller-supplied `external_cache`
+    /// to resolve any external `OBJ_REF_DELTA` bases with zero redundant I/O.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitGatewayError`] if pack parsing, base resolution, CAS storage,
+    /// or SQLite indexing fails.
+    pub async fn store_and_index_pack_with_bases(
+        store: &SqliteForgeStore,
+        pack_store: &PackStore,
+        repo_id: &str,
+        pack_bytes: &[u8],
+        cohort: PackTtlCohort,
+        warm_hot_cache: bool,
+        external_cache: &mut BTreeMap<[u8; 20], GitObject>,
+    ) -> Result<StoredPackMeta, GitGatewayError> {
+        let parsed =
+            match parse_and_index_packfile_v2(pack_bytes, |oid| external_cache.get(oid).cloned()) {
+                Ok(v) => v,
+                Err(GitGatewayError::MissingObject(_)) => {
+                    let mut attempts = 0_usize;
+                    loop {
+                        match parse_and_index_packfile_v2(pack_bytes, |oid| {
+                            external_cache.get(oid).cloned()
+                        }) {
+                            Ok(v) => break v,
+                            Err(GitGatewayError::MissingObject(missing_hex)) if attempts < 64 => {
+                                attempts += 1;
+                                let missing_oid = parse_oid_hex(&missing_hex)?;
+                                if Self::read_object_by_oid(
+                                    store,
+                                    pack_store,
+                                    repo_id,
+                                    &missing_oid,
+                                    external_cache,
+                                )
+                                .await?
+                                .is_none()
+                                {
+                                    return Err(GitGatewayError::MissingObject(missing_hex));
+                                }
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                }
+                Err(err) => return Err(err),
+            };
         let indexed: Vec<IndexedPackEntry> = parsed.into_iter().map(|(_, idx)| idx).collect();
         let meta = pack_store
             .put_pack_with_cohort(pack_bytes, cohort, warm_hot_cache)
@@ -1745,6 +2170,61 @@ impl GitGateway {
             .upsert_git_object_index(&records, false)
             .map_err(GitGatewayError::Store)?;
         Ok(meta)
+    }
+
+    /// Builds pack entries for a set of new blobs (paired with optional previous
+    /// same-path blob OIDs) plus non-blob objects, applying write-time path-aware
+    /// `OBJ_REF_DELTA` with bounded GOP depth [`DELTA_MAX_CHAIN_DEPTH`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitGatewayError`] on index or `Range-GET` base lookup failures.
+    pub async fn build_path_aware_pack_entries(
+        store: &SqliteForgeStore,
+        pack_store: &PackStore,
+        repo_id: &str,
+        blobs_with_prev_oid: &[(GitObject, Option<[u8; 20]>)],
+        other_objects: &[GitObject],
+        base_cache: &mut BTreeMap<[u8; 20], GitObject>,
+    ) -> Result<Vec<PackOutputEntry>, GitGatewayError> {
+        let mut entries = Vec::with_capacity(blobs_with_prev_oid.len() + other_objects.len());
+        let mut seen: BTreeSet<[u8; 20]> = BTreeSet::new();
+
+        for (blob, prev_oid_opt) in blobs_with_prev_oid {
+            let oid = blob.oid();
+            if !seen.insert(oid) {
+                continue;
+            }
+            if let Some(prev_oid) = prev_oid_opt
+                && *prev_oid != oid
+                && blob.kind == GitObjectKind::Blob
+                && blob.data.len() >= DELTA_MIN_BLOB_BYTES
+            {
+                let base_depth = Self::delta_chain_depth(store, repo_id, prev_oid)?;
+                if base_depth < DELTA_MAX_CHAIN_DEPTH
+                    && let Some(prev_obj) =
+                        Self::read_object_by_oid(store, pack_store, repo_id, prev_oid, base_cache)
+                            .await?
+                {
+                    entries.push(try_encode_blob_ref_delta(
+                        *prev_oid,
+                        &prev_obj.data,
+                        base_depth,
+                        blob,
+                    ));
+                    continue;
+                }
+            }
+            entries.push(PackOutputEntry::Object(blob.clone()));
+        }
+
+        for obj in other_objects {
+            let oid = obj.oid();
+            if seen.insert(oid) {
+                entries.push(PackOutputEntry::Object(obj.clone()));
+            }
+        }
+        Ok(entries)
     }
 
     /// Ensures legacy unindexed WAL packs (e.g., packs seeded directly via
@@ -2501,15 +2981,16 @@ impl GitGateway {
             .filter_map(|e| parse_oid_hex(&e.oid).ok().map(|oid| (oid, e)))
             .collect();
 
-        // 1. Authoritative Mark: compute live OIDs reachable from all refs + active changes.
-        // Indexed blobs have zero outgoing Git references, so mark without reading/inflating!
-        let mut roots: VecDeque<[u8; 20]> = VecDeque::new();
+        // 1. Authoritative Mark: compute live OIDs reachable from all refs + active changes,
+        //    recording each live blob's canonical tree path for path-bucketed OFS_DELTA!
+        //    Indexed blobs have zero outgoing Git references, so mark without inflating them!
+        let mut roots: VecDeque<([u8; 20], String)> = VecDeque::new();
         for git_ref in store
             .list_git_refs(repo_id)
             .map_err(GitGatewayError::Store)?
         {
             if let Ok(oid) = parse_oid_hex(&git_ref.oid) {
-                roots.push_back(oid);
+                roots.push_back((oid, String::new()));
             }
         }
         for change in store
@@ -2517,11 +2998,12 @@ impl GitGateway {
             .map_err(GitGatewayError::Store)?
         {
             if let Ok(oid) = parse_oid_hex(&change.head_commit_sha) {
-                roots.push_back(oid);
+                roots.push_back((oid, String::new()));
             }
         }
         let mut live_oids: BTreeSet<[u8; 20]> = BTreeSet::new();
-        while let Some(oid) = roots.pop_front() {
+        let mut blob_paths: BTreeMap<[u8; 20], String> = BTreeMap::new();
+        while let Some((oid, prefix)) = roots.pop_front() {
             if !live_oids.insert(oid) {
                 continue;
             }
@@ -2534,9 +3016,27 @@ impl GitGateway {
             if let Some(obj) =
                 Self::read_object_by_oid(store, pack_store, repo_id, &oid, &mut obj_cache).await?
             {
-                for child in extract_referenced_oids(&obj) {
-                    if !live_oids.contains(&child) {
-                        roots.push_back(child);
+                if obj.kind == GitObjectKind::Tree {
+                    for entry in parse_tree_entries(&obj.data)? {
+                        let full_path = if prefix.is_empty() {
+                            entry.name
+                        } else {
+                            format!("{prefix}/{}", entry.name)
+                        };
+                        if entry.mode == "40000" || entry.mode == "040000" {
+                            if !live_oids.contains(&entry.oid) {
+                                roots.push_back((entry.oid, full_path));
+                            }
+                        } else {
+                            blob_paths.entry(entry.oid).or_insert(full_path);
+                            live_oids.insert(entry.oid);
+                        }
+                    }
+                } else {
+                    for child in extract_referenced_oids(&obj) {
+                        if !live_oids.contains(&child) {
+                            roots.push_back((child, String::new()));
+                        }
                     }
                 }
             }
@@ -2579,13 +3079,20 @@ impl GitGateway {
 
         let candidate_set: BTreeSet<&str> = candidate_packs.iter().map(String::as_str).collect();
 
-        // 3. Range-Only Read of surviving objects from candidate packs (zero dead-byte downloads!),
-        //    PLUS delta-chain safety: if any live delta in a RETAINED pack depends (directly or
-        //    transitively) on a base inside `candidate_packs`, materialize it standalone into the
-        //    new pack BEFORE deleting `candidate_packs` so zero dangling deltas can ever occur!
+        // 3. Range-Only Read of surviving objects from candidate packs (zero dead-byte downloads!):
+        //    - Single-version blobs & non-blobs stay zero-decompress raw-spliced (`RawEncoded`);
+        //    - Multi-version same-path blobs (>= DELTA_MIN_BLOB_BYTES) are grouped by path and
+        //      compressed into adjacent `OBJ_OFS_DELTA` chains (depth <= DELTA_MAX_CHAIN_DEPTH);
+        //    - Any live delta in a RETAINED pack whose delta chain touches `candidate_packs` is
+        //      materialized standalone BEFORE deleting `candidate_packs` (zero dangling deltas!).
         let mut out_entries: Vec<PackOutputEntry> = Vec::new();
         let mut surviving_oids: BTreeSet<[u8; 20]> = BTreeSet::new();
         let mut spliced_raw_objects = 0_usize;
+        let mut delta_compressed_objects = 0_usize;
+
+        let mut candidate_surviving: Vec<([u8; 20], &GitObjectIndexEntry)> = Vec::new();
+        let mut path_buckets: BTreeMap<String, Vec<([u8; 20], &GitObjectIndexEntry)>> =
+            BTreeMap::new();
 
         for pack_ref in &candidate_packs {
             if let Some(entries) = by_pack.get(pack_ref) {
@@ -2596,24 +3103,99 @@ impl GitGateway {
                     if !live_oids.contains(&oid) || !surviving_oids.insert(oid) {
                         continue;
                     }
-                    if entry.delta_base_oid.is_none() {
-                        let raw = pack_store
-                            .get_pack_range(
-                                &entry.pack_cas_ref,
-                                entry.entry_offset,
-                                entry.entry_len,
-                            )
-                            .await
-                            .map_err(GitGatewayError::PackStore)?;
-                        out_entries.push(PackOutputEntry::RawEncoded(raw));
-                        spliced_raw_objects += 1;
-                    } else if let Some(obj) =
-                        Self::read_object_by_oid(store, pack_store, repo_id, &oid, &mut obj_cache)
-                            .await?
+                    if entry.object_kind == "blob"
+                        && let Some(path) = blob_paths.get(&oid)
                     {
-                        out_entries.push(PackOutputEntry::Object(obj));
+                        path_buckets
+                            .entry(path.clone())
+                            .or_default()
+                            .push((oid, entry));
+                    } else {
+                        candidate_surviving.push((oid, entry));
                     }
                 }
+            }
+        }
+
+        // Single-version path buckets don't benefit from re-delta -> move to zero-decompress splice!
+        let mut multi_version_buckets: Vec<Vec<([u8; 20], &GitObjectIndexEntry)>> = Vec::new();
+        for (_path, mut bucket) in path_buckets {
+            if bucket.len() < 2 {
+                if let Some(single) = bucket.pop() {
+                    candidate_surviving.push(single);
+                }
+            } else {
+                multi_version_buckets.push(bucket);
+            }
+        }
+
+        for (oid, entry) in candidate_surviving {
+            if entry.delta_base_oid.is_none() {
+                let raw = pack_store
+                    .get_pack_range(&entry.pack_cas_ref, entry.entry_offset, entry.entry_len)
+                    .await
+                    .map_err(GitGatewayError::PackStore)?;
+                out_entries.push(PackOutputEntry::RawEncoded(raw));
+                spliced_raw_objects += 1;
+            } else if let Some(obj) =
+                Self::read_object_by_oid(store, pack_store, repo_id, &oid, &mut obj_cache).await?
+            {
+                out_entries.push(PackOutputEntry::Object(obj));
+            }
+        }
+
+        // Same-path multi-version blob buckets: emit adjacent `OBJ_OFS_DELTA` chains
+        // with strict keyframe cadence `DELTA_MAX_CHAIN_DEPTH` (<= 8 hops) so 1 coalesced
+        // Range-GET fetches the whole delta chain!
+        for bucket in multi_version_buckets {
+            let mut decoded_large: Vec<([u8; 20], GitObject)> = Vec::new();
+            for (oid, entry) in bucket {
+                let Some(obj) =
+                    Self::read_object_by_oid(store, pack_store, repo_id, &oid, &mut obj_cache)
+                        .await?
+                else {
+                    continue;
+                };
+                if obj.kind == GitObjectKind::Blob && obj.data.len() >= DELTA_MIN_BLOB_BYTES {
+                    decoded_large.push((oid, obj));
+                } else if entry.delta_base_oid.is_none() {
+                    let raw = pack_store
+                        .get_pack_range(&entry.pack_cas_ref, entry.entry_offset, entry.entry_len)
+                        .await
+                        .map_err(GitGatewayError::PackStore)?;
+                    out_entries.push(PackOutputEntry::RawEncoded(raw));
+                    spliced_raw_objects += 1;
+                } else {
+                    out_entries.push(PackOutputEntry::Object(obj));
+                }
+            }
+            // Deterministic sort: largest version first as base (compresses edits & truncations).
+            decoded_large.sort_by(|a, b| b.1.data.len().cmp(&a.1.data.len()).then(a.0.cmp(&b.0)));
+
+            let mut chain_base: Option<([u8; 20], Vec<u8>)> = None;
+            let mut chain_depth = 0_usize;
+            for (oid, obj) in decoded_large {
+                if let Some((base_oid, ref base_bytes)) = chain_base
+                    && chain_depth < DELTA_MAX_CHAIN_DEPTH
+                    && obj.data.len() <= base_bytes.len().saturating_mul(4)
+                    && base_bytes.len() <= obj.data.len().saturating_mul(4)
+                {
+                    let delta = encode_git_delta(base_bytes, &obj.data);
+                    if delta.len().saturating_mul(10) < obj.data.len().saturating_mul(6) {
+                        out_entries.push(PackOutputEntry::OfsDelta {
+                            target_oid: oid,
+                            base_oid,
+                            delta,
+                        });
+                        chain_depth += 1;
+                        chain_base = Some((oid, obj.data));
+                        delta_compressed_objects += 1;
+                        continue;
+                    }
+                }
+                chain_depth = 0;
+                chain_base = Some((oid, obj.data.clone()));
+                out_entries.push(PackOutputEntry::Object(obj));
             }
         }
 
@@ -2703,6 +3285,7 @@ impl GitGateway {
             new_pack_cas_ref,
             surviving_objects: surviving_oids.len(),
             spliced_raw_objects,
+            delta_compressed_objects,
             reclaimed_packs,
             reclaimed_bytes: estimated_dead_bytes,
         })

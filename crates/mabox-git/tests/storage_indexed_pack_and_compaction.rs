@@ -13,16 +13,18 @@ use std::env;
 use std::fs;
 use std::io::Write as _;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use mabox_git::{
-    ChblPackCache, FilesystemObjectStore, GitGateway, GitObject, InMemoryObjectCasStore,
-    PackCompactionPolicy, PackStore, PackTtlCohort, SqliteForgeStore, ZERO_OID,
-    build_commit_object, build_packfile_v2, build_tree_hierarchy_from_files, encode_pkt_line,
-    parse_packfile_v2, push_flush_pkt, sha1_digest,
+    ChblPackCache, DELTA_MAX_CHAIN_DEPTH, FilesystemObjectStore, GitGateway, GitObject,
+    InMemoryObjectCasStore, PackCompactionPolicy, PackStore, PackTtlCohort, SqliteForgeStore,
+    ZERO_OID, apply_git_delta, build_commit_object, build_packfile_v2,
+    build_packfile_v2_from_entries, build_tree_hierarchy_from_files, encode_git_delta,
+    encode_pkt_line, parse_packfile_v2, push_flush_pkt, sha1_digest,
 };
 
 static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
@@ -472,5 +474,395 @@ async fn compaction_preserves_cross_pack_ref_delta_when_dead_base_pack_is_reclai
     assert_eq!(
         read.get("msg.txt").map(String::as_str),
         Some("hello mabox!\n")
+    );
+}
+
+fn synthetic_high_entropy_source(lines: usize, version: usize) -> String {
+    // Deterministic high-entropy ASCII source lines so plain zlib cannot dedup
+    // across versions, isolating true cross-version Git delta compression gains.
+    let mut out = String::with_capacity(lines * 64);
+    let mut state: u64 = 0x1234_5678_9abc_def0;
+    for line_idx in 0..lines {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let tok1 = state;
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let tok2 = state;
+        if line_idx == (version * 37) % lines {
+            use std::fmt::Write as _;
+            let _ = writeln!(
+                out,
+                "pub const PATCHED_VERSION_{version}: u64 = 0x{tok1:016x};"
+            );
+        } else {
+            use std::fmt::Write as _;
+            let _ = writeln!(
+                out,
+                "pub const K_{line_idx:04}: u128 = 0x{tok1:016x}_{tok2:016x};"
+            );
+        }
+    }
+    out
+}
+
+#[test]
+fn git_delta_encoder_roundtrips_edge_cases_and_compresses_multi_64k_copies() {
+    // 1. Empty target / empty base
+    let base_small = b"hello world\n";
+    let d_empty = encode_git_delta(base_small, b"");
+    assert_eq!(apply_git_delta(base_small, &d_empty).expect("apply"), b"");
+    let d_from_empty = encode_git_delta(b"", base_small);
+    assert_eq!(
+        apply_git_delta(b"", &d_from_empty).expect("apply"),
+        base_small
+    );
+
+    // 2. Identical 130 KiB payload -> exercises multiple 0x10000 copy instructions
+    let big = synthetic_high_entropy_source(2200, 0).into_bytes();
+    assert!(big.len() > 130_000);
+    let d_same = encode_git_delta(&big, &big);
+    assert!(
+        d_same.len() < 32,
+        "identical >130 KiB delta must be tiny, got {} bytes",
+        d_same.len()
+    );
+    assert_eq!(apply_git_delta(&big, &d_same).expect("apply same"), big);
+
+    // 3. Prepend + mid-edit + append + delete
+    let mut edited = b"// prepended header\n".to_vec();
+    edited.extend_from_slice(&big[..40_000]);
+    edited.extend_from_slice(b"/* inserted mid-block */\n");
+    edited.extend_from_slice(&big[40_500..]);
+    edited.extend_from_slice(b"// trailing footer\n");
+    let d_edit = encode_git_delta(&big, &edited);
+    assert!(
+        d_edit.len() < 256,
+        "single-edit delta over 130 KiB file should be < 256 B, got {}",
+        d_edit.len()
+    );
+    assert_eq!(apply_git_delta(&big, &d_edit).expect("apply edit"), edited);
+
+    // 4. Completely unrelated binary payloads roundtrip bit-exact
+    let a: Vec<u8> = (0..5000_usize)
+        .map(|i| u8::try_from((i * 73) & 0xFF).unwrap_or(0))
+        .collect();
+    let b: Vec<u8> = (0..5000_usize)
+        .map(|i| u8::try_from(((i * 197) ^ 0x5A) & 0xFF).unwrap_or(0))
+        .collect();
+    let d_rand = encode_git_delta(&a, &b);
+    assert_eq!(apply_git_delta(&a, &d_rand).expect("apply rand"), b);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn write_time_path_aware_ref_delta_caps_gop_depth_and_cuts_storage_sharply() {
+    let mem_cas = Arc::new(InMemoryObjectCasStore::new());
+    let pack_store = PackStore::new(mem_cas.clone(), Arc::new(ChblPackCache::in_memory(0)));
+    let store = SqliteForgeStore::open_in_memory().expect("sqlite");
+    let _ = store.ensure_repo("acme", "gop", "main", 1).expect("repo");
+
+    let mut base_cache: BTreeMap<[u8; 20], GitObject> = BTreeMap::new();
+    let mut prev_commit_hex: Option<String> = None;
+    let mut prev_blob_oid: Option<[u8; 20]> = None;
+    let mut commits: Vec<(String, String)> = Vec::new();
+    let mut total_delta_pack_bytes = 0_usize;
+    let mut total_standalone_pack_bytes = 0_usize;
+    let mut max_observed_depth = 0_usize;
+    let mut keyframe_resets = 0_usize;
+
+    for version in 0..20_usize {
+        let content = synthetic_high_entropy_source(1100, version);
+        let blob = GitObject::blob(content.as_bytes().to_vec());
+        let blob_oid = blob.oid();
+        let mut files = BTreeMap::new();
+        files.insert("src/big.rs".to_owned(), ("100644".to_owned(), blob_oid));
+        let (root_tree, tree_objs) = build_tree_hierarchy_from_files(&files);
+        let parents: Vec<String> = prev_commit_hex.iter().cloned().collect();
+        let commit = build_commit_object(
+            &root_tree.oid_hex(),
+            &parents,
+            "Agent <a@mabox.local> 1700000100 +0000",
+            "Agent <a@mabox.local> 1700000100 +0000",
+            &format!("v{version}\n"),
+        );
+        let commit_hex = commit.oid_hex();
+
+        let mut other = tree_objs;
+        other.push(commit);
+
+        // Baseline: standalone pack size without path-aware REF_DELTA
+        let mut standalone_objs = vec![blob.clone()];
+        standalone_objs.extend(other.clone());
+        total_standalone_pack_bytes += build_packfile_v2(&standalone_objs)
+            .expect("standalone pack")
+            .len();
+
+        // Write-time path-aware REF_DELTA with GOP depth cap (<= 8)
+        let entries = GitGateway::build_path_aware_pack_entries(
+            &store,
+            &pack_store,
+            "acme/gop",
+            &[(blob.clone(), prev_blob_oid)],
+            &other,
+            &mut base_cache,
+        )
+        .await
+        .expect("build path-aware entries");
+        let pack_bytes = build_packfile_v2_from_entries(&entries).expect("build delta pack");
+        total_delta_pack_bytes += pack_bytes.len();
+
+        let meta = GitGateway::store_and_index_pack_with_bases(
+            &store,
+            &pack_store,
+            "acme/gop",
+            &pack_bytes,
+            PackTtlCohort::LongLived,
+            false,
+            &mut base_cache,
+        )
+        .await
+        .expect("store delta pack");
+        let _ = store
+            .cas_update_git_ref(
+                "acme/gop",
+                "refs/heads/main",
+                prev_commit_hex.as_deref(),
+                &commit_hex,
+                &meta.pack_cas_ref,
+                u64::try_from(version + 1).unwrap_or(1),
+            )
+            .expect("cas main");
+
+        let depth = GitGateway::delta_chain_depth(&store, "acme/gop", &blob_oid).expect("depth");
+        assert!(
+            depth <= DELTA_MAX_CHAIN_DEPTH,
+            "delta depth {depth} exceeded cap {DELTA_MAX_CHAIN_DEPTH} at version {version}"
+        );
+        max_observed_depth = max_observed_depth.max(depth);
+        if version > 0 && depth == 0 {
+            keyframe_resets += 1;
+        }
+
+        prev_commit_hex = Some(commit_hex.clone());
+        prev_blob_oid = Some(blob_oid);
+        commits.push((commit_hex, content));
+    }
+
+    assert_eq!(
+        max_observed_depth, DELTA_MAX_CHAIN_DEPTH,
+        "should reach exact GOP cap {DELTA_MAX_CHAIN_DEPTH}"
+    );
+    assert!(
+        keyframe_resets >= 2,
+        "20 versions with depth cap 8 must insert >= 2 I-frame keyframe resets, got {keyframe_resets}"
+    );
+    assert!(
+        total_delta_pack_bytes * 4 < total_standalone_pack_bytes,
+        "write-time REF_DELTA packs ({total_delta_pack_bytes} B) must be >4x smaller than standalone ({total_standalone_pack_bytes} B)"
+    );
+    assert_eq!(
+        mem_cas.remote_get_count(),
+        0,
+        "write-time REF_DELTA pipeline must do 0 full-pack GETs"
+    );
+
+    // Every single historical version must read back bit-identically via Range-GET!
+    for (commit_hex, expected) in &commits {
+        let got = GitGateway::read_commit_files(
+            &store,
+            &pack_store,
+            "acme/gop",
+            commit_hex,
+            &["src/big.rs".to_owned()],
+        )
+        .await
+        .expect("read commit")
+        .expect("commit found");
+        assert_eq!(got.get("src/big.rs"), Some(expected));
+    }
+    assert_eq!(mem_cas.remote_get_count(), 0);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn compaction_path_bucketed_ofs_delta_recompresses_history_and_passes_real_git_verify() {
+    let tmp = TempDir::new("ofs-delta-compact");
+    let fs_store = Arc::new(FilesystemObjectStore::new_local_fast(tmp.0.join("objects")));
+    let pack_store = PackStore::with_mabox_storage(
+        fs_store,
+        "tenant-delta",
+        Arc::new(ChblPackCache::in_memory(0)),
+    );
+    let store = SqliteForgeStore::open_in_memory().expect("sqlite");
+    let _ = store.ensure_repo("acme", "hist", "main", 1).expect("repo");
+
+    let readme = GitObject::blob(b"# History Test\n".to_vec());
+    let mut prev_commit_hex = ZERO_OID.to_owned();
+    let mut commits: Vec<(String, String)> = Vec::new();
+    let mut uncompacted_pack_bytes = 0_usize;
+
+    for version in 0..12_usize {
+        let content = synthetic_high_entropy_source(1100, version);
+        let big_blob = GitObject::blob(content.as_bytes().to_vec());
+        let mut files = BTreeMap::new();
+        files.insert("README.md".to_owned(), ("100644".to_owned(), readme.oid()));
+        files.insert(
+            "src/large_engine.rs".to_owned(),
+            ("100644".to_owned(), big_blob.oid()),
+        );
+        let (root_tree, tree_objs) = build_tree_hierarchy_from_files(&files);
+        let parents: Vec<String> = if prev_commit_hex == ZERO_OID {
+            Vec::new()
+        } else {
+            vec![prev_commit_hex.clone()]
+        };
+        let commit = build_commit_object(
+            &root_tree.oid_hex(),
+            &parents,
+            "Agent <a@mabox.local> 1700000200 +0000",
+            "Agent <a@mabox.local> 1700000200 +0000",
+            &format!("commit {version}\n"),
+        );
+        let commit_hex = commit.oid_hex();
+
+        let mut objs = if version == 0 {
+            vec![readme.clone(), big_blob]
+        } else {
+            vec![big_blob]
+        };
+        objs.extend(tree_objs);
+        objs.push(commit);
+
+        let raw_pack = build_packfile_v2(&objs).expect("raw pack");
+        uncompacted_pack_bytes += raw_pack.len();
+        let push =
+            build_receive_pack_request(&prev_commit_hex, &commit_hex, "refs/heads/main", &objs);
+        let out = GitGateway::handle_receive_pack(
+            &store,
+            &pack_store,
+            "acme",
+            "hist",
+            &push,
+            u64::try_from(version + 1).unwrap_or(1),
+        )
+        .await
+        .expect("push");
+        assert!(out.committed);
+
+        prev_commit_hex = commit_hex.clone();
+        commits.push((commit_hex, content));
+    }
+
+    // Coalesce all 12 standalone packs into 1 compacted `LongLived` pack with
+    // same-path `OBJ_OFS_DELTA` re-compression (depth cap <= 8)!
+    let policy = PackCompactionPolicy::default();
+    let report = GitGateway::compact_repo_packs(&store, &pack_store, "acme/hist", &policy, 2)
+        .await
+        .expect("compact");
+    assert!(report.compacted);
+    assert_eq!(report.reclaimed_packs, 12);
+    assert!(
+        report.delta_compressed_objects >= 10,
+        "12 versions of src/large_engine.rs with GOP cap 8 must yield >= 10 OFS_DELTA entries, got {}",
+        report.delta_compressed_objects
+    );
+    assert!(
+        report.spliced_raw_objects >= 1,
+        "single-version README.md & trees must stay zero-decompress raw-spliced"
+    );
+
+    let new_pack_ref = report.new_pack_cas_ref.expect("compacted pack ref");
+    let compacted_pack = pack_store
+        .get_pack(&new_pack_ref)
+        .await
+        .expect("load compacted pack");
+    assert!(
+        compacted_pack.len() * 3 < uncompacted_pack_bytes,
+        "compacted OFS_DELTA pack ({} B) must be >3x smaller than 12 standalone packs ({uncompacted_pack_bytes} B)",
+        compacted_pack.len()
+    );
+
+    // Every indexed object respects bounded delta depth <= 8!
+    for entry in store
+        .list_git_object_index("acme/hist")
+        .expect("list index")
+    {
+        let oid = mabox_git::parse_oid_hex(&entry.oid).expect("oid");
+        let depth = GitGateway::delta_chain_depth(&store, "acme/hist", &oid).expect("depth");
+        assert!(depth <= DELTA_MAX_CHAIN_DEPTH);
+    }
+
+    // All 12 historical commits read back bit-identically via Range-GET!
+    let full_before = pack_store.full_read_count();
+    for (commit_hex, expected) in &commits {
+        let got = GitGateway::read_commit_files(
+            &store,
+            &pack_store,
+            "acme/hist",
+            commit_hex,
+            &["src/large_engine.rs".to_owned(), "README.md".to_owned()],
+        )
+        .await
+        .expect("read compacted history")
+        .expect("commit present");
+        assert_eq!(got.get("src/large_engine.rs"), Some(expected));
+        assert_eq!(
+            got.get("README.md").map(String::as_str),
+            Some("# History Test\n")
+        );
+    }
+    assert_eq!(
+        pack_store.full_read_count(),
+        full_before,
+        "reading all 12 OFS_DELTA historical versions must do 0 full-pack GETs"
+    );
+
+    // Real native `git` verification: feed our compacted `OBJ_OFS_DELTA` packfile
+    // straight into `git init --bare` + `git index-pack --stdin --strict` + `git fsck --full`!
+    let bare_dir = tmp.0.join("verify.git");
+    let init = Command::new("git")
+        .args(["init", "--bare", bare_dir.to_str().expect("utf8 path")])
+        .output()
+        .expect("run git init");
+    assert!(init.status.success(), "git init failed: {init:?}");
+
+    let mut index_pack = Command::new("git")
+        .current_dir(&bare_dir)
+        .args([
+            "index-pack",
+            "--stdin",
+            "--strict",
+            "objects/pack/compacted.pack",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn git index-pack");
+    index_pack
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(&compacted_pack)
+        .expect("write pack to git");
+    let idx_out = index_pack.wait_with_output().expect("wait git index-pack");
+    assert!(
+        idx_out.status.success(),
+        "real `git index-pack --strict` rejected our OFS_DELTA packfile!\nstderr: {}",
+        String::from_utf8_lossy(&idx_out.stderr)
+    );
+
+    let fsck = Command::new("git")
+        .current_dir(&bare_dir)
+        .args(["fsck", "--full", "--strict"])
+        .output()
+        .expect("run git fsck");
+    assert!(
+        fsck.status.success(),
+        "real `git fsck --full --strict` failed!\nstderr: {}",
+        String::from_utf8_lossy(&fsck.stderr)
     );
 }

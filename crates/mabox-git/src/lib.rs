@@ -49,15 +49,15 @@ pub use domain::{
     deterministic_uuid, evaluate_commit_guard, parse_repo_slug, sha256_hex,
 };
 pub use git_gateway::{
-    AdvertisedRef, GitGateway, GitGatewayError, GitObject, GitObjectKind, GitService,
-    IndexedPackEntry, PackCompactionReport, PackOutputEntry, PktLine, ReceivePackCommand,
-    ReceivePackOutcome, SmartHttpResponse, TreeEntry, ZERO_OID, apply_git_delta,
-    build_commit_object, build_packfile_v2, build_packfile_v2_from_entries,
-    build_tree_hierarchy_from_files, build_tree_object, decode_pack_entry_range,
+    AdvertisedRef, DELTA_MAX_CHAIN_DEPTH, DELTA_MIN_BLOB_BYTES, GitGateway, GitGatewayError,
+    GitObject, GitObjectKind, GitService, IndexedPackEntry, PackCompactionReport, PackOutputEntry,
+    PktLine, ReceivePackCommand, ReceivePackOutcome, SmartHttpResponse, TreeEntry, ZERO_OID,
+    apply_git_delta, build_commit_object, build_packfile_v2, build_packfile_v2_from_entries,
+    build_tree_hierarchy_from_files, build_tree_object, decode_pack_entry_range, encode_git_delta,
     encode_info_refs_response, encode_pkt_line, extract_commit_parents, extract_commit_tree_oid,
     flatten_commit_tree, oid_to_hex, parse_and_index_packfile_v2, parse_oid_hex, parse_packfile_v2,
     parse_pkt_lines, parse_tree_entries, push_delim_pkt, push_flush_pkt, sha1_digest, sha1_hex,
-    three_way_merge_trees, validate_git_ref_name,
+    three_way_merge_trees, try_encode_blob_ref_delta, validate_git_ref_name,
 };
 pub use github::{
     CommitStatusPayload, GitHubApiClient, GitHubCommentReceipt, GitHubError, GitHubIssue,

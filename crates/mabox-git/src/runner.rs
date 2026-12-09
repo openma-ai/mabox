@@ -33,8 +33,8 @@ use crate::domain::{
 use crate::git_gateway::{
     AdvertisedRef, GitGateway, GitGatewayError, GitObject, GitService, ReceivePackOutcome,
     SmartHttpResponse, ZERO_OID, build_commit_object, build_packfile_v2,
-    build_tree_hierarchy_from_files, encode_info_refs_response, extract_commit_parents,
-    flatten_commit_tree, parse_oid_hex, three_way_merge_trees,
+    build_packfile_v2_from_entries, build_tree_hierarchy_from_files, encode_info_refs_response,
+    extract_commit_parents, oid_to_hex, parse_oid_hex, three_way_merge_trees,
 };
 use crate::github::{
     CommitStatusPayload, GitHubApiClient, GitHubError, GitHubPullRequest, GitHubWebhookEvent,
@@ -3254,19 +3254,24 @@ impl ForgeCompanion {
         verify_cmd: &str,
         runtime_policy: &crate::mabox_api::SandboxRuntimePolicy,
     ) -> Result<(bool, Option<String>, Option<String>, Option<String>), CompanionError> {
-        // 1. Perform a real pure-Rust 3-way Git tree merge over `PackStore` objects
-        //    so conflicts fail closed before wasting sandbox compute and the resulting
-        //    merge commit + packfile is 100% fetchable via native `git fetch`.
-        let all_objects = GitGateway::load_repo_objects(&self.store, &self.pack_store, repo_id)
+        // 1. Perform a real pure-Rust 3-way Git tree merge over indexed `PackStore`
+        //    Range-GETs (zero full-WAL replay, safe across pack compaction!) so conflicts
+        //    fail closed before wasting sandbox compute and the resulting merge commit +
+        //    packfile is 100% fetchable via native `git fetch`.
+        let mut obj_cache: BTreeMap<[u8; 20], GitObject> = BTreeMap::new();
+        let base_tree = match parse_oid_hex(&plan.base_main_oid) {
+            Ok(oid) => GitGateway::flatten_commit_tree_indexed(
+                &self.store,
+                &self.pack_store,
+                repo_id,
+                &oid,
+                &mut obj_cache,
+            )
             .await
-            .map_err(CompanionError::GitGateway)?;
-        let base_tree = parse_oid_hex(&plan.base_main_oid)
-            .ok()
-            .filter(|oid| all_objects.contains_key(oid))
-            .map(|oid| flatten_commit_tree(&all_objects, &oid))
-            .transpose()
             .map_err(CompanionError::GitGateway)?
-            .unwrap_or_default();
+            .unwrap_or_default(),
+            Err(_) => BTreeMap::new(),
+        };
 
         let mut merged_tree = base_tree.clone();
         let mut merge_parents: Vec<String> = Vec::new();
@@ -3276,26 +3281,50 @@ impl ForgeCompanion {
 
         for (cid, head_sha) in &plan.included_changes {
             if let Ok(head_oid) = parse_oid_hex(head_sha)
-                && all_objects.contains_key(&head_oid)
+                && let Some(theirs_tree) = GitGateway::flatten_commit_tree_indexed(
+                    &self.store,
+                    &self.pack_store,
+                    repo_id,
+                    &head_oid,
+                    &mut obj_cache,
+                )
+                .await
+                .map_err(CompanionError::GitGateway)?
             {
-                let theirs_tree = flatten_commit_tree(&all_objects, &head_oid)
-                    .map_err(CompanionError::GitGateway)?;
-                let change_base_tree = self
+                let mut change_base_oid = self
                     .store
                     .get_change(cid)
                     .map_err(CompanionError::Store)?
-                    .and_then(|chg| parse_oid_hex(&chg.base_commit_sha).ok())
-                    .filter(|oid| all_objects.contains_key(oid))
-                    .or_else(|| {
-                        all_objects
-                            .get(&head_oid)
-                            .and_then(|commit| extract_commit_parents(commit).into_iter().next())
-                            .filter(|oid| all_objects.contains_key(oid))
-                    })
-                    .map(|oid| flatten_commit_tree(&all_objects, &oid))
-                    .transpose()
-                    .map_err(CompanionError::GitGateway)?
-                    .unwrap_or_else(|| base_tree.clone());
+                    .and_then(|chg| parse_oid_hex(&chg.base_commit_sha).ok());
+                let mut change_base_tree = None;
+                if let Some(oid) = change_base_oid {
+                    change_base_tree = GitGateway::flatten_commit_tree_indexed(
+                        &self.store,
+                        &self.pack_store,
+                        repo_id,
+                        &oid,
+                        &mut obj_cache,
+                    )
+                    .await
+                    .map_err(CompanionError::GitGateway)?;
+                }
+                if change_base_tree.is_none() {
+                    change_base_oid = obj_cache
+                        .get(&head_oid)
+                        .and_then(|commit| extract_commit_parents(commit).into_iter().next());
+                    if let Some(oid) = change_base_oid {
+                        change_base_tree = GitGateway::flatten_commit_tree_indexed(
+                            &self.store,
+                            &self.pack_store,
+                            repo_id,
+                            &oid,
+                            &mut obj_cache,
+                        )
+                        .await
+                        .map_err(CompanionError::GitGateway)?;
+                    }
+                }
+                let change_base_tree = change_base_tree.unwrap_or_else(|| base_tree.clone());
 
                 match three_way_merge_trees(&change_base_tree, &merged_tree, &theirs_tree) {
                     Ok(next_tree) => merged_tree = next_tree,
@@ -3369,7 +3398,15 @@ impl ForgeCompanion {
         }
         for (rel_path, entry) in &merged_tree {
             if base_tree.get(rel_path) != Some(entry)
-                && let Some(blob) = all_objects.get(&entry.1)
+                && let Some(blob) = GitGateway::read_object_by_oid(
+                    &self.store,
+                    &self.pack_store,
+                    repo_id,
+                    &entry.1,
+                    &mut obj_cache,
+                )
+                .await
+                .map_err(CompanionError::GitGateway)?
             {
                 let guest_path = format!("/workspace/{rel_path}");
                 match self
@@ -3431,7 +3468,12 @@ impl ForgeCompanion {
             let mut seen_oids: BTreeSet<[u8; 20]> = BTreeSet::new();
             for obj in tree_objs.into_iter().chain(std::iter::once(merge_commit)) {
                 let oid = obj.oid();
-                if !all_objects.contains_key(&oid) && seen_oids.insert(oid) {
+                let already_indexed = self
+                    .store
+                    .get_git_object_index(repo_id, &oid_to_hex(&oid))
+                    .map_err(CompanionError::Store)?
+                    .is_some();
+                if !already_indexed && seen_oids.insert(oid) {
                     pack_objects.push(obj);
                 }
             }
@@ -4237,27 +4279,44 @@ impl ForgeCompanion {
             .await
             .map_err(CompanionError::MaboxApi)?;
 
-        // Materialize the change's tree delta from `PackStore` into the fresh
-        // independent verifier sandbox when grounded in `PackStore`.
-        let all_objects =
-            GitGateway::load_repo_objects(&self.store, &self.pack_store, &change.repo_id)
-                .await
-                .map_err(CompanionError::GitGateway)?;
+        // Materialize the change's tree delta from indexed `PackStore` Range-GETs
+        // into the fresh independent verifier sandbox (0 full-WAL replay, compaction-safe!).
+        let mut verify_cache: BTreeMap<[u8; 20], GitObject> = BTreeMap::new();
         if let Ok(head_oid) = parse_oid_hex(&change.head_commit_sha)
-            && all_objects.contains_key(&head_oid)
+            && let Some(head_tree) = GitGateway::flatten_commit_tree_indexed(
+                &self.store,
+                &self.pack_store,
+                &change.repo_id,
+                &head_oid,
+                &mut verify_cache,
+            )
+            .await
+            .map_err(CompanionError::GitGateway)?
         {
-            let head_tree =
-                flatten_commit_tree(&all_objects, &head_oid).map_err(CompanionError::GitGateway)?;
-            let base_tree = parse_oid_hex(&change.base_commit_sha)
-                .ok()
-                .filter(|oid| all_objects.contains_key(oid))
-                .map(|oid| flatten_commit_tree(&all_objects, &oid))
-                .transpose()
+            let base_tree = match parse_oid_hex(&change.base_commit_sha) {
+                Ok(oid) => GitGateway::flatten_commit_tree_indexed(
+                    &self.store,
+                    &self.pack_store,
+                    &change.repo_id,
+                    &oid,
+                    &mut verify_cache,
+                )
+                .await
                 .map_err(CompanionError::GitGateway)?
-                .unwrap_or_default();
+                .unwrap_or_default(),
+                Err(_) => BTreeMap::new(),
+            };
             for (rel_path, entry) in &head_tree {
                 if base_tree.get(rel_path) != Some(entry)
-                    && let Some(blob) = all_objects.get(&entry.1)
+                    && let Some(blob) = GitGateway::read_object_by_oid(
+                        &self.store,
+                        &self.pack_store,
+                        &change.repo_id,
+                        &entry.1,
+                        &mut verify_cache,
+                    )
+                    .await
+                    .map_err(CompanionError::GitGateway)?
                 {
                     let guest_path = format!("/workspace/{rel_path}");
                     match self
@@ -5377,7 +5436,7 @@ fn parse_captured_git_diff(stdout: &str) -> CapturedWorkspaceDiff {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn materialize_attempt_commit_in_pack_store(
     store: &SqliteForgeStore,
     pack_store: &PackStore,
@@ -5391,18 +5450,23 @@ async fn materialize_attempt_commit_in_pack_store(
     changed_files: &[ChangedFileEntry],
     now_ms: u64,
 ) -> Result<String, CompanionError> {
-    let existing_objects = GitGateway::load_repo_objects(store, pack_store, repo_id)
+    let mut obj_cache: BTreeMap<[u8; 20], GitObject> = BTreeMap::new();
+    let base_tree_opt = match parse_oid_hex(base_sha) {
+        Ok(base_oid) => GitGateway::flatten_commit_tree_indexed(
+            store,
+            pack_store,
+            repo_id,
+            &base_oid,
+            &mut obj_cache,
+        )
         .await
-        .map_err(CompanionError::GitGateway)?;
-    let base_in_pack = parse_oid_hex(base_sha).is_ok_and(|oid| existing_objects.contains_key(&oid));
-    let mut tree_files = if base_in_pack {
-        let base_oid = parse_oid_hex(base_sha).map_err(CompanionError::GitGateway)?;
-        flatten_commit_tree(&existing_objects, &base_oid).map_err(CompanionError::GitGateway)?
-    } else {
-        BTreeMap::new()
+        .map_err(CompanionError::GitGateway)?,
+        Err(_) => None,
     };
+    let base_in_pack = base_tree_opt.is_some();
+    let mut tree_files = base_tree_opt.unwrap_or_default();
 
-    let mut new_blobs: Vec<GitObject> = Vec::new();
+    let mut new_blobs: Vec<(GitObject, Option<[u8; 20]>)> = Vec::new();
     let mut tree_mutated = false;
     for entry in changed_files {
         if entry.status == 'D' {
@@ -5414,10 +5478,11 @@ async fn materialize_attempt_commit_in_pack_store(
         let guest_path = format!("/workspace/{}", entry.path);
         match mabox.read_dormant_file(sandbox_id, &guest_path).await {
             Ok(bytes) => {
+                let prev_blob_oid = tree_files.get(&entry.path).map(|(_, oid)| *oid);
                 let blob = GitObject::blob(bytes);
                 let blob_oid = blob.oid();
                 tree_files.insert(entry.path.clone(), (entry.mode.clone(), blob_oid));
-                new_blobs.push(blob);
+                new_blobs.push((blob, prev_blob_oid));
                 tree_mutated = true;
             }
             Err(err) if err.status == Some(501) => {}
@@ -5445,30 +5510,53 @@ async fn materialize_attempt_commit_in_pack_store(
         return Ok(commit_oid_hex);
     }
 
-    let mut pack_objects = Vec::new();
+    let mut filtered_blobs = Vec::new();
     let mut seen_oids: BTreeSet<[u8; 20]> = BTreeSet::new();
-    for obj in new_blobs
-        .into_iter()
-        .chain(tree_objs)
-        .chain(std::iter::once(commit))
-    {
-        let oid = obj.oid();
-        if !existing_objects.contains_key(&oid) && seen_oids.insert(oid) {
-            pack_objects.push(obj);
+    for (blob, prev_oid) in new_blobs {
+        let oid = blob.oid();
+        let already_indexed = store
+            .get_git_object_index(repo_id, &oid_to_hex(&oid))
+            .map_err(CompanionError::Store)?
+            .is_some();
+        if !already_indexed && seen_oids.insert(oid) {
+            filtered_blobs.push((blob, prev_oid));
         }
     }
-    if pack_objects.is_empty() {
-        pack_objects.push(root_tree);
+    let mut filtered_other = Vec::new();
+    for obj in tree_objs.into_iter().chain(std::iter::once(commit)) {
+        let oid = obj.oid();
+        let already_indexed = store
+            .get_git_object_index(repo_id, &oid_to_hex(&oid))
+            .map_err(CompanionError::Store)?
+            .is_some();
+        if !already_indexed && seen_oids.insert(oid) {
+            filtered_other.push(obj);
+        }
+    }
+    if filtered_blobs.is_empty() && filtered_other.is_empty() {
+        filtered_other.push(root_tree);
     }
 
-    let pack_bytes = build_packfile_v2(&pack_objects).map_err(CompanionError::GitGateway)?;
-    let stored = GitGateway::store_and_index_pack(
+    let pack_entries = GitGateway::build_path_aware_pack_entries(
+        store,
+        pack_store,
+        repo_id,
+        &filtered_blobs,
+        &filtered_other,
+        &mut obj_cache,
+    )
+    .await
+    .map_err(CompanionError::GitGateway)?;
+    let pack_bytes =
+        build_packfile_v2_from_entries(&pack_entries).map_err(CompanionError::GitGateway)?;
+    let stored = GitGateway::store_and_index_pack_with_bases(
         store,
         pack_store,
         repo_id,
         &pack_bytes,
         PackTtlCohort::Ephemeral1h,
         false,
+        &mut obj_cache,
     )
     .await
     .map_err(CompanionError::GitGateway)?;

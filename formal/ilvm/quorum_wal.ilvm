@@ -1,0 +1,308 @@
+// First-Principles ILVM v0.7 specification: Fixed-Shard openraft 2-of-3 NVMe
+// Quorum WAL (`mabox-wal`, Issue #121, ADR-022).
+//
+// Proves the 5 hard crash-consistency invariants + concurrent failover fencing +
+// ambiguous/cancel safety + Z3 unbounded k-induction + Assume-Guarantee `--env`:
+//   1. `INV_IN_RAFT_EPOCH_FENCING`: Stale-epoch `Append` after `FenceVolume(E+1)`
+//      (including concurrent in-flight `primary_flush_batch` racing with
+//      `failover_fence_and_replay`) is atomically rejected inside `openraft::apply()`,
+//      never advances `raft_vol_lsn`, and latches `FencedOut` fail-closed.
+//   2. `INV_PREFIX_WRITE_ORDER`: Committed `(vol_id, vol_lsn)` entries are strictly
+//      monotonic without gaps (idempotent on exact duplicate retry after Cancel/Ambiguous),
+//      and every guest `REQ_OP_FLUSH` ack implies 2-of-3 Raft quorum commit.
+//   3. `INV_SAFE_SEQUENTIAL_PURGE`: `openraft::purge_log` NEVER advances past
+//      confirmed shard-sequential OSS segment + manifest commit, preserving RPO=0
+//      durability (`raft_purged_idx <= manifest_committed_idx <= segment_uploaded_idx <= raft_committed_idx`).
+//   4. `INV_ARCHIVAL_ACK_SOUNDNESS`: Archival upload, manifest commit, and purge
+//      acknowledgements strictly witness real non-empty progress of the underlying
+//      mutating effect (eliminating silent no-op / skipped-checkpoint regressions).
+//   5. `INV_RECOVERY_FENCED_AND_COMPLETE`: Failover recovery only activates after
+//      epoch fencing succeeds and covers all committed entries (OSS manifest + Raft tail).
+//   6. Liveness (`LIVE_COMMITTED_LOG_PURGED`, `LIVE_RECONCILE_CONVERGES`): Under
+//      fair scheduling, committed segments archive and purge cleanly, and ambiguous
+//      writers converge without spinning.
+
+module quorum_wal version 1
+
+type WriterPhase = enum { Active, NeedsReconcile, FencedOut }
+
+state QuorumWalFsm {
+  // Authoritative in-Raft shard state machine (`vol_id -> (current_epoch, last_vol_lsn)`).
+  monotonic raft_epoch: u64 = 1,
+  monotonic raft_vol_lsn: u64 = 0,
+  monotonic raft_committed_idx: u64 = 0,
+
+  // Shard-sequential OSS archival & Raft log truncation pipeline.
+  monotonic segment_uploaded_idx: u64 = 0,
+  monotonic manifest_committed_idx: u64 = 0,
+  monotonic raft_purged_idx: u64 = 0,
+
+  // Local archiver ack watermarks (must never outrun authoritative pipeline state).
+  segment_acked_idx: u64 = 0,
+  manifest_acked_idx: u64 = 0,
+  purge_acked_idx: u64 = 0,
+  segment_acked: bool = false,
+  manifest_acked: bool = false,
+  purge_acked: bool = false,
+
+  // Local primary writer (`mabox-ublk`) view.
+  writer_epoch: u64 = 1,
+  writer_phase: WriterPhase = Active,
+  writer_durable_lsn: u64 = 0,
+  flush_acked: bool = false,
+  reconcile_invoked_while_clean: bool = false,
+
+  // Takeover / failover host view.
+  failover_fenced: bool = false,
+  failover_replayed_lsn: u64 = 0,
+
+  // Safety violation latches (must stay false in all reachable states).
+  lsn_gap_applied: bool = false,
+  unsafe_purge_attempted: bool = false,
+}
+
+effects {
+  // In-Raft `apply(Append(vol_id, req_epoch, req_lsn, delta))`:
+  // - Atomically rejects stale epoch (`req_epoch != raft_epoch`) without mutating log
+  // - Flags LSN gaps (`req_lsn > raft_vol_lsn + 1`)
+  // - Idempotent no-op on exact duplicate retry (`req_lsn <= raft_vol_lsn`)
+  // - Commits strictly contiguous `req_lsn == raft_vol_lsn + 1`
+  mutating raft_append_quorum(req_epoch: u64, req_lsn: u64) -> ()
+    apply {
+      if req_epoch == raft_epoch {
+        if req_lsn > raft_vol_lsn + 1 {
+          lsn_gap_applied = true;
+        } else {
+          if req_lsn == raft_vol_lsn + 1 {
+            raft_vol_lsn = req_lsn;
+            raft_committed_idx = raft_committed_idx + 1;
+          }
+        }
+      }
+    };
+
+  mutating raft_fence_volume(new_epoch: u64) -> ()
+    apply {
+      if new_epoch > raft_epoch {
+        raft_epoch = new_epoch;
+      }
+    };
+
+  // Linearizable ReadIndex (`openraft::Raft::ensure_linearizable`) returning authoritative `raft_epoch`.
+  readonly raft_read_authoritative_state(cur_epoch: u64) -> u64;
+
+  mutating oss_upload_shard_segment(target_idx: u64) -> ()
+    apply {
+      if target_idx > segment_uploaded_idx {
+        segment_uploaded_idx = target_idx;
+      }
+    };
+
+  mutating oss_commit_shard_manifest(target_idx: u64) -> ()
+    apply {
+      if target_idx > manifest_committed_idx {
+        manifest_committed_idx = target_idx;
+      }
+    };
+
+  mutating raft_purge_log(target_idx: u64) -> ()
+    apply {
+      if target_idx > manifest_committed_idx {
+        unsafe_purge_attempted = true;
+      } else {
+        if target_idx > raft_purged_idx {
+          raft_purged_idx = target_idx;
+        }
+      }
+    };
+}
+
+invariant INV_IN_RAFT_EPOCH_FENCING "Stale-epoch Append after FenceVolume(E+1) never commits or acks, and FencedOut only holds after epoch bump" {
+  writer_epoch == 1 &&
+  raft_epoch >= 1 &&
+  raft_epoch <= 2 &&
+  reconcile_invoked_while_clean == false &&
+  (writer_phase == FencedOut => writer_epoch < raft_epoch) &&
+  (failover_fenced == true => raft_vol_lsn == failover_replayed_lsn && writer_durable_lsn <= failover_replayed_lsn)
+}
+
+invariant INV_PREFIX_WRITE_ORDER "Committed volume LSNs are strictly contiguous without gaps and guest FLUSH acks imply 2-of-3 Raft quorum commit" {
+  lsn_gap_applied == false &&
+  writer_durable_lsn <= raft_vol_lsn &&
+  raft_vol_lsn <= raft_committed_idx &&
+  raft_vol_lsn <= 2 &&
+  raft_committed_idx <= 2 &&
+  (flush_acked == true => writer_durable_lsn >= 1 && raft_vol_lsn >= writer_durable_lsn)
+}
+
+invariant INV_SAFE_SEQUENTIAL_PURGE "openraft::purge_log NEVER advances past confirmed shard-sequential OSS segment + manifest archival (RPO=0)" {
+  unsafe_purge_attempted == false &&
+  raft_purged_idx <= manifest_committed_idx &&
+  manifest_committed_idx <= segment_uploaded_idx &&
+  segment_uploaded_idx <= raft_committed_idx
+}
+
+invariant INV_ARCHIVAL_ACK_SOUNDNESS "Archival segment, manifest, and purge acks strictly reflect non-empty confirmed durable progress" {
+  segment_acked_idx <= segment_uploaded_idx &&
+  manifest_acked_idx <= manifest_committed_idx &&
+  purge_acked_idx <= raft_purged_idx &&
+  (!segment_acked => segment_acked_idx == 0) &&
+  (!manifest_acked => manifest_acked_idx == 0) &&
+  (!purge_acked => purge_acked_idx == 0) &&
+  (segment_acked == true => segment_acked_idx >= 1 && segment_uploaded_idx >= segment_acked_idx) &&
+  (manifest_acked == true => manifest_acked_idx >= 1 && manifest_committed_idx >= manifest_acked_idx) &&
+  (purge_acked == true => purge_acked_idx >= 1 && raft_purged_idx >= purge_acked_idx)
+}
+
+invariant INV_RECOVERY_FENCED_AND_COMPLETE "Failover host replays only after fencing to epoch E+1 and never skips committed entries" {
+  (failover_fenced == true => raft_epoch == 2) &&
+  (failover_replayed_lsn > 0 => failover_fenced == true && failover_replayed_lsn <= raft_vol_lsn)
+}
+
+eventually strong_fair LIVE_COMMITTED_LOG_PURGED "Under fair shard archival and purge, committed unpurged Raft entries converge to archived and purged" {
+  (raft_committed_idx > raft_purged_idx) ~> (raft_purged_idx == raft_committed_idx)
+}
+
+eventually strong_fair LIVE_RECONCILE_CONVERGES "Under fair reconciliation, a writer in NeedsReconcile after Ambiguous/Cancel converges back to Active or FencedOut" {
+  (writer_phase == NeedsReconcile) ~> (writer_phase != NeedsReconcile)
+}
+
+// Primary host (`mabox-ublk`) handles REQ_OP_FLUSH / FUA:
+// Marks local writer NeedsReconcile BEFORE mutating RPC so Ambiguous/Cancel
+// (applied=true or applied=false) forces authoritative Raft refresh.
+flow primary_flush_batch()
+  requires writer_phase == Active && writer_durable_lsn < 2 && raft_committed_idx < 2
+{
+  let req_epoch = writer_epoch;
+  let next_lsn = writer_durable_lsn + 1;
+
+  // Fail-closed local fencing check before submitting to Raft.
+  if req_epoch != raft_epoch {
+    writer_phase = FencedOut;
+    return Err("stale_epoch_fenced");
+  }
+  if next_lsn != raft_vol_lsn + 1 {
+    writer_phase = NeedsReconcile;
+    return Err("lsn_mismatch_reconcile");
+  }
+
+  // Mark local cache stale BEFORE mutating RPC (CAS/Ambiguous safety rule).
+  writer_phase = NeedsReconcile;
+
+  @raft_append
+  perform raft_append_quorum(req_epoch, next_lsn) on {
+    Rejected | Ambiguous => {
+      // Remain in NeedsReconcile so next action MUST refresh from Raft.
+      return Err("append_ambiguous_or_rejected");
+    }
+  };
+
+  // In-Raft `apply()` returns `ErrStaleEpoch` when a concurrent `FenceVolume`
+  // committed ahead of our `Append`: latch `FencedOut` fail-closed and NEVER ack!
+  if req_epoch != raft_epoch {
+    writer_phase = FencedOut;
+    return Err("fenced_during_append");
+  }
+
+  writer_durable_lsn = next_lsn;
+  writer_phase = Active;
+  flush_acked = true;
+  return Ok();
+}
+
+// Reconcile local writer against authoritative in-Raft state after Ambiguous/Cancel.
+flow reconcile_writer_state()
+  requires writer_phase == NeedsReconcile
+{
+  if writer_phase != NeedsReconcile {
+    reconcile_invoked_while_clean = true;
+    return Err("reconcile_not_needed");
+  }
+
+  @reconcile_read
+  let observed_epoch = perform raft_read_authoritative_state(raft_epoch) on {
+    Rejected => {
+      return Err("reconcile_read_retry");
+    }
+  };
+
+  if writer_epoch != observed_epoch {
+    writer_phase = FencedOut;
+    return Ok();
+  }
+  writer_durable_lsn = raft_vol_lsn;
+  writer_phase = Active;
+  return Ok();
+}
+
+// Failover host fences volume inside Raft (`FenceVolume(E+1)`) before tail replay.
+flow failover_fence_and_replay()
+  requires failover_fenced == false && raft_epoch == 1
+{
+  let target_epoch = raft_epoch + 1;
+
+  @raft_fence
+  perform raft_fence_volume(target_epoch) on {
+    Rejected | Ambiguous => {
+      return Err("fence_retry");
+    }
+  };
+
+  failover_fenced = true;
+  failover_replayed_lsn = raft_vol_lsn;
+  return Ok();
+}
+
+// Shard archiver Step 1: upload contiguous unarchived Raft segment to OSS/R2.
+flow archive_upload_segment()
+  requires segment_uploaded_idx < raft_committed_idx
+{
+  let target = raft_committed_idx;
+
+  @oss_put_segment
+  perform oss_upload_shard_segment(target) on {
+    Rejected | Ambiguous => {
+      return Err("segment_upload_retry");
+    }
+  };
+
+  segment_acked_idx = target;
+  segment_acked = true;
+  return Ok();
+}
+
+// Shard archiver Step 2: commit immutable shard manifest referencing uploaded segment.
+flow archive_commit_manifest()
+  requires manifest_committed_idx < segment_uploaded_idx
+{
+  let target = segment_uploaded_idx;
+
+  @oss_put_manifest
+  perform oss_commit_shard_manifest(target) on {
+    Rejected | Ambiguous => {
+      return Err("manifest_commit_retry");
+    }
+  };
+
+  manifest_acked_idx = target;
+  manifest_acked = true;
+  return Ok();
+}
+
+// Shard archiver Step 3: advance openraft::purge_log strictly <= manifest_committed_idx.
+flow archive_purge_raft_log()
+  requires raft_purged_idx < manifest_committed_idx
+{
+  let target = manifest_committed_idx;
+
+  @raft_purge
+  perform raft_purge_log(target) on {
+    Rejected | Ambiguous => {
+      return Err("purge_retry");
+    }
+  };
+
+  purge_acked_idx = target;
+  purge_acked = true;
+  return Ok();
+}

@@ -12,6 +12,7 @@ pub mod bench;
 pub mod lease;
 pub mod linux_ublk;
 pub mod protocol;
+pub mod quorum_wal;
 pub mod rootfs;
 pub mod server;
 
@@ -30,6 +31,9 @@ pub use linux_ublk::{
 pub use protocol::{
     AcquireResponse, ErrorResponse, GraphSummary, LAZY_MEMORY_PROTOCOL_VERSION, LeaseSummary,
     ProviderRequest, ProviderStatusReport, ReleaseResponse,
+};
+pub use quorum_wal::{
+    QuorumWalCowBlockDevice, QuorumWalDeviceConfig, QuorumWalDeviceStats,
 };
 pub use rootfs::{
     COW_BLOCK_BYTES, CowBlockDevice, DEFAULT_BACKGROUND_IO_MAX_BYTES_PER_SEC,

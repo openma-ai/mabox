@@ -28,6 +28,7 @@ pub struct ApiClient {
     port: u16,
     base_path: String,
     token: Option<String>,
+    extra_headers: Vec<(String, String)>,
     tls: Arc<ClientConfig>,
 }
 
@@ -98,8 +99,32 @@ impl ApiClient {
             port,
             base_path,
             token: token.filter(|value| !value.trim().is_empty()),
+            extra_headers: Vec::new(),
             tls,
         })
+    }
+
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        let k = name.into().trim().to_owned();
+        let v = value.into().trim().to_owned();
+        if !k.is_empty() && !v.is_empty() && !k.contains(['\r', '\n']) && !v.contains(['\r', '\n'])
+        {
+            self.extra_headers.push((k, v));
+        }
+        self
+    }
+
+    pub async fn put_json<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        payload: &B,
+    ) -> Result<T, ApiError> {
+        let encoded = serde_json::to_vec(payload).map_err(|error| ApiError {
+            status: None,
+            message: format!("failed to encode JSON request for PUT {path}: {error}"),
+        })?;
+        self.put_bytes_json(path, "application/json", &encoded)
+            .await
     }
 
     pub async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ApiError> {
@@ -240,6 +265,9 @@ impl ApiClient {
             raw_req.push_str("Authorization: Bearer ");
             raw_req.push_str(token);
             raw_req.push_str("\r\n");
+        }
+        for (k, v) in &self.extra_headers {
+            let _ = write!(raw_req, "{k}: {v}\r\n");
         }
         if body.is_some() {
             let ct = content_type.unwrap_or("application/json");

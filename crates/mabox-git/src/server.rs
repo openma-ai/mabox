@@ -10,12 +10,18 @@
 //! - `POST /v1/mirrors`
 //! - `POST /v1/mirrors/{owner}/{repo}/bake`
 //! - `POST /v1/webhooks/github`
+//! - `GET  /v1/intents` · `POST /v1/intents` · `GET /v1/intents/{id}`
+//! - `POST /v1/intents/{id}/claim` · `POST /v1/intents/{id}/sub-intents`
+//! - `POST /v1/grants` · `GET /v1/grants/{id}` · `POST /v1/grants/{id}/attenuate`
 //! - `GET  /v1/changes`
 //! - `GET  /v1/changes/{id}`
 //! - `POST /v1/issues/{id}/run`
+//! - `POST /v1/changes/{id}/verify` · `POST /v1/changes/{id}/review` (`/feedback`, `/approve`, `/reject`)
 //! - `POST /v1/changes/{id}/deploy`
 //! - `POST /v1/changes/{id}/merge`
 //! - `GET  /v1/changes/{id}/attach`
+//! - `GET  /v1/decisions` · `POST /v1/decisions` · `GET /v1/decisions/{id}` · `POST /v1/decisions/{id}/resolve`
+//! - `GET  /v1/repos/{owner}/{repo}/commit-guard` · `PUT /v1/repos/{owner}/{repo}/commit-guard`
 //! - `GET  /v1/merge-queue`
 //! - `GET  /v1/trajectories`
 //! - `GET  /v1/trajectories/{id}`
@@ -47,10 +53,14 @@ use serde_json::json;
 use tokio::net::TcpListener;
 
 use crate::dataset_export::DatasetExportRequest;
+use crate::domain::{DecisionStatus, ReviewDecision};
 use crate::git_gateway::{GitService, SmartHttpResponse};
 use crate::runner::{
-    BakeMirrorRequest, CompanionError, DeployChangeRequest, ForgeCompanion, MergeChangeRequest,
-    RegisterMirrorRequest, RunIssueRequest,
+    AttenuateGrantRequest, BakeMirrorRequest, ClaimIntentRequest, CompanionError,
+    CreateDecisionRequest, CreateIntentRequest, CreateSubIntentRequest, DeployChangeRequest,
+    ForgeCompanion, IssueGrantRequest, MergeChangeRequest, RegisterMirrorRequest,
+    ResolveDecisionRequest, ReviewChangeRequest, RunIssueRequest, SetCommitGuardRequest,
+    VerifyChangeRequest,
 };
 
 const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -248,6 +258,11 @@ pub async fn handle_request_with_options(
         .get("x-hub-signature-256")
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
+    let grant_header = req
+        .headers()
+        .get("x-mabox-grant")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
 
     if method == Method::OPTIONS {
         return with_cors_headers(
@@ -265,6 +280,7 @@ pub async fn handle_request_with_options(
         query,
         github_event,
         github_sig,
+        grant_header,
         req.into_body(),
         companion,
         options,
@@ -280,6 +296,7 @@ async fn dispatch_request(
     query: String,
     github_event: Option<String>,
     github_sig: Option<String>,
+    grant_header: Option<String>,
     body: Incoming,
     companion: Arc<ForgeCompanion>,
     options: &ServerOptions,
@@ -412,18 +429,220 @@ async fn dispatch_request(
         };
     }
 
-    if method == Method::GET
-        && let Some((owner, repo, sub)) = parse_repo_api_route(&path)
-    {
-        if sub == "refs" {
+    if method == Method::GET && path == "/v1/intents" {
+        let repo_filter = parse_query_param(&query, "repo_id");
+        return match companion.list_intents(repo_filter.as_deref()) {
+            Ok(intents) => json_response(StatusCode::OK, &json!({ "intents": intents })),
+            Err(err) => companion_error_response(&err),
+        };
+    }
+
+    if method == Method::POST && path == "/v1/intents" {
+        let parsed: CreateIntentRequest = match serde_json::from_slice(&body_bytes) {
+            Ok(v) => v,
+            Err(err) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    &format!("invalid intent request JSON: {err}"),
+                );
+            }
+        };
+        return match companion.create_intent(parsed, grant_header.as_deref()) {
+            Ok(intent) => json_response(StatusCode::CREATED, &intent),
+            Err(err) => companion_error_response(&err),
+        };
+    }
+
+    if let Some(rest) = path.strip_prefix("/v1/intents/") {
+        if method == Method::POST
+            && let Some(intent_id) = rest.strip_suffix("/claim")
+            && !intent_id.is_empty()
+        {
+            let parsed: ClaimIntentRequest = match serde_json::from_slice(&body_bytes) {
+                Ok(v) => v,
+                Err(err) => {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        &format!("invalid intent claim JSON: {err}"),
+                    );
+                }
+            };
+            return match companion.claim_intent(
+                &percent_decode(intent_id),
+                &parsed,
+                grant_header.as_deref(),
+            ) {
+                Ok(claim) => json_response(StatusCode::OK, &claim),
+                Err(err) => companion_error_response(&err),
+            };
+        }
+        if method == Method::POST
+            && let Some(intent_id) = rest.strip_suffix("/sub-intents")
+            && !intent_id.is_empty()
+        {
+            let parsed: CreateSubIntentRequest = match serde_json::from_slice(&body_bytes) {
+                Ok(v) => v,
+                Err(err) => {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        &format!("invalid sub-intent request JSON: {err}"),
+                    );
+                }
+            };
+            return match companion.create_sub_intent(
+                &percent_decode(intent_id),
+                parsed,
+                grant_header.as_deref(),
+            ) {
+                Ok(resp) => json_response(StatusCode::CREATED, &resp),
+                Err(err) => companion_error_response(&err),
+            };
+        }
+        if method == Method::GET && !rest.is_empty() && !rest.contains('/') {
+            return match companion.get_intent_detail(&percent_decode(rest)) {
+                Ok(detail) => json_response(StatusCode::OK, &detail),
+                Err(err) => companion_error_response(&err),
+            };
+        }
+    }
+
+    if method == Method::POST && path == "/v1/grants" {
+        let parsed: IssueGrantRequest = match serde_json::from_slice(&body_bytes) {
+            Ok(v) => v,
+            Err(err) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    &format!("invalid grant request JSON: {err}"),
+                );
+            }
+        };
+        return match companion.issue_grant(parsed) {
+            Ok(grant) => json_response(StatusCode::CREATED, &grant),
+            Err(err) => companion_error_response(&err),
+        };
+    }
+
+    if let Some(rest) = path.strip_prefix("/v1/grants/") {
+        if method == Method::POST
+            && let Some(parent_id) = rest.strip_suffix("/attenuate")
+            && !parent_id.is_empty()
+        {
+            let parsed: AttenuateGrantRequest = match serde_json::from_slice(&body_bytes) {
+                Ok(v) => v,
+                Err(err) => {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        &format!("invalid grant attenuate JSON: {err}"),
+                    );
+                }
+            };
+            return match companion.attenuate_grant(&percent_decode(parent_id), parsed) {
+                Ok(grant) => json_response(StatusCode::CREATED, &grant),
+                Err(err) => companion_error_response(&err),
+            };
+        }
+        if method == Method::GET && !rest.is_empty() && !rest.contains('/') {
+            return match companion.get_grant_view(&percent_decode(rest)) {
+                Ok(grant) => json_response(StatusCode::OK, &grant),
+                Err(err) => companion_error_response(&err),
+            };
+        }
+    }
+
+    if method == Method::GET && path == "/v1/decisions" {
+        let repo_filter = parse_query_param(&query, "repo_id");
+        let status_filter = match parse_query_param(&query, "status") {
+            Some(raw) => match DecisionStatus::parse(&raw) {
+                Ok(st) => Some(st),
+                Err(err) => return error_response(StatusCode::BAD_REQUEST, &err.to_string()),
+            },
+            None => None,
+        };
+        return match companion.list_decisions(repo_filter.as_deref(), status_filter) {
+            Ok(decisions) => json_response(StatusCode::OK, &json!({ "decisions": decisions })),
+            Err(err) => companion_error_response(&err),
+        };
+    }
+
+    if method == Method::POST && path == "/v1/decisions" {
+        let parsed: CreateDecisionRequest = match serde_json::from_slice(&body_bytes) {
+            Ok(v) => v,
+            Err(err) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    &format!("invalid decision request JSON: {err}"),
+                );
+            }
+        };
+        return match companion.create_decision(parsed) {
+            Ok(decision) => json_response(StatusCode::CREATED, &decision),
+            Err(err) => companion_error_response(&err),
+        };
+    }
+
+    if let Some(rest) = path.strip_prefix("/v1/decisions/") {
+        if method == Method::POST
+            && let Some(decision_id) = rest.strip_suffix("/resolve")
+            && !decision_id.is_empty()
+        {
+            let parsed: ResolveDecisionRequest = match serde_json::from_slice(&body_bytes) {
+                Ok(v) => v,
+                Err(err) => {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        &format!("invalid decision resolve JSON: {err}"),
+                    );
+                }
+            };
+            return match companion.resolve_decision(
+                &percent_decode(decision_id),
+                parsed,
+                grant_header.as_deref(),
+            ) {
+                Ok(decision) => json_response(StatusCode::OK, &decision),
+                Err(err) => companion_error_response(&err),
+            };
+        }
+        if method == Method::GET && !rest.is_empty() && !rest.contains('/') {
+            return match companion.get_decision(&percent_decode(rest)) {
+                Ok(decision) => json_response(StatusCode::OK, &decision),
+                Err(err) => companion_error_response(&err),
+            };
+        }
+    }
+
+    if let Some((owner, repo, sub)) = parse_repo_api_route(&path) {
+        if method == Method::GET && sub == "refs" {
             return match companion.list_repo_refs(&owner, &repo).await {
                 Ok(resp) => json_response(StatusCode::OK, &resp),
                 Err(err) => companion_error_response(&err),
             };
         }
-        if sub == "wal" {
+        if method == Method::GET && sub == "wal" {
             return match companion.list_repo_wal(&owner, &repo) {
                 Ok(resp) => json_response(StatusCode::OK, &resp),
+                Err(err) => companion_error_response(&err),
+            };
+        }
+        if method == Method::GET && sub == "commit-guard" {
+            return match companion.get_commit_guard(&owner, &repo) {
+                Ok(policy) => json_response(StatusCode::OK, &policy),
+                Err(err) => companion_error_response(&err),
+            };
+        }
+        if method == Method::PUT && sub == "commit-guard" {
+            let parsed: SetCommitGuardRequest = match serde_json::from_slice(&body_bytes) {
+                Ok(v) => v,
+                Err(err) => {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        &format!("invalid commit-guard JSON: {err}"),
+                    );
+                }
+            };
+            return match companion.set_commit_guard(&owner, &repo, parsed, grant_header.as_deref())
+            {
+                Ok(policy) => json_response(StatusCode::OK, &policy),
                 Err(err) => companion_error_response(&err),
             };
         }
@@ -446,13 +665,89 @@ async fn dispatch_request(
         if parsed.issue_id.trim().is_empty() {
             parsed.issue_id = percent_decode(issue_id);
         }
-        return match companion.run_issue_multi_harness(parsed).await {
+        return match companion
+            .run_issue_multi_harness_with_grant(parsed, grant_header.as_deref())
+            .await
+        {
             Ok(resp) => json_response(StatusCode::OK, &resp),
             Err(err) => companion_error_response(&err),
         };
     }
 
     if let Some(rest) = path.strip_prefix("/v1/changes/") {
+        if method == Method::POST
+            && let Some(change_id) = rest.strip_suffix("/verify")
+            && !change_id.is_empty()
+        {
+            let parsed: VerifyChangeRequest = if body_bytes.is_empty() {
+                VerifyChangeRequest::default()
+            } else {
+                match serde_json::from_slice(&body_bytes) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        return error_response(
+                            StatusCode::BAD_REQUEST,
+                            &format!("invalid verify request JSON: {err}"),
+                        );
+                    }
+                }
+            };
+            return match companion
+                .verify_change(&percent_decode(change_id), parsed, grant_header.as_deref())
+                .await
+            {
+                Ok(verdict) => json_response(StatusCode::OK, &verdict),
+                Err(err) => companion_error_response(&err),
+            };
+        }
+
+        if method == Method::POST
+            && let Some((change_id, forced_decision)) = rest
+                .strip_suffix("/review")
+                .map(|id| (id, None))
+                .or_else(|| rest.strip_suffix("/feedback").map(|id| (id, None)))
+                .or_else(|| {
+                    rest.strip_suffix("/approve")
+                        .map(|id| (id, Some(ReviewDecision::Approve)))
+                })
+                .or_else(|| {
+                    rest.strip_suffix("/reject")
+                        .map(|id| (id, Some(ReviewDecision::Reject)))
+                })
+            && !change_id.is_empty()
+        {
+            let mut parsed: ReviewChangeRequest = if body_bytes.is_empty() {
+                ReviewChangeRequest {
+                    reviewer: "human".to_owned(),
+                    decision: forced_decision.unwrap_or(ReviewDecision::Comment),
+                    comment: String::new(),
+                    takeover_acp_diff: None,
+                    grant_id: None,
+                }
+            } else {
+                match serde_json::from_slice(&body_bytes) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        return error_response(
+                            StatusCode::BAD_REQUEST,
+                            &format!("invalid review request JSON: {err}"),
+                        );
+                    }
+                }
+            };
+            if let Some(dec) = forced_decision {
+                parsed.decision = dec;
+            }
+            return match companion.review_change(
+                &percent_decode(change_id),
+                parsed,
+                grant_header.as_deref(),
+            ) {
+                Ok(review) => json_response(StatusCode::OK, &review),
+                Err(err) => companion_error_response(&err),
+            };
+        }
+
         if method == Method::POST
             && let Some(change_id) = rest.strip_suffix("/deploy")
             && !change_id.is_empty()
@@ -477,7 +772,11 @@ async fn dispatch_request(
                 }
             };
             return match companion
-                .deploy_change(&percent_decode(change_id), parsed)
+                .deploy_change_with_grant(
+                    &percent_decode(change_id),
+                    parsed,
+                    grant_header.as_deref(),
+                )
                 .await
             {
                 Ok(resp) => json_response(StatusCode::OK, &resp),
@@ -503,7 +802,11 @@ async fn dispatch_request(
                 }
             };
             return match companion
-                .merge_change(&percent_decode(change_id), parsed)
+                .merge_change_with_grant(
+                    &percent_decode(change_id),
+                    parsed,
+                    grant_header.as_deref(),
+                )
                 .await
             {
                 Ok(resp) => json_response(StatusCode::OK, &resp),
@@ -784,7 +1087,7 @@ fn with_cors_headers(mut resp: Response<Full<Bytes>>) -> Response<Full<Bytes>> {
     headers.insert(
         HeaderName::from_static("access-control-allow-headers"),
         HeaderValue::from_static(
-            "Content-Type, Authorization, X-GitHub-Event, X-Hub-Signature-256",
+            "Content-Type, Authorization, X-Mabox-Grant, X-GitHub-Event, X-Hub-Signature-256",
         ),
     );
     resp
@@ -866,6 +1169,18 @@ fn error_response(status: StatusCode, message: &str) -> Response<Full<Bytes>> {
 fn companion_error_response(err: &CompanionError) -> Response<Full<Bytes>> {
     let status =
         StatusCode::from_u16(err.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    if let CompanionError::NeedsDecision(decision) = err {
+        return json_response(
+            status,
+            &json!({
+                "error": err.to_string(),
+                "code": "needs_decision",
+                "decision_id": decision.decision_id,
+                "guard_id": decision.guard_id,
+                "decision": decision,
+            }),
+        );
+    }
     error_response(status, &err.to_string())
 }
 

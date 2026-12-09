@@ -41,9 +41,11 @@ pub use distill::{
     validate_output_manifest,
 };
 pub use domain::{
-    Attempt, AttemptStatus, CapabilityLevel, ChangeBinding, ChangeRecord, ChangeStatus,
-    ConflictState, DomainError, ExecutionAttestation, GitHubMirror, GitRefRecord, GitWalEntry,
-    Grant, Intent, MirrorSyncMode, Principal, StagedEffect, TrajectoryRecord, deterministic_uuid,
+    Attempt, AttemptStatus, CapabilityLevel, ChangeBinding, ChangeRecord, ChangeReview,
+    ChangeStatus, CommitGuardAction, CommitGuardPolicy, CommitGuardViolation, ConflictState,
+    DecisionRecord, DecisionStatus, DomainError, ExecutionAttestation, GitHubMirror, GitRefRecord,
+    GitWalEntry, Grant, Intent, IntentClaim, MirrorSyncMode, Principal, ReviewDecision,
+    StagedEffect, TrajectoryRecord, VerificationVerdict, deterministic_uuid, evaluate_commit_guard,
     parse_repo_slug, sha256_hex,
 };
 pub use git_gateway::{
@@ -84,12 +86,15 @@ pub use pack_store::{
     PackStoreError, StoredPackMeta, canonical_pack_key, extract_pack_sha256, validate_cas_key,
 };
 pub use runner::{
-    AttachTarget, BakeMirrorRequest, BakeMirrorResponse, ChangeDetail, ChangeListItem,
-    CompanionError, DeployChangeRequest, DeployChangeResponse, ForgeCompanion, MergeChangeRequest,
+    AttachTarget, AttenuateGrantRequest, BakeMirrorRequest, BakeMirrorResponse, ChangeDetail,
+    ChangeListItem, ClaimIntentRequest, CompanionError, CreateDecisionRequest, CreateIntentRequest,
+    CreateSubIntentRequest, CreateSubIntentResponse, DeployChangeRequest, DeployChangeResponse,
+    ForgeCompanion, GrantView, IntentDetail, IntentView, IssueGrantRequest, MergeChangeRequest,
     MergeChangeResponse, MergeQueueSnapshot, MirrorView, RegisterMirrorRequest,
     RegisterMirrorResponse, RepoMergeQueueView, RepoRefView, RepoRefsResponse, RepoWalResponse,
-    RunIssueRequest, RunIssueResponse, SpeculativeChainView, TrajectoryDetail, TrajectorySummary,
-    WebhookOutcome,
+    ResolveDecisionRequest, ReviewChangeRequest, RunIssueRequest, RunIssueResponse,
+    SetCommitGuardRequest, SpeculativeChainView, TrajectoryDetail, TrajectorySummary,
+    VerifyChangeRequest, WebhookOutcome,
 };
 pub use server::{ServerOptions, detect_local_ui_dir};
 pub use store::{POSTGRES_SCHEMA_SQL, RefCasOp, RepoPolicy, SqliteForgeStore, StoreError};

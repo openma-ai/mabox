@@ -23,9 +23,12 @@ use crate::distill::{
     translate_authoritative_manifest,
 };
 use crate::domain::{
-    Attempt, AttemptStatus, CapabilityLevel, ChangeBinding, ChangeRecord, ChangeStatus,
-    ConflictState, DomainError, ExecutionAttestation, GitHubMirror, GitWalEntry, Grant, Intent,
-    MirrorSyncMode, Principal, StagedEffect, TrajectoryRecord, deterministic_uuid, parse_repo_slug,
+    Attempt, AttemptStatus, CapabilityLevel, ChangeBinding, ChangeRecord, ChangeReview,
+    ChangeStatus, CommitGuardAction, CommitGuardPolicy, CommitGuardViolation, ConflictState,
+    DecisionRecord, DecisionStatus, DomainError, ExecutionAttestation, GitHubMirror, GitWalEntry,
+    Grant, Intent, IntentClaim, MirrorSyncMode, Principal, ReviewDecision, StagedEffect,
+    TrajectoryRecord, VerificationVerdict, deterministic_uuid, evaluate_commit_guard,
+    parse_repo_slug,
 };
 use crate::git_gateway::{
     AdvertisedRef, GitGateway, GitGatewayError, GitObject, GitService, ReceivePackOutcome,
@@ -60,6 +63,8 @@ use crate::trajectory::{
 };
 
 const DEFAULT_GRANT_TTL_MS: u64 = 3_600_000; // 1 hour (ZSP)
+const MAX_GRANT_TTL_MS: u64 = 86_400_000; // 24 hours hard ZSP ceiling
+const DEFAULT_INTENT_CLAIM_TTL_MS: u64 = 600_000; // 10 minutes lease
 const DEFAULT_PREVIEW_PORT: u16 = 3000;
 
 /// Orchestrator error.
@@ -78,6 +83,8 @@ pub enum CompanionError {
     DatasetExport(DatasetExportError),
     NotFound(String),
     BadRequest(String),
+    Conflict(String),
+    NeedsDecision(Box<DecisionRecord>),
 }
 
 impl CompanionError {
@@ -85,6 +92,13 @@ impl CompanionError {
     #[must_use]
     pub const fn status_code(&self) -> u16 {
         match self {
+            Self::Domain(DomainError::GrantExpired | DomainError::GrantEscalation(_))
+            | Self::GitGateway(GitGatewayError::ReadOnlyRef(_))
+            | Self::Trajectory(TrajectoryError::TrainingOptOut(_))
+            | Self::DatasetExport(
+                DatasetExportError::CrossTenantViolation { .. }
+                | DatasetExportError::SecretLeakDetected { .. },
+            ) => 403,
             Self::Domain(_)
             | Self::BadRequest(_)
             | Self::Distill(_)
@@ -98,19 +112,13 @@ impl CompanionError {
                 | GitGatewayError::InvalidPack(_)
                 | GitGatewayError::MissingObject(_),
             ) => 400,
-            Self::GitGateway(GitGatewayError::ReadOnlyRef(_))
-            | Self::Trajectory(TrajectoryError::TrainingOptOut(_))
-            | Self::DatasetExport(
-                DatasetExportError::CrossTenantViolation { .. }
-                | DatasetExportError::SecretLeakDetected { .. },
-            ) => 403,
             Self::MergeQueue(
                 MergeQueueError::ChangeNotFound(_)
                 | MergeQueueError::ParentNotFound(_)
                 | MergeQueueError::SpeculationNotFound(_),
             )
             | Self::NotFound(_) => 404,
-            Self::MergeQueue(_) => 409,
+            Self::MergeQueue(_) | Self::Conflict(_) | Self::NeedsDecision(_) => 409,
             Self::GitHub(e) => match e.status {
                 Some(code) => code,
                 None => 502,
@@ -146,6 +154,12 @@ impl fmt::Display for CompanionError {
             Self::DatasetExport(e) => write!(f, "{e}"),
             Self::NotFound(msg) => write!(f, "not found: {msg}"),
             Self::BadRequest(msg) => write!(f, "bad request: {msg}"),
+            Self::Conflict(msg) => write!(f, "conflict: {msg}"),
+            Self::NeedsDecision(dec) => write!(
+                f,
+                "commit guard / NeedsDecision {} blocked action: {}",
+                dec.decision_id, dec.reason
+            ),
         }
     }
 }
@@ -435,6 +449,222 @@ pub struct ChangeDetail {
     pub trajectory: Option<TrajectoryRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_note: Option<MaboxGitNotePayload>,
+    #[serde(default)]
+    pub verifications: Vec<VerificationVerdict>,
+    #[serde(default)]
+    pub reviews: Vec<ChangeReview>,
+    #[serde(default)]
+    pub decisions: Vec<DecisionRecord>,
+}
+
+/// Request to create a first-class [`Intent`] (`POST /v1/intents`, GitHub-free).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CreateIntentRequest {
+    pub repo_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_ref: Option<String>,
+    #[serde(default)]
+    pub verifiers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repro_checkpoint_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_max_attempts: Option<u32>,
+}
+
+/// Enriched Intent summary returned by `GET /v1/intents`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct IntentView {
+    #[serde(flatten)]
+    pub intent: Intent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_claim: Option<IntentClaim>,
+    pub attempt_count: usize,
+}
+
+/// Detailed Intent inspection returned by `GET /v1/intents/{id}`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct IntentDetail {
+    pub intent: Intent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_claim: Option<IntentClaim>,
+    #[serde(default)]
+    pub sub_intents: Vec<Intent>,
+    #[serde(default)]
+    pub attempts: Vec<Attempt>,
+    #[serde(default)]
+    pub decisions: Vec<DecisionRecord>,
+}
+
+/// Request to claim an [`Intent`] with a bounded lease (`POST /v1/intents/{id}/claim`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ClaimIntentRequest {
+    pub claimant: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_ttl_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<String>,
+}
+
+/// Request to delegate a child sub-intent carrying an attenuated child [`Grant`]
+/// (`POST /v1/intents/{id}/sub-intents`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CreateSubIntentRequest {
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub verifiers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repro_checkpoint_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_max_attempts: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_grant_id: Option<String>,
+    pub child_principal: Principal,
+    pub child_ceiling: CapabilityLevel,
+    pub child_capabilities: BTreeMap<String, CapabilityLevel>,
+    pub child_ttl_ms: u64,
+}
+
+/// Response from `POST /v1/intents/{id}/sub-intents`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CreateSubIntentResponse {
+    pub sub_intent: Intent,
+    pub child_grant: GrantView,
+}
+
+/// Request to issue a root Human [`Grant`] (`POST /v1/grants`, ZSP).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct IssueGrantRequest {
+    pub principal: Principal,
+    pub ceiling: CapabilityLevel,
+    pub capabilities: BTreeMap<String, CapabilityLevel>,
+    pub ttl_ms: u64,
+}
+
+/// Request to attenuate an existing [`Grant`] (`POST /v1/grants/{id}/attenuate`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AttenuateGrantRequest {
+    pub principal: Principal,
+    pub ceiling: CapabilityLevel,
+    pub capabilities: BTreeMap<String, CapabilityLevel>,
+    pub ttl_ms: u64,
+}
+
+/// Live view of a [`Grant`] including remaining TTL & effective capabilities.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GrantView {
+    #[serde(flatten)]
+    pub grant: Grant,
+    pub active: bool,
+    pub expires_at_ms: u64,
+    pub remaining_ttl_ms: u64,
+    pub effective_capabilities: BTreeMap<String, CapabilityLevel>,
+}
+
+impl GrantView {
+    /// Projects a [`Grant`] into an API view evaluated at `now_ms`.
+    #[must_use]
+    pub fn at(grant: Grant, now_ms: u64) -> Self {
+        let active = grant.is_active_at(now_ms);
+        let expires_at_ms = grant.expires_at_ms();
+        let remaining_ttl_ms = grant.remaining_ttl_ms(now_ms);
+        let effective_capabilities = grant.effective_capabilities(now_ms);
+        Self {
+            grant,
+            active,
+            expires_at_ms,
+            remaining_ttl_ms,
+            effective_capabilities,
+        }
+    }
+}
+
+/// Request to run an independent cross-verification (`POST /v1/changes/{id}/verify`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct VerifyChangeRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verifier_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_cmd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_git_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<String>,
+}
+
+/// Request to record a review / feedback / approval / rejection (`POST /v1/changes/{id}/review`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ReviewChangeRequest {
+    #[serde(default = "default_reviewer")]
+    pub reviewer: String,
+    #[serde(default = "default_review_decision")]
+    pub decision: ReviewDecision,
+    #[serde(default)]
+    pub comment: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takeover_acp_diff: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<String>,
+}
+
+fn default_reviewer() -> String {
+    "human".to_owned()
+}
+
+const fn default_review_decision() -> ReviewDecision {
+    ReviewDecision::Comment
+}
+
+/// Request to escalate an explicit `NeedsDecision` gate (`POST /v1/decisions`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CreateDecisionRequest {
+    pub repo_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_id: Option<String>,
+    pub reason: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repro_checkpoint_id: Option<String>,
+}
+
+/// Request to resolve a `NeedsDecision` gate (`POST /v1/decisions/{id}/resolve`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ResolveDecisionRequest {
+    pub selected_option: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<String>,
+}
+
+/// Request to configure a repository's declarative `CommitGuard` policy
+/// (`PUT /v1/repos/{owner}/{repo}/commit-guard`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct SetCommitGuardRequest {
+    #[serde(default)]
+    pub require_verified_attestation: bool,
+    #[serde(default)]
+    pub require_cross_verify: bool,
+    #[serde(default)]
+    pub require_human_approval: bool,
+    #[serde(default)]
+    pub protected_paths: Vec<String>,
+    #[serde(default)]
+    pub require_prod_deploy_quorum: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<String>,
 }
 
 /// Request payload for `POST /v1/changes/{id}/merge` (Speculative `CoW` Merge Queue).
@@ -472,6 +702,7 @@ pub struct ForgeCompanion {
     edge_base_domain: String,
     public_git_base_url: Option<String>,
     webhook_secret: Option<String>,
+    require_grants: bool,
 }
 
 impl ForgeCompanion {
@@ -498,7 +729,15 @@ impl ForgeCompanion {
             edge_base_domain: edge_base_domain.into(),
             public_git_base_url: None,
             webhook_secret: webhook_secret.filter(|s| !s.trim().is_empty()),
+            require_grants: false,
         }
+    }
+
+    /// Requires a valid scoped [`Grant`] (`X-Mabox-Grant`) on all mutating agent endpoints.
+    #[must_use]
+    pub const fn with_require_grants(mut self, require: bool) -> Self {
+        self.require_grants = require;
+        self
     }
 
     /// Configures the self-hosted Smart HTTP base URL (e.g. `http://127.0.0.1:8090`)
@@ -1327,6 +1566,27 @@ impl ForgeCompanion {
         &self,
         req: RunIssueRequest,
     ) -> Result<RunIssueResponse, CompanionError> {
+        self.run_issue_multi_harness_with_grant(req, None).await
+    }
+
+    /// Runs multi-harness issue fan-out while enforcing an optional scoped [`Grant`].
+    ///
+    /// # Errors
+    ///
+    /// Fails closed with `403` if a provided/required grant is expired or lacks
+    /// `sandbox.exec` / `repo.patch` at `StageWrite`.
+    #[allow(clippy::too_many_lines)]
+    pub async fn run_issue_multi_harness_with_grant(
+        &self,
+        req: RunIssueRequest,
+        grant_id: Option<&str>,
+    ) -> Result<RunIssueResponse, CompanionError> {
+        let caller_grant =
+            self.enforce_grant(grant_id, "sandbox.exec", CapabilityLevel::StageWrite, false)?;
+        if let Some(ref g) = caller_grant {
+            g.require_capability("repo.patch", CapabilityLevel::StageWrite, current_unix_ms())
+                .map_err(CompanionError::Domain)?;
+        }
         if req.harnesses.is_empty() {
             return Err(CompanionError::BadRequest(
                 "at least one harness must be specified in --harnesses".to_owned(),
@@ -1409,6 +1669,7 @@ impl ForgeCompanion {
         let intent = Intent {
             intent_id: intent_id.clone(),
             repo_id: mirror.repo_id.clone(),
+            parent_intent_id: None,
             external_ref: req.issue_id.clone(),
             title,
             description: description.clone(),
@@ -1912,6 +2173,29 @@ impl ForgeCompanion {
         change_ref: &str,
         req: DeployChangeRequest,
     ) -> Result<DeployChangeResponse, CompanionError> {
+        self.deploy_change_with_grant(change_ref, req, None).await
+    }
+
+    /// Promotes a verified change while enforcing an optional scoped [`Grant`]
+    /// and declarative `CommitGuard` / `NeedsDecision` gates.
+    ///
+    /// # Errors
+    ///
+    /// Returns `403` on expired/insufficient grant or `409 NeedsDecision` when a
+    /// `CommitGuard` or open decision blocks autonomous deployment.
+    #[allow(clippy::too_many_lines)]
+    pub async fn deploy_change_with_grant(
+        &self,
+        change_ref: &str,
+        req: DeployChangeRequest,
+        grant_id: Option<&str>,
+    ) -> Result<DeployChangeResponse, CompanionError> {
+        let req_level = if req.prod {
+            CapabilityLevel::DirectWrite
+        } else {
+            CapabilityLevel::StageWrite
+        };
+        let _ = self.enforce_grant(grant_id, "service.deploy", req_level, false)?;
         let change = self.resolve_change(change_ref)?;
         if change.conflict_state == ConflictState::Conflicted {
             return Err(CompanionError::Domain(DomainError::ConflictedChange(
@@ -1928,6 +2212,11 @@ impl ForgeCompanion {
                     change.change_id
                 ))
             })?;
+        self.check_commit_guard(
+            CommitGuardAction::Deploy { prod: req.prod },
+            &change,
+            Some(&binding),
+        )?;
         let sandbox_id = binding.sandbox_id.clone().ok_or_else(|| {
             CompanionError::BadRequest(format!(
                 "change {} has no live sandbox bound for promotion",
@@ -2127,6 +2416,24 @@ impl ForgeCompanion {
             (Some(b), Some(t)) => Some(build_git_note(&change.change_id, b, t)),
             _ => None,
         };
+        let verifications = self
+            .store
+            .list_verifications_for_change(&change.change_id)
+            .map_err(CompanionError::Store)?;
+        let reviews = self
+            .store
+            .list_reviews_for_change(&change.change_id)
+            .map_err(CompanionError::Store)?;
+        let decisions: Vec<DecisionRecord> = self
+            .store
+            .list_decisions(Some(&change.repo_id), None)
+            .map_err(CompanionError::Store)?
+            .into_iter()
+            .filter(|d| {
+                d.change_id.as_deref() == Some(change.change_id.as_str())
+                    || (change.intent_id.is_some() && d.intent_id == change.intent_id)
+            })
+            .collect();
         Ok(ChangeDetail {
             change,
             binding,
@@ -2137,6 +2444,9 @@ impl ForgeCompanion {
             patch_diff,
             trajectory,
             git_note,
+            verifications,
+            reviews,
+            decisions,
         })
     }
 
@@ -2659,14 +2969,39 @@ impl ForgeCompanion {
         change_ref: &str,
         req: MergeChangeRequest,
     ) -> Result<MergeChangeResponse, CompanionError> {
+        self.merge_change_with_grant(change_ref, req, None).await
+    }
+
+    /// Drives a change through the Speculative `CoW` Merge Queue while enforcing
+    /// an optional scoped [`Grant`] (`repo.main: DirectWrite`) and declarative
+    /// `CommitGuard` / `NeedsDecision` gates.
+    ///
+    /// # Errors
+    ///
+    /// Returns `403` on expired/insufficient grant, `409 NeedsDecision` when a
+    /// `CommitGuard` or open decision blocks autonomous merge, or `409`/`400`/`502`
+    /// on conflict/verification/API failure.
+    #[allow(clippy::too_many_lines)]
+    pub async fn merge_change_with_grant(
+        &self,
+        change_ref: &str,
+        req: MergeChangeRequest,
+        grant_id: Option<&str>,
+    ) -> Result<MergeChangeResponse, CompanionError> {
         const MAX_CAS_RETRIES: u32 = 3;
 
+        let _ = self.enforce_grant(grant_id, "repo.main", CapabilityLevel::DirectWrite, false)?;
         let change = self.resolve_change(change_ref)?;
         if change.conflict_state != ConflictState::Clean {
             return Err(CompanionError::MergeQueue(
                 MergeQueueError::ConflictedChange(change.change_id),
             ));
         }
+        let latest_binding = self
+            .store
+            .get_latest_binding(&change.change_id)
+            .map_err(CompanionError::Store)?;
+        self.check_commit_guard(CommitGuardAction::Merge, &change, latest_binding.as_ref())?;
 
         let mirror = self
             .store
@@ -3227,6 +3562,1032 @@ impl ForgeCompanion {
             .get_mut(repo_id)
             .ok_or_else(|| CompanionError::NotFound(format!("merge queue for {repo_id}")))?;
         Ok(fsm.on_cas_conflict(actual_main_oid, actual_main_version, None))
+    }
+
+    // ========================================================================
+    // RFC-0004 Headless Agent-First Protocol Surface
+    // (`Intent`, `Grant`, Cross-`Verify`, `Review`, `NeedsDecision`, `CommitGuard`)
+    // ========================================================================
+
+    /// Enforces a scoped [`Grant`] when `grant_id` is supplied or `require_grants` is enabled.
+    fn enforce_grant(
+        &self,
+        grant_id: Option<&str>,
+        scope: &str,
+        required: CapabilityLevel,
+        require_human: bool,
+    ) -> Result<Option<Grant>, CompanionError> {
+        let trimmed = grant_id.map(str::trim).filter(|s| !s.is_empty());
+        let Some(gid) = trimmed else {
+            if self.require_grants {
+                return Err(CompanionError::Domain(DomainError::GrantEscalation(
+                    format!("missing required X-Mabox-Grant token for scope {scope:?}"),
+                )));
+            }
+            return Ok(None);
+        };
+        let grant = self
+            .store
+            .get_grant(gid)
+            .map_err(CompanionError::Store)?
+            .ok_or_else(|| {
+                CompanionError::Domain(DomainError::GrantEscalation(format!(
+                    "unknown grant {gid:?}"
+                )))
+            })?;
+        let now_ms = current_unix_ms();
+        if require_human {
+            let _ = grant
+                .require_human_capability(scope, required, now_ms)
+                .map_err(CompanionError::Domain)?;
+        } else {
+            grant
+                .require_capability(scope, required, now_ms)
+                .map_err(CompanionError::Domain)?;
+        }
+        Ok(Some(grant))
+    }
+
+    /// Unconditionally enforces an active [`Principal::Human`] [`Grant`] (fail-closed).
+    fn enforce_required_human_grant(
+        &self,
+        grant_id: Option<&str>,
+        scope: &str,
+        required: CapabilityLevel,
+    ) -> Result<(Grant, String), CompanionError> {
+        let gid = grant_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CompanionError::Domain(DomainError::GrantEscalation(format!(
+                    "scope {scope:?} requires an explicit authorized Human grant (`X-Mabox-Grant` or `grant_id`)"
+                )))
+            })?;
+        let grant = self
+            .store
+            .get_grant(gid)
+            .map_err(CompanionError::Store)?
+            .ok_or_else(|| {
+                CompanionError::Domain(DomainError::GrantEscalation(format!(
+                    "unknown grant {gid:?}"
+                )))
+            })?;
+        let subject = grant
+            .require_human_capability(scope, required, current_unix_ms())
+            .map_err(CompanionError::Domain)?
+            .to_owned();
+        Ok((grant, subject))
+    }
+
+    /// Evaluates declarative `CommitGuard` rules + open `NeedsDecision` records for
+    /// `change`, persisting an open `DecisionRecord` idempotently when triggered.
+    fn check_commit_guard(
+        &self,
+        action: CommitGuardAction,
+        change: &ChangeRecord,
+        binding: Option<&ChangeBinding>,
+    ) -> Result<(), CompanionError> {
+        let policy = self
+            .store
+            .get_commit_guard(&change.repo_id)
+            .map_err(CompanionError::Store)?;
+        let verifications = self
+            .store
+            .list_verifications_for_change(&change.change_id)
+            .map_err(CompanionError::Store)?;
+        let reviews = self
+            .store
+            .list_reviews_for_change(&change.change_id)
+            .map_err(CompanionError::Store)?;
+        let decisions = self
+            .store
+            .list_decisions(Some(&change.repo_id), None)
+            .map_err(CompanionError::Store)?;
+
+        match evaluate_commit_guard(
+            action,
+            policy.as_ref(),
+            change,
+            binding,
+            &verifications,
+            &reviews,
+            &decisions,
+        ) {
+            Ok(()) => Ok(()),
+            Err(CommitGuardViolation::ExistingOpenDecision(open)) => {
+                Err(CompanionError::NeedsDecision(open))
+            }
+            Err(CommitGuardViolation::GuardTriggered { guard_id, reason }) => {
+                let now_ms = current_unix_ms();
+                let decision_id = deterministic_uuid(
+                    "mabox-git-decision",
+                    &format!("{}:{}:{guard_id}", change.repo_id, change.change_id),
+                );
+                let decision = DecisionRecord {
+                    decision_id,
+                    repo_id: change.repo_id.clone(),
+                    change_id: Some(change.change_id.clone()),
+                    intent_id: change.intent_id.clone(),
+                    guard_id: Some(guard_id),
+                    reason,
+                    options: vec!["approve".to_owned(), "reject".to_owned()],
+                    repro_checkpoint_id: binding.and_then(|b| b.verified_checkpoint_id.clone()),
+                    status: DecisionStatus::Open,
+                    selected_option: None,
+                    resolved_by: None,
+                    resolution_note: None,
+                    created_at_ms: now_ms,
+                    resolved_at_ms: None,
+                };
+                self.store
+                    .upsert_decision(&decision)
+                    .map_err(CompanionError::Store)?;
+                Err(CompanionError::NeedsDecision(Box::new(decision)))
+            }
+        }
+    }
+
+    /// Issues a root Human [`Grant`] with bounded ZSP TTL (`POST /v1/grants`).
+    ///
+    /// # Errors
+    ///
+    /// Fails closed if `principal` is not Human, `ttl_ms == 0` or exceeds 24h,
+    /// or `capabilities` is empty.
+    pub fn issue_grant(&self, req: IssueGrantRequest) -> Result<GrantView, CompanionError> {
+        if !matches!(req.principal, Principal::Human { .. }) {
+            return Err(CompanionError::Domain(DomainError::GrantEscalation(
+                "root grants must belong to a Human principal; derive Agent grants via /v1/grants/{id}/attenuate".to_owned(),
+            )));
+        }
+        if req.ttl_ms == 0 || req.ttl_ms > MAX_GRANT_TTL_MS {
+            return Err(CompanionError::BadRequest(format!(
+                "grant ttl_ms must be in 1..={MAX_GRANT_TTL_MS}, got {}",
+                req.ttl_ms
+            )));
+        }
+        if req.capabilities.is_empty() {
+            return Err(CompanionError::BadRequest(
+                "grant capabilities must not be empty".to_owned(),
+            ));
+        }
+        let now_ms = current_unix_ms();
+        let seed = format!(
+            "root:{:?}:{now_ms}:{}",
+            req.principal,
+            serde_json::to_string(&req.capabilities).unwrap_or_default()
+        );
+        let grant = Grant {
+            grant_id: deterministic_uuid("mabox-git-grant", &seed),
+            principal: req.principal,
+            ceiling: req.ceiling,
+            capabilities: req.capabilities,
+            issued_at_ms: now_ms,
+            ttl_ms: req.ttl_ms,
+        };
+        self.store
+            .upsert_grant(&grant)
+            .map_err(CompanionError::Store)?;
+        Ok(GrantView::at(grant, now_ms))
+    }
+
+    /// Inspects a persisted [`Grant`] with remaining TTL and effective capabilities
+    /// (`GET /v1/grants/{id}`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompanionError::NotFound`] if the grant does not exist.
+    pub fn get_grant_view(&self, grant_id: &str) -> Result<GrantView, CompanionError> {
+        let grant = self
+            .store
+            .get_grant(grant_id)
+            .map_err(CompanionError::Store)?
+            .ok_or_else(|| CompanionError::NotFound(format!("grant {grant_id:?} not found")))?;
+        Ok(GrantView::at(grant, current_unix_ms()))
+    }
+
+    /// Derives a monotonically attenuated child [`Grant`] (`Child_Grant ⊆ Parent_Grant`,
+    /// `POST /v1/grants/{id}/attenuate`), rejecting scope, ceiling, or TTL escalation
+    /// and expired parents fail-closed with `403`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `404` if parent is missing or `403` on expiry/escalation.
+    pub fn attenuate_grant(
+        &self,
+        parent_grant_id: &str,
+        req: AttenuateGrantRequest,
+    ) -> Result<GrantView, CompanionError> {
+        let parent = self
+            .store
+            .get_grant(parent_grant_id)
+            .map_err(CompanionError::Store)?
+            .ok_or_else(|| {
+                CompanionError::NotFound(format!("parent grant {parent_grant_id:?} not found"))
+            })?;
+        let now_ms = current_unix_ms();
+        let child_id = deterministic_uuid(
+            "mabox-git-grant",
+            &format!("child:{parent_grant_id}:{:?}:{now_ms}", req.principal),
+        );
+        let child = parent
+            .attenuate(
+                child_id,
+                req.principal,
+                req.ceiling,
+                req.capabilities,
+                req.ttl_ms,
+                now_ms,
+            )
+            .map_err(CompanionError::Domain)?;
+        self.store
+            .upsert_grant(&child)
+            .map_err(CompanionError::Store)?;
+        Ok(GrantView::at(child, now_ms))
+    }
+
+    /// Creates a first-class GitHub-free [`Intent`] (`POST /v1/intents`).
+    ///
+    /// # Errors
+    ///
+    /// Returns `404` if `repo_id` is not registered or `400` on invalid fields.
+    pub fn create_intent(
+        &self,
+        req: CreateIntentRequest,
+        grant_id: Option<&str>,
+    ) -> Result<Intent, CompanionError> {
+        let _ = self.enforce_grant(grant_id, "sandbox.exec", CapabilityLevel::Read, false)?;
+        let (owner_slug, repo_slug) =
+            parse_repo_slug(&req.repo_id).map_err(CompanionError::Domain)?;
+        let repo_id = format!("{owner_slug}/{repo_slug}");
+        if self
+            .store
+            .get_mirror(&repo_id)
+            .map_err(CompanionError::Store)?
+            .is_none()
+        {
+            return Err(CompanionError::NotFound(format!(
+                "space/mirror {repo_id:?} not registered"
+            )));
+        }
+        let title = req.title.trim().to_owned();
+        if title.is_empty() {
+            return Err(CompanionError::BadRequest(
+                "intent title must not be empty".to_owned(),
+            ));
+        }
+        let now_ms = current_unix_ms();
+        let external_ref = req
+            .external_ref
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("intent/{now_ms}"));
+        let intent_id = deterministic_uuid(
+            "mabox-git-intent",
+            &format!("{repo_id}:{external_ref}:{title}:{now_ms}"),
+        );
+        let intent = Intent {
+            intent_id,
+            repo_id,
+            parent_intent_id: None,
+            external_ref,
+            title,
+            description: req.description,
+            verifiers: req.verifiers,
+            repro_checkpoint_id: req.repro_checkpoint_id,
+            owner: req
+                .owner
+                .filter(|o| !o.trim().is_empty())
+                .unwrap_or_else(|| "agent".to_owned()),
+            budget_max_attempts: req.budget_max_attempts.unwrap_or(3).max(1),
+            created_at_ms: now_ms,
+        };
+        self.store
+            .upsert_intent(&intent)
+            .map_err(CompanionError::Store)?;
+        Ok(intent)
+    }
+
+    /// Lists intents optionally filtered by `repo_id` (`GET /v1/intents`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompanionError::Store`] on database failure.
+    pub fn list_intents(&self, repo_id: Option<&str>) -> Result<Vec<IntentView>, CompanionError> {
+        let intents = self
+            .store
+            .list_intents(repo_id)
+            .map_err(CompanionError::Store)?;
+        let now_ms = current_unix_ms();
+        let mut out = Vec::with_capacity(intents.len());
+        for intent in intents {
+            let active_claim = self
+                .store
+                .get_intent_claim(&intent.intent_id)
+                .map_err(CompanionError::Store)?
+                .filter(|c| c.is_active_at(now_ms));
+            let attempt_count = self
+                .store
+                .list_attempts_for_intent(&intent.intent_id)
+                .map_err(CompanionError::Store)?
+                .len();
+            out.push(IntentView {
+                intent,
+                active_claim,
+                attempt_count,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Inspects an [`Intent`] along with its active claim, sub-intents, attempts,
+    /// and open/resolved decisions (`GET /v1/intents/{id}`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompanionError::NotFound`] if the intent does not exist.
+    pub fn get_intent_detail(&self, intent_id: &str) -> Result<IntentDetail, CompanionError> {
+        let intent = self
+            .store
+            .get_intent(intent_id)
+            .map_err(CompanionError::Store)?
+            .ok_or_else(|| CompanionError::NotFound(format!("intent {intent_id:?} not found")))?;
+        let now_ms = current_unix_ms();
+        let active_claim = self
+            .store
+            .get_intent_claim(intent_id)
+            .map_err(CompanionError::Store)?
+            .filter(|c| c.is_active_at(now_ms));
+        let sub_intents = self
+            .store
+            .list_sub_intents(intent_id)
+            .map_err(CompanionError::Store)?;
+        let attempts = self
+            .store
+            .list_attempts_for_intent(intent_id)
+            .map_err(CompanionError::Store)?;
+        let decisions = self
+            .store
+            .list_decisions(Some(&intent.repo_id), None)
+            .map_err(CompanionError::Store)?
+            .into_iter()
+            .filter(|d| d.intent_id.as_deref() == Some(intent_id))
+            .collect();
+        Ok(IntentDetail {
+            intent,
+            active_claim,
+            sub_intents,
+            attempts,
+            decisions,
+        })
+    }
+
+    /// Claims an [`Intent`] with a bounded lease (`POST /v1/intents/{id}/claim`).
+    ///
+    /// # Errors
+    ///
+    /// Fails closed with `409 Conflict` if another claimant holds an active lease,
+    /// `403` on expired/insufficient grant, or `404` if intent is missing.
+    pub fn claim_intent(
+        &self,
+        intent_id: &str,
+        req: &ClaimIntentRequest,
+        header_grant_id: Option<&str>,
+    ) -> Result<IntentClaim, CompanionError> {
+        let effective_grant = header_grant_id.or(req.grant_id.as_deref());
+        let _ = self.enforce_grant(
+            effective_grant,
+            "sandbox.exec",
+            CapabilityLevel::StageWrite,
+            false,
+        )?;
+        let _intent = self
+            .store
+            .get_intent(intent_id)
+            .map_err(CompanionError::Store)?
+            .ok_or_else(|| CompanionError::NotFound(format!("intent {intent_id:?} not found")))?;
+        let claimant = req.claimant.trim().to_owned();
+        if claimant.is_empty() {
+            return Err(CompanionError::BadRequest(
+                "claimant must not be empty".to_owned(),
+            ));
+        }
+        let now_ms = current_unix_ms();
+        if let Some(existing) = self
+            .store
+            .get_intent_claim(intent_id)
+            .map_err(CompanionError::Store)?
+            && existing.is_active_at(now_ms)
+            && existing.claimant != claimant
+        {
+            return Err(CompanionError::Conflict(format!(
+                "intent {intent_id} is already claimed by {} until {}",
+                existing.claimant, existing.lease_expires_at_ms
+            )));
+        }
+        let ttl = req
+            .lease_ttl_ms
+            .unwrap_or(DEFAULT_INTENT_CLAIM_TTL_MS)
+            .clamp(1_000, MAX_GRANT_TTL_MS);
+        let claim = IntentClaim {
+            intent_id: intent_id.to_owned(),
+            claimant,
+            grant_id: effective_grant.map(str::to_owned),
+            claimed_at_ms: now_ms,
+            lease_expires_at_ms: now_ms.saturating_add(ttl),
+        };
+        self.store
+            .upsert_intent_claim(&claim)
+            .map_err(CompanionError::Store)?;
+        Ok(claim)
+    }
+
+    /// Delegates a child sub-intent from `parent_intent_id` carrying an attenuated
+    /// child [`Grant`] (`POST /v1/intents/{id}/sub-intents`).
+    ///
+    /// # Errors
+    ///
+    /// Fails closed with `403` if parent grant is missing, expired, lacks
+    /// `intent.delegate`, or child attempts capability/TTL escalation.
+    pub fn create_sub_intent(
+        &self,
+        parent_intent_id: &str,
+        req: CreateSubIntentRequest,
+        header_grant_id: Option<&str>,
+    ) -> Result<CreateSubIntentResponse, CompanionError> {
+        let parent_intent = self
+            .store
+            .get_intent(parent_intent_id)
+            .map_err(CompanionError::Store)?
+            .ok_or_else(|| {
+                CompanionError::NotFound(format!("parent intent {parent_intent_id:?} not found"))
+            })?;
+        let parent_gid = header_grant_id
+            .or(req.parent_grant_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CompanionError::Domain(DomainError::GrantEscalation(
+                    "sub-intent delegation requires an active parent grant (`X-Mabox-Grant` or `parent_grant_id`)".to_owned(),
+                ))
+            })?;
+        let parent_grant = self
+            .store
+            .get_grant(parent_gid)
+            .map_err(CompanionError::Store)?
+            .ok_or_else(|| {
+                CompanionError::Domain(DomainError::GrantEscalation(format!(
+                    "unknown parent grant {parent_gid:?}"
+                )))
+            })?;
+        let now_ms = current_unix_ms();
+        parent_grant
+            .require_capability("intent.delegate", CapabilityLevel::StageWrite, now_ms)
+            .map_err(CompanionError::Domain)?;
+
+        let title = req.title.trim().to_owned();
+        if title.is_empty() {
+            return Err(CompanionError::BadRequest(
+                "sub-intent title must not be empty".to_owned(),
+            ));
+        }
+        let child_grant_id = deterministic_uuid(
+            "mabox-git-grant",
+            &format!("sub:{parent_intent_id}:{parent_gid}:{title}:{now_ms}"),
+        );
+        let child_grant = parent_grant
+            .attenuate(
+                child_grant_id,
+                req.child_principal,
+                req.child_ceiling,
+                req.child_capabilities,
+                req.child_ttl_ms,
+                now_ms,
+            )
+            .map_err(CompanionError::Domain)?;
+        self.store
+            .upsert_grant(&child_grant)
+            .map_err(CompanionError::Store)?;
+
+        let sub_id = deterministic_uuid(
+            "mabox-git-intent",
+            &format!("{parent_intent_id}:sub:{title}:{now_ms}"),
+        );
+        let sub_intent = Intent {
+            intent_id: sub_id,
+            repo_id: parent_intent.repo_id,
+            parent_intent_id: Some(parent_intent.intent_id),
+            external_ref: format!("{}/sub/{now_ms}", parent_intent.external_ref),
+            title,
+            description: req.description,
+            verifiers: if req.verifiers.is_empty() {
+                parent_intent.verifiers
+            } else {
+                req.verifiers
+            },
+            repro_checkpoint_id: req
+                .repro_checkpoint_id
+                .or(parent_intent.repro_checkpoint_id),
+            owner: parent_intent.owner,
+            budget_max_attempts: req
+                .budget_max_attempts
+                .unwrap_or(parent_intent.budget_max_attempts)
+                .max(1),
+            created_at_ms: now_ms,
+        };
+        self.store
+            .upsert_intent(&sub_intent)
+            .map_err(CompanionError::Store)?;
+        Ok(CreateSubIntentResponse {
+            sub_intent,
+            child_grant: GrantView::at(child_grant, now_ms),
+        })
+    }
+
+    /// Runs an independent cross-verification sandbox against a change's commit or
+    /// checkpoint, validates `ExecutionAttestation` against
+    /// `GET /v1/attestations/public-keys`, and records a [`VerificationVerdict`]
+    /// (`POST /v1/changes/{id}/verify`).
+    ///
+    /// # Errors
+    ///
+    /// Fails closed on missing change/mirror, expired/insufficient grant, or API error.
+    #[allow(clippy::too_many_lines)]
+    pub async fn verify_change(
+        &self,
+        change_ref: &str,
+        req: VerifyChangeRequest,
+        header_grant_id: Option<&str>,
+    ) -> Result<VerificationVerdict, CompanionError> {
+        let effective_grant = header_grant_id.or(req.grant_id.as_deref());
+        let _ = self.enforce_grant(
+            effective_grant,
+            "sandbox.exec",
+            CapabilityLevel::StageWrite,
+            false,
+        )?;
+        let change = self.resolve_change(change_ref)?;
+        let mirror = self
+            .store
+            .get_mirror(&change.repo_id)
+            .map_err(CompanionError::Store)?
+            .ok_or_else(|| CompanionError::NotFound(format!("mirror {}", change.repo_id)))?;
+        let binding = self
+            .store
+            .get_latest_binding(&change.change_id)
+            .map_err(CompanionError::Store)?;
+        let base_template_id = binding
+            .as_ref()
+            .map(|b| b.base_template_id.clone())
+            .or_else(|| mirror.current_main_template_id.clone())
+            .ok_or_else(|| {
+                CompanionError::BadRequest(format!(
+                    "change {} has no base template for independent verification",
+                    change.change_id
+                ))
+            })?;
+        let resolved_cfg = self
+            .resolve_mirror_config(&mirror, &change.head_commit_sha)
+            .await
+            .ok();
+        let verify_cmd = req
+            .verify_cmd
+            .filter(|c| !c.trim().is_empty())
+            .or_else(|| resolved_cfg.as_ref().and_then(|c| c.verify.clone()))
+            .unwrap_or_else(|| "true".to_owned());
+        let runtime_policy = resolved_cfg.as_ref().map_or_else(
+            || crate::mabox_api::SandboxRuntimePolicy {
+                min_isolation: crate::config::IsolationFloor::MicroVm,
+                allow_hosts: Vec::new(),
+                hide_paths: crate::config::DEFAULT_HIDDEN_PATHS
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect(),
+                secrets: BTreeMap::new(),
+            },
+            runtime_policy_from_config,
+        );
+
+        let now_ms = current_unix_ms();
+        let verifier_agent = req
+            .verifier_agent
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "independent-verifier".to_owned());
+        let verdict_id = deterministic_uuid(
+            "mabox-git-verdict",
+            &format!("{}:{verifier_agent}:{now_ms}", change.change_id),
+        );
+        let sb_id = format!(
+            "sb-verify-{}-{}",
+            &change.change_id[..change.change_id.len().min(8)],
+            &verdict_id[..8]
+        );
+
+        let mut labels = BTreeMap::new();
+        labels.insert("mabox.git/repo".to_owned(), change.repo_id.clone());
+        labels.insert("mabox.git/change".to_owned(), change.change_id.clone());
+        labels.insert("mabox.git/role".to_owned(), "cross-verifier".to_owned());
+        let _sb = self
+            .mabox
+            .create_sandbox(CreateSandboxRequest {
+                sandbox_id: sb_id.clone(),
+                template_id: base_template_id,
+                harness: None,
+                policy: runtime_policy,
+                labels,
+            })
+            .await
+            .map_err(CompanionError::MaboxApi)?;
+
+        // Materialize the change's tree delta from `PackStore` into the fresh
+        // independent verifier sandbox when grounded in `PackStore`.
+        let all_objects =
+            GitGateway::load_repo_objects(&self.store, &self.pack_store, &change.repo_id)
+                .await
+                .map_err(CompanionError::GitGateway)?;
+        if let Ok(head_oid) = parse_oid_hex(&change.head_commit_sha)
+            && all_objects.contains_key(&head_oid)
+        {
+            let head_tree =
+                flatten_commit_tree(&all_objects, &head_oid).map_err(CompanionError::GitGateway)?;
+            let base_tree = parse_oid_hex(&change.base_commit_sha)
+                .ok()
+                .filter(|oid| all_objects.contains_key(oid))
+                .map(|oid| flatten_commit_tree(&all_objects, &oid))
+                .transpose()
+                .map_err(CompanionError::GitGateway)?
+                .unwrap_or_default();
+            for (rel_path, entry) in &head_tree {
+                if base_tree.get(rel_path) != Some(entry)
+                    && let Some(blob) = all_objects.get(&entry.1)
+                {
+                    let guest_path = format!("/workspace/{rel_path}");
+                    match self
+                        .mabox
+                        .write_sandbox_file(&sb_id, &guest_path, &blob.data)
+                        .await
+                    {
+                        Ok(()) => {}
+                        Err(err) if err.status == Some(501) => {}
+                        Err(err) => return Err(CompanionError::MaboxApi(err)),
+                    }
+                }
+            }
+        }
+
+        let exec = self
+            .mabox
+            .exec_command(ExecCommandRequest {
+                sandbox_id: sb_id,
+                command: vec!["sh".to_owned(), "-lc".to_owned(), verify_cmd.clone()],
+                cwd: Some("/workspace".to_owned()),
+                timeout_ms: Some(120_000),
+            })
+            .await
+            .map_err(CompanionError::MaboxApi)?;
+
+        let pub_keys = self
+            .mabox
+            .get_attestation_public_keys()
+            .await
+            .unwrap_or_default();
+        let active_att = exec
+            .attestation
+            .clone()
+            .or_else(|| binding.as_ref().and_then(|b| b.attestation.clone()));
+        let attestation_key_verified = active_att.as_ref().is_some_and(|att| {
+            att.exit_code == 0
+                && !att.signature_hex.trim().is_empty()
+                && pub_keys
+                    .iter()
+                    .any(|k| k.key_id == att.key_id && !k.public_key_hex.is_empty())
+        });
+
+        let passed = exec.exit_code == 0;
+        let output_summary = redact_secrets(&format!("{}\n{}", exec.stdout, exec.stderr), &[]);
+        let verdict = VerificationVerdict {
+            verdict_id,
+            change_id: change.change_id,
+            verifier_agent,
+            source_checkpoint_id: binding.and_then(|b| b.verified_checkpoint_id),
+            source_git_ref: req
+                .source_git_ref
+                .or_else(|| Some(format!("refs/changes/{change_ref}/head"))),
+            verify_cmd,
+            exit_code: exec.exit_code,
+            passed,
+            attestation_key_verified,
+            attestation: active_att,
+            output_summary,
+            created_at_ms: now_ms,
+        };
+        self.store
+            .insert_verification(&verdict)
+            .map_err(CompanionError::Store)?;
+        Ok(verdict)
+    }
+
+    /// Records a structured review / approval / critique / feedback on a change
+    /// (`POST /v1/changes/{id}/review` or `/feedback`) and forwards comments &
+    /// ACP takeover diffs into the change's sidecar trajectory for DPO.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed on missing change, expired/insufficient grant, or store failure.
+    pub fn review_change(
+        &self,
+        change_ref: &str,
+        req: ReviewChangeRequest,
+        header_grant_id: Option<&str>,
+    ) -> Result<ChangeReview, CompanionError> {
+        let effective_grant = header_grant_id.or(req.grant_id.as_deref());
+        let _ = self.enforce_grant(
+            effective_grant,
+            "repo.patch",
+            CapabilityLevel::StageWrite,
+            false,
+        )?;
+        let mut change = self.resolve_change(change_ref)?;
+        let now_ms = current_unix_ms();
+        let reviewer = req.reviewer.trim().to_owned();
+        let reviewer = if reviewer.is_empty() {
+            "human".to_owned()
+        } else {
+            reviewer
+        };
+        let comment = redact_secrets(&req.comment, &[]);
+        let takeover_acp_diff = req.takeover_acp_diff.map(|diff| redact_secrets(&diff, &[]));
+        let review_id = deterministic_uuid(
+            "mabox-git-review",
+            &format!(
+                "{}:{reviewer}:{}:{now_ms}",
+                change.change_id,
+                req.decision.as_str()
+            ),
+        );
+        let review = ChangeReview {
+            review_id,
+            change_id: change.change_id.clone(),
+            reviewer,
+            decision: req.decision,
+            comment: comment.clone(),
+            takeover_acp_diff: takeover_acp_diff.clone(),
+            grant_id: effective_grant.map(str::to_owned),
+            created_at_ms: now_ms,
+        };
+        self.store
+            .insert_review(&review)
+            .map_err(CompanionError::Store)?;
+
+        // Forward non-empty review comments / ACP takeover diffs to sidecar trajectory
+        // when one exists (recording DPO preference signal while keeping opt-in false).
+        if (!comment.trim().is_empty() || takeover_acp_diff.is_some())
+            && self
+                .store
+                .get_latest_trajectory_for_change(&change.change_id)
+                .map_err(CompanionError::Store)?
+                .is_some()
+        {
+            let _ = self.record_human_feedback(
+                &change.change_id,
+                HumanFeedback {
+                    review_comments: if comment.trim().is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![comment]
+                    },
+                    takeover_acp_diff,
+                    final_merged_commit: None,
+                },
+            )?;
+        }
+
+        if matches!(
+            req.decision,
+            ReviewDecision::Reject | ReviewDecision::RequestChanges
+        ) && matches!(change.status, ChangeStatus::Ready | ChangeStatus::Verifying)
+        {
+            change
+                .transition(ChangeStatus::Draft, now_ms)
+                .map_err(CompanionError::Domain)?;
+            self.store
+                .upsert_change(&change)
+                .map_err(CompanionError::Store)?;
+        }
+        Ok(review)
+    }
+
+    /// Creates an explicit `NeedsDecision` escalation gate (`POST /v1/decisions`).
+    ///
+    /// # Errors
+    ///
+    /// Fails closed if `repo_id` is unregistered or `reason` is empty.
+    pub fn create_decision(
+        &self,
+        req: CreateDecisionRequest,
+    ) -> Result<DecisionRecord, CompanionError> {
+        let (owner, repo) = parse_repo_slug(&req.repo_id).map_err(CompanionError::Domain)?;
+        let repo_id = format!("{owner}/{repo}");
+        if self
+            .store
+            .get_mirror(&repo_id)
+            .map_err(CompanionError::Store)?
+            .is_none()
+        {
+            return Err(CompanionError::NotFound(format!(
+                "space/mirror {repo_id:?} not registered"
+            )));
+        }
+        let reason = req.reason.trim().to_owned();
+        if reason.is_empty() {
+            return Err(CompanionError::BadRequest(
+                "decision reason must not be empty".to_owned(),
+            ));
+        }
+        let now_ms = current_unix_ms();
+        let options = if req.options.is_empty() {
+            vec!["approve".to_owned(), "reject".to_owned()]
+        } else {
+            req.options
+        };
+        let decision_id = deterministic_uuid(
+            "mabox-git-decision",
+            &format!(
+                "{repo_id}:{}:{}:{reason}:{now_ms}",
+                req.change_id.as_deref().unwrap_or("-"),
+                req.intent_id.as_deref().unwrap_or("-")
+            ),
+        );
+        let decision = DecisionRecord {
+            decision_id,
+            repo_id,
+            change_id: req.change_id,
+            intent_id: req.intent_id,
+            guard_id: req.guard_id,
+            reason,
+            options,
+            repro_checkpoint_id: req.repro_checkpoint_id,
+            status: DecisionStatus::Open,
+            selected_option: None,
+            resolved_by: None,
+            resolution_note: None,
+            created_at_ms: now_ms,
+            resolved_at_ms: None,
+        };
+        self.store
+            .upsert_decision(&decision)
+            .map_err(CompanionError::Store)?;
+        Ok(decision)
+    }
+
+    /// Lists `NeedsDecision` records (`GET /v1/decisions`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompanionError::Store`] on database failure.
+    pub fn list_decisions(
+        &self,
+        repo_id: Option<&str>,
+        status: Option<DecisionStatus>,
+    ) -> Result<Vec<DecisionRecord>, CompanionError> {
+        self.store
+            .list_decisions(repo_id, status)
+            .map_err(CompanionError::Store)
+    }
+
+    /// Fetches one `NeedsDecision` record (`GET /v1/decisions/{id}`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompanionError::NotFound`] if the decision does not exist.
+    pub fn get_decision(&self, decision_id: &str) -> Result<DecisionRecord, CompanionError> {
+        self.store
+            .get_decision(decision_id)
+            .map_err(CompanionError::Store)?
+            .ok_or_else(|| CompanionError::NotFound(format!("decision {decision_id:?} not found")))
+    }
+
+    /// Resolves an open `NeedsDecision` gate (`POST /v1/decisions/{id}/resolve`).
+    ///
+    /// **Fail-closed**: ALWAYS requires an active [`Principal::Human`] [`Grant`]
+    /// authorizing `decision.resolve` at `DirectWrite`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `403` if grant is missing/expired/Agent/insufficient, `404` if decision
+    /// is missing, `409` if already resolved, or `400` if `selected_option` is invalid.
+    pub fn resolve_decision(
+        &self,
+        decision_id: &str,
+        req: ResolveDecisionRequest,
+        header_grant_id: Option<&str>,
+    ) -> Result<DecisionRecord, CompanionError> {
+        let effective_grant = header_grant_id.or(req.grant_id.as_deref());
+        let (_grant, human_subject) = self.enforce_required_human_grant(
+            effective_grant,
+            "decision.resolve",
+            CapabilityLevel::DirectWrite,
+        )?;
+
+        let mut decision = self.get_decision(decision_id)?;
+        if decision.status != DecisionStatus::Open {
+            return Err(CompanionError::Conflict(format!(
+                "decision {decision_id} is already {}",
+                decision.status.as_str()
+            )));
+        }
+        let selected = req.selected_option.trim().to_owned();
+        if selected.is_empty()
+            || (!decision.options.is_empty() && !decision.options.iter().any(|o| o == &selected))
+        {
+            return Err(CompanionError::BadRequest(format!(
+                "invalid selected_option {selected:?} (expected one of {:?})",
+                decision.options
+            )));
+        }
+
+        let now_ms = current_unix_ms();
+        decision.status = DecisionStatus::Resolved;
+        decision.selected_option = Some(selected);
+        decision.resolved_by = Some(human_subject);
+        decision.resolution_note = req.note;
+        decision.resolved_at_ms = Some(now_ms);
+        self.store
+            .upsert_decision(&decision)
+            .map_err(CompanionError::Store)?;
+        Ok(decision)
+    }
+
+    /// Reads a repository's declarative `CommitGuard` policy
+    /// (`GET /v1/repos/{owner}/{repo}/commit-guard`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompanionError`] on invalid slug or store failure.
+    pub fn get_commit_guard(
+        &self,
+        owner: &str,
+        repo: &str,
+    ) -> Result<CommitGuardPolicy, CompanionError> {
+        let (clean_owner, clean_repo) =
+            parse_repo_slug(&format!("{owner}/{repo}")).map_err(CompanionError::Domain)?;
+        let repo_id = format!("{clean_owner}/{clean_repo}");
+        Ok(self
+            .store
+            .get_commit_guard(&repo_id)
+            .map_err(CompanionError::Store)?
+            .unwrap_or(CommitGuardPolicy {
+                repo_id,
+                ..CommitGuardPolicy::default()
+            }))
+    }
+
+    /// Configures a repository's declarative `CommitGuard` policy
+    /// (`PUT /v1/repos/{owner}/{repo}/commit-guard`).
+    ///
+    /// # Errors
+    ///
+    /// Fails closed with `403` if a provided/required grant is not an active Human
+    /// `policy.admin: DirectWrite` grant, or `404` if the Space/mirror is unregistered.
+    pub fn set_commit_guard(
+        &self,
+        owner: &str,
+        repo: &str,
+        req: SetCommitGuardRequest,
+        header_grant_id: Option<&str>,
+    ) -> Result<CommitGuardPolicy, CompanionError> {
+        let effective_grant = header_grant_id.or(req.grant_id.as_deref());
+        let _ = self.enforce_grant(
+            effective_grant,
+            "policy.admin",
+            CapabilityLevel::DirectWrite,
+            true,
+        )?;
+        let (clean_owner, clean_repo) =
+            parse_repo_slug(&format!("{owner}/{repo}")).map_err(CompanionError::Domain)?;
+        let repo_id = format!("{clean_owner}/{clean_repo}");
+        if self
+            .store
+            .get_mirror(&repo_id)
+            .map_err(CompanionError::Store)?
+            .is_none()
+        {
+            return Err(CompanionError::NotFound(format!(
+                "space/mirror {repo_id:?} not registered"
+            )));
+        }
+        let policy = CommitGuardPolicy {
+            repo_id,
+            require_verified_attestation: req.require_verified_attestation,
+            require_cross_verify: req.require_cross_verify,
+            require_human_approval: req.require_human_approval,
+            protected_paths: req.protected_paths,
+            require_prod_deploy_quorum: req.require_prod_deploy_quorum,
+            updated_at_ms: current_unix_ms(),
+        };
+        self.store
+            .upsert_commit_guard(&policy)
+            .map_err(CompanionError::Store)?;
+        Ok(policy)
     }
 
     // ========================================================================

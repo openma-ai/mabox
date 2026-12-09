@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS mabox_git.grants (
 CREATE TABLE IF NOT EXISTS mabox_git.intents (
     intent_id           TEXT PRIMARY KEY,
     repo_id             TEXT NOT NULL REFERENCES mabox_git.github_mirrors(repo_id) ON DELETE CASCADE,
+    parent_intent_id    TEXT REFERENCES mabox_git.intents(intent_id) ON DELETE SET NULL,
     external_ref        TEXT NOT NULL,
     title               TEXT NOT NULL,
     description         TEXT NOT NULL,
@@ -61,6 +62,14 @@ CREATE TABLE IF NOT EXISTS mabox_git.intents (
     owner               TEXT NOT NULL,
     budget_max_attempts INTEGER NOT NULL,
     created_at_ms       BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mabox_git.intent_claims (
+    intent_id           TEXT PRIMARY KEY REFERENCES mabox_git.intents(intent_id) ON DELETE CASCADE,
+    claimant            TEXT NOT NULL,
+    grant_id            TEXT REFERENCES mabox_git.grants(grant_id) ON DELETE SET NULL,
+    claimed_at_ms       BIGINT NOT NULL,
+    lease_expires_at_ms BIGINT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS mabox_git.attempts (
@@ -138,3 +147,60 @@ CREATE TABLE IF NOT EXISTS mabox_git.repo_policies (
     updated_at_ms       BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_mabox_git_repo_policies_tenant ON mabox_git.repo_policies(tenant_id);
+
+-- 6. RFC-0004 Independent Cross-Verification, Proposal Reviews, NeedsDecision & CommitGuard
+CREATE TABLE IF NOT EXISTS mabox_git.change_verifications (
+    verdict_id               TEXT PRIMARY KEY,
+    change_id                TEXT NOT NULL REFERENCES mabox_git.changes(change_id) ON DELETE CASCADE,
+    verifier_agent           TEXT NOT NULL,
+    source_checkpoint_id     TEXT,
+    source_git_ref           TEXT,
+    verify_cmd               TEXT NOT NULL,
+    exit_code                INTEGER NOT NULL,
+    passed                   BOOLEAN NOT NULL,
+    attestation_key_verified BOOLEAN NOT NULL DEFAULT FALSE,
+    attestation_json         JSONB,
+    output_summary           TEXT NOT NULL,
+    created_at_ms            BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mabox_git_verifications_change ON mabox_git.change_verifications(change_id);
+
+CREATE TABLE IF NOT EXISTS mabox_git.change_reviews (
+    review_id         TEXT PRIMARY KEY,
+    change_id         TEXT NOT NULL REFERENCES mabox_git.changes(change_id) ON DELETE CASCADE,
+    reviewer          TEXT NOT NULL,
+    decision          TEXT NOT NULL CHECK (decision IN ('approve', 'request_changes', 'comment', 'reject')),
+    comment           TEXT NOT NULL,
+    takeover_acp_diff TEXT,
+    grant_id          TEXT REFERENCES mabox_git.grants(grant_id) ON DELETE SET NULL,
+    created_at_ms     BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mabox_git_reviews_change ON mabox_git.change_reviews(change_id);
+
+CREATE TABLE IF NOT EXISTS mabox_git.decisions (
+    decision_id         TEXT PRIMARY KEY,
+    repo_id             TEXT NOT NULL REFERENCES mabox_git.github_mirrors(repo_id) ON DELETE CASCADE,
+    change_id           TEXT REFERENCES mabox_git.changes(change_id) ON DELETE CASCADE,
+    intent_id           TEXT REFERENCES mabox_git.intents(intent_id) ON DELETE CASCADE,
+    guard_id            TEXT,
+    reason              TEXT NOT NULL,
+    options_json        JSONB NOT NULL DEFAULT '[]'::jsonb,
+    repro_checkpoint_id TEXT,
+    status              TEXT NOT NULL CHECK (status IN ('open', 'resolved', 'cancelled')),
+    selected_option     TEXT,
+    resolved_by         TEXT,
+    resolution_note     TEXT,
+    created_at_ms       BIGINT NOT NULL,
+    resolved_at_ms      BIGINT
+);
+CREATE INDEX IF NOT EXISTS idx_mabox_git_decisions_repo_status ON mabox_git.decisions(repo_id, status);
+
+CREATE TABLE IF NOT EXISTS mabox_git.commit_guards (
+    repo_id                      TEXT PRIMARY KEY REFERENCES mabox_git.github_mirrors(repo_id) ON DELETE CASCADE,
+    require_verified_attestation BOOLEAN NOT NULL DEFAULT FALSE,
+    require_cross_verify         BOOLEAN NOT NULL DEFAULT FALSE,
+    require_human_approval       BOOLEAN NOT NULL DEFAULT FALSE,
+    protected_paths_json         JSONB NOT NULL DEFAULT '[]'::jsonb,
+    require_prod_deploy_quorum   BOOLEAN NOT NULL DEFAULT FALSE,
+    updated_at_ms                BIGINT NOT NULL
+);

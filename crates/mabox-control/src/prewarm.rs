@@ -61,6 +61,37 @@ impl InFlightAffinityHub {
         }
     }
 
+    /// Merges live (unexpired) in-flight affinity keys directly into a precomputed
+    /// `NodeCapacityView` slice without cloning [`ControlState`].
+    pub fn apply_to_node_capacities(&self, nodes: &mut [NodeCapacityView], now_unix_ms: u64) {
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|_, keys| {
+            keys.retain(|_, exp| *exp > now_unix_ms);
+            !keys.is_empty()
+        });
+        if guard.is_empty() {
+            return;
+        }
+        for node in nodes {
+            if let Some(in_flight) = guard.get(&node.id) {
+                let mut merged = node.cached_artifacts.clone();
+                let mut changed = false;
+                for key in in_flight.keys() {
+                    if !merged.iter().any(|existing| existing == key) {
+                        merged.push(key.clone());
+                        changed = true;
+                    }
+                }
+                if changed {
+                    node.cached_artifacts = normalize_cached_artifacts(merged);
+                }
+            }
+        }
+    }
+
     /// Merges live (unexpired) in-flight affinity keys into `state.nodes` before
     /// CHBL scheduling runs.
     pub fn merge_into_state(&self, state: &mut ControlState, now_unix_ms: u64) {
@@ -822,5 +853,115 @@ mod tests {
         assert_eq!(hub.drain_for_node(&ring[1]).len(), 1);
         assert!(!hub.enqueue(&ring[1], dispatch.clone(), 20_000, false));
         assert!(hub.enqueue(&ring[1], dispatch, 20_000, true));
+    }
+
+    #[test]
+    fn in_flight_affinity_overlay_and_incremental_capacity_delta_match_full_recompute() {
+        use crate::{
+            ControlPlane, CreateRequest, IdempotencyKey, MemoryStore, NodeHeartbeatMetrics, NodeId,
+            SandboxKey, SandboxPolicy, SchedulerStrategy, default_micro_vm_capabilities,
+        };
+        use mabox_core::{AntiAffinityPolicy, IsolationClass, SandboxId, SandboxSpec};
+        use std::time::Duration;
+
+        let now = 50_000;
+        let mut cp = ControlPlane::new(MemoryStore::default());
+        let mut caps = default_micro_vm_capabilities();
+        caps.push(crate::RuntimeCapability::GpuNvidia);
+        for (idx, az) in ["az-a", "az-b", "az-c"].iter().enumerate() {
+            let nid = NodeId::new(format!("node-{idx}")).expect("nid");
+            cp.heartbeat_with_metrics(
+                nid,
+                NodeHeartbeatMetrics {
+                    availability_zone: Some((*az).to_owned()),
+                    capacity_cpu: 8,
+                    capacity_memory_mib: 8_192,
+                    physical_cpu: 4,
+                    physical_memory_mib: 4_096,
+                    capacity_gpus: 2,
+                    isolation_classes: vec![IsolationClass::MicroVm],
+                    capabilities: caps.clone(),
+                    cached_artifacts: vec!["cas:base".to_owned()],
+                    ..NodeHeartbeatMetrics::default()
+                },
+                now,
+            )
+            .expect("hb");
+        }
+
+        // 1. Verify borrowed `apply_to_node_capacities` is bit-for-bit identical to
+        //    cloning `ControlState` + `merge_into_state`.
+        let hub = InFlightAffinityHub::default();
+        hub.record(
+            "node-0",
+            &["cas:hot-a".to_owned(), "cas:base".to_owned()],
+            now,
+        );
+        hub.record("node-2", &["cas:hot-b".to_owned()], now);
+
+        let base_state = cp.state().expect("state");
+        let mut cloned_state = base_state.clone();
+        hub.merge_into_state(&mut cloned_state, now + 100);
+        let via_clone = cloned_state.node_capacities();
+        let via_overlay = base_state.node_capacities_with_in_flight(Some(&hub), now + 100);
+        assert_eq!(via_overlay, via_clone);
+
+        // 2. Verify `record_active_sandbox_allocation` matches full `node_capacities()`
+        //    and single-pass `claim_pending_assignments` honors hard cross-AZ anti-affinity.
+        let spec = SandboxSpec {
+            image_ref: "/rootfs.ext4".to_owned(),
+            vcpu_count: 2,
+            memory_mib: 2_048,
+            hard_ttl: None,
+            lease_ttl: None,
+            renewal_window: Duration::from_secs(10),
+        };
+        let mut policy = SandboxPolicy {
+            gpu_count: 1,
+            anti_affinity: Some(AntiAffinityPolicy::hard_az("pg-cluster:main")),
+            ..SandboxPolicy::default()
+        };
+        policy.cpu_millicores = Some(2_000);
+        for idx in 0..3 {
+            let key = SandboxKey::new("acme", SandboxId::new(format!("pg-r{idx}")).expect("id"))
+                .expect("key");
+            let op = cp
+                .create_with_policy(
+                    CreateRequest {
+                        key: key.clone(),
+                        spec: spec.clone(),
+                        idempotency_key: IdempotencyKey::new(format!("cr-pg-{idx}")).expect("idem"),
+                        now_unix_ms: now,
+                    },
+                    policy.clone(),
+                )
+                .expect("create");
+            cp.queue_pending_assignment(&key, op.sandbox.revision)
+                .expect("queue");
+        }
+
+        let before = cp.state().expect("before");
+        let mut incremental_caps = before.node_capacities();
+        let claimed = cp
+            .claim_pending_assignments(SchedulerStrategy::LeastLoaded, now, 60_000)
+            .expect("claim");
+        assert_eq!(claimed.len(), 3);
+        let unique_nodes: std::collections::BTreeSet<&str> =
+            claimed.iter().map(|(nid, _)| nid.as_str()).collect();
+        assert_eq!(
+            unique_nodes.len(),
+            3,
+            "hard cross-AZ anti-affinity must spread all 3 replicas across distinct nodes in 1 pass"
+        );
+
+        let after = cp.state().expect("after");
+        for sb in &after.sandboxes {
+            if let Some(nid) = sb.assigned_node.as_deref()
+                && let Some(cap) = incremental_caps.iter_mut().find(|n| n.id == nid)
+            {
+                cap.record_active_sandbox_allocation(sb);
+            }
+        }
+        assert_eq!(incremental_caps, after.node_capacities());
     }
 }

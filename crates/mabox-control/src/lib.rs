@@ -5700,6 +5700,31 @@ pub struct PersistedSandbox {
     pub restore_outcome: Option<RestoreOutcome>,
 }
 
+impl PersistedSandbox {
+    /// Converts a freshly returned [`SandboxRecord`] into its persisted view
+    /// without an extra repository round-trip.
+    #[must_use]
+    pub fn from_record(record: &SandboxRecord) -> Self {
+        Self {
+            tenant: record.key.tenant.clone(),
+            sandbox: record.key.sandbox.as_str().to_owned(),
+            spec: PersistedSpec::from_spec(&record.spec),
+            desired: record.desired,
+            observed: SandboxStateWire::from(record.observed),
+            runtime_generation: record.runtime_generation,
+            fence_token: record.fence_token,
+            assigned_node: record.assigned_node.as_ref().map(|n| n.as_str().to_owned()),
+            checkpoint: record.checkpoint.clone(),
+            lease: record.lease.clone(),
+            revision: record.revision,
+            policy: record.policy.clone(),
+            last_activity_unix_ms: record.last_activity_unix_ms,
+            pending_assignment: false,
+            restore_outcome: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PersistedSpec {
     pub image_ref: String,
@@ -6024,13 +6049,6 @@ pub fn sandbox_preferred_artifacts(
     }
 
     keys
-}
-
-pub(crate) struct PendingAssignmentCandidate {
-    pub(crate) tenant: String,
-    pub(crate) sandbox: String,
-    pub(crate) revision: u64,
-    pub(crate) preferred_artifacts: Vec<String>,
 }
 
 /// Extended worker-node capacity, pool membership, pressure, preemption, and live
@@ -6435,6 +6453,38 @@ pub struct NodeCapacityView {
 }
 
 impl NodeCapacityView {
+    /// Applies the incremental capacity delta of placing an active (`Creating` /
+    /// `Running` / `Stopping`) `sandbox` onto this node, producing the exact
+    /// same resource accounting as recomputing [`ControlState::node_capacities`].
+    pub fn record_active_sandbox_allocation(&mut self, sandbox: &PersistedSandbox) {
+        self.allocated_cpu = self
+            .allocated_cpu
+            .saturating_add(u32::from(sandbox.spec.vcpu_count));
+        self.allocated_cpu_millicores = self
+            .allocated_cpu_millicores
+            .saturating_add(u64::from(sandbox.effective_cpu_millicores()));
+        self.allocated_memory_mib = self
+            .allocated_memory_mib
+            .saturating_add(u64::from(sandbox.spec.memory_mib));
+        self.allocated_gpus = self
+            .allocated_gpus
+            .saturating_add(u32::from(sandbox.policy.gpu_count));
+        self.active_sandboxes = self.active_sandboxes.saturating_add(1);
+        self.available_cpu = self.capacity_cpu.saturating_sub(self.allocated_cpu);
+        self.available_cpu_millicores = self
+            .capacity_cpu_millicores
+            .saturating_sub(self.allocated_cpu_millicores);
+        self.available_memory_mib = self
+            .capacity_memory_mib
+            .saturating_sub(self.allocated_memory_mib);
+        self.available_gpus = self.capacity_gpus.saturating_sub(self.allocated_gpus);
+        let physical_cpu_millicores = u64::from(self.physical_cpu).saturating_mul(1_000);
+        self.overcommitted = (physical_cpu_millicores > 0
+            && self.allocated_cpu_millicores > physical_cpu_millicores)
+            || (self.physical_memory_mib > 0
+                && self.allocated_memory_mib > self.physical_memory_mib);
+    }
+
     /// Projects this worker node onto the pure Sans-I/O
     /// [`mabox_core::fsm::node::GpuNodeCompatCandidate`] for fail-closed GPU
     /// checkpoint restore/fork compatibility validation (`INV-S15`).
@@ -6800,6 +6850,21 @@ impl ControlState {
             .collect()
     }
 
+    /// Computes [`Self::node_capacities`] and overlays any live optimistic
+    /// in-flight affinity keys without cloning [`ControlState`].
+    #[must_use]
+    pub fn node_capacities_with_in_flight(
+        &self,
+        in_flight: Option<&InFlightAffinityHub>,
+        now_unix_ms: u64,
+    ) -> Vec<NodeCapacityView> {
+        let mut capacities = self.node_capacities();
+        if let Some(hub) = in_flight {
+            hub.apply_to_node_capacities(&mut capacities, now_unix_ms);
+        }
+        capacities
+    }
+
     /// Returns running sandboxes whose [`SandboxPolicy::dormant_idle_ms`]
     /// timeout has elapsed, whose hard lease has not expired, and that have no
     /// active ingress connections on their assigned node (ADR-014 Decision 4).
@@ -7002,9 +7067,62 @@ impl ControlState {
     /// floor), then enforces anti-affinity spread, comfort-zone, cache-affinity,
     /// CHBL, and strategy tie-breaks.
     #[must_use]
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     pub fn select_node_for_requirements(
         &self,
+        req: &SchedulingRequirements<'_>,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+        strategy: SchedulerStrategy,
+        pool: Option<&str>,
+        preferred_artifacts: &[String],
+    ) -> Option<NodeCapacityView> {
+        self.select_node_for_requirements_with_in_flight(
+            req,
+            now_unix_ms,
+            max_heartbeat_age_ms,
+            strategy,
+            pool,
+            preferred_artifacts,
+            None,
+        )
+    }
+
+    /// Like [`Self::select_node_for_requirements`], overlaying optional
+    /// [`InFlightAffinityHub`] keys directly onto computed node capacities
+    /// without cloning [`ControlState`].
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_node_for_requirements_with_in_flight(
+        &self,
+        req: &SchedulingRequirements<'_>,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+        strategy: SchedulerStrategy,
+        pool: Option<&str>,
+        preferred_artifacts: &[String],
+        in_flight: Option<&InFlightAffinityHub>,
+    ) -> Option<NodeCapacityView> {
+        let capacities = self.node_capacities_with_in_flight(in_flight, now_unix_ms);
+        self.select_node_for_requirements_from_capacities(
+            &capacities,
+            req,
+            now_unix_ms,
+            max_heartbeat_age_ms,
+            strategy,
+            pool,
+            preferred_artifacts,
+        )
+    }
+
+    /// Like [`Self::select_node_for_requirements`], operating against a
+    /// precomputed `capacities` slice to avoid repeated `O(N)` capacity scans
+    /// in batch placement loops.
+    #[must_use]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn select_node_for_requirements_from_capacities(
+        &self,
+        capacities: &[NodeCapacityView],
         req: &SchedulingRequirements<'_>,
         now_unix_ms: u64,
         max_heartbeat_age_ms: u64,
@@ -7017,7 +7135,7 @@ impl ControlState {
         let existing_peers = req.anti_affinity.map(|aa| {
             self.active_anti_affinity_peers(req.tenant, aa.normalized_key(), req.exclude_sandbox)
         });
-        let candidates = self.node_capacities().into_iter().filter_map(|node| {
+        let candidates = capacities.iter().filter_map(|node| {
             if !node.schedulable {
                 return None;
             }
@@ -7262,7 +7380,7 @@ impl ControlState {
                 },
             ),
         };
-        chosen.map(|(node, _, _)| node)
+        chosen.map(|(node, _, _)| node.clone())
     }
 
     /// Selects a schedulable fresh node able to fit `(vcpu_count, memory_mib)` using
@@ -8058,9 +8176,73 @@ impl ControlState {
     ///
     /// Returns a descriptive reason string when placement must wait for remote
     /// durability or when the checkpoint upload failed permanently.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     pub fn select_node_for_sandbox_with_policy(
         &self,
+        sandbox: &PersistedSandbox,
+        override_checkpoint_id: Option<&str>,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+        strategy: SchedulerStrategy,
+        preferred_artifacts: &[String],
+        cloud_policy: Option<&CloudIsolationPolicy>,
+    ) -> Result<Option<NodeCapacityView>, String> {
+        self.select_node_for_sandbox_with_policy_and_in_flight(
+            sandbox,
+            override_checkpoint_id,
+            now_unix_ms,
+            max_heartbeat_age_ms,
+            strategy,
+            preferred_artifacts,
+            cloud_policy,
+            None,
+        )
+    }
+
+    /// Like [`Self::select_node_for_sandbox_with_policy`], overlaying optional
+    /// [`InFlightAffinityHub`] keys directly onto computed node capacities
+    /// without cloning [`ControlState`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a fail-closed reason string when a checkpoint is still uploading,
+    /// permanently failed, or pinned to an unavailable owner node.
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_node_for_sandbox_with_policy_and_in_flight(
+        &self,
+        sandbox: &PersistedSandbox,
+        override_checkpoint_id: Option<&str>,
+        now_unix_ms: u64,
+        max_heartbeat_age_ms: u64,
+        strategy: SchedulerStrategy,
+        preferred_artifacts: &[String],
+        cloud_policy: Option<&CloudIsolationPolicy>,
+        in_flight: Option<&InFlightAffinityHub>,
+    ) -> Result<Option<NodeCapacityView>, String> {
+        let capacities = self.node_capacities_with_in_flight(in_flight, now_unix_ms);
+        self.select_node_for_sandbox_from_capacities(
+            &capacities,
+            sandbox,
+            override_checkpoint_id,
+            now_unix_ms,
+            max_heartbeat_age_ms,
+            strategy,
+            preferred_artifacts,
+            cloud_policy,
+        )
+    }
+
+    /// Like [`Self::select_node_for_sandbox_with_policy`], reusing a precomputed
+    /// `capacities` slice across batch placements or multi-pool fallbacks.
+    ///
+    /// # Errors
+    ///
+    /// Returns a fail-closed reason string when a checkpoint is still uploading,
+    /// permanently failed, or pinned to an unavailable owner node.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn select_node_for_sandbox_from_capacities(
+        &self,
+        capacities: &[NodeCapacityView],
         sandbox: &PersistedSandbox,
         override_checkpoint_id: Option<&str>,
         now_unix_ms: u64,
@@ -8094,7 +8276,7 @@ impl ControlState {
 
         if sandbox.policy.lazy_compute
             && let Some(source_node) = sandbox.policy.labels.get(DORMANT_FORK_SOURCE_NODE_LABEL)
-            && let Some(owner) = self.node_capacities().into_iter().find(|node| {
+            && let Some(owner) = capacities.iter().find(|node| {
                 node.id == *source_node
                     && node.schedulable
                     && (max_heartbeat_age_ms == 0
@@ -8103,7 +8285,7 @@ impl ControlState {
                     && node.match_isolation_and_resources(&req).is_some()
             })
         {
-            return Ok(Some(owner));
+            return Ok(Some(owner.clone()));
         }
 
         if let Some((cp_ref, remote_state)) =
@@ -8124,7 +8306,7 @@ impl ControlState {
                             req.exclude_sandbox,
                         )
                     });
-                    let owner = self.node_capacities().into_iter().find(|node| {
+                    let owner = capacities.iter().find(|node| {
                         node.id == owner_node_id
                             && node.schedulable
                             && (max_heartbeat_age_ms == 0
@@ -8145,7 +8327,7 @@ impl ControlState {
                             })
                     });
                     return match owner {
-                        Some(node) => Ok(Some(node)),
+                        Some(node) => Ok(Some(node.clone())),
                         None => Err(format!(
                             "checkpoint {}/{} is still uploading from owner node {owner_node_id}; awaiting_checkpoint_durability",
                             cp_ref.source_sandbox, cp_ref.checkpoint_id
@@ -8160,7 +8342,7 @@ impl ControlState {
                             req.exclude_sandbox,
                         )
                     });
-                    let owner = self.node_capacities().into_iter().find(|node| {
+                    let owner = capacities.iter().find(|node| {
                         node.id == owner_node_id
                             && node.schedulable
                             && (max_heartbeat_age_ms == 0
@@ -8181,7 +8363,7 @@ impl ControlState {
                             })
                     });
                     if let Some(node) = owner {
-                        return Ok(Some(node));
+                        return Ok(Some(node.clone()));
                     }
                     let cp_key = format_checkpoint_affinity_key(
                         &cp_ref.source_sandbox,
@@ -8197,14 +8379,16 @@ impl ControlState {
                             max_heartbeat_age_ms,
                         )
                         .is_empty()
-                        && let Some(peer_target) = self.select_node_for_requirements(
-                            &req,
-                            now_unix_ms,
-                            max_heartbeat_age_ms,
-                            strategy,
-                            Some(sandbox.pool_id()),
-                            preferred_artifacts,
-                        )
+                        && let Some(peer_target) = self
+                            .select_node_for_requirements_from_capacities(
+                                capacities,
+                                &req,
+                                now_unix_ms,
+                                max_heartbeat_age_ms,
+                                strategy,
+                                Some(sandbox.pool_id()),
+                                preferred_artifacts,
+                            )
                         && (peer_target.cached_artifacts.iter().any(|k| k == &cp_key)
                             || !self
                                 .healthy_peer_addrs_for_checkpoint(
@@ -8228,7 +8412,8 @@ impl ControlState {
             }
         }
 
-        if let Some(node) = self.select_node_for_requirements(
+        if let Some(node) = self.select_node_for_requirements_from_capacities(
+            capacities,
             &req,
             now_unix_ms,
             max_heartbeat_age_ms,
@@ -8243,7 +8428,8 @@ impl ControlState {
             if fb == sandbox.pool_id() {
                 continue;
             }
-            if let Some(node) = self.select_node_for_requirements(
+            if let Some(node) = self.select_node_for_requirements_from_capacities(
+                capacities,
                 &req,
                 now_unix_ms,
                 max_heartbeat_age_ms,
@@ -8261,7 +8447,8 @@ impl ControlState {
         if sandbox.policy.restore_mode == RestoreMode::Auto && req.required_compat_class.is_some() {
             let mut relaxed_req = req;
             relaxed_req.required_compat_class = None;
-            if let Some(node) = self.select_node_for_requirements(
+            if let Some(node) = self.select_node_for_requirements_from_capacities(
+                capacities,
                 &relaxed_req,
                 now_unix_ms,
                 max_heartbeat_age_ms,
@@ -8276,7 +8463,8 @@ impl ControlState {
                 if fb == sandbox.pool_id() {
                     continue;
                 }
-                if let Some(node) = self.select_node_for_requirements(
+                if let Some(node) = self.select_node_for_requirements_from_capacities(
+                    capacities,
                     &relaxed_req,
                     now_unix_ms,
                     max_heartbeat_age_ms,
@@ -14882,65 +15070,70 @@ impl<S: ControlStore> ControlPlane<S> {
         now_unix_ms: u64,
         max_heartbeat_age_ms: u64,
     ) -> Result<Vec<(NodeId, NodeCommand)>, ControlError> {
-        let mut assigned = Vec::new();
-        let mut pending: Vec<PendingAssignmentCandidate> = self
-            .state()?
+        let mut state = self.state()?;
+        let mut pending_indices: Vec<usize> = state
             .sandboxes
-            .into_iter()
-            .filter(|sb| {
-                sb.pending_assignment
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, sb)| {
+                (sb.pending_assignment
                     && sb.observed == SandboxStateWire::Creating
                     && sb.desired == DesiredState::Running
-                    && sb.assigned_node.is_none()
-            })
-            .map(|sb| {
-                let preferred_artifacts = sandbox_preferred_artifacts(&sb, None, None);
-                PendingAssignmentCandidate {
-                    tenant: sb.tenant,
-                    sandbox: sb.sandbox,
-                    revision: sb.revision,
-                    preferred_artifacts,
-                }
+                    && sb.assigned_node.is_none())
+                .then_some(idx)
             })
             .collect();
-        pending.sort_by(|left, right| {
-            left.tenant
-                .cmp(&right.tenant)
-                .then_with(|| left.sandbox.cmp(&right.sandbox))
+        if pending_indices.is_empty() {
+            return Ok(Vec::new());
+        }
+        pending_indices.sort_by(|&left, &right| {
+            state.sandboxes[left]
+                .tenant
+                .cmp(&state.sandboxes[right].tenant)
+                .then_with(|| {
+                    state.sandboxes[left]
+                        .sandbox
+                        .cmp(&state.sandboxes[right].sandbox)
+                })
         });
 
-        for candidate in pending {
-            let state = self.state()?;
-            let Some(sb) = state
-                .sandboxes
-                .iter()
-                .find(|sb| sb.tenant == candidate.tenant && sb.sandbox == candidate.sandbox)
-            else {
-                continue;
-            };
-            let Ok(Some(target)) = state.select_node_for_sandbox_with_policy(
-                sb,
+        let mut capacities = state.node_capacities();
+        let mut assigned = Vec::with_capacity(pending_indices.len());
+        for idx in pending_indices {
+            let preferred_artifacts =
+                sandbox_preferred_artifacts(&state.sandboxes[idx], None, None);
+            let Ok(Some(target)) = state.select_node_for_sandbox_from_capacities(
+                &capacities,
+                &state.sandboxes[idx],
                 None,
                 now_unix_ms,
                 max_heartbeat_age_ms,
                 strategy,
-                &candidate.preferred_artifacts,
+                &preferred_artifacts,
                 None,
             ) else {
                 continue;
             };
+            let tenant = state.sandboxes[idx].tenant.clone();
+            let sandbox_name = state.sandboxes[idx].sandbox.clone();
+            let revision = state.sandboxes[idx].revision;
             let key = SandboxKey::new(
-                candidate.tenant,
-                SandboxId::new(candidate.sandbox.clone())
+                tenant,
+                SandboxId::new(sandbox_name.clone())
                     .map_err(|error| ControlError::InvalidIdentity(error.to_string()))?,
             )?;
-            let node_id = NodeId::new(target.id)?;
-            let idem = IdempotencyKey::new(format!(
-                "auto-claim-{}-r{}",
-                candidate.sandbox, candidate.revision
-            ))?;
-            match self.assign_node(&key, &node_id, candidate.revision, idem) {
-                Ok(cmd) => assigned.push((node_id, cmd)),
+            let node_id = NodeId::new(target.id.clone())?;
+            let idem = IdempotencyKey::new(format!("auto-claim-{sandbox_name}-r{revision}"))?;
+            match self.assign_node(&key, &node_id, revision, idem) {
+                Ok(cmd) => {
+                    state.sandboxes[idx].assigned_node = Some(target.id.clone());
+                    state.sandboxes[idx].pending_assignment = false;
+                    state.sandboxes[idx].revision = state.sandboxes[idx].revision.saturating_add(1);
+                    if let Some(cap) = capacities.iter_mut().find(|n| n.id == target.id) {
+                        cap.record_active_sandbox_allocation(&state.sandboxes[idx]);
+                    }
+                    assigned.push((node_id, cmd));
+                }
                 Err(ControlError::RevisionConflict { .. } | ControlError::InvalidNodeState(_)) => {}
                 Err(error) => return Err(error),
             }

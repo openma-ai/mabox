@@ -559,8 +559,11 @@ mod tests {
             alias: None,
             version: 1,
             status: TemplateStatus::Ready,
+            base_template_id: None,
             spec: TemplateSpec {
                 base_image: "/dev-rootfs.ext4".to_owned(),
+                base_template_id: None,
+                isolation_class: None,
                 steps: Vec::new(),
                 vcpu_count: 2,
                 memory_mib: 2048,

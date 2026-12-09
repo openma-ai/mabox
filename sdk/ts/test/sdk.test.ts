@@ -212,12 +212,18 @@ async function startMockControlServer() {
       const version = prev ? Number(prev.version ?? 0) + 1 : 1;
       const shouldBuild = body.build !== false;
       const now = Date.now();
+      const specObj = (body.spec ?? {}) as Record<string, unknown>;
+      const baseTemplateId =
+        (body.base_template_id as string | undefined) ??
+        (specObj.base_template_id as string | undefined) ??
+        null;
       const record: Record<string, unknown> = {
         tenant,
         template_id: templateId,
         alias: body.alias ?? null,
         version,
         status: shouldBuild ? "pending" : "ready",
+        base_template_id: baseTemplateId,
         spec: body.spec,
         rootfs_digest:
           (body.rootfs_digest as string | undefined) ??
@@ -2182,6 +2188,46 @@ test("Template.autoPrewarm, prewarm, and prewarmStatus wire CHBL pre-warm API", 
       mock.recordedRequests.some(
         (r) => r.method === "POST" && r.url.includes("/v1/templates/py-prewarm/prewarm") && r.url.includes("wait_ms=5000"),
       ),
+    );
+  } finally {
+    await mock.close();
+  }
+});
+
+test("Template.fromTemplate and build({ baseTemplateId }) wire incremental baking", async () => {
+  const mock = await startMockControlServer();
+  try {
+    const inc = Template.fromTemplate("app-base")
+      .runCmd("pip install httpx")
+      .allowBuildHosts("pypi.org");
+    const spec = inc.toSpec();
+    assert.equal(spec.base_template_id, "app-base");
+    assert.equal(spec.base_image, "");
+
+    const built = await inc.build("app-v2", {
+      endpoint: mock.endpoint,
+      token: "test-token",
+      tenant: "acme",
+    });
+    assert.equal(built.template_id, "app-v2");
+    assert.equal(built.base_template_id, "app-base");
+
+    const viaOpt = await Template.fromImage("python:3.12-slim")
+      .runCmd("echo delta")
+      .build("app-v3", {
+        endpoint: mock.endpoint,
+        token: "test-token",
+        tenant: "acme",
+        baseTemplateId: "app-v2",
+      });
+    assert.equal(viaOpt.base_template_id, "app-v2");
+    const postReq = mock.recordedRequests.find(
+      (r) => r.method === "POST" && r.url === "/v1/templates" && (r.body as Record<string, unknown>).template_id === "app-v3",
+    );
+    assert.ok(postReq);
+    assert.equal(
+      ((postReq.body as Record<string, unknown>).spec as Record<string, unknown>).base_template_id,
+      "app-v2",
     );
   } finally {
     await mock.close();

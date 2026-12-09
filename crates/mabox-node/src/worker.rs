@@ -3290,6 +3290,7 @@ async fn execute_template_build_dispatch<T: ControlTransport>(
     let template_id = build.template_id.clone();
     let version = build.version;
     let spec = build.spec.clone();
+    let parent = build.parent.clone();
     let node_id = ctx.node_id.clone();
 
     let started_ms = SystemTime::now()
@@ -3325,10 +3326,13 @@ async fn execute_template_build_dispatch<T: ControlTransport>(
     let build_res = match ctx.lifecycle_sem.clone().acquire_owned().await {
         Ok(_permit) => tokio::task::spawn_blocking(move || {
             let mut guard = shard.blocking_lock();
-            guard
-                .agent
-                .runtime_mut()
-                .build_template(&tenant, &template_id, version, &spec)
+            guard.agent.runtime_mut().build_template_with_parent(
+                &tenant,
+                &template_id,
+                version,
+                &spec,
+                parent.as_ref(),
+            )
         })
         .await
         .map_err(|e| format!("template build task panicked: {e}"))
@@ -5571,6 +5575,8 @@ mod tests {
                 version: 1,
                 spec: TemplateSpec {
                     base_image: "python:3.12-slim".to_owned(),
+                    base_template_id: None,
+                    isolation_class: None,
                     steps: Vec::new(),
                     vcpu_count: 1,
                     memory_mib: 512,
@@ -5586,6 +5592,7 @@ mod tests {
                     auto_prewarm: false,
                     prewarm_replicas: None,
                 },
+                parent: None,
             });
         }
         transport.notify.notify_waiters();
@@ -5618,6 +5625,190 @@ mod tests {
             assert!(ready.rootfs_digest.is_some());
             assert_eq!(ready.init_path.as_deref(), Some("/sbin/mabox-init"));
             assert!(ready.cache_key.is_some());
+        }
+
+        let _ = shutdown_tx.send(true);
+        let drain = worker_handle.await.expect("worker stopped cleanly");
+        assert_eq!(drain.failed, 0);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn unified_sharded_worker_executes_incremental_template_build_with_parent_lineage() {
+        let transport = MockTransport::default();
+        let shards: Arc<Vec<NodeShard>> = Arc::new(
+            (0..2)
+                .map(|_| {
+                    Arc::new(AsyncMutex::new(LoopbackNode::new(NodeAgent::new(
+                        ManagedRuntime::InMemory(Box::new(InMemoryRuntime::new(
+                            InMemoryRuntimeConfig {
+                                capacity_vcpus: 8,
+                                capacity_memory_mib: 4096,
+                                fail_every: None,
+                            },
+                        ))),
+                    ))))
+                })
+                .collect(),
+        );
+        let config = ShardedWorkerConfig {
+            node_id: "builder-inc-node".to_owned(),
+            pool: DEFAULT_POOL_ID.to_owned(),
+            availability_zone: None,
+            role: mabox_control::NodeRole::Compute,
+            physical_cpu: 4,
+            overcommit: OvercommitConfig::default(),
+            explicit_cpu: Some(8),
+            explicit_memory_mib: Some(4096),
+            fallback_memory_mib: None,
+            scale_explicit_with_overcommit: false,
+            lifecycle_concurrency: 2,
+            exec_concurrency: 4,
+            drain_concurrency: 4,
+            long_poll_ms: Some(100),
+            active_long_poll_ms: None,
+            active_long_poll_grace: Duration::ZERO,
+            idle_poll_initial: Duration::from_millis(20),
+            idle_poll_max: Duration::from_millis(100),
+            local_gc_interval: None,
+            cloud_only: false,
+            cloud_artifact_rootfs: "/rootfs.ext4".to_owned(),
+            allowed_rootfs_dirs: Vec::new(),
+            profiles: ProfileCatalog::builtin(),
+            log_prefix: "test-builder-inc",
+            on_sandbox_started: None,
+            preemption_checker: None,
+            ingress_registry: None,
+            on_edge_tunnel_addrs: None,
+            release_id: String::new(),
+            agent_version: String::new(),
+            supported_compat_classes: Vec::new(),
+            reattach_capable: false,
+            initial_reattached_sandboxes: Vec::new(),
+            preserved_sandboxes: Vec::new(),
+            handover_flag: None,
+            preserve_on_shutdown: false,
+            checkpoint_on_shutdown: true,
+            drain_strategy: None,
+            drain_handoff_timeout: None,
+            peer_advertise_addr: None,
+            peer_hints: None,
+            metrics: None,
+            isolation_classes: Vec::new(),
+            capabilities: Vec::new(),
+            capacity_cpu_millicores: 0,
+            capacity_gpus: 0,
+            gpu_model: None,
+            gpu_vram_mib: 0,
+            cuda_driver_version: None,
+            gpu_arch: None,
+            cuda_checkpoint_available: false,
+            trusted_tenant_scope: None,
+            dormant_handler: None,
+            mesh_advertise_addr: None,
+            private_mesh: None,
+            vfs_manager: None,
+            peer_client_config: None,
+        };
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let worker_handle = tokio::spawn(run_sharded_worker(
+            transport.clone(),
+            Arc::clone(&shards),
+            config,
+            shutdown_rx,
+            Some(ready_tx),
+        ));
+        ready_rx.await.expect("builder worker registered");
+
+        let parent_digest = "b".repeat(64);
+        {
+            let mut pending = transport.pending.lock().expect("pending");
+            pending.template_builds.push(NodeTemplateBuildDispatch {
+                tenant: "acme".to_owned(),
+                template_id: "py-inc-v2".to_owned(),
+                version: 1,
+                spec: TemplateSpec {
+                    base_image: format!("cas://{parent_digest}"),
+                    base_template_id: Some("py-base".to_owned()),
+                    isolation_class: None,
+                    steps: vec![mabox_control::TemplateBuildStep::Env {
+                        vars: BTreeMap::from([("INC_STEP".to_owned(), "2".to_owned())]),
+                    }],
+                    vcpu_count: 1,
+                    memory_mib: 512,
+                    gpu_count: 0,
+                    disk_size_mib: None,
+                    arch: "amd64".to_owned(),
+                    pool: DEFAULT_POOL_ID.to_owned(),
+                    build_network_allowed_hosts: Vec::new(),
+                    registry_auth_ref: None,
+                    bake_snapshot: true,
+                    profile: None,
+                    harness: None,
+                    auto_prewarm: false,
+                    prewarm_replicas: None,
+                },
+                parent: Some(mabox_control::ResolvedParentTemplate {
+                    template_id: "py-base".to_owned(),
+                    version: 1,
+                    resolved_oci_digest: Some("sha256:parent-oci".to_owned()),
+                    rootfs_digest: Some(parent_digest.clone()),
+                    erofs_digest: None,
+                    golden_snapshot: Some(mabox_control::GoldenSnapshotRef {
+                        source_sandbox: "tmpl-acme-py-base-v1".to_owned(),
+                        checkpoint_id: "golden-v1".to_owned(),
+                        working_set: None,
+                    }),
+                    golden_snapshots_by_compat: BTreeMap::new(),
+                    init_path: Some("/sbin/mabox-init".to_owned()),
+                    oci_metadata: mabox_control::TemplateOciMetadata {
+                        env: BTreeMap::from([("BASE_ENV".to_owned(), "1".to_owned())]),
+                        working_dir: Some("/app".to_owned()),
+                        ..mabox_control::TemplateOciMetadata::default()
+                    },
+                    cache_key: Some("parent-key".to_owned()),
+                }),
+            });
+        }
+        transport.notify.notify_waiters();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if transport
+                    .template_events
+                    .lock()
+                    .expect("template_events")
+                    .iter()
+                    .any(|e| e.status == TemplateStatus::Ready)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("incremental template Ready event delivered");
+
+        {
+            let events = transport.template_events.lock().expect("template_events");
+            let ready = events
+                .iter()
+                .find(|e| e.status == TemplateStatus::Ready)
+                .expect("ready event");
+            assert_eq!(ready.template_id, "py-inc-v2");
+            assert_eq!(ready.rootfs_digest.as_deref(), Some(parent_digest.as_str()));
+            assert!(ready.golden_snapshot.is_some());
+            let meta = ready.oci_metadata.as_ref().expect("oci metadata");
+            assert_eq!(meta.env.get("BASE_ENV").map(String::as_str), Some("1"));
+            assert_eq!(meta.env.get("INC_STEP").map(String::as_str), Some("2"));
+            assert_eq!(meta.working_dir.as_deref(), Some("/app"));
+            assert!(
+                ready
+                    .logs
+                    .iter()
+                    .any(|l| l.contains("incremental template build from parent py-base"))
+            );
         }
 
         let _ = shutdown_tx.send(true);

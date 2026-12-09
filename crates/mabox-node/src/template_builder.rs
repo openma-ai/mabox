@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use mabox_control::{
-    GoldenSnapshotRef, NetworkAction, NetworkPolicy, SandboxPolicy, TemplateBuildStep,
-    TemplateOciMetadata, TemplateSpec, WorkingSetRef,
+    GoldenSnapshotRef, NetworkAction, NetworkPolicy, ResolvedParentTemplate, RestoreMode,
+    SandboxPolicy, TemplateBuildStep, TemplateOciMetadata, TemplateSpec, WorkingSetRef,
 };
 use mabox_core::SandboxId;
 use mabox_core::fsm::node::GpuCheckpointCompatSpec;
@@ -24,7 +24,7 @@ use mabox_oci::{
 };
 use mabox_storage::{
     CheckpointManifest, DEFAULT_ROOTFS_WORKING_SET_MAX_BYTES, DEFAULT_WORKING_SET_MAX_BYTES,
-    LayerStore, WorkingSetProfile,
+    Digest, LayerStore, WorkingSetProfile,
 };
 
 use crate::{CheckpointRef, ExecRequest, RuntimeControl};
@@ -301,6 +301,78 @@ pub fn compute_template_cache_key(base_key: &str, steps: &[TemplateBuildStep]) -
     acc
 }
 
+/// Computes a deterministic SHA-256 build cache key for an incremental build
+/// derived from `parent`, incorporating parent template identity, version,
+/// materialized artifact seed, and the incremental `steps`.
+#[must_use]
+pub fn compute_incremental_template_cache_key(
+    parent: &ResolvedParentTemplate,
+    steps: &[TemplateBuildStep],
+) -> String {
+    let artifact_seed = parent
+        .cache_key
+        .as_deref()
+        .or(parent.rootfs_digest.as_deref())
+        .or(parent.resolved_oci_digest.as_deref())
+        .or_else(|| {
+            parent
+                .golden_snapshot
+                .as_ref()
+                .map(|g| g.checkpoint_id.as_str())
+        })
+        .unwrap_or(parent.template_id.as_str());
+    let seed = format!(
+        "parent:{}:v{}:{artifact_seed}",
+        parent.template_id, parent.version
+    );
+    compute_template_cache_key(&seed, steps)
+}
+
+/// Marks all locally-referenced CAS digests of `parent` (rootfs, EROFS, and
+/// Golden Snapshot manifest blobs) as template-protected in `storage` so local
+/// CAS GC cannot evict parent chunks while an incremental `CoW` build is in flight.
+#[must_use]
+pub fn protect_parent_template_artifacts(
+    storage: &LayerStore,
+    parent: &ResolvedParentTemplate,
+    host_compat_class_id: Option<&str>,
+) -> Vec<Digest> {
+    let mut protected = Vec::new();
+    if let Some(raw) = parent.rootfs_digest.as_deref()
+        && let Ok(digest) = Digest::parse(raw)
+    {
+        protected.push(digest);
+    }
+    if let Some(raw) = parent.erofs_digest.as_deref()
+        && let Ok(digest) = Digest::parse(raw)
+    {
+        protected.push(digest);
+    }
+    if let Some(golden) = parent.golden_snapshot_for_compat(host_compat_class_id)
+        && let Ok(manifest) = storage.load_checkpoint(&golden.source_sandbox, &golden.checkpoint_id)
+    {
+        protected.push(manifest.base_layer.digest.clone());
+        if let Some(delta) = &manifest.writable_delta
+            && let Some(packed) = &delta.packed_blob
+        {
+            protected.push(packed.digest.clone());
+        }
+        if let Some(vm_state) = &manifest.vm_state {
+            protected.push(vm_state.digest.clone());
+        }
+        if let Some(memory) = &manifest.memory {
+            protected.push(memory.digest.clone());
+        }
+        if let Some(chunk_idx) = &manifest.memory_chunk_index {
+            protected.push(chunk_idx.chunked_blob.digest.clone());
+        }
+    }
+    if !protected.is_empty() {
+        storage.mark_template_protected(&protected);
+    }
+    protected
+}
+
 /// Resolves a static Linux `mabox-guest-agent` binary path for injection into
 /// OCI-unpacked rootfs images.
 #[must_use]
@@ -383,6 +455,23 @@ pub fn build_isolated_build_policy_for_host(
         gpu_count: spec.gpu_count,
         ..SandboxPolicy::default()
     }
+}
+
+/// Constructs an isolated build-time-only [`SandboxPolicy`] for an incremental
+/// template `CoW` fork (`RestoreMode::Disk`): uses ONLY the child spec's
+/// `build_network_allowed_hosts` (zero parent egress hosts, zero secrets, zero
+/// mounts) and forces disk-only `CoW` restore so no stale parent VM memory or
+/// processes leak into the incremental build sandbox (ADR-011 / Issue #123).
+#[must_use]
+pub fn build_isolated_incremental_build_policy_for_host(
+    spec: &TemplateSpec,
+    init_path: Option<String>,
+    tap_networking_enabled: bool,
+) -> SandboxPolicy {
+    let mut policy = build_isolated_build_policy_for_host(spec, init_path, tap_networking_enabled);
+    policy.restore_mode = RestoreMode::Disk;
+    policy.disk_size_mib = spec.disk_size_mib;
+    policy
 }
 
 /// Pulls and unpacks an OCI base image into `work_dir` (and optionally packs
@@ -761,6 +850,8 @@ mod tests {
     fn isolated_build_policy_airgaps_when_no_build_hosts_and_allowlists_when_present() {
         let mut spec = TemplateSpec {
             base_image: "python:3.12-slim".to_owned(),
+            base_template_id: None,
+            isolation_class: None,
             steps: Vec::new(),
             vcpu_count: 1,
             memory_mib: 512,
@@ -1035,6 +1126,187 @@ mod tests {
             assert_eq!(buf, vec![u8::try_from(0x30 + ci).expect("u8"); 4096]);
         }
         assert_eq!(lazy_rootfs2.stats().demand_range_fetches, 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn incremental_cow_fork_shares_cas_blocks_protects_parent_and_isolates_build_policy() {
+        use std::collections::BTreeMap;
+        use std::fs;
+        use std::io::{Seek, SeekFrom, Write};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use mabox_control::{
+            GoldenSnapshotRef, ResolvedParentTemplate, RestoreMode, TemplateOciMetadata,
+        };
+        use mabox_storage::LayerStore;
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root =
+            std::env::temp_dir().join(format!("mabox-inc-cow-test-{}-{stamp}", std::process::id()));
+        fs::create_dir_all(&root).expect("mkdir");
+
+        let store = LayerStore::new(root.join("cas"));
+
+        // 1. Materialize a 1 MiB base rootfs image and commit parent Golden Snapshot
+        //    with one 4 KiB modified block at offset 4 KiB.
+        let mut base_bytes = vec![0x11_u8; 1024 * 1024];
+        for (i, chunk) in base_bytes.chunks_mut(4096).enumerate() {
+            chunk[0] = u8::try_from(i % 251).expect("u8");
+        }
+        let base_path = root.join("base.ext4");
+        fs::write(&base_path, &base_bytes).expect("write base");
+        let base_blob = store.put_file(&base_path).expect("put base");
+
+        let mut parent_writable = base_bytes.clone();
+        parent_writable[4096..8192].fill(0xAA);
+        let parent_writable_path = root.join("parent-writable.ext4");
+        let vmstate_path = root.join("vmstate");
+        let mem_path = root.join("mem.raw");
+        fs::write(&parent_writable_path, &parent_writable).expect("write parent writable");
+        fs::write(&vmstate_path, b"parent-vmstate").expect("write vmstate");
+        fs::write(&mem_path, vec![0x22_u8; 64 * 1024]).expect("write mem");
+
+        let parent_manifest = store
+            .commit_checkpoint(
+                "tmpl-acme-parent-v1",
+                "golden-v1",
+                &base_blob.digest,
+                &parent_writable_path,
+                &vmstate_path,
+                &mem_path,
+            )
+            .expect("commit parent golden");
+
+        let parent_ref = ResolvedParentTemplate {
+            template_id: "app-base".to_owned(),
+            version: 1,
+            resolved_oci_digest: Some("sha256:parent".to_owned()),
+            rootfs_digest: Some(base_blob.digest.as_str().to_owned()),
+            erofs_digest: None,
+            golden_snapshot: Some(GoldenSnapshotRef {
+                source_sandbox: "tmpl-acme-parent-v1".to_owned(),
+                checkpoint_id: "golden-v1".to_owned(),
+                working_set: None,
+            }),
+            golden_snapshots_by_compat: BTreeMap::new(),
+            init_path: Some("/sbin/mabox-init".to_owned()),
+            oci_metadata: TemplateOciMetadata {
+                env: BTreeMap::from([("PARENT_ENV".to_owned(), "1".to_owned())]),
+                working_dir: Some("/app".to_owned()),
+                ..TemplateOciMetadata::default()
+            },
+            cache_key: Some("parent-cache-seed".to_owned()),
+        };
+
+        // 2. Parent GC protection pins parent base + delta + memory blobs in LayerStore.
+        let protected = super::protect_parent_template_artifacts(&store, &parent_ref, None);
+        assert!(protected.contains(&base_blob.digest));
+        assert!(store.is_template_protected(&base_blob.digest));
+        if let Some(mem) = &parent_manifest.memory {
+            assert!(store.is_template_protected(&mem.digest));
+        }
+
+        // 3. CoW-fork parent Golden Snapshot via RestoreMode::Disk (`prepare_checkpoint_disk_only`),
+        //    apply a small incremental 4 KiB write at offset 8 KiB, and seal derived checkpoint.
+        let prepared = store
+            .prepare_checkpoint_disk_only(
+                "tmpl-acme-child-v1",
+                "tmpl-acme-parent-v1",
+                "golden-v1",
+                false,
+            )
+            .expect("prepare disk-only cow fork");
+        assert_eq!(prepared.rootfs_base.digest, base_blob.digest);
+        // Verify parent's block at 4 KiB is present on the CoW fork.
+        let forked_bytes = fs::read(&prepared.writable_rootfs).expect("read forked rootfs");
+        assert_eq!(&forked_bytes[4096..8192], &[0xAA_u8; 4096]);
+
+        // Apply only the incremental delta (4 KiB at offset 8 KiB).
+        {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .open(&prepared.writable_rootfs)
+                .expect("open writable");
+            file.seek(SeekFrom::Start(8192)).expect("seek");
+            file.write_all(&[0xBB_u8; 4096]).expect("write delta");
+            file.sync_all().expect("sync");
+        }
+
+        let child_manifest = store
+            .commit_checkpoint(
+                "tmpl-acme-child-v1",
+                "golden-v1",
+                &prepared.rootfs_base.digest,
+                &prepared.writable_rootfs,
+                &vmstate_path,
+                &mem_path,
+            )
+            .expect("commit child golden");
+
+        // Derived template shares the exact same base_layer CAS digest and parent delta block!
+        assert_eq!(
+            child_manifest.base_layer.digest,
+            parent_manifest.base_layer.digest
+        );
+        let child_delta = child_manifest
+            .writable_delta
+            .as_ref()
+            .expect("child writable delta");
+        // Only the 2 modified 4 KiB blocks (parent's + child's) differ from the 1 MiB base!
+        assert!(
+            child_delta.extents.len() <= 2,
+            "unchanged blocks must share base_layer without duplication (got {} extents)",
+            child_delta.extents.len()
+        );
+
+        // 4. Incremental build policy enforces RestoreMode::Disk and strict ADR-011 isolation.
+        let child_spec = TemplateSpec {
+            base_image: String::new(),
+            base_template_id: Some("app-base".to_owned()),
+            isolation_class: None,
+            steps: vec![TemplateBuildStep::Run {
+                cmd: "echo hi".to_owned(),
+                cwd: None,
+                env: BTreeMap::new(),
+            }],
+            vcpu_count: 2,
+            memory_mib: 1024,
+            disk_size_mib: Some(4096),
+            arch: "amd64".to_owned(),
+            pool: "default".to_owned(),
+            build_network_allowed_hosts: vec!["files.pythonhosted.org".to_owned()],
+            registry_auth_ref: Some("env://CHILD_REGISTRY_ONLY".to_owned()),
+            bake_snapshot: true,
+            profile: None,
+            harness: None,
+            auto_prewarm: false,
+            prewarm_replicas: None,
+            gpu_count: 0,
+        };
+        let inc_policy = super::build_isolated_incremental_build_policy_for_host(
+            &child_spec,
+            parent_ref.init_path.clone(),
+            false,
+        );
+        assert_eq!(inc_policy.restore_mode, RestoreMode::Disk);
+        assert_eq!(inc_policy.disk_size_mib, Some(4096));
+        assert_eq!(inc_policy.network.default_egress, NetworkAction::Deny);
+        assert_eq!(
+            inc_policy.network.allowed_hosts,
+            vec!["files.pythonhosted.org".to_owned()]
+        );
+        assert_eq!(inc_policy.secrets.len(), 0);
+        assert_eq!(inc_policy.mounts.len(), 0);
+
+        // Incremental cache key incorporates parent identity/version + steps.
+        let k1 = super::compute_incremental_template_cache_key(&parent_ref, &child_spec.steps);
+        let k2 = super::compute_incremental_template_cache_key(&parent_ref, &[]);
+        assert_ne!(k1, k2);
 
         let _ = fs::remove_dir_all(&root);
     }

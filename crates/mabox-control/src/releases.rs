@@ -1375,8 +1375,11 @@ mod tests {
             template_id: "tpl-building".to_owned(),
             alias: None,
             version: 1,
+            base_template_id: None,
             spec: TemplateSpec {
                 base_image: "alpine:3.20".to_owned(),
+                base_template_id: None,
+                isolation_class: None,
                 steps: Vec::new(),
                 vcpu_count: 1,
                 memory_mib: 512,

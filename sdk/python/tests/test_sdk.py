@@ -351,13 +351,16 @@ def start_mock_server(state: MockState) -> Tuple[ThreadingHTTPServer, str]:
             # Templates CRUD
             if path == "/v1/templates" and method == "POST":
                 tid = str(body_json["template_id"])
+                spec = body_json["spec"]
                 rec = {
                     "tenant": body_json["tenant"],
                     "template_id": tid,
                     "alias": body_json.get("alias"),
                     "version": 1,
                     "status": "ready",
-                    "spec": body_json["spec"],
+                    "base_template_id": body_json.get("base_template_id")
+                    or spec.get("base_template_id"),
+                    "spec": spec,
                     "rootfs_digest": "a" * 64,
                     "init_path": "/sbin/mabox-init",
                     "created_unix_ms": 1_700_000_000_000,
@@ -969,6 +972,28 @@ class TestPythonSdk(unittest.TestCase):
                     Template.get("py", endpoint=endpoint, token="test-tok", tenant="acme")["template_id"],
                     "py-tmpl",
                 )
+                inc_built = (
+                    Template.from_template("py-tmpl")
+                    .run_cmd("pip install pydantic")
+                    .allow_build_hosts(["pypi.org"])
+                    .build("py-tmpl-v2", endpoint=endpoint, token="test-tok", tenant="acme")
+                )
+                self.assertEqual(inc_built["base_template_id"], "py-tmpl")
+                self.assertEqual(inc_built["spec"]["base_template_id"], "py-tmpl")
+                inc_opt = (
+                    Template.from_image("python:3.12-slim")
+                    .run_cmd("echo delta")
+                    .build(
+                        "py-tmpl-v3",
+                        endpoint=endpoint,
+                        token="test-tok",
+                        tenant="acme",
+                        base_template_id="py-tmpl-v2",
+                    )
+                )
+                self.assertEqual(inc_opt["base_template_id"], "py-tmpl-v2")
+                Template.delete("py-tmpl-v3", endpoint=endpoint, token="test-tok", tenant="acme")
+                Template.delete("py-tmpl-v2", endpoint=endpoint, token="test-tok", tenant="acme")
                 Template.delete("py-tmpl", endpoint=endpoint, token="test-tok", tenant="acme")
 
                 created_key = sb.client.create_api_key(tenant="acme", role="tenant", key_id="k-py")

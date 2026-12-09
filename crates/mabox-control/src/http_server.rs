@@ -316,6 +316,8 @@ struct CreateTemplateRequest {
     template_id: String,
     #[serde(default)]
     alias: Option<String>,
+    #[serde(default)]
+    base_template_id: Option<String>,
     spec: TemplateSpec,
     /// When `true` (default), queues an OCI/VM build on a worker node (`Pending`).
     /// When `false`, registers a pre-built `Ready` template directly (requires
@@ -7447,12 +7449,24 @@ impl ControlServer {
         wait_ms: u64,
         principal: &AuthPrincipal,
     ) -> HttpResponse {
-        let req = match serde_json::from_slice::<CreateTemplateRequest>(body) {
+        let mut req = match serde_json::from_slice::<CreateTemplateRequest>(body) {
             Ok(req) => req,
             Err(error) => {
                 return HttpResponse::error(400, format!("invalid template request: {error}"));
             }
         };
+        if let Some(top_base) = req.base_template_id.take() {
+            match req.spec.base_template_id.as_deref() {
+                Some(spec_base) if spec_base != top_base => {
+                    return HttpResponse::error(
+                        400,
+                        "conflicting base_template_id in request and spec",
+                    );
+                }
+                None => req.spec.base_template_id = Some(top_base),
+                _ => {}
+            }
+        }
         if req.tenant.as_deref().is_some_and(|t| t.trim().is_empty()) {
             return HttpResponse::error(400, "template tenant must not be empty");
         }
@@ -7472,6 +7486,96 @@ impl ControlServer {
             return error_response(error);
         }
         let now = unix_now_ms();
+        let mut resolved_parent_id: Option<String> = None;
+        if req.spec.base_template_id.is_some() {
+            let tenant_templates = match self.repo.list_templates(Some(&tenant)).await {
+                Ok(list) => list,
+                Err(error) => return error_response(error),
+            };
+            let probe = TemplateRecord {
+                tenant: tenant.clone(),
+                template_id: req.template_id.clone(),
+                alias: req.alias.clone(),
+                version: 1,
+                status: TemplateStatus::Pending,
+                base_template_id: req.spec.base_template_id.clone(),
+                spec: req.spec.clone(),
+                resolved_oci_digest: None,
+                rootfs_digest: None,
+                erofs_digest: None,
+                erofs_chunk_index_digest: None,
+                canonical_rootfs_digest: None,
+                artifacts_by_format: BTreeMap::new(),
+                golden_snapshot: None,
+                golden_snapshots_by_compat: BTreeMap::new(),
+                golden_vcpu_count: None,
+                golden_memory_mib: None,
+                golden_tap_enabled: None,
+                golden_gpu_compat: None,
+                init_path: None,
+                oci_metadata: TemplateOciMetadata::default(),
+                cache_key: None,
+                assigned_builder_node: None,
+                build_logs: Vec::new(),
+                error: None,
+                created_unix_ms: now,
+                updated_unix_ms: now,
+            };
+            let parent = match crate::resolve_and_validate_incremental_parent(
+                &probe,
+                &tenant_templates,
+                true,
+            ) {
+                Ok(Some(parent)) => parent,
+                Ok(None) => unreachable!("base_template_id was checked Some"),
+                Err(ControlError::InvalidNodeState(msg)) => {
+                    return HttpResponse::error(409, msg);
+                }
+                Err(ControlError::InvalidSpec(msg)) if msg.contains("not found in tenant") => {
+                    return HttpResponse::error(404, msg);
+                }
+                Err(error) => return error_response(error),
+            };
+            resolved_parent_id = Some(parent.template_id.clone());
+            req.spec.base_template_id = Some(parent.template_id.clone());
+            if req.spec.isolation_class.is_none() {
+                req.spec.isolation_class = parent.spec.isolation_class;
+            }
+            if req.spec.base_image.trim().is_empty() {
+                req.spec.base_image = parent
+                    .cas_rootfs_ref()
+                    .unwrap_or_else(|| parent.spec.base_image.clone());
+            }
+            // If target pool already has registered nodes, fail closed when none
+            // of those nodes support the target IsolationClass.
+            if let Ok(state) = self.repo.load_state().await {
+                let target_pool = normalize_pool_id(&req.spec.pool);
+                let target_iso = req.spec.effective_isolation_class();
+                let pool_nodes: Vec<_> = state
+                    .nodes
+                    .iter()
+                    .filter(|n| normalize_pool_id(&n.pool) == target_pool)
+                    .collect();
+                if !pool_nodes.is_empty()
+                    && !pool_nodes.iter().any(|n| {
+                        let classes = if n.isolation_classes.is_empty() {
+                            vec![mabox_core::IsolationClass::MicroVm]
+                        } else {
+                            n.isolation_classes.clone()
+                        };
+                        classes.contains(&target_iso)
+                    })
+                {
+                    return HttpResponse::error(
+                        400,
+                        format!(
+                            "pool {target_pool} has no nodes supporting required isolation_class {}",
+                            target_iso.as_str()
+                        ),
+                    );
+                }
+            }
+        }
         if req.build
             && let Some(limit) = self.config.max_concurrent_builds_per_tenant
         {
@@ -7530,6 +7634,7 @@ impl ControlServer {
             alias: req.alias,
             version: next_version,
             status,
+            base_template_id: resolved_parent_id,
             spec: req.spec,
             resolved_oci_digest: req.resolved_oci_digest,
             rootfs_digest: req.rootfs_digest,
@@ -25716,6 +25821,328 @@ mod tests {
                 .status,
             404
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn incremental_template_baking_http_validation_pins_and_policy_isolation() {
+        let dir = std::env::temp_dir().join(format!("mabox-inc-tmpl-http-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mut cfg = super::ServerConfig::from_mode(true, Some(PathBuf::from("/rootfs.ext4")));
+        cfg.require_api_token = false;
+        cfg.require_node_registration_token = false;
+        let server = ControlServer::build_with_config(
+            dir.join("control.json"),
+            Some(dir.join("control.db")),
+            None,
+            DatabaseSchema::Sqlite,
+            false,
+            cfg,
+        )
+        .expect("build control server");
+
+        // Register a MicroVm worker node in default pool via initial poll.
+        let reg_body = serde_json::to_vec(&serde_json::json!({
+            "node_id": "builder-inc-1",
+            "pool": "default",
+            "capacity_cpu": 8,
+            "capacity_memory_mib": 16384,
+            "isolation_classes": ["micro_vm"],
+            "now_unix_ms": 1000,
+            "restarted": false
+        }))
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/node/poll", None, &reg_body)
+                .await
+                .status,
+            200
+        );
+
+        let parent_digest = "a".repeat(64);
+        // 1. Register a Ready parent template in tenant `acme` with private build credentials & egress.
+        let parent_req = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "template_id": "app-base",
+            "alias": "app-latest",
+            "build": false,
+            "rootfs_digest": parent_digest,
+            "golden_snapshot": {
+                "source_sandbox": "tmpl-acme-app-base-v1",
+                "checkpoint_id": "golden-v1"
+            },
+            "init_path": "/sbin/mabox-init",
+            "oci_metadata": {
+                "env": { "BASE_VAR": "1" },
+                "working_dir": "/app"
+            },
+            "spec": {
+                "base_image": "python:3.12-slim",
+                "arch": "amd64",
+                "vcpu_count": 2,
+                "memory_mib": 1024,
+                "build_network_allowed_hosts": ["pypi.org", "private-registry.internal"],
+                "registry_auth_ref": "env://PRIVATE_PARENT_TOKEN"
+            }
+        }))
+        .unwrap();
+        let parent_resp = server
+            .dispatch_async("POST", "/v1/templates", None, &parent_req)
+            .await;
+        assert_eq!(parent_resp.status, 200);
+
+        // 2. Cross-tenant theft fails closed (404, zero data leakage).
+        let cross_tenant_req = serde_json::to_vec(&serde_json::json!({
+            "tenant": "evil-tenant",
+            "template_id": "stolen-child",
+            "spec": {
+                "base_template_id": "app-base",
+                "arch": "amd64"
+            }
+        }))
+        .unwrap();
+        let cross_resp = server
+            .dispatch_async("POST", "/v1/templates", None, &cross_tenant_req)
+            .await;
+        assert_eq!(cross_resp.status, 404);
+
+        // 3. Incompatible architecture fails closed (400).
+        let bad_arch_req = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "template_id": "app-arm64",
+            "spec": {
+                "base_template_id": "app-base",
+                "arch": "arm64"
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/templates", None, &bad_arch_req)
+                .await
+                .status,
+            400
+        );
+
+        // 4. Incompatible IsolationClass fails closed (400).
+        let bad_iso_req = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "template_id": "app-gvisor",
+            "spec": {
+                "base_template_id": "app-base",
+                "arch": "amd64",
+                "isolation_class": "user_kernel"
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/templates", None, &bad_iso_req)
+                .await
+                .status,
+            400
+        );
+
+        // 5. Self-reference fails closed (400).
+        let self_ref_req = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "template_id": "app-base",
+            "spec": {
+                "base_template_id": "app-base",
+                "arch": "amd64"
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/templates", None, &self_ref_req)
+                .await
+                .status,
+            400
+        );
+
+        // 6. Valid incremental build using parent alias (`app-latest`) with zero `base_image`.
+        let child_req = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "template_id": "app-v2",
+            "spec": {
+                "base_template_id": "app-latest",
+                "arch": "amd64",
+                "vcpu_count": 2,
+                "memory_mib": 1024,
+                "steps": [
+                    { "kind": "run", "cmd": "pip install httpx" },
+                    { "kind": "env", "vars": { "CHILD_VAR": "2" } }
+                ],
+                "build_network_allowed_hosts": ["files.pythonhosted.org"]
+            }
+        }))
+        .unwrap();
+        let child_resp = server
+            .dispatch_async("POST", "/v1/templates", None, &child_req)
+            .await;
+        assert_eq!(child_resp.status, 202);
+        let child_json: serde_json::Value = serde_json::from_slice(&child_resp.body).unwrap();
+        assert_eq!(child_json["base_template_id"], "app-base");
+        assert_eq!(child_json["status"], "pending");
+
+        // 7. Non-Ready parent (`app-v2` is Pending) rejected with 409.
+        let non_ready_parent_req = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "template_id": "app-v3",
+            "spec": {
+                "base_template_id": "app-v2",
+                "arch": "amd64"
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/templates", None, &non_ready_parent_req)
+                .await
+                .status,
+            409
+        );
+
+        // 8. Parent template deletion is blocked (409 Conflict) while incremental build is active.
+        assert_eq!(
+            server
+                .dispatch_async("DELETE", "/v1/templates/app-base?tenant=acme", None, b"")
+                .await
+                .status,
+            409
+        );
+
+        // 9. Worker poll claims the incremental build with resolved parent artifacts and ZERO parent build secrets/hosts.
+        let poll_req = serde_json::to_vec(&serde_json::json!({
+            "node_id": "builder-inc-1",
+            "pool": "default",
+            "capacity_cpu": 8,
+            "capacity_memory_mib": 16384,
+            "isolation_classes": ["micro_vm"],
+            "now_unix_ms": 2000,
+            "restarted": false
+        }))
+        .unwrap();
+        let poll_resp = server
+            .dispatch_async("POST", "/v1/node/poll", None, &poll_req)
+            .await;
+        assert_eq!(poll_resp.status, 200);
+        let poll_json: serde_json::Value = serde_json::from_slice(&poll_resp.body).unwrap();
+        let builds = poll_json["template_builds"].as_array().unwrap();
+        assert_eq!(builds.len(), 1);
+        assert_eq!(builds[0]["template_id"], "app-v2");
+        let parent_dispatch = &builds[0]["parent"];
+        assert_eq!(parent_dispatch["template_id"], "app-base");
+        assert_eq!(parent_dispatch["rootfs_digest"], parent_digest);
+        assert_eq!(
+            parent_dispatch["golden_snapshot"]["checkpoint_id"],
+            "golden-v1"
+        );
+        assert_eq!(parent_dispatch["oci_metadata"]["env"]["BASE_VAR"], "1");
+        assert!(parent_dispatch.get("build_network_allowed_hosts").is_none());
+        assert!(parent_dispatch.get("registry_auth_ref").is_none());
+
+        // Still pinned while Building.
+        assert_eq!(
+            server
+                .dispatch_async("DELETE", "/v1/templates/app-base?tenant=acme", None, b"")
+                .await
+                .status,
+            409
+        );
+
+        // 10. Worker finishes incremental build -> Ready.
+        let finish_ev = serde_json::to_vec(&serde_json::json!({
+            "tenant": "acme",
+            "template_id": "app-v2",
+            "version": 1,
+            "node_id": "builder-inc-1",
+            "status": "ready",
+            "rootfs_digest": parent_digest,
+            "golden_snapshot": {
+                "source_sandbox": "tmpl-acme-app-v2-v1",
+                "checkpoint_id": "golden-v1"
+            },
+            "golden_vcpu_count": 2,
+            "golden_memory_mib": 1024,
+            "golden_tap_enabled": false,
+            "init_path": "/sbin/mabox-init",
+            "oci_metadata": {
+                "env": { "BASE_VAR": "1", "CHILD_VAR": "2" },
+                "working_dir": "/app"
+            },
+            "at_unix_ms": 3000
+        }))
+        .unwrap();
+        assert_eq!(
+            server
+                .dispatch_async("POST", "/v1/templates/event", None, &finish_ev)
+                .await
+                .status,
+            200
+        );
+
+        // 11. Runtime sandbox created from derived template inherits merged env/workdir
+        // and NEVER leaks build-time egress hosts (neither parent's nor child's).
+        let create_sb = serde_json::to_vec(&serde_json::json!({
+            "op": "create",
+            "tenant": "acme",
+            "sandbox": "sb-from-v2",
+            "template": "app-v2",
+            "spec": {
+                "image_ref": "/rootfs.ext4",
+                "vcpu_count": 2,
+                "memory_mib": 1024,
+                "renewal_window_ms": 30000
+            },
+            "policy": {
+                "network": {
+                    "default_ingress": "Deny",
+                    "default_egress": "Deny",
+                    "allowed_hosts": []
+                }
+            },
+            "idempotency_key": "create-sb-v2-1",
+            "now_unix_ms": 4000
+        }))
+        .unwrap();
+        let sb_resp = server
+            .dispatch_async("POST", "/v1/command", None, &create_sb)
+            .await;
+        assert_eq!(sb_resp.status, 200);
+        let sb_json: serde_json::Value = serde_json::from_slice(&sb_resp.body).unwrap();
+        assert_eq!(
+            sb_json["sandbox"]["policy"]["template_env"]["BASE_VAR"],
+            "1"
+        );
+        assert_eq!(
+            sb_json["sandbox"]["policy"]["template_env"]["CHILD_VAR"],
+            "2"
+        );
+        assert_eq!(sb_json["sandbox"]["policy"]["template_workdir"], "/app");
+        assert_eq!(
+            sb_json["sandbox"]["policy"]["network"]["default_egress"],
+            "Deny"
+        );
+        assert!(
+            sb_json["sandbox"]["policy"]["network"]
+                .get("allowed_hosts")
+                .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+        );
+
+        // 12. Once incremental build is Ready (no active build), parent can be deleted cleanly.
+        assert_eq!(
+            server
+                .dispatch_async("DELETE", "/v1/templates/app-base?tenant=acme", None, b"")
+                .await
+                .status,
+            200
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

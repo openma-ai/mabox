@@ -7,7 +7,12 @@
 
 use std::collections::BTreeMap;
 
+use mabox_core::IsolationClass;
 use mabox_core::fsm::node::GpuCheckpointCompatSpec;
+use mabox_core::fsm::rollout::{
+    IncrementalTemplateParentError, check_template_lineage_acyclic,
+    is_template_pinned_by_active_incremental_build, validate_incremental_template_parent,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -140,8 +145,17 @@ fn default_template_arch() -> String {
 pub struct TemplateSpec {
     /// Base image source: OCI reference (`python:3.12-slim`, `ghcr.io/org/img:tag`,
     /// `oci-layout:///path`), content-addressed blob (`cas://<sha256>`), or local
-    /// `.ext4` path (`/rootfs.ext4`).
+    /// `.ext4` path (`/rootfs.ext4`). May be omitted when `base_template_id` is set.
+    #[serde(default)]
     pub base_image: String,
+    /// Optional parent `Ready` template ID (or alias) in the same tenant to CoW-fork
+    /// from for incremental baking instead of unpacking a cold OCI rootfs (Issue #123).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_template_id: Option<String>,
+    /// Optional target [`IsolationClass`] for this template (defaults to `MicroVm`
+    /// for cold builds, or inherits from `base_template_id` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation_class: Option<IsolationClass>,
     /// Ordered build steps run inside the isolated build VM.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<TemplateBuildStep>,
@@ -196,14 +210,36 @@ pub struct TemplateSpec {
 }
 
 impl TemplateSpec {
+    /// Returns the effective target [`IsolationClass`] for this template spec
+    /// (defaulting to [`IsolationClass::MicroVm`] when omitted).
+    #[must_use]
+    pub fn effective_isolation_class(&self) -> IsolationClass {
+        self.isolation_class.unwrap_or(IsolationClass::MicroVm)
+    }
+
     /// Validates all fields fail-closed.
     ///
     /// # Errors
     ///
     /// Returns [`ControlError::InvalidSpec`] when any field is empty, unsafe,
     /// or contains disallowed values.
+    #[allow(clippy::too_many_lines)]
     pub fn validate(&self) -> Result<(), ControlError> {
-        if self.base_image.trim().is_empty()
+        if let Some(base_id) = &self.base_template_id {
+            validate_template_id(base_id)?;
+            if !self.base_image.is_empty()
+                && (self.base_image.trim().is_empty()
+                    || self
+                        .base_image
+                        .bytes()
+                        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace()))
+            {
+                return Err(ControlError::InvalidSpec(format!(
+                    "invalid template base_image: {:?}",
+                    self.base_image
+                )));
+            }
+        } else if self.base_image.trim().is_empty()
             || self
                 .base_image
                 .bytes()
@@ -316,6 +352,10 @@ pub struct TemplateRecord {
     pub alias: Option<String>,
     pub version: u64,
     pub status: TemplateStatus,
+    /// Resolved canonical parent template ID when incrementally baked from an
+    /// existing `Ready` template via `CoW` fork (Issue #123).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_template_id: Option<String>,
     pub spec: TemplateSpec,
     /// Pinned OCI manifest digest (`sha256:...`) resolved during build.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -387,6 +427,39 @@ impl TemplateRecord {
     #[must_use]
     pub fn pool(&self) -> &str {
         normalize_pool_id(&self.spec.pool)
+    }
+
+    /// Returns the parent template identifier if this template was incrementally
+    /// derived from a parent template, checking top-level lineage first.
+    #[must_use]
+    pub fn effective_base_template_id(&self) -> Option<&str> {
+        self.base_template_id
+            .as_deref()
+            .or(self.spec.base_template_id.as_deref())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Returns the effective target [`IsolationClass`] for this template.
+    #[must_use]
+    pub fn effective_isolation_class(&self) -> IsolationClass {
+        self.spec.effective_isolation_class()
+    }
+
+    /// Returns `true` if this template has at least one materialized base
+    /// artifact (`golden_snapshot`, `rootfs_digest`, `canonical_rootfs_digest`,
+    /// `erofs_digest`, or `cas://` / local rootfs path) suitable for `CoW` forking.
+    #[must_use]
+    pub fn has_materialized_base_artifact(&self) -> bool {
+        self.golden_snapshot.is_some()
+            || !self.golden_snapshots_by_compat.is_empty()
+            || self.rootfs_digest.as_deref().is_some_and(|d| !d.is_empty())
+            || self
+                .canonical_rootfs_digest
+                .as_deref()
+                .is_some_and(|d| !d.is_empty())
+            || self.effective_erofs_digest().is_some()
+            || self.spec.base_image.starts_with('/')
+            || self.spec.base_image.starts_with("cas://")
     }
 
     /// Returns the `cas://<sha256>` rootfs reference when built into CAS.
@@ -538,6 +611,76 @@ impl TemplateRecord {
     }
 }
 
+/// Resolved parent `Ready` template artifacts delivered to a worker node for
+/// incremental CoW-forked baking (Issue #123).
+///
+/// Structurally omits parent `build_network_allowed_hosts` and
+/// `registry_auth_ref` so build-time parent credentials and egress allowlists
+/// can NEVER leak into derived incremental builds or runtime sandboxes (ADR-011).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ResolvedParentTemplate {
+    pub template_id: String,
+    pub version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_oci_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rootfs_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erofs_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub golden_snapshot: Option<GoldenSnapshotRef>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub golden_snapshots_by_compat: BTreeMap<String, GoldenSnapshotRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init_path: Option<String>,
+    #[serde(default)]
+    pub oci_metadata: TemplateOciMetadata,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_key: Option<String>,
+}
+
+impl ResolvedParentTemplate {
+    /// Projects a `Ready` parent [`TemplateRecord`] into a build-safe
+    /// [`ResolvedParentTemplate`] carrying only materialized artifacts and
+    /// effective runtime metadata (never parent build credentials or egress).
+    #[must_use]
+    pub fn from_record(parent: &TemplateRecord) -> Self {
+        let mut oci_metadata = parent.oci_metadata.clone();
+        oci_metadata.env = parent.effective_env();
+        oci_metadata.working_dir = parent.effective_workdir();
+        Self {
+            template_id: parent.template_id.clone(),
+            version: parent.version,
+            resolved_oci_digest: parent.resolved_oci_digest.clone(),
+            rootfs_digest: parent
+                .rootfs_digest
+                .clone()
+                .or_else(|| parent.canonical_rootfs_digest.clone()),
+            erofs_digest: parent.effective_erofs_digest().map(str::to_owned),
+            golden_snapshot: parent.golden_snapshot.clone(),
+            golden_snapshots_by_compat: parent.golden_snapshots_by_compat.clone(),
+            init_path: parent.init_path.clone(),
+            oci_metadata,
+            cache_key: parent.cache_key.clone(),
+        }
+    }
+
+    /// Resolves the best parent Golden Snapshot matching `compat_class_id`,
+    /// falling back to the primary `golden_snapshot` for disk-only `CoW` fork.
+    #[must_use]
+    pub fn golden_snapshot_for_compat(
+        &self,
+        compat_class_id: Option<&str>,
+    ) -> Option<&GoldenSnapshotRef> {
+        if let Some(cid) = compat_class_id.filter(|s| !s.is_empty())
+            && let Some(matched) = self.golden_snapshots_by_compat.get(cid)
+        {
+            return Some(matched);
+        }
+        self.golden_snapshot.as_ref()
+    }
+}
+
 /// Template build assignment returned to a polling worker node via `/v1/node/poll`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct NodeTemplateBuildDispatch {
@@ -545,6 +688,9 @@ pub struct NodeTemplateBuildDispatch {
     pub template_id: String,
     pub version: u64,
     pub spec: TemplateSpec,
+    /// Resolved parent `Ready` template artifacts when `spec.base_template_id` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<ResolvedParentTemplate>,
 }
 
 /// Background artifact cache pre-warm instruction delivered to a worker node
@@ -640,6 +786,207 @@ pub fn validate_template_id(name: &str) -> Result<(), ControlError> {
     {
         return Err(ControlError::InvalidSpec(format!(
             "invalid template id {name:?}: expected 1..=128 ASCII [A-Za-z0-9._-] not starting with '-' or '.'"
+        )));
+    }
+    Ok(())
+}
+
+/// Maximum allowed parent lineage chain depth for incremental templates.
+pub const MAX_TEMPLATE_LINEAGE_DEPTH: usize = 64;
+
+/// Resolves and validates an incremental template's `base_template_id` lineage
+/// fail-closed against `tenant_templates` by delegating to the pure FVDD guards
+/// in [`mabox_core::fsm::rollout`].
+///
+/// When `require_ready_parent` is `true` (used for `Pending` builds and
+/// `POST /v1/templates`), the parent MUST exist in the exact same tenant, be in
+/// `Ready` state, have a materialized base artifact, and match normalized CPU
+/// architecture and target [`IsolationClass`]. Self-references and lineage
+/// cycles are ALWAYS rejected.
+///
+/// # Errors
+///
+/// Returns [`ControlError::InvalidSpec`] or [`ControlError::InvalidNodeState`]
+/// on any validation failure.
+#[allow(clippy::too_many_lines)]
+pub fn resolve_and_validate_incremental_parent<'a>(
+    child: &TemplateRecord,
+    tenant_templates: &'a [TemplateRecord],
+    require_ready_parent: bool,
+) -> Result<Option<&'a TemplateRecord>, ControlError> {
+    let Some(base_ref) = child.effective_base_template_id() else {
+        return Ok(None);
+    };
+    validate_template_id(base_ref)?;
+    if base_ref == child.template_id || child.alias.as_deref() == Some(base_ref) {
+        return Err(ControlError::InvalidSpec(format!(
+            "template {} cannot reference itself as base_template_id",
+            child.template_id
+        )));
+    }
+
+    let parent = tenant_templates
+        .iter()
+        .find(|t| t.tenant == child.tenant && t.template_id == base_ref)
+        .or_else(|| {
+            tenant_templates
+                .iter()
+                .find(|t| t.tenant == child.tenant && t.alias.as_deref() == Some(base_ref))
+        });
+
+    let Some(parent) = parent else {
+        if require_ready_parent {
+            return Err(ControlError::InvalidSpec(format!(
+                "base template {base_ref} not found in tenant {}",
+                child.tenant
+            )));
+        }
+        return Ok(None);
+    };
+
+    let parent_iso = parent.effective_isolation_class();
+    let child_iso = child.spec.isolation_class.unwrap_or(parent_iso);
+
+    if require_ready_parent {
+        if let Err(err) = validate_incremental_template_parent(
+            &child.tenant,
+            &child.template_id,
+            child.alias.as_deref(),
+            &child.spec.arch,
+            child_iso,
+            &parent.tenant,
+            &parent.template_id,
+            parent.status.as_fsm_status(),
+            &parent.spec.arch,
+            parent_iso,
+        ) {
+            return Err(match err {
+                IncrementalTemplateParentError::CrossTenantParent
+                | IncrementalTemplateParentError::ParentNotFound => {
+                    ControlError::InvalidSpec(format!(
+                        "base template {base_ref} not found in tenant {}",
+                        child.tenant
+                    ))
+                }
+                IncrementalTemplateParentError::SelfReference => {
+                    ControlError::InvalidSpec(format!(
+                        "template {} cannot reference itself as base_template_id",
+                        child.template_id
+                    ))
+                }
+                IncrementalTemplateParentError::ParentNotReady => {
+                    ControlError::InvalidNodeState(format!(
+                        "base template {} is not ready (status={})",
+                        parent.template_id,
+                        parent.status.as_str()
+                    ))
+                }
+                IncrementalTemplateParentError::IncompatibleArch => {
+                    ControlError::InvalidSpec(format!(
+                        "base template {} arch {:?} is incompatible with target arch {:?}",
+                        parent.template_id, parent.spec.arch, child.spec.arch
+                    ))
+                }
+                IncrementalTemplateParentError::IncompatibleIsolationClass => {
+                    ControlError::InvalidSpec(format!(
+                        "base template {} isolation_class {} is incompatible with target isolation_class {}",
+                        parent.template_id,
+                        parent_iso.as_str(),
+                        child_iso.as_str()
+                    ))
+                }
+                IncrementalTemplateParentError::CycleDetected => {
+                    ControlError::InvalidSpec(format!(
+                        "template {} base_template_id {} creates a lineage cycle",
+                        child.template_id, parent.template_id
+                    ))
+                }
+            });
+        }
+        if !parent.has_materialized_base_artifact() {
+            return Err(ControlError::InvalidSpec(format!(
+                "base template {} has no materialized rootfs or golden snapshot artifact to fork from",
+                parent.template_id
+            )));
+        }
+    } else if parent.template_id == child.template_id
+        || child.alias.as_deref() == Some(parent.template_id.as_str())
+    {
+        return Err(ControlError::InvalidSpec(format!(
+            "template {} cannot reference itself as base_template_id",
+            child.template_id
+        )));
+    }
+
+    let mut parent_edges: BTreeMap<&str, &str> = BTreeMap::new();
+    for tmpl in tenant_templates {
+        if tmpl.tenant == child.tenant
+            && let Some(p_id) = tmpl.effective_base_template_id()
+        {
+            parent_edges.insert(tmpl.template_id.as_str(), p_id);
+        }
+    }
+    if let Err(err) = check_template_lineage_acyclic(
+        &child.template_id,
+        &parent.template_id,
+        &parent_edges,
+        MAX_TEMPLATE_LINEAGE_DEPTH,
+    ) {
+        return Err(match err {
+            IncrementalTemplateParentError::SelfReference => ControlError::InvalidSpec(format!(
+                "template {} cannot reference itself as base_template_id",
+                child.template_id
+            )),
+            _ => ControlError::InvalidSpec(format!(
+                "template {} base_template_id {} creates a lineage cycle",
+                child.template_id, parent.template_id
+            )),
+        });
+    }
+
+    Ok(Some(parent))
+}
+
+/// Normalizes an incremental child [`TemplateRecord`] against its validated
+/// parent: pins canonical `base_template_id`, inherits omitted `isolation_class`,
+/// and populates empty `base_image` from the parent's CAS rootfs or base image.
+pub fn normalize_template_record_with_parent(record: &mut TemplateRecord, parent: &TemplateRecord) {
+    record.base_template_id = Some(parent.template_id.clone());
+    record.spec.base_template_id = Some(parent.template_id.clone());
+    if record.spec.isolation_class.is_none() {
+        record.spec.isolation_class = parent.spec.isolation_class;
+    }
+    if record.spec.base_image.trim().is_empty() {
+        record.spec.base_image = parent
+            .cas_rootfs_ref()
+            .unwrap_or_else(|| parent.spec.base_image.clone());
+    }
+}
+
+/// Fails closed when deleting `target_template_id` in `tenant` would invalidate
+/// an active (`Pending` or `Building`) incremental template build referencing it.
+///
+/// # Errors
+///
+/// Returns [`ControlError::InvalidNodeState`] describing the active incremental
+/// build pin (mapped to HTTP `409 Conflict`).
+pub fn check_template_delete_safety(
+    tenant: &str,
+    target_template_id: &str,
+    tenant_templates: &[TemplateRecord],
+) -> Result<(), ControlError> {
+    if let Some(child) = tenant_templates.iter().find(|t| {
+        t.tenant == tenant
+            && is_template_pinned_by_active_incremental_build(
+                target_template_id,
+                t.effective_base_template_id(),
+                t.status.as_fsm_status(),
+            )
+    }) {
+        return Err(ControlError::InvalidNodeState(format!(
+            "template {tenant}/{target_template_id} is pinned by active incremental build {} (status={})",
+            child.template_id,
+            child.status.as_str()
         )));
     }
     Ok(())
@@ -754,8 +1101,11 @@ mod tests {
             alias: None,
             version: 1,
             status: TemplateStatus::Ready,
+            base_template_id: None,
             spec: TemplateSpec {
                 base_image: "/dev-rootfs.ext4".to_owned(),
+                base_template_id: None,
+                isolation_class: None,
                 steps: Vec::new(),
                 vcpu_count: 2,
                 memory_mib: 2048,
@@ -854,8 +1204,11 @@ mod tests {
             alias: None,
             version: 2,
             status: TemplateStatus::Building,
+            base_template_id: None,
             spec: TemplateSpec {
                 base_image: "/rootfs.ext4".to_owned(),
+                base_template_id: None,
+                isolation_class: None,
                 steps: Vec::new(),
                 vcpu_count: 1,
                 memory_mib: 512,

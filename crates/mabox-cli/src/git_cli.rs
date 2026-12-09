@@ -85,7 +85,7 @@ fn print_git_help() {
            attach <mr> [ACP OPTIONS] [-- <cmd...>]      Bridge directly into `mabox acp` 3-pipe WSS for instant human takeover\n\
            deploy <mr> [OPTIONS]                        Promote verified change (`--prod`, `--canary <pct>`, `--mode auto|isolate|service`, `--domain`)\n\
            merge <mr> [OPTIONS]                         Enqueue change into Speculative CoW Merge Queue (`--verify-cmd`, `--json`)\n\
-           dataset export [OPTIONS]                     Export opted-in trajectories (`--format rlvr,dpo,sft`, `--since <dur>`, `--out <path>`, `--tenant <t>`)"
+           dataset <export|policy|opt-in> [OPTIONS]     Manage fail-closed RLVR/DPO/SFT opt-in gates and export trajectories"
     );
 }
 
@@ -1033,6 +1033,7 @@ pub(crate) fn parse_dataset_export_args(
     }))
 }
 
+#[allow(clippy::too_many_lines)]
 async fn cmd_git_dataset(
     globals: &mut GlobalOpts,
     endpoint: &str,
@@ -1041,13 +1042,168 @@ async fn cmd_git_dataset(
 ) -> Result<(), String> {
     let Some((action, sub_args)) = args.split_first() else {
         println!(
-            "Usage: mabox git dataset export --format rlvr,dpo,sft [--since <dur>] [--out <path>] [--repo <owner/repo>] [--tenant <t>]"
+            "Usage:\n  mabox git dataset export --format rlvr,dpo,sft [--since <dur>] [--out <path>] [--repo <owner/repo>] [--tenant <t>]\n  mabox git dataset policy <get|set> <owner/repo> [--tenant <t>] [--export-for-training true|false]\n  mabox git dataset opt-in <trace_id> [--enable|--disable] [--tenant <t>]"
         );
         return Ok(());
     };
+    let client = git_client(endpoint, globals.token.clone(), grant)?;
+
+    if action == "policy" {
+        let Some((sub, policy_args)) = sub_args.split_first() else {
+            println!("Usage: mabox git dataset policy <get|set> <owner/repo> [OPTIONS]");
+            return Ok(());
+        };
+        match sub.as_str() {
+            "get" => {
+                let repo = policy_args
+                    .first()
+                    .ok_or_else(|| "usage: mabox git dataset policy get <owner/repo>".to_owned())?;
+                let Some((owner, name)) = repo.trim().split_once('/') else {
+                    return Err(format!("invalid repo slug {repo:?}; expected <owner/repo>"));
+                };
+                let resp: Value = client
+                    .get_json(&format!(
+                        "/v1/repos/{}/{}/policy",
+                        percent_encode_segment(owner),
+                        percent_encode_segment(name)
+                    ))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+                );
+                return Ok(());
+            }
+            "set" => {
+                let mut repo: Option<String> = None;
+                let mut tenant_id: Option<String> = None;
+                let mut export_for_training = false;
+                let mut i = 0;
+                while i < policy_args.len() {
+                    match policy_args[i].as_str() {
+                        "--tenant" => {
+                            tenant_id = Some(take_value(policy_args, &mut i, "--tenant")?);
+                        }
+                        "--export-for-training" => {
+                            let raw = take_value(policy_args, &mut i, "--export-for-training")?;
+                            export_for_training = match raw.trim().to_ascii_lowercase().as_str() {
+                                "true" | "1" | "yes" => true,
+                                "false" | "0" | "no" => false,
+                                _ => {
+                                    return Err(format!(
+                                        "invalid --export-for-training {raw:?} (expected true|false)"
+                                    ));
+                                }
+                            };
+                        }
+                        "--enable" => {
+                            export_for_training = true;
+                            i += 1;
+                        }
+                        "--disable" => {
+                            export_for_training = false;
+                            i += 1;
+                        }
+                        "--json" => {
+                            globals.json_output = true;
+                            i += 1;
+                        }
+                        other if !other.starts_with('-') && repo.is_none() => {
+                            repo = Some(other.to_owned());
+                            i += 1;
+                        }
+                        other => {
+                            return Err(format!(
+                                "unknown option for `dataset policy set`: {other}"
+                            ));
+                        }
+                    }
+                }
+                let repo = repo.ok_or_else(|| "missing <owner/repo>".to_owned())?;
+                let Some((owner, name)) = repo.trim().split_once('/') else {
+                    return Err(format!("invalid repo slug {repo:?}; expected <owner/repo>"));
+                };
+                let payload = json!({
+                    "tenant_id": tenant_id,
+                    "export_for_training": export_for_training,
+                    "grant_id": grant,
+                });
+                let resp: Value = client
+                    .put_json(
+                        &format!(
+                            "/v1/repos/{}/{}/policy",
+                            percent_encode_segment(owner),
+                            percent_encode_segment(name)
+                        ),
+                        &payload,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+                );
+                return Ok(());
+            }
+            other => {
+                return Err(format!(
+                    "unknown `mabox git dataset policy` action {other:?} (expected get|set)"
+                ));
+            }
+        }
+    }
+
+    if action == "opt-in" {
+        let mut trace_id: Option<String> = None;
+        let mut opt_in = true;
+        let mut tenant_id: Option<String> = None;
+        let mut i = 0;
+        while i < sub_args.len() {
+            match sub_args[i].as_str() {
+                "--enable" => {
+                    opt_in = true;
+                    i += 1;
+                }
+                "--disable" => {
+                    opt_in = false;
+                    i += 1;
+                }
+                "--tenant" => tenant_id = Some(take_value(sub_args, &mut i, "--tenant")?),
+                "--json" => {
+                    globals.json_output = true;
+                    i += 1;
+                }
+                other if !other.starts_with('-') && trace_id.is_none() => {
+                    trace_id = Some(other.to_owned());
+                    i += 1;
+                }
+                other => return Err(format!("unknown option for `dataset opt-in`: {other}")),
+            }
+        }
+        let tid = trace_id.ok_or_else(|| "missing <trace_id>".to_owned())?;
+        let payload = json!({
+            "training_opt_in": opt_in,
+            "tenant_id": tenant_id,
+            "grant_id": grant,
+        });
+        let resp: Value = client
+            .post_json(
+                &format!("/v1/trajectories/{}/opt-in", percent_encode_segment(&tid)),
+                &payload,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+
     if action != "export" {
         return Err(format!(
-            "unknown `mabox git dataset` action {action:?} (expected `export`)"
+            "unknown `mabox git dataset` action {action:?} (expected export|policy|opt-in)"
         ));
     }
 
@@ -1060,7 +1216,6 @@ async fn cmd_git_dataset(
         return Ok(());
     };
 
-    let client = git_client(endpoint, globals.token.clone(), grant)?;
     let payload = json!({
         "tenant_id": parsed.tenant_id,
         "formats": parsed.formats,

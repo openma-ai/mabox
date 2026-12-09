@@ -22,9 +22,9 @@
 //! - `GET  /v1/changes/{id}/attach`
 //! - `GET  /v1/decisions` · `POST /v1/decisions` · `GET /v1/decisions/{id}` · `POST /v1/decisions/{id}/resolve`
 //! - `GET  /v1/repos/{owner}/{repo}/commit-guard` · `PUT /v1/repos/{owner}/{repo}/commit-guard`
+//! - `GET  /v1/repos/{owner}/{repo}/policy` · `PUT /v1/repos/{owner}/{repo}/policy`
 //! - `GET  /v1/merge-queue`
-//! - `GET  /v1/trajectories`
-//! - `GET  /v1/trajectories/{id}`
+//! - `GET  /v1/trajectories` · `GET /v1/trajectories/{id}` · `POST /v1/trajectories/{id}/opt-in`
 //! - `POST /v1/datasets/export`
 //! - `GET  /v1/repos/{owner}/{repo}/refs`
 //! - `GET  /v1/repos/{owner}/{repo}/wal`
@@ -60,7 +60,7 @@ use crate::runner::{
     CreateDecisionRequest, CreateIntentRequest, CreateSubIntentRequest, DeployChangeRequest,
     ForgeCompanion, IssueGrantRequest, MergeChangeRequest, RegisterMirrorRequest,
     ResolveDecisionRequest, ReviewChangeRequest, RunIssueRequest, SetCommitGuardRequest,
-    VerifyChangeRequest,
+    SetRepoPolicyRequest, SetTrajectoryOptInRequest, VerifyChangeRequest,
 };
 
 const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -646,6 +646,32 @@ async fn dispatch_request(
                 Err(err) => companion_error_response(&err),
             };
         }
+        if method == Method::GET && sub == "policy" {
+            return match companion.get_repo_policy(&owner, &repo) {
+                Ok(policy) => json_response(StatusCode::OK, &policy),
+                Err(err) => companion_error_response(&err),
+            };
+        }
+        if method == Method::PUT && sub == "policy" {
+            let parsed: SetRepoPolicyRequest = match serde_json::from_slice(&body_bytes) {
+                Ok(v) => v,
+                Err(err) => {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        &format!("invalid repo policy JSON: {err}"),
+                    );
+                }
+            };
+            return match companion.set_repo_policy_with_grant(
+                &owner,
+                &repo,
+                &parsed,
+                grant_header.as_deref(),
+            ) {
+                Ok(policy) => json_response(StatusCode::OK, &policy),
+                Err(err) => companion_error_response(&err),
+            };
+        }
     }
 
     if method == Method::POST
@@ -832,15 +858,35 @@ async fn dispatch_request(
         }
     }
 
-    if method == Method::GET
-        && let Some(trace_id) = path.strip_prefix("/v1/trajectories/")
-        && !trace_id.is_empty()
-        && !trace_id.contains('/')
-    {
-        return match companion.get_trajectory_detail(&percent_decode(trace_id)) {
-            Ok(detail) => json_response(StatusCode::OK, &detail),
-            Err(err) => companion_error_response(&err),
-        };
+    if let Some(rest) = path.strip_prefix("/v1/trajectories/") {
+        if method == Method::POST
+            && let Some(trace_id) = rest.strip_suffix("/opt-in")
+            && !trace_id.is_empty()
+        {
+            let parsed: SetTrajectoryOptInRequest = match serde_json::from_slice(&body_bytes) {
+                Ok(v) => v,
+                Err(err) => {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        &format!("invalid trajectory opt-in JSON: {err}"),
+                    );
+                }
+            };
+            return match companion.set_trajectory_opt_in_with_grant(
+                &percent_decode(trace_id),
+                &parsed,
+                grant_header.as_deref(),
+            ) {
+                Ok(record) => json_response(StatusCode::OK, &record),
+                Err(err) => companion_error_response(&err),
+            };
+        }
+        if method == Method::GET && !rest.is_empty() && !rest.contains('/') {
+            return match companion.get_trajectory_detail(&percent_decode(rest)) {
+                Ok(detail) => json_response(StatusCode::OK, &detail),
+                Err(err) => companion_error_response(&err),
+            };
+        }
     }
 
     if method == Method::POST && path == "/v1/datasets/export" {
@@ -853,7 +899,7 @@ async fn dispatch_request(
                 );
             }
         };
-        return match companion.export_datasets(&parsed) {
+        return match companion.export_datasets_with_grant(&parsed, grant_header.as_deref()) {
             Ok(resp) => json_response(StatusCode::OK, &resp),
             Err(err) => companion_error_response(&err),
         };

@@ -2656,4 +2656,266 @@ mod tests {
 
         running.shutdown().await;
     }
+
+    /// Verifies Issue #153 against a real embedded `ControlServer` (`mabox dev`) +
+    /// real Ed25519 `AttestationSigner`: multi-attempt runs record real signed
+    /// attestations, dataset export fails closed until explicit authenticated
+    /// repo-policy + trajectory opt-in, and exported RLVR/SFT JSONL preserves real
+    /// Ed25519 attestation metadata and `base_template_cas`.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn dev_server_multi_attempt_run_enforces_opt_in_and_exports_attested_rlvr_sft() {
+        use mabox_git::{
+            CapabilityLevel, DatasetExportRequest, DatasetFormat, ForgeCompanion, GitObject,
+            HttpGitHubApiClient, HttpMaboxPublicApiClient, InMemoryCasStore, IssueGrantRequest,
+            MaboxPublicApiClient, Principal, RegisterMirrorRequest, RunIssueRequest,
+            SetRepoPolicyRequest, SetTrajectoryOptInRequest, SqliteForgeStore, build_commit_object,
+            build_packfile_v2, build_tree_hierarchy_from_files,
+        };
+        use std::collections::BTreeMap;
+
+        let dir = TempDir::new("forge-rl-export");
+        let mut opts = DevServerOptions::local_defaults(
+            "127.0.0.1:0".to_owned(),
+            dir.0.clone(),
+            "forge-rl-node".to_owned(),
+            RuntimeSelection::InMemory,
+            LocalStoreKind::Sqlite,
+        );
+        opts.capacity_cpu = Some(32);
+        opts.capacity_memory_mib = Some(8192);
+        opts.max_host_memory_pct = 0;
+        let running = start_dev_server(opts).await.expect("start dev server");
+        let endpoint = format!("http://{}", running.addr);
+
+        let git_mabox =
+            HttpMaboxPublicApiClient::new(&endpoint, "default", None).expect("init client");
+        let raw_client = ApiClient::new(&endpoint, None).expect("raw client");
+        let harness_cas = format!("cas://{}", "b".repeat(64));
+        for harness_id in ["codex", "claude-code"] {
+            let _: Value = raw_client
+                .post_json(
+                    "/v1/harnesses",
+                    &json!({
+                        "id": harness_id,
+                        "version": "1.0.0",
+                        "artifacts_by_arch": {
+                            "linux/amd64": harness_cas,
+                            "linux/arm64": harness_cas
+                        },
+                        "override_paths": [format!("/usr/local/bin/{harness_id}")],
+                        "acp_command": ["/bin/echo", format!("{harness_id}-solved")]
+                    }),
+                )
+                .await
+                .expect("register harness in HarnessCatalog");
+        }
+        let _: Value = raw_client
+            .post_json(
+                "/v1/templates",
+                &json!({
+                    "tenant": "default",
+                    "template_id": "tmpl-rl-real-dev",
+                    "build": false,
+                    "spec": {
+                        "base_image": "/rootfs.ext4"
+                    }
+                }),
+            )
+            .await
+            .expect("register ready local template");
+        let pub_keys = git_mabox
+            .get_attestation_public_keys()
+            .await
+            .expect("fetch real attestation public key");
+        assert_eq!(pub_keys.len(), 1);
+        let expected_key_id = pub_keys[0].key_id.clone();
+
+        let store = Arc::new(SqliteForgeStore::open_in_memory().expect("store"));
+        let cas = Arc::new(InMemoryCasStore::new());
+        let gh = Arc::new(HttpGitHubApiClient::new("http://127.0.0.1:9", None).expect("gh"));
+        let companion = ForgeCompanion::new(
+            Arc::clone(&store),
+            Arc::new(git_mabox),
+            gh,
+            cas,
+            "preview.mabox.local",
+            None,
+        );
+
+        // Seed a real Git commit & `.mabox/git.toml` into PackStore (zero GitHub calls).
+        let cfg_blob = GitObject::blob(
+            b"[env]\nimage = \"/rootfs.ext4\"\nverify = \"echo verified\"\n".to_vec(),
+        );
+        let src_blob = GitObject::blob(b"pub fn add(a: i32, b: i32) -> i32 { a + b }\n".to_vec());
+        let mut tree_files = BTreeMap::new();
+        tree_files.insert(
+            ".mabox/git.toml".to_owned(),
+            ("100644".to_owned(), cfg_blob.oid()),
+        );
+        tree_files.insert(
+            "src/lib.rs".to_owned(),
+            ("100644".to_owned(), src_blob.oid()),
+        );
+        let (root_tree, tree_objs) = build_tree_hierarchy_from_files(&tree_files);
+        let seed_commit = build_commit_object(
+            &root_tree.oid_hex(),
+            &[],
+            "Agent <a@mabox.local> 1700000000 +0000",
+            "Agent <a@mabox.local> 1700000000 +0000",
+            "seed\n",
+        );
+        let seed_sha = seed_commit.oid_hex();
+        let mut pack_objs = vec![cfg_blob, src_blob];
+        pack_objs.extend(tree_objs);
+        pack_objs.push(seed_commit);
+        let pack_bytes = build_packfile_v2(&pack_objs).expect("pack");
+        let stored_pack = companion
+            .pack_store()
+            .put_pack(&pack_bytes, false)
+            .await
+            .expect("put pack");
+        let _ = store.ensure_repo("acme", "rl-real-dev", "main", 10);
+        let _ = store
+            .cas_update_git_ref(
+                "acme/rl-real-dev",
+                "refs/heads/main",
+                None,
+                &seed_sha,
+                &stored_pack.pack_cas_ref,
+                10,
+            )
+            .expect("seed refs/heads/main");
+
+        let registered = companion
+            .register_mirror(RegisterMirrorRequest {
+                repo: "acme/rl-real-dev".to_owned(),
+                default_branch: Some("main".to_owned()),
+                sync_mode: mabox_git::MirrorSyncMode::PullOnly,
+                bake_now: false,
+                local_only: true,
+            })
+            .await
+            .expect("register local space");
+        let mut mirror = registered.mirror;
+        mirror.current_main_sha = Some(seed_sha);
+        mirror.current_main_template_id = Some("tmpl-rl-real-dev".to_owned());
+        store.upsert_mirror(&mirror).expect("seed base template");
+
+        // 1. Run 2 parallel attempts against real embedded ControlServer (no mock!).
+        let run_resp = companion
+            .run_issue_multi_harness(RunIssueRequest {
+                repo_id: "acme/rl-real-dev".to_owned(),
+                issue_id: "153".to_owned(),
+                harnesses: vec!["codex".to_owned(), "claude-code".to_owned()],
+                verify: true,
+                prompt: Some("Fix billing rounding bug".to_owned()),
+                pr_number: None,
+                owner: Some("alice".to_owned()),
+                solve_cmd: Some("echo applied".to_owned()),
+                verify_cmd: Some("echo verified".to_owned()),
+            })
+            .await
+            .expect("run 2 attempts on real embedded ControlServer");
+        assert_eq!(run_resp.attempts.len(), 2);
+        assert!(
+            run_resp.attempts.iter().all(|a| {
+                a.attestation.as_ref().is_some_and(|att| {
+                    att.key_id == expected_key_id && att.signature_hex.len() == 128
+                })
+            }),
+            "every attempt must carry a real Ed25519 attestation from ControlServer"
+        );
+        let trace_id = run_resp.trajectory.trace_id.clone();
+
+        // 2. Default fail-closed export blocks unopted trajectory (0 rows exported).
+        let export_req = DatasetExportRequest {
+            tenant_id: "default".to_owned(),
+            repo_id: Some("acme/rl-real-dev".to_owned()),
+            formats: vec![DatasetFormat::Rlvr, DatasetFormat::Sft],
+            trace_ids: Vec::new(),
+            since: None,
+            out_path: None,
+            forbidden_literals: Vec::new(),
+        };
+        let blocked = companion
+            .export_datasets(&export_req)
+            .expect("blocked export");
+        assert_eq!(blocked.exported_trajectories, 0);
+        assert_eq!(blocked.skipped_opt_out, 1);
+        assert_eq!(blocked.datasets_jsonl["rlvr"], "");
+        assert_eq!(blocked.datasets_jsonl["sft"], "");
+
+        // 3. Issue Human policy.admin grant -> enable repo policy + trajectory opt-in.
+        let admin_grant = companion
+            .issue_grant(IssueGrantRequest {
+                principal: Principal::Human {
+                    subject: "alice".to_owned(),
+                    tenant: "default".to_owned(),
+                },
+                ceiling: CapabilityLevel::DirectWrite,
+                capabilities: BTreeMap::from([(
+                    "policy.admin".to_owned(),
+                    CapabilityLevel::DirectWrite,
+                )]),
+                ttl_ms: 600_000,
+            })
+            .expect("issue human policy admin grant");
+        let admin_grant_id = admin_grant.grant.grant_id.clone();
+
+        let policy = companion
+            .set_repo_policy_with_grant(
+                "acme",
+                "rl-real-dev",
+                &SetRepoPolicyRequest {
+                    tenant_id: Some("default".to_owned()),
+                    export_for_training: true,
+                    grant_id: None,
+                },
+                Some(&admin_grant_id),
+            )
+            .expect("enable repo training policy");
+        assert!(policy.export_for_training);
+
+        let opted = companion
+            .set_trajectory_opt_in_with_grant(
+                &trace_id,
+                &SetTrajectoryOptInRequest {
+                    training_opt_in: true,
+                    tenant_id: Some("default".to_owned()),
+                    grant_id: None,
+                },
+                Some(&admin_grant_id),
+            )
+            .expect("opt in trajectory");
+        assert!(opted.training_opt_in);
+
+        // 4. Export RLVR & SFT and verify real Ed25519 attestation metadata + base_template_cas.
+        let exported = companion
+            .export_datasets_with_grant(&export_req, Some(&admin_grant_id))
+            .expect("export opted-in real dev trajectory");
+        assert_eq!(exported.exported_trajectories, 1);
+        assert_eq!(exported.skipped_opt_out, 0);
+        let rlvr_rows: Vec<Value> = exported.datasets_jsonl["rlvr"]
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("parse rlvr row"))
+            .collect();
+        assert_eq!(rlvr_rows.len(), 2, "both real parallel attempts exported");
+        for row in &rlvr_rows {
+            assert_eq!(row["env"]["base_template_cas"], "tmpl-rl-real-dev");
+            assert_eq!(row["attestation"]["key_id"], expected_key_id);
+            assert_eq!(
+                row["attestation"]["signature_hex"].as_str().map(str::len),
+                Some(128)
+            );
+        }
+        let sft_rows: Vec<Value> = exported.datasets_jsonl["sft"]
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("parse sft row"))
+            .collect();
+        assert_eq!(sft_rows.len(), 2, "both passing attempts exported in SFT");
+        assert_eq!(sft_rows[0]["env"]["base_template_cas"], "tmpl-rl-real-dev");
+
+        running.shutdown().await;
+    }
 }

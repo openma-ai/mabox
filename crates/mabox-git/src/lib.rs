@@ -93,8 +93,8 @@ pub use runner::{
     MergeChangeResponse, MergeQueueSnapshot, MirrorView, RegisterMirrorRequest,
     RegisterMirrorResponse, RepoMergeQueueView, RepoRefView, RepoRefsResponse, RepoWalResponse,
     ResolveDecisionRequest, ReviewChangeRequest, RunIssueRequest, RunIssueResponse,
-    SetCommitGuardRequest, SpeculativeChainView, TrajectoryDetail, TrajectorySummary,
-    VerifyChangeRequest, WebhookOutcome,
+    SetCommitGuardRequest, SetRepoPolicyRequest, SetTrajectoryOptInRequest, SpeculativeChainView,
+    TrajectoryDetail, TrajectorySummary, VerifyChangeRequest, WebhookOutcome,
 };
 pub use server::{ServerOptions, detect_local_ui_dir};
 pub use store::{POSTGRES_SCHEMA_SQL, RefCasOp, RepoPolicy, SqliteForgeStore, StoreError};

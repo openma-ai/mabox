@@ -5,6 +5,7 @@
 pub mod edge_agent;
 pub mod edge_proxy;
 pub mod ingress_tunnel;
+pub mod parking;
 pub mod preview_token;
 pub mod private_mesh;
 pub mod service_router;
@@ -15,6 +16,8 @@ pub use upstream::{
     UpstreamProxyScheme, classify_ip_host_kind, classify_target_host_pre_upstream,
     evaluate_private_upstream_access, is_link_local_or_metadata_ip, parse_nonstandard_ipv4,
 };
+
+pub use mabox_core::{ConnectionParkingConfig, ConnectionParkingMode};
 
 use std::collections::BTreeMap;
 use std::fmt;

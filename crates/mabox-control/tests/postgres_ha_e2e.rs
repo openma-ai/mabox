@@ -25,13 +25,13 @@ use mabox_control::postgres_ha::{
 };
 use mabox_control::repository::{ControlRepository, ControlStoreRepository};
 use mabox_control::{
-    AntiAffinityEnforcement, AntiAffinityPolicy, ControlError, CreateRequest, FileStore,
-    IdempotencyKey, IsolationRequirement, LsmStore, MemoryStore, NodeHeartbeatMetrics, NodeId,
-    NodeRole, PersistedSpec, PgBaselineRef, PgCompactorSpec, PgCowForkSpec, PgDurableClusterSpec,
-    PgPitrTarget, PgPromotionPlan, PgPromotionReceipt, PgWalArchiveConfig, SandboxKey,
-    SandboxPolicy, SchedulerStrategy, ServiceAuthMode, ServiceHealthCheck, ServiceRecord,
-    ServiceRegistryHub, ServiceRevision, ServiceRevisionStatus, ServiceScalingPolicy, SqliteStore,
-    TopologyDomain,
+    AntiAffinityEnforcement, AntiAffinityPolicy, ConnectionParkingConfig, ControlError,
+    CreateRequest, FileStore, IdempotencyKey, IsolationRequirement, LsmStore, MemoryStore,
+    NodeHeartbeatMetrics, NodeId, NodeRole, PersistedSpec, PgBaselineRef, PgCompactorSpec,
+    PgCowForkSpec, PgDurableClusterSpec, PgPitrTarget, PgPromotionPlan, PgPromotionReceipt,
+    PgWalArchiveConfig, SandboxKey, SandboxPolicy, SchedulerStrategy, ServiceAuthMode,
+    ServiceHealthCheck, ServiceRecord, ServiceRegistryHub, ServiceRevision, ServiceRevisionStatus,
+    ServiceScalingPolicy, SqliteStore, TopologyDomain,
 };
 use mabox_core::SandboxId;
 use mabox_core::fsm::postgres_ha::{PgPromotionPhase, ProxyGateState, WriteAuthority};
@@ -399,6 +399,7 @@ async fn service_record_default_anti_affinity_spreads_replicas_across_azs() {
             ..ServiceScalingPolicy::default()
         },
         health_check: ServiceHealthCheck::default(),
+        connection_parking: ConnectionParkingConfig::default(),
         status: ServiceRevisionStatus::Active,
         created_unix_ms: 1_000,
     };

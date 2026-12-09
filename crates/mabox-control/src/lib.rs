@@ -16,12 +16,13 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use mabox_core::{
-    AntiAffinityEnforcement, AntiAffinityPolicy, IsolationClass, IsolationRequirement,
-    IsolationUpgradePolicy, MAX_CPU_MILLICORES, MIN_CPU_MILLICORES, NvmeCacheDomain,
-    NvmeCachePoolState, RuntimeCapability, SharedNvmeCacheBudget, TopologyDomain,
-    default_micro_vm_capabilities, driver_version_satisfies, effective_cpu_millicores, fsm,
-    hrw_chunk_score, hrw_score, normalize_isolation_classes, normalize_runtime_capabilities,
-    parse_allowed_cloud_isolation_classes, rank_cache_nodes_hrw,
+    AntiAffinityEnforcement, AntiAffinityPolicy, ConnectionParkingConfig, ConnectionParkingMode,
+    DEFAULT_IDLE_PARK_TIMEOUT_MS, DEFAULT_MAX_WAKE_BUFFER_BYTES, DEFAULT_RESUME_SESSION_HEADER,
+    IsolationClass, IsolationRequirement, IsolationUpgradePolicy, MAX_ALLOWED_WAKE_BUFFER_BYTES,
+    MAX_CPU_MILLICORES, MIN_CPU_MILLICORES, NvmeCacheDomain, NvmeCachePoolState, RuntimeCapability,
+    SharedNvmeCacheBudget, TopologyDomain, default_micro_vm_capabilities, driver_version_satisfies,
+    effective_cpu_millicores, fsm, hrw_chunk_score, hrw_score, normalize_isolation_classes,
+    normalize_runtime_capabilities, parse_allowed_cloud_isolation_classes, rank_cache_nodes_hrw,
 };
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use serde::{Deserialize, Serialize};
@@ -1328,6 +1329,10 @@ pub struct SandboxPolicy {
     pub fallback_pools: Vec<String>,
     #[serde(default)]
     pub autopause: AutopausePolicy,
+    /// Optional protocol-aware connection parking policy (WebSocket Hibernation
+    /// or PostgreSQL v3 idle-session hold) enforced by `mabox-edge-proxy`.
+    #[serde(default, skip_serializing_if = "ConnectionParkingConfig::is_default")]
+    pub connection_parking: ConnectionParkingConfig,
     #[serde(default)]
     pub network: NetworkPolicy,
     #[serde(default)]
@@ -1678,6 +1683,7 @@ impl Default for SandboxPolicy {
             pool: default_pool_id(),
             fallback_pools: Vec::new(),
             autopause: AutopausePolicy::default(),
+            connection_parking: ConnectionParkingConfig::default(),
             network: NetworkPolicy::default(),
             vaults: Vec::new(),
             mounts: Vec::new(),
@@ -1950,6 +1956,9 @@ impl SandboxPolicy {
         self.isolation
             .validate()
             .map_err(ControlError::InvalidSpec)?;
+        self.connection_parking
+            .validate()
+            .map_err(|msg| ControlError::InvalidSpec(msg.to_owned()))?;
         if let Some(millicores) = self.cpu_millicores
             && !(MIN_CPU_MILLICORES..=MAX_CPU_MILLICORES).contains(&millicores)
         {

@@ -59,6 +59,7 @@ impl EdgeRouteResolver for StaticAgentResolver {
                 revision: 1,
                 runtime_generation: 1,
                 fence_token: 7,
+                connection_parking: mabox_proxy::ConnectionParkingConfig::default(),
             }))
         })
     }

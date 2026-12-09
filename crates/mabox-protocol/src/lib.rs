@@ -3,6 +3,7 @@
 pub mod acp;
 pub mod exchange;
 pub mod mesh;
+pub mod parking;
 pub mod peer;
 pub mod postgres_ha;
 
@@ -17,6 +18,10 @@ pub use mesh::{
     PRIVATE_MESH_DNS_SUFFIX, PrivateMeshProtocol, PrivateNetworkEndpoint,
     PrivateNetworkEndpointKind, PrivateNetworkEndpointState, PrivateNetworkL4Rule,
     PrivateNetworkPolicyMode, PrivateNetworkRecord, PrivateNetworkRuleAction,
+};
+pub use parking::{
+    DEFAULT_IDLE_PARK_TIMEOUT_MS, DEFAULT_MAX_WAKE_BUFFER_BYTES, DEFAULT_RESUME_SESSION_HEADER,
+    WsResumeSessionClaims,
 };
 pub use peer::{
     CacheNodeInfo, NodeRole, availability_zones_compatible_for_peer_cache,

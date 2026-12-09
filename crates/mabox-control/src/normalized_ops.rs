@@ -234,6 +234,8 @@ pub(crate) async fn op_heartbeat(
     let cached_artifacts = Json(&normalized_cached);
     let peer_advertise_addr =
         crate::normalize_peer_advertise_addr(metrics.peer_advertise_addr).unwrap_or_default();
+    let mesh_advertise_addr =
+        crate::normalize_mesh_advertise_addr(metrics.mesh_advertise_addr).unwrap_or_default();
     let release_id = metrics.release_id.as_str();
     let agent_version = metrics.agent_version.as_str();
     let supported_compat = Json(&metrics.supported_compat_classes);
@@ -278,8 +280,8 @@ pub(crate) async fn op_heartbeat(
                      cached_artifacts, release_id, agent_version, supported_compat_classes, reattach_capable, peer_advertise_addr, \
                      isolation_classes, capabilities, capacity_cpu_millicores, capacity_gpus, \
                      gpu_model, gpu_vram_mib, cuda_driver_version, gpu_arch, cuda_checkpoint_available, trusted_tenant_scope, \
-                     availability_zone, node_role, host_zram, insert_order\
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, nextval('mabox_order_seq')) \
+                     availability_zone, node_role, host_zram, mesh_advertise_addr, insert_order\
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, nextval('mabox_order_seq')) \
                  ON CONFLICT (node_id) DO UPDATE SET \
                      last_heartbeat_unix_ms = EXCLUDED.last_heartbeat_unix_ms, \
                      capacity_cpu = EXCLUDED.capacity_cpu, \
@@ -309,7 +311,8 @@ pub(crate) async fn op_heartbeat(
                      trusted_tenant_scope = EXCLUDED.trusted_tenant_scope, \
                      availability_zone = COALESCE(EXCLUDED.availability_zone, mabox_nodes.availability_zone), \
                      node_role = EXCLUDED.node_role, \
-                     host_zram = EXCLUDED.host_zram \
+                     host_zram = EXCLUDED.host_zram, \
+                     mesh_advertise_addr = CASE WHEN EXCLUDED.mesh_advertise_addr <> '' THEN EXCLUDED.mesh_advertise_addr ELSE mabox_nodes.mesh_advertise_addr END \
                  RETURNING 1\
              ) \
              SELECT nextval('mabox_revision_seq') FROM upserted",
@@ -350,6 +353,7 @@ pub(crate) async fn op_heartbeat(
                 &availability_zone,
                 &node_role,
                 &host_zram,
+                &mesh_advertise_addr,
             ],
         )
         .await

@@ -443,6 +443,7 @@ impl ControlTransport for HttpControlTransport {
             recent_activity_sandboxes: request.recent_activity_sandboxes,
             cached_artifacts: request.cached_artifacts,
             peer_advertise_addr: request.peer_advertise_addr,
+            mesh_advertise_addr: request.mesh_advertise_addr,
             release_id: request.release_id,
             agent_version: request.agent_version,
             supported_compat_classes: request.supported_compat_classes,
@@ -476,6 +477,7 @@ impl ControlTransport for HttpControlTransport {
                     exec_signals: resp.exec_signals,
                     data_rpcs: resp.data_rpcs,
                     artifact_prewarms: resp.artifact_prewarms,
+                    private_networks: resp.private_networks,
                     cache_nodes: resp.cache_nodes,
                 })
                 .map_err(|error| error.to_string())
@@ -2102,6 +2104,11 @@ fn serve_control(
         cuda_checkpoint_available,
         trusted_tenant_scope,
         dormant_handler: Some(dormant_handler),
+        mesh_advertise_addr: env::var("MABOX_MESH_ADVERTISE_ADDR")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty()),
+        private_mesh: None,
         vfs_manager: host_vfs_manager,
         peer_client_config: Some(peer_client_config),
     };
@@ -2415,6 +2422,8 @@ struct NodePollResponse {
     #[serde(default)]
     artifact_prewarms: Vec<mabox_control::NodeArtifactPrewarmDispatch>,
     #[serde(default)]
+    private_networks: Vec<mabox_control::NodePrivateNetworkSync>,
+    #[serde(default)]
     cache_nodes: Vec<CacheNodeInfo>,
 }
 
@@ -2501,6 +2510,8 @@ struct NodePollRequest {
     cached_artifacts: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     peer_advertise_addr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mesh_advertise_addr: Option<String>,
     #[serde(skip_serializing_if = "String::is_empty")]
     release_id: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -4924,6 +4935,7 @@ MemAvailable:   12000000 kB
             recent_activity_sandboxes: Vec::new(),
             cached_artifacts: Vec::new(),
             peer_advertise_addr: None,
+            mesh_advertise_addr: None,
             release_id: String::new(),
             agent_version: String::new(),
             supported_compat_classes: Vec::new(),
@@ -5260,6 +5272,7 @@ MemAvailable:   12000000 kB
             recent_activity_sandboxes: vec!["sb-exec".to_owned()],
             cached_artifacts: vec!["cp:tmpl-py-v1/golden-v1".to_owned()],
             peer_advertise_addr: Some("http://10.0.0.2:9201".to_owned()),
+            mesh_advertise_addr: None,
             release_id: String::new(),
             agent_version: String::new(),
             supported_compat_classes: Vec::new(),

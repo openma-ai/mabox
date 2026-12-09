@@ -2,6 +2,7 @@
 
 pub mod acp;
 pub mod exchange;
+pub mod mesh;
 pub mod peer;
 pub mod postgres_ha;
 
@@ -10,6 +11,12 @@ pub use exchange::{
     ExchangePackItem, ExchangePackPartition, ExchangePackRecord, ExchangePartitionRangeEntry,
     ExchangePartitionScheme, ExchangeRangeEntry, ExchangeRangeQuery, ExchangeRangesResponse,
     ExchangeRecord, SealPackRequest,
+};
+pub use mesh::{
+    ClonePrivateNetworkRequest, CreatePrivateNetworkRequest, NodePrivateNetworkSync,
+    PRIVATE_MESH_DNS_SUFFIX, PrivateMeshProtocol, PrivateNetworkEndpoint,
+    PrivateNetworkEndpointKind, PrivateNetworkEndpointState, PrivateNetworkL4Rule,
+    PrivateNetworkPolicyMode, PrivateNetworkRecord, PrivateNetworkRuleAction,
 };
 pub use peer::{
     CacheNodeInfo, NodeRole, availability_zones_compatible_for_peer_cache,

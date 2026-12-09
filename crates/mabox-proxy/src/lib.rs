@@ -6,6 +6,7 @@ pub mod edge_agent;
 pub mod edge_proxy;
 pub mod ingress_tunnel;
 pub mod preview_token;
+pub mod private_mesh;
 pub mod service_router;
 pub mod upstream;
 

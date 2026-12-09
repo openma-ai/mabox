@@ -55,6 +55,9 @@ fn host_tap_exists(slot: u32) -> bool {
 use mabox_control::{
     NetworkAction, NetworkDirection, NetworkPolicy, NetworkRule, validate_network_rule,
 };
+use mabox_core::fsm::mesh::{
+    PureMeshIp, is_ip_in_mesh_prefix, is_mesh_blocked_host_or_metadata_ip,
+};
 use mabox_core::fsm::node::resource_pool::NetworkSlotPoolState;
 use mabox_firecracker::{NetworkInterface, RateLimiter, TokenBucket};
 use serde::{Deserialize, Serialize};
@@ -980,7 +983,104 @@ pub fn evaluate_l3_packet(
     }
 }
 
+fn ip_to_pure_mesh_ip(ip: IpAddr) -> PureMeshIp {
+    match ip {
+        IpAddr::V4(v4) => PureMeshIp::V4(v4.octets()),
+        IpAddr::V6(v6) => PureMeshIp::V6(v6.octets()),
+    }
+}
+
+/// Host-side East-West private mesh filter parameters attached to a sandbox's
+/// TAP/veth slot without mutating constant in-guest `NETNS_GUEST_IP` (`169.254.0.21`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PrivateMeshTapSpec {
+    pub network_id: String,
+    /// Allocated private mesh IPv4 CIDR strictly within `100.64.0.0/10`.
+    pub mesh_ipv4_cidr: String,
+    /// Host-side split-horizon DNS listener port on `attachment.host_ip` (typically `53`).
+    pub host_dns_port: u16,
+}
+
+fn validate_private_mesh_tap_spec(
+    spec: &PrivateMeshTapSpec,
+) -> Result<(PureMeshIp, u8, String), String> {
+    if spec.network_id.trim().is_empty() {
+        return Err("private mesh network_id must not be empty".to_owned());
+    }
+    if spec.host_dns_port == 0 {
+        return Err("private mesh host_dns_port must be > 0".to_owned());
+    }
+    let parsed = ParsedCidr::parse(&spec.mesh_ipv4_cidr)?;
+    let ParsedCidr::V4 { network, prefix } = parsed else {
+        return Err(format!(
+            "private mesh TAP CIDR {} must be IPv4 inside 100.64.0.0/10",
+            spec.mesh_ipv4_cidr
+        ));
+    };
+    let net_ip = PureMeshIp::V4(network.to_be_bytes());
+    if !(10..=30).contains(&prefix)
+        || !is_ip_in_mesh_prefix(net_ip, PureMeshIp::V4([100, 64, 0, 0]), 10)
+        || is_mesh_blocked_host_or_metadata_ip(net_ip)
+    {
+        return Err(format!(
+            "private mesh TAP CIDR {} must lie strictly within 100.64.0.0/10 (/10..=/30)",
+            spec.mesh_ipv4_cidr
+        ));
+    }
+    Ok((net_ip, prefix, parsed.canonical_string()))
+}
+
+/// Pure-Rust oracle evaluating host-side TAP egress for a sandbox attached to
+/// an optional East-West [`PrivateMeshTapSpec`].
+///
+/// Guarantees fail-closed anti-spoofing (`src_ip == guest_ip`), unconditional
+/// IMDS/link-local/host-RFC1918 denial via [`is_mesh_blocked_host_or_metadata_ip`],
+/// cross-network mesh CIDR isolation (`100.64.0.0/10` outside `mesh_ipv4_cidr`),
+/// and scoped access to the host-side split-horizon DNS responder.
+///
+/// # Errors
+///
+/// Returns an error if `policy`, `config`, or `mesh` contains invalid CIDRs/rules.
+pub fn evaluate_mesh_tap_egress_packet(
+    policy: &NetworkPolicy,
+    attachment: &TapAttachment,
+    config: &TapNetworkConfig,
+    mesh: Option<&PrivateMeshTapSpec>,
+    probe: &PacketProbe,
+) -> Result<NetworkAction, String> {
+    if probe.direction != NetworkDirection::Egress {
+        return evaluate_l3_packet(policy, attachment, config, probe);
+    }
+    if probe.src_ip != IpAddr::V4(attachment.guest_ip) {
+        return Ok(NetworkAction::Deny);
+    }
+    if let Some(spec) = mesh {
+        let (mesh_net, mesh_prefix, _) = validate_private_mesh_tap_spec(spec)?;
+        let proto = probe.protocol.trim().to_ascii_lowercase();
+        if probe.dst_ip == IpAddr::V4(attachment.host_ip)
+            && probe.dst_port == spec.host_dns_port
+            && matches!(proto.as_str(), "udp" | "tcp")
+        {
+            return Ok(NetworkAction::Allow);
+        }
+        let pure_dst = ip_to_pure_mesh_ip(probe.dst_ip);
+        if is_mesh_blocked_host_or_metadata_ip(pure_dst) {
+            return Ok(NetworkAction::Deny);
+        }
+        if is_ip_in_mesh_prefix(pure_dst, mesh_net, mesh_prefix) {
+            return Ok(NetworkAction::Allow);
+        }
+        if is_ip_in_mesh_prefix(pure_dst, PureMeshIp::V4([100, 64, 0, 0]), 10) {
+            return Ok(NetworkAction::Deny);
+        }
+    }
+    evaluate_l3_packet(policy, attachment, config, probe)
+}
+
 fn is_ssrf_blocked_ip(ip: IpAddr, tap_subnet: &str) -> Result<bool, String> {
+    if is_mesh_blocked_host_or_metadata_ip(ip_to_pure_mesh_ip(ip)) {
+        return Ok(true);
+    }
     match ip {
         IpAddr::V4(_) => {
             for cidr in ANTI_SSRF_IPV4_CIDRS {
@@ -1320,6 +1420,7 @@ pub fn is_default_pool_policy(policy: &NetworkPolicy) -> bool {
         && !policy.allow_private_ips
         && policy.default_egress == NetworkAction::Allow
         && policy.default_ingress == NetworkAction::Deny
+        && policy.private_network_id.is_none()
 }
 
 /// Renders the idempotent single host-wide `nftables` table (`mbx_fw_host`)
@@ -1442,12 +1543,35 @@ pub fn render_host_table_slot_ruleset(
     config: &TapNetworkConfig,
     attach_vmap: bool,
 ) -> Result<String, String> {
+    render_host_table_slot_ruleset_with_mesh(attachment, policy, config, None, attach_vmap)
+}
+
+/// Renders an atomic per-slot chain update inside `mbx_fw_host` with optional
+/// host-side East-West private mesh forwarding rules (preserving constant
+/// in-guest `NETNS_GUEST_IP = 169.254.0.21` and blocking IMDS / host RFC1918 /
+/// other networks' mesh CIDRs).
+///
+/// # Errors
+///
+/// Returns a descriptive error if `config`, interface name, mesh CIDR, or any L3 rule is invalid.
+#[allow(clippy::too_many_lines)]
+pub fn render_host_table_slot_ruleset_with_mesh(
+    attachment: &TapAttachment,
+    policy: &NetworkPolicy,
+    config: &TapNetworkConfig,
+    mesh: Option<&PrivateMeshTapSpec>,
+    attach_vmap: bool,
+) -> Result<String, String> {
     config.validate()?;
     let iface = attachment.host_iface_name();
     validate_linux_iface_name(iface)?;
     for rule in &policy.rules {
         validate_network_rule(rule).map_err(|e| e.to_string())?;
     }
+    let validated_mesh = match mesh {
+        Some(spec) => Some((spec, validate_private_mesh_tap_spec(spec)?.2)),
+        None => None,
+    };
 
     let slot = attachment.slot;
     let guest_ip = attachment.guest_ip;
@@ -1473,7 +1597,26 @@ pub fn render_host_table_slot_ruleset(
         out,
         "add rule inet {HOST_NFT_TABLE} {egress_chain} ct state established,related accept"
     );
-    if !policy.allow_private_ips {
+    if let Some((spec, mesh_cidr)) = &validated_mesh {
+        let host_ip = attachment.host_ip;
+        let dns_port = spec.host_dns_port;
+        // Host-side split-horizon DNS responder ONLY on host_ip:dns_port.
+        let _ = writeln!(
+            out,
+            "add rule inet {HOST_NFT_TABLE} {egress_chain} ip daddr {host_ip} udp dport {dns_port} accept"
+        );
+        let _ = writeln!(
+            out,
+            "add rule inet {HOST_NFT_TABLE} {egress_chain} ip daddr {host_ip} tcp dport {dns_port} accept"
+        );
+        // Strictly allow ONLY this sandbox's own private mesh CIDR before dropping
+        // IMDS, host RFC1918, loopback, link-local, and all other tenants' 100.64.0.0/10 CIDRs.
+        let _ = writeln!(
+            out,
+            "add rule inet {HOST_NFT_TABLE} {egress_chain} ip daddr {mesh_cidr} accept"
+        );
+    }
+    if !policy.allow_private_ips || validated_mesh.is_some() {
         let mut blocked_v4: Vec<String> = ANTI_SSRF_IPV4_CIDRS
             .iter()
             .map(|c| (*c).to_owned())

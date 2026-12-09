@@ -15,18 +15,21 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mabox_control::{
-    CheckpointDeleteEvent, CheckpointRef, CheckpointStatus, CommitBarrierRequest, ControlError,
-    ControlRepository, ControlStoreRepository, CreateExchangeRequest, CreateRequest, DesiredState,
+    CheckpointDeleteEvent, CheckpointRef, CheckpointStatus, ClonePrivateNetworkRequest,
+    CommitBarrierRequest, ControlError, ControlRepository, ControlStoreRepository,
+    CreateExchangeRequest, CreatePrivateNetworkRequest, CreateRequest, DesiredState,
     DisruptionPolicy, EmergencyCheckpointReport, ExchangeDurabilityMode, ExchangePackItem,
     ExchangePackPartition, ExchangePartitionScheme, ExchangeRangeQuery, ExecRequest, FileStore,
     GoldenSnapshotRef, IdempotencyKey, LsmStore, MemoryStore, NetworkAction, NetworkPolicy,
     NodeCommandKind, NodeEvent, NodeExecResult, NodeHeartbeatMetrics, NodeId, NodeLifecycleState,
-    OperationKind, OperationPhase, ReattachedSandbox, RebalanceConfig, RebalanceReason,
-    ReleaseArtifacts, ReleaseCompatSpec, ReleaseImages, ReleaseManifest, Role, RolloutPhase,
-    RolloutStatus, RolloutStrategy, SandboxKey, SandboxPolicy, SandboxStateWire, SchedulerStrategy,
-    SealPackRequest, SloGuardrails, SqliteStore, StartRolloutRequest, TemplateBuildEvent,
-    TemplateOciMetadata, TemplateRecord, TemplateSpec, TemplateStatus, VerifiedArtifactRef,
-    generate_api_key, pause_rollout, promote_rollout, resume_rollout, start_rollout,
+    OperationKind, OperationPhase, PrivateMeshProtocol, PrivateNetworkL4Rule,
+    PrivateNetworkPolicyMode, PrivateNetworkRuleAction, ReattachedSandbox, RebalanceConfig,
+    RebalanceReason, ReleaseArtifacts, ReleaseCompatSpec, ReleaseImages, ReleaseManifest, Role,
+    RolloutPhase, RolloutStatus, RolloutStrategy, SandboxKey, SandboxPolicy, SandboxStateWire,
+    SchedulerStrategy, SealPackRequest, SloGuardrails, SqliteStore, StartRolloutRequest,
+    TemplateBuildEvent, TemplateOciMetadata, TemplateRecord, TemplateSpec, TemplateStatus,
+    VerifiedArtifactRef, generate_api_key, pause_rollout, promote_rollout, resume_rollout,
+    start_rollout,
 };
 use mabox_core::{SandboxId, SandboxSpec, SandboxState};
 use serde_json::json;
@@ -2113,8 +2116,205 @@ async fn run_repository_tck<R: ControlRepository>(repo: &R) {
             .is_none()
     );
 
+    // -------------------------------------------------------------------------
+    // 14. Tenant-scoped East-West PrivateNetwork directory, cloning & node sync
+    // -------------------------------------------------------------------------
+    let net_req = CreatePrivateNetworkRequest {
+        tenant: "tenant-tck".to_owned(),
+        network_id: "prod-mesh".to_owned(),
+        environment: Some("main".to_owned()),
+        ipv6_prefix: None,
+        ipv4_cidr: None,
+        default_intra_policy: PrivateNetworkPolicyMode::DenyByDefault,
+        intra_rules: vec![PrivateNetworkL4Rule {
+            action: PrivateNetworkRuleAction::Allow,
+            protocol: PrivateMeshProtocol::Tcp,
+            port_start: 5432,
+            port_end: 5432,
+            from_name: Some("api".to_owned()),
+            to_name: Some("db".to_owned()),
+        }],
+        auto_wake_paused: true,
+        idempotency_key: Some("tck-net-create-1".to_owned()),
+        now_unix_ms: 22_000,
+    };
+    let prod_net = repo
+        .create_private_network(&net_req)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] create_private_network: {e}"));
+    assert!(prod_net.ipv6_prefix.starts_with("fdaa:"));
+    assert!(prod_net.ipv4_cidr.starts_with("100."));
+
+    // Idempotent replay succeeds.
+    let prod_net_replay = repo
+        .create_private_network(&net_req)
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] create_private_network replay: {e}"));
+    assert_eq!(prod_net_replay, prod_net);
+
+    // Clone into isolated PR preview network with fresh non-overlapping CIDRs.
+    let preview_net = repo
+        .clone_private_network(&ClonePrivateNetworkRequest {
+            tenant: "tenant-tck".to_owned(),
+            source_network_id: "prod-mesh".to_owned(),
+            target_network_id: "pr-42-mesh".to_owned(),
+            environment: Some("pr-42".to_owned()),
+            idempotency_key: Some("tck-net-clone-42".to_owned()),
+            now_unix_ms: 22_100,
+        })
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] clone_private_network: {e}"));
+    assert_eq!(
+        preview_net.cloned_from_network_id.as_deref(),
+        Some("prod-mesh")
+    );
+    assert_ne!(preview_net.ipv6_prefix, prod_net.ipv6_prefix);
+    assert_ne!(preview_net.ipv4_cidr, prod_net.ipv4_cidr);
+    assert_eq!(preview_net.intra_rules, prod_net.intra_rules);
+
+    // Cross-tenant lookup & clone fail closed.
+    assert!(
+        repo.get_private_network("other-tenant", "prod-mesh")
+            .await
+            .expect("cross-tenant get")
+            .is_none()
+    );
+    assert!(matches!(
+        repo.clone_private_network(&ClonePrivateNetworkRequest {
+            tenant: "other-tenant".to_owned(),
+            source_network_id: "prod-mesh".to_owned(),
+            target_network_id: "stolen".to_owned(),
+            environment: None,
+            idempotency_key: None,
+            now_unix_ms: 22_200,
+        })
+        .await,
+        Err(ControlError::PrivateNetworkNotFound { .. })
+    ));
+
+    // Heartbeat a node advertising mesh_advertise_addr.
+    let mesh_node = NodeId::new("node-mesh-tck").expect("mesh node");
+    repo.heartbeat_with_metrics(
+        &mesh_node,
+        NodeHeartbeatMetrics {
+            capacity_cpu: 8,
+            capacity_memory_mib: 8192,
+            mesh_advertise_addr: Some("10.50.0.10:9450".to_owned()),
+            ..NodeHeartbeatMetrics::default()
+        },
+        22_300,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("[{backend}] mesh node heartbeat: {e}"));
+
+    // Cross-tenant sandbox attachment to tenant-tck's private network fails closed.
+    let mut bad_policy = SandboxPolicy::default();
+    bad_policy.network.private_network_id = Some("prod-mesh".to_owned());
+    assert!(matches!(
+        repo.create_with_policy(
+            &CreateRequest {
+                key: SandboxKey::new(
+                    "other-tenant".to_owned(),
+                    SandboxId::new("tck-mesh-cross").expect("id"),
+                )
+                .expect("key"),
+                spec: sample_spec(None, None),
+                idempotency_key: IdempotencyKey::new("tck-mesh-cross-idem").expect("idem"),
+                now_unix_ms: 22_400,
+            },
+            &bad_policy,
+        )
+        .await,
+        Err(ControlError::PrivateNetworkNotFound { .. })
+    ));
+
+    // Attach sandbox in tenant-tck to prod-mesh and assign to mesh_node -> endpoints & scoped sync populate.
+    let mut db_policy = SandboxPolicy::default();
+    db_policy.network.private_network_id = Some("prod-mesh".to_owned());
+    db_policy.network.private_dns_name = Some("db".to_owned());
+    let db_key = SandboxKey::new(
+        "tenant-tck".to_owned(),
+        SandboxId::new("tck-mesh-db").expect("id"),
+    )
+    .expect("key");
+    let created_db = repo
+        .create_with_policy(
+            &CreateRequest {
+                key: db_key.clone(),
+                spec: sample_spec(None, None),
+                idempotency_key: IdempotencyKey::new("tck-mesh-db-create").expect("idem"),
+                now_unix_ms: 22_400,
+            },
+            &db_policy,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] create mesh db: {e}"));
+    let assign_cmd = repo
+        .assign_node(
+            &db_key,
+            &mesh_node,
+            created_db.sandbox.revision,
+            &IdempotencyKey::new("tck-mesh-db-assign").expect("idem"),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] assign mesh db: {e}"));
+    let _ = repo
+        .apply_node_event(
+            &db_key,
+            &NodeEvent {
+                operation_id: assign_cmd.operation_id.clone(),
+                sandbox: db_key.sandbox.as_str().to_owned(),
+                generation: assign_cmd.generation,
+                fence_token: assign_cmd.fence_token,
+                observed: SandboxStateWire::Running,
+                checkpoint: None,
+                error: None,
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] running event: {e}"));
+
+    let endpoints = repo
+        .list_private_network_endpoints("tenant-tck", "prod-mesh")
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] list_private_network_endpoints: {e}"));
+    assert_eq!(endpoints.len(), 1);
+    assert_eq!(endpoints[0].fqdn, "db.prod-mesh.internal");
+    assert_eq!(endpoints[0].short_name, "db.internal");
+    assert_eq!(
+        endpoints[0].target_node_addr.as_deref(),
+        Some("10.50.0.10:9450")
+    );
+
+    // Scoped node sync returns prod-mesh ONLY to node-mesh-tck, NOT to unrelated nodes.
+    let node_syncs = repo
+        .node_private_network_syncs("node-mesh-tck")
+        .await
+        .unwrap_or_else(|e| panic!("[{backend}] node_private_network_syncs: {e}"));
+    assert_eq!(node_syncs.len(), 1);
+    assert_eq!(node_syncs[0].network.network_id, "prod-mesh");
+    assert_eq!(node_syncs[0].endpoints.len(), 1);
+    let unrelated_syncs = repo
+        .node_private_network_syncs("node-unrelated")
+        .await
+        .expect("unrelated syncs");
+    assert_eq!(unrelated_syncs.len(), 0);
+
+    // Delete fails closed while active sandbox is attached.
+    assert!(matches!(
+        repo.delete_private_network("tenant-tck", "prod-mesh").await,
+        Err(ControlError::InvalidSpec(_))
+    ));
+    // Preview network has no attached sandboxes -> deletes cleanly.
+    assert!(
+        repo.delete_private_network("tenant-tck", "pr-42-mesh")
+            .await
+            .expect("delete preview")
+            .is_some()
+    );
+
     // -----------------------------------------------------------------------
-    // 14. Issue #85: AZ-aware Peer CAS routing + Tier-2 CacheOnly role
+    // 15. Issue #85: AZ-aware Peer CAS routing + Tier-2 CacheOnly role
     // -----------------------------------------------------------------------
     let az_compute_a = NodeId::new("node-az-a").expect("node id");
     let az_compute_b = NodeId::new("node-az-b").expect("node id");

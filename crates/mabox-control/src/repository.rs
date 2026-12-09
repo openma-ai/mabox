@@ -656,6 +656,51 @@ pub trait ControlRepository: Send + Sync + fmt::Debug {
         now_unix_ms: u64,
     ) -> RepoFuture<'a, Result<Option<crate::ExchangeRecord>, ControlError>>;
 
+    fn create_private_network<'a>(
+        &'a self,
+        request: &'a crate::CreatePrivateNetworkRequest,
+    ) -> RepoFuture<'a, Result<crate::PrivateNetworkRecord, ControlError>>;
+
+    /// Looks up one `PrivateNetwork` by `(tenant, network_id)`.
+    fn get_private_network<'a>(
+        &'a self,
+        tenant: &'a str,
+        network_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::PrivateNetworkRecord>, ControlError>>;
+
+    /// Lists `PrivateNetwork`s, optionally filtered by `tenant`.
+    fn list_private_networks<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<crate::PrivateNetworkRecord>, ControlError>>;
+
+    /// Deletes a `PrivateNetwork` by `(tenant, network_id)` when no active members remain.
+    fn delete_private_network<'a>(
+        &'a self,
+        tenant: &'a str,
+        network_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::PrivateNetworkRecord>, ControlError>>;
+
+    /// Clones a `PrivateNetwork` into a fresh isolated `target_network_id`.
+    fn clone_private_network<'a>(
+        &'a self,
+        request: &'a crate::ClonePrivateNetworkRequest,
+    ) -> RepoFuture<'a, Result<crate::PrivateNetworkRecord, ControlError>>;
+
+    /// Lists live internal DNS and private IP endpoints for `(tenant, network_id)`.
+    fn list_private_network_endpoints<'a>(
+        &'a self,
+        tenant: &'a str,
+        network_id: &'a str,
+    ) -> RepoFuture<'a, Result<Vec<crate::PrivateNetworkEndpoint>, ControlError>>;
+
+    /// Returns scoped [`crate::NodePrivateNetworkSync`] snapshots strictly for
+    /// networks active on `node_id`.
+    fn node_private_network_syncs<'a>(
+        &'a self,
+        node_id: &'a str,
+    ) -> RepoFuture<'a, Result<Vec<crate::NodePrivateNetworkSync>, ControlError>>;
+
     /// Returns healthy same-pool, same-AZ Tier-2 `CacheOnly` nodes for worker
     /// heartbeat discovery (Issue #85 Phase 2).
     fn list_healthy_cache_nodes<'a>(
@@ -1369,6 +1414,58 @@ impl ControlRepository for NormalizedPostgresStore {
         _now_unix_ms: u64,
     ) -> RepoFuture<'a, Result<Option<crate::ExchangeRecord>, ControlError>> {
         Box::pin(self.drop_exchange_async(tenant, exchange_id))
+    }
+
+    fn create_private_network<'a>(
+        &'a self,
+        request: &'a crate::CreatePrivateNetworkRequest,
+    ) -> RepoFuture<'a, Result<crate::PrivateNetworkRecord, ControlError>> {
+        Box::pin(self.create_private_network_async(request))
+    }
+
+    fn get_private_network<'a>(
+        &'a self,
+        tenant: &'a str,
+        network_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::PrivateNetworkRecord>, ControlError>> {
+        Box::pin(self.get_private_network_async(tenant, network_id))
+    }
+
+    fn list_private_networks<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<crate::PrivateNetworkRecord>, ControlError>> {
+        Box::pin(self.list_private_networks_async(tenant))
+    }
+
+    fn delete_private_network<'a>(
+        &'a self,
+        tenant: &'a str,
+        network_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::PrivateNetworkRecord>, ControlError>> {
+        Box::pin(self.delete_private_network_async(tenant, network_id))
+    }
+
+    fn clone_private_network<'a>(
+        &'a self,
+        request: &'a crate::ClonePrivateNetworkRequest,
+    ) -> RepoFuture<'a, Result<crate::PrivateNetworkRecord, ControlError>> {
+        Box::pin(self.clone_private_network_async(request))
+    }
+
+    fn list_private_network_endpoints<'a>(
+        &'a self,
+        tenant: &'a str,
+        network_id: &'a str,
+    ) -> RepoFuture<'a, Result<Vec<crate::PrivateNetworkEndpoint>, ControlError>> {
+        Box::pin(self.list_private_network_endpoints_async(tenant, network_id))
+    }
+
+    fn node_private_network_syncs<'a>(
+        &'a self,
+        node_id: &'a str,
+    ) -> RepoFuture<'a, Result<Vec<crate::NodePrivateNetworkSync>, ControlError>> {
+        Box::pin(self.node_private_network_syncs_async(node_id))
     }
 
     fn list_healthy_cache_nodes<'a>(
@@ -2589,6 +2686,88 @@ impl ControlRepository for LsmStore {
         }))
     }
 
+    fn create_private_network<'a>(
+        &'a self,
+        request: &'a crate::CreatePrivateNetworkRequest,
+    ) -> RepoFuture<'a, Result<crate::PrivateNetworkRecord, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.create_private_network(request)));
+        }
+        let store = self.clone();
+        let request = request.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.create_private_network(&request)
+        }))
+    }
+
+    fn get_private_network<'a>(
+        &'a self,
+        tenant: &'a str,
+        network_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::PrivateNetworkRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(
+            self.get_private_network(tenant, network_id)
+        )))
+    }
+
+    fn list_private_networks<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<crate::PrivateNetworkRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.list_private_networks(tenant))))
+    }
+
+    fn delete_private_network<'a>(
+        &'a self,
+        tenant: &'a str,
+        network_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::PrivateNetworkRecord>, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(
+                self.delete_private_network(tenant, network_id),
+            ));
+        }
+        let store = self.clone();
+        let tenant = tenant.to_owned();
+        let network_id = network_id.to_owned();
+        Box::pin(run_embedded_write(false, move || {
+            store.delete_private_network(&tenant, &network_id)
+        }))
+    }
+
+    fn clone_private_network<'a>(
+        &'a self,
+        request: &'a crate::ClonePrivateNetworkRequest,
+    ) -> RepoFuture<'a, Result<crate::PrivateNetworkRecord, ControlError>> {
+        if self.durability() == LsmDurability::Buffered {
+            return Box::pin(std::future::ready(self.clone_private_network(request)));
+        }
+        let store = self.clone();
+        let request = request.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.clone_private_network(&request)
+        }))
+    }
+
+    fn list_private_network_endpoints<'a>(
+        &'a self,
+        tenant: &'a str,
+        network_id: &'a str,
+    ) -> RepoFuture<'a, Result<Vec<crate::PrivateNetworkEndpoint>, ControlError>> {
+        Box::pin(std::future::ready(
+            self.list_private_network_endpoints(tenant, network_id),
+        ))
+    }
+
+    fn node_private_network_syncs<'a>(
+        &'a self,
+        node_id: &'a str,
+    ) -> RepoFuture<'a, Result<Vec<crate::NodePrivateNetworkSync>, ControlError>> {
+        Box::pin(std::future::ready(Ok(
+            self.node_private_network_syncs(node_id)
+        )))
+    }
+
     fn list_healthy_cache_nodes<'a>(
         &'a self,
         pool: &'a str,
@@ -3779,6 +3958,88 @@ impl ControlRepository for SqliteStore {
         }))
     }
 
+    fn create_private_network<'a>(
+        &'a self,
+        request: &'a crate::CreatePrivateNetworkRequest,
+    ) -> RepoFuture<'a, Result<crate::PrivateNetworkRecord, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.create_private_network(request)));
+        }
+        let store = self.clone();
+        let request = request.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.create_private_network(&request)
+        }))
+    }
+
+    fn get_private_network<'a>(
+        &'a self,
+        tenant: &'a str,
+        network_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::PrivateNetworkRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(
+            self.get_private_network(tenant, network_id)
+        )))
+    }
+
+    fn list_private_networks<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<crate::PrivateNetworkRecord>, ControlError>> {
+        Box::pin(std::future::ready(Ok(self.list_private_networks(tenant))))
+    }
+
+    fn delete_private_network<'a>(
+        &'a self,
+        tenant: &'a str,
+        network_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::PrivateNetworkRecord>, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(
+                self.delete_private_network(tenant, network_id),
+            ));
+        }
+        let store = self.clone();
+        let tenant = tenant.to_owned();
+        let network_id = network_id.to_owned();
+        Box::pin(run_embedded_write(false, move || {
+            store.delete_private_network(&tenant, &network_id)
+        }))
+    }
+
+    fn clone_private_network<'a>(
+        &'a self,
+        request: &'a crate::ClonePrivateNetworkRequest,
+    ) -> RepoFuture<'a, Result<crate::PrivateNetworkRecord, ControlError>> {
+        if self.durability() == SqliteDurability::Buffered {
+            return Box::pin(std::future::ready(self.clone_private_network(request)));
+        }
+        let store = self.clone();
+        let request = request.clone();
+        Box::pin(run_embedded_write(false, move || {
+            store.clone_private_network(&request)
+        }))
+    }
+
+    fn list_private_network_endpoints<'a>(
+        &'a self,
+        tenant: &'a str,
+        network_id: &'a str,
+    ) -> RepoFuture<'a, Result<Vec<crate::PrivateNetworkEndpoint>, ControlError>> {
+        Box::pin(std::future::ready(
+            self.list_private_network_endpoints(tenant, network_id),
+        ))
+    }
+
+    fn node_private_network_syncs<'a>(
+        &'a self,
+        node_id: &'a str,
+    ) -> RepoFuture<'a, Result<Vec<crate::NodePrivateNetworkSync>, ControlError>> {
+        Box::pin(std::future::ready(Ok(
+            self.node_private_network_syncs(node_id)
+        )))
+    }
+
     fn list_healthy_cache_nodes<'a>(
         &'a self,
         pool: &'a str,
@@ -4159,6 +4420,37 @@ enum ActorRequest {
         String,
         u64,
         oneshot::Sender<Result<Option<crate::ExchangeRecord>, ControlError>>,
+    ),
+    CreatePrivateNetwork(
+        Box<crate::CreatePrivateNetworkRequest>,
+        oneshot::Sender<Result<crate::PrivateNetworkRecord, ControlError>>,
+    ),
+    GetPrivateNetwork(
+        String,
+        String,
+        oneshot::Sender<Result<Option<crate::PrivateNetworkRecord>, ControlError>>,
+    ),
+    ListPrivateNetworks(
+        Option<String>,
+        oneshot::Sender<Result<Vec<crate::PrivateNetworkRecord>, ControlError>>,
+    ),
+    DeletePrivateNetwork(
+        String,
+        String,
+        oneshot::Sender<Result<Option<crate::PrivateNetworkRecord>, ControlError>>,
+    ),
+    ClonePrivateNetwork(
+        Box<crate::ClonePrivateNetworkRequest>,
+        oneshot::Sender<Result<crate::PrivateNetworkRecord, ControlError>>,
+    ),
+    ListPrivateNetworkEndpoints(
+        String,
+        String,
+        oneshot::Sender<Result<Vec<crate::PrivateNetworkEndpoint>, ControlError>>,
+    ),
+    NodePrivateNetworkSyncs(
+        String,
+        oneshot::Sender<Result<Vec<crate::NodePrivateNetworkSync>, ControlError>>,
     ),
     ListHealthyCacheNodes {
         pool: String,
@@ -4610,6 +4902,27 @@ fn dispatch_actor_request<S: ControlStore>(plane: &mut ControlPlane<S>, req: Act
         }
         ActorRequest::DropExchange(tenant, exchange_id, now_unix_ms, reply) => {
             let _ = reply.send(plane.drop_exchange(&tenant, &exchange_id, now_unix_ms));
+        }
+        ActorRequest::CreatePrivateNetwork(request, reply) => {
+            let _ = reply.send(plane.create_private_network(&request));
+        }
+        ActorRequest::GetPrivateNetwork(tenant, network_id, reply) => {
+            let _ = reply.send(plane.get_private_network(&tenant, &network_id));
+        }
+        ActorRequest::ListPrivateNetworks(tenant, reply) => {
+            let _ = reply.send(plane.list_private_networks(tenant.as_deref()));
+        }
+        ActorRequest::DeletePrivateNetwork(tenant, network_id, reply) => {
+            let _ = reply.send(plane.delete_private_network(&tenant, &network_id));
+        }
+        ActorRequest::ClonePrivateNetwork(request, reply) => {
+            let _ = reply.send(plane.clone_private_network(&request));
+        }
+        ActorRequest::ListPrivateNetworkEndpoints(tenant, network_id, reply) => {
+            let _ = reply.send(plane.list_private_network_endpoints(&tenant, &network_id));
+        }
+        ActorRequest::NodePrivateNetworkSyncs(node_id, reply) => {
+            let _ = reply.send(plane.node_private_network_syncs(&node_id));
         }
         ActorRequest::ListHealthyCacheNodes {
             pool,
@@ -5518,6 +5831,76 @@ impl ControlRepository for ControlStoreRepository {
         Box::pin(self.call_ctrl(move |reply| {
             ActorRequest::DropExchange(tenant, exchange_id, now_unix_ms, reply)
         }))
+    }
+
+    fn create_private_network<'a>(
+        &'a self,
+        request: &'a crate::CreatePrivateNetworkRequest,
+    ) -> RepoFuture<'a, Result<crate::PrivateNetworkRecord, ControlError>> {
+        let request = Box::new(request.clone());
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::CreatePrivateNetwork(request, reply)))
+    }
+
+    fn get_private_network<'a>(
+        &'a self,
+        tenant: &'a str,
+        network_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::PrivateNetworkRecord>, ControlError>> {
+        let tenant = tenant.to_owned();
+        let network_id = network_id.to_owned();
+        Box::pin(
+            self.call_ctrl(move |reply| ActorRequest::GetPrivateNetwork(tenant, network_id, reply)),
+        )
+    }
+
+    fn list_private_networks<'a>(
+        &'a self,
+        tenant: Option<&'a str>,
+    ) -> RepoFuture<'a, Result<Vec<crate::PrivateNetworkRecord>, ControlError>> {
+        let tenant = tenant.map(ToOwned::to_owned);
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::ListPrivateNetworks(tenant, reply)))
+    }
+
+    fn delete_private_network<'a>(
+        &'a self,
+        tenant: &'a str,
+        network_id: &'a str,
+    ) -> RepoFuture<'a, Result<Option<crate::PrivateNetworkRecord>, ControlError>> {
+        let tenant = tenant.to_owned();
+        let network_id = network_id.to_owned();
+        Box::pin(
+            self.call_ctrl(move |reply| {
+                ActorRequest::DeletePrivateNetwork(tenant, network_id, reply)
+            }),
+        )
+    }
+
+    fn clone_private_network<'a>(
+        &'a self,
+        request: &'a crate::ClonePrivateNetworkRequest,
+    ) -> RepoFuture<'a, Result<crate::PrivateNetworkRecord, ControlError>> {
+        let request = Box::new(request.clone());
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::ClonePrivateNetwork(request, reply)))
+    }
+
+    fn list_private_network_endpoints<'a>(
+        &'a self,
+        tenant: &'a str,
+        network_id: &'a str,
+    ) -> RepoFuture<'a, Result<Vec<crate::PrivateNetworkEndpoint>, ControlError>> {
+        let tenant = tenant.to_owned();
+        let network_id = network_id.to_owned();
+        Box::pin(self.call_ctrl(move |reply| {
+            ActorRequest::ListPrivateNetworkEndpoints(tenant, network_id, reply)
+        }))
+    }
+
+    fn node_private_network_syncs<'a>(
+        &'a self,
+        node_id: &'a str,
+    ) -> RepoFuture<'a, Result<Vec<crate::NodePrivateNetworkSync>, ControlError>> {
+        let node_id = node_id.to_owned();
+        Box::pin(self.call_ctrl(move |reply| ActorRequest::NodePrivateNetworkSyncs(node_id, reply)))
     }
 
     fn list_healthy_cache_nodes<'a>(

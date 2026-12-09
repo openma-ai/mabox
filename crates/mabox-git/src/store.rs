@@ -7,7 +7,8 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Mutex;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
 
 use crate::domain::{
     Attempt, AttemptStatus, ChangeBinding, ChangeRecord, ChangeStatus, ConflictState,
@@ -141,7 +142,35 @@ CREATE TABLE IF NOT EXISTS trajectories (
     created_at_ms         INTEGER NOT NULL,
     FOREIGN KEY (change_id) REFERENCES changes(change_id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS repo_policies (
+    repo_id             TEXT PRIMARY KEY,
+    tenant_id           TEXT NOT NULL DEFAULT 'default',
+    export_for_training INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms       INTEGER NOT NULL,
+    FOREIGN KEY (repo_id) REFERENCES github_mirrors(repo_id) ON DELETE CASCADE
+);
 ";
+
+/// Per-repository tenant ownership and fail-closed post-training policy.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RepoPolicy {
+    pub repo_id: String,
+    pub tenant_id: String,
+    pub export_for_training: bool,
+    pub updated_at_ms: u64,
+}
+
+/// One ref compare-and-swap operation executed atomically in a Per-Ref CAS batch.
+///
+/// - `expected_oid = None`: ref must not exist (create).
+/// - `new_oid = None`: delete the ref if `expected_oid` matches.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RefCasOp {
+    pub ref_name: String,
+    pub expected_oid: Option<String>,
+    pub new_oid: Option<String>,
+}
 
 /// Store persistence error.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -337,36 +366,97 @@ impl SqliteForgeStore {
         pack_cas_ref: &str,
         now_ms: u64,
     ) -> Result<(GitRefRecord, GitWalEntry), StoreError> {
+        let op = RefCasOp {
+            ref_name: ref_name.to_owned(),
+            expected_oid: expected_oid.map(str::to_owned),
+            new_oid: Some(new_oid.to_owned()),
+        };
+        let (mut refs, wal) = self.cas_batch_update_git_refs(
+            repo_id,
+            std::slice::from_ref(&op),
+            pack_cas_ref,
+            now_ms,
+        )?;
+        let updated = refs.pop().ok_or_else(|| {
+            StoreError::Sqlite("expected updated ref record from single CAS op".to_owned())
+        })?;
+        Ok((updated, wal))
+    }
+
+    /// Atomically applies a batch of Per-Ref CAS updates (create / update / delete)
+    /// and appends a single immutable `git_wal` entry inside an `IMMEDIATE`
+    /// transaction — zero `.git/packed-refs` file locking!
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::CasMismatch`] (rolling back the entire batch) if any
+    /// ref's `expected_oid` does not match the currently stored `oid`.
+    pub fn cas_batch_update_git_refs(
+        &self,
+        repo_id: &str,
+        ops: &[RefCasOp],
+        pack_cas_ref: &str,
+        now_ms: u64,
+    ) -> Result<(Vec<GitRefRecord>, GitWalEntry), StoreError> {
         self.with_conn(|conn| {
-            let tx = conn.transaction().map_err(|e| map_sqlite(&e))?;
-            let existing: Option<(String, i64)> = tx
-                .query_row(
-                    "SELECT oid, version FROM git_refs WHERE repo_id = ?1 AND ref_name = ?2",
-                    params![repo_id, ref_name],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| map_sqlite(&e))?;
 
-            let actual_oid = existing.as_ref().map(|(o, _)| o.as_str());
-            if expected_oid != actual_oid {
-                return Err(StoreError::CasMismatch {
-                    ref_name: ref_name.to_owned(),
-                    expected: expected_oid.map(str::to_owned),
-                    actual: actual_oid.map(str::to_owned),
-                });
-            }
+            let mut updated_refs = Vec::with_capacity(ops.len());
+            let mut wal_ops = Vec::with_capacity(ops.len());
 
-            let next_version = existing.as_ref().map_or(1, |(_, v)| to_u64(*v) + 1);
-            tx.execute(
-                "INSERT INTO git_refs (repo_id, ref_name, oid, version)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(repo_id, ref_name) DO UPDATE SET
-                    oid = excluded.oid,
-                    version = excluded.version",
-                params![repo_id, ref_name, new_oid, to_i64(next_version)],
-            )
-            .map_err(|e| map_sqlite(&e))?;
+            for op in ops {
+                let existing: Option<(String, i64)> = tx
+                    .query_row(
+                        "SELECT oid, version FROM git_refs WHERE repo_id = ?1 AND ref_name = ?2",
+                        params![repo_id, op.ref_name],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(|e| map_sqlite(&e))?;
+
+                let actual_oid = existing.as_ref().map(|(o, _)| o.as_str());
+                if op.expected_oid.as_deref() != actual_oid {
+                    return Err(StoreError::CasMismatch {
+                        ref_name: op.ref_name.clone(),
+                        expected: op.expected_oid.clone(),
+                        actual: actual_oid.map(str::to_owned),
+                    });
+                }
+
+                let next_version = existing.as_ref().map_or(1, |(_, v)| to_u64(*v) + 1);
+                if let Some(new_oid) = &op.new_oid {
+                    tx.execute(
+                        "INSERT INTO git_refs (repo_id, ref_name, oid, version)
+                         VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT(repo_id, ref_name) DO UPDATE SET
+                            oid = excluded.oid,
+                            version = excluded.version",
+                        params![repo_id, op.ref_name, new_oid, to_i64(next_version)],
+                    )
+                    .map_err(|e| map_sqlite(&e))?;
+                    updated_refs.push(GitRefRecord {
+                        repo_id: repo_id.to_owned(),
+                        ref_name: op.ref_name.clone(),
+                        oid: new_oid.clone(),
+                        version: next_version,
+                    });
+                } else {
+                    tx.execute(
+                        "DELETE FROM git_refs WHERE repo_id = ?1 AND ref_name = ?2",
+                        params![repo_id, op.ref_name],
+                    )
+                    .map_err(|e| map_sqlite(&e))?;
+                }
+
+                wal_ops.push(serde_json::json!({
+                    "ref_name": op.ref_name,
+                    "old_oid": op.expected_oid,
+                    "new_oid": op.new_oid,
+                    "version": next_version,
+                }));
+            }
 
             let next_seq: i64 = tx
                 .query_row(
@@ -376,13 +466,7 @@ impl SqliteForgeStore {
                 )
                 .map_err(|e| map_sqlite(&e))?;
 
-            let ref_ops_json = serde_json::json!([{
-                "ref_name": ref_name,
-                "old_oid": expected_oid,
-                "new_oid": new_oid,
-                "version": next_version,
-            }])
-            .to_string();
+            let ref_ops_json = serde_json::Value::Array(wal_ops).to_string();
 
             tx.execute(
                 "INSERT INTO git_wal (repo_id, seq, pack_cas_ref, ref_ops_json, created_at_ms)
@@ -400,12 +484,7 @@ impl SqliteForgeStore {
             tx.commit().map_err(|e| map_sqlite(&e))?;
 
             Ok((
-                GitRefRecord {
-                    repo_id: repo_id.to_owned(),
-                    ref_name: ref_name.to_owned(),
-                    oid: new_oid.to_owned(),
-                    version: next_version,
-                },
+                updated_refs,
                 GitWalEntry {
                     repo_id: repo_id.to_owned(),
                     seq: to_u64(next_seq),
@@ -415,6 +494,101 @@ impl SqliteForgeStore {
                 },
             ))
         })
+    }
+
+    /// Lists all `git_refs` rows for `repo_id` ordered lexicographically by `ref_name`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure.
+    pub fn list_git_refs(&self, repo_id: &str) -> Result<Vec<GitRefRecord>, StoreError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT repo_id, ref_name, oid, version
+                     FROM git_refs WHERE repo_id = ?1 ORDER BY ref_name ASC",
+                )
+                .map_err(|e| map_sqlite(&e))?;
+            let rows = stmt
+                .query_map(params![repo_id], |r| {
+                    Ok(GitRefRecord {
+                        repo_id: r.get(0)?,
+                        ref_name: r.get(1)?,
+                        oid: r.get(2)?,
+                        version: to_u64(r.get(3)?),
+                    })
+                })
+                .map_err(|e| map_sqlite(&e))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| map_sqlite(&e))?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Lists all immutable `git_wal` entries for `repo_id` in ascending `seq` order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure.
+    pub fn list_git_wal(&self, repo_id: &str) -> Result<Vec<GitWalEntry>, StoreError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT repo_id, seq, pack_cas_ref, ref_ops_json, created_at_ms
+                     FROM git_wal WHERE repo_id = ?1 ORDER BY seq ASC",
+                )
+                .map_err(|e| map_sqlite(&e))?;
+            let rows = stmt
+                .query_map(params![repo_id], |r| {
+                    Ok(GitWalEntry {
+                        repo_id: r.get(0)?,
+                        seq: to_u64(r.get(1)?),
+                        pack_cas_ref: r.get(2)?,
+                        ref_ops_json: r.get(3)?,
+                        created_at_ms: to_u64(r.get(4)?),
+                    })
+                })
+                .map_err(|e| map_sqlite(&e))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| map_sqlite(&e))?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Ensures a repository row exists in `github_mirrors` for native cloud-hosted
+    /// repos (idempotent, never overwrites existing mirror metadata).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure.
+    pub fn ensure_repo(
+        &self,
+        owner: &str,
+        repo: &str,
+        default_branch: &str,
+        now_ms: u64,
+    ) -> Result<GitHubMirror, StoreError> {
+        let repo_id = format!("{owner}/{repo}");
+        if let Some(existing) = self.get_mirror(&repo_id)? {
+            return Ok(existing);
+        }
+        let mirror = GitHubMirror {
+            repo_id,
+            owner: owner.to_owned(),
+            repo: repo.to_owned(),
+            default_branch: default_branch.to_owned(),
+            sync_mode: MirrorSyncMode::PullOnly,
+            current_main_sha: None,
+            current_main_template_id: None,
+            last_synced_at_ms: now_ms,
+            created_at_ms: now_ms,
+        };
+        self.upsert_mirror(&mirror)?;
+        Ok(mirror)
     }
 
     /// Reads a single `git_refs` row.
@@ -894,6 +1068,135 @@ impl SqliteForgeStore {
             )
             .optional()
             .map_err(|e| map_sqlite(&e))
+        })
+    }
+
+    /// Lists all persisted [`TrajectoryRecord`] rows, optionally filtered to
+    /// `created_at_ms >= min_created_at_ms`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure.
+    pub fn list_trajectories(
+        &self,
+        min_created_at_ms: Option<u64>,
+    ) -> Result<Vec<TrajectoryRecord>, StoreError> {
+        self.with_conn(|conn| {
+            let mut out = Vec::new();
+            if let Some(since_ms) = min_created_at_ms {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT trace_id, change_id, base_template_cas, harness_ref, blob_cas_ref,
+                                attempts_summary_json, human_diff_cas_ref, training_opt_in, created_at_ms
+                         FROM trajectories WHERE created_at_ms >= ?1
+                         ORDER BY created_at_ms ASC, trace_id ASC",
+                    )
+                    .map_err(|e| map_sqlite(&e))?;
+                let rows = stmt
+                    .query_map(params![to_i64(since_ms)], row_to_trajectory)
+                    .map_err(|e| map_sqlite(&e))?;
+                for row in rows {
+                    out.push(row.map_err(|e| map_sqlite(&e))?);
+                }
+            } else {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT trace_id, change_id, base_template_cas, harness_ref, blob_cas_ref,
+                                attempts_summary_json, human_diff_cas_ref, training_opt_in, created_at_ms
+                         FROM trajectories ORDER BY created_at_ms ASC, trace_id ASC",
+                    )
+                    .map_err(|e| map_sqlite(&e))?;
+                let rows = stmt
+                    .query_map([], row_to_trajectory)
+                    .map_err(|e| map_sqlite(&e))?;
+                for row in rows {
+                    out.push(row.map_err(|e| map_sqlite(&e))?);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Upserts a repository's tenant ownership and fail-closed training opt-in policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure.
+    pub fn upsert_repo_policy(&self, policy: &RepoPolicy) -> Result<(), StoreError> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO repo_policies (repo_id, tenant_id, export_for_training, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(repo_id) DO UPDATE SET
+                    tenant_id = excluded.tenant_id,
+                    export_for_training = excluded.export_for_training,
+                    updated_at_ms = excluded.updated_at_ms",
+                params![
+                    policy.repo_id,
+                    policy.tenant_id,
+                    i64::from(policy.export_for_training),
+                    to_i64(policy.updated_at_ms),
+                ],
+            )
+            .map_err(|e| map_sqlite(&e))?;
+            Ok(())
+        })
+    }
+
+    /// Reads a repository's [`RepoPolicy`], returning `None` if never configured
+    /// (callers must fail closed to `export_for_training = false`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure.
+    pub fn get_repo_policy(&self, repo_id: &str) -> Result<Option<RepoPolicy>, StoreError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT repo_id, tenant_id, export_for_training, updated_at_ms
+                 FROM repo_policies WHERE repo_id = ?1",
+                params![repo_id],
+                |r| {
+                    let opt: i64 = r.get(2)?;
+                    Ok(RepoPolicy {
+                        repo_id: r.get(0)?,
+                        tenant_id: r.get(1)?,
+                        export_for_training: opt != 0,
+                        updated_at_ms: to_u64(r.get(3)?),
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| map_sqlite(&e))
+        })
+    }
+
+    /// Lists all [`Attempt`] records belonging to `repo_id` (via `intents`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure.
+    pub fn list_attempts_for_repo(&self, repo_id: &str) -> Result<Vec<Attempt>, StoreError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT a.attempt_id, a.intent_id, a.parent_attempt_id, a.grant_id, a.harness_ref,
+                            a.base_template_id, a.sandbox_id, a.head_commit_sha, a.checkpoint_id,
+                            a.preview_url, a.verifier_exit_code, a.attestation_json, a.staged_effects_json,
+                            a.projected_git_ref, a.status, a.created_at_ms
+                     FROM attempts a
+                     INNER JOIN intents i ON a.intent_id = i.intent_id
+                     WHERE i.repo_id = ?1
+                     ORDER BY a.created_at_ms ASC, a.attempt_id ASC",
+                )
+                .map_err(|e| map_sqlite(&e))?;
+            let rows = stmt
+                .query_map(params![repo_id], row_to_attempt)
+                .map_err(|e| map_sqlite(&e))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| map_sqlite(&e))?);
+            }
+            Ok(out)
         })
     }
 }

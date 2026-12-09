@@ -6,6 +6,7 @@
 //! into `mabox acp` (`crate::acp_proxy::cmd_acp`) for instant human takeover.
 
 use std::env;
+use std::path::Path;
 use std::process::ExitCode;
 
 use serde_json::{Value, json};
@@ -56,7 +57,9 @@ fn print_git_help() {
            mirror ls                                    List mirrored GitHub repositories & active Golden Snapshots\n\
            run <issue> --harnesses <h1,h2,...> [OPTS]   Fan out N parallel harness attempts on the warm main Golden Snapshot (`--repo`, `--verify`, `--pr`)\n\
            attach <mr> [ACP OPTIONS] [-- <cmd...>]      Bridge directly into `mabox acp` 3-pipe WSS for instant human takeover\n\
-           deploy <mr> [OPTIONS]                        Promote verified change (`--prod`, `--canary <pct>`, `--mode auto|isolate|service`, `--domain`)"
+           deploy <mr> [OPTIONS]                        Promote verified change (`--prod`, `--canary <pct>`, `--mode auto|isolate|service`, `--domain`)\n\
+           merge <mr> [OPTIONS]                         Enqueue change into Speculative CoW Merge Queue (`--verify-cmd`, `--json`)\n\
+           dataset export [OPTIONS]                     Export opted-in trajectories (`--format rlvr,dpo,sft`, `--since <dur>`, `--out <path>`, `--tenant <t>`)"
     );
 }
 
@@ -108,6 +111,14 @@ pub(crate) async fn cmd_git(
         "attach" => cmd_git_attach(globals, &endpoint, args).await,
         "deploy" => {
             cmd_git_deploy(globals, &endpoint, args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "merge" => {
+            cmd_git_merge(globals, &endpoint, args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "dataset" => {
+            cmd_git_dataset(globals, &endpoint, args).await?;
             Ok(ExitCode::SUCCESS)
         }
         other => Err(format!(
@@ -635,11 +646,217 @@ async fn cmd_git_deploy(
     Ok(())
 }
 
+async fn cmd_git_merge(
+    globals: &mut GlobalOpts,
+    endpoint: &str,
+    args: &[String],
+) -> Result<(), String> {
+    let mut mr_ref: Option<String> = None;
+    let mut verify_cmd: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!("Usage: mabox git merge <mr> [--verify-cmd CMD] [--json]");
+                return Ok(());
+            }
+            "--verify-cmd" => verify_cmd = Some(take_value(args, &mut i, "--verify-cmd")?),
+            "--json" => {
+                globals.json_output = true;
+                i += 1;
+            }
+            other if !other.starts_with('-') && mr_ref.is_none() => {
+                mr_ref = Some(other.to_owned());
+                i += 1;
+            }
+            other => return Err(format!("unknown option for `mabox git merge`: {other}")),
+        }
+    }
+
+    let mr_ref = mr_ref.ok_or_else(|| {
+        "missing MR / change reference; usage: `mabox git merge mr/42`".to_owned()
+    })?;
+
+    let client = git_client(endpoint, globals.token.clone())?;
+    let encoded = percent_encode_segment(&mr_ref);
+    let payload = json!({
+        "verify_cmd": verify_cmd,
+    });
+    let resp: Value = client
+        .post_json(&format!("/v1/changes/{encoded}/merge"), &payload)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "merge change={} repo={} status={} commit={} main_version={} retries={}",
+            resp["change_id"].as_str().unwrap_or("-"),
+            resp["repo_id"].as_str().unwrap_or("-"),
+            resp["status"].as_str().unwrap_or("-"),
+            resp["merged_commit_sha"].as_str().unwrap_or("-"),
+            resp["main_ref_version"].as_u64().unwrap_or(0),
+            resp["cas_retries"].as_u64().unwrap_or(0),
+        );
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DatasetExportCliArgs {
+    pub tenant_id: String,
+    pub formats: Vec<String>,
+    pub since: Option<String>,
+    pub out_path: Option<String>,
+    pub repo_id: Option<String>,
+}
+
+pub(crate) fn parse_dataset_export_args(
+    default_tenant: &str,
+    args: &[String],
+    json_output: &mut bool,
+) -> Result<Option<DatasetExportCliArgs>, String> {
+    let mut formats: Vec<String> = Vec::new();
+    let mut since: Option<String> = None;
+    let mut out_path: Option<String> = None;
+    let mut repo_id: Option<String> = None;
+    let mut tenant_id = default_tenant.to_owned();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => return Ok(None),
+            "--format" => {
+                let raw = take_value(args, &mut i, "--format")?;
+                for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    let norm = item.to_ascii_lowercase();
+                    if !matches!(norm.as_str(), "rlvr" | "dpo" | "sft") {
+                        return Err(format!(
+                            "unsupported dataset format {item:?} (expected rlvr, dpo, or sft)"
+                        ));
+                    }
+                    if !formats.contains(&norm) {
+                        formats.push(norm);
+                    }
+                }
+            }
+            "--since" => since = Some(take_value(args, &mut i, "--since")?),
+            "--out" => out_path = Some(take_value(args, &mut i, "--out")?),
+            "--repo" => repo_id = Some(take_value(args, &mut i, "--repo")?),
+            "--tenant" => tenant_id = take_value(args, &mut i, "--tenant")?,
+            "--json" => {
+                *json_output = true;
+                i += 1;
+            }
+            other => {
+                return Err(format!(
+                    "unknown option for `mabox git dataset export`: {other}"
+                ));
+            }
+        }
+    }
+
+    if formats.is_empty() {
+        formats = vec!["rlvr".to_owned(), "dpo".to_owned()];
+    }
+
+    Ok(Some(DatasetExportCliArgs {
+        tenant_id,
+        formats,
+        since,
+        out_path,
+        repo_id,
+    }))
+}
+
+async fn cmd_git_dataset(
+    globals: &mut GlobalOpts,
+    endpoint: &str,
+    args: &[String],
+) -> Result<(), String> {
+    let Some((action, sub_args)) = args.split_first() else {
+        println!(
+            "Usage: mabox git dataset export --format rlvr,dpo,sft [--since <dur>] [--out <path>] [--repo <owner/repo>] [--tenant <t>]"
+        );
+        return Ok(());
+    };
+    if action != "export" {
+        return Err(format!(
+            "unknown `mabox git dataset` action {action:?} (expected `export`)"
+        ));
+    }
+
+    let Some(parsed) =
+        parse_dataset_export_args(&globals.tenant, sub_args, &mut globals.json_output)?
+    else {
+        println!(
+            "Usage: mabox git dataset export --format rlvr,dpo,sft [--since <dur>] [--out <path>] [--repo <owner/repo>] [--tenant <t>] [--json]"
+        );
+        return Ok(());
+    };
+
+    let client = git_client(endpoint, globals.token.clone())?;
+    let payload = json!({
+        "tenant_id": parsed.tenant_id,
+        "formats": parsed.formats,
+        "repo_id": parsed.repo_id,
+        "since": parsed.since,
+        "out_path": parsed.out_path,
+    });
+    let resp: Value = client
+        .post_json("/v1/datasets/export", &payload)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    // If `--out` is a local path (not a remote s3:// or gs:// URI), materialize `<format>.jsonl`.
+    if let Some(out_dir) = parsed.out_path.as_deref()
+        && !out_dir.contains("://")
+        && let Some(datasets) = resp["datasets_jsonl"].as_object()
+    {
+        let dir = Path::new(out_dir);
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("failed to create export dir {}: {e}", dir.display()))?;
+        for (fmt, content_val) in datasets {
+            let content = content_val.as_str().unwrap_or_default();
+            let file_path = dir.join(format!("{fmt}.jsonl"));
+            std::fs::write(&file_path, content)
+                .map_err(|e| format!("failed to write {}: {e}", file_path.display()))?;
+        }
+    }
+
+    if globals.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "exported tenant={} scanned={} exported={} skipped_opt_out={} skipped_other_tenant={}",
+            resp["tenant_id"].as_str().unwrap_or("-"),
+            resp["total_scanned"].as_u64().unwrap_or(0),
+            resp["exported_trajectories"].as_u64().unwrap_or(0),
+            resp["skipped_opt_out"].as_u64().unwrap_or(0),
+            resp["skipped_other_tenant"].as_u64().unwrap_or(0),
+        );
+        if let Some(counts) = resp["record_counts"].as_object() {
+            for (fmt, n) in counts {
+                println!("  format={fmt:<6} records={}", n.as_u64().unwrap_or(0));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
-    use super::{build_acp_attach_args, percent_encode_segment};
+    use super::{build_acp_attach_args, parse_dataset_export_args, percent_encode_segment};
 
     #[test]
     fn builds_acp_attach_args_bridging_into_mabox_acp() {
@@ -675,5 +892,34 @@ mod tests {
     fn encodes_issue_and_mr_segments_safely() {
         assert_eq!(percent_encode_segment("mr/42"), "mr%2F42");
         assert_eq!(percent_encode_segment("issue/108"), "issue%2F108");
+    }
+
+    #[test]
+    fn parses_dataset_export_flags_and_rejects_unknown_format() {
+        let mut json_flag = false;
+        let args = vec![
+            "--format".to_owned(),
+            "rlvr,dpo,sft".to_owned(),
+            "--since".to_owned(),
+            "7d".to_owned(),
+            "--out".to_owned(),
+            "/tmp/out".to_owned(),
+            "--tenant".to_owned(),
+            "acme".to_owned(),
+            "--json".to_owned(),
+        ];
+        let parsed = parse_dataset_export_args("default", &args, &mut json_flag)
+            .expect("valid export args")
+            .expect("not help");
+        assert!(json_flag);
+        assert_eq!(parsed.tenant_id, "acme");
+        assert_eq!(parsed.formats, vec!["rlvr", "dpo", "sft"]);
+        assert_eq!(parsed.since.as_deref(), Some("7d"));
+        assert_eq!(parsed.out_path.as_deref(), Some("/tmp/out"));
+
+        let bad_args = vec!["--format".to_owned(), "parquet-raw".to_owned()];
+        let err = parse_dataset_export_args("default", &bad_args, &mut json_flag)
+            .expect_err("unknown format must fail closed");
+        assert!(err.contains("unsupported dataset format"));
     }
 }

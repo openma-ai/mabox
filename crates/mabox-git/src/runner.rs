@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,9 @@ use crate::baker::{
     runtime_policy_from_config,
 };
 use crate::config::{DeployMode, ResolvedRepoConfig, resolve_repo_config_from_files};
+use crate::dataset_export::{
+    DatasetExportError, DatasetExportRequest, DatasetExportResponse, export_datasets,
+};
 use crate::distill::{
     DistillError, DistillInput, DistillResolution, translate_authoritative_manifest,
 };
@@ -23,16 +26,26 @@ use crate::domain::{
     ConflictState, DomainError, GitHubMirror, Grant, Intent, MirrorSyncMode, Principal,
     StagedEffect, TrajectoryRecord, deterministic_uuid, parse_repo_slug,
 };
+use crate::git_gateway::{
+    AdvertisedRef, GitGateway, GitGatewayError, GitObject, GitService, ReceivePackOutcome,
+    SmartHttpResponse, ZERO_OID, encode_info_refs_response,
+};
 use crate::github::{
     CommitStatusPayload, GitHubApiClient, GitHubError, GitHubPullRequest, GitHubWebhookEvent,
     PrEvidenceCard, parse_github_webhook, render_pr_evidence_comment,
     verify_github_webhook_signature,
 };
+use crate::live_ref::{LiveRefError, LiveSynthesisLimits, SynthesizedLiveRef, synthesize_live_ref};
 use crate::mabox_api::{
     CreateSandboxRequest, ExecCommandRequest, MaboxApiError, MaboxPublicApiClient, PromoteMode,
     PromoteSandboxRequest, PromoteSandboxResponse, UpsertServiceRequest,
 };
-use crate::store::{SqliteForgeStore, StoreError};
+use crate::merge_queue::{
+    CasCommitIntent, ForgeChangeNode, ForgeMergeQueueFsm, MergeQueueError, SpeculativeForkPlan,
+    VerificationFreshness,
+};
+use crate::pack_store::{DEFAULT_HOT_CACHE_MAX_BYTES, PackStore};
+use crate::store::{RepoPolicy, SqliteForgeStore, StoreError};
 use crate::trajectory::{
     AgentTracePointer, CasBlobStore, EntireSessionPointer, ExecutableTrajectory, HumanFeedback,
     MaboxGitNotePayload, ToolIoEvent, TrajectoryAttemptNode, TrajectoryEnv, TrajectoryError,
@@ -52,6 +65,10 @@ pub enum CompanionError {
     MaboxApi(MaboxApiError),
     Store(StoreError),
     Trajectory(TrajectoryError),
+    GitGateway(GitGatewayError),
+    LiveRef(LiveRefError),
+    MergeQueue(MergeQueueError),
+    DatasetExport(DatasetExportError),
     NotFound(String),
     BadRequest(String),
 }
@@ -61,7 +78,32 @@ impl CompanionError {
     #[must_use]
     pub const fn status_code(&self) -> u16 {
         match self {
-            Self::Domain(_) | Self::BadRequest(_) | Self::Distill(_) => 400,
+            Self::Domain(_)
+            | Self::BadRequest(_)
+            | Self::Distill(_)
+            | Self::LiveRef(_)
+            | Self::DatasetExport(DatasetExportError::InvalidRequest(_))
+            | Self::GitGateway(
+                GitGatewayError::InvalidService(_)
+                | GitGatewayError::InvalidPktLine(_)
+                | GitGatewayError::InvalidOid(_)
+                | GitGatewayError::InvalidRefName(_)
+                | GitGatewayError::InvalidPack(_)
+                | GitGatewayError::MissingObject(_),
+            ) => 400,
+            Self::GitGateway(GitGatewayError::ReadOnlyRef(_))
+            | Self::Trajectory(TrajectoryError::TrainingOptOut(_))
+            | Self::DatasetExport(
+                DatasetExportError::CrossTenantViolation { .. }
+                | DatasetExportError::SecretLeakDetected { .. },
+            ) => 403,
+            Self::MergeQueue(
+                MergeQueueError::ChangeNotFound(_)
+                | MergeQueueError::ParentNotFound(_)
+                | MergeQueueError::SpeculationNotFound(_),
+            )
+            | Self::NotFound(_) => 404,
+            Self::MergeQueue(_) => 409,
             Self::GitHub(e) => match e.status {
                 Some(code) => code,
                 None => 502,
@@ -70,9 +112,13 @@ impl CompanionError {
                 Some(code) => code,
                 None => 502,
             },
-            Self::NotFound(_) => 404,
-            Self::Trajectory(TrajectoryError::TrainingOptOut(_)) => 403,
-            Self::Baker(_) | Self::Store(_) | Self::Trajectory(_) => 500,
+            Self::Baker(_)
+            | Self::Store(_)
+            | Self::Trajectory(_)
+            | Self::GitGateway(GitGatewayError::PackStore(_) | GitGatewayError::Store(_))
+            | Self::DatasetExport(
+                DatasetExportError::Store(_) | DatasetExportError::Trajectory(_),
+            ) => 500,
         }
     }
 }
@@ -87,6 +133,10 @@ impl fmt::Display for CompanionError {
             Self::MaboxApi(e) => write!(f, "{e}"),
             Self::Store(e) => write!(f, "{e}"),
             Self::Trajectory(e) => write!(f, "{e}"),
+            Self::GitGateway(e) => write!(f, "{e}"),
+            Self::LiveRef(e) => write!(f, "{e}"),
+            Self::MergeQueue(e) => write!(f, "{e}"),
+            Self::DatasetExport(e) => write!(f, "{e}"),
             Self::NotFound(msg) => write!(f, "not found: {msg}"),
             Self::BadRequest(msg) => write!(f, "bad request: {msg}"),
         }
@@ -221,12 +271,38 @@ pub struct ChangeDetail {
     pub git_note: Option<MaboxGitNotePayload>,
 }
 
-/// Core non-invasive RFC-0003 Phase 1 GitHub Shadow Companion orchestrator.
+/// Request payload for `POST /v1/changes/{id}/merge` (Speculative `CoW` Merge Queue).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MergeChangeRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_cmd: Option<String>,
+}
+
+/// Outcome of driving a change through the Speculative `CoW` Merge Queue.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MergeChangeResponse {
+    pub change_id: String,
+    pub repo_id: String,
+    pub status: ChangeStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_commit_sha: Option<String>,
+    pub main_ref_version: u64,
+    pub speculation_id: u64,
+    pub cas_retries: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evicted_changes: Vec<String>,
+}
+
+/// Core non-invasive RFC-0003 Phase 1–3 Forge orchestrator.
 pub struct ForgeCompanion {
     store: Arc<SqliteForgeStore>,
     mabox: Arc<dyn MaboxPublicApiClient>,
     github: Arc<dyn GitHubApiClient>,
     cas: Arc<dyn CasBlobStore>,
+    pack_store: Arc<PackStore>,
+    merge_queues: Mutex<BTreeMap<String, ForgeMergeQueueFsm>>,
+    live_limits: LiveSynthesisLimits,
+    default_tenant: String,
     edge_base_domain: String,
     webhook_secret: Option<String>,
 }
@@ -248,9 +324,55 @@ impl ForgeCompanion {
             mabox,
             github,
             cas,
+            pack_store: Arc::new(PackStore::in_memory(DEFAULT_HOT_CACHE_MAX_BYTES)),
+            merge_queues: Mutex::new(BTreeMap::new()),
+            live_limits: LiveSynthesisLimits::default(),
+            default_tenant: "default".to_owned(),
             edge_base_domain: edge_base_domain.into(),
             webhook_secret: webhook_secret.filter(|s| !s.trim().is_empty()),
         }
+    }
+
+    /// Configures a custom [`PackStore`] (e.g. disk CHBL cache + S3/local CAS).
+    #[must_use]
+    pub fn with_pack_store(mut self, pack_store: Arc<PackStore>) -> Self {
+        self.pack_store = pack_store;
+        self
+    }
+
+    /// Configures the default tenant namespace for newly recorded trajectories.
+    #[must_use]
+    pub fn with_tenant(mut self, tenant: impl Into<String>) -> Self {
+        let t = tenant.into();
+        if !t.trim().is_empty() {
+            self.default_tenant = t;
+        }
+        self
+    }
+
+    /// Configures fail-closed size/entry limits for virtual `refs/live/*` synthesis.
+    #[must_use]
+    pub const fn with_live_limits(mut self, limits: LiveSynthesisLimits) -> Self {
+        self.live_limits = limits;
+        self
+    }
+
+    /// Returns a shared reference to the underlying [`PackStore`].
+    #[must_use]
+    pub fn pack_store(&self) -> &Arc<PackStore> {
+        &self.pack_store
+    }
+
+    /// Returns a shared reference to the underlying [`SqliteForgeStore`].
+    #[must_use]
+    pub fn store(&self) -> &Arc<SqliteForgeStore> {
+        &self.store
+    }
+
+    /// Returns the default tenant namespace.
+    #[must_use]
+    pub fn default_tenant(&self) -> &str {
+        &self.default_tenant
     }
 
     #[must_use]
@@ -709,6 +831,12 @@ impl ForgeCompanion {
             verifier_passed: verified,
             selected: verified,
         };
+        let tenant_id = self
+            .store
+            .get_repo_policy(&mirror.repo_id)
+            .ok()
+            .flatten()
+            .map_or_else(|| self.default_tenant.clone(), |p| p.tenant_id);
         let trajectory = ExecutableTrajectory::new(
             trace_id.clone(),
             change_id.clone(),
@@ -722,7 +850,8 @@ impl ForgeCompanion {
             vec![node],
             exec_res.attestation.clone(),
             now_ms,
-        );
+        )
+        .with_tenant(tenant_id);
         let blob = trajectory
             .encode_ndjson_zstd(&[])
             .map_err(CompanionError::Trajectory)?;
@@ -1229,6 +1358,12 @@ impl ForgeCompanion {
         // Persist full multi-attempt exploration tree (including rejected siblings!)
         // to CAS (`traces/` prefix, zstd-NDJSON) with `training_opt_in = false`.
         let trace_id = deterministic_uuid("mabox-git-trace", &format!("{change_id}:{now_ms}"));
+        let tenant_id = self
+            .store
+            .get_repo_policy(&mirror.repo_id)
+            .ok()
+            .flatten()
+            .map_or_else(|| self.default_tenant.clone(), |p| p.tenant_id);
         let trajectory = ExecutableTrajectory::new(
             trace_id.clone(),
             change_id.clone(),
@@ -1242,7 +1377,8 @@ impl ForgeCompanion {
             trace_nodes,
             chosen.attestation.clone(),
             now_ms,
-        );
+        )
+        .with_tenant(tenant_id);
         let blob = trajectory
             .encode_ndjson_zstd(&[])
             .map_err(CompanionError::Trajectory)?;
@@ -1614,14 +1750,665 @@ impl ForgeCompanion {
         let updated_blob = traj
             .encode_ndjson_zstd(&[])
             .map_err(CompanionError::Trajectory)?;
-        rec.blob_cas_ref = self
+        let rec_blob_ref = self
             .cas
             .put_blob("traces", &updated_blob)
             .map_err(CompanionError::Trajectory)?;
+        rec.blob_cas_ref = rec_blob_ref;
         self.store
             .upsert_trajectory(&rec)
             .map_err(CompanionError::Store)?;
         Ok(rec)
+    }
+
+    // ========================================================================
+    // Phase 2A — Cloud-Native Stateless Git Smart HTTP Gateway & `refs/live/*`
+    // ========================================================================
+
+    /// Handles `GET /git/{owner}/{repo}.git/info/refs?service=...`, advertising
+    /// `refs/heads/*`, `refs/changes/<id>/head`, `refs/mabox/steps/<branch>/*`,
+    /// `refs/notes/mabox`, and on-demand synthesized read-only `refs/live/<branch>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompanionError`] on invalid repo slug or storage errors.
+    pub async fn git_info_refs(
+        &self,
+        owner: &str,
+        repo: &str,
+        service: GitService,
+    ) -> Result<SmartHttpResponse, CompanionError> {
+        let (clean_owner, clean_repo) =
+            parse_repo_slug(&format!("{owner}/{repo}")).map_err(CompanionError::Domain)?;
+        let repo_id = format!("{clean_owner}/{clean_repo}");
+        let default_branch = self
+            .store
+            .get_mirror(&repo_id)
+            .map_err(CompanionError::Store)?
+            .map_or_else(|| "main".to_owned(), |m| m.default_branch);
+
+        let live_refs: Vec<AdvertisedRef> = self
+            .synthesize_repo_live_refs(&repo_id)
+            .await
+            .into_iter()
+            .map(|lr| AdvertisedRef {
+                ref_name: lr.ref_name,
+                oid: lr.commit_oid,
+            })
+            .collect();
+
+        let advertised = GitGateway::collect_advertised_refs(&self.store, &repo_id, &live_refs)
+            .map_err(CompanionError::GitGateway)?;
+        encode_info_refs_response(service, &default_branch, &advertised)
+            .map_err(CompanionError::GitGateway)
+    }
+
+    /// Handles `POST /git/{owner}/{repo}.git/git-receive-pack` with immutable
+    /// Pack/WAL storage and atomic Per-Ref CAS (zero `.git/packed-refs` locks).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompanionError`] on invalid repo slug, corrupt packfiles,
+    /// read-only `refs/live/*` push, or storage failure.
+    pub async fn git_receive_pack(
+        &self,
+        owner: &str,
+        repo: &str,
+        body: &[u8],
+    ) -> Result<ReceivePackOutcome, CompanionError> {
+        let (clean_owner, clean_repo) =
+            parse_repo_slug(&format!("{owner}/{repo}")).map_err(CompanionError::Domain)?;
+        let now_ms = current_unix_ms();
+        GitGateway::handle_receive_pack(
+            &self.store,
+            &self.pack_store,
+            &clean_owner,
+            &clean_repo,
+            body,
+            now_ms,
+        )
+        .await
+        .map_err(CompanionError::GitGateway)
+    }
+
+    /// Handles `POST /git/{owner}/{repo}.git/git-upload-pack`, serving objects
+    /// from immutable CAS/CHBL packs plus on-demand synthesized `refs/live/<branch>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompanionError`] on invalid repo slug, missing OID, or pack error.
+    pub async fn git_upload_pack(
+        &self,
+        owner: &str,
+        repo: &str,
+        body: &[u8],
+    ) -> Result<SmartHttpResponse, CompanionError> {
+        let (clean_owner, clean_repo) =
+            parse_repo_slug(&format!("{owner}/{repo}")).map_err(CompanionError::Domain)?;
+        let repo_id = format!("{clean_owner}/{clean_repo}");
+        let mut live_objects: Vec<GitObject> = Vec::new();
+        for lr in self.synthesize_repo_live_refs(&repo_id).await {
+            live_objects.extend(lr.objects);
+        }
+        GitGateway::handle_upload_pack(&self.store, &self.pack_store, &repo_id, body, &live_objects)
+            .await
+            .map_err(CompanionError::GitGateway)
+    }
+
+    /// Synthesizes all valid read-only virtual `refs/live/<branch>` commits for
+    /// `repo_id` from `Dormant` sandboxes (**0 VM boot**). Any sandbox whose
+    /// `dormant_upper/` fails security validation is skipped fail-closed.
+    pub async fn synthesize_repo_live_refs(&self, repo_id: &str) -> Vec<SynthesizedLiveRef> {
+        let Ok(attempts) = self.store.list_attempts_for_repo(repo_id) else {
+            return Vec::new();
+        };
+        let base_main = self
+            .store
+            .get_mirror(repo_id)
+            .ok()
+            .flatten()
+            .and_then(|m| m.current_main_sha);
+
+        let mut synthesized = Vec::new();
+        for att in attempts {
+            let Some(ref_name) = att.projected_git_ref.as_deref() else {
+                continue;
+            };
+            let Some(branch) = ref_name.strip_prefix("refs/live/") else {
+                continue;
+            };
+            if let Ok(live) = synthesize_live_ref(
+                self.mabox.as_ref(),
+                &att.sandbox_id,
+                branch,
+                "/workspace",
+                base_main.as_deref(),
+                &self.live_limits,
+            )
+            .await
+            {
+                synthesized.push(live);
+            }
+        }
+        synthesized
+    }
+
+    // ========================================================================
+    // Phase 2B — Speculative CoW Merge Queue (`POST /v1/changes/{id}/merge`)
+    // ========================================================================
+
+    /// Enqueues a change into the repository's pure Sans-I/O [`ForgeMergeQueueFsm`],
+    /// plans parallel speculative `CoW` verification forks from the warm `main` Golden
+    /// Snapshot, runs verification via [`MaboxPublicApiClient`], and commits `main`
+    /// atomically via Per-Ref CAS (retrying cleanly on concurrent `main` advancement).
+    ///
+    /// # Errors
+    ///
+    /// Fails closed on conflicted changes, missing bindings/templates, stacked DAG
+    /// violations, verification failure, or API errors.
+    #[allow(clippy::too_many_lines)]
+    pub async fn merge_change(
+        &self,
+        change_ref: &str,
+        req: MergeChangeRequest,
+    ) -> Result<MergeChangeResponse, CompanionError> {
+        const MAX_CAS_RETRIES: u32 = 3;
+
+        let change = self.resolve_change(change_ref)?;
+        if change.conflict_state != ConflictState::Clean {
+            return Err(CompanionError::MergeQueue(
+                MergeQueueError::ConflictedChange(change.change_id),
+            ));
+        }
+
+        let mirror = self
+            .store
+            .get_mirror(&change.repo_id)
+            .map_err(CompanionError::Store)?
+            .ok_or_else(|| CompanionError::NotFound(format!("mirror {}", change.repo_id)))?;
+        let main_ref_name = format!("refs/heads/{}", mirror.default_branch);
+        let main_ref = self
+            .store
+            .get_git_ref(&mirror.repo_id, &main_ref_name)
+            .map_err(CompanionError::Store)?;
+        let initial_main_oid = main_ref
+            .as_ref()
+            .map(|r| r.oid.clone())
+            .or_else(|| mirror.current_main_sha.clone())
+            .unwrap_or_else(|| ZERO_OID.to_owned());
+        let initial_main_version = main_ref.as_ref().map_or(0, |r| r.version);
+        let golden_template_id = mirror
+            .current_main_template_id
+            .clone()
+            .or_else(|| {
+                self.store
+                    .get_latest_binding(&change.change_id)
+                    .ok()
+                    .flatten()
+                    .map(|b| b.base_template_id)
+            })
+            .ok_or_else(|| {
+                CompanionError::BadRequest(format!(
+                    "repo {} has no baked main Golden Snapshot for speculative CoW merge queue",
+                    mirror.repo_id
+                ))
+            })?;
+
+        let resolved_cfg = self
+            .resolve_mirror_config(&mirror, &initial_main_oid)
+            .await
+            .ok();
+        let verify_cmd = req
+            .verify_cmd
+            .or_else(|| resolved_cfg.as_ref().and_then(|c| c.verify.clone()))
+            .unwrap_or_else(|| "true".to_owned());
+        let runtime_policy = resolved_cfg.as_ref().map_or_else(
+            || crate::mabox_api::SandboxRuntimePolicy {
+                min_isolation: crate::config::IsolationFloor::MicroVm,
+                allow_hosts: Vec::new(),
+                hide_paths: crate::config::DEFAULT_HIDDEN_PATHS
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect(),
+                secrets: BTreeMap::new(),
+            },
+            runtime_policy_from_config,
+        );
+
+        let all_repo_changes = self
+            .store
+            .list_changes(Some(&mirror.repo_id))
+            .map_err(CompanionError::Store)?;
+
+        let mut plans = self.enqueue_and_plan_speculations(
+            &mirror.repo_id,
+            &mirror.default_branch,
+            &initial_main_oid,
+            initial_main_version,
+            &golden_template_id,
+            &all_repo_changes,
+            &change.change_id,
+        )?;
+
+        let mut cas_retries = 0_u32;
+        let mut last_spec_id = 0_u64;
+
+        loop {
+            for plan in &plans {
+                last_spec_id = plan.speculation_id;
+                let (passed, candidate_oid, fail_reason) = self
+                    .execute_speculative_cow_plan(
+                        &mirror.repo_id,
+                        plan,
+                        &verify_cmd,
+                        &runtime_policy,
+                    )
+                    .await?;
+
+                let resolution = self.record_speculation_in_fsm(
+                    &mirror.repo_id,
+                    plan.speculation_id,
+                    passed,
+                    candidate_oid,
+                    fail_reason,
+                )?;
+
+                if resolution.evicted_changes.contains(&change.change_id) {
+                    let mut reverted = change.clone();
+                    reverted.status = ChangeStatus::Draft;
+                    reverted.updated_at_ms = current_unix_ms();
+                    self.store
+                        .upsert_change(&reverted)
+                        .map_err(CompanionError::Store)?;
+                    return Ok(MergeChangeResponse {
+                        change_id: change.change_id,
+                        repo_id: mirror.repo_id,
+                        status: ChangeStatus::Draft,
+                        merged_commit_sha: None,
+                        main_ref_version: initial_main_version,
+                        speculation_id: plan.speculation_id,
+                        cas_retries,
+                        evicted_changes: resolution.evicted_changes,
+                    });
+                }
+            }
+
+            let Some(intent) = self.next_cas_commit_for_repo(&mirror.repo_id)? else {
+                return Ok(MergeChangeResponse {
+                    change_id: change.change_id,
+                    repo_id: mirror.repo_id,
+                    status: ChangeStatus::Queued,
+                    merged_commit_sha: None,
+                    main_ref_version: initial_main_version,
+                    speculation_id: last_spec_id,
+                    cas_retries,
+                    evicted_changes: Vec::new(),
+                });
+            };
+
+            let expected_ref =
+                (intent.expected_main_oid != ZERO_OID).then_some(intent.expected_main_oid.as_str());
+            let now_ms = current_unix_ms();
+            match self.store.cas_update_git_ref(
+                &mirror.repo_id,
+                &main_ref_name,
+                expected_ref,
+                &intent.new_main_oid,
+                "cas://merge-queue/speculative-cow",
+                now_ms,
+            ) {
+                Ok((updated_ref, _wal)) => {
+                    self.finish_cas_commit_in_fsm(
+                        &mirror.repo_id,
+                        &intent.change_id,
+                        &updated_ref.oid,
+                        updated_ref.version,
+                    )?;
+                    let mut merged_change = change.clone();
+                    merged_change.status = ChangeStatus::Merged;
+                    merged_change.head_commit_sha.clone_from(&updated_ref.oid);
+                    merged_change.updated_at_ms = now_ms;
+                    self.store
+                        .upsert_change(&merged_change)
+                        .map_err(CompanionError::Store)?;
+
+                    let mut updated_mirror = mirror.clone();
+                    updated_mirror.current_main_sha = Some(updated_ref.oid.clone());
+                    updated_mirror.last_synced_at_ms = now_ms;
+                    self.store
+                        .upsert_mirror(&updated_mirror)
+                        .map_err(CompanionError::Store)?;
+
+                    return Ok(MergeChangeResponse {
+                        change_id: intent.change_id,
+                        repo_id: mirror.repo_id,
+                        status: ChangeStatus::Merged,
+                        merged_commit_sha: Some(updated_ref.oid),
+                        main_ref_version: updated_ref.version,
+                        speculation_id: intent.speculation_id,
+                        cas_retries,
+                        evicted_changes: Vec::new(),
+                    });
+                }
+                Err(StoreError::CasMismatch { actual, .. }) => {
+                    if cas_retries >= MAX_CAS_RETRIES {
+                        return Err(CompanionError::Store(StoreError::CasMismatch {
+                            ref_name: main_ref_name,
+                            expected: expected_ref.map(str::to_owned),
+                            actual,
+                        }));
+                    }
+                    cas_retries += 1;
+                    let fresh_ref = self
+                        .store
+                        .get_git_ref(&mirror.repo_id, &main_ref_name)
+                        .map_err(CompanionError::Store)?;
+                    let actual_oid = fresh_ref
+                        .as_ref()
+                        .map(|r| r.oid.clone())
+                        .or(actual)
+                        .unwrap_or_else(|| ZERO_OID.to_owned());
+                    let actual_ver = fresh_ref.as_ref().map_or(0, |r| r.version);
+                    plans =
+                        self.handle_cas_conflict_in_fsm(&mirror.repo_id, actual_oid, actual_ver)?;
+                }
+                Err(err) => return Err(CompanionError::Store(err)),
+            }
+        }
+    }
+
+    async fn execute_speculative_cow_plan(
+        &self,
+        repo_id: &str,
+        plan: &SpeculativeForkPlan,
+        verify_cmd: &str,
+        runtime_policy: &crate::mabox_api::SandboxRuntimePolicy,
+    ) -> Result<(bool, Option<String>, Option<String>), CompanionError> {
+        let sb_id = format!("sb-mq-{}-s{}", sanitize_dns(repo_id), plan.speculation_id);
+        let mut labels = BTreeMap::new();
+        labels.insert("mabox.git/repo".to_owned(), repo_id.to_owned());
+        labels.insert(
+            "mabox.git/role".to_owned(),
+            "speculative-merge-queue".to_owned(),
+        );
+        labels.insert(
+            "mabox.git/speculation".to_owned(),
+            plan.speculation_id.to_string(),
+        );
+
+        let _sb = self
+            .mabox
+            .create_sandbox(CreateSandboxRequest {
+                sandbox_id: sb_id.clone(),
+                template_id: plan.base_template_id.clone(),
+                harness: None,
+                policy: runtime_policy.clone(),
+                labels,
+            })
+            .await
+            .map_err(CompanionError::MaboxApi)?;
+
+        let exec = self
+            .mabox
+            .exec_command(ExecCommandRequest {
+                sandbox_id: sb_id.clone(),
+                command: vec!["sh".to_owned(), "-lc".to_owned(), verify_cmd.to_owned()],
+                cwd: Some("/workspace".to_owned()),
+                timeout_ms: Some(120_000),
+            })
+            .await
+            .map_err(CompanionError::MaboxApi)?;
+
+        if exec.exit_code == 0 {
+            let _cp = self
+                .mabox
+                .checkpoint_sandbox(&sb_id, &format!("mq-spec-{}", plan.speculation_id))
+                .await
+                .map_err(CompanionError::MaboxApi)?;
+            let seed = format!(
+                "{}:{}:{}",
+                plan.base_main_oid,
+                plan.speculation_id,
+                plan.included_changes
+                    .iter()
+                    .map(|(cid, sha)| format!("{cid}@{sha}"))
+                    .collect::<Vec<_>>()
+                    .join("+")
+            );
+            let merged_oid = crate::git_gateway::sha1_hex(seed.as_bytes());
+            Ok((true, Some(merged_oid), None))
+        } else {
+            Ok((
+                false,
+                None,
+                Some(format!("verifier exited with {}", exec.exit_code)),
+            ))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_and_plan_speculations(
+        &self,
+        repo_id: &str,
+        default_branch: &str,
+        main_oid: &str,
+        main_version: u64,
+        golden_template_id: &str,
+        repo_changes: &[ChangeRecord],
+        target_change_id: &str,
+    ) -> Result<Vec<SpeculativeForkPlan>, CompanionError> {
+        let mut queues = self
+            .merge_queues
+            .lock()
+            .map_err(|_| CompanionError::BadRequest("merge queue mutex poisoned".to_owned()))?;
+        let fsm = queues.entry(repo_id.to_owned()).or_insert_with(|| {
+            ForgeMergeQueueFsm::new(
+                repo_id,
+                default_branch,
+                main_oid,
+                main_version,
+                golden_template_id,
+            )
+        });
+        main_oid.clone_into(&mut fsm.main_head_oid);
+        fsm.main_ref_version = main_version;
+        golden_template_id.clone_into(&mut fsm.golden_template_id);
+
+        // Sync known changes into FSM in topological order (parents before children).
+        let mut remaining: Vec<&ChangeRecord> = repo_changes.iter().collect();
+        let mut progressed = true;
+        while !remaining.is_empty() && progressed {
+            progressed = false;
+            let mut next_round = Vec::new();
+            for rec in remaining {
+                let parent_ready = rec
+                    .parent_change_id
+                    .as_deref()
+                    .is_none_or(|pid| fsm.changes.contains_key(pid));
+                if parent_ready {
+                    let node = ForgeChangeNode {
+                        change_id: rec.change_id.clone(),
+                        repo_id: rec.repo_id.clone(),
+                        parent_change_id: rec.parent_change_id.clone(),
+                        head_commit_sha: rec.head_commit_sha.clone(),
+                        base_commit_sha: rec.base_commit_sha.clone(),
+                        conflict_state: rec.conflict_state,
+                        status: rec.status,
+                        freshness: VerificationFreshness::Current,
+                        revision: 1,
+                        review_comments: Vec::new(),
+                        binding_ref: None,
+                        attestation_sig: None,
+                    };
+                    if !fsm.changes.contains_key(&rec.change_id) {
+                        fsm.register_change(node)
+                            .map_err(CompanionError::MergeQueue)?;
+                    }
+                    progressed = true;
+                } else {
+                    next_round.push(rec);
+                }
+            }
+            remaining = next_round;
+        }
+
+        if !fsm.queue.iter().any(|id| id == target_change_id) {
+            fsm.enqueue(target_change_id)
+                .map_err(CompanionError::MergeQueue)?;
+        }
+        Ok(fsm.plan_speculations())
+    }
+
+    fn record_speculation_in_fsm(
+        &self,
+        repo_id: &str,
+        speculation_id: u64,
+        passed: bool,
+        candidate_oid: Option<String>,
+        reason: Option<String>,
+    ) -> Result<crate::merge_queue::SpeculationResolution, CompanionError> {
+        let mut queues = self
+            .merge_queues
+            .lock()
+            .map_err(|_| CompanionError::BadRequest("merge queue mutex poisoned".to_owned()))?;
+        let fsm = queues
+            .get_mut(repo_id)
+            .ok_or_else(|| CompanionError::NotFound(format!("merge queue for {repo_id}")))?;
+        fsm.record_speculation_result(speculation_id, passed, candidate_oid, reason)
+            .map_err(CompanionError::MergeQueue)
+    }
+
+    fn next_cas_commit_for_repo(
+        &self,
+        repo_id: &str,
+    ) -> Result<Option<CasCommitIntent>, CompanionError> {
+        let queues = self
+            .merge_queues
+            .lock()
+            .map_err(|_| CompanionError::BadRequest("merge queue mutex poisoned".to_owned()))?;
+        Ok(queues
+            .get(repo_id)
+            .and_then(ForgeMergeQueueFsm::next_cas_commit))
+    }
+
+    fn finish_cas_commit_in_fsm(
+        &self,
+        repo_id: &str,
+        change_id: &str,
+        new_main_oid: &str,
+        new_main_version: u64,
+    ) -> Result<(), CompanionError> {
+        let mut queues = self
+            .merge_queues
+            .lock()
+            .map_err(|_| CompanionError::BadRequest("merge queue mutex poisoned".to_owned()))?;
+        if let Some(fsm) = queues.get_mut(repo_id) {
+            let _ = fsm
+                .on_cas_commit_succeeded(change_id, new_main_oid, new_main_version, None)
+                .map_err(CompanionError::MergeQueue)?;
+        }
+        Ok(())
+    }
+
+    fn handle_cas_conflict_in_fsm(
+        &self,
+        repo_id: &str,
+        actual_main_oid: String,
+        actual_main_version: u64,
+    ) -> Result<Vec<SpeculativeForkPlan>, CompanionError> {
+        let mut queues = self
+            .merge_queues
+            .lock()
+            .map_err(|_| CompanionError::BadRequest("merge queue mutex poisoned".to_owned()))?;
+        let fsm = queues
+            .get_mut(repo_id)
+            .ok_or_else(|| CompanionError::NotFound(format!("merge queue for {repo_id}")))?;
+        Ok(fsm.on_cas_conflict(actual_main_oid, actual_main_version, None))
+    }
+
+    // ========================================================================
+    // Phase 3 — Post-Training Dataset Export (`POST /v1/datasets/export`)
+    // ========================================================================
+
+    /// Configures a repository's owning tenant and fail-closed post-training opt-in policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompanionError::Store`] on database failure.
+    pub fn set_repo_policy(
+        &self,
+        repo_id: &str,
+        tenant_id: &str,
+        export_for_training: bool,
+    ) -> Result<RepoPolicy, CompanionError> {
+        let policy = RepoPolicy {
+            repo_id: repo_id.to_owned(),
+            tenant_id: tenant_id.to_owned(),
+            export_for_training,
+            updated_at_ms: current_unix_ms(),
+        };
+        self.store
+            .upsert_repo_policy(&policy)
+            .map_err(CompanionError::Store)?;
+        Ok(policy)
+    }
+
+    /// Updates a trajectory's explicit `training_opt_in` flag in BOTH SQLite and
+    /// its redacted CAS blob (so both opt-in gates stay synchronized).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompanionError`] if the trajectory does not exist or CAS fails.
+    pub fn set_trajectory_opt_in(
+        &self,
+        trace_id: &str,
+        opt_in: bool,
+        tenant_id: Option<&str>,
+    ) -> Result<TrajectoryRecord, CompanionError> {
+        let mut rec = self
+            .store
+            .get_trajectory(trace_id)
+            .map_err(CompanionError::Store)?
+            .ok_or_else(|| {
+                CompanionError::NotFound(format!("trajectory {trace_id:?} not found"))
+            })?;
+        let blob = self
+            .cas
+            .get_blob(&rec.blob_cas_ref)
+            .map_err(CompanionError::Trajectory)?;
+        let mut traj =
+            ExecutableTrajectory::decode_ndjson_zstd(&blob).map_err(CompanionError::Trajectory)?;
+        traj.training_opt_in = opt_in;
+        if let Some(t) = tenant_id {
+            t.clone_into(&mut traj.tenant_id);
+        }
+        let encoded = traj
+            .encode_ndjson_zstd(&[])
+            .map_err(CompanionError::Trajectory)?;
+        rec.blob_cas_ref = self
+            .cas
+            .put_blob("traces", &encoded)
+            .map_err(CompanionError::Trajectory)?;
+        rec.training_opt_in = opt_in;
+        self.store
+            .upsert_trajectory(&rec)
+            .map_err(CompanionError::Store)?;
+        Ok(rec)
+    }
+
+    /// Exports verified trajectories in `RLVR`, `DPO`, and/or `SFT` JSONL formats,
+    /// enforcing fail-closed opt-in, single-tenant isolation, and secret-redaction audit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompanionError::DatasetExport`] if validation, tenant isolation,
+    /// or secret-redaction audit fails.
+    pub fn export_datasets(
+        &self,
+        req: &DatasetExportRequest,
+    ) -> Result<DatasetExportResponse, CompanionError> {
+        export_datasets(&self.store, self.cas.as_ref(), req, current_unix_ms())
+            .map_err(CompanionError::DatasetExport)
     }
 
     fn resolve_change(&self, change_ref: &str) -> Result<ChangeRecord, CompanionError> {

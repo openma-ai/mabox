@@ -1,7 +1,7 @@
 [package]
 name = "mabox-git"
 version = "0.1.0"
-description = "RFC-0003 Phase 1 non-invasive AI-First Forge & GitHub Shadow Companion built over mabox public APIs"
+description = "RFC-0003 Phase 1–3 non-invasive AI-First Forge: GitHub Shadow Companion, Cloud-Native Git Gateway, Speculative CoW Merge Queue & RLVR/DPO Exporter"
 readme = "../../README.md"
 edition.workspace = true
 rust-version.workspace = true
@@ -17,6 +17,7 @@ path = "src/bin/mabox-git-server.rs"
 
 [dependencies]
 bytes = "1"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 http-body = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }

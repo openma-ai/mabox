@@ -12,8 +12,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use mabox_git::{
-    ForgeCompanion, HttpGitHubApiClient, HttpMaboxPublicApiClient, LocalDirCasStore,
-    SqliteForgeStore, server,
+    ChblPackCache, DEFAULT_HOT_CACHE_MAX_BYTES, ForgeCompanion, HttpGitHubApiClient,
+    HttpMaboxPublicApiClient, HttpS3ObjectCasStore, LocalDirCasStore, LocalFsObjectCasStore,
+    ObjectCasStore, PackStore, SqliteForgeStore, server,
 };
 
 struct ServerConfig {
@@ -26,6 +27,11 @@ struct ServerConfig {
     webhook_secret: Option<String>,
     state_dir: PathBuf,
     edge_domain: String,
+    cas_endpoint: Option<String>,
+    cas_bucket: Option<String>,
+    cas_prefix: String,
+    cas_token: Option<String>,
+    pack_cache_max_bytes: u64,
 }
 
 impl ServerConfig {
@@ -50,6 +56,20 @@ impl ServerConfig {
             env::var("MABOX_GIT_STATE_DIR").map_or_else(|_| default_state_dir(), PathBuf::from);
         let mut edge_domain =
             env::var("MABOX_GIT_EDGE_DOMAIN").unwrap_or_else(|_| "preview.mabox.local".to_owned());
+        let cas_endpoint = env::var("MABOX_GIT_CAS_ENDPOINT")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let cas_bucket = env::var("MABOX_GIT_CAS_BUCKET")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let cas_prefix = env::var("MABOX_GIT_CAS_PREFIX").unwrap_or_default();
+        let cas_token = env::var("MABOX_GIT_CAS_TOKEN")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let pack_cache_max_bytes = env::var("MABOX_GIT_PACK_CACHE_MAX_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_HOT_CACHE_MAX_BYTES);
 
         let args: Vec<String> = env::args().skip(1).collect();
         let mut i = 0;
@@ -104,6 +124,11 @@ impl ServerConfig {
             webhook_secret,
             state_dir,
             edge_domain,
+            cas_endpoint,
+            cas_bucket,
+            cas_prefix,
+            cas_token,
+            pack_cache_max_bytes,
         })
     }
 }
@@ -170,14 +195,48 @@ async fn main() -> ExitCode {
         }
     };
 
-    let companion = Arc::new(ForgeCompanion::new(
-        store,
-        mabox,
-        github,
-        cas,
-        cfg.edge_domain,
-        cfg.webhook_secret,
-    ));
+    let pack_cas: Arc<dyn ObjectCasStore> = match (&cfg.cas_endpoint, &cfg.cas_bucket) {
+        (Some(ep), Some(bucket)) => {
+            match HttpS3ObjectCasStore::new(ep, bucket, &cfg.cas_prefix, cfg.cas_token.clone()) {
+                Ok(s3) => Arc::new(s3),
+                Err(err) => {
+                    eprintln!("mabox-git-server: failed to init S3 object CAS: {err}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+        _ => match LocalFsObjectCasStore::open(cfg.state_dir.join("packs-cas")) {
+            Ok(local) => Arc::new(local),
+            Err(err) => {
+                eprintln!("mabox-git-server: failed to open local pack CAS: {err}");
+                return ExitCode::from(1);
+            }
+        },
+    };
+    let pack_cache = match ChblPackCache::on_disk(
+        cfg.state_dir.join("packs-hot-cache"),
+        cfg.pack_cache_max_bytes,
+    ) {
+        Ok(c) => Arc::new(c),
+        Err(err) => {
+            eprintln!("mabox-git-server: failed to open CHBL pack hot cache: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let pack_store = Arc::new(PackStore::new(pack_cas, pack_cache));
+
+    let companion = Arc::new(
+        ForgeCompanion::new(
+            store,
+            mabox,
+            github,
+            cas,
+            cfg.edge_domain,
+            cfg.webhook_secret,
+        )
+        .with_pack_store(pack_store)
+        .with_tenant(cfg.mabox_tenant),
+    );
 
     eprintln!(
         "mabox-git-server listening on http://{} (mabox={}, state={})",

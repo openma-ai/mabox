@@ -234,6 +234,8 @@ fn to_fsm_pool_key(key: &TenantPoolKey) -> mabox_core::fsm::service::KeepAlivePo
 /// per-sandbox eviction on `FRAME_REPLICA_DRAINING`.
 pub struct TenantKeepAlivePool<S> {
     inner: Mutex<PoolInner<S>>,
+    hits: AtomicU64,
+    checkins: AtomicU64,
 }
 
 impl<S> Default for TenantKeepAlivePool<S> {
@@ -257,6 +259,8 @@ impl<S> TenantKeepAlivePool<S> {
                 next_conn_id: 1,
                 epoch: Instant::now(),
             }),
+            hits: AtomicU64::new(0),
+            checkins: AtomicU64::new(0),
         }
     }
 
@@ -270,7 +274,11 @@ impl<S> TenantKeepAlivePool<S> {
         for id in expired {
             guard.streams.remove(&id);
         }
-        selected.and_then(|id| guard.streams.remove(&id))
+        let stream = selected.and_then(|id| guard.streams.remove(&id));
+        if stream.is_some() {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+        }
+        stream
     }
 
     /// Returns a healthy Keep-Alive connection to its tenant-scoped bucket.
@@ -292,6 +300,7 @@ impl<S> TenantKeepAlivePool<S> {
         }
         if accepted {
             guard.streams.insert(conn_id, stream);
+            self.checkins.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -328,6 +337,18 @@ impl<S> TenantKeepAlivePool<S> {
     pub fn idle_count(&self) -> usize {
         let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         guard.fsm.idle_count()
+    }
+
+    /// Total successful keep-alive pool checkouts.
+    #[must_use]
+    pub fn hits(&self) -> u64 {
+        self.hits.load(Ordering::Relaxed)
+    }
+
+    /// Total healthy connections parked into the pool.
+    #[must_use]
+    pub fn checkins(&self) -> u64 {
+        self.checkins.load(Ordering::Relaxed)
     }
 }
 
@@ -626,6 +647,36 @@ impl ServiceRouter {
         active_edge_count: u32,
         max_attempts: usize,
     ) -> Result<(MuxStream, ServiceReplicaTarget, ReplicaLeaseGuard), ProxyError> {
+        let (stream, replica, lease, _reused) = self
+            .open_service_stream_with_retry_pooled(
+                tunnels,
+                tenant,
+                revision,
+                active_edge_count,
+                max_attempts,
+                true,
+            )
+            .await?;
+        Ok((stream, replica, lease))
+    }
+
+    /// Opens an upstream stream to a healthy replica in `revision`, optionally
+    /// checking out an idle tenant-scoped Keep-Alive connection first and
+    /// reporting whether the returned stream was reused from the pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProxyError`] if no healthy/non-saturated replica can accept the
+    /// stream or if a non-retryable transport error occurs.
+    pub async fn open_service_stream_with_retry_pooled(
+        &self,
+        tunnels: &EdgeTunnelRegistry,
+        tenant: &str,
+        revision: &ServiceRevisionTarget,
+        active_edge_count: u32,
+        max_attempts: usize,
+        allow_pool: bool,
+    ) -> Result<(MuxStream, ServiceReplicaTarget, ReplicaLeaseGuard, bool), ProxyError> {
         let attempts = max_attempts.max(1);
         let mut excluded: HashSet<String> = HashSet::new();
 
@@ -637,13 +688,15 @@ impl ServiceRouter {
                     guest_port,
                     hard_concurrency,
                 } => {
-                    let pool_key = TenantPoolKey::new(
-                        tenant.to_owned(),
-                        revision.revision_id.clone(),
-                        replica.sandbox_id.clone(),
-                    );
-                    if let Some(reused) = self.pool.checkout(&pool_key) {
-                        return Ok((reused, replica, lease));
+                    if allow_pool {
+                        let pool_key = TenantPoolKey::new(
+                            tenant.to_owned(),
+                            revision.revision_id.clone(),
+                            replica.sandbox_id.clone(),
+                        );
+                        if let Some(reused) = self.pool.checkout(&pool_key) {
+                            return Ok((reused, replica, lease, true));
+                        }
                     }
                     let Some(node_id) = replica.node_id.as_deref() else {
                         excluded.insert(replica.sandbox_id);
@@ -658,7 +711,7 @@ impl ServiceRouter {
                         )
                         .await
                     {
-                        Ok(stream) => return Ok((stream, replica, lease)),
+                        Ok(stream) => return Ok((stream, replica, lease, false)),
                         Err(err) if is_pre_first_byte_retryable_open_error(&err) => {
                             if matches!(&err, ProxyError::Handshake(m) if m.contains("DRAINING:")) {
                                 self.mark_replica_draining(&replica.sandbox_id);
